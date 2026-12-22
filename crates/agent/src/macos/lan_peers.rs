@@ -1,11 +1,7 @@
-//! Event-driven Cluster LAN WireGuard peer selection, presence reporting, and macOS network
-//! shims.
+//! macOS adapters for Cluster LAN WireGuard peers and presence reporting.
 //!
-//! All decision logic (order validation, probe/settle planning, observation building, route-loss
-//! demotion via [`orbit_proto::lan_route::decide_promoted_peer_route`], `PF_ROUTE` `RTM_GET` wire
-//! encoding/decoding, `SCDynamicStore` key filtering, LAN IPv4 filtering, and the event-driven
-//! controller loop) is platform-neutral so it is compiled and tested on both Linux and macOS.
-//! Only the thin OS shims (`PF_ROUTE`, `getifaddrs`, `SCDynamicStore`) are `cfg(target_os = "macos")`.
+//! Translate boringtun snapshots and PF_ROUTE lookups for the shared LAN decision core.
+//! Only the OS shims (PF_ROUTE, getifaddrs, SCDynamicStore) require macOS.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -17,64 +13,19 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use orbit_proto::ActionError;
 use orbit_proto::lan_route::{
-    EndpointRoute, LanPeer, PromotedRouteAction, WireGuardLanPeers, decide_promoted_peer_route,
+    EndpointRoute, LanDecision, LanPeer, LanPhase, LanRouteRecord, LanSession, ProbeOutcome,
+    WireGuardLanPeers, decide_lan_peer,
 };
 use orbit_proto::state::{
     NodeState, WireGuardInterfaceState, WireGuardObservation, WireGuardPeerObservation,
     WireGuardPeerPath,
 };
 use tokio::sync::{Notify, mpsc};
-use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-/// One-shot deadline after adding or re-probing Cluster LAN peers (with `PersistentKeepalive = 25`)
-/// before checking for a WireGuard handshake to decide LAN promotion vs removal.
-pub const LAN_PROBE_DEADLINE: Duration = Duration::from_secs(10);
-
-/// WireGuard session lifetime (`REJECT_AFTER_TIME`): a peer keeping its tunnel alive renews its
-/// handshake roughly every two minutes, so a handshake older than 180 s means no live session.
-pub const HANDSHAKE_LIFETIME: Duration = Duration::from_secs(180);
-
 /// Persistent keepalive interval (seconds) set on Cluster LAN peers, matching Linux.
 pub const LAN_PERSISTENT_KEEPALIVE: u16 = 25;
-
-/// Phase of Cluster LAN peer path selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LanPhase {
-    /// Add LAN peers with empty `AllowedIPs` and `PersistentKeepalive = 25` so WireGuard initiates
-    /// a handshake without carrying traffic yet; preserve already-promoted LAN peers whose endpoint
-    /// still matches, whose handshake is fresh, and whose OS endpoint route has not changed.
-    Probe,
-    /// Promote LAN peers with a fresh handshake and active OS endpoint route to their `/32`
-    /// `AllowedIPs` in the engine; remove any LAN peer without one so traffic keeps going through
-    /// the hub.
-    Settle,
-}
-
-/// Outcome of probing Cluster LAN peers on a macOS node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProbeOutcome {
-    /// No Cluster LAN peers are configured (or no managed tunnel is running).
-    Idle,
-    /// Every configured LAN peer is already promoted with a fresh handshake and unchanged route.
-    Settled,
-    /// At least one LAN peer is probing with empty `AllowedIPs` and must be settled after
-    /// [`LAN_PROBE_DEADLINE`].
-    NeedsSettle,
-}
-
-/// Outcome of settling Cluster LAN peers after the one-shot probe deadline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettleOutcome {
-    /// Dynamic peers and their engine routes did not change.
-    Unchanged,
-    /// Dynamic peers or their engine routes changed (promoted or removed) and settle is complete.
-    Changed,
-    /// At least one probing peer's endpoint route changed during the probe window, so its session
-    /// was reset and re-probed; the controller must arm one fresh one-shot settle deadline.
-    Reprobing,
-}
 
 /// One validated Cluster LAN peer from `node.wireguard_lan_peers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,15 +49,6 @@ pub struct LiveLanPeer {
     pub probe_started_at: Duration,
     /// Monotonic time since engine start when this peer last completed a handshake.
     pub last_handshake_monotonic: Option<Duration>,
-}
-
-impl LiveLanPeer {
-    /// Whether this peer completed a handshake after its current probe started.
-    #[must_use]
-    pub fn handshook_after_probe(&self) -> bool {
-        self.last_handshake_monotonic
-            .is_some_and(|hs| hs >= self.probe_started_at)
-    }
 }
 
 /// Desired state of one dynamic LAN peer in the boringtun engine after a probe or settle pass.
@@ -153,12 +95,6 @@ pub struct ObservedInterfaceAddr {
     pub up: bool,
     pub loopback: bool,
     pub point_to_point: bool,
-}
-
-/// Whether `time_since_last_handshake` represents a live WireGuard session.
-#[must_use]
-pub fn handshake_fresh(time_since_last_handshake: Option<Duration>) -> bool {
-    time_since_last_handshake.is_some_and(|age| age <= HANDSHAKE_LIFETIME)
 }
 
 /// Decodes a standard 44-character base64 WireGuard public key into 32 raw bytes.
@@ -241,9 +177,11 @@ pub fn validate_order(order: &WireGuardLanPeers) -> Result<Vec<ValidatedLanPeer>
     Ok(parsed)
 }
 
-/// Inputs to [`plan_lan_peers`], grouped cleanly for readability.
+/// Engine snapshot and host routes for one LAN peer update.
 #[derive(Debug)]
 pub struct PlanInput<'a> {
+    /// Monotonic time since engine start when the snapshot was taken.
+    pub now: Duration,
     pub desired: &'a [ValidatedLanPeer],
     pub static_keys: &'a BTreeSet<[u8; 32]>,
     pub own_public_key: Option<[u8; 32]>,
@@ -253,20 +191,13 @@ pub struct PlanInput<'a> {
     pub current_routes: &'a BTreeMap<[u8; 32], Option<EndpointRoute>>,
 }
 
-/// Computes the dynamic LAN-peer-only plan for `phase` without ever touching any static/hub peer
-/// in `input.static_keys`.
-///
-/// Mirrors Linux's `orbit_agent_vpn::peer::plan_lan_peers` using the shared
-/// [`decide_promoted_peer_route`] rule, and additionally pins each probing peer's probe-start
-/// route so a handshake completed just before roaming cannot promote an unreachable peer on the
-/// new network.
+/// Translate shared LAN decisions into dynamic boringtun peers and route pins.
 #[must_use]
 pub fn plan_lan_peers(input: &PlanInput<'_>, phase: LanPhase) -> MacLanPlan {
     let mut peers = Vec::new();
     let mut reset_keys = BTreeSet::new();
     let mut routes = BTreeMap::new();
     let mut probing_routes = BTreeMap::new();
-    let mut active_desired_count = 0usize;
 
     for lan in input.desired {
         if input.static_keys.contains(&lan.public_key)
@@ -278,131 +209,52 @@ pub fn plan_lan_peers(input: &PlanInput<'_>, phase: LanPhase) -> MacLanPlan {
             .current_routes
             .get(&lan.public_key)
             .and_then(Option::as_ref);
-        // The wildcard UDP socket follows the kernel's source selection. Omit ineligible
-        // peers from both phases so even an existing session stops sending keepalives.
-        if let Some(ip) = lan.required_source
-            && current_route.and_then(|route| route.source_ip) != Some(IpAddr::V4(ip))
-        {
-            continue;
-        }
-        active_desired_count += 1;
         let existing = input.live.iter().find(|p| p.public_key == lan.public_key);
-        let current_route = current_route.cloned();
-        let fresh = existing.is_some_and(|p| handshake_fresh(p.time_since_last_handshake));
-        let endpoint_matches = existing.is_some_and(|p| p.endpoint == Some(lan.endpoint));
-        let is_promoted = existing.is_some_and(|p| p.promoted_ip == Some(lan.allowed_ip));
-        let promoted_route_ok = decide_promoted_peer_route(
-            input.recorded_routes.get(&lan.public_key_b64),
-            current_route.as_ref(),
-        ) == PromotedRouteAction::Keep;
-
-        match phase {
-            LanPhase::Probe => {
-                let keep_promoted = is_promoted && endpoint_matches && fresh && promoted_route_ok;
-                if keep_promoted {
-                    peers.push(DesiredDynamicPeer {
-                        public_key: lan.public_key,
-                        endpoint: lan.endpoint,
-                        keepalive: LAN_PERSISTENT_KEEPALIVE,
-                        allowed_ip: Some(lan.allowed_ip),
-                    });
-                    if let Some(route) = input
-                        .recorded_routes
-                        .get(&lan.public_key_b64)
-                        .cloned()
-                        .or(current_route)
-                    {
-                        routes.insert(lan.public_key_b64.clone(), route);
-                    }
-                } else {
-                    let was_probing = existing.is_some() && !is_promoted;
-                    let probe_route_unchanged = current_route.is_some()
-                        && input.probing_routes.get(&lan.public_key_b64) == current_route.as_ref();
-                    // Reset any existing session whose endpoint changed, that was demoted from
-                    // promoted state, or whose endpoint route changed/disappeared while probing so
-                    // a handshake from a previous network can never promote on the new network.
-                    if existing.is_some()
-                        && (!endpoint_matches
-                            || is_promoted
-                            || (was_probing && !probe_route_unchanged))
-                    {
-                        reset_keys.insert(lan.public_key);
-                    }
-                    peers.push(DesiredDynamicPeer {
-                        public_key: lan.public_key,
-                        endpoint: lan.endpoint,
-                        keepalive: LAN_PERSISTENT_KEEPALIVE,
-                        allowed_ip: None,
-                    });
-                    if let Some(route) = current_route {
-                        probing_routes.insert(lan.public_key_b64.clone(), route);
-                    }
+        let session = existing.map(|peer| LanSession {
+            endpoint_matches: peer.endpoint == Some(lan.endpoint),
+            promoted: peer.promoted_ip == Some(lan.allowed_ip),
+            handshake_age: peer.time_since_last_handshake,
+            last_handshake: peer.last_handshake_monotonic,
+        });
+        // The engine stamps a new probe immediately before installing the peer. Pair
+        // that exact start time with its route, including on repeated network events.
+        let probing = input.probing_routes.get(&lan.public_key_b64);
+        let recorded = probing
+            .or_else(|| input.recorded_routes.get(&lan.public_key_b64))
+            .map(|route| LanRouteRecord {
+                route: route.clone(),
+                probe_started_at: probing.and(existing).map(|peer| peer.probe_started_at),
+            });
+        let decision = decide_lan_peer(
+            phase,
+            input.now,
+            lan.required_source,
+            session,
+            recorded.as_ref(),
+            current_route,
+        );
+        let (allowed_ip, pins) = match decision {
+            LanDecision::Remove => continue,
+            LanDecision::Direct => (Some(lan.allowed_ip), &mut routes),
+            LanDecision::Probe { reset, .. } => {
+                if reset {
+                    reset_keys.insert(lan.public_key);
                 }
+                (None, &mut probing_routes)
             }
-            LanPhase::Settle => {
-                if is_promoted && endpoint_matches && fresh && promoted_route_ok {
-                    // Already-promoted peer whose endpoint, handshake, and route are still valid.
-                    peers.push(DesiredDynamicPeer {
-                        public_key: lan.public_key,
-                        endpoint: lan.endpoint,
-                        keepalive: LAN_PERSISTENT_KEEPALIVE,
-                        allowed_ip: Some(lan.allowed_ip),
-                    });
-                    if let Some(route) = input
-                        .recorded_routes
-                        .get(&lan.public_key_b64)
-                        .cloned()
-                        .or(current_route)
-                    {
-                        routes.insert(lan.public_key_b64.clone(), route);
-                    }
-                    continue;
-                }
-                let probe_route = input.probing_routes.get(&lan.public_key_b64);
-                let handshook_after_probe =
-                    existing.is_some_and(LiveLanPeer::handshook_after_probe);
-                match current_route {
-                    Some(route)
-                        if endpoint_matches
-                            && fresh
-                            && handshook_after_probe
-                            && probe_route == Some(&route) =>
-                    {
-                        peers.push(DesiredDynamicPeer {
-                            public_key: lan.public_key,
-                            endpoint: lan.endpoint,
-                            keepalive: LAN_PERSISTENT_KEEPALIVE,
-                            allowed_ip: Some(lan.allowed_ip),
-                        });
-                        routes.insert(lan.public_key_b64.clone(), route);
-                    }
-                    Some(new_route)
-                        if existing.is_some()
-                            && probe_route.is_some_and(|recorded| recorded != &new_route) =>
-                    {
-                        // A live probing peer's recorded OS endpoint route changed before settle:
-                        // refuse to promote on any pre-roam session, reset it, and re-probe on the
-                        // new route. Peers with no live probe record stay absent until the next
-                        // externally triggered probe.
-                        reset_keys.insert(lan.public_key);
-                        peers.push(DesiredDynamicPeer {
-                            public_key: lan.public_key,
-                            endpoint: lan.endpoint,
-                            keepalive: LAN_PERSISTENT_KEEPALIVE,
-                            allowed_ip: None,
-                        });
-                        probing_routes.insert(lan.public_key_b64.clone(), new_route);
-                    }
-                    _ => {
-                        // No qualifying handshake on the probe-start route (or no route): remove
-                        // the peer completely so traffic stays on the hub.
-                    }
-                }
-            }
+        };
+        peers.push(DesiredDynamicPeer {
+            public_key: lan.public_key,
+            endpoint: lan.endpoint,
+            keepalive: LAN_PERSISTENT_KEEPALIVE,
+            allowed_ip,
+        });
+        if let Some(route) = current_route {
+            pins.insert(lan.public_key_b64.clone(), route.clone());
         }
     }
 
-    let outcome = if active_desired_count == 0 {
+    let outcome = if peers.is_empty() {
         ProbeOutcome::Idle
     } else if peers.iter().any(|p| p.allowed_ip.is_none()) {
         ProbeOutcome::NeedsSettle
@@ -749,139 +601,6 @@ pub fn parse_rtm_get_reply(buf: &[u8], expected_pid: i32, expected_seq: i32) -> 
         out_interface,
         source_ip,
     })
-}
-
-// ---------------------------------------------------------------------------
-// Event-driven controller state machine (no periodic loops)
-// ---------------------------------------------------------------------------
-
-/// Runs the event-driven macOS LAN peer controller.
-///
-/// Triggers:
-/// - one startup probe (for persisted `lan_peers` if a tunnel is already up),
-/// - `order_or_tunnel_trigger` (new `node.wireguard_lan_peers` order, tunnel connect, or LAN session expiry),
-/// - `network_events` (`SCDynamicStore` IPv4 change notification),
-/// - at most one active one-shot settle deadline (`deadline`, 10 s).
-///
-/// Every `network_events` wakeup runs `probe` immediately (demoting any peer whose endpoint route
-/// disappeared or changed) AND notifies `state_changed` straight away so `NodeState.lan_addresses`
-/// is published over NATS KV without waiting for the 30 s timer.
-pub async fn run_controller_loop<P, PFut, S, SFut>(
-    order_or_tunnel_trigger: Arc<Notify>,
-    mut network_events: mpsc::Receiver<()>,
-    state_changed: Arc<Notify>,
-    shutdown: CancellationToken,
-    deadline: Duration,
-    mut probe: P,
-    mut settle: S,
-) where
-    P: FnMut() -> PFut,
-    PFut: Future<Output = Result<ProbeOutcome, String>>,
-    S: FnMut() -> SFut,
-    SFut: Future<Output = Result<SettleOutcome, String>>,
-{
-    let mut settle_at: Option<Instant> = match probe().await {
-        Ok(ProbeOutcome::NeedsSettle) => Some(Instant::now() + deadline),
-        Ok(ProbeOutcome::Idle | ProbeOutcome::Settled) => None,
-        Err(error) => {
-            tracing::warn!(%error, "initial macOS WireGuard LAN peer probe failed");
-            None
-        }
-    };
-    let mut recheck_after_settle = false;
-
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => return,
-            () = order_or_tunnel_trigger.notified() => {
-                recheck_after_settle = false;
-                match probe().await {
-                    Ok(ProbeOutcome::NeedsSettle) => {
-                        settle_at = Some(Instant::now() + deadline);
-                    }
-                    Ok(ProbeOutcome::Idle | ProbeOutcome::Settled) => {
-                        settle_at = None;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "macOS WireGuard LAN peer probe after order/connect failed");
-                    }
-                }
-                state_changed.notify_one();
-            }
-            event = network_events.recv() => {
-                if event.is_none() {
-                    if let Some(at) = settle_at.take() {
-                        tokio::select! {
-                            () = shutdown.cancelled() => return,
-                            () = sleep_until(at) => {
-                                if let Ok(SettleOutcome::Changed | SettleOutcome::Reprobing) = settle().await {
-                                    state_changed.notify_one();
-                                }
-                            }
-                        }
-                    }
-                    return;
-                }
-                // Immediately demote any promoted peer whose OS endpoint route disappeared or
-                // changed, reset any probing peer whose route changed, and re-probe all LAN peers.
-                match probe().await {
-                    Ok(ProbeOutcome::NeedsSettle) => {
-                        if settle_at.is_none() {
-                            settle_at = Some(Instant::now() + deadline);
-                        } else {
-                            // Keep the existing settle deadline from starving during bursts, and
-                            // run one follow-up probe/settle pass afterwards.
-                            recheck_after_settle = true;
-                        }
-                    }
-                    Ok(ProbeOutcome::Idle | ProbeOutcome::Settled) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "macOS WireGuard LAN peer probe after network change failed");
-                    }
-                }
-                // Always publish immediately on every network change so `NodeState.lan_addresses`
-                // updates in NATS KV straight away (even when `lan_peers` is empty or settled).
-                state_changed.notify_one();
-            }
-            () = async {
-                match settle_at {
-                    Some(at) => sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                settle_at = None;
-                match settle().await {
-                    Ok(SettleOutcome::Reprobing) => {
-                        // A probing peer's route changed before settle: it was reset and re-probed,
-                        // so arm one fresh one-shot settle deadline.
-                        recheck_after_settle = false;
-                        settle_at = Some(Instant::now() + deadline);
-                        state_changed.notify_one();
-                    }
-                    Ok(SettleOutcome::Changed) => {
-                        state_changed.notify_one();
-                    }
-                    Ok(SettleOutcome::Unchanged) => {}
-                    Err(error) => {
-                        tracing::warn!(%error, "macOS WireGuard LAN peer settle failed");
-                    }
-                }
-                if recheck_after_settle {
-                    recheck_after_settle = false;
-                    match probe().await {
-                        Ok(ProbeOutcome::NeedsSettle) => {
-                            settle_at = Some(Instant::now() + deadline);
-                            state_changed.notify_one();
-                        }
-                        Ok(ProbeOutcome::Idle | ProbeOutcome::Settled) => {}
-                        Err(error) => {
-                            tracing::warn!(%error, "follow-up macOS WireGuard LAN peer probe failed");
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Decoupled, serialized `NodeState` publisher for macOS nodes.
@@ -1575,6 +1294,9 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use orbit_agent::lan_controller;
+    use orbit_proto::lan_route::{HANDSHAKE_LIFETIME, LAN_PROBE_DEADLINE, SettleOutcome};
+
     fn key_b64(fill: u8) -> (String, [u8; 32]) {
         let raw = [fill; 32];
         (base64::engine::general_purpose::STANDARD.encode(raw), raw)
@@ -1714,14 +1436,20 @@ mod tests {
         };
         let pinned =
             BTreeMap::from([(peer.public_key_b64.clone(), route(4, Some("192.168.6.50")))]);
+        let empty = BTreeMap::new();
+        let (recorded_routes, probing_routes) = match phase {
+            LanPhase::Probe => (&pinned, &empty),
+            LanPhase::Settle => (&empty, &pinned),
+        };
         plan_lan_peers(
             &PlanInput {
+                now: Duration::from_secs(1),
                 desired: &desired,
                 static_keys: &BTreeSet::new(),
                 own_public_key: None,
                 live: &[live],
-                recorded_routes: &pinned,
-                probing_routes: &pinned,
+                recorded_routes,
+                probing_routes,
                 current_routes: &BTreeMap::from([(peer.public_key, current)]),
             },
             phase,
@@ -1795,18 +1523,17 @@ mod tests {
 
         // Phase 1 (Probe): adds beast and shark with empty AllowedIPs and keepalive 25; skips hub and self.
         let empty_routes = BTreeMap::new();
-        let p1 = plan_lan_peers(
-            &PlanInput {
-                desired: &desired,
-                static_keys: &static_keys,
-                own_public_key: Some(own_key),
-                live: &[],
-                recorded_routes: &empty_routes,
-                probing_routes: &empty_routes,
-                current_routes: &current_routes,
-            },
-            LanPhase::Probe,
-        );
+        let initial = PlanInput {
+            now: Duration::from_secs(10),
+            desired: &desired,
+            static_keys: &static_keys,
+            own_public_key: Some(own_key),
+            live: &[],
+            recorded_routes: &empty_routes,
+            probing_routes: &empty_routes,
+            current_routes: &current_routes,
+        };
+        let p1 = plan_lan_peers(&initial, LanPhase::Probe);
         assert_eq!(p1.outcome, ProbeOutcome::NeedsSettle);
         assert_eq!(p1.peers.len(), 2);
         assert!(
@@ -1840,13 +1567,10 @@ mod tests {
         ];
         let p2 = plan_lan_peers(
             &PlanInput {
-                desired: &desired,
-                static_keys: &static_keys,
-                own_public_key: Some(own_key),
+                now: Duration::from_secs(14),
                 live: &live_after_probe,
-                recorded_routes: &empty_routes,
                 probing_routes: &p1.probing_routes,
-                current_routes: &current_routes,
+                ..initial
             },
             LanPhase::Settle,
         );
@@ -1866,18 +1590,13 @@ mod tests {
             probe_started_at: Duration::from_secs(10),
             last_handshake_monotonic: Some(Duration::from_secs(12)),
         }];
-        let p3 = plan_lan_peers(
-            &PlanInput {
-                desired: &desired,
-                static_keys: &static_keys,
-                own_public_key: Some(own_key),
-                live: &live_promoted,
-                recorded_routes: &p2.routes,
-                probing_routes: &empty_routes,
-                current_routes: &current_routes,
-            },
-            LanPhase::Probe,
-        );
+        let promoted = PlanInput {
+            now: Duration::from_secs(42),
+            live: &live_promoted,
+            recorded_routes: &p2.routes,
+            ..initial
+        };
+        let p3 = plan_lan_peers(&promoted, LanPhase::Probe);
         assert_eq!(p3.outcome, ProbeOutcome::NeedsSettle);
         assert!(p3.reset_keys.is_empty());
         assert_eq!(p3.peers[0].allowed_ip, Some(Ipv4Addr::new(10, 44, 0, 10)));
@@ -1891,13 +1610,9 @@ mod tests {
         ]);
         let p4 = plan_lan_peers(
             &PlanInput {
-                desired: &desired,
-                static_keys: &static_keys,
-                own_public_key: Some(own_key),
-                live: &live_promoted,
-                recorded_routes: &p2.routes,
                 probing_routes: &p3.probing_routes,
                 current_routes: &changed_routes,
+                ..promoted
             },
             LanPhase::Probe,
         );
@@ -1910,13 +1625,8 @@ mod tests {
         let gone_routes = BTreeMap::from([(beast_key, None), (shark_key, None)]);
         let p5 = plan_lan_peers(
             &PlanInput {
-                desired: &desired,
-                static_keys: &static_keys,
-                own_public_key: Some(own_key),
-                live: &live_promoted,
-                recorded_routes: &p2.routes,
-                probing_routes: &empty_routes,
                 current_routes: &gone_routes,
+                ..promoted
             },
             LanPhase::Probe,
         );
@@ -1934,13 +1644,9 @@ mod tests {
         }];
         let p_expired = plan_lan_peers(
             &PlanInput {
-                desired: &desired,
-                static_keys: &static_keys,
-                own_public_key: Some(own_key),
+                now: Duration::from_secs(193),
                 live: &live_expired,
-                recorded_routes: &p2.routes,
-                probing_routes: &empty_routes,
-                current_routes: &current_routes,
+                ..promoted
             },
             LanPhase::Probe,
         );
@@ -1950,13 +1656,11 @@ mod tests {
         // Phase 7 (Empty order clears all dynamic peers and recorded endpoint routes).
         let p6 = plan_lan_peers(
             &PlanInput {
+                now: Duration::from_secs(193),
                 desired: &[],
-                static_keys: &static_keys,
-                own_public_key: Some(own_key),
-                live: &live_promoted,
-                recorded_routes: &p2.routes,
                 probing_routes: &p4.probing_routes,
                 current_routes: &BTreeMap::new(),
+                ..promoted
             },
             LanPhase::Probe,
         );
@@ -1984,18 +1688,17 @@ mod tests {
         let routes_b = BTreeMap::from([(beast_key, Some(route_b.clone()))]);
 
         // 1. Start probing on network A: probe records `route_a`.
-        let probe_a = plan_lan_peers(
-            &PlanInput {
-                desired: &desired,
-                static_keys: &static_keys,
-                own_public_key: None,
-                live: &[],
-                recorded_routes: &empty_routes,
-                probing_routes: &empty_routes,
-                current_routes: &routes_a,
-            },
-            LanPhase::Probe,
-        );
+        let on_a = PlanInput {
+            now: Duration::from_secs(10),
+            desired: &desired,
+            static_keys: &static_keys,
+            own_public_key: None,
+            live: &[],
+            recorded_routes: &empty_routes,
+            probing_routes: &empty_routes,
+            current_routes: &routes_a,
+        };
+        let probe_a = plan_lan_peers(&on_a, LanPhase::Probe);
         assert_eq!(probe_a.probing_routes.get(&beast_b64), Some(&route_a));
 
         // 2. Peer handshakes on network A, then Mac switches to network B BEFORE settle.
@@ -2010,18 +1713,14 @@ mod tests {
 
         // 2a. If a network-change Probe runs before settle: it resets the peer's session and
         // records `route_b` as the new probe-start route (no `/32`).
-        let probe_after_roam = plan_lan_peers(
-            &PlanInput {
-                desired: &desired,
-                static_keys: &static_keys,
-                own_public_key: None,
-                live: &live_handshook_on_a,
-                recorded_routes: &empty_routes,
-                probing_routes: &probe_a.probing_routes,
-                current_routes: &routes_b,
-            },
-            LanPhase::Probe,
-        );
+        let roamed = PlanInput {
+            now: Duration::from_secs(14),
+            live: &live_handshook_on_a,
+            probing_routes: &probe_a.probing_routes,
+            current_routes: &routes_b,
+            ..on_a
+        };
+        let probe_after_roam = plan_lan_peers(&roamed, LanPhase::Probe);
         assert!(probe_after_roam.reset_keys.contains(&beast_key));
         assert_eq!(probe_after_roam.peers[0].allowed_ip, None);
         assert_eq!(
@@ -2031,18 +1730,7 @@ mod tests {
 
         // 2b. Even if Settle fires BEFORE a network-change Probe ran: Settle sees `route_b !=
         // route_a`, refuses to promote on A's handshake, resets the session, and re-probes on B.
-        let settle_after_roam = plan_lan_peers(
-            &PlanInput {
-                desired: &desired,
-                static_keys: &static_keys,
-                own_public_key: None,
-                live: &live_handshook_on_a,
-                recorded_routes: &empty_routes,
-                probing_routes: &probe_a.probing_routes,
-                current_routes: &routes_b,
-            },
-            LanPhase::Settle,
-        );
+        let settle_after_roam = plan_lan_peers(&roamed, LanPhase::Settle);
         assert!(settle_after_roam.reset_keys.contains(&beast_key));
         assert_eq!(settle_after_roam.outcome, ProbeOutcome::NeedsSettle);
         assert_eq!(settle_after_roam.peers.len(), 1);
@@ -2057,19 +1745,16 @@ mod tests {
             public_key: beast_key,
             endpoint: Some("192.168.6.20:51820".parse().unwrap()),
             promoted_ip: None,
-            time_since_last_handshake: Some(Duration::from_secs(5)),
+            time_since_last_handshake: Some(Duration::from_secs(9)),
             probe_started_at: Duration::from_secs(20),
             last_handshake_monotonic: Some(Duration::from_secs(12)),
         }];
         let settle_stale = plan_lan_peers(
             &PlanInput {
-                desired: &desired,
-                static_keys: &static_keys,
-                own_public_key: None,
+                now: Duration::from_secs(21),
                 live: &live_stale_hs,
-                recorded_routes: &empty_routes,
                 probing_routes: &settle_after_roam.probing_routes,
-                current_routes: &routes_b,
+                ..roamed
             },
             LanPhase::Settle,
         );
@@ -2086,13 +1771,10 @@ mod tests {
         }];
         let settle_on_b = plan_lan_peers(
             &PlanInput {
-                desired: &desired,
-                static_keys: &static_keys,
-                own_public_key: None,
+                now: Duration::from_secs(22),
                 live: &live_fresh_on_b,
-                recorded_routes: &empty_routes,
                 probing_routes: &settle_after_roam.probing_routes,
-                current_routes: &routes_b,
+                ..roamed
             },
             LanPhase::Settle,
         );
@@ -2135,30 +1817,28 @@ mod tests {
         let nick_routes = BTreeMap::from([(studio_key, Some(nick_route.clone()))]);
         let studio_routes = BTreeMap::from([(nick_key, Some(studio_route.clone()))]);
 
-        let nick_probe = plan_lan_peers(
-            &PlanInput {
-                desired: &nick_desired,
-                static_keys: &static_keys,
-                own_public_key: Some(nick_key),
-                live: &[],
-                recorded_routes: &empty_routes,
-                probing_routes: &empty_routes,
-                current_routes: &nick_routes,
-            },
-            LanPhase::Probe,
-        );
-        let studio_probe = plan_lan_peers(
-            &PlanInput {
-                desired: &studio_desired,
-                static_keys: &static_keys,
-                own_public_key: Some(studio_key),
-                live: &[],
-                recorded_routes: &empty_routes,
-                probing_routes: &empty_routes,
-                current_routes: &studio_routes,
-            },
-            LanPhase::Probe,
-        );
+        let nick = PlanInput {
+            now: Duration::from_secs(5),
+            desired: &nick_desired,
+            static_keys: &static_keys,
+            own_public_key: Some(nick_key),
+            live: &[],
+            recorded_routes: &empty_routes,
+            probing_routes: &empty_routes,
+            current_routes: &nick_routes,
+        };
+        let nick_probe = plan_lan_peers(&nick, LanPhase::Probe);
+        let studio = PlanInput {
+            now: Duration::from_secs(4),
+            desired: &studio_desired,
+            static_keys: &static_keys,
+            own_public_key: Some(studio_key),
+            live: &[],
+            recorded_routes: &empty_routes,
+            probing_routes: &empty_routes,
+            current_routes: &studio_routes,
+        };
+        let studio_probe = plan_lan_peers(&studio, LanPhase::Probe);
 
         // studio initiates so the handshake completes right at nick's `probe_started_at` (because
         // nick recorded `probe_started_at` before adding studio) and after studio's `probe_started_at`.
@@ -2181,25 +1861,19 @@ mod tests {
 
         let nick_settle = plan_lan_peers(
             &PlanInput {
-                desired: &nick_desired,
-                static_keys: &static_keys,
-                own_public_key: Some(nick_key),
+                now: Duration::from_secs(15),
                 live: &nick_live,
-                recorded_routes: &empty_routes,
                 probing_routes: &nick_probe.probing_routes,
-                current_routes: &nick_routes,
+                ..nick
             },
             LanPhase::Settle,
         );
         let studio_settle = plan_lan_peers(
             &PlanInput {
-                desired: &studio_desired,
-                static_keys: &static_keys,
-                own_public_key: Some(studio_key),
+                now: Duration::from_secs(14),
                 live: &studio_live,
-                recorded_routes: &empty_routes,
                 probing_routes: &studio_probe.probing_routes,
-                current_routes: &studio_routes,
+                ..studio
             },
             LanPhase::Settle,
         );
@@ -2575,7 +2249,7 @@ mod tests {
 
         let probes_c = Arc::clone(&probes);
         let settles_c = Arc::clone(&settles);
-        let handle = tokio::spawn(run_controller_loop(
+        let handle = tokio::spawn(lan_controller::run(
             Arc::clone(&trigger),
             net_rx,
             Arc::clone(&state_changed),
@@ -2656,7 +2330,7 @@ mod tests {
 
         let probes_c = Arc::clone(&probes);
         let settles_c = Arc::clone(&settles);
-        let handle = tokio::spawn(run_controller_loop(
+        let handle = tokio::spawn(lan_controller::run(
             Arc::clone(&trigger),
             net_rx,
             Arc::clone(&state_changed),
@@ -2717,7 +2391,7 @@ mod tests {
             }
         });
         let settles_c = Arc::clone(&settles);
-        let handle = tokio::spawn(run_controller_loop(
+        let handle = tokio::spawn(lan_controller::run(
             Arc::clone(&trigger),
             net_rx,
             Arc::clone(&state_changed),
@@ -2850,7 +2524,7 @@ mod tests {
         let desired_settle = desired;
         let static_settle = static_keys;
 
-        let handle = tokio::spawn(run_controller_loop(
+        let handle = tokio::spawn(lan_controller::run(
             Arc::clone(&trigger),
             net_rx,
             Arc::clone(&state_changed),
@@ -2865,6 +2539,7 @@ mod tests {
                     st.probes += 1;
                     let plan = plan_lan_peers(
                         &PlanInput {
+                            now: Duration::ZERO,
                             desired: &desired,
                             static_keys: &static_keys,
                             own_public_key: Some(own_key),
@@ -2889,6 +2564,7 @@ mod tests {
                     st.settles += 1;
                     let plan = plan_lan_peers(
                         &PlanInput {
+                            now: Duration::from_secs(10),
                             desired: &desired,
                             static_keys: &static_keys,
                             own_public_key: Some(own_key),
