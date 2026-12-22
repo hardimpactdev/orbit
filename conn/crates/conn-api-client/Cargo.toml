@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 base64 = "=0.22.1"
+hyper = "1"
 reqwest = { workspace = true, features = ["rustls-tls-native-roots"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
@@ -18,7 +19,7 @@ url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "test-util"] }
 
 [lints]
 workspace = true
