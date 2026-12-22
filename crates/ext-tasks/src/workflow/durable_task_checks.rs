@@ -221,6 +221,10 @@ async fn durable_task_checks_keep_no_raw_output(_app: Application) {
     )
     .await;
     assert_eq!(settled.unwrap().unwrap().code, "tasks.check_failed");
+    let saved = store::workflow(group.id).await.unwrap().unwrap();
+    let state = serde_json::to_string(&saved).unwrap();
+    assert!(!state.contains("hunter2") && !state.contains("assertion failed"));
+    assert_eq!(state.matches("Project policy v1").count(), 1);
     let rows = kept(group.id).await;
     assert_eq!(
         rows,
@@ -295,14 +299,13 @@ async fn durable_task_checks_the_reviewer_gets_the_check_before_its_row_is_kept(
             pending.handoff_id,
             sha(1).as_str()
         ),
-        "    - orbit / cargo test: passed".to_owned(),
-        "    | 12 passed\n".to_owned(),
+        "    - Step 1: passed".to_owned(),
     ] {
         assert!(prompt.contains(&expected), "{expected}\n{prompt}");
     }
 }
 
-/// The settlement kept for the reviewer's candidate is the one the live prompt stated, minus its output.
+/// The settlement kept for the reviewer's candidate is the one the live prompt stated.
 #[laravel::test(app = app)]
 async fn durable_task_checks_keep_the_reviewers_observation(_app: Application) {
     let group = group_task().await;
@@ -325,7 +328,7 @@ async fn durable_task_checks_keep_the_reviewers_observation(_app: Application) {
     .await;
     assert!(settled.unwrap().is_none());
     let prompt = reviewer_prompt(group.id).await;
-    assert!(prompt.contains("    | 12 passed\n"), "{prompt}");
+    assert!(!prompt.contains("12 passed"));
     assert!(!prompt.contains(&secret), "{prompt}");
 
     let live = task_checks::Observation::live(
@@ -342,14 +345,7 @@ async fn durable_task_checks_keep_the_reviewers_observation(_app: Application) {
         .await
         .unwrap()
         .expect("the check is kept");
-    assert_eq!(kept.output, None);
-    assert_eq!(
-        task_checks::Observation {
-            output: None,
-            ..live
-        },
-        kept
-    );
+    assert_eq!(live, kept);
     // Another commit of the same work has no kept check.
     assert!(
         task_checks::observation(group.id, group.id, &sha(2))

@@ -90,6 +90,8 @@ async fn assert_kept_check(task: i64, prompt: &str, commit: &Commit) {
     .await
     .unwrap()
     .unwrap();
+    assert_eq!(prompt.matches("Project policy v1").count(), 1);
+    assert!(!prompt.contains("Write a delivery receipt"));
     let observed = format!(
         "- Verified check observations (from the Gateway, for delivery handoff {handoff} of {}):",
         commit.as_str()
@@ -103,7 +105,7 @@ async fn assert_kept_check(task: i64, prompt: &str, commit: &Commit) {
     for expected in [
         "  - Status: passed, exit code 0",
         "  - Report: none.",
-        "  - Output: not kept",
+        "Write a review receipt",
         "instead of re-running passing checks",
     ] {
         assert!(prompt.contains(expected), "{expected}\n{prompt}");
@@ -385,7 +387,7 @@ async fn a_conflict_round_resumes_its_blocked_review(_app: Application) {
 
 /// A correction round's blocked review keeps the round and its held approval rules.
 #[laravel::test(app = app)]
-async fn a_correction_round_resumes_its_blocked_review(_app: Application) {
+async fn dispatch_policy_a_correction_round_resumes_its_blocked_review(_app: Application) {
     let group = group_task().await;
     let request_id = Uuid::now_v7();
     tasks_store::sql(

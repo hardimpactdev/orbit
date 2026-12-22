@@ -1,5 +1,5 @@
-//! Actionable red CI (`task/publish-and-merge`): a red CI round's brief carries the redacted end of each failing job's
-//! log, a merge group GitHub evicted a green head from starts the head's round from the group's checks, and red CI the
+//! Actionable red CI (`task/publish-and-merge`): a red CI round names the checks without their logs,
+//! a merge group GitHub evicted a green head from starts the head's round from the group's checks, and red CI the
 //! base branch shares waits for one shared repair task instead of a round per pull request.
 
 use axum::http::Method;
@@ -89,7 +89,7 @@ fn failure(name: &'static str) -> ActionsRun {
 }
 
 #[tokio::test]
-async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_does_not_give() {
+async fn a_red_ci_brief_names_failing_checks_without_job_logs() {
     let github = MockGitHub::default();
     let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
@@ -125,23 +125,17 @@ async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_
         );
         assert!(brief.contains("- Required checks (failure)"), "{brief}");
         assert!(!brief.contains("summary of the other jobs"), "{brief}");
-        // The log's end, redacted and bounded.
-        assert!(
-            brief.contains("#### Log tail: lint")
-                && brief.contains("error: lint failed on src/lib.rs"),
-            "{brief}"
-        );
-        assert!(
-            !brief.contains("ghs_leakedtoken") && brief.contains("[REDACTED]"),
-            "{brief}"
-        );
-        assert!(!brief.contains("step 0 passed"), "{brief}");
+        for absent in [
+            "Log tail",
+            "error: lint failed",
+            "ghs_leakedtoken",
+            "step 0 passed",
+            "log unavailable",
+        ] {
+            assert!(!brief.contains(absent));
+        }
+        assert!(brief.contains("- test (failure)"));
         assert!(brief.len() < 16_000, "{}", brief.len());
-        // A log GitHub does not give is noted; the round still starts.
-        assert!(
-            brief.contains("#### Log tail: test\n(log unavailable:"),
-            "{brief}"
-        );
         assert_operations_hold_none_of(&[ACTIONS_TOKEN]).await;
 
         // The first red result on the head is the task's first CI result, and a later green one never replaces it.
@@ -188,7 +182,7 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
         let shown = task_brief(&s, *repair).await;
         assert_eq!(shown["title"], "Repair lint on main");
         let brief = shown["brief"].as_str().unwrap();
-        assert!(brief.contains(BASE) && brief.contains("error: lint broke main"), "{brief}");
+        assert!(brief.contains(BASE) && !brief.contains("error: lint broke main"), "{brief}");
         assert!(brief.contains("actions/runs/7/job/9000"), "{brief}");
 
         // A shared repair task repairs its own red CI: its pull request is never held by a repair.
@@ -724,7 +718,7 @@ async fn a_red_ci_eviction_waits_for_its_destroyed_group_before_an_eviction_roun
                 brief.contains(&format!("CI failed on merge queue group {GROUP}")),
                 "{brief}"
             );
-            assert!(brief.contains("error: lint failed in the group"), "{brief}");
+            assert!(brief.contains("- lint (failure)") && !brief.contains("error: lint failed in the group"), "{brief}");
         };
 
         // Dequeued first: no round until the group is destroyed.
@@ -966,7 +960,7 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
         let brief = work[0]["brief"].as_str().unwrap();
         assert!(brief.contains(&format!("CI failed on merge queue group {GROUP} while the published head {HEAD} itself was green")), "{brief}");
         assert!(brief.contains("- lint (failure)") && brief.contains("- test (did not finish)"), "{brief}");
-        assert!(brief.contains("error: lint failed in the group"), "{brief}");
+        assert!(brief.contains("- lint (failure)") && !brief.contains("error: lint failed in the group"), "{brief}");
 
         // The same head and group never start a second round.
         deliver_signed(&s, "merge_group", &destroyed).await;

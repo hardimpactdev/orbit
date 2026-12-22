@@ -17,9 +17,8 @@ option labels `options` (two to four), then the shell tool running the plain com
 `ask` rule for that exact command makes the agent ask for an approval while the question is open, so a proof sees a
 question and an approval pending at once. A request that offers no `AskUserQuestion` tool gets a text answer.
 
-`run` may use `{{RUN_ID}}`, the Conn run ID of the prompt (`run:{thread}:{ordinal}`: Conn numbers runs per thread and
-the Orbit relay names the thread in every prompt it sends), and `{{name}}` for a named group of `when`. A value outside
-`SAFE_VALUE` gets a text answer instead of a call.
+`run` may use `{{HANDOFF_ID}}`, the receipt UUID of this prompt, and `{{name}}` for a named group of `when`. A missing
+or ambiguous handoff or a group outside `SAFE_VALUE` gets a text answer instead of a call.
 
 Contextual messages are not conversational turns: a `system` message and a user message whose every text block is a
 `<system-reminder>`, as the agent sends beside a first prompt, a reviewer prompt or a follow-up. A reminder block inside
@@ -46,7 +45,7 @@ import sys
 import threading
 import uuid
 
-THREAD_LINE = re.compile(r'conn_thread_read on thread (\S+?)\.(?:\s|$)')
+HANDOFF_LINE = re.compile(r'^Receipt handoff ID: (\S+)$', re.MULTILINE)
 TOOL_PREFIX = 'toolu_proof_'
 SHELL_TOOLS = ('Bash', 'bash', 'shell', 'shell_command')
 QUESTION_TOOL = 'AskUserQuestion'
@@ -161,25 +160,6 @@ def _is_prompt(message):
     return message.get('role') == 'user' and bool(_texts(message)) and not _tool_results(message)
 
 
-def _prompts(messages):
-    """The user prompts of the conversation in order: user messages with text and no tool result."""
-    return ['\n'.join(_texts(m)) for m in _conversation(messages) if _is_prompt(m)]
-
-
-def run_id(messages):
-    """The Conn run ID of the latest prompt, or None when the relay named no thread in it."""
-    prompts = _prompts(messages)
-    if not prompts:
-        return None
-    found = THREAD_LINE.search(prompts[-1])
-    if not found:
-        return None
-    thread = found.group(1)
-    line = f'conn_thread_read on thread {thread}.'
-    ordinal = sum(1 for prompt in prompts if line in prompt)
-    return f'run:{thread}:{ordinal}'
-
-
 def tool_names(body):
     return [tool.get('name') for tool in body.get('tools') or [] if isinstance(tool, dict)]
 
@@ -199,11 +179,10 @@ def decide(body, rules):
         failed = any(r.get('is_error') for r in _tool_results(last))
         return 'text', 'The proof edit failed.' if failed else 'Done.', None
     tool = shell_tool(body)
-    prompts = _prompts(messages)
     # Only a prompt that is the newest message starts a scripted call, so a resumed conversation never replays one.
-    if tool is None or not prompts or not _is_prompt(last):
+    if tool is None or not _is_prompt(last):
         return 'text', 'OK.', None
-    prompt = prompts[-1]
+    prompt = '\n'.join(_texts(last))
     for rule in rules:
         found = re.search(rule['when'], prompt)
         if not found:
@@ -213,13 +192,11 @@ def decide(body, rules):
                 return 'text', 'No question tool offered.', None
             return 'ask', tool, {'ask': rule['ask'], 'rule': rule['id']}
         script = rule['run']
-        turn = run_id(messages)
-        if '{{RUN_ID}}' in script:
-            if turn is None:
-                return 'text', 'No Conn thread named in the prompt.', None
-            if not SAFE_VALUE.fullmatch(turn):
-                return 'text', 'The Conn run ID is not a plain value.', None
-            script = script.replace('{{RUN_ID}}', turn)
+        if '{{HANDOFF_ID}}' in script:
+            ids = HANDOFF_LINE.findall(prompt)
+            if len(ids) != 1 or not re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', ids[0]):
+                return 'text', 'Expected one receipt handoff UUID.', None
+            script = script.replace('{{HANDOFF_ID}}', ids[0])
         for name, value in found.groupdict().items():
             if not SAFE_VALUE.fullmatch(value or ''):
                 return 'text', f'The value of {name} is not a plain value.', None

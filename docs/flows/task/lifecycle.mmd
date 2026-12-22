@@ -108,6 +108,11 @@ sequenceDiagram
     G->>D: Lock candidate commit and enter checking<br/>once only · refuses busy or unanswered turns
   end
   loop each subtask in position order, or the task's own deliverables
+    G->>D: Freeze the role prompt<br/>task input · scoped evidence · Project policy v1
+    %%> What it does:
+    %%> - each new implementer or reviewer prompt gets one block of fixed rules for its role, Project slug and check configuration. The SHA-256 covers only the rule text. Unknown Projects get common rules. If the block exceeds 4 KiB, the complete common rules replace it
+    %%> - the Gateway keeps Project instructions, Documents, Recall, check commands and logs out of the policy. Candidate commits and structured check observations stay separate
+    %%> - a resend uses the saved prompt unchanged, including any policy and evidence. Interactive follow-ups and receipt reminders continue the same thread without repeating the policy. Each send adds one receipt handoff
     G->>I: Implementer agent turn<br/>running
     %%> What it does:
     %%> - For each role, the Gateway checks the task override (`task:model-set`), the Project default (`task_models`), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
@@ -123,7 +128,7 @@ sequenceDiagram
     else a new commit
       G->>I: Run the Project check<br/>tasks.check
       %%> What it does:
-      %%> - a failed check sends the output back to the implementer; after three consecutive failed repairs the task needs attention with reason `check_failed`
+      %%> - a failed check sends the commit, exit code and available structured results to the implementer without log text. After three consecutive failed repairs the task needs attention with reason `check_failed`
       G->>I: Reviewer agent turn<br/>reviewing
       I-->>G: Review receipt<br/>verdict on the checked commit
       alt changes requested, first or second time on this work

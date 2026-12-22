@@ -649,7 +649,6 @@ async fn red_ci(
         head_branch: &pull.head.name,
         base_branch: &pull.base.name,
         repository,
-        repository_id: pull.base.repo.as_ref().map(|repo| repo.id),
         checked,
         runs: &read.runs,
         statuses: &read.statuses,

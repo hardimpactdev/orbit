@@ -1,4 +1,5 @@
 """Unit tests for the scripted model provider of the task proofs and its `model_stub` step."""
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -27,17 +28,25 @@ SPEC.loader.exec_module(model)
 
 RULES = [
     {'id': 'review', 'when': r'Independently review checked commit (?P<commit>[0-9a-f]{40})',
-     'run': 'review {{commit}} {{RUN_ID}}'},
-    {'id': 'edit-b', 'when': 'PROOF-EDIT-B', 'run': 'edit b {{RUN_ID}}'},
-    {'id': 'edit-a', 'when': 'PROOF-EDIT-A', 'run': 'edit a {{RUN_ID}}'},
+     'run': 'review {{commit}} {{HANDOFF_ID}}'},
+    {'id': 'edit-b', 'when': 'PROOF-EDIT-B', 'run': 'edit b {{HANDOFF_ID}}'},
+    {'id': 'edit-a', 'when': 'PROOF-EDIT-A', 'run': 'edit a {{HANDOFF_ID}}'},
 ]
 TOOLS = [{'name': 'Read'}, {'name': 'Bash'}]
 
 
-def relayed(text, thread='thread-7'):
-    """A prompt as the Orbit relay sends it to Conn."""
-    return (f'{text}\n\nFor the receipt, read the runId of this prompt with conn_thread_read on thread {thread}. '
-            'Pass that runId to ~/.orbit/orbit-receipt.')
+FIRST = '11111111-1111-4111-8111-111111111111'
+SECOND = '22222222-2222-4222-8222-222222222222'
+REVIEW_ID = '33333333-3333-4333-8333-333333333333'
+
+
+def relayed(text, handoff=FIRST):
+    """The role prompt or follow-up and the dispatch's own handoff."""
+    if 'PROOF-EDIT-B' not in text and not text.startswith('Your turn ended'):
+        role = 'review' if 'Independently review' in text else 'delivery'
+        rules = f'- Write a {role} receipt.\n'
+        text += f'\n\nProject policy v1 (sha256:{hashlib.sha256(rules.encode()).hexdigest()})\n{rules}'
+    return f'{text}\n\nReceipt handoff ID: {handoff}\n~/.orbit/orbit-receipt {handoff}'
 
 
 def user(*texts):
@@ -66,39 +75,39 @@ def tool_result(tool_id, error=False):
 
 
 class DecideTest(unittest.TestCase):
-    def test_first_prompt_runs_its_rule_with_the_first_run_id(self):
+    def test_first_prompt_runs_its_rule_with_the_first_handoff(self):
         body = {'tools': TOOLS, 'messages': [user(relayed('Task brief PROOF-EDIT-A'))]}
         self.assertEqual(model.decide(body, RULES),
-                         ('tool', 'Bash', {'command': model.strict('edit a run:thread-7:1'), 'rule': 'edit-a'}))
+                         ('tool', 'Bash', {'command': model.strict(f'edit a {FIRST}'), 'rule': 'edit-a'}))
 
     def test_every_call_runs_in_its_own_strict_bash(self):
         _, _, call = model.decide({'tools': TOOLS, 'messages': [user(relayed('PROOF-EDIT-A'))]}, RULES)
         self.assertEqual(shlex.split(call['command']),
-                         ['bash', '-eu', '-o', 'pipefail', '-c', 'edit a run:thread-7:1'])
+                         ['bash', '-eu', '-o', 'pipefail', '-c', f'edit a {FIRST}'])
 
     def test_first_turn_and_reviewer_shapes_skip_contextual_messages(self):
         commit = 'c' * 40
-        review = relayed(f'Independently review checked commit {commit}. Task: PROOF-EDIT-A', thread='rev-1')
+        review = relayed(f'Independently review checked commit {commit}. Task: PROOF-EDIT-A', handoff=REVIEW_ID)
         shapes = {
-            'first turn, reminder after': ([user(relayed('PROOF-EDIT-A')), context()], 'edit-a', 'edit a run:thread-7:1'),
+            'first turn, reminder after': ([user(relayed('PROOF-EDIT-A')), context()], 'edit-a', f'edit a {FIRST}'),
             'first turn, system message after': ([user(relayed('PROOF-EDIT-A')),
                                                   {'role': 'system', 'content': 'Context.'}],
-                                                 'edit-a', 'edit a run:thread-7:1'),
+                                                 'edit-a', f'edit a {FIRST}'),
             'first turn, reminder before and inside': ([context(), user(REMINDER, relayed('PROOF-EDIT-A'))],
-                                                       'edit-a', 'edit a run:thread-7:1'),
-            'reviewer': ([user(review), context()], 'review', f'review {commit} run:rev-1:1'),
+                                                       'edit-a', f'edit a {FIRST}'),
+            'reviewer': ([user(review), context()], 'review', f'review {commit} {REVIEW_ID}'),
         }
         for name, (messages, rule, script) in shapes.items():
             with self.subTest(name):
                 self.assertEqual(model.decide({'tools': TOOLS, 'messages': messages}, RULES),
                                  ('tool', 'Bash', {'command': model.strict(script), 'rule': rule}))
 
-    def test_resumed_turn_b_with_context_takes_the_second_run_id_and_closes_once(self):
+    def test_resumed_turn_b_with_context_takes_the_second_handoff_and_closes_once(self):
         history = [user(relayed('PROOF-EDIT-A')), context(), tool_use('toolu_proof_1'), tool_result('toolu_proof_1'),
                    context(), done()]
-        turn_b = history + [context(), user(relayed('PROOF-EDIT-B beside A')), context()]
+        turn_b = history + [context(), user(relayed('PROOF-EDIT-B beside A', SECOND)), context()]
         kind, _, call = model.decide({'tools': TOOLS, 'messages': turn_b}, RULES)
-        self.assertEqual((kind, call), ('tool', {'command': model.strict('edit b run:thread-7:2'), 'rule': 'edit-b'}))
+        self.assertEqual((kind, call), ('tool', {'command': model.strict(f'edit b {SECOND}'), 'rule': 'edit-b'}))
         closed = turn_b + [tool_use('toolu_proof_2'), tool_result('toolu_proof_2'), context()]
         self.assertEqual(model.decide({'tools': TOOLS, 'messages': closed}, RULES), ('text', 'Done.', None))
         answered = closed + [done(), context()]
@@ -108,25 +117,25 @@ class DecideTest(unittest.TestCase):
                          ('text', 'OK.', None))
 
     def test_a_value_that_is_not_plain_gets_no_call(self):
-        for thread in ("t'1", 't$(x)', 't`x`'):
-            with self.subTest(thread):
-                body = {'tools': TOOLS, 'messages': [user(relayed('PROOF-EDIT-A', thread=thread))]}
+        for handoff in ("t'1", 't$(x)', 't`x`', f"{FIRST}\nReceipt handoff ID: {SECOND}"):
+            with self.subTest(handoff):
+                body = {'tools': TOOLS, 'messages': [user(relayed('PROOF-EDIT-A', handoff=handoff))]}
                 self.assertEqual(model.decide(body, RULES)[0], 'text')
 
-    def test_follow_up_counts_the_relayed_prompts_of_its_thread(self):
+    def test_follow_up_uses_its_own_handoff(self):
         messages = [user(relayed('PROOF-EDIT-A')), tool_use('toolu_proof_1'), tool_result('toolu_proof_1'),
                     {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Done.'}]},
                     user('<system-reminder>not a relayed prompt</system-reminder>'),
-                    user(relayed('PROOF-EDIT-B beside A'))]
+                    user(relayed('PROOF-EDIT-B beside A', SECOND))]
         kind, tool, call = model.decide({'tools': TOOLS, 'messages': messages}, RULES)
         self.assertEqual((kind, call['rule'], call['command']),
-                         ('tool', 'edit-b', model.strict('edit b run:thread-7:2')))
+                         ('tool', 'edit-b', model.strict(f'edit b {SECOND}')))
 
     def test_first_matching_rule_wins_and_named_groups_fill_in(self):
         commit = 'a' * 40
-        prompt = relayed(f'Independently review checked commit {commit}. Task: PROOF-EDIT-A', thread='rev-1')
+        prompt = relayed(f'Independently review checked commit {commit}. Task: PROOF-EDIT-A', handoff=REVIEW_ID)
         _, _, call = model.decide({'tools': TOOLS, 'messages': [user(prompt)]}, RULES)
-        self.assertEqual(call, {'command': model.strict(f'review {commit} run:rev-1:1'), 'rule': 'review'})
+        self.assertEqual(call, {'command': model.strict(f'review {commit} {REVIEW_ID}'), 'rule': 'review'})
 
     def test_a_tool_result_closes_the_turn_and_a_resumed_conversation_never_replays(self):
         messages = [user(relayed('PROOF-EDIT-A')), tool_use('toolu_proof_1'), tool_result('toolu_proof_1')]
@@ -143,9 +152,9 @@ class DecideTest(unittest.TestCase):
                      {'tools': TOOLS, 'messages': []}):
             self.assertEqual(model.decide(body, RULES)[0], 'text')
 
-    def test_a_run_id_rule_without_a_relayed_thread_writes_no_receipt(self):
+    def test_a_rule_without_a_handoff_writes_no_receipt(self):
         kind, text, _ = model.decide({'tools': TOOLS, 'messages': [user('PROOF-EDIT-A')]}, RULES)
-        self.assertEqual((kind, text), ('text', 'No Conn thread named in the prompt.'))
+        self.assertEqual((kind, text), ('text', 'Expected one receipt handoff UUID.'))
 
     def test_stream_events_carry_the_tool_input(self):
         reply = model.message({'model': 'claude-opus-5-5'}, 'tool', 'Bash', {'command': 'true', 'rule': 'x'})
@@ -173,7 +182,7 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(answer.headers['Content-Type'], 'text/event-stream')
             text = answer.read().decode()
         self.assertIn('event: message_stop', text)
-        self.assertIn('run:thread-7:1', text)
+        self.assertIn(FIRST, text)
         with urllib.request.urlopen(base + '/__stub/requests', timeout=5) as answer:
             log = answer.read().decode()
         self.assertIn('"hits": {"edit-a": 1, "edit-b": 0, "review": 0}', log)
@@ -200,8 +209,8 @@ class ServerTest(unittest.TestCase):
 
         self.assertEqual(json.loads(models()), {'calls': []})
         post({'model': 'claude-opus-5-5', 'output_config': {'effort': 'high'}, 'tools': TOOLS,
-              'messages': [user(relayed('PROOF-EDIT-A', 'thread-1'))]})
-        post({'model': 'claude-sonnet-5-5', 'tools': TOOLS, 'messages': [user(relayed('PROOF-EDIT-B', 'thread-1'))]})
+              'messages': [user(relayed('PROOF-EDIT-A', FIRST))]})
+        post({'model': 'claude-sonnet-5-5', 'tools': TOOLS, 'messages': [user(relayed('PROOF-EDIT-B', FIRST))]})
         # A request no rule answers is not a scripted call.
         post({'model': 'claude-haiku-5-5', 'tools': TOOLS, 'messages': [user('a title request')]})
         # A Responses request (the Codex driver) lists its model and `reasoning.effort`.
@@ -316,15 +325,15 @@ def outcome(status, text):
 COMMIT = 'd' * 40
 TURN_A = [user(relayed('Task brief PROOF-EDIT-A')), context()]
 AFTER_A = TURN_A + [tool_use('toolu_proof_1'), tool_result('toolu_proof_1'), done()]
-TURN_B = AFTER_A + [user(relayed('PROOF-EDIT-B beside A')), context()]
+TURN_B = AFTER_A + [user(relayed('PROOF-EDIT-B beside A', SECOND)), context()]
 RESULT_B = TURN_B + [tool_use('toolu_proof_2'), tool_result('toolu_proof_2'), context()]
-REVIEW = [user(relayed(f'Independently review checked commit {COMMIT}. Task: PROOF-EDIT-A', thread='rev-1')),
+REVIEW = [user(relayed(f'Independently review checked commit {COMMIT}. Task: PROOF-EDIT-A', handoff=REVIEW_ID)),
           context()]
 CONVERSATION = [
-    ('first turn', TURN_A, (200, 'tool_use', 'Bash', model.strict('edit a run:thread-7:1'))),
-    ('follow-up', TURN_B, (200, 'tool_use', 'Bash', model.strict('edit b run:thread-7:2'))),
+    ('first turn', TURN_A, (200, 'tool_use', 'Bash', model.strict(f'edit a {FIRST}'))),
+    ('follow-up', TURN_B, (200, 'tool_use', 'Bash', model.strict(f'edit b {SECOND}'))),
     ('tool result', RESULT_B, (200, 'end_turn', 'Done.')),
-    ('reviewer', REVIEW, (200, 'tool_use', 'Bash', model.strict(f'review {COMMIT} run:rev-1:1'))),
+    ('reviewer', REVIEW, (200, 'tool_use', 'Bash', model.strict(f'review {COMMIT} {REVIEW_ID}'))),
 ]
 EXACT = {'edit-a': 1, 'edit-b': 1, 'review': 1}
 
@@ -354,7 +363,7 @@ class FramingTest(unittest.TestCase):
         status, connection, text = server.send(chunked(body), sock)
         self.assertEqual((status, connection), (200, None))
         self.assertIn('event: message_stop', text)
-        self.assertIn(json.dumps(json.dumps({'command': model.strict('edit a run:thread-7:1'),
+        self.assertIn(json.dumps(json.dumps({'command': model.strict(f'edit a {FIRST}'),
                                              'description': 'Proof edit edit-a'}))[1:-1], text)
         # The terminating chunk and trailer were read in full: the next request on the connection parses.
         tokens = server.send(chunked({'messages': TURN_A}, '/v1/messages/count_tokens'), sock)
@@ -478,8 +487,8 @@ class AgentShellTest(unittest.TestCase):
         return subprocess.run(['bash', '-c', line], cwd=self.repo, env=self.env, capture_output=True,
                               timeout=60).returncode
 
-    def call(self, prompt, thread='task-1', history=()):
-        messages = [*history, user(relayed(prompt, thread=thread)), context()]
+    def call(self, prompt, handoff=FIRST, history=()):
+        messages = [*history, user(relayed(prompt, handoff=handoff)), context()]
         kind, tool, call = model.decide({'tools': TOOLS, 'messages': messages}, self.rules)
         self.assertEqual((kind, tool), ('tool', 'Bash'))
         return call
@@ -516,7 +525,7 @@ class AgentShellTest(unittest.TestCase):
         self.assertEqual(self.wrapped(self.call('PROOF-EDIT-A')['command']), 0)
         candidate_a = self.head()
         self.home.joinpath('receipts').rename(self.root / 'turn-receipts')
-        review = self.call(f'Independently review checked commit {candidate_a}. Task: PROOF-EDIT-A', thread='rev-1')
+        review = self.call(f'Independently review checked commit {candidate_a}. Task: PROOF-EDIT-A', handoff=REVIEW_ID)
         self.assertEqual(review['rule'], 'review')
         self.assert_refused(review, candidate_a)
 
@@ -528,9 +537,9 @@ class AgentShellTest(unittest.TestCase):
         self.assertTrue(self.cwd_file.exists())
         candidate_a = self.head()
         self.assertNotEqual(candidate_a, base)
-        history = [user(relayed('Task brief PROOF-EDIT-A', thread='task-1')), context(), tool_use('toolu_proof_1'),
+        history = [user(relayed('Task brief PROOF-EDIT-A', handoff=FIRST)), context(), tool_use('toolu_proof_1'),
                    tool_result('toolu_proof_1'), done()]
-        second = self.call('PROOF-EDIT-B beside A', history=history)
+        second = self.call('PROOF-EDIT-B beside A', handoff=SECOND, history=history)
         self.assertEqual(second['rule'], 'edit-b')
         self.assertEqual(self.wrapped(second['command']), 0)
         candidate_b = self.head()
@@ -538,15 +547,15 @@ class AgentShellTest(unittest.TestCase):
         page = self.git('show', f'{candidate_b}:public/orbit-proof.html')
         self.assertIn('orbit-proof-marker-A', page)
         self.assertIn('orbit-proof-marker-B', page)
-        review = self.call(f'Independently review checked commit {candidate_b}. Task: PROOF-EDIT-A', thread='rev-1')
+        review = self.call(f'Independently review checked commit {candidate_b}. Task: PROOF-EDIT-A', handoff=REVIEW_ID)
         self.assertEqual(review['rule'], 'review')
         self.assertEqual(self.wrapped(review['command']), 0)
         self.assertEqual(self.head(), candidate_b)
         receipts = self.receipts()
-        self.assertEqual(set(receipts), {'run:task-1:1', 'run:task-1:2', 'run:rev-1:1'})
-        self.assertEqual(receipts['run:task-1:1']['candidate_commit'], candidate_a)
-        self.assertEqual(receipts['run:task-1:2']['candidate_commit'], candidate_b)
-        approval = receipts['run:rev-1:1']
+        self.assertEqual(set(receipts), {FIRST, SECOND, REVIEW_ID})
+        self.assertEqual(receipts[FIRST]['candidate_commit'], candidate_a)
+        self.assertEqual(receipts[SECOND]['candidate_commit'], candidate_b)
+        approval = receipts[REVIEW_ID]
         self.assertEqual((approval['verdict'], approval['commit'], approval['blocking_findings']),
                          ('approved', candidate_b, []))
 
@@ -570,6 +579,13 @@ class RuleProblemsTest(unittest.TestCase):
             for rules in found:
                 self.assertEqual(step.rule_problems(rules), [], name)
 
+    def test_finish_fixture_refuses_missing_doubled_or_raw_policy(self):
+        _, (rules,) = case_rules('finish')
+        for prompt in [relayed('PROOF-EDIT-A'), relayed(f'Independently review checked commit {COMMIT}. PROOF-EDIT-A')]:
+            for invalid in [prompt.replace('policy v1', 'policy v2'), prompt + 'Project policy v1',
+                            prompt + 'PROOF-PRIVATE']:
+                self.assertEqual(model.decide({'tools': TOOLS, 'messages': [user(invalid)]}, rules)[0], 'text')
+
     def test_model_set_fixture_rules_are_valid_and_edit_the_marker_the_prompt_names(self):
         import yaml
         data = yaml.safe_load((RUNNER_DIR.parent / 'task' / 'model-set.cases.yaml').read_text())
@@ -579,11 +595,11 @@ class RuleProblemsTest(unittest.TestCase):
         self.assertEqual(step.rule_problems(found[0]), [])
         self.assertEqual([rule['id'] for rule in found[0]], ['review', 'edit'])
         for mark in 'ABCD':
-            body = {'tools': TOOLS, 'messages': [user(relayed(f'PROOF-EDIT-{mark}: add a marker.', 'thread-9'))]}
+            body = {'tools': TOOLS, 'messages': [user(relayed(f'PROOF-EDIT-{mark}: add a marker.', FIRST))]}
             kind, tool, call = model.decide(body, found[0])
             self.assertEqual((kind, tool, call['rule']), ('tool', 'Bash', 'edit'))
             self.assertIn(f'orbit-proof-marker-{mark}', call['command'])
-            self.assertIn('run:thread-9:1', call['command'])
+            self.assertIn(FIRST, call['command'])
         # A value outside A to D names no scripted call.
         body = {'tools': TOOLS, 'messages': [user(relayed('PROOF-EDIT-Z: no rule.'))]}
         self.assertEqual(model.decide(body, found[0])[0], 'text')
