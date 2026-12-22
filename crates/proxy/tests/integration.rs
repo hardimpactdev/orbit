@@ -124,6 +124,7 @@ impl Dialer for ForbidDirectDialer {
 }
 
 struct RunningProxy {
+    publisher: Mutex<Option<std::fs::File>>,
     dir: tempfile::TempDir,
     addr: SocketAddr,
     policies: PolicyMap,
@@ -175,6 +176,7 @@ async fn start_proxy_with_limit(
         .await;
     });
     RunningProxy {
+        publisher: Mutex::default(),
         dir,
         addr,
         policies,
@@ -742,6 +744,11 @@ impl RunningProxy {
             serde_json::to_vec(&list).expect("serialize owners"),
         )
         .expect("publish owners");
+        let mut publisher = self.publisher.lock().expect("publisher");
+        publisher.take();
+        let marker = std::fs::File::open(self.dir.path().join("owners.revision")).expect("marker");
+        marker.try_lock().expect("hold revision");
+        *publisher = Some(marker);
     }
 
     fn restrict(&self) {
@@ -778,6 +785,24 @@ async fn proxy_identity_resolves_an_instance() {
     assert_eq!(
         resolve(proxy.dir.path(), Ipv4Addr::LOCALHOST.into()).await,
         Identity::Instance(7)
+    );
+}
+
+#[tokio::test]
+async fn proxy_identity_publisher_exit_invalidates_matching_files() {
+    use orbit_proxy::identity::{Identity, resolve};
+    let proxy = identity_proxy().await;
+    proxy.restrict();
+    proxy.publish(1, Some(8));
+    assert_eq!(proxy.get().await.0, StatusCode::OK);
+    proxy.publisher.lock().expect("publisher").take();
+    assert_eq!(
+        resolve(proxy.dir.path(), Ipv4Addr::LOCALHOST.into()).await,
+        Identity::Unavailable
+    );
+    assert_eq!(
+        proxy.get().await,
+        (StatusCode::FORBIDDEN, "egress.identity_unavailable".into())
     );
 }
 

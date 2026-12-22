@@ -2,6 +2,8 @@
 
 use std::{
     collections::HashMap,
+    fs::{File, TryLockError},
+    io::Read as _,
     net::{IpAddr, Ipv4Addr},
     path::Path,
 };
@@ -35,22 +37,34 @@ pub async fn resolve(directory: &Path, peer: IpAddr) -> Identity {
     let IpAddr::V4(address) = peer else {
         return Identity::Unknown;
     };
-    let Ok(data) = tokio::fs::read(directory.join("owners.json")).await else {
-        return Identity::Unavailable;
-    };
-    let Ok(list) = serde_json::from_slice::<OwnerList>(&data) else {
-        return Identity::Unavailable;
-    };
-    let Ok(revision) = tokio::fs::read_to_string(directory.join("owners.revision")).await else {
-        return Identity::Unavailable;
-    };
-    if list.revision == 0 || revision.parse() != Ok(list.revision) {
-        return Identity::Unavailable;
+    let directory = directory.to_owned();
+    tokio::task::spawn_blocking(move || lookup(&directory, address))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(Identity::Unavailable)
+}
+
+fn lookup(directory: &Path, address: Ipv4Addr) -> Option<Identity> {
+    let list: OwnerList =
+        serde_json::from_slice(&std::fs::read(directory.join("owners.json")).ok()?).ok()?;
+    let mut marker = File::open(directory.join("owners.revision")).ok()?;
+    let mut revision = String::new();
+    marker.read_to_string(&mut revision).ok()?;
+    // Only the subscriber holds an exclusive lock, and only on the exact
+    // revision it published. Concurrent readers never block one another.
+    if list.revision == 0
+        || revision.parse() != Ok(list.revision)
+        || !matches!(marker.try_lock_shared(), Err(TryLockError::WouldBlock))
+    {
+        return None;
     }
-    list.owners
-        .get(&address)
-        .copied()
-        .map_or(Identity::Unknown, Identity::Instance)
+    Some(
+        list.owners
+            .get(&address)
+            .copied()
+            .map_or(Identity::Unknown, Identity::Instance),
+    )
 }
 
 impl OwnerList {

@@ -43,7 +43,7 @@ Any other path is refused at the door. The caller's credential is only accepted 
 
 On Linux the root agent publishes bridge addresses and Instance IDs in `/run/orbit-proxy/owners.json` on create, destroy, start, stop and converge. The file contains no credentials. The proxy user can read it but cannot change it.
 
-Both doors check each request against the current revision. A reused address takes the new Instance's policy. An address claimed by multiple containers has no known owner.
+Both doors check each request against the current revision. The agent holds a lock on that revision while subscribed to Incus. If the agent exits or loses the subscription, the list becomes unavailable until the agent reconnects and reads fresh inventory. The agent retries failed reads and checks again when a running Instance is waiting for DHCP. A reused address takes the new Instance's policy. An address claimed by multiple containers has no known owner.
 
 - The Orbit-services door requires a known owner and a matching credential.
 - If any Instance on the node has a restricted policy, the internet door returns `403 egress.identity_unavailable` for an unknown owner or a missing, unreadable or stale list. With no restrictions it still allows public IPv4 destinations.

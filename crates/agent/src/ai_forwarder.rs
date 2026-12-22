@@ -179,6 +179,8 @@ mod tests {
             r#"{"revision":1,"owners":{"127.0.0.1":2}}"#,
         )
         .unwrap();
+        let marker = std::fs::File::open(dir.path().join("owners.revision")).unwrap();
+        marker.try_lock().unwrap();
         // Peer binding must reject the request before any credential RPC.
         let client = async_nats::ConnectOptions::new()
             .retry_on_initial_connect()
@@ -196,11 +198,20 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(forwarder.serve(listener, |_| true));
-        let mut guest = tokio::net::TcpStream::connect(address).await.unwrap();
-        guest.write_all(b"GET /api/v1/annotations HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer instance-1.credential\r\nConnection: close\r\n\r\n").await.unwrap();
-        let mut response = String::new();
-        guest.read_to_string(&mut response).await.unwrap();
+        let request = || async {
+            let mut guest = tokio::net::TcpStream::connect(address).await.unwrap();
+            guest.write_all(b"GET /api/v1/annotations HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer instance-1.credential\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut response = String::new();
+            guest.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        let response = request().await;
         assert!(response.starts_with("HTTP/1.1 403"), "{response}");
         assert!(response.contains("model_key_mismatch"), "{response}");
+
+        drop(marker);
+        let response = request().await;
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(response.contains("model_peer_unavailable"), "{response}");
     }
 }
