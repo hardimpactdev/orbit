@@ -1836,15 +1836,84 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertEqual({s.deferred for s in steps if s.deferred} - {check.DEFERRED_REASON}, set())
         return kept, deferred
 
-    def cli_steps(self, *paths):
+    def cli_steps(self, *paths, task_check=True):
         # Exercise both entry points without starting any product builds.
+        flags = ["--task-check"] if task_check else []
         with patch.object(check, "print_plan") as show, patch.object(check, "run_steps", return_value=0) as run:
-            self.cli("plan", "--task-check", "--paths", *paths)
-            self.cli("run", "--task-check", "--strict", "--paths", *paths)
+            self.cli("plan", *flags, "--paths", *paths)
+            self.cli("run", *flags, "--strict", "--paths", *paths)
         steps, info = show.call_args.args
         self.assertEqual(run.call_args.args[0], steps)
-        self.assertEqual(info["deferred"], [f"[{s.group}] {s.label}" for s in steps if s.deferred])
+        if task_check:
+            self.assertEqual(info["deferred"], [f"[{s.group}] {s.label}" for s in steps if s.deferred])
         return steps, info
+
+    def test_only_direct_orbit_crates_run_tests_but_clippy_checks_all_dependents(self):
+        projects = "crates/gateway-projects/src/github/actions/mod.rs"
+        proto = "crates/proto/src/lib.rs"
+        for paths, direct, live in (
+            ([projects], ["orbit-gateway-projects"], True),
+            (["crates/agent/src/lib.rs"], ["orbit-agent"], True),
+            ([proto], ["orbit-proto"], False),
+            ([proto, projects], ["orbit-gateway-projects", "orbit-proto"], True),
+        ):
+            with self.subTest(paths=paths):
+                steps, info = self.cli_steps(*paths)
+                full, original = check.plan(paths)
+                packages = original["orbit_packages"]
+                self.assertIn("orbit-gateway", packages)
+                if direct == ["orbit-agent"]:
+                    self.assertEqual(packages, ["orbit-agent", "orbit-gateway"])
+                self.assertEqual(info["orbit_packages"], packages)
+                self.assertEqual(info["orbit_test_packages"], direct)
+                # Only the two test commands may change in the original sequence.
+                orbit = {s.label: s for s in full if s.group == "orbit"}
+                argv = ["dev/cargo.sh", "test", "--locked", *(a for n in direct for a in ("-p", n))]
+                orbit["test"].argv = argv
+                if live:
+                    orbit["live NATS tests"].argv = [*argv, "live_nats_", "--", "--ignored", "--test-threads=4"]
+                else:
+                    orbit["live NATS tests"].deferred = check.DEFERRED_REASON
+                self.assertEqual(steps[:-1], full)
+                omitted = [n for n in packages if n not in direct]
+                self.assertEqual(steps[-1], check.Step(
+                    "orbit", "reverse-dependent tests", ".",
+                    ["dev/cargo.sh", "test", "--locked", *(a for n in omitted for a in ("-p", n))],
+                    {"CARGO_INCREMENTAL": "0"}, deferred=check.DEFERRED_REASON))
+
+    def test_orbit_direct_tests_include_non_member_inputs_and_exclude_inert_sources(self):
+        proto = "crates/proto/src/lib.rs"
+        for path, extra in (
+            ("node/setup.sh", ["orbit-agent"]),
+            ("node/README.md", []),
+            ("docs/openapi.json", ["orbit-gateway"]),
+            ("dev/fanout/orbit-runtime-refresh", ["orbit-agent", "orbit-slice6-proof"]),
+            ("contracts/gateway-operations/PROVENANCE.md", []),
+            ("crates/core-yaml/src/bin/nightly/main.rs", []),
+        ):
+            with self.subTest(path=path):
+                _, info = self.cli_steps(proto, path)
+                self.assertEqual(info["orbit_test_packages"], sorted(["orbit-proto", *extra]))
+
+    def test_leaf_and_workspace_wide_orbit_tests_keep_the_original_commands(self):
+        proto = "crates/proto/src/lib.rs"
+        for paths in (["crates/gateway/src/app.rs"], ["Cargo.lock", proto], ["clippy.toml", proto],
+                      ["rust-toolchain.toml", proto], ["unknown-root/file", proto]):
+            with self.subTest(paths=paths):
+                steps, info = self.cli_steps(*paths)
+                full, original = check.plan(paths)
+                self.assertEqual(steps, check.task_check_profile(full))
+                self.assertEqual(info["orbit_packages"], original["orbit_packages"])
+                self.assertNotIn("orbit_test_packages", info)
+
+    def test_plain_and_mac_profiles_keep_reverse_dependent_tests(self):
+        agent = "crates/agent/src/lib.rs"
+        self.assertEqual(self.cli_steps(agent, task_check=False), check.plan([agent]))
+        with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
+            steps, info = self.cli_steps(agent)
+            full, _ = check.plan([agent])
+            self.assertEqual(steps, check.task_check_profile(full))
+            self.assertNotIn("orbit_test_packages", info)
 
     def test_trusted_only_keeps_tooling_and_defers_every_full_only_step(self):
         for path in ("tools/ci-plan/surfaces.py", "monorepo/check.py"):
@@ -1889,11 +1958,23 @@ class TaskCheckProfile(unittest.TestCase):
     def test_mixed_selector_and_agent_keep_exact_direct_commands_and_inventory(self):
         agent = "crates/agent/src/lib.rs"
         steps, info = self.cli_steps("tools/ci-plan/plan.py", agent)
-        direct, scoped = check.plan([agent])
-        self.assertEqual([s for s in steps if not s.deferred and s.group != "tooling"], direct)
+        direct, scoped = self.cli_steps(agent)
+        self.assertEqual([s for s in steps if not s.deferred and s.group != "tooling"],
+                         [s for s in direct if not s.deferred])
         self.assertEqual(info["orbit_packages"], scoped["orbit_packages"])
         self.assertIn("orbit-agent", info["orbit_packages"])
         self.assertEqual(sum(s.group == "gateway-inventory" and not s.deferred for s in steps), 4)
+
+    def test_mixed_selector_and_projects_keep_tooling_and_narrow_orbit_tests(self):
+        projects = "crates/gateway-projects/src/github/actions/mod.rs"
+        steps, info = self.cli_steps("tools/ci-plan/plan.py", projects)
+        direct, scoped = self.cli_steps(projects)
+        self.assertEqual(info["orbit_packages"], scoped["orbit_packages"])
+        self.assertEqual(info["orbit_test_packages"], ["orbit-gateway-projects"])
+        self.assertEqual([s for s in steps if s.group == "orbit" and not s.deferred],
+                         [s for s in direct if s.group == "orbit" and not s.deferred])
+        self.assertEqual(steps[-1], direct[-1])
+        self.assertTrue(any(s.group == "tooling" and not s.deferred for s in steps))
 
     def test_inventory_input_is_kept_even_when_the_path_is_trusted(self):
         with patch.object(surfaces, "gateway_inventory_input", return_value=True):

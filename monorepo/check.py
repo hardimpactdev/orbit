@@ -68,6 +68,7 @@ import plan as ci_plan  # noqa: E402
 import surfaces  # noqa: E402
 
 REMOTE_CONTROL = surfaces.REMOTE_CONTROL.rstrip("/")
+LIVE_NATS_ARGS = ("live_nats_", "--", "--ignored", "--test-threads=4")
 WORKSPACE_DIRS = [ws.dir for ws in surfaces.CONN_WORKSPACES] + [".", REMOTE_CONTROL]
 # Lockfiles that must not change during a check run (the fixture lockfile included).
 LOCKFILES = [f"{d}/Cargo.lock".removeprefix("./") for d in WORKSPACE_DIRS] + [
@@ -236,7 +237,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             live_packages = dict.fromkeys([*orbit.packages, *nats])
             live_args = [arg for package in live_packages for arg in ("-p", package)]
             steps.append(Step("orbit", "live NATS tests", ".",
-                              [*orbit_cargo(), "test", "--locked", *live_args, "live_nats_", "--", "--ignored", "--test-threads=4"],
+                              [*orbit_cargo(), "test", "--locked", *live_args, *LIVE_NATS_ARGS],
                               needs="" if os.environ.get("ORBIT_TEST_NATS_SERVER") else "nats-server (ORBIT_TEST_NATS_SERVER)",
                               kind="live"))
         if "orbit-agent" in orbit.packages:
@@ -696,9 +697,65 @@ def full_trusted(path: str) -> bool:
             and any(path == p or (p.endswith("/") and path.startswith(p)) for p in surfaces.FULL_TRUSTED_PREFIXES))
 
 
+def direct_orbit_packages(workspace: ci_plan.Workspace, paths: set[str], packages: list[str]) -> list[str]:
+    """Mirror ci_plan.plan's test inputs before normal and dev reverse dependencies are added."""
+    if paths & (ci_plan.CONFIG | ci_plan.TEST_CONFIG | {"Cargo.toml", "Cargo.lock"}) or any(
+        p.startswith("tools/ci-plan/") and not Path(p).name.startswith("test_") for p in paths
+    ):
+        return packages
+
+    sources, _, _ = workspace.includes(paths)
+    changed = {p for p in paths if not p.startswith(ci_plan.NIGHTLY_SOURCES)
+               and not any(surfaces.match(p, pattern) for pattern in surfaces.CONTRACTS_INERT)}
+    for name, folder in workspace.paths.items():
+        if any(p.startswith(folder + "/") for p in changed):
+            sources.add(name)
+    if "docs/openapi.json" in changed:
+        sources.add(ci_plan.RELEASE_PACKAGES["orbit-gateway"])
+    if any(p.startswith(ci_plan.NODE_FILES) and not p.endswith(".md") for p in changed):
+        sources.add(ci_plan.RELEASE_PACKAGES["orbit-agent"])
+    if any(p.startswith("dev/fanout/") for p in changed):
+        sources.add(ci_plan.PROOF)
+    else:
+        sources.discard(ci_plan.PROOF)
+    return sorted(sources.intersection(packages)) or packages
+
+
+def narrow_orbit_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> list[Step]:
+    """Keep clippy on the full closure. Hosted CI tests the reverse dependents in parallel."""
+    packages = info.get("orbit_packages", [])
+    if len(packages) < 2:
+        return steps
+    sel = surfaces.select(set(paths), ROOT, graphs if graphs is not None else _root_graphs)
+    direct = direct_orbit_packages(workspace if workspace is not None else _root_workspace(), sel.orbit_paths, packages)
+    omitted = sorted(set(packages) - set(direct))
+    if not omitted:
+        return steps
+
+    info["orbit_test_packages"] = direct
+    argv = [*orbit_cargo(), "test", "--locked", *(a for n in direct for a in ("-p", n))]
+    for step in steps:
+        if step.group != "orbit" or step.deferred:
+            continue
+        if step.label == "test":
+            step.argv = argv
+        elif step.label == "live NATS tests":
+            if ci_plan.NATS_PACKAGES.isdisjoint(direct):
+                step.deferred = DEFERRED_REASON
+            else:
+                # Use the same feature unification as the ordinary tests.
+                step.argv = [*argv, *LIVE_NATS_ARGS]
+    steps.append(Step("orbit", "reverse-dependent tests", ".",
+                      [*orbit_cargo(), "test", "--locked", *(a for n in omitted for a in ("-p", n))],
+                      {"CARGO_INCREMENTAL": "0"}, deferred=DEFERRED_REASON))
+    return steps
+
+
 def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> list[Step]:
-    """Keep the direct plan's commands and package scopes. Defer the extra checks CI runs for a selector edit."""
-    if not info.get("full") or len(paths) > surfaces.LARGE_DIFF:
+    """Scope trusted selector edits before narrowing Orbit tests to directly affected crates."""
+    if not info.get("full"):
+        return narrow_orbit_tests(paths, steps, info, graphs=graphs, workspace=workspace)
+    if len(paths) > surfaces.LARGE_DIFF:
         return steps
     trusted = {p for p in paths if full_trusted(p)}
     # surfaces also lists trusted monorepo/ files as unknown top-level paths. Allow only that
@@ -738,7 +795,7 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
         else:
             s.deferred = DEFERRED_REASON
             deferred.append(s)
-    return kept + deferred
+    return narrow_orbit_tests(direct_paths, kept + deferred, info, graphs=graphs, workspace=workspace)
 
 
 def task_check_profile(steps: list[Step]) -> list[Step]:
