@@ -242,9 +242,10 @@ class SelectorTests(unittest.TestCase):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertTrue(result.contracts and result.gateway_api and result.typescript)
-                # The definitions' sources and tests are the gate name check's (light inventory) too.
-                light = path.startswith("contracts/gateway-operations/")
-                self.assertEqual(result.jobs(), {"conn-checks"} | ({"tooling"} if light else set()))
+                expected = {"conn-checks"}
+                if path.startswith("contracts/gateway-operations/"):
+                    expected.update({"tooling", "remote-control"})
+                self.assertEqual(result.jobs(), expected)
                 self.assertFalse(result.full or result.server_release)
         for path in ("contracts/gateway-openapi/PROVENANCE.md", "contracts/gateway-operations/PROVENANCE.md",
                      "contracts/target-notices/PROVENANCE.md", "contracts/README.md"):
@@ -285,7 +286,7 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(result.gpui or result.core or result.server or result.server_packages
                                  or result.server_release or result.ios or result.ios_rust)
                 jobs = result.jobs()
-                self.assertEqual(jobs, {"conn-checks", "tooling"})
+                self.assertEqual(jobs, {"conn-checks", "tooling", "remote-control"})
                 for heavy in ("conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci"):
                     self.assertNotIn(heavy, jobs)
                 conn = result.conn_jobs()
@@ -530,7 +531,10 @@ class SelectorTests(unittest.TestCase):
                 result = self.select(*paths)
                 self.assertEqual(result.core, set())
                 self.assertFalse(result.gpui or result.gpui_scripts or result.ios or result.server)
-                self.assertEqual(result.jobs(), {"tooling"})
+                expected = {"tooling"}
+                if any(path.startswith("crates/proto/") for path in paths):
+                    expected.add("remote-control")
+                self.assertEqual(result.jobs(), expected)
                 self.assertTrue(result.gateway_inventory)
                 self.assertEqual(result.orbit_paths, set(paths))
         self.assertEqual(self.loads, 0)
@@ -648,6 +652,19 @@ class SelectorTests(unittest.TestCase):
         result = everything(self.root, "import")
         self.assertTrue(result.server)
         self.assertFalse(result.conn_jobs()["conn_release_tools"])
+
+    def test_remote_control_and_its_path_dependencies(self):
+        for path in ("src/main.rs", "README.md", "macos/Package.swift"):
+            with self.subTest(path):
+                result = self.select("apps/remote-control/" + path)
+                self.assertEqual(result.jobs(), {"remote-control"})
+                self.assertEqual(result.conn_jobs(), surfaces.Selection().conn_jobs())
+        for folder in ("crates/proto", "crates/core-yaml", "contracts/gateway-operations", "contracts/hub-operations"):
+            with self.subTest(folder):
+                self.assertIn("remote-control", self.select(folder + "/src/lib.rs").jobs())
+                if folder.startswith("contracts/"):
+                    self.assertEqual(self.select(folder + "/PROVENANCE.md").jobs(), set())
+        self.assertNotIn("remote-control", self.select("conn/crates/conn-orbit/src/lib.rs").jobs())
 
     def test_orbit_macos_app_and_static_php_select_their_checks(self):
         result = self.select("apps/macos/Sources/OrbitCore/Models.swift")

@@ -1075,6 +1075,28 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'macos-ipc') && needs.plan.outputs.proved != 'true'
     uses: ./.github/workflows/macos-ipc.yml
 
+  remote-control:
+    name: Remote Control
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'remote-control') && needs.plan.outputs.proved != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps/remote-control
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: needs.plan.outputs.clean != 'true'
+        with:
+          workspaces: apps/remote-control
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --tests -- -D warnings
+      - run: cargo test --locked
+
   docs:
     name: Docs
     needs: plan
@@ -1279,7 +1301,7 @@ jobs:
   verdict:
     name: Checks verdict
     if: always()
-    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux]
+    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     outputs:
@@ -1865,7 +1887,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
+    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
