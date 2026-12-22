@@ -114,6 +114,11 @@ impl DraftBook {
         }
     }
 
+    /// Every parked draft's id.
+    pub(crate) fn parked_ids(&self) -> Vec<String> {
+        self.parked.keys().cloned().collect()
+    }
+
     pub(crate) fn get(&self, draft_id: &str) -> Option<&DraftThreadState> {
         self.parked.get(draft_id)
     }

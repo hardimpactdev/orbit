@@ -702,3 +702,586 @@ fn the_final_agent_gate_drains_admitted_calls_and_gives_up_past_its_deadline(
     assert_eq!(ui_state(cx, &app).0, HandoverUiState::Failed);
     drop(busy);
 }
+
+// ---- Pre-warm -------------------------------------------------------------------------------
+
+mod prewarm {
+    use std::path::Path;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::drafts::{DraftBook, DraftContent, DraftThreadState};
+    use crate::handover::cutover::{self, OutcomeKind};
+    use crate::handover::prewarm::{Planner, RetireReason};
+    use crate::update_check::{AvailableUpdate, RunningBundle};
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+    /// The window may hand over and launches succeed (or not), for this test's thread.
+    struct Spot;
+
+    impl Spot {
+        fn on(launches: bool) -> Self {
+            super::super::handover_flow::PREWARM_SPOT_FOR_TEST.set(true);
+            super::super::handover_flow::PREWARM_LAUNCH_SUCCEEDS.set(launches);
+            Self
+        }
+    }
+
+    impl Drop for Spot {
+        fn drop(&mut self) {
+            super::super::handover_flow::PREWARM_SPOT_FOR_TEST.set(false);
+            super::super::handover_flow::PREWARM_LAUNCH_SUCCEEDS.set(true);
+        }
+    }
+
+    fn update(commit: &str) -> AvailableUpdate {
+        AvailableUpdate {
+            install_path: PathBuf::from("/nonexistent/Commander.app"),
+            new_commit: commit.to_owned(),
+            new_short_version: None,
+            new_bundle_version: None,
+        }
+    }
+
+    fn set_update(cx: &mut TestAppContext, app: &Entity<ConnApp>, commit: Option<&str>) {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_available_update_for_test(commit.map(update), cx)
+            })
+        });
+    }
+
+    fn reconcile(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        app: &Entity<ConnApp>,
+        eligible: bool,
+        now: Instant,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.reconcile_prewarm_at(eligible, now, window, cx)
+            });
+        })
+        .expect("window");
+    }
+
+    /// The warm guest's commit and channel.
+    fn warm(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<(String, PathBuf)> {
+        cx.read(|cx| {
+            app.read(cx)
+                .handover
+                .prewarm
+                .as_ref()
+                .map(|warm| (warm.commit.clone(), warm.dir.clone()))
+        })
+    }
+
+    fn retired(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Vec<RetireReason> {
+        cx.read(|cx| app.read(cx).handover.retired.clone())
+    }
+
+    fn launches(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> usize {
+        cx.read(|cx| app.read(cx).handover.prewarm_launches)
+    }
+
+    /// A commit-stamped bundle running `commit`, and its `Info.plist`.
+    fn bundle(root: &Path, commit: &str) -> (RunningBundle, PathBuf) {
+        let app_dir = root.join("Commander.app");
+        let macos = app_dir.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).expect("bundle");
+        let exe = macos.join("conn-app");
+        std::fs::write(&exe, b"stub").expect("exe");
+        let plist = app_dir.join("Contents").join("Info.plist");
+        install(&plist, commit);
+        (
+            RunningBundle::detect_from_exe_path(&exe).expect("running bundle"),
+            plist,
+        )
+    }
+
+    fn install(plist: &Path, commit: &str) {
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
+  <key>OrbitSourceCommit</key><string>{commit}</string>
+</dict></plist>"#
+        );
+        std::fs::write(plist, xml).expect("plist");
+    }
+
+    #[gpui_kit::test]
+    fn only_an_exclusive_app_prewarms_and_a_guest_never_launches_another(cx: &mut TestAppContext) {
+        let _spot = Spot::on(true);
+        let state = TestHandover::prewarmed();
+        let (window, app) = mount(cx, None);
+        set_update(cx, &app, Some(B));
+        reconcile(cx, window, &app, true, Instant::now());
+        click(cx, window, &app);
+        assert_eq!(
+            launches(cx, &app),
+            0,
+            "a pre-warmed guest pre-warms nothing"
+        );
+        assert_eq!(warm(cx, &app), None);
+        assert_eq!(
+            ui_state(cx, &app).1,
+            0,
+            "a guest's update click launches no nested guest"
+        );
+        drop(state);
+
+        let _state = TestHandover::outgoing();
+        let (window, app) = mount(cx, None);
+        set_update(cx, &app, Some(B));
+        reconcile(cx, window, &app, false, Instant::now());
+        assert_eq!(launches(cx, &app), 0, "an ineligible window waits");
+        reconcile(cx, window, &app, true, Instant::now());
+        reconcile(cx, window, &app, true, Instant::now());
+        assert_eq!(launches(cx, &app), 1, "at most one warm guest");
+        let (commit, dir) = warm(cx, &app).expect("warm");
+        assert_eq!(commit, B);
+        assert!(
+            handover::read_message::<cutover::Offer>(&dir, cutover::OFFER).is_some(),
+            "the guest finds which host and pages it may observe"
+        );
+        cx.update(|cx| app.update(cx, |app, _| app.retire_prewarm_on_quit()));
+        assert!(!dir.exists());
+    }
+
+    #[gpui_kit::test]
+    fn a_warm_guest_retires_on_a_newer_commit_rollback_expiry_ineligibility_and_quit(
+        cx: &mut TestAppContext,
+    ) {
+        let _spot = Spot::on(true);
+        let _state = TestHandover::outgoing();
+        let (window, app) = mount(cx, None);
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.handover.planner = Planner::new(Duration::from_secs(60))
+            })
+        });
+        let now = Instant::now();
+        set_update(cx, &app, Some(B));
+        reconcile(cx, window, &app, true, now);
+        let (_, first) = warm(cx, &app).expect("warm B");
+
+        // (a) A newer commit: B retires and C warms.
+        set_update(cx, &app, Some(C));
+        reconcile(cx, window, &app, true, now);
+        assert_eq!(retired(cx, &app), vec![RetireReason::NewerCommit]);
+        assert_eq!(warm(cx, &app).map(|(commit, _)| commit).as_deref(), Some(C));
+        assert!(!first.exists(), "no guest held it: its channel goes");
+
+        // (b) `check_for_update` is `None`: the bundle rolled back.
+        set_update(cx, &app, None);
+        reconcile(cx, window, &app, true, now);
+        assert_eq!(retired(cx, &app)[1], RetireReason::RolledBack);
+        assert_eq!(warm(cx, &app), None);
+
+        // (c) The injected TTL.
+        set_update(cx, &app, Some(C));
+        reconcile(cx, window, &app, true, now);
+        // `warmed_at` is the real start: a minute past it, whatever the test took so far.
+        let expired = now + Duration::from_secs(61);
+        reconcile(cx, window, &app, true, expired);
+        assert_eq!(retired(cx, &app)[2], RetireReason::Expired);
+
+        // (d) Full screen, in the Dock or hidden.
+        reconcile(cx, window, &app, true, expired);
+        assert!(warm(cx, &app).is_some(), "warmed again");
+        reconcile(cx, window, &app, false, expired);
+        assert_eq!(retired(cx, &app)[3], RetireReason::Ineligible);
+
+        // (e) Cmd+Q: the guest is told to quit (detached: hosts and tabs live on) and this app
+        // shuts down as before.
+        reconcile(cx, window, &app, true, expired);
+        let (_, dir) = warm(cx, &app).expect("warm");
+        let guest = handover::hold_lock(&dir, handover::INCOMING_LOCK).expect("guest lock");
+        cx.update(|cx| app.update(cx, |app, _| app.retire_prewarm_on_quit()));
+        assert_eq!(retired(cx, &app)[4], RetireReason::Shutdown);
+        assert_eq!(
+            cutover::read_outcome(&dir).map(|outcome| outcome.kind),
+            Some(OutcomeKind::Cancel)
+        );
+        assert!(
+            dir.exists(),
+            "the running guest leaves its channel to itself"
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).host_quit_mode),
+            crate::runtime_warmup::HostQuitMode::Shutdown
+        );
+        assert_eq!(
+            cx.read(|cx| app.read(cx).available_update.clone()),
+            Some(update(C)),
+            "retiring never hides the update button"
+        );
+        drop(guest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_prewarm_backs_off_without_touching_the_app(cx: &mut TestAppContext) {
+        let _spot = Spot::on(false);
+        let _state = TestHandover::outgoing();
+        let (window, app) = mount(cx, None);
+        set_update(cx, &app, Some(B));
+        reconcile(cx, window, &app, true, Instant::now());
+        cx.run_until_parked();
+        assert_eq!(retired(cx, &app), vec![RetireReason::Failed]);
+        assert_eq!(warm(cx, &app), None);
+        reconcile(cx, window, &app, true, Instant::now());
+        assert_eq!(launches(cx, &app), 1, "the next one backs off");
+        reconcile(cx, window, &app, true, Instant::now() + Planner::backoff(1));
+        assert_eq!(launches(cx, &app), 2, "and starts again after it");
+        assert_eq!(ui_state(cx, &app).0, HandoverUiState::Idle);
+        assert!(cx.read(|cx| app.read(cx).available_update.is_some()));
+        cx.update(|cx| app.update(cx, |app, _| app.retire_prewarm_on_quit()));
+    }
+
+    /// A warm guest in a channel of its own, holding its lock as a live guest does, with this
+    /// process's identity (which verifies).
+    fn live_warm(
+        cx: &mut TestAppContext,
+        app: &Entity<ConnApp>,
+        temp: &Path,
+        nonce: &str,
+        commit: &str,
+        ready: bool,
+    ) -> (PathBuf, std::fs::File) {
+        let dir = handover::channel_dir(temp, 5, nonce);
+        handover::create_channel(&dir).expect("channel");
+        let lock = handover::hold_lock(&dir, handover::INCOMING_LOCK).expect("guest lock");
+        let own = cutover::own_identity();
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.set_prewarm_for_test(dir.clone(), commit, Some(own), ready)
+            })
+        });
+        (dir, lock)
+    }
+
+    fn consumed(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> usize {
+        cx.read(|cx| app.read(cx).handover.prewarm_consumed)
+    }
+
+    #[gpui_kit::test]
+    fn a_click_revalidates_the_disk_and_the_guest_before_consuming_it(cx: &mut TestAppContext) {
+        let _state = TestHandover::outgoing();
+        crate::app::session::RELAUNCH_SUCCEEDS.set(false);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (running, plist) = bundle(temp.path(), A);
+        let (window, app) = mount(cx, None);
+        cx.update(|cx| app.update(cx, |app, _| app.set_running_bundle_for_test(Some(running))));
+        // The 30 s poll saw B.
+        install(&plist, B);
+        set_update(cx, &app, Some(B));
+
+        // Within the poll's cache window C was installed: the warm B is stale.
+        let (dir, _guest) = live_warm(cx, &app, temp.path(), "c1", B, true);
+        install(&plist, C);
+        click(cx, window, &app);
+        assert_eq!(consumed(cx, &app), 0);
+        assert_eq!(retired(cx, &app), vec![RetireReason::NewerCommit]);
+        assert_eq!(
+            cutover::read_outcome(&dir).map(|outcome| outcome.kind),
+            Some(OutcomeKind::Cancel),
+            "the stale guest is told to quit"
+        );
+        assert_eq!(ui_state(cx, &app).1, 1, "a cold handover instead");
+
+        // The bundle rolled back to the running commit: nothing to hand over to.
+        let (_, _guest) = live_warm(cx, &app, temp.path(), "c2", B, true);
+        install(&plist, A);
+        click(cx, window, &app);
+        assert_eq!(consumed(cx, &app), 0);
+        assert_eq!(retired(cx, &app)[1], RetireReason::RolledBack);
+        assert_eq!(cx.read(|cx| app.read(cx).available_update.clone()), None);
+
+        // Not READY yet.
+        install(&plist, B);
+        set_update(cx, &app, Some(B));
+        let (_, _guest) = live_warm(cx, &app, temp.path(), "c3", B, false);
+        click(cx, window, &app);
+        assert_eq!(retired(cx, &app)[2], RetireReason::Stale);
+
+        // A guest that exited (its lock is free).
+        let (_, guest) = live_warm(cx, &app, temp.path(), "c4", B, true);
+        drop(guest);
+        click(cx, window, &app);
+        assert_eq!(retired(cx, &app)[3], RetireReason::Stale);
+        assert_eq!(consumed(cx, &app), 0);
+
+        // Still the installed update, READY and the process it was: the click uses it.
+        let (dir, _guest) = live_warm(cx, &app, temp.path(), "c5", B, true);
+        click(cx, window, &app);
+        assert_eq!(consumed(cx, &app), 1);
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.handover.state, HandoverUiState::Preparing);
+            assert_eq!(app.handover.channel.as_deref(), Some(dir.as_path()));
+            assert_eq!(app.handover.handover_nonce, 7, "the offer's nonce");
+            assert!(app.handover.prewarm.is_none());
+        });
+        // The GO itself runs off this test.
+        cx.update(|cx| app.update(cx, |app, _| app.handover.task = None));
+        crate::app::session::RELAUNCH_SUCCEEDS.set(true);
+    }
+
+    #[test]
+    fn the_cutover_logs_click_to_done_apart_from_go_to_done() {
+        let timings = super::super::handover_flow::done_timings(
+            true,
+            Duration::from_millis(91),
+            Some(Duration::from_millis(84)),
+        );
+        assert_eq!(
+            timings,
+            "prewarm_used=true click_to_done_ms=91 go_to_done_ms=84"
+        );
+        assert_eq!(
+            super::super::handover_flow::done_timings(false, Duration::from_millis(2400), None),
+            "prewarm_used=false click_to_done_ms=2400 go_to_done_ms=none"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_prewarmed_guest_defers_deep_links_and_is_promoted_by_go(cx: &mut TestAppContext) {
+        let _state = TestHandover::prewarmed();
+        let (window, app) = mount(cx, None);
+        let link = "conn://open?thread=thread-1".to_owned();
+        let handled =
+            cx.update(|cx| app.update(cx, |app, cx| app.open_deep_link(link.clone(), cx)));
+        assert!(!handled, "a pre-warmed guest never activates for a link");
+        assert!(!handover::promoted());
+
+        take_over(
+            cx,
+            window,
+            &app,
+            Some(Go {
+                active: false,
+                ..Go::default()
+            }),
+        );
+        assert!(handover::promoted(), "GO makes it a regular app");
+        let handled =
+            cx.update(|cx| app.update(cx, |app, cx| app.open_deep_link(link.clone(), cx)));
+        assert!(!handled, "the old process still runs: still deferred");
+        assert_eq!(
+            cx.read(|cx| app.read(cx).deferred_deep_links_for_test().len()),
+            2
+        );
+        outgoing_gone(cx, &app);
+        assert!(
+            cx.read(|cx| app.read(cx).deferred_deep_links_for_test().is_empty()),
+            "handled once it owns the app"
+        );
+        let handled = cx.update(|cx| app.update(cx, |app, cx| app.open_deep_link(link, cx)));
+        assert!(handled);
+    }
+
+    fn draft(id: &str, project: &str) -> DraftThreadState {
+        DraftThreadState {
+            draft_id: id.to_owned(),
+            environment_id: "env".to_owned(),
+            project_id: project.to_owned(),
+            created_at_ms: 1,
+            model_instance_id: None,
+            model_slug: None,
+            model_options: None,
+            runtime_mode: "full-access".to_owned(),
+            interaction_mode: "default".to_owned(),
+            use_worktree: false,
+            branch: None,
+            worktree_path: None,
+            start_from_origin: false,
+            launching: false,
+            launching_timeline: None,
+        }
+    }
+
+    fn content(text: &str) -> DraftContent {
+        DraftContent {
+            text: text.to_owned(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// What the composer holds: started threads' drafts and new-thread drafts, by id.
+    fn composer_drafts(
+        cx: &mut TestAppContext,
+        app: &Entity<ConnApp>,
+    ) -> (Vec<String>, Vec<String>) {
+        cx.read(|cx| {
+            let chat = app.read(cx).chat.read(cx);
+            let (mut threads, mut drafts) = (Vec::new(), Vec::new());
+            chat.visit_thread_drafts(cx, |id, _, _| threads.push(id.to_owned()));
+            chat.visit_drafts(cx, |id, _, _| drafts.push(id.to_owned()));
+            threads.sort();
+            drafts.sort();
+            (threads, drafts)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn go_applies_the_session_and_replaces_the_drafts_authoritatively(cx: &mut TestAppContext) {
+        let _state = TestHandover::prewarmed();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let drafts_path = temp.path().join("drafts.json");
+        // What the outgoing app wrote at GO: the new draft it shows and one started thread's
+        // draft; `draft-sent` was sent and `thread-stale`'s draft discarded since the pre-warm.
+        let mut book = DraftBook::default();
+        book.park(draft("draft-new", "project-new"));
+        book.map("env:project-new", "draft-new");
+        let contents =
+            std::collections::HashMap::from([("draft-new".to_owned(), content("ship it"))]);
+        let saved = book
+            .capture(
+                None,
+                &contents,
+                vec![("thread-keep".to_owned(), content("kept"))],
+            )
+            .to_json()
+            .expect("json");
+        std::fs::write(&drafts_path, saved).expect("drafts");
+
+        let (window, app) = mount(cx, Some(temp.path().join("session_state.json")));
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_drafts_path_for_test(drafts_path.clone());
+                // What the pre-warmed copy loaded minutes ago.
+                app.layout.sidebar_open = true;
+                app.layout.selected_project_id = Some("project-stale".to_owned());
+                app.drafts.park(draft("draft-sent", "project-old"));
+                app.chat.update(cx, |chat, cx| {
+                    chat.restore_draft("draft-sent", content("sent already"), cx);
+                    chat.restore_thread_draft("thread-stale", content("discarded"), cx);
+                });
+            });
+        });
+        let go = Go {
+            session: Some(SessionState {
+                sidebar_open: Some(false),
+                selected_project_id: Some("project-new".to_owned()),
+                ..SessionState::default()
+            }),
+            open_draft_id: Some("draft-new".to_owned()),
+            ..Go::default()
+        };
+        take_over(cx, window, &app, Some(go));
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(!app.layout.sidebar_open, "GO's sidebar");
+            assert_eq!(app.layout.selected_thread_id, None);
+            assert_eq!(
+                app.draft.as_ref().map(|draft| draft.draft_id.as_str()),
+                Some("draft-new"),
+                "it switched to the outgoing app's new-thread draft"
+            );
+            assert_eq!(
+                app.layout.selected_project_id.as_deref(),
+                Some("project-new")
+            );
+            assert!(
+                app.drafts.get("draft-sent").is_none(),
+                "a sent draft is gone"
+            );
+        });
+        let (threads, drafts) = composer_drafts(cx, &app);
+        assert_eq!(
+            threads,
+            vec!["thread-keep".to_owned()],
+            "no stale draft merged back"
+        );
+        assert!(!drafts.contains(&"draft-sent".to_owned()));
+        assert!(drafts.contains(&"draft-new".to_owned()));
+    }
+
+    /// A pre-warmed guest whose outgoing app died before GO, with `installed` on disk where
+    /// it runs `B` from, and a saved session the old process wrote. Returns the app, its
+    /// channel and the saved session.
+    fn crashed_outgoing(
+        cx: &mut TestAppContext,
+        temp: &Path,
+        installed: &str,
+    ) -> (Entity<ConnApp>, PathBuf, PathBuf, SessionState) {
+        let session_path = temp.join("session_state.json");
+        let on_disk = SessionState {
+            sidebar_open: Some(false),
+            selected_project_id: Some("project-disk".to_owned()),
+            ..SessionState::default()
+        };
+        std::fs::write(
+            &session_path,
+            serde_json::to_string(&on_disk).expect("json"),
+        )
+        .expect("session");
+        let (running, plist) = bundle(temp, B);
+        install(&plist, installed);
+        let (window, app) = mount(cx, Some(session_path.clone()));
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.set_running_bundle_for_test(Some(running));
+                app.layout.sidebar_open = true;
+                app.layout.selected_project_id = Some("project-stale".to_owned());
+            })
+        });
+        // Nothing holds the old process's lock.
+        let dir = handover::channel_dir(temp, 6, "d1");
+        handover::create_channel(&dir).expect("channel");
+        let left = cx
+            .update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| app.guest_left_alone(&dir, window, cx))
+            })
+            .expect("window");
+        assert!(left);
+        cx.run_until_parked();
+        (app, dir, session_path, on_disk)
+    }
+
+    /// The installed bundle rolled back (or was superseded) since the pre-warm: the guest
+    /// refuses to take over and quits, detached, having written nothing.
+    #[gpui_kit::test]
+    fn a_prewarmed_guest_refuses_a_crash_takeover_once_its_build_is_gone(cx: &mut TestAppContext) {
+        let _state = TestHandover::prewarmed();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (app, dir, session_path, on_disk) = crashed_outgoing(cx, temp.path(), A);
+        assert!(handover::waiting(), "it never took over");
+        assert!(!handover::promoted());
+        assert!(!cutover::outcome_exists(&dir));
+        assert_eq!(
+            cx.read(|cx| app.read(cx).host_quit_mode),
+            crate::runtime_warmup::HostQuitMode::Detach
+        );
+        assert_eq!(SessionState::load_from(&session_path), on_disk);
+    }
+
+    /// Its own build is still installed: it reloads what the old process wrote last, before
+    /// writing anything, and takes over.
+    #[gpui_kit::test]
+    fn a_prewarmed_guest_reloads_the_disk_state_before_a_crash_takeover(cx: &mut TestAppContext) {
+        let _state = TestHandover::prewarmed();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (app, dir, _, _) = crashed_outgoing(cx, temp.path(), B);
+        assert!(!handover::waiting(), "it took over");
+        assert!(handover::promoted());
+        assert_eq!(
+            cutover::read_outcome(&dir).map(|outcome| outcome.kind),
+            Some(OutcomeKind::CutoverComplete)
+        );
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(!app.layout.sidebar_open, "the disk's sidebar");
+            assert_eq!(
+                app.layout.selected_project_id.as_deref(),
+                Some("project-disk")
+            );
+        });
+    }
+}

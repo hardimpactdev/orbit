@@ -497,11 +497,11 @@ impl ConnApp {
 
     /// Periodically checks `<install_path>/Contents/Info.plist` off the UI thread when running
     /// from a commit-stamped macOS `.app` bundle.
-    pub(super) fn start_update_check_poll(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn start_update_check_poll(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
         let Some(running_bundle) = self.running_bundle.clone() else {
             return;
         };
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(UPDATE_CHECK_INTERVAL).await;
                 let probe_bundle = running_bundle.clone();
@@ -509,11 +509,14 @@ impl ConnApp {
                     .background_executor()
                     .spawn(async move { probe_bundle.check_for_update() })
                     .await;
-                let alive = this.update(cx, |app, cx| {
+                let alive = this.update_in(cx, |app, window, cx| {
                     if app.available_update != next_update {
                         app.available_update = next_update;
                         cx.notify();
                     }
+                    // A compatible update pre-warms in the background (an exclusive app only),
+                    // and a warm guest that no longer fits retires.
+                    app.reconcile_prewarm(window, cx);
                 });
                 if alive.is_err() {
                     break;

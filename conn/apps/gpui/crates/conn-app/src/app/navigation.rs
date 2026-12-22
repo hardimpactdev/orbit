@@ -122,16 +122,19 @@ impl ConnApp {
                 match ev {
                     Ev::Closed => break,
                     Ev::Url(url) => {
-                        let ok = entity.update(cx, |app, cx| {
-                            app.handle_deep_link(&url, cx);
-                        });
-                        if ok.is_err() {
-                            break;
+                        // A guest (a pre-warmed one above all) keeps the link for when it owns
+                        // the app and never activates its hidden window for it.
+                        let handled = entity.update(cx, |app, cx| app.open_deep_link(url, cx));
+                        match handled {
+                            Ok(true) => {
+                                let _ = window.update(cx, |_, window, cx| {
+                                    cx.activate(true);
+                                    window.activate_window();
+                                });
+                            }
+                            Ok(false) => {}
+                            Err(_) => break,
                         }
-                        let _ = window.update(cx, |_, window, cx| {
-                            cx.activate(true);
-                            window.activate_window();
-                        });
                     }
                     Ev::Control((request, reply_tx)) => {
                         let reply =
