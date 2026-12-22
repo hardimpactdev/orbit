@@ -146,8 +146,11 @@ pub struct RoleSettings {
     /// admits a task's VM, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_vms: Option<u8>,
-    /// Whether this Linux `app-dev` node is opted into running Orbit task Instances (`true` = eligible, `false` =
-    /// disabled, `None` = unset). The Gateway reads it when admitting Linux task Instances, so it takes effect without
+    /// Gateway-only Mac placement priority. Higher values fill first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_priority: Option<i32>,
+    /// Whether this macOS or Linux `app-dev` node is opted into running Orbit task Instances (`true` = eligible, `false` =
+    /// disabled, `None` = unset). The Gateway reads it when admitting task Instances, so it takes effect without
     /// `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_instances: Option<bool>,
@@ -291,6 +294,15 @@ impl RoleSettings {
                 format!("must be an integer from 1 to {MAX_CONCURRENT_VMS_LIMIT}"),
             ));
         }
+        if self
+            .task_priority
+            .is_some_and(|p| !(-1000..=1000).contains(&p))
+        {
+            return Err(err(
+                "task_priority",
+                "must be an integer from -1000 to 1000".into(),
+            ));
+        }
         if let Some(slots) = self.task_slots
             && !(1..=MAX_TASK_SLOTS).contains(&slots)
         {
@@ -399,9 +411,10 @@ impl RoleSettings {
     /// Canonical SHA-256 hex digest of these non-secret settings, for converge drift comparison.
     #[must_use]
     pub fn digest(&self) -> String {
-        // The Gateway alone reads `max_concurrent_vms`, `task_instances`, and `task_slots`:
+        // The Gateway alone reads `task_priority`, `max_concurrent_vms`, `task_instances`, and `task_slots`:
         // changing them is never converge drift.
         let held = Self {
+            task_priority: None,
             max_concurrent_vms: None,
             task_instances: None,
             task_slots: None,
@@ -434,6 +447,18 @@ mod tests {
         assert_eq!(s.validate(), Ok(()));
         assert!(!s.is_empty());
         assert_eq!(s.digest().len(), 64);
+    }
+
+    #[test]
+    fn priority_is_bounded_and_gateway_only() {
+        for priority in [-1001, -1000, 0, 1000, 1001] {
+            let settings = RoleSettings {
+                task_priority: Some(priority),
+                ..Default::default()
+            };
+            assert_eq!(settings.validate().is_ok(), priority.abs() <= 1000);
+            assert_eq!(settings.digest(), RoleSettings::default().digest());
+        }
     }
 
     #[test]

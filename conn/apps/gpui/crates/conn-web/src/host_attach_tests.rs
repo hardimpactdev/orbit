@@ -263,7 +263,13 @@ fn a_release_host_of_another_cdhash_with_a_matching_hello_is_kept() {
         let options = HostOptions::new(dir.clone(), root.path().join("profile"));
         let tried = RefCell::new(Vec::new());
         let connect = attach_only(&dir, &command, &tried);
-        match probe_with(&command, &options, None, &connect) {
+        match probe_with(
+            &command,
+            &options,
+            None,
+            Instant::now() + options.contention_budget,
+            &connect,
+        ) {
             Ok(Probe::Attached(session)) => {
                 assert!(session.is_attached());
                 assert_eq!(session.pid(), std::process::id());
@@ -298,7 +304,13 @@ fn a_release_host_with_another_hello_is_a_mismatch_to_replace() {
     let options = HostOptions::new(dir.clone(), root.path().join("profile"));
     let tried = RefCell::new(Vec::new());
     let connect = attach_only(&dir, &command, &tried);
-    match probe_with(&command, &options, None, &connect) {
+    match probe_with(
+        &command,
+        &options,
+        None,
+        Instant::now() + options.contention_budget,
+        &connect,
+    ) {
         Ok(Probe::Mismatch { pid, why }) => {
             assert_eq!(pid, i32::try_from(std::process::id()).expect("pid"));
             assert!(why.contains("HELLO"), "{why}");
@@ -328,7 +340,13 @@ fn a_release_imposter_is_refused_without_replaced_and_nobody_is_absent() {
         drop(conn);
         Err(rejected())
     };
-    let Err(err) = probe_with(&command, &options, None, &imposter) else {
+    let Err(err) = probe_with(
+        &command,
+        &options,
+        None,
+        Instant::now() + options.contention_budget,
+        &imposter,
+    ) else {
         panic!("an imposter must be refused");
     };
     assert!(matches!(err.error(), WebError::Integrity(_)), "{err}");
@@ -459,6 +477,77 @@ fn assert_no_frame(server: &std::os::unix::net::UnixListener) {
     let (mut stream, _) = wait(|| server.accept());
     stream.set_nonblocking(true).expect("nonblocking");
     assert_eq!(wait(|| stream.read(&mut [0])), 0, "no HELLO or Replaced");
+}
+
+#[cfg(not(conn_web_official_release))]
+#[test]
+fn a_departing_host_cannot_consume_a_new_budget_or_ignore_cancellation() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let command = HostCommand::development(std::env::current_exe().expect("exe"));
+    let mut options = HostOptions::new(root.path().join("ns"), root.path().join("profile"));
+    let pid = std::process::id();
+    let _profile = hold_profile(&options.profile_dir, pid);
+    let _server = IpcServer::bind(&options.socket_dir, PeerRequirement::SameUser).expect("bind");
+    options.departing = Some(super::super::DepartingHost {
+        pid,
+        start_time_us: None,
+    });
+
+    // Cancel after the probe's initial check, while it connects. The handshake
+    // must propagate cancellation instead of reporting the departing peer as busy.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    options.cancel = Some(Arc::clone(&cancelled));
+    let connect = |requirement: &PeerRequirement| {
+        let conn = ipc::connect(&options.socket_dir, requirement)?;
+        cancelled.store(true, Ordering::Release);
+        Ok(conn)
+    };
+    let deadline = Instant::now() + options.contention_budget;
+    let Err(err) = probe_with(&command, &options, None, deadline, &connect) else {
+        panic!("cancellation must end the probe");
+    };
+    assert!(err.to_string().contains("cancelled"), "{err}");
+
+    // Leave the socket listening but silent. No server thread has to reply within
+    // PROBE_POLL, and every unanswered HELLO must share the original budget.
+    options.cancel = None;
+    options.contention_budget = Duration::from_millis(200);
+    let began = Instant::now();
+    let err = connect_or_start(&command, &options, &mut |_| panic!("never running"))
+        .expect_err("no successor");
+    let elapsed = began.elapsed();
+    assert!(elapsed >= options.contention_budget);
+    assert!(elapsed < Duration::from_secs(2), "{err}");
+    assert!(err.to_string().contains("could not be reached"), "{err}");
+    assert!(err.to_string().contains("is exiting"), "{err}");
+}
+
+#[cfg(not(conn_web_official_release))]
+#[test]
+fn a_reused_pid_with_a_different_start_time_is_an_eligible_successor() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let command = HostCommand::development(std::env::current_exe().expect("exe"));
+    let mut options = HostOptions::new(root.path().join("ns"), root.path().join("profile"));
+    let pid = std::process::id();
+    let _profile = hold_profile(&options.profile_dir, pid);
+    let server = IpcServer::bind(&options.socket_dir, PeerRequirement::SameUser).expect("bind");
+    let host = serve_hello(server, command.hello.clone());
+    let now = ipc::process_incarnation(pid).expect("current incarnation");
+    options.departing = Some(super::super::DepartingHost {
+        pid,
+        start_time_us: Some(now.start_time_us - 1),
+    });
+    let session = connect_or_start(&command, &options, &mut |_| {}).expect("attach to successor");
+    assert!(session.is_attached());
+    assert_eq!(session.pid(), pid);
+    drop(session);
+    assert!(matches!(
+        host.join().expect("host"),
+        Ok(ipc::FirstFrame::Hello)
+    ));
 }
 
 #[cfg(not(conn_web_official_release))]

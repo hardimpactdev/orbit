@@ -1,0 +1,92 @@
+---
+title: "ai-router:model:pin"
+sidebarTitle: "ai-router:model:pin"
+openapi: "/openapi.json PATCH /api/v1/ai-router/models"
+description: "Hold a model family at a specific release or resume automatic promotion."
+---
+
+Use `PATCH /api/v1/ai-router/models` to change one family's selection. Run these commands from an [authenticated WireGuard peer with Gateway access](/api/overview#authentication). A peer with access only to a worker Node receives `403 node_access.required`.
+
+## Use the Gateway command
+
+Run `orbit-gateway ai-router-models` with the Gateway origin to inspect the catalog. The command calls GET or PATCH using the same WireGuard peer access as curl. Both interfaces apply changes immediately and return the updated catalog.
+
+```bash
+orbit-gateway ai-router-models "$GATEWAY"
+orbit-gateway ai-router-models "$GATEWAY" pin codex astra gpt-6.3-astra
+orbit-gateway ai-router-models "$GATEWAY" clear codex astra
+```
+
+## Pin a release
+
+First [list the models](/api/ai-router/model-list). Find a row in `catalog.models` with the desired `provider` and `family`. An earlier release such as Astra 6.3 is eligible while the provider still offers it.
+
+```bash
+curl -sS -X PATCH "$GATEWAY/api/v1/ai-router/models" \
+  --json '{"provider":"codex","family":"astra","model":"gpt-6.3-astra"}'
+```
+
+Send exactly these three fields.
+
+| Field | Value |
+| --- | --- |
+| `provider` | Provider key from the catalog. |
+| `family` | Family key within that provider, such as `astra`. |
+| `model` | Exact member ID to pin, or JSON `null` to clear. Omitting the field is invalid. |
+
+On success, the change persists across restarts and takes effect immediately. HTTP `200` returns the same `data` and `catalog` fields as GET. Check the matching row in `catalog.families` to see which release to launch.
+
+```json
+{"provider":"codex","family":"astra","label":"Astra","latest":"gpt-6.10-astra","effective":"gpt-6.3-astra","pin":"gpt-6.3-astra"}
+```
+
+## When a pinned release disappears
+
+If the provider stops offering Astra 6.3, GET still returns `200`. The family is unavailable even though Astra 6.10 is listed.
+
+```json
+{"provider":"codex","family":"astra","label":"Astra","latest":"gpt-6.10-astra","effective":null,"pin":"gpt-6.3-astra"}
+```
+
+Wait for the pinned ID to return, pin another available member, or clear the pin. Clients must respect `effective: null` and leave the family unavailable.
+
+## Clear a pin
+
+Send an explicit `null` even if the pinned ID has disappeared.
+
+```bash
+curl -sS -X PATCH "$GATEWAY/api/v1/ai-router/models" \
+  --json '{"provider":"codex","family":"astra","model":null}'
+```
+
+The family resumes [automatic promotion](/concepts/ai-router#model-families-and-automatic-promotion). Repeating an unchanged pin or clear keeps the same revision.
+
+```json
+{"provider":"codex","family":"astra","label":"Astra","latest":"gpt-6.10-astra","effective":"gpt-6.10-astra","pin":null}
+```
+
+## Error codes
+
+Refusals preserve the last good catalog and pins. For example, if the Gateway cannot identify the caller's WireGuard peer, it returns `403`.
+
+```json
+{"error":{"code":"peer.identity_unknown","message":"Active WireGuard peer identity required."}}
+```
+
+Trying to pin `gpt-image-1` to `codex/astra` returns `422` because that model has no family. Errors identify the problem without echoing submitted values.
+
+```json
+{"error":{"code":"validation.failed","message":"The request data is invalid.","details":{"model":["Choose an available model in this family."]}}}
+```
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden browser origin or missing Gateway access. |
+| `409` | `extension.disabled`, `ai_router.disabled` | The extension is off or AI Router has no setup. |
+| `409` | `extension.busy` | Another writer holds the lock. |
+| `422` | `validation.failed` | Invalid fields, unknown provider or family, or a model unavailable in that family. |
+| `503` | `ai_router.snapshot_unavailable` | AI Router could not read or save the snapshot. |
+
+## Flow
+
+<div className="flow-at" data-chart="ai-router/model-pin"></div>

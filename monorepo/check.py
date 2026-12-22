@@ -68,6 +68,7 @@ import plan as ci_plan  # noqa: E402
 import surfaces  # noqa: E402
 
 REMOTE_CONTROL = surfaces.REMOTE_CONTROL.rstrip("/")
+LIVE_NATS_ARGS = ("live_nats_", "--", "--ignored", "--test-threads=4")
 WORKSPACE_DIRS = [ws.dir for ws in surfaces.CONN_WORKSPACES] + [".", REMOTE_CONTROL]
 # Lockfiles that must not change during a check run (the fixture lockfile included).
 LOCKFILES = [f"{d}/Cargo.lock".removeprefix("./") for d in WORKSPACE_DIRS] + [
@@ -218,6 +219,13 @@ def cargo_group(group: str, cwd: str, packages: list[str] | None, linux: bool, c
     ]
 
 
+def release_tools_step() -> Step:
+    tests = sorted(p.name for p in (ROOT / "conn/apps/server/tools/release").glob("*.test.mjs"))
+    return Step("conn-server-release-tools", "release tools", "conn/apps/server",
+                ["node", "--test", *(f"tools/release/{t}" for t in tests)],
+                needs="" if tests else "release-tool tests in conn/apps/server/tools/release")
+
+
 def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], dict]:
     orbit, sel = selection(paths, graphs=graphs, workspace=workspace)
     steps: list[Step] = []
@@ -229,7 +237,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             live_packages = dict.fromkeys([*orbit.packages, *nats])
             live_args = [arg for package in live_packages for arg in ("-p", package)]
             steps.append(Step("orbit", "live NATS tests", ".",
-                              [*orbit_cargo(), "test", "--locked", *live_args, "live_nats_", "--", "--ignored", "--test-threads=4"],
+                              [*orbit_cargo(), "test", "--locked", *live_args, *LIVE_NATS_ARGS],
                               needs="" if os.environ.get("ORBIT_TEST_NATS_SERVER") else "nats-server (ORBIT_TEST_NATS_SERVER)",
                               kind="live"))
         if "orbit-agent" in orbit.packages:
@@ -284,10 +292,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
     if sel.release_tools and not sel.server:
         # Conn Server's release tools without the server checks (whose check.sh --group rust runs this
         # suite): CI's tooling step, the same files.
-        tests = sorted(p.name for p in (ROOT / "conn/apps/server/tools/release").glob("*.test.mjs"))
-        steps.append(Step("conn-server-release-tools", "release tools", "conn/apps/server",
-                          ["node", "--test", *(f"tools/release/{t}" for t in tests)],
-                          needs="" if tests else "release-tool tests in conn/apps/server/tools/release"))
+        steps.append(release_tools_step())
     if sel.server_release:
         # The production x86_64 Linux binary: Linux only by design; on Linux it needs musl-gcc.
         if IS_LINUX:
@@ -566,6 +571,9 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         return write_report(report, results)
     lock_before = {p: digest(p) for p in LOCKFILES}
     for s in steps:
+        # All failure paths record a result. Stop before the next step, keeping the lockfile guard and report.
+        if task_check and IS_LINUX and results and results[-1]["result"] == "failed":
+            break
         name = f"[{s.group}] {s.label}"
         base = {"group": s.group, "step": s.label}
         if s.deferred:
@@ -681,6 +689,114 @@ MAC_DEFERRED_REASON = "deferred to hosted Linux CI in macOS --task-check mode"
 
 def mac_task_check_step(s: Step) -> bool:
     return s.group in MAC_TASK_CHECK_GROUPS or (s.group, s.label) in MAC_TASK_CHECK_STEPS
+
+
+def full_trusted(path: str) -> bool:
+    # Match surfaces.select, including its test-only and prose exceptions.
+    return (path not in surfaces.TRUSTED_PROSE
+            and not (path.startswith(surfaces.TRUSTED_TEST_PREFIXES) and path.endswith(".py"))
+            and any(path == p or (p.endswith("/") and path.startswith(p)) for p in surfaces.FULL_TRUSTED_PREFIXES))
+
+
+def direct_orbit_packages(workspace: ci_plan.Workspace, paths: set[str], packages: list[str]) -> list[str]:
+    """Mirror ci_plan.plan's test inputs before normal and dev reverse dependencies are added."""
+    if paths & (ci_plan.CONFIG | ci_plan.TEST_CONFIG | {"Cargo.toml", "Cargo.lock"}) or any(
+        p.startswith("tools/ci-plan/") and not Path(p).name.startswith("test_") for p in paths
+    ):
+        return packages
+
+    sources, _, _ = workspace.includes(paths)
+    changed = {p for p in paths if not p.startswith(ci_plan.CORE_YAML_BINS)
+               and not any(surfaces.match(p, pattern) for pattern in surfaces.CONTRACTS_INERT)}
+    for name, folder in workspace.paths.items():
+        if any(p.startswith(folder + "/") for p in changed):
+            sources.add(name)
+    if "docs/openapi.json" in changed:
+        sources.add(ci_plan.RELEASE_PACKAGES["orbit-gateway"])
+    if any(p.startswith(ci_plan.NODE_FILES) and not p.endswith(".md") for p in changed):
+        sources.add(ci_plan.RELEASE_PACKAGES["orbit-agent"])
+    if any(p.startswith("dev/fanout/") for p in changed):
+        sources.add(ci_plan.PROOF)
+    else:
+        sources.discard(ci_plan.PROOF)
+    return sorted(sources.intersection(packages)) or packages
+
+
+def narrow_orbit_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> list[Step]:
+    """Keep clippy on the full closure. Hosted CI tests the reverse dependents in parallel."""
+    packages = info.get("orbit_packages", [])
+    if len(packages) < 2:
+        return steps
+    sel = surfaces.select(set(paths), ROOT, graphs if graphs is not None else _root_graphs)
+    direct = direct_orbit_packages(workspace if workspace is not None else _root_workspace(), sel.orbit_paths, packages)
+    omitted = sorted(set(packages) - set(direct))
+    if not omitted:
+        return steps
+
+    info["orbit_test_packages"] = direct
+    argv = [*orbit_cargo(), "test", "--locked", *(a for n in direct for a in ("-p", n))]
+    for step in steps:
+        if step.group != "orbit" or step.deferred:
+            continue
+        if step.label == "test":
+            step.argv = argv
+        elif step.label == "live NATS tests":
+            if ci_plan.NATS_PACKAGES.isdisjoint(direct):
+                step.deferred = DEFERRED_REASON
+            else:
+                # Use the same feature unification as the ordinary tests.
+                step.argv = [*argv, *LIVE_NATS_ARGS]
+    steps.append(Step("orbit", "reverse-dependent tests", ".",
+                      [*orbit_cargo(), "test", "--locked", *(a for n in omitted for a in ("-p", n))],
+                      {"CARGO_INCREMENTAL": "0"}, deferred=DEFERRED_REASON))
+    return steps
+
+
+def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> list[Step]:
+    """Scope trusted selector edits before narrowing Orbit tests to directly affected crates."""
+    if not info.get("full"):
+        return narrow_orbit_tests(paths, steps, info, graphs=graphs, workspace=workspace)
+    if len(paths) > surfaces.LARGE_DIFF:
+        return steps
+    trusted = {p for p in paths if full_trusted(p)}
+    # surfaces also lists trusted monorepo/ files as unknown top-level paths. Allow only that
+    # overlap, and require every full reason to be accounted for by those two rules.
+    unknown = set(info["conservative"])
+    if (not trusted or unknown - trusted or any(not p.startswith("monorepo/") for p in unknown)
+            or len(info["full"]) != len(trusted) + len(unknown)):
+        return steps
+
+    direct_paths = [p for p in paths if p not in trusted]
+    kept, direct = [], {}
+    if direct_paths:
+        kept, direct = plan(direct_paths, graphs=graphs, workspace=workspace)
+        if direct["full"] or direct["conservative"]:
+            return steps
+
+    # Keep the full CI reasons, but show the package scopes of the local commands.
+    for key in ("orbit_packages", "conn_core", "panels"):
+        info[key] = direct.get(key, [])
+
+    # The full plan folds the workflow tests into the server's Rust checks. The direct plan may omit both.
+    scoped = {(s.group, s.label) for s in kept}
+    if (any(p.startswith(surfaces.RELEASE_TOOL_WORKFLOWS) for p in paths)
+            and ("conn-server", "tools/check.sh --group rust") not in scoped
+            and ("conn-server-release-tools", "release tools") not in scoped):
+        kept.append(release_tools_step())
+    groups = {"tooling"}
+    if any(surfaces.gateway_inventory_input(p, ROOT) for p in paths):
+        groups.add("gateway-inventory")
+    # List the local checks first so the receipt cap doesn't hide them behind deferred steps.
+    deferred = []
+    for s in steps:
+        if (s.group, s.label) in scoped:
+            continue
+        if s.group in groups:
+            kept.append(s)
+        else:
+            s.deferred = DEFERRED_REASON
+            deferred.append(s)
+    return narrow_orbit_tests(direct_paths, kept + deferred, info, graphs=graphs, workspace=workspace)
 
 
 def task_check_profile(steps: list[Step]) -> list[Step]:
@@ -1007,22 +1123,25 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
         return early_failure(report, "range", f"cannot read the changed paths: {(error.stderr or '').strip() or error}")
     if getattr(args, "strict", False) and not paths:
         return early_failure(report, "range", "the range changes no path: nothing to check")
+    task_check = getattr(args, "task_check", False)
     try:
         steps, info = plan(paths)
+        if task_check:
+            if IS_LINUX:
+                steps = linux_task_check_steps(paths, steps, info)
+            steps = task_check_profile(steps)
+            info["deferred"] = [f"[{s.group}] {s.label}" for s in steps if s.deferred]
     except FileNotFoundError as error:
         return early_failure(report, "plan", f"cannot plan the checks: missing {error.filename}")
     except subprocess.CalledProcessError as error:
         return early_failure(report, "plan",
                              f"cannot plan the checks: {' '.join(map(str, error.cmd))} exited {error.returncode}")
-    if getattr(args, "task_check", False):
-        steps = task_check_profile(steps)
-        info["deferred"] = [f"[{s.group}] {s.label}" for s in steps if s.deferred]
     if args.cmd == "plan":
         print_plan(steps, info)
         return 0
     if args.group:
         steps = [s for s in steps if s.group in args.group]
-    return run_steps(steps, report, args.strict, getattr(args, "task_check", False))
+    return run_steps(steps, report, args.strict, task_check)
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -204,6 +204,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         orbit_proto::object::out_bucket(prefix, node)
     ));
     publish.push(subject::object_read(prefix, node));
+    publish.push(orbit_proto::egress::request(prefix, node));
     publish.push(orbit_ai_forwarder::snapshot_subject(prefix, node));
     publish.push(orbit_ai_forwarder::task_guard_subject(prefix, node));
     publish.push(orbit_ai_forwarder::credential_subject(prefix, node));
@@ -213,6 +214,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         subject::rpc(prefix, node),
         orbit_proto::managed::changed_subject(prefix, node),
         orbit_proto::conn::inventory_changed(prefix),
+        orbit_proto::egress::updates(prefix, node),
         orbit_ai_forwarder::guard_subject(prefix, node),
         orbit_ai_forwarder::activation_changed(prefix),
     ];
@@ -1746,6 +1748,7 @@ mod unit_tests {
         assert!(publish.contains(&json!("alt.agent.a.schedule_runs")));
         assert!(publish.contains(&json!("alt.agent.a.power")));
         assert!(publish.contains(&json!("alt.agent.a.ai_router_credential")));
+        assert!(publish.contains(&json!("alt.agent.a.egress_policy")));
         assert_eq!(
             subscribe,
             &vec![
@@ -1753,6 +1756,7 @@ mod unit_tests {
                 json!("alt.agent.a.rpc"),
                 json!("alt.agent.a.managed.changed"),
                 json!("alt.conn.inventory_changed"),
+                json!("$KV.alt_egress_policy.a"),
                 json!("$KV.alt_ai_router_guards.a"),
                 json!("alt.model_forwarding.changed")
             ]

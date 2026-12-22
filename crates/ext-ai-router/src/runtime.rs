@@ -12,8 +12,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     SLUG,
+    catalog::{Catalog, Pin},
     collector::{Config, Management},
-    snapshot::{BUCKET, KEY, Snapshot},
+    snapshot::{self, BUCKET, CATALOG_KEY, KEY, Snapshot, unavailable},
 };
 
 // CodexBar rejects snapshots after three minutes. Leave room for collection.
@@ -24,6 +25,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(120);
 pub(crate) struct Collector {
     worker: Mutex<Option<Worker>>,
     refresh: Arc<Notify>,
+    writer: Arc<Mutex<()>>,
 }
 
 impl Collector {
@@ -49,12 +51,19 @@ impl Collector {
             stop(&mut worker).await;
             *worker = Some(Worker::start(
                 config,
-                jetstream::new(host.nats()?),
+                self.publisher(host)?,
                 Arc::clone(&self.refresh),
             )?);
         }
         self.request_refresh();
         Ok(())
+    }
+
+    pub(crate) fn publisher(&self, host: &dyn Host) -> HostResult<Publisher> {
+        Ok(Publisher {
+            js: jetstream::new(host.nats().map_err(|_| unavailable())?),
+            writer: Arc::clone(&self.writer),
+        })
     }
 
     /// Requests a refresh after a caller has changed an account in `CLIProxyAPI`.
@@ -94,14 +103,20 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(config: Config, js: jetstream::Context, refresh: Arc<Notify>) -> HostResult<Self> {
+    fn start(config: Config, publisher: Publisher, refresh: Arc<Notify>) -> HostResult<Self> {
         let config = Arc::new(config);
         let cancel = CancellationToken::new();
         let (done, finished) = oneshot::channel();
         let stopping = Context::current()
             .ok_or_else(runtime_unavailable)?
             .shutdown();
-        let task = collect(Arc::clone(&config), js, refresh, cancel.clone(), stopping);
+        let task = collect(
+            Arc::clone(&config),
+            publisher,
+            refresh,
+            cancel.clone(),
+            stopping,
+        );
         laravel::task::background(async move {
             task.await;
             let _ = done.send(());
@@ -136,7 +151,7 @@ async fn stop(worker: &mut Option<Worker>) {
 
 async fn collect(
     config: Arc<Config>,
-    js: jetstream::Context,
+    publisher: Publisher,
     refresh: Arc<Notify>,
     cancel: CancellationToken,
     shutting_down: impl Future<Output = ()>,
@@ -177,7 +192,7 @@ async fn collect(
         match result {
             Ok(snapshot) => {
                 // Let an admitted KV write settle before disable or destroy returns.
-                if publish(&js, &snapshot).await.is_err() {
+                if publisher.refresh(snapshot).await.is_err() {
                     tracing::warn!("AI Router snapshot could not be published");
                 }
             }
@@ -187,9 +202,58 @@ async fn collect(
     }
 }
 
-async fn publish(js: &jetstream::Context, snapshot: &Snapshot) -> Result<(), ()> {
-    let bucket = js.get_key_value(BUCKET).await.map_err(|_| ())?;
-    let payload = serde_json::to_vec(snapshot).map_err(|_| ())?;
-    bucket.put(KEY, payload.into()).await.map_err(|_| ())?;
+// The private snapshot commits the rows, revision and pins together. Serialize
+// refresh and PATCH through publication so a slow fetch cannot overwrite a pin.
+pub(crate) struct Publisher {
+    js: jetstream::Context,
+    writer: Arc<Mutex<()>>,
+}
+
+impl Publisher {
+    async fn bucket(&self) -> HostResult<jetstream::kv::Store> {
+        self.js
+            .get_key_value(BUCKET)
+            .await
+            .map_err(|_| unavailable())
+    }
+
+    async fn refresh(&self, mut next: Snapshot) -> HostResult<()> {
+        let _guard = self.writer.lock().await;
+        let bucket = self.bucket().await?;
+        let previous = snapshot::load(&bucket).await?.map_or_default(|s| s.catalog);
+        next.refresh_catalog(&previous)?;
+        save(&bucket, &next).await
+    }
+
+    pub(crate) async fn pin(&self, pin: &Pin) -> HostResult<Option<Snapshot>> {
+        let _guard = self.writer.lock().await;
+        let bucket = self.bucket().await?;
+        let Some(mut current) = snapshot::load(&bucket).await? else {
+            // Validate against an empty catalog before the first collection.
+            Catalog::default().validate(pin)?;
+            return Ok(None);
+        };
+        if current.change_pin(pin)? {
+            save(&bucket, &current).await?;
+        }
+        Ok(Some(current))
+    }
+}
+
+async fn save(bucket: &jetstream::kv::Store, snapshot: &Snapshot) -> HostResult<()> {
+    // Watch "catalog" with history for both replay and updates. Compare to the
+    // retained value so the next normal collection also repairs a missed publish.
+    let catalog = serde_json::to_vec(&snapshot.catalog).map_err(|_| unavailable())?;
+    let retained = bucket.get(CATALOG_KEY).await.map_err(|_| unavailable())?;
+    let payload = snapshot::encode(snapshot)?;
+    bucket
+        .put(KEY, payload.into())
+        .await
+        .map_err(|_| unavailable())?;
+    if retained.as_deref() != Some(&catalog)
+        && bucket.put(CATALOG_KEY, catalog.into()).await.is_err()
+    {
+        tracing::warn!("AI Router catalog update could not be published");
+    }
     Ok(())
 }

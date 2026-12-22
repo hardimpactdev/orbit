@@ -12,9 +12,9 @@ pub use chromium::{
     VerifiedChromiumRelease,
 };
 pub use signing::{
-    ArtifactDownloadError, DownloadedArtifactZip, PolarRevalidation, ProductContract,
-    ProductDiscovery, SigningInspection, SigningProduct, SigningSettledWatermarks,
-    SigningVerificationError, SigningWatermark, VerifiedCiSigningInput,
+    ArtifactDownloadError, CHECKS_VERDICT_JOB_NAME, DownloadedArtifactZip, PolarRevalidation,
+    ProductContract, ProductDiscovery, REQUIRED_CHECKS_JOB_NAME, SigningInspection, SigningProduct,
+    SigningSettledWatermarks, SigningVerificationError, SigningWatermark, VerifiedCiSigningInput,
     evaluate_commander_ios_revalidation,
 };
 
@@ -172,17 +172,18 @@ struct Source<'a> {
     token: String,
 }
 
-async fn token(settings: &Settings, api: &str, permissions: &[&str]) -> Result<String> {
+async fn token_for_repository(
+    repository: &Repository,
+    api: &str,
+    permissions: &[&str],
+) -> Result<String> {
     let credentials = Credentials::stored().await?;
-    let installation = repository_installation(api, &credentials, &settings.repository).await?;
-    repository_read_token(
-        api,
-        &credentials,
-        installation,
-        &settings.repository,
-        permissions,
-    )
-    .await
+    let installation = repository_installation(api, &credentials, repository).await?;
+    repository_read_token(api, &credentials, installation, repository, permissions).await
+}
+
+async fn token(settings: &Settings, api: &str, permissions: &[&str]) -> Result<String> {
+    token_for_repository(&settings.repository, api, permissions).await
 }
 
 impl<'a> Source<'a> {

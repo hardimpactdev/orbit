@@ -8,7 +8,9 @@
 //!
 //! ## Scope
 //!
-//! Three closed release signing target families are operable over `macos.app_sign`:
+//! Closed release signing targets include:
+//! - **Remote Control** (`ApprovedBundle::RemoteControl`) signs its helper first and requires
+//!   Apple notarization of the verified ZIP using the login keychain profile `orbit-notary`.
 //! - **Agent Station** (`ApprovedBundle::Station`): `.app` bundle release signing target
 //!   (zero entitlements, library validation intact, no `signed_cef_runtime`).
 //! - **Orbit Agent** (`ApprovedBundle::OrbitAgent`): `Orbit Agent.app` Darwin Technician bundle
@@ -69,8 +71,8 @@ use orbit_proto::macos_signing::{
     ALLOW_JIT_ENTITLEMENT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper,
     BinarySignOrder, BinarySignReceipt, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
     MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_EXTRACTED_BYTES, OutputObjectRef,
-    SIGNING_HOST, Sha256Hex, SignOrder, SignedCefRuntimeBinding, TRANSFER_TIMEOUT, TRUSTED_TEAM_ID,
-    error_code,
+    RemoteControlLaunchAgent, SIGNING_HOST, Sha256Hex, SignOrder, SignedCefRuntimeBinding,
+    TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, error_code,
 };
 use orbit_proto::object;
 use serde_json::Value;
@@ -99,6 +101,7 @@ pub(crate) const TAR_PATH: &str = "/usr/bin/tar";
 pub(crate) const SECURITY_PATH: &str = "/usr/bin/security";
 pub(crate) const CODESIGN_PATH: &str = "/usr/bin/codesign";
 pub(crate) const PLUTIL_PATH: &str = "/usr/bin/plutil";
+const XCRUN_PATH: &str = "/usr/bin/xcrun";
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Bounded timeouts for individual fixed system tool invocations.
@@ -2786,6 +2789,8 @@ pub(crate) fn is_macho_header(bytes: &[u8]) -> bool {
 const fn primary_bundle_display_name(bundle: ApprovedBundle) -> Option<&'static str> {
     match bundle {
         ApprovedBundle::ConnGpui => Some("Commander"),
+        ApprovedBundle::RemoteControl => Some("Orbit Remote Control"),
+        ApprovedBundle::Annotator => Some("Annotator"),
         ApprovedBundle::Station | ApprovedBundle::OrbitAgent | ApprovedBundle::Orbit => None,
     }
 }
@@ -2877,7 +2882,12 @@ fn validate_bundle_policy(
     check_plist("CFBundleExecutable", bundle.executable_name())?;
     check_plist("CFBundlePackageType", "APPL")?;
     check_plist("CFBundleShortVersionString", release_version)?;
-    check_plist(bundle.source_commit_plist_key(), source_commit)?;
+    // Remote Control is bound to the verified CI commit by the ordered archive digest.
+    if bundle != ApprovedBundle::RemoteControl
+        || plist.all_keys.contains(bundle.source_commit_plist_key())
+    {
+        check_plist(bundle.source_commit_plist_key(), source_commit)?;
+    }
     // A bundle under its primary (renamed) directory must carry the matching visible name. A
     // legacy transition directory (`Commander.app`) predates the rename, so its CFBundleName is
     // not pinned; it is otherwise held to the identical identity, helper and entitlement policy.
@@ -2888,6 +2898,7 @@ fn validate_bundle_policy(
         check_plist("CFBundleDisplayName", display_name)?;
     }
     match plist.strings.get("CFBundleIconFile").map(String::as_str) {
+        None if bundle == ApprovedBundle::RemoteControl => {}
         Some(actual) if bundle.matches_icon_plist_value(actual) => {}
         Some(_) => {
             return Err(ActionError::coded(
@@ -2922,6 +2933,7 @@ fn validate_bundle_policy(
                     || key == cef_keys.archive_bytes;
                 if !is_approved_orbit_key
                     && (lower.starts_with("orbit")
+                        || lower.starts_with("annotator")
                         || lower.contains("cef")
                         || lower.contains("chromium")
                         || lower.contains("bootstrap"))
@@ -2988,6 +3000,7 @@ fn validate_bundle_policy(
                 let lower = key.to_ascii_lowercase();
                 if key != bundle.source_commit_plist_key()
                     && (lower.starts_with("orbit")
+                        || lower.starts_with("annotator")
                         || lower.contains("cef")
                         || lower.contains("chromium")
                         || lower.contains("bootstrap"))
@@ -3088,8 +3101,15 @@ fn validate_bundle_policy(
         }
     }
 
-    let required_icon = bundle.icon_relative_path();
-    match inventory.get(required_icon) {
+    // The headless Remote Control service ships its LaunchAgent instead of a dock icon.
+    let launch_agent;
+    let required_resource = if bundle == ApprovedBundle::RemoteControl {
+        launch_agent = format!("Contents/Resources/{}.plist", bundle.bundle_id());
+        launch_agent.as_str()
+    } else {
+        bundle.icon_relative_path()
+    };
+    match inventory.get(required_resource) {
         Some(TreeEntry {
             kind: EntryKind::File { size, .. },
             ..
@@ -3097,7 +3117,7 @@ fn validate_bundle_policy(
         _ => {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                format!("{required_icon}: required app icon file is missing or empty in bundle"),
+                format!("{required_resource}: required app resource is missing or empty in bundle"),
             ));
         }
     }
@@ -4845,8 +4865,43 @@ fn run_app_sign_body(
             in_file_name: in_name.as_str(),
         });
     }
+    // Capture both installer templates from the sealed input. The signed tree comparison
+    // below also requires their bytes to remain unchanged.
+    let agents = if order.bundle == ApprovedBundle::RemoteControl {
+        Some([
+            (
+                RemoteControlLaunchAgent::Service,
+                "Contents/Resources/dev.hardimpact.orbit.remote-control.plist",
+                "service-launchd.plist",
+            ),
+            (
+                RemoteControlLaunchAgent::Helper,
+                "Contents/Helpers/Orbit Remote Control Helper.app/Contents/Resources/dev.hardimpact.orbit.remote-control.helper.plist",
+                "helper-launchd.plist",
+            ),
+        ])
+    } else {
+        None
+    };
+    for &(_, bundle_rel, in_file_name) in agents.iter().flatten() {
+        baseline_captures.push(ZipCaptureTarget {
+            bundle_rel,
+            in_file_name,
+        });
+    }
     let baseline =
         inspect_and_baseline_zip(scratch, "input.zip", bundle_name, false, &baseline_captures)?;
+    for &(role, _, name) in agents.iter().flatten() {
+        if !scratch
+            .read_in_file(name, RemoteControlLaunchAgent::MAX_BYTES)
+            .is_ok_and(|bytes| role.accepts(&bytes))
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "invalid Remote Control LaunchAgent template",
+            ));
+        }
+    }
     if !matches!(
         baseline.get("Contents/Info.plist"),
         Some(TreeEntry {
@@ -5168,6 +5223,39 @@ fn run_app_sign_body(
 
     // 9. Refuse upload if the order was cancelled or expired while signing/verifying.
     check_not_fenced(controls)?;
+
+    if order.bundle == ApprovedBundle::RemoteControl {
+        // Submit only the sealed, signature-verified archive. Authentication stays in
+        // mini's login keychain. Neither the order nor CI can select credentials.
+        #[derive(serde::Deserialize)]
+        struct Submission {
+            status: String,
+        }
+        let output = tools.run(
+            XCRUN_PATH,
+            &[
+                "notarytool",
+                "submit",
+                sealed_out_zip_str,
+                "--keychain-profile",
+                "orbit-notary",
+                "--wait",
+                "--output-format",
+                "json",
+            ],
+            Duration::from_secs(480),
+            error_code::VERIFY_FAILED,
+            "notarize Remote Control",
+        )?;
+        if !matches!(serde_json::from_str::<Submission>(&output.stdout), Ok(result) if result.status == "Accepted")
+        {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "Apple did not confirm Remote Control notarization",
+            ));
+        }
+        check_not_fenced(controls)?;
+    }
 
     // 10. Upload immutable verified `in/signed.zip` once (create-once) and confirm digest stability.
     let (uploaded_bytes, uploaded_sha) = objects
@@ -6237,6 +6325,7 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct Faults {
+        reject_notarization: bool,
         managername_output: Option<String>,
         security_output: Option<String>,
         hv_vmm_present: Option<String>,
@@ -6317,6 +6406,7 @@ mod tests {
                             | TAR_PATH
                             | PLUTIL_PATH
                             | CODESIGN_PATH
+                            | XCRUN_PATH
                     )
                 })
                 .map(|rel| env_idx + 1 + rel)
@@ -6354,6 +6444,28 @@ mod tests {
             };
             let fail = |msg: String| ToolRunError::Failed(msg);
             match tool {
+                XCRUN_PATH => {
+                    assert_eq!(&args[..2], ["notarytool", "submit"]);
+                    assert!(args[2].ends_with("/in/signed.zip"));
+                    assert_eq!(
+                        &args[3..],
+                        [
+                            "--keychain-profile",
+                            "orbit-notary",
+                            "--wait",
+                            "--output-format",
+                            "json"
+                        ]
+                    );
+                    if self.faults.reject_notarization {
+                        ok(
+                            r#"{"status":"Invalid","message":"synthetic-private-value"}"#.into(),
+                            "synthetic-private-value".into(),
+                        )
+                    } else {
+                        ok(r#"{"status":"Accepted"}"#.into(), String::new())
+                    }
+                }
                 LAUNCHCTL_PATH => {
                     assert_eq!(args, ["managername"]);
                     let stdout = self
@@ -6651,7 +6763,8 @@ mod tests {
                                 fs::write(&p, resigned).map_err(|e| fail(e.to_string()))?;
                             }
                             let is_nested_helper = target.file_name().and_then(|n| n.to_str())
-                                == Some("Factory Portal.app");
+                                == Some("Factory Portal.app")
+                                || target.ends_with("Orbit Remote Control Helper.app");
                             if !is_nested_helper && self.faults.tamper_resource_on_sign {
                                 fs::write(
                                     target.join("Contents/Resources/AppIcon.icns"),
@@ -6819,6 +6932,169 @@ mod tests {
             output_object: ObjectKey::parse("sign-out-0000001").unwrap(),
         };
         serde_json::to_value(order).unwrap()
+    }
+
+    #[test]
+    fn signs_remote_control_inside_out_and_refuses_mixed_identities() {
+        let bundle = ApprovedBundle::RemoteControl;
+        let helper = ApprovedHelper::RemoteControlHelper;
+        let service = fake_macho(b"remote-control");
+        let screen = fake_macho(b"remote-control-helper");
+        let info = |id: &str, exe: &str, name: &str| {
+            format!(
+                r#"<?xml version="1.0"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>{name}</string>
+<key>CFBundleDisplayName</key><string>{name}</string>
+<key>CFBundleIdentifier</key><string>{id}</string>
+<key>CFBundleExecutable</key><string>{exe}</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+</dict></plist>"#
+            )
+        };
+        let outer = info(
+            bundle.bundle_id(),
+            bundle.executable_name(),
+            "Orbit Remote Control",
+        );
+        let inner = info(
+            helper.identifier(),
+            "orbit-remote-control-helper",
+            "Orbit Remote Control Helper",
+        );
+        let service_agent = include_str!(
+            "../../../../apps/remote-control/resources/dev.hardimpact.orbit.remote-control.plist"
+        );
+        let helper_agent = include_str!(
+            "../../../../apps/remote-control/macos/Resources/dev.hardimpact.orbit.remote-control.helper.plist"
+        );
+        let wrong_helper = helper_agent.replace("orbit-remote-control-helper", "ConnScreen");
+        let override_service = service_agent.replace(
+            "<key>Label</key>",
+            "<key>Program</key><string>synthetic-private-value</string><key>Label</key>",
+        );
+        for (outer, inner, service_agent, helper_agent, valid) in [
+            (
+                outer.clone(),
+                inner.clone(),
+                service_agent,
+                helper_agent,
+                true,
+            ),
+            (
+                outer.clone(),
+                inner.clone(),
+                service_agent,
+                wrong_helper.as_str(),
+                false,
+            ),
+            (
+                outer.clone(),
+                inner.clone(),
+                override_service.as_str(),
+                helper_agent,
+                false,
+            ),
+            (
+                outer.replace(bundle.bundle_id(), "com.nckrtl.conn-server"),
+                inner.clone(),
+                service_agent,
+                helper_agent,
+                false,
+            ),
+            (
+                outer.replace(bundle.executable_name(), "conn-server"),
+                inner.clone(),
+                service_agent,
+                helper_agent,
+                false,
+            ),
+            (
+                outer.clone(),
+                inner.replace(helper.identifier(), "com.nckrtl.conn-screen"),
+                service_agent,
+                helper_agent,
+                false,
+            ),
+            (
+                outer,
+                inner.replace("orbit-remote-control-helper", "ConnScreen"),
+                service_agent,
+                helper_agent,
+                false,
+            ),
+        ] {
+            let zip = build_zip(&[
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/Info.plist",
+                    unix_mode: 0o100_644,
+                    data: outer.as_bytes(),
+                },
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/MacOS/orbit-remote-control",
+                    unix_mode: 0o100_755,
+                    data: &service,
+                },
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/Resources/dev.hardimpact.orbit.remote-control.plist",
+                    unix_mode: 0o100_644,
+                    data: service_agent.as_bytes(),
+                },
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/Info.plist",
+                    unix_mode: 0o100_644,
+                    data: inner.as_bytes(),
+                },
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/MacOS/orbit-remote-control-helper",
+                    unix_mode: 0o100_755,
+                    data: &screen,
+                },
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/Resources/dev.hardimpact.orbit.remote-control.helper.plist",
+                    unix_mode: 0o100_644,
+                    data: helper_agent.as_bytes(),
+                },
+            ]);
+            let params = order_json(bundle, vec![helper], &zip);
+            if valid {
+                let rejected = FakeRunner::with_faults(Faults {
+                    reject_notarization: true,
+                    ..Faults::default()
+                });
+                let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+                let err = run(&mini_root_host(), &objects, &rejected, &params).unwrap_err();
+                assert!(!err.message().contains("synthetic-private-value"));
+                assert!(objects.out_bucket.borrow().is_empty());
+            }
+            let objects = FakeObjects::with_input("sign-in-00000001", zip);
+            let runner = FakeRunner::new();
+            let result = run(&mini_root_host(), &objects, &runner, &params);
+            if valid {
+                let receipt: AppSignReceipt = serde_json::from_value(result.unwrap()).unwrap();
+                assert_eq!(receipt.signed_helpers, [helper]);
+                assert_eq!(receipt.team_id, "9SVJ4SYB9B");
+                assert_eq!(
+                    *runner.signed_order.borrow(),
+                    vec![
+                        (
+                            "Orbit Remote Control Helper.app".into(),
+                            helper.identifier().into()
+                        ),
+                        (bundle.bundle_name().into(), bundle.bundle_id().into()),
+                    ]
+                );
+            } else {
+                assert!(
+                    !result
+                        .unwrap_err()
+                        .message()
+                        .contains("synthetic-private-value")
+                );
+                assert!(runner.signed_order.borrow().is_empty());
+            }
+        }
     }
 
     #[test]
@@ -10501,6 +10777,302 @@ mod tests {
             &order_json(ApprovedBundle::Station, station_helpers(), &bad_station_zip),
         )
         .expect_err("OrbitAppCommit on Station must still fail policy validation");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+    }
+
+    fn annotator_plist(version: &str, commit: Option<&str>, extra_entries: &str) -> String {
+        let commit_line = commit.map_or_else(String::new, |sha| {
+            format!("\n  <key>AnnotatorCommit</key><string>{sha}</string>")
+        });
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.annotator</string>
+  <key>CFBundleName</key><string>Annotator</string>
+  <key>CFBundleDisplayName</key><string>Annotator</string>
+  <key>CFBundleExecutable</key><string>Annotator</string>
+  <key>CFBundleIconFile</key><string>Annotator</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>1</string>{commit_line}{extra_entries}
+  <key>LSMinimumSystemVersion</key><string>26.0</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>"#
+        )
+    }
+
+    fn annotator_native_plist(bundle_id: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>annotator-native</string>
+  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
+  <key>CFBundleName</key><string>Annotator Capture</string>
+  <key>CFBundleIconFile</key><string>Annotator</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>"#
+        )
+    }
+
+    fn annotator_zip(
+        outer_plist: &str,
+        native_plist: &str,
+        include_core: bool,
+        include_native: bool,
+        extra_exec: Option<&str>,
+    ) -> Vec<u8> {
+        let app_exe = fake_macho(b"annotator-main-bin");
+        let core_exe = fake_macho(b"annotator-core-bin");
+        let native_exe = fake_macho(b"annotator-native-bin");
+        let rogue_exe = fake_macho(b"rogue-bin");
+        let mut entries = vec![
+            ZipFixtureEntry {
+                path: "Annotator.app/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/MacOS/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: outer_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/MacOS/Annotator",
+                unix_mode: 0o100_755,
+                data: &app_exe,
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/Annotator.icns",
+                unix_mode: 0o100_644,
+                data: b"icns-annotator-icon",
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/Info.plist",
+                unix_mode: 0o100_644,
+                data: b"<plist version=\"1.0\"><dict/></plist>",
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/Assets.car",
+                unix_mode: 0o100_644,
+                data: b"BOMStore-assets",
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/default.metallib",
+                unix_mode: 0o100_644,
+                data: b"MTLB-shaders",
+            },
+        ];
+        if include_core {
+            entries.push(ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/annotator-core",
+                unix_mode: 0o100_755,
+                data: &core_exe,
+            });
+        }
+        if include_native {
+            entries.extend([
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Resources/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Info.plist",
+                    unix_mode: 0o100_644,
+                    data: native_plist.as_bytes(),
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native",
+                    unix_mode: 0o100_755,
+                    data: &native_exe,
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Resources/Annotator.icns",
+                    unix_mode: 0o100_644,
+                    data: b"icns-annotator-icon",
+                },
+            ]);
+        }
+        if let Some(path) = extra_exec {
+            entries.push(ZipFixtureEntry {
+                path,
+                unix_mode: 0o100_755,
+                data: &rogue_exe,
+            });
+        }
+        build_zip(&entries)
+    }
+
+    #[test]
+    fn signs_annotator_bundle_inside_out_with_both_helpers_and_rejects_tampering() {
+        let helpers = orbit_proto::macos_signing::ANNOTATOR_HELPERS.to_vec();
+        let valid_outer = annotator_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT), "");
+        let valid_native = annotator_native_plist("com.nckrtl.annotator.native");
+        let valid_zip = annotator_zip(&valid_outer, &valid_native, true, true, None);
+
+        // 1. Valid Annotator.app with AnnotatorCommit, Annotator.icns, annotator-core, and
+        //    AnnotatorNative.app signs inside-out with zero entitlements.
+        let objects = FakeObjects::with_input("sign-in-00000001", valid_zip.clone());
+        let runner = FakeRunner::new();
+        let params = order_json(ApprovedBundle::Annotator, helpers.clone(), &valid_zip);
+
+        let result = run(&mini_root_host(), &objects, &runner, &params)
+            .expect("Annotator.app signing must succeed");
+        let receipt: AppSignReceipt = serde_json::from_value(result).expect("valid receipt");
+        assert_eq!(receipt.bundle, ApprovedBundle::Annotator);
+        assert_eq!(receipt.bundle_id, "com.nckrtl.annotator");
+        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert_eq!(receipt.signed_helpers, helpers);
+        assert!(receipt.signed_cef_runtime.is_none());
+        assert!(objects.out_bucket.borrow().contains_key("sign-out-0000001"));
+
+        assert_eq!(
+            *runner.signed_order.borrow(),
+            vec![
+                (
+                    "annotator-core".to_owned(),
+                    "com.nckrtl.annotator.core".to_owned(),
+                ),
+                (
+                    "AnnotatorNative.app".to_owned(),
+                    "com.nckrtl.annotator.native".to_owned(),
+                ),
+                (
+                    "Annotator.app".to_owned(),
+                    "com.nckrtl.annotator".to_owned(),
+                ),
+            ],
+            "annotator-core and AnnotatorNative.app must be signed inside-out before Annotator.app"
+        );
+        for target_name in ["annotator-core", "AnnotatorNative.app", "Annotator.app"] {
+            assert_eq!(
+                runner.signed_entitlements.borrow().get(target_name),
+                Some(&None),
+                "{target_name} must receive zero entitlements"
+            );
+        }
+
+        // 2. Rejects unexpected Orbit* / CEF keys on Annotator.app.
+        let orbit_key_plist = annotator_plist(
+            SAMPLE_VERSION,
+            Some(SAMPLE_COMMIT),
+            "\n  <key>OrbitAppCommit</key><string>deadbeef</string>",
+        );
+        let bad_zip = annotator_zip(&orbit_key_plist, &valid_native, true, true, None);
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", bad_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(ApprovedBundle::Annotator, helpers.clone(), &bad_zip),
+        )
+        .expect_err("Orbit* key on Annotator.app must fail policy validation");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // 3. Rejects AnnotatorCommit on Orbit.app (commit key is strictly per-bundle).
+        let orbit_with_annotator_commit = orbit_plist(
+            SAMPLE_VERSION,
+            Some(SAMPLE_COMMIT),
+            &format!("\n  <key>AnnotatorCommit</key><string>{SAMPLE_COMMIT}</string>"),
+        );
+        let bad_orbit_zip = orbit_zip_with_plist(&orbit_with_annotator_commit);
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", bad_orbit_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(ApprovedBundle::Orbit, Vec::new(), &bad_orbit_zip),
+        )
+        .expect_err("AnnotatorCommit on Orbit.app must fail policy validation");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // 4. Rejects tampered AnnotatorNative.app bundle ID, missing helper, or rogue executable.
+        let wrong_native_plist = annotator_native_plist("com.example.tampered");
+        let bad_native_zip = annotator_zip(&valid_outer, &wrong_native_plist, true, true, None);
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", bad_native_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(ApprovedBundle::Annotator, helpers.clone(), &bad_native_zip),
+        )
+        .expect_err("tampered AnnotatorNative.app bundle ID must fail");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        let missing_core_zip = annotator_zip(&valid_outer, &valid_native, false, true, None);
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", missing_core_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(
+                ApprovedBundle::Annotator,
+                helpers.clone(),
+                &missing_core_zip,
+            ),
+        )
+        .expect_err("missing annotator-core helper must fail");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        let rogue_exec_zip = annotator_zip(
+            &valid_outer,
+            &valid_native,
+            true,
+            true,
+            Some("Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/rogue-helper"),
+        );
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", rogue_exec_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(ApprovedBundle::Annotator, helpers, &rogue_exec_zip),
+        )
+        .expect_err("executable inside DesignKit_DesignKit.bundle must fail");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
     }
 }

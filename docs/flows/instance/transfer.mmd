@@ -59,6 +59,8 @@ sequenceDiagram
       GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
       %%> What it does:
       %%> - reads the export from `orbit-in-{dest}` through the Gateway's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
+      D->>GW: Require a current egress snapshot including the incoming Instance
+      Note over D: Persist before starting the guest or fail import and roll back
       %%> - before the first start, writes the destination's bridge gateway and Mailpit port into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
       %%> - starts it through the power path and reserves the address the destination's bridge gives it
       %%> - when the import or a later step fails, removes the container and the ACL this import made
@@ -86,7 +88,7 @@ sequenceDiagram
           Note over GW: Restore Schedule triggers on destination
         end
       else a step before cutover failed
-        Note over GW: Nothing moved<br/>let go of the held Conn ports
+        Note over GW: Withdraw incoming policy when rollback settles<br/>Nothing moved<br/>let go of the held Conn ports
         opt the import made a container
           GW->>D: instance.destroy order
         end
@@ -111,6 +113,8 @@ sequenceDiagram
       S-->>GW: Receipt · sha256 · bytes
       Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
       GW->>D: instance.transfer_import order (flavor: production)<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
+      D->>GW: Require a current egress snapshot including the incoming Instance
+      Note over D: Persist before starting the guest or fail import and roll back
       %%> What it does:
       %%> - reads the export through the Gateway's object relay, verifies SHA-256 and byte length (`instance.transfer_archive_mismatch`), and refuses a shared volume, Instance folder, or release container it did not make (`instance.transfer_destination_exists`)
       %%> - imports `instance-{id}-shared` into the releases pool and the `live` release container into `orbit-releases`, writes `/var/lib/orbit/production/{id}/` with the `live` link, `.release/inventory.json` (with no `old`), and `.release/<container>.json`, and verifies the release's artifact digest against it
@@ -136,7 +140,7 @@ sequenceDiagram
       alt every step succeeded
         Note over GW: Operation succeeded<br/>no old release until the next deploy
       else a step before cutover failed
-        Note over GW: Nothing moved<br/>rollback steps recorded · a restart resumes the rollback
+        Note over GW: Withdraw incoming policy when rollback settles<br/>Nothing moved<br/>rollback steps recorded · a restart resumes the rollback
         opt the import made a container or volume
           GW->>D: instance.destroy order (flavor: production)<br/><op>.instance.destroy.0
         end
@@ -175,6 +179,8 @@ sequenceDiagram
       %%> - binds the worker's SSR and Nightwatch proxy devices to its address toward the destination with the same host ports, and points their LAN firewall rules at the destination only
       W-->>GW: Receipt
       GW->>D: instance.transfer_import order (flavor: production, split_web)<br/><op>.instance.transfer-import.0
+      D->>GW: Require a current egress snapshot including the incoming Instance
+      Note over D: Persist before starting the guest or fail import and roll back
       %%> What it does:
       %%> - imports the shared volume, then the workspace volume, then the release, and mounts both as on the source
       %%> - writes the web `.env` and access rendered for the destination with the worker's SSR and Nightwatch endpoints, and installs only the web server: no Process units, no Schedule timers
@@ -195,7 +201,7 @@ sequenceDiagram
       alt every step succeeded
         Note over GW: Operation succeeded<br/>web on destination · worker unchanged
       else a step before cutover failed
-        Note over GW: Nothing moved<br/>rollback steps recorded · a restart resumes the rollback
+        Note over GW: Withdraw incoming policy when rollback settles<br/>Nothing moved<br/>rollback steps recorded · a restart resumes the rollback
         opt the import made a container or volume
           GW->>D: instance.destroy order (flavor: production)
         end

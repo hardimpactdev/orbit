@@ -119,12 +119,12 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
-  - id: non-linux-node-refuses-task-settings-and-allows-null-clear
+  - id: mac-accepts-task-opt-in-and-priority-but-refuses-linux-slots
     batch: fresh-fleet
     covers: [refused, validation]
     summary: >-
-      A non-Linux node rejects non-null task_instances and task_slots with 422 validation.failed
-      without mutation, while allowing null clears.
+      A Mac accepts task_instances and task_priority, refuses out-of-range priorities
+      and Linux-only task_slots, and accepts null clears.
     setup:
       - api:
           method: POST
@@ -139,7 +139,12 @@ cases:
       - api:
           method: PATCH
           path: nodes/proof-mac-task-settings/settings
-          body: {task_instances: true}
+          body: {task_instances: true, task_priority: -1000}
+          expect: {status: 200, request: none}
+      - api:
+          method: PATCH
+          path: nodes/proof-mac-task-settings/settings
+          body: {task_priority: 1001}
           expect: {status: 422, code: validation.failed, request: none}
       - api:
           method: PATCH
@@ -153,12 +158,13 @@ cases:
             status: 200
             request: none
             json:
-              - {path: data.settings.task_instances, is_null: true}
+              - {path: data.settings.task_instances, equals: true}
+              - {path: data.settings.task_priority, equals: -1000}
               - {path: data.settings.task_slots, is_null: true}
       - api:
           method: PATCH
           path: nodes/proof-mac-task-settings/settings
-          body: {task_instances: null, task_slots: null}
+          body: {task_instances: null, task_slots: null, task_priority: null}
           expect:
             status: 200
             request: none

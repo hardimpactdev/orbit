@@ -1009,7 +1009,17 @@ async fn record_state(
         .flatten();
     let was_on_lan = lan_ip.is_some_and(|ip| state.node_states.has_lan_address(&node.name, ip));
     let now_on_lan = lan_ip.is_some_and(|ip| observed.lan_addresses.contains(&ip));
+    let templates_changed = node.platform == "macos"
+        && state
+            .node_states
+            .reported(&node.name)
+            .is_none_or(|before| before.vm_templates != observed.vm_templates);
     if state.node_states.record(observed, at) && queue_events {
+        if templates_changed
+            && let Err(error) = crate::extensions::vm_capacity_raised(&node.name).await
+        {
+            tracing::warn!(%error, "could not signal Mac template change");
+        }
         node_updated(&node.name).await;
     }
     if applied && queue_events {

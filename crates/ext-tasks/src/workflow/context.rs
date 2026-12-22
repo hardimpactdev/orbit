@@ -159,7 +159,8 @@ pub(super) fn render(facts: &Facts) -> String {
             let _ = writeln!(
                 out,
                 "- Platform: macOS ({} / VMPal template {}). Workspace: {INSTANCE_WORKSPACE} (canonical path {MACOS_WORKSPACE}).",
-                runner.node, runner.vm_template
+                runner.hint_node.as_deref().unwrap_or("Mac pool"),
+                runner.vm_template
             );
         }
         None => {

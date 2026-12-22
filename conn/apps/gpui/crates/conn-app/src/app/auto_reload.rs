@@ -1672,6 +1672,34 @@ mod app_tests {
     }
 
     #[gpui_kit::test]
+    fn auto_reload_allows_a_warm_host_with_zero_pages(cx: &mut TestAppContext) {
+        let _state = TestHandover::outgoing();
+        let _system = QuietSystem::on();
+        let _present = HostAbsent::set(false);
+        let (window, app) = mount(cx);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let guest = AutoRestore {
+            observer: Some(super::super::handover_flow::observer_report(
+                false, true, false,
+            )),
+            ..restore(temp.path())
+        };
+        let now = signals(cx, window, &app, &guest);
+        assert_eq!(now.host_absent, Some(false));
+        assert_eq!(now.offered_cef_host, Some(true));
+        assert_eq!(now.observer, Some(ObserverReport::NoVisiblePage));
+        assert!(!no_host_guest_stale(&now));
+        let idle_otherwise = AutoReloadSignals {
+            opted_in: Some(true),
+            warm_guest: Some(WarmGuestState::Ready),
+            can_hand_over: Some(true),
+            idle_for: Some(AUTO_RELOAD_IDLE),
+            ..now
+        };
+        assert_eq!(evaluate(&idle_otherwise), Ok(()));
+    }
+
+    #[gpui_kit::test]
     fn auto_reload_poll_keeps_a_no_host_guest_while_no_host_runs(cx: &mut TestAppContext) {
         let _state = TestHandover::outgoing();
         let _system = QuietSystem::on();

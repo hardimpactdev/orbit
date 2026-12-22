@@ -200,7 +200,7 @@ exit "$STATUS"
                 outer, = document["steps"]
                 self.assertEqual((outer["step"], outer["exit_code"]), ("tools/check.sh --group rust", status))
 
-    def run_report(self, data, status=0, extra=(), *, step=None):
+    def run_report(self, data, status=0, *, step=None):
         if data is not None:
             (self.root / "fixture").write_text(data)
         if step is None:
@@ -210,7 +210,7 @@ exit "$STATUS"
         step.env["STATUS"] = str(status)
         report = self.root / "report.json"
         with contextlib.redirect_stdout(io.StringIO()):
-            code = check.run_steps([step, *extra], str(report), strict=True, task_check=True)
+            code = check.run_steps([step], str(report), strict=True, task_check=True)
         document = json.loads(report.read_text())
         self.assertEqual(code, document["exit_code"])
         self.assertFalse(Path((self.root / "path").read_text().strip()).exists())
@@ -253,8 +253,9 @@ exit "$STATUS"
 
     def test_receipt_cap_does_not_hide_failures_from_totals_or_verdict(self):
         lines = "".join(self.line(f"check {i}") for i in range(64))
-        missing = check.Step("other", "lint", ".", ["missing"], needs="missing")
-        document = self.run_report(lines + self.line("canary", "failed"), status=1, extra=[missing])
+        # The lockfile guard still runs after the failed command, even when both failures fall outside the receipt.
+        with patch.object(check, "LOCKFILES", ["Cargo.lock"]), patch.object(check, "digest", side_effect=["a", "b"]):
+            document = self.run_report(lines + self.line("canary", "failed"), status=1)
         self.assertEqual([s["step"] for s in document["steps"]], [f"check {i}" for i in range(64)])
         self.assertEqual(document["failures"], {"check": 1, "setup": 1})
         self.assertEqual(document["exit_code"], 1)

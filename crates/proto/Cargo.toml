@@ -4,7 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+egress = ["dep:flate2"]
+macos-signing-plist = ["dep:plist"]
+
 [dependencies]
+plist = { version = "1", optional = true }
 async-nats.workspace = true
 orbit-core-yaml = { path = "../core-yaml" }
 orbit-hub-operations.workspace = true
@@ -14,6 +19,7 @@ semver = "1"
 serde_yaml_ng = "0.10"
 toml = "0.8"
 tokio = { workspace = true, features = ["io-util", "sync", "time", "macros"] }
+flate2 = { version = "1", optional = true }
 futures.workspace = true
 tracing.workspace = true
 chrono.workspace = true

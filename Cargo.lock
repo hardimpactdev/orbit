@@ -4229,10 +4229,12 @@ dependencies = [
  "crypto_box",
  "curve25519-dalek",
  "ed25519-dalek",
+ "flate2",
  "futures",
  "jsonc-parser",
  "orbit-core-yaml",
  "orbit-hub-operations",
+ "plist",
  "semver",
  "serde",
  "serde_json",
@@ -4256,11 +4258,13 @@ dependencies = [
  "hyper",
  "hyper-util",
  "orbit-http1-server",
+ "orbit-proto",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

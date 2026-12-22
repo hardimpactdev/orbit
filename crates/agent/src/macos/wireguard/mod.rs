@@ -22,7 +22,9 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use orbit_proto::ActionError;
-use orbit_proto::lan_route::{EndpointRoute, WireGuardLanPeers};
+use orbit_proto::lan_route::{
+    EndpointRoute, LanPhase, ProbeOutcome, SettleOutcome, WireGuardLanPeers,
+};
 use orbit_proto::state::WireGuardObservation;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,8 +34,8 @@ use tokio_util::sync::CancellationToken;
 pub use config::{parse_interface_address, validate_config};
 
 use super::lan_peers::{
-    self, LanPhase, PlanInput, ProbeOutcome, SettleOutcome, apply_order_to_running_tunnel,
-    build_wireguard_observation, plan_lan_peers, validate_order,
+    self, PlanInput, apply_order_to_running_tunnel, build_wireguard_observation, plan_lan_peers,
+    validate_order,
 };
 use config::{Endpoint, WgConfig, parse_config};
 use engine::{Engine, EngineCommand, EngineSnapshot, pick_address};
@@ -499,6 +501,7 @@ impl WireGuardManager {
         let current_routes = self.lookup_routes(&handle.ifname, desired);
         let plan = plan_lan_peers(
             &PlanInput {
+                now: snapshot.elapsed,
                 desired,
                 static_keys: &snapshot.static_keys,
                 own_public_key: Some(snapshot.own_public_key),

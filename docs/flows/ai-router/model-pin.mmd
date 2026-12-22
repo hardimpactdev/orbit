@@ -1,0 +1,54 @@
+sequenceDiagram
+  %% command: ai-router:model:pin
+  %% kind: ai-router.model.pin
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=policy tone=blue
+  %% lane N icon=workflow pill=snapshot tone=green
+  participant C as Operator<br/>HTTP
+  participant G as Gateway<br/>AI Router
+  participant N as NATS<br/>KV and updates
+  C->>G: ai-router:model:pin<br/>PATCH /api/v1/ai-router/models
+  %%> Send `provider`, `family` and `model`. Use a concrete ID to pin a release or JSON `null` to clear the pin.
+  Note over G: Check WireGuard identity, origin,<br/>Gateway access and AI Router setup
+  alt access denied
+    G--xC: 403 peer.identity_unknown<br/>peer.origin_forbidden · node_access.required
+  else extension off or setup missing
+    G--xC: 409 extension.disabled<br/>or ai_router.disabled
+  else another writer holds the lock
+    G--xC: 409 extension.busy
+  else missing or invalid fields
+    G--xC: 422 validation.failed
+    %%> Omitting `model` never clears a pin. Errors do not repeat submitted values.
+  else authorized request with all three fields
+    G->>N: Read orbit_ai_router_snapshot
+    alt read failed
+      G--xC: 503 ai_router.snapshot_unavailable
+    else snapshot readable
+      N-->>G: Current models, pins and revision
+      Note over G: Validate the provider and family<br/>and any requested model ID
+      alt unknown family or model outside its available members
+        G--xC: 422 validation.failed
+        %%> Keep the last good catalog and pins. An earlier release with the same provider and family is eligible.
+      else pin already in the requested state
+        G-->>C: 200 data and catalog<br/>same revision, no update
+      else set or clear the pin
+        alt concrete member
+          Note over G: Select the pinned ID<br/>Keep tracking latest
+          %%> If a later collection loses that ID, retain the pin and set `effective` to `null` until the model returns or the operator changes the pin.
+        else explicit null
+          Note over G: Remove the pin even if unavailable<br/>Resume automatic selection
+        end
+        G->>N: Save the pin change and catalog<br/>with the next revision
+        alt write failed
+          G--xC: 503 ai_router.snapshot_unavailable
+          %%> Keep the last good snapshot and publish no update.
+        else saved
+          N-->>G: Snapshot saved
+          G->>N: Publish the catalog change
+          %%> Consumers can replay the latest catalog. Only public model metadata travels in updates. Exclude accounts, quotas and credentials.
+          G-->>C: 200 data and updated catalog
+        end
+      end
+    end
+  end

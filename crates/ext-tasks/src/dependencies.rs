@@ -402,8 +402,8 @@ pub(crate) async fn held(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
         }
     })
     .await?;
-    if let Some(node) = freed {
-        crate::queue::wake(host, &node).await;
+    if freed.is_some() {
+        crate::queue::wake(host).await;
     }
     Ok(held)
 }
@@ -471,8 +471,8 @@ pub(crate) async fn reevaluate(host: &Arc<dyn Host>, id: i64, then: Then) -> Hos
         }
     })
     .await?;
-    if let Some(node) = freed {
-        crate::queue::wake(host, &node).await;
+    if freed.is_some() {
+        crate::queue::wake(host).await;
     }
     if resume && then == Then::Resume {
         lifecycle::resume_task(Arc::clone(host), id, lifecycle::Claim::Wait).await;

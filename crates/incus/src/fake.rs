@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -132,12 +133,28 @@ struct GuestFile {
     content: Vec<u8>,
 }
 
-/// The socket and the documents behind it. Dropping it closes the directory; the listener thread ends on the next accept.
+/// The socket and the documents behind it.
+/// Dropping the fake wakes and joins the listener before removing the scratch directory.
 #[derive(Debug)]
 pub struct Fake {
     _dir: tempfile::TempDir,
     socket: String,
     state: Arc<Mutex<State>>,
+    shutdown: Arc<AtomicBool>,
+    listener_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let woke = std::os::unix::net::UnixStream::connect(&self.socket).is_ok();
+        if let Some(handle) = self.listener_thread.take() {
+            // If a test removed the socket path, the listener may still be blocked in accept.
+            if woke || handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 impl Default for Fake {
@@ -176,9 +193,14 @@ impl Fake {
             fail_instance_deletes: false,
         }));
         let shared = Arc::clone(&state);
-        std::thread::spawn(move || {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let listener_shutdown = Arc::clone(&shutdown);
+        let listener_thread = std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
+                if listener_shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 let shared = Arc::clone(&shared);
                 std::thread::spawn(move || serve(stream, &shared));
             }
@@ -187,6 +209,8 @@ impl Fake {
             _dir: dir,
             socket: socket.display().to_string(),
             state,
+            shutdown,
+            listener_thread: Some(listener_thread),
         }
     }
 
@@ -1520,5 +1544,36 @@ fn guest_file(state: &mut State, method: &str, target: &str, head: &str, body: &
             done
         }
         _ => b"HTTP/1.0 405 X\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::Local;
+
+    #[test]
+    fn dropping_unused_fake_releases_listener_state() {
+        for _ in 0..20 {
+            let fake = Fake::new();
+            let state = Arc::clone(&fake.state);
+            drop(fake);
+            assert_eq!(Arc::strong_count(&state), 1, "listener still holds state");
+        }
+    }
+
+    #[test]
+    fn dropping_used_fake_records_no_extra_call() {
+        let fake = Fake::new();
+        fake.insert("/1.0/instances?project=default", json!([]));
+        Local::at(&fake.socket())
+            .instance_names("default", Instant::now() + Duration::from_secs(5))
+            .expect("list instances on the fake");
+
+        let state = Arc::clone(&fake.state);
+        drop(fake);
+        assert_eq!(state.lock().expect("state").calls.len(), 1);
     }
 }

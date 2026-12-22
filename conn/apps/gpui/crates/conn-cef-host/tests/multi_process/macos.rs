@@ -1676,6 +1676,20 @@ fn the_disconnect_grace_waits_for_a_client_and_a_client_cancels_it() {
         "not before the grace: {took:?}"
     );
 
+    // Commander's idle setting keeps a connected host warm even before its first page.
+    let mut daemon = Daemon::start_with(&["--disconnect-grace-ms", "400", "--idle-exit-ms", "0"]);
+    let client = Client::connected(&daemon);
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(daemon.running(), "connected with zero pages");
+    client.exit();
+    let disconnected = Instant::now();
+    let (status, _) = daemon.wait_exit_within(Duration::from_secs(5));
+    assert!(status.success(), "clean exit after disconnect: {status}");
+    assert!(
+        disconnected.elapsed() >= Duration::from_millis(250),
+        "the empty host honors a fresh grace"
+    );
+
     // A client within the grace cancels it, for as long as it stays.
     let mut daemon = Daemon::start_with(&["--disconnect-grace-ms", "400", "--idle-exit-ms", "0"]);
     let mut client = Client::connected(&daemon);

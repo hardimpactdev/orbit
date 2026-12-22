@@ -1856,6 +1856,162 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertEqual({s.deferred for s in steps if s.deferred} - {check.DEFERRED_REASON}, set())
         return kept, deferred
 
+    def cli_steps(self, *paths, task_check=True):
+        # Exercise both entry points without starting any product builds.
+        flags = ["--task-check"] if task_check else []
+        with patch.object(check, "print_plan") as show, patch.object(check, "run_steps", return_value=0) as run:
+            self.cli("plan", *flags, "--paths", *paths)
+            self.cli("run", *flags, "--strict", "--paths", *paths)
+        steps, info = show.call_args.args
+        self.assertEqual(run.call_args.args[0], steps)
+        if task_check:
+            self.assertEqual(info["deferred"], [f"[{s.group}] {s.label}" for s in steps if s.deferred])
+        return steps, info
+
+    def test_only_direct_orbit_crates_run_tests_but_clippy_checks_all_dependents(self):
+        projects = "crates/gateway-projects/src/github/actions/mod.rs"
+        proto = "crates/proto/src/lib.rs"
+        for paths, direct, live in (
+            ([projects], ["orbit-gateway-projects"], True),
+            (["crates/agent/src/lib.rs"], ["orbit-agent"], True),
+            ([proto], ["orbit-proto"], False),
+            ([proto, projects], ["orbit-gateway-projects", "orbit-proto"], True),
+        ):
+            with self.subTest(paths=paths):
+                steps, info = self.cli_steps(*paths)
+                full, original = check.plan(paths)
+                packages = original["orbit_packages"]
+                self.assertIn("orbit-gateway", packages)
+                if direct == ["orbit-agent"]:
+                    self.assertEqual(packages, ["orbit-agent", "orbit-gateway"])
+                self.assertEqual(info["orbit_packages"], packages)
+                self.assertEqual(info["orbit_test_packages"], direct)
+                # Only the two test commands may change in the original sequence.
+                orbit = {s.label: s for s in full if s.group == "orbit"}
+                argv = ["dev/cargo.sh", "test", "--locked", *(a for n in direct for a in ("-p", n))]
+                orbit["test"].argv = argv
+                if live:
+                    orbit["live NATS tests"].argv = [*argv, "live_nats_", "--", "--ignored", "--test-threads=4"]
+                else:
+                    orbit["live NATS tests"].deferred = check.DEFERRED_REASON
+                self.assertEqual(steps[:-1], full)
+                omitted = [n for n in packages if n not in direct]
+                self.assertEqual(steps[-1], check.Step(
+                    "orbit", "reverse-dependent tests", ".",
+                    ["dev/cargo.sh", "test", "--locked", *(a for n in omitted for a in ("-p", n))],
+                    {"CARGO_INCREMENTAL": "0"}, deferred=check.DEFERRED_REASON))
+
+    def test_orbit_direct_tests_include_non_member_inputs_and_exclude_inert_sources(self):
+        proto = "crates/proto/src/lib.rs"
+        for path, extra in (
+            ("node/setup.sh", ["orbit-agent"]),
+            ("node/README.md", []),
+            ("docs/openapi.json", ["orbit-gateway"]),
+            ("dev/fanout/orbit-runtime-refresh", ["orbit-agent", "orbit-slice6-proof"]),
+            ("contracts/gateway-operations/PROVENANCE.md", []),
+            ("crates/core-yaml/src/bin/nightly/main.rs", []),
+            ("crates/core-yaml/src/bin/provider-releases/feeds.rs", []),
+        ):
+            with self.subTest(path=path):
+                _, info = self.cli_steps(proto, path)
+                self.assertEqual(info["orbit_test_packages"], sorted(["orbit-proto", *extra]))
+
+    def test_leaf_and_workspace_wide_orbit_tests_keep_the_original_commands(self):
+        proto = "crates/proto/src/lib.rs"
+        for paths in (["crates/gateway/src/app.rs"], ["Cargo.lock", proto], ["clippy.toml", proto],
+                      ["rust-toolchain.toml", proto], ["unknown-root/file", proto]):
+            with self.subTest(paths=paths):
+                steps, info = self.cli_steps(*paths)
+                full, original = check.plan(paths)
+                self.assertEqual(steps, check.task_check_profile(full))
+                self.assertEqual(info["orbit_packages"], original["orbit_packages"])
+                self.assertNotIn("orbit_test_packages", info)
+
+    def test_plain_and_mac_profiles_keep_reverse_dependent_tests(self):
+        agent = "crates/agent/src/lib.rs"
+        self.assertEqual(self.cli_steps(agent, task_check=False), check.plan([agent]))
+        with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
+            steps, info = self.cli_steps(agent)
+            full, _ = check.plan([agent])
+            self.assertEqual(steps, check.task_check_profile(full))
+            self.assertNotIn("orbit_test_packages", info)
+
+    def test_trusted_only_keeps_tooling_and_defers_every_full_only_step(self):
+        for path in ("tools/ci-plan/surfaces.py", "monorepo/check.py"):
+            with self.subTest(path=path):
+                steps, info = self.cli_steps(path)
+                full, _ = check.plan([path])
+                self.assertEqual([s for s in steps if not s.deferred], [s for s in full if s.group == "tooling"])
+                self.assertEqual([s.label for s in steps[:4]], ["ci-plan unit tests", "check.py unit tests",
+                                                              "import snapshot and history roots", "actionlint"])
+                self.assertEqual([(s.group, s.label) for s in steps if s.deferred == check.DEFERRED_REASON],
+                                 [(s.group, s.label) for s in full if s.group != "tooling"])
+                self.assertEqual(info["orbit_packages"], [])
+                self.assertIn("[orbit] test", info["deferred"])
+                self.assertIn("[conn-server] tools/check.sh --group rust", info["deferred"])
+
+    def test_trusted_exceptions_stay_direct(self):
+        for path in ("monorepo/README.md", "monorepo/test_check.py", "tools/ci-plan/test_plan.py",
+                     ".github/workflows/ci.yml.bak"):
+            self.assertFalse(check.full_trusted(path), path)
+        steps, _ = self.cli_steps("monorepo/check.py", "monorepo/README.md")
+        self.assertEqual({s.group for s in steps if not s.deferred}, {"prose", "tooling"})
+
+    def test_workflow_runs_release_tools_once_unless_server_rust_runs_them(self):
+        workflow = ".github/workflows/ci.yml"
+        for extra in ([], ["conn/apps/server/tools/release/workflows.test.mjs"]):
+            with self.subTest(extra=extra):
+                steps, _ = self.cli_steps(workflow, *extra)
+                local = [s for s in steps if not s.deferred]
+                groups = {"tooling", "conn-server-release-tools"}
+                if extra:
+                    groups.add("gateway-inventory")
+                self.assertEqual({s.group for s in local}, groups)
+                suite, = [s for s in local if s.group == "conn-server-release-tools"]
+                self.assertIn("tools/release/workflows.test.mjs", suite.argv)
+        server = "conn/apps/server/crates/conn-server/src/lib.rs"
+        steps, _ = self.cli_steps(workflow, server)
+        direct, _ = check.plan([server])
+        self.assertEqual([s for s in steps if s.group == "conn-server"],
+                         [s for s in check.task_check_profile(direct) if s.group == "conn-server"])
+        self.assertFalse(any(s.group == "conn-server-release-tools" for s in steps))
+
+    def test_mixed_selector_and_agent_keep_exact_direct_commands_and_inventory(self):
+        agent = "crates/agent/src/lib.rs"
+        steps, info = self.cli_steps("tools/ci-plan/plan.py", agent)
+        direct, scoped = self.cli_steps(agent)
+        self.assertEqual([s for s in steps if not s.deferred and s.group != "tooling"],
+                         [s for s in direct if not s.deferred])
+        self.assertEqual(info["orbit_packages"], scoped["orbit_packages"])
+        self.assertIn("orbit-agent", info["orbit_packages"])
+        self.assertEqual(sum(s.group == "gateway-inventory" and not s.deferred for s in steps), 4)
+
+    def test_mixed_selector_and_projects_keep_tooling_and_narrow_orbit_tests(self):
+        projects = "crates/gateway-projects/src/github/actions/mod.rs"
+        steps, info = self.cli_steps("tools/ci-plan/plan.py", projects)
+        direct, scoped = self.cli_steps(projects)
+        self.assertEqual(info["orbit_packages"], scoped["orbit_packages"])
+        self.assertEqual(info["orbit_test_packages"], ["orbit-gateway-projects"])
+        self.assertEqual([s for s in steps if s.group == "orbit" and not s.deferred],
+                         [s for s in direct if s.group == "orbit" and not s.deferred])
+        self.assertEqual(steps[-1], direct[-1])
+        self.assertTrue(any(s.group == "tooling" and not s.deferred for s in steps))
+
+    def test_inventory_input_is_kept_even_when_the_path_is_trusted(self):
+        with patch.object(surfaces, "gateway_inventory_input", return_value=True):
+            steps, _ = self.cli_steps("tools/ci-plan/surfaces.py")
+        self.assertEqual({s.group for s in steps if not s.deferred}, {"tooling", "gateway-inventory"})
+
+    def test_unknown_and_large_diffs_keep_the_full_profile(self):
+        trusted = "monorepo/check.py"
+        for paths in ([trusted, "unknown-root/file"], [trusted, "conn/apps/server/src/main.rs"],
+                      [trusted, *(f"tools/ci-plan/{i}.py" for i in range(surfaces.LARGE_DIFF))]):
+            with self.subTest(second=paths[1]):
+                steps, _ = self.cli_steps(*paths)
+                full, _ = check.plan(paths)
+                self.assertEqual(steps, check.task_check_profile(full))
+                self.assertIn(("orbit", "test"), {(s.group, s.label) for s in steps if not s.deferred})
+
     def test_remote_control_runs_locally_for_app_and_proto(self):
         expected = {("remote-control", label) for label in ("fmt", "clippy", "test")}
         for path in ("apps/remote-control/src/main.rs", "apps/remote-control/README.md", "crates/proto/src/lib.rs"):
@@ -2006,6 +2162,37 @@ class TaskCheckProfile(unittest.TestCase):
                          [("script", "skipped"), ("flows", "skipped"), ("executed", "failed")])
         self.assertIn("no check step ran", out)
 
+    def test_linux_stops_at_first_failure_and_reports_it(self):
+        later = check.Step("t", "later", ".", ["true"])
+        for failed, code, message in (
+            (check.Step("t", "check", ".", ["false"]), 1, "exit 1"),
+            (check.Step("t", "timeout", ".", ["sh", "-c", "exit 124"]), 2, "exit 124"),
+            (check.Step("t", "needs", ".", ["true"], needs="lint"), 2, "missing lint"),
+            (check.Step("t", "missing", ".", ["no-such-tool-for-check-py"]), 2, "missing no-such-tool"),
+            (check.Step("t", "start", "no-such-directory", ["true"]), 2, "cannot start true"),
+        ):
+            with self.subTest(failed=failed.label), patch.object(check, "run_program", wraps=check.run_program) as run:
+                status, out, document = self.strict_run([failed, later])
+                self.assertNotIn(later, [call.args[0] for call in run.call_args_list])
+                self.assertEqual((status, document["exit_code"]), (code, code), out)
+                kind = "check" if code == 1 else "setup"
+                self.assertEqual(document["status"], f"{kind}_failure")
+                self.assertEqual([(s["step"], s["failure"]) for s in document["steps"]], [(failed.label, kind)])
+                self.assertIn(message, out)
+                self.assertIn("1 failed (", out)
+                self.assertIn(f"\n  [t] {failed.label}", out)
+
+    def test_linux_still_checks_lockfiles_and_plain_strict_still_runs_every_step(self):
+        steps = [check.Step("t", "bad", ".", ["false"]), check.Step("t", "later", ".", ["true"])]
+        with patch.object(check, "LOCKFILES", ["Cargo.lock"]), patch.object(check, "digest", side_effect=["a", "b"]):
+            code, out, document = self.strict_run(steps)
+        self.assertEqual((code, document["exit_code"], document["failures"]), (1, 1, {"check": 1, "setup": 1}))
+        self.assertEqual([s["step"] for s in document["steps"]], ["bad", "unchanged"])
+        self.assertIn("2 failed (1 check, 1 setup)\n  [t] bad (exit 1)\n  [lockfiles] unchanged", out)
+        code, out, document = self.strict_run(steps, task_check=False)
+        self.assertEqual(code, 1, out)
+        self.assertEqual([s["result"] for s in document["steps"]], ["failed", "passed"])
+
 
 class MacTaskCheckProfile(unittest.TestCase):
     """--task-check on a Mac: macOS checks, Remote Control and prose run locally. Other Linux steps go to hosted
@@ -2140,12 +2327,19 @@ class MacTaskCheckProfile(unittest.TestCase):
 
     def test_a_failing_macos_step_still_fails(self):
         steps = [check.Step("conn-desktop", "test", ".", ["true"]),
+                 check.Step("conn-desktop", "later", ".", ["true"]),
                  check.Step("orbit", "test", ".", ["true"], deferred=check.MAC_DEFERRED_REASON)]
         steps[0].argv = ["sh", "-c", "exit 3"]
         import contextlib
         import io
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(check.run_steps(steps, None, strict=True, task_check=True), 1)
+        self.assertIn("PASS  [conn-desktop] later", out.getvalue())
+
+    def test_trusted_change_keeps_the_mac_profile(self):
+        with patch.object(check, "print_plan") as show:
+            TaskCheckProfile.cli(self, "plan", "--task-check", "--paths", "monorepo/check.py")
+        self.assertEqual(show.call_args.args[0], self.profiled("monorepo/check.py"))
 
     def test_the_linux_profile_is_unchanged(self):
         with patch.object(check, "IS_MAC", False), patch.object(check, "IS_LINUX", True):

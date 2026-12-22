@@ -51,6 +51,14 @@ pub(crate) fn product_artifact(
         SigningProduct::OrbitApp => {
             Some((ArtifactKey::MacosOrbit, "orbit-macos-arm64.zip".to_owned()))
         }
+        SigningProduct::RemoteControl => Some((
+            ArtifactKey::MacosRemoteControl,
+            "orbit-remote-control-macos-arm64.zip".to_owned(),
+        )),
+        SigningProduct::Annotator => Some((
+            ArtifactKey::MacosAnnotator,
+            "annotator-macos-arm64.zip".to_owned(),
+        )),
         SigningProduct::CommanderIos => None,
     }
 }

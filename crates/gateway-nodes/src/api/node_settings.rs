@@ -104,6 +104,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "nested_memory_cap_gib",
     "max_concurrent_vms",
     "task_instances",
+    "task_priority",
     "task_slots",
 ];
 
@@ -336,6 +337,19 @@ pub(super) fn apply_settings_patch(
     if let Some(v) = opt_u8(map, "max_concurrent_vms")? {
         next.max_concurrent_vms = v;
     }
+    if let Some(value) = map.get("task_priority") {
+        next.task_priority = match value {
+            Value::Null => None,
+            _ => Some(
+                value
+                    .as_i64()
+                    .and_then(|v| i32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        ApiError::validation("task_priority", "Expected an integer or null.")
+                    })?,
+            ),
+        };
+    }
     if let Some(v) = opt_bool(map, "task_instances")? {
         next.task_instances = v;
     }
@@ -358,12 +372,13 @@ pub(super) fn apply_settings_patch(
             ),
         ));
     }
-    // Only a Linux node takes task_instances and task_slots; clearing either with null is fine anywhere.
-    if map.get("task_instances").is_some_and(|v| !v.is_null()) && effective_platform != "linux" {
+    if map.get("task_instances").is_some_and(|v| !v.is_null())
+        && !matches!(effective_platform, "linux" | "macos")
+    {
         return Err(ApiError::validation(
             "task_instances",
             format!(
-                "only a Linux node takes task_instances; node {} runs {effective_platform}",
+                "only a Linux or macOS node takes task_instances; node {} runs {effective_platform}",
                 current.name,
             ),
         ));
@@ -814,12 +829,14 @@ async fn update_node(
             && lan_ip.is_none();
         if let Some(next) = &fresh_settings {
             sdb::set_settings(&fresh.name, next).await?;
-            // A higher cap lets queued task starts run: the signal goes out once this transaction commits. A lower or
-            // equal cap sends none.
-            if next.concurrent_vms() > fresh.settings.concurrent_vms() {
+            if fresh.platform == "macos"
+                && (next.concurrent_vms() > fresh.settings.concurrent_vms()
+                    || next.task_instances != fresh.settings.task_instances
+                    || next.task_priority != fresh.settings.task_priority)
+            {
                 crate::extensions::vm_capacity_raised(&fresh.name).await?;
             }
-            if linux_task_settings_changed(&fresh.settings, next) {
+            if fresh.platform == "linux" && linux_task_settings_changed(&fresh.settings, next) {
                 crate::extensions::linux_task_capacity_changed().await?;
             }
         }

@@ -123,6 +123,7 @@ pub fn ipc_error_summary(err: &IpcError) -> String {
         IpcError::TimedOut => "timed_out".into(),
         IpcError::Cancelled => "cancelled".into(),
         IpcError::Disconnected => "disconnected".into(),
+        IpcError::Poisoned => "stream_poisoned".into(),
         IpcError::Malformed(_) => "malformed".into(),
         IpcError::Codec(conn_web_proto::CodecError::TooLarge(_)) => "too_large".into(),
         IpcError::Codec(_) => "codec".into(),

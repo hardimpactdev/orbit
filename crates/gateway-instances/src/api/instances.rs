@@ -1194,7 +1194,22 @@ async fn create_instance(
         }
         let recorded = recorded_placement(&p, &c, files.is_some()).await?;
         let linux_restricted = files.is_some() && c.runner.is_none();
-        let existing = idb::by_name(p.id, &name).await?;
+        let mut existing = idb::by_name(p.id, &name).await?;
+        // A rolled-back capacity refusal can relinquish its name and ports for
+        // a different Mac or a corrected template. Recheck inside admission before
+        // replacing the record so a running VM or failed rollback stays pinned.
+        if let (Some(copy), Some(runner), Some(_)) = (&existing, &c.runner, &files)
+            && copy.status == status::FAILED
+            && idb::restricted_guest(copy.id).await?
+            && let Some(template) = idb::vm_template(copy.id).await?
+            && (copy.node != runner.node || template != runner.vm_template.name)
+            && idb::vm_create_refused(copy.id).await?
+            && !crate::operations::instances::busy(copy.id, &ops::holding_kinds()).await
+        {
+            assert_retry(copy, &p, &copy.node, &c)?;
+            idb::delete(copy.id).await?;
+            existing = None;
+        }
         if linux_restricted
             && recorded.is_none()
             && let Some(existing) = &existing

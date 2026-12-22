@@ -304,6 +304,10 @@ REMOTE_CONTROL = "apps/remote-control/"
 REMOTE_CONTROL_INPUTS = (
     "crates/proto/", "crates/core-yaml/", "contracts/gateway-operations/", "contracts/hub-operations/",
 )
+RUST_BUILD_CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}
+# The standalone build runs from apps/remote-control. Cargo and rustup also
+# read its ancestors' configuration, but the root lockfile belongs to Orbit.
+REMOTE_CONTROL_CONFIG = RUST_BUILD_CONFIG | {"apps/" + path for path in RUST_BUILD_CONFIG}
 # The static PHP definition, its pins and the build and proof scripts, whose tests also read the
 # publishing workflow. Validated in tooling; static-php.yml builds, proves and publishes on main.
 STATIC_PHP = ("tools/static-php/", ".github/workflows/static-php.yml")
@@ -331,10 +335,10 @@ CONN_INERT = (
 # Top-level entries outside conn/ that Orbit's planner already understands (or ignores on
 # purpose, as before the import). A new top-level entry is unknown and runs everything.
 ORBIT_KNOWN = (
-    "apps/**", "crates/**", "dev/**", "docs/**", "node/**", "scripts/**", "swamp/**", "tools/**",
+    "apps/**", "crates/**", "dev/**", "docs/**", "node/**", "proofs/**", "scripts/**", "swamp/**", "tools/**",
     ".agents/**", ".claude/**", ".config/**", ".github/**", "contracts/**",
     "AGENTS.md", "AGENTS.orbit.md", "CLAUDE.md", "README.md", "LICENSE", ".gitignore", "t3.json",
-    "Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml", *TRUSTED_PROSE,
+    "Cargo.toml", "Cargo.lock", "clippy.toml", *RUST_BUILD_CONFIG, *TRUSTED_PROSE,
 )
 
 # Root CI jobs that check (not release). plan.py emits a subset; gate.py requires exactly it.
@@ -374,6 +378,12 @@ CONN_RENDERER_FILES = ("conn/docs/flow.js", "conn/docs/flows-data.js",
 
 def conn_renderer_input(path: str) -> bool:
     return conn_chart(path) or path in CONN_RENDERER_FILES
+
+
+def remote_control_input(path: str) -> bool:
+    if path.startswith(REMOTE_CONTROL) or path in REMOTE_CONTROL_CONFIG or path == "Cargo.toml":
+        return True
+    return path.startswith(REMOTE_CONTROL_INPUTS) and not any(match(path, pattern) for pattern in CONTRACTS_INERT)
 
 
 def under(path: str, folder: str) -> bool:
@@ -840,7 +850,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if not under(path, "conn"):
             result.orbit_paths.add(path)
             inert = any(match(path, pattern) for pattern in CONTRACTS_INERT)
-            if not inert and path.startswith((REMOTE_CONTROL, *REMOTE_CONTROL_INPUTS)):
+            if remote_control_input(path):
                 result.remote_control = True
             api_input = not inert and (
                 any(path == s or (s.endswith("/") and path.startswith(s)) for s in SCHEMAS)

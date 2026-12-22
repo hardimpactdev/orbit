@@ -398,6 +398,8 @@ pub struct AppState {
     pub presence: presence::Presence,
     /// Hub's NATS connection transitions (`(generation, connected)`), bumped on every connect, disconnect, and slow consumer.
     pub nats_connection: Arc<tokio::sync::watch::Sender<(u64, bool)>>,
+    /// Coalesced post-commit changes to the node egress inventory.
+    pub egress_changed: Arc<tokio::sync::Notify>,
     /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
     pub realtime_url: Option<Arc<str>>,
     /// The idle sleep of development containers.
@@ -498,6 +500,7 @@ impl AppState {
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
             nats_connection,
+            egress_changed: Arc::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
@@ -522,6 +525,7 @@ impl AppState {
     /// background, so node contact fails as it does for an offline node.
     pub async fn offline() -> Self {
         let nats = async_nats::ConnectOptions::new()
+            .request_timeout(Some(std::time::Duration::from_millis(50)))
             .retry_on_initial_connect()
             .connect("nats://127.0.0.1:1")
             .await
@@ -559,6 +563,7 @@ impl AppState {
             ),
             presence: presence::Presence::default(),
             nats_connection: Arc::new(tokio::sync::watch::Sender::new((0_u64, false))),
+            egress_changed: Arc::default(),
             realtime_url: None,
             log_streams: logs::Streams::default(),
             github_api: DEFAULT_GITHUB_API.into(),
@@ -788,6 +793,17 @@ mod serving_tests {
 mod broker_tests {
     use super::*;
     use crate::db::broker::{BrokerOwner, CREATE_TABLE};
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_nats_requests_time_out_promptly() {
+        let state = AppState::offline().await;
+        let request = state.nats.request("test.offline", Default::default());
+        let error = tokio::time::timeout(std::time::Duration::from_secs(1), request)
+            .await
+            .expect("offline NATS requests should fail within one second")
+            .expect_err("the offline client cannot receive a reply");
+        assert_eq!(error.kind(), async_nats::RequestErrorKind::TimedOut);
+    }
 
     fn database(dir: &tempfile::TempDir, statements: &[&str]) -> std::path::PathBuf {
         let path = dir.path().join("orbit.db");

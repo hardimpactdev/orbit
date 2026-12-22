@@ -64,11 +64,9 @@ mod tests {
         assert!(first.start_time_us > 0);
         assert_eq!(process_incarnation(pid), Some(first), "stable");
 
-        let spawn = crate::spawn::TEST_SPAWNS.read().expect("spawn barrier");
-        let mut child = std::process::Command::new("/usr/bin/true")
-            .spawn()
-            .expect("spawn");
-        drop(spawn);
+        let mut child =
+            crate::spawn::spawn_test_child(&mut std::process::Command::new("/usr/bin/true"))
+                .expect("spawn");
         let child_pid = child.id();
         child.wait().expect("reap");
         assert_eq!(process_incarnation(child_pid), None, "reaped");

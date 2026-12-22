@@ -28,6 +28,15 @@
 //! [`PanelServiceClient::detach`]) only disconnects: the service keeps its sessions for their
 //! disconnect grace, and a service this client spawned is reaped whenever it exits.
 //! [`PanelServiceClient::shutdown`] stops the service.
+//!
+//! **Full duplex.** [`PanelServiceClient::split`] hands the connection to a dedicated reader
+//! ([`ClientReader`], which blocks until a whole message arrived, however late or fragmented its
+//! frames) and a dedicated writer ([`ClientWriter`], each message written whole within
+//! [`WRITE_TIMEOUT`]), each on a handle of its own ([`Connection::try_clone`]), and keeps the
+//! service process and an independent way to close the connection in a [`ClientControl`]. A read
+//! is never cut by a deadline in the middle of a frame; a frame cut any other way poisons the
+//! connection for both halves (`conn_web::ipc`), and either half's failure means the service is
+//! gone.
 
 use crate::READY_LINE;
 use crate::channel::{ChannelMismatch, channel_name, check_build_channel};
@@ -38,13 +47,14 @@ use conn_panel_service_proto::{
 };
 use conn_web::AppChannel;
 use conn_web::ipc::{
-    self, Connection, IpcError, PeerIdentity, PeerRequirement, PeerRole, ReadLimit,
+    self, Connection, IpcError, PeerIdentity, PeerRequirement, PeerRole, ReadLimit, ShutdownHandle,
 };
 use conn_web::spawn::{Exit, Spawned, SpawnedChild, process_path, spawn_detached};
 use std::ffi::OsString;
 use std::io::{self, BufRead as _, BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -82,6 +92,9 @@ pub struct ClientOptions {
     pub exit_grace: Duration,
     /// More arguments for a service this client starts (development test hooks).
     pub extra_args: Vec<OsString>,
+    /// `--log-file` for a service this client starts: its lifecycle log
+    /// ([`crate::lifelog`]). Its folder must exist; the service never creates it.
+    pub log_file: Option<PathBuf>,
 }
 
 impl ClientOptions {
@@ -107,6 +120,7 @@ impl ClientOptions {
             ready_timeout: DEFAULT_READY_TIMEOUT,
             exit_grace: DEFAULT_EXIT_GRACE,
             extra_args: Vec::new(),
+            log_file: None,
         }
     }
 
@@ -124,6 +138,10 @@ impl ClientOptions {
         if let Some(idle) = self.idle_exit {
             args.push("--idle-exit-ms".into());
             args.push(idle.as_millis().to_string().into());
+        }
+        if let Some(path) = &self.log_file {
+            args.push("--log-file".into());
+            args.push(path.clone().into());
         }
         args.extend(self.extra_args.iter().cloned());
         args
@@ -165,7 +183,8 @@ pub enum ClientError {
 impl From<IpcError> for ClientError {
     fn from(err: IpcError) -> Self {
         match err {
-            IpcError::Disconnected => Self::Disconnected,
+            // A stream cut mid-frame was shut down: the service is as gone as after a clean end.
+            IpcError::Disconnected | IpcError::Poisoned => Self::Disconnected,
             IpcError::Cancelled => Self::Cancelled,
             IpcError::TimedOut => Self::TimedOut("waiting for the panel service".into()),
             other => Self::Ipc(other),
@@ -636,10 +655,6 @@ impl PanelServiceClient {
         self.child.is_some()
     }
 
-    fn connection(&mut self) -> Result<&mut Connection, ClientError> {
-        self.connection.as_mut().ok_or(ClientError::Disconnected)
-    }
-
     /// Sends `command`, written whole within the service's write timeout.
     ///
     /// # Errors
@@ -647,31 +662,59 @@ impl PanelServiceClient {
     /// [`ClientError::Disconnected`] when the service is gone or does not read, or
     /// [`ClientError::Codec`].
     pub fn send(&mut self, command: &ShellToService) -> Result<(), ClientError> {
-        let frames = self.chunker.encode(command, &[])?;
-        let deadline = Instant::now() + WRITE_TIMEOUT;
-        let connection = self.connection()?;
-        for frame in frames {
-            connection.send_raw_frame_until(&frame, Some(deadline))?;
-        }
-        Ok(())
+        let connection = self.connection.as_mut().ok_or(ClientError::Disconnected)?;
+        send_on(connection, &mut self.chunker, command)
     }
 
     /// Receives the next message within `limit`.
     ///
     /// # Errors
     ///
-    /// [`ClientError::Disconnected`] when the service closed the connection,
-    /// [`ClientError::TimedOut`], [`ClientError::Cancelled`], or [`ClientError::Codec`] for a
-    /// malformed message (drop the client then).
+    /// [`ClientError::Disconnected`] when the service closed the connection (or an earlier frame
+    /// was cut), [`ClientError::TimedOut`], [`ClientError::Cancelled`], or
+    /// [`ClientError::Codec`] for a malformed message (drop the client then). A deadline or
+    /// cancel that cuts a frame poisons the connection: every later call is `Disconnected`.
     pub fn recv(&mut self, limit: ReadLimit<'_>) -> Result<ServiceToShell, ClientError> {
-        loop {
-            let frame = self.connection()?.recv_raw_frame_limited(limit)?;
-            if let Some(message) = self.reassembler.push(&frame)? {
-                let mut decoded: ServiceToShell = message.decode()?;
-                decoded.put_body(message.body);
-                return Ok(decoded);
+        let connection = self.connection.as_mut().ok_or(ClientError::Disconnected)?;
+        recv_on(connection, &mut self.reassembler, limit)
+    }
+
+    /// Splits the client into a reader, a writer and their control, for one thread each (see
+    /// the module docs). A service this client spawned goes with the control.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Disconnected`] when the connection is gone, or [`ClientError::Ipc`] when
+    /// its socket could not be duplicated (the client is closed then).
+    pub fn split(mut self) -> Result<SplitClient, ClientError> {
+        let connection = self.connection.take().ok_or(ClientError::Disconnected)?;
+        let halves = connection.try_clone().and_then(|writer| {
+            let shutdown = connection.shutdown_handle()?;
+            Ok((writer, shutdown))
+        });
+        let (writer, shutdown) = match halves {
+            Ok(halves) => halves,
+            Err(err) => {
+                connection.shutdown();
+                return Err(ClientError::Ipc(err));
             }
-        }
+        };
+        Ok(SplitClient {
+            reader: ClientReader {
+                connection,
+                reassembler: std::mem::take(&mut self.reassembler),
+            },
+            writer: ClientWriter {
+                connection: writer,
+                chunker: std::mem::take(&mut self.chunker),
+            },
+            control: ClientControl {
+                shutdown,
+                pid: self.peer.pid,
+                child: Mutex::new(self.child.take()),
+                exit_grace: self.exit_grace,
+            },
+        })
     }
 
     /// Disconnects and leaves the service running; see the module docs.
@@ -699,23 +742,207 @@ impl PanelServiceClient {
         if let Some(connection) = self.connection.take() {
             connection.shutdown();
         }
-        if let Some(mut child) = self.child.take() {
-            child
-                .wait_or_kill(self.exit_grace)
-                .map_err(|err| ClientError::Launch(format!("waiting for the service: {err}")))?;
-            return Ok(());
+        wait_for_exit(self.child.take(), self.peer.pid, self.exit_grace)
+    }
+}
+
+/// Encodes `command` and writes its frames whole within [`WRITE_TIMEOUT`].
+fn send_on(
+    connection: &mut Connection,
+    chunker: &mut Chunker,
+    command: &ShellToService,
+) -> Result<(), ClientError> {
+    let frames = chunker.encode(command, &[])?;
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    for frame in frames {
+        connection.send_raw_frame_until(&frame, Some(deadline))?;
+    }
+    Ok(())
+}
+
+/// Reads frames within `limit` until one completes a message.
+fn recv_on(
+    connection: &mut Connection,
+    reassembler: &mut Reassembler,
+    limit: ReadLimit<'_>,
+) -> Result<ServiceToShell, ClientError> {
+    loop {
+        let frame = connection.recv_raw_frame_limited(limit)?;
+        if let Some(message) = reassembler.push(&frame)? {
+            let mut decoded: ServiceToShell = message.decode()?;
+            decoded.put_body(message.body);
+            return Ok(decoded);
         }
-        let deadline = Instant::now() + self.exit_grace;
-        while alive(self.peer.pid) {
-            if Instant::now() >= deadline {
-                return Err(ClientError::TimedOut(format!(
-                    "the panel service {} did not exit",
-                    self.peer.pid
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits for the service to exit once its connection is closed: a `child` this client spawned
+/// is killed after `grace`; another process is only watched.
+fn wait_for_exit(
+    child: Option<SpawnedChild>,
+    pid: i32,
+    grace: Duration,
+) -> Result<(), ClientError> {
+    if let Some(mut child) = child {
+        child
+            .wait_or_kill(grace)
+            .map_err(|err| ClientError::Launch(format!("waiting for the service: {err}")))?;
+        return Ok(());
+    }
+    let deadline = Instant::now() + grace;
+    while alive(pid) {
+        if Instant::now() >= deadline {
+            return Err(ClientError::TimedOut(format!(
+                "the panel service {pid} did not exit"
+            )));
         }
-        Ok(())
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// A client split for full duplex ([`PanelServiceClient::split`]).
+#[derive(Debug)]
+pub struct SplitClient {
+    /// The receiving half, for a dedicated reader thread.
+    pub reader: ClientReader,
+    /// The sending half, for a dedicated writer thread.
+    pub writer: ClientWriter,
+    /// Closes the connection from any thread and owns the service process.
+    pub control: ClientControl,
+}
+
+/// The receiving half of a split client.
+#[derive(Debug)]
+pub struct ClientReader {
+    connection: Connection,
+    reassembler: Reassembler,
+}
+
+impl ClientReader {
+    /// A reader on its own handle of an authenticated connection that spoke the preamble already.
+    #[must_use]
+    pub fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            reassembler: Reassembler::new(),
+        }
+    }
+
+    /// Waits as long as it takes for the next whole message.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Disconnected`] when the connection ended, was closed
+    /// ([`ClientControl::disconnect`]) or was cut mid-frame by either half, or
+    /// [`ClientError::Codec`] / [`ClientError::Ipc`] for a malformed message. Every error ends
+    /// the connection.
+    pub fn recv(&mut self) -> Result<ServiceToShell, ClientError> {
+        self.recv_limited(ReadLimit::default())
+    }
+
+    /// [`ClientReader::recv`] within `limit`; see [`PanelServiceClient::recv`].
+    ///
+    /// # Errors
+    ///
+    /// As [`PanelServiceClient::recv`].
+    pub fn recv_limited(&mut self, limit: ReadLimit<'_>) -> Result<ServiceToShell, ClientError> {
+        recv_on(&mut self.connection, &mut self.reassembler, limit)
+    }
+}
+
+/// The sending half of a split client.
+#[derive(Debug)]
+pub struct ClientWriter {
+    connection: Connection,
+    chunker: Chunker,
+}
+
+impl ClientWriter {
+    /// A writer on its own handle of an authenticated connection that spoke the preamble already.
+    #[must_use]
+    pub fn new(connection: Connection) -> Self {
+        Self {
+            connection,
+            chunker: Chunker::new(),
+        }
+    }
+
+    /// Sends `command`, written whole within the service's write timeout.
+    ///
+    /// # Errors
+    ///
+    /// As [`PanelServiceClient::send`]. A message cut part-way poisons the connection, so the
+    /// reader ends too.
+    pub fn send(&mut self, command: &ShellToService) -> Result<(), ClientError> {
+        send_on(&mut self.connection, &mut self.chunker, command)
+    }
+}
+
+/// What the owner of a split client keeps: an independent way to close the connection and the
+/// service process. Dropping it closes the connection and reaps a spawned service whenever it
+/// exits, leaving the service running.
+#[derive(Debug)]
+pub struct ClientControl {
+    shutdown: ShutdownHandle,
+    pid: i32,
+    child: Mutex<Option<SpawnedChild>>,
+    exit_grace: Duration,
+}
+
+impl ClientControl {
+    /// A control over `shutdown` for the service process `pid` this client did not spawn.
+    #[must_use]
+    pub fn new(shutdown: ShutdownHandle, pid: i32, exit_grace: Duration) -> Self {
+        Self {
+            shutdown,
+            pid,
+            child: Mutex::new(None),
+            exit_grace,
+        }
+    }
+
+    /// The service's process id.
+    #[must_use]
+    pub fn service_pid(&self) -> u32 {
+        self.pid.unsigned_abs()
+    }
+
+    /// Closes the connection both ways: a blocked read or write ends at once, and the service
+    /// sees this shell go. Idempotent.
+    pub fn disconnect(&self) {
+        self.shutdown.shutdown();
+    }
+
+    /// Closes the connection, then waits for a service that was asked to stop to exit, killing
+    /// one this client spawned after the exit grace.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::TimedOut`] when the process did not exit, or [`ClientError::Launch`] when
+    /// waiting for it failed.
+    pub fn wait_exit(&self) -> Result<(), ClientError> {
+        self.disconnect();
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        wait_for_exit(child, self.pid, self.exit_grace)
+    }
+}
+
+impl Drop for ClientControl {
+    fn drop(&mut self) {
+        self.shutdown.shutdown();
+        let child = self
+            .child
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(child) = child {
+            child.reap_eventually();
+        }
     }
 }
 

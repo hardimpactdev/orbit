@@ -38,11 +38,11 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
             publish=None,
             ref=MAIN_REF, repo=CANONICAL_REPOSITORY,
             apple_sign_station=False, apple_sign_technician=False, apple_sign_commander=False,
-            apple_sign_orbit=False,
+            apple_sign_orbit=False, apple_sign_remote_control=False,
             apple_deliver_polar=False, apple_deliver_chromium=False,
             run_attempt=None, plan_attempt=None, verdict_attempt=None,
             station_attempt=None, technician_attempt=None, commander_attempt=None,
-            orbit_attempt=None, ios_attempt=None,
+            orbit_attempt=None, remote_control_attempt=None, ios_attempt=None,
             checks_only=False):
     """A list of problems; empty when the run passes."""
     problems = []
@@ -99,10 +99,12 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
     station_wanted = canonical_main_push and apple_sign_station
     technician_wanted = canonical_main_push and apple_sign_technician and agent_changed and publish is True
     commander_wanted = canonical_main_push and apple_sign_commander
+    remote_control_wanted = canonical_main_push and apple_sign_remote_control
     orbit_wanted = canonical_main_push and apple_sign_orbit
     polar_wanted = canonical_main_push and apple_deliver_polar
     chromium_wanted = canonical_main_push and apple_deliver_chromium
-    apple_signing_wanted = station_wanted or technician_wanted or commander_wanted or orbit_wanted or polar_wanted
+    apple_signing_wanted = (station_wanted or technician_wanted or commander_wanted or orbit_wanted
+                            or remote_control_wanted or polar_wanted)
     for job in APPLE_SIGNING_JOBS:
         state = result(job)
         if state is None:
@@ -135,6 +137,8 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
                 required_attempts.append(("apple-signing-inputs (technician)", technician_attempt))
             if commander_wanted:
                 required_attempts.append(("apple-signing-inputs (commander)", commander_attempt))
+            if remote_control_wanted:
+                required_attempts.append(("apple-signing-inputs (remote-control)", remote_control_attempt))
             if orbit_wanted:
                 required_attempts.append(("apple-signing-inputs (orbit)", orbit_attempt))
             if polar_wanted:
@@ -175,6 +179,7 @@ def main(argv=None):
         apple_sign_station=os.environ.get("APPLE_SIGN_STATION") == "true",
         apple_sign_technician=os.environ.get("APPLE_SIGN_TECHNICIAN") == "true",
         apple_sign_commander=os.environ.get("APPLE_SIGN_COMMANDER") == "true",
+        apple_sign_remote_control=os.environ.get("APPLE_SIGN_REMOTE_CONTROL") == "true",
         apple_sign_orbit=os.environ.get("APPLE_SIGN_ORBIT") == "true",
         apple_deliver_polar=os.environ.get("APPLE_DELIVER_POLAR") == "true",
         apple_deliver_chromium=os.environ.get("APPLE_DELIVER_CHROMIUM") == "true",
@@ -184,6 +189,7 @@ def main(argv=None):
         station_attempt=os.environ.get("APPLE_SIGNING_STATION_ATTEMPT", ""),
         technician_attempt=os.environ.get("APPLE_SIGNING_TECHNICIAN_ATTEMPT", ""),
         commander_attempt=os.environ.get("APPLE_SIGNING_COMMANDER_ATTEMPT", ""),
+        remote_control_attempt=os.environ.get("APPLE_SIGNING_REMOTE_CONTROL_ATTEMPT", ""),
         orbit_attempt=os.environ.get("APPLE_SIGNING_ORBIT_ATTEMPT", ""),
         ios_attempt=os.environ.get("APPLE_SIGNING_IOS_ATTEMPT", ""),
         checks_only=checks_only,

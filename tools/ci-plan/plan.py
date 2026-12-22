@@ -50,7 +50,7 @@ NATS_CORE_PACKAGES = frozenset({
     "orbit-gateway-core", "orbit-gateway-projects", "orbit-gateway-schedules",
     "orbit-gateway-websockets",
 })
-CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}
+CONFIG = surfaces.RUST_BUILD_CONFIG
 # Neither feature-gated Core YAML binary ships. Their sources select the same
 # offline checks. Library and catalog changes also select downstream consumers.
 CORE_YAML = "orbit-core-yaml"

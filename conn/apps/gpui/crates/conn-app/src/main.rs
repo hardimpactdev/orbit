@@ -207,6 +207,9 @@ fn main() {
     conn_web::host_client::attach::set_attach_observer(Some(|note| handover::note(note)));
     // The CEF host's own lifecycle log, and a note in `handover.log` whenever a host session ends.
     handover::install_cef_host_diagnostics();
+    // The panel service's own lifecycle log, and a note in `handover.log` whenever Commander
+    // loses its connection to the service.
+    handover::install_panel_service_diagnostics();
     let guest = handover::incoming();
     if guest.is_some() {
         if let Some(ms) = ms_since_process_start() {
@@ -349,10 +352,8 @@ fn main() {
         if guest.is_none() {
             // Become the active app with the window in front, as a launched app should.
             cx.activate(true);
-            // Chromium starts on its first use (a Browser tab, an agent's page, an embedded
-            // document). Only its download and helper apps are prepared now, off the main
-            // thread. A handover guest prepares them once the old process exits.
-            runtime_warmup::prepare_after_launch();
+            // Window creation and its first draw never wait for Chromium.
+            runtime_warmup::start_exclusive(cx, handover::exclusive);
         }
         window
             .update(cx, |_, window, cx| {

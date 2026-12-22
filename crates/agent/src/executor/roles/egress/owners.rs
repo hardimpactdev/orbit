@@ -19,6 +19,9 @@ use serde_json::Value;
 use super::{Config, Settings};
 use crate::executor::{accounts, roles::instances};
 
+/// Allow for cold Incus reads on hosts with many Instances.
+const INCUS_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) fn directory(user: &str) -> PathBuf {
     Path::new("/run").join(user)
 }
@@ -202,7 +205,7 @@ fn try_refresh(settings: &Settings) -> anyhow::Result<()> {
     }
     let cfg = Config::from_settings(settings);
     publish(&cfg, || {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + INCUS_READ_TIMEOUT;
         let address = orbit_incus::Inner::node(None)
             .and_then(|client| client.network_address(&instances::bridge(settings), deadline))
             .map_err(|e| anyhow::anyhow!("{}", e.detail))?
@@ -221,6 +224,10 @@ fn publish(cfg: &Config, read: impl FnOnce() -> anyhow::Result<Owners>) -> anyho
     PUBLISHER.publish(|| {
         let dir = directory(&cfg.user);
         let gid = accounts::gid(&cfg.user).map_err(anyhow::Error::msg)?;
+        let policy = crate::egress_policy::directory(&cfg.user);
+        fs::create_dir_all(&policy)?;
+        chown(&policy, Some(0), Some(gid))?;
+        fs::set_permissions(&policy, fs::Permissions::from_mode(0o750))?;
         replace(&dir, (0, gid), read)
     })
 }
@@ -282,10 +289,20 @@ struct Owners {
 
 impl Owners {
     fn read(cfg: &Config, gateway: Ipv4Addr, subnet: Ipv4Cidr) -> anyhow::Result<Self> {
-        let listed: Vec<Container> = orbit_incus::Local::default()
+        Self::read_from(&orbit_incus::Local::default(), cfg, gateway, subnet)
+    }
+
+    fn read_from(
+        client: &orbit_incus::Local,
+        cfg: &Config,
+        gateway: Ipv4Addr,
+        subnet: Ipv4Cidr,
+    ) -> anyhow::Result<Self> {
+        // Keep frozen owners because the subscription does not refresh on thaw.
+        let listed: Vec<Container> = client
             .query(
-                "/1.0/instances?all-projects=true&recursion=2",
-                Instant::now() + Duration::from_secs(5),
+                "/1.0/instances?all-projects=true&recursion=2&filter=status%20ne%20Stopped",
+                Instant::now() + INCUS_READ_TIMEOUT,
             )
             .map_err(|error| anyhow::anyhow!("{}", error.detail))?;
         Ok(Self::inventory(listed, &cfg.projects, gateway, subnet))
@@ -360,6 +377,44 @@ mod tests {
             "10.1.0.1".parse().unwrap(),
             "10.1.0.0/24".parse().unwrap(),
         )
+    }
+
+    #[test]
+    fn proxy_identity_queries_non_stopped_instances_and_keeps_frozen_owners() {
+        let fake = orbit_incus::fake::Fake::new();
+        let cfg = Config::from_settings(&crate::executor::roles::tests::settings("orbit-test"));
+        let target = "/1.0/instances?all-projects=true&recursion=2&filter=status%20ne%20Stopped";
+        let running = Ipv4Addr::new(10, 1, 0, 4);
+        let frozen = Ipv4Addr::new(10, 1, 0, 5);
+        let container = |name: &str, status: &str, ip: Ipv4Addr| {
+            json!({
+                "project": "orbit-test-instances", "name": name, "status": status,
+                "state": {"network": {"eth0": {"addresses": [{"family": "inet", "address": ip}]}}}
+            })
+        };
+        fake.insert(
+            target,
+            json!([
+                container("instance-7", "Running", running),
+                container("instance-8", "Frozen", frozen),
+                {"project": "orbit-test-instances", "name": "instance-9", "status": "Running"}
+            ]),
+        );
+
+        let owners = Owners::read_from(
+            &orbit_incus::Local::at(&fake.socket()),
+            &cfg,
+            "10.1.0.1".parse().unwrap(),
+            "10.1.0.0/24".parse().unwrap(),
+        )
+        .unwrap();
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "GET");
+        assert_eq!(calls[0].target, target);
+        assert!(owners.awaiting_address);
+        let list = OwnerList::from_claims(1, owners.claims);
+        assert_eq!(list.owners, [(running, 7), (frozen, 8)].into());
     }
 
     #[test]

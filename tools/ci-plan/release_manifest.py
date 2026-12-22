@@ -109,6 +109,7 @@ CANDIDATE_KEYS = {"schema", "outcome", "version", "source_commit", "source_tree"
 #   the promoted bytes, not a build of the candidate's source; the Hub must not present it as one, and
 #   the private producer (the iPhone app, signed on Nick's Mac) clears it by building it into a later
 #   candidate. A promoted manifest's `pending` must satisfy this same policy.
+REMOTE_CONTROL = "remote-control-darwin-arm64"
 EXTERNAL_PRODUCERS = {"station-linux-x86_64": ".github/workflows/station-linux.yml"}
 PENDING_POLICY = {
     # Legacy promoted manifests may carry a pre-CI-build pending iOS entry until a candidate builds it.
@@ -610,6 +611,9 @@ def verified_promoted(root: Path, manifest: dict, digest: str, expected: str | N
             and is_ancestor(root, previous["source_commit"], source)):
         raise ManifestError("promoted manifest: previous must be the promotion digest, version and source "
                             "commit of an ancestor release")
+    # Promotions before the first standalone build have no Remote Control entry.
+    if isinstance(manifest["artifacts"], dict) and REMOTE_CONTROL not in manifest["artifacts"]:
+        components = {k: v for k, v in components.items() if k != REMOTE_CONTROL}
     verify_entries(manifest["artifacts"], components, "promoted manifest", keys=(*ENTRY, "build"),
                    version=release_version, ref=production_ref)
     verify_pending(manifest["pending"], components, "promoted manifest")
@@ -805,7 +809,11 @@ def prepare(root: Path, *, version: str | None, builds: dict | None, run: dict,
         builds = builds(version, sorted(affected))
     prepared["builds"] = builds
     rebuilt, deferred = verified_builds(builds, head, run, affected, version, components)
-    prepared["artifacts"] = carry_forward(prior["artifacts"], rebuilt) if prior else rebuilt
+    previous = prior["artifacts"] if prior else {}
+    artifacts = previous | rebuilt
+    if missing := set(components) - artifacts.keys():
+        raise ManifestError(f"first release must build {sorted(missing)}")
+    prepared["artifacts"] = artifacts
     prepared["pending"] = next_pending(prior, rebuilt, deferred, head)
     return prepared
 
@@ -883,7 +891,7 @@ LINUX_ASSETS = {
 }
 # Unsigned Apple signing inputs verified by apple-signing-inputs.yml, by artifact. They are never the
 # signed distributables: their references say so (SIGNING_INPUT_REF), and the Hub's signing replaces them.
-SIGNING_INPUT_TARGETS = ("station-darwin-arm64", "technician-darwin-arm64", "commander-darwin-arm64",
+SIGNING_INPUT_TARGETS = (REMOTE_CONTROL, "station-darwin-arm64", "technician-darwin-arm64", "commander-darwin-arm64",
                          "orbit-darwin-arm64", "commander-ios-arm64")
 SIGNING_INPUT_REF = "apple-signing-input:"
 STATION_LINUX = "station-linux-x86_64"

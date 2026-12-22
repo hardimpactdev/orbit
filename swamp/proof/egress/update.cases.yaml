@@ -2,7 +2,7 @@ command: egress:update
 commands: [egress:show]
 chart: egress/update
 target: gateway
-sources: [gateway]
+sources: [gateway, app-dev]
 baseline: [operations]
 parallel: 1
 
@@ -54,3 +54,59 @@ cases:
               - {path: data.egress_allow_domains, equals: []}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: live-instance-policy
+    batch: service-fleet
+    exclusive: true
+    covers: [project, publication, denial, restart, clear]
+    summary: A Project restriction survives a proxy restart and disappears when the list is cleared.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
+    act:
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {egress_allow_domains: ["*.allowed.example"]}
+          expect: {status: 200, request: none}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            proxy="http://$(ip route show default | awk 'NR==1 {print $3}'):3128"
+            for attempt in $(seq 1 20); do
+              result=$(curl --noproxy '' -sS -x "$proxy" -w '%{http_code}' http://hub.orbit/)
+              if [ "$result" = 'egress.domain_not_allowed403' ]; then exit 0; fi
+              sleep 1
+            done
+            exit 1
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -e
+            test -s /var/lib/orbit-proxy/egress.json
+            systemctl restart orbit-proxy.service
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            proxy="http://$(ip route show default | awk 'NR==1 {print $3}'):3128"
+            result=$(curl --noproxy '' --retry 5 --retry-connrefused -sS -x "$proxy" -w '%{http_code}' http://hub.orbit/)
+            test "$result" = 'egress.domain_not_allowed403'
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {egress_allow_domains: []}
+          expect: {status: 200, request: none}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            proxy="http://$(ip route show default | awk 'NR==1 {print $3}'):3128"
+            for attempt in $(seq 1 20); do
+              result=$(curl --noproxy '' -sS -x "$proxy" -w '%{http_code}' http://hub.orbit/)
+              if [ "$result" = 'forbidden403' ]; then exit 0; fi
+              sleep 1
+            done
+            exit 1

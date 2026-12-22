@@ -356,6 +356,23 @@ fn dev_host_location(
     Err(WebError::NotInstalled)
 }
 
+/// The host that sent HostExiting. If either start time is unavailable, the same PID
+/// cannot be proved to be a successor.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DepartingHost {
+    pub(crate) pid: u32,
+    pub(crate) start_time_us: Option<u64>,
+}
+
+impl DepartingHost {
+    fn matches(self, pid: i32) -> bool {
+        u32::try_from(pid) == Ok(self.pid)
+            && self.start_time_us.is_none_or(|start| {
+                ipc::process_incarnation(self.pid).is_none_or(|now| now.start_time_us == start)
+            })
+    }
+}
+
 /// How a session launches its host.
 #[derive(Clone, Debug)]
 pub struct HostOptions {
@@ -389,6 +406,8 @@ pub struct HostOptions {
     /// or leaving, a staged copy in use, a launch that lost the lock race, a replaced host
     /// exiting) before it gives up. A launch's own stall timeout comes on top.
     pub contention_budget: Duration,
+    /// Never adopt a final handshake from the session that just said goodbye.
+    pub(crate) departing: Option<DepartingHost>,
 }
 
 impl HostOptions {
@@ -408,6 +427,7 @@ impl HostOptions {
             idle_exit_ms: None,
             stage_dir: None,
             contention_budget: DEFAULT_CONTENTION_BUDGET,
+            departing: None,
         }
     }
 

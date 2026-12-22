@@ -964,13 +964,36 @@ async fn node_remove_operation_checks_the_guards_before_contact(app: Application
     }
 }
 
+fn unreachable_node() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Err("node unreachable".into()));
+        s.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
 /// A removal that cannot reach the agent frees the node and leaves its records; the node takes records again.
-#[laravel::test(app = crate::app::testing)]
+#[laravel::test(app = unreachable_node)]
 async fn failed_node_remove_contact_leaves_the_node_whole(app: Application) {
     let state = state(&app).await;
-    online_node(&state).await;
+    let agent = state.bus.agent().unwrap();
+    db::insert_node("n", "h", &[], Utc::now()).await.unwrap();
+    db::record_seal_key("n", &agent.seal_key("n"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("n", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+
     let err = crate::operations::node_remove((*state).clone(), "n".into(), false).await;
     assert!(err.is_err());
+    assert!(
+        agent
+            .runs()
+            .iter()
+            .any(|r| r.kind == orbit_proto::action::NODE_REMOVE)
+    );
     assert!(db::get_node("n").await.unwrap().is_some());
     assert!(!db::node_removal::claimed("n").await.unwrap());
     exec("INSERT INTO firewall_rules (node, action, port, protocol, source, status, drift, created_at, updated_at)

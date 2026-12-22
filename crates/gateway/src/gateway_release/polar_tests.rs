@@ -117,16 +117,19 @@ fn verified_candidate(commit: &str, run_id: u64, run_attempt: u32) -> VerifiedCi
     }
 }
 
-fn inspection_for(commits: &[&str], candidate: VerifiedCiSigningInput) -> SigningInspection {
-    SigningInspection {
+// Cooldown tests keep several full product snapshots alive across await points.
+fn inspection_for(commits: &[&str], candidate: VerifiedCiSigningInput) -> Box<SigningInspection> {
+    Box::new(SigningInspection {
         branch_head: commits[0].into(),
         main_commits: commits.iter().map(|s| (*s).to_owned()).collect(),
         agent_station: ProductDiscovery::None,
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::Candidate(candidate),
-    }
+        annotator: ProductDiscovery::None,
+    })
 }
 
 fn eligible_revalidation(
@@ -476,7 +479,7 @@ async fn revalidation_before_deliver_aborts_superseded_commit_without_installing
                         // Newer verified Polar commit landed before deliver!
                         Ok(PolarRevalidation::Superseded {
                             newer_commit: COMMIT_NEW.into(),
-                            inspection: Box::new(insp_new),
+                            inspection: insp_new,
                         })
                     }
                 }
@@ -2322,7 +2325,7 @@ async fn supersession_and_cancellation_still_exit_promptly_during_backoff(app: A
                             if is_superseded {
                                 Ok(PolarRevalidation::Superseded {
                                     newer_commit: COMMIT_NEW.into(),
-                                    inspection: Box::new(insp_new),
+                                    inspection: insp_new,
                                 })
                             } else {
                                 Ok(eligible_revalidation(&insp_old, &cand_old))

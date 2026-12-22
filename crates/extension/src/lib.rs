@@ -285,7 +285,7 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// The typed signal that Linux `app-dev` node `node`'s agent is back: the node came online, or a new agent process
+    /// The typed signal that a task node's agent is back: the node came online, or a new agent process
     /// took over while the node stayed online (an update, a crash or a manual restart). Sent once per such change, never on a timer. An order the agent refused
     /// or missed while it was offline, old or restarting may now succeed. The Gateway waits for the hook in a background
     /// task, so it may wait for the extension's own locks.
@@ -313,9 +313,8 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
-    /// The typed signal that macOS node `node` may run more task VMs than before, sent after the change commits: its
-    /// `max_concurrent_vms` setting rose above the cap in force. It is only an invalidation: the extension reads the
-    /// cap and its own records again. The hook must not wait for the work it starts.
+    /// A Mac's capacity, eligibility or template inventory may have changed.
+    /// The extension rechecks admission after commit without waiting for provisioning.
     fn vm_capacity_raised<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }

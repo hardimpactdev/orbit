@@ -1734,7 +1734,7 @@
                   },
                   "settings": {
                     "$ref": "#/components/schemas/NodeRoleSettings",
-                    "description": "Patch of per-node role settings; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`. `max_concurrent_vms` (macOS only), `task_instances`, and `task_slots` (Linux only) take effect in the Gateway at once without `node:converge`."
+                    "description": "Patch of per-node role settings; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`. `max_concurrent_vms` (macOS only), `task_instances` (Linux and macOS), `task_priority`, and `task_slots` (Linux only) take effect in the Gateway at once without `node:converge`."
                   },
                   "dns_server_override": {
                     "type": [
@@ -2103,7 +2103,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Updates the same role settings as the `settings` field of `PATCH /api/v1/nodes/{node}`. Omitted fields keep their values. Send null for a field to clear its override. Run node converge to apply the settings, except `max_concurrent_vms`, `task_instances`, and `task_slots`, which take effect in the Gateway at once.",
+        "description": "Updates the same role settings as the `settings` field of `PATCH /api/v1/nodes/{node}`. Omitted fields keep their values. Send null for a field to clear its override. Run node converge to apply the settings, except `max_concurrent_vms`, `task_instances`, `task_priority`, and `task_slots`, which take effect in the Gateway at once.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -2377,7 +2377,7 @@
                   },
                   "settings": {
                     "$ref": "#/components/schemas/NodeRoleSettings",
-                    "description": "Optional patch of per-node role settings persisted before the role runs; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`. Platform guards apply here as well (`max_concurrent_vms` is macOS-only; `task_instances` and `task_slots` are Linux-only, while `null` clears on any platform)."
+                    "description": "Optional patch of per-node role settings persisted before the role runs; send `null` for a field to clear it back to its default. Changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` returns `409 node.role_active`. Platform guards apply here as well (`max_concurrent_vms` is macOS-only; `task_instances` accepts Linux and macOS and `task_slots` is Linux-only, while `null` clears on any platform)."
                   }
                 },
                 "additionalProperties": false
@@ -17823,22 +17823,127 @@
     "/api/v1/ai-router/models": {
       "get": {
         "operationId": "ai-router-model-list",
-        "summary": "List AI Router models",
+        "summary": "List AI Router models and family selections",
+        "description": "Requires an authenticated WireGuard peer with Gateway access. Read the recorded model rows and inspect current family pins without contacting a provider. Before the first collection, data and both catalog lists are empty.",
         "tags": [
           "Extensions"
         ],
         "responses": {
           "200": {
-            "description": "Model entries from the latest snapshot."
+            "description": "Models and family selections from the last successful snapshot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiRouterModels"
+                }
+              }
+            }
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
           },
           "409": {
-            "description": "The extension is disabled or AI Router has not been set up."
+            "description": "The extension is off (`extension.disabled`) or AI Router has no setup (`ai_router.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "503": {
-            "description": "The snapshot could not be read."
+            "description": "AI Router could not read the snapshot (`ai_router.snapshot_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "ai-router-model-pin",
+        "summary": "Pin a model for one AI Router family or clear its pin",
+        "description": "Requires an authenticated WireGuard peer with Gateway access. The change persists and takes effect on success. Set model to a concrete, currently offered member of the provider and family, including an older release, or send null to resume automatic selection. Unknown families, mismatched or unavailable models and missing fields return `422 validation.failed`. A refusal leaves the last good catalog and pins unchanged. Errors never echo submitted values.",
+        "tags": [
+          "Extensions"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Change one family. Omitting model is invalid.",
+                "additionalProperties": false,
+                "required": [
+                  "provider",
+                  "family",
+                  "model"
+                ],
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Provider key from the catalog."
+                  },
+                  "family": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Family key within this provider."
+                  },
+                  "model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "description": "Concrete model ID or explicit null to clear a pin, even when its model is unavailable."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The updated model list and catalog.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiRouterModels"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`) or AI Router has no setup (`ai_router.disabled`). Another writer may hold the lock (`extension.busy`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "AI Router could not read or persist the snapshot (`ai_router.snapshot_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -25279,7 +25384,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. A todo task starts only under an approval of its current brief version: the start checks it on admission and again in the transaction that binds the task Instance and saves the first turn, so an edit that lands while the copy is made fails the start with `tasks.brief_review_required` and no turn runs. A running or reviewing task's recovery needs no approval. A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the start holds no Instance, slot or queue place and never records `start_failed`. Every start path checks blockers before admission and again right before the copy is bound. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project (checked on GitHub): a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`); a blocker without a recorded merge commit, or a check GitHub cannot answer, runs no turn, refuses the start with `409 tasks.blocker_unverified` and flags a resumed start `start_failed`. A blocker in another Project is checked for its completion only.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A macOS task takes a slot on a compatible Mac. If none is free, the task waits in the shared Mac FIFO with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A local capacity refusal tries the remaining compatible Macs before returning to the original queue position. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. A todo task starts only under an approval of its current brief version: the start checks it on admission and again in the transaction that binds the task Instance and saves the first turn, so an edit that lands while the copy is made fails the start with `tasks.brief_review_required` and no turn runs. A running or reviewing task's recovery needs no approval. A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the start holds no Instance, slot or queue place and never records `start_failed`. Every start path checks blockers before admission and again right before the copy is bound. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project (checked on GitHub): a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`); a blocker without a recorded merge commit, or a check GitHub cannot answer, runs no turn, refuses the start with `409 tasks.blocker_unverified` and flags a resumed start `start_failed`. A blocker in another Project is checked for its completion only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -25360,7 +25465,7 @@
             }
           },
           "503": {
-            "description": "The task's macOS runner node is offline (`node.unavailable`; `details.node` names it). Nothing was reserved.",
+            "description": "The legacy runner hint is offline and no pool member can serve its template (`node.unavailable`; `details.node` names it). Nothing was reserved.",
             "content": {
               "application/json": {
                 "schema": {
@@ -32127,6 +32232,179 @@
           }
         }
       },
+      "AiRouterModels": {
+        "type": "object",
+        "description": "Model discovery metadata only. Excludes accounts, quotas and credentials.",
+        "required": [
+          "data",
+          "catalog"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "description": "Original rows, including aliases. Existing readers can continue to read data alone.",
+            "items": {
+              "type": "object",
+              "description": "The original model row.",
+              "required": [
+                "id",
+                "provider"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Advertised model ID."
+                },
+                "provider": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Provider key."
+                },
+                "canonical_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Advertised target of an alias when present."
+                }
+              }
+            }
+          },
+          "catalog": {
+            "$ref": "#/components/schemas/AiRouterModelCatalog"
+          }
+        }
+      },
+      "AiRouterModelCatalog": {
+        "type": "object",
+        "description": "Replayable snapshot of public model metadata. Consumers can use this object without the original data rows.",
+        "additionalProperties": false,
+        "required": [
+          "schema_version",
+          "revision",
+          "families",
+          "models"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Monotonic across restarts. Advances when the published catalog changes. An unchanged collection or repeated pin keeps the same revision."
+          },
+          "families": {
+            "type": "array",
+            "description": "One selection per provider and family, ordered by provider then family key. Includes unavailable pins.",
+            "items": {
+              "$ref": "#/components/schemas/AiRouterModelFamily"
+            }
+          },
+          "models": {
+            "type": "array",
+            "description": "One row per provider and model ID, ordered by provider then ID. Includes older releases and search-only rows.",
+            "items": {
+              "$ref": "#/components/schemas/AiRouterCatalogModel"
+            }
+          }
+        }
+      },
+      "AiRouterModelFamily": {
+        "type": "object",
+        "description": "Hub curates Claude (fable, opus, sonnet, haiku), Codex (astra, sol, terra, luna), Antigravity (neon, carbon, helium) and Grok (grok when enabled).",
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "family",
+          "label",
+          "latest",
+          "effective",
+          "pin"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Provider key."
+          },
+          "family": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Stable family key scoped to the provider."
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Family display label without the release version."
+          },
+          "latest": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "Highest offered release by numeric version components, ignoring dates and effort suffixes. New releases become latest automatically. Null when no member is offered."
+          },
+          "effective": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "Concrete launch ID selected by the pin or, without a pin, by latest. Null means unavailable. Never fall back to latest when a pinned model disappears."
+          },
+          "pin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "description": "Persistent model ID or null for automatic selection. A missing model stays pinned until restored or cleared."
+          }
+        }
+      },
+      "AiRouterCatalogModel": {
+        "type": "object",
+        "description": "Public model metadata. Match a member to a family by provider and family key.",
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "id",
+          "legacy"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Provider key."
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Concrete model ID. Antigravity uses the launchable base ID such as gemini-4-neon so the client can supply thought_level separately."
+          },
+          "display_name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Sanitized provider display name when supplied."
+          },
+          "family": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Present only for selectable family members, including earlier releases. Duplicate aliases, effort variants and unrelated models have no family."
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^[0-9]+(\\.[0-9]+)*$",
+            "description": "Numeric components without a date or effort suffix. Omit when unknown, including for gemini-helium."
+          },
+          "legacy": {
+            "type": "boolean",
+            "description": "False only for the effective model of a family. Other releases and unmapped rows remain searchable."
+          }
+        }
+      },
       "MetricsProcessStatus": {
         "type": "string",
         "enum": [
@@ -37199,14 +37477,23 @@
             "minimum": 1,
             "maximum": 2,
             "default": 2,
-            "description": "The most task VMs the Gateway runs at once on a macOS node (default `2`, the Apple Virtualization.framework limit on concurrent VMs); only a macOS node takes it (`422 validation.failed` otherwise). A task start that finds no free slot waits in the node's first-in, first-out queue. It takes effect in the Gateway at once, without `node:converge`: a lower cap stops no running VM and only limits later starts, and a higher cap starts queued tasks immediately."
+            "description": "The most task VMs the Gateway runs at once on a macOS node (default `2`, the Apple Virtualization.framework limit on concurrent VMs); only a macOS node takes it (`422 validation.failed` otherwise). A task start that finds no free slot waits in the shared Mac FIFO queue. It takes effect in the Gateway at once, without `node:converge`: a lower cap stops no running VM and only limits later starts, and a higher cap starts queued tasks immediately."
           },
           "task_instances": {
             "type": [
               "boolean",
               "null"
             ],
-            "description": "Whether this Linux `app-dev` node is opted into running Orbit task Instances (`true` enables admission, `false` disables it, `null` clears the override). Only a Linux node accepts non-null values (`422 validation.failed` on `macos` or `ipados`); `null` clears on any platform. Takes effect in the Gateway immediately without `node:converge` and never stops existing running Instances."
+            "description": "Whether this Linux app-dev or macOS node accepts pooled task Instances. A null value clears the override. Changes take effect without node convergence."
+          },
+          "task_priority": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": -1000,
+            "maximum": 1000,
+            "description": "Mac task placement priority. Higher values fill first. Unset or null means zero. This Gateway-only setting takes effect immediately."
           },
           "task_slots": {
             "type": [
@@ -38981,7 +39268,7 @@
           "since",
           "position"
         ],
-        "description": "A requested start that waits. `instance.default_seed_in_flight`: the Project's default is creating or refreshing its seed, or catching up with its branch; the Gateway rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name. `instance.task_capacity_reached`: every opted-in Linux `app-dev` candidate node for the Project's default is at its `task_slots` ceiling of awake task Instances, offline, missing a ready replica, or out of Conn ports; the start waits in the durable Linux FIFO queue (preserving `queued_at`) and wakes without timers on post-commit task Instance destroy, sleep, failed create, replica verification, node online, node task settings enable/raise, default readiness/promotion, or Gateway startup, draining without head-of-line blocking across Projects. `instance.vm_limit_reached`: the task's macOS runner node has no free VM slot (`max_concurrent_vms`) or starts queued ahead, or the host refused the VM at its own limit; the start waits in the node's first-in, first-out queue and the next release of a slot (a task that ends, fails or is cancelled) or a higher cap starts it, never a timer. `tasks.blocked`: a task in `blocked_by` has not completed; the start holds no Instance, host, VM slot or queue place (`position` is null) and `blocker_ids` names the tasks it waits for. The end of a blocker, a change of `blocked_by` or the Gateway's start look at it again; the task starts through the normal start path once every blocker completed. A blocker that ended `cancelled` or `failed`, or that was deleted with its Project, keeps it waiting and flags it `blocker_ended`. `tasks.base_behind_blockers`: the task's copy started from a commit that does not contain the merge commit of a blocker in the same Project; the copy was removed and the start waits for a newer seed of the default, resuming whenever copy admission may have reopened.",
+        "description": "A requested start that waits. `instance.default_seed_in_flight`: the Project's default is creating or refreshing its seed, or catching up with its branch; the Gateway rechecks copy admission whenever it may have reopened and resumes the start with the same reserved Instance name. `instance.task_capacity_reached`: every opted-in Linux `app-dev` candidate node for the Project's default is at its `task_slots` ceiling of awake task Instances, offline, missing a ready replica, or out of Conn ports; the start waits in the durable Linux FIFO queue (preserving `queued_at`) and wakes without timers on post-commit task Instance destroy, sleep, failed create, replica verification, node online, node task settings enable/raise, default readiness/promotion, or Gateway startup, draining without head-of-line blocking across Projects. `instance.vm_limit_reached` means the start waits in the shared Mac FIFO for a compatible template and free slot. Releases, settings changes, reconnects and template reports wake the queue. `tasks.blocked`: a task in `blocked_by` has not completed; the start holds no Instance, host, VM slot or queue place (`position` is null) and `blocker_ids` names the tasks it waits for. The end of a blocker, a change of `blocked_by` or the Gateway's start look at it again; the task starts through the normal start path once every blocker completed. A blocker that ended `cancelled` or `failed`, or that was deleted with its Project, keeps it waiting and flags it `blocker_ended`. `tasks.base_behind_blockers`: the task's copy started from a commit that does not contain the merge commit of a blocker in the same Project; the copy was removed and the start waits for a newer seed of the default, resuming whenever copy admission may have reopened.",
         "properties": {
           "code": {
             "type": "string",
@@ -39006,7 +39293,7 @@
               "null"
             ],
             "minimum": 1,
-            "description": "The start's 1-based place in its macOS node's queue (`instance.vm_limit_reached`) or the Linux capacity FIFO queue (`instance.task_capacity_reached`); null for a wait on the default's seed or on blockers."
+            "description": "The start's 1-based place in the shared Mac FIFO (`instance.vm_limit_reached`) or the Linux capacity FIFO queue (`instance.task_capacity_reached`); null for a wait on the default's seed or on blockers."
           },
           "blocker_ids": {
             "type": [
@@ -39023,15 +39310,17 @@
       "TaskRunner": {
         "type": "object",
         "required": [
-          "node",
           "vm_template"
         ],
         "properties": {
           "node": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "minLength": 1,
             "maxLength": 63,
-            "description": "A macOS node, by name. It needs no app-dev role; it must exist and run macOS (`422 validation.failed` with `details.node` otherwise), and be online when a task starts (`503 node.unavailable`)."
+            "description": "Optional macOS node hint. The named Mac can also serve the template without pool opt-in or while template reports are empty. A nonempty report must include the exact name."
           },
           "vm_template": {
             "type": "string",
@@ -39048,7 +39337,7 @@
           }
         },
         "additionalProperties": false,
-        "description": "A macOS runner target: the macOS node and VMPal template a task's Instance runs on, instead of a clone of the Project's Linux `default` on an app-dev node."
+        "description": "The VMPal template required by a macOS task. Online Macs with task_instances enabled and the exact template fill by descending task_priority, held slots and VM limit, then ascending node name."
       },
       "TaskInsightsSummary": {
         "type": "object",

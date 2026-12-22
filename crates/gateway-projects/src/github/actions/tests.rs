@@ -604,11 +604,123 @@ async fn the_checks_reader_still_reads_every_page_and_refuses_a_changing_count()
 const JOB_LOG: &str = "api.github.com/repositories/1486801149/actions/jobs/77/logs";
 
 #[test]
+fn a_split_error_marker_anchors_the_last_error_even_at_an_exact_line_boundary() {
+    let failure = "test café ... FAILED\r\n##[error]exit 1\r\n";
+    let log = format!("##[error]earlier\n{failure}cleanup\n");
+    for split in 0..=log.len() {
+        let mut tail = JobLogTail::new(failure.len());
+        let (first, second) = log.as_bytes().split_at(split);
+        tail.push(first);
+        tail.push(second);
+        assert_eq!(tail.finish(), failure, "split at byte {split}");
+    }
+}
+
+#[test]
+fn an_error_excerpt_is_bounded_after_redaction_even_without_a_final_newline() {
+    let mut tail = JobLogTail::new(64);
+    tail.push("TOKEN=x\n".repeat(10).as_bytes());
+    tail.push(b"##[error]failed with TOKEN=synthetic");
+    let excerpt = tail.finish();
+    assert!(excerpt.len() <= 64);
+    assert_eq!(
+        excerpt,
+        "TOKEN=[REDACTED]\n##[error]failed with TOKEN=[REDACTED]"
+    );
+}
+
+#[test]
+fn an_error_with_a_multiline_credential_hides_the_entire_value_and_cleanup() {
+    let mut tail = JobLogTail::new(4096);
+    let log = b"test failed\n##[error]TOKEN=\"synthetic first\nsecond\"\npost-job cleanup\n";
+    for chunk in log.chunks(4) {
+        tail.push(chunk);
+    }
+    let excerpt = tail.finish();
+    assert!(!excerpt.contains("first"));
+    assert!(!excerpt.contains("second"));
+    assert!(!excerpt.contains("cleanup"));
+    assert_eq!(excerpt, "test failed\n##[error]TOKEN=[REDACTED]\n");
+
+    let mut incomplete = JobLogTail::new(4096);
+    incomplete.push(b"##[error]TOKEN='synthetic unfinished");
+    assert_eq!(incomplete.finish(), "##[error]TOKEN=[REDACTED]");
+}
+
+#[test]
+fn an_error_with_a_long_credential_keeps_the_redacted_line() {
+    for max in [32, 4096] {
+        let mut tail = JobLogTail::new(max);
+        let log = format!("##[error]TOKEN={}\ncleanup\n", "x".repeat(2 * max));
+        for chunk in log.as_bytes().chunks(4) {
+            tail.push(chunk);
+        }
+        assert_eq!(tail.finish(), "##[error]TOKEN=[REDACTED]\n");
+    }
+
+    for token in [
+        "a-b_!".repeat(8192),
+        format!("\"{}\"", "several words ".repeat(1024)),
+    ] {
+        let mut tail = JobLogTail::new(64);
+        let log = format!("failed\n##[error]TOKEN={token} exit 1\ncleanup\n");
+        tail.push(log.as_bytes());
+        assert_eq!(tail.finish(), "failed\n##[error]TOKEN=[REDACTED] exit 1\n");
+    }
+}
+
+#[test]
+fn long_credentials_preserve_redaction_boundaries_in_error_excerpts() {
+    let payload = "x".repeat(8192);
+    let cases = [
+        format!("##[error]Bearer {payload},PASSWORD=\"synthetic second\"\n"),
+        format!("##[error]https://user:{payload}@host.test failed\n"),
+        format!("##[error]eyJabcdefgh.eyJ{payload}.signature\n"),
+    ];
+    for (case, line) in cases.iter().enumerate() {
+        let expected = orbit_redact::redact_credentials(line);
+        assert!(expected.contains(orbit_redact::REDACTED));
+        let log = format!("{line}post-job cleanup\n");
+        for size in [4, log.len()] {
+            let mut tail = JobLogTail::new(4096);
+            for chunk in log.as_bytes().chunks(size) {
+                tail.push(chunk);
+            }
+            let excerpt = tail.finish();
+            assert!(!excerpt.contains("xxxxxxxx"));
+            assert!(!excerpt.contains("synthetic") && !excerpt.contains("second"));
+            assert!(excerpt == expected, "case {case}, chunk size {size}");
+        }
+    }
+}
+
+#[test]
+fn an_error_line_must_fit_whole_after_redaction() {
+    let expected = "##[error]TOKEN=[REDACTED]\n";
+    let log = b"diagnostic\n##[error]TOKEN=synthetic_value_for_testing\ncleanup\n";
+    let mut exact = JobLogTail::new(expected.len());
+    exact.push(log);
+    assert_eq!(exact.finish(), expected);
+
+    let mut short = JobLogTail::new(expected.len() - 1);
+    short.push(log);
+    assert!(short.finish().is_empty());
+
+    let mut oversized = JobLogTail::new(64);
+    oversized.push(format!("##[error]{}\ncleanup\n", "long diagnostic ".repeat(100)).as_bytes());
+    assert!(oversized.finish().is_empty());
+}
+
+#[test]
 fn a_log_tail_keeps_whole_lines_of_the_end_and_redacts_credentials() {
     let log = "first line\nsecond line\nexport GITHUB_TOKEN=ghs_0123456789abcdefghij\nerror: lint failed\n";
-    let tail = log_tail(log.as_bytes(), 70, log.len());
+    let mut tail = JobLogTail::new(70);
+    tail.push(log.as_bytes());
     // The cut lands inside the second line, so the tail starts on the next whole line.
-    assert_eq!(tail, "export GITHUB_TOKEN=[REDACTED]\nerror: lint failed\n");
+    assert_eq!(
+        tail.finish(),
+        "export GITHUB_TOKEN=[REDACTED]\nerror: lint failed\n"
+    );
     // A log shorter than the tail is kept whole.
     assert_eq!(log_tail(b"ok\n", 60, 3), "ok\n");
     // Redaction that lengthens the text still keeps it within the bound, ending on the last line.
@@ -671,13 +783,36 @@ async fn a_job_log_tail_is_bounded_redacted_and_refused_cleanly() {
 }
 
 #[laravel::test(app = crate::app::testing)]
+async fn a_job_log_tail_keeps_the_failure_before_post_job_cleanup() {
+    let actions = client().await;
+    let failure = "error[E0308]: mismatched types\n2026-12-22T12:00:00Z ##[error]Process completed with exit code 1.\n";
+    let cleanup = "always(): upload artifacts\nPost job cleanup.\n".repeat(120);
+    let log = format!("{}{failure}{cleanup}", "compiling dependency\n".repeat(300));
+    let _http = client::fake()
+        .with(JOB_LOG, client::response().body(log))
+        .prevent_stray_requests();
+
+    let tail = actions.job_log_tail(77, 4096).await.unwrap();
+    assert!(tail.len() <= 4096);
+    assert!(tail.ends_with(failure));
+    assert!(tail.starts_with("compiling dependency\n"));
+}
+
+#[laravel::test(app = crate::app::testing)]
 async fn a_job_log_stops_downloading_at_its_limit() {
     let actions = client().await;
     let line = format!("{}\n", "x".repeat(1023));
     let mut log = line.repeat(LOG_DOWNLOAD_LIMIT / line.len() + 10);
-    log.push_str("never read\n");
+    log.push_str("##[error]never read\n");
+    let failure = "test failed\n##[error]exit 1\n";
+    let anchored = format!("{failure}{log}");
     let _http = client::fake()
-        .with(JOB_LOG, client::response().body(log))
+        .with(
+            JOB_LOG,
+            client::sequence()
+                .push(client::response().body(log))
+                .push(client::response().body(anchored)),
+        )
         .prevent_stray_requests();
     let tail = actions.job_log_tail(77, 4096).await.unwrap();
     assert!(
@@ -685,4 +820,5 @@ async fn a_job_log_stops_downloading_at_its_limit() {
         "{tail}"
     );
     assert!(!tail.contains("never read"));
+    assert_eq!(actions.job_log_tail(77, 4096).await.unwrap(), failure);
 }

@@ -1,20 +1,17 @@
-//! The per-host FIFO queue of macOS task starts (`task/start`, `task/slot-release`).
+//! The shared FIFO queue of macOS task starts (`task/start`, `task/slot-release`).
 //!
 //! Apple's Virtualization.framework runs at most two macOS VMs per host, so the Gateway holds one slot per task
 //! Instance per host (`max_concurrent_vms`, default `2`) and queues a start that finds none free. Slots and queue
 //! entries are `task_instances` records ([`store::admit`]); this module only starts queued entries.
 //!
-//! Each host with a queue has one drain worker, parked on a [`Notify`]. Nothing polls and no timer runs: the worker
+//! The Mac pool has one drain worker, parked on a [`Notify`]. Nothing polls and no timer runs: the worker
 //! wakes only on a typed [`wake`] that comes after a change commits (a VM removed, a start refused or failed at once, a
 //! cap raised, or the Gateway starting). A wake that comes while a drain runs stores one permit, so the worker reads the
 //! queue again once the drain ends.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
 };
 
 use chrono::Utc;
@@ -24,38 +21,33 @@ use tokio::sync::{Notify, watch};
 
 use crate::{SLUG, lifecycle, store, tasks};
 
-/// One host's wake permit, and how many wakes it has had and how many its worker has handled.
+/// One queue's wake permit, and how many wakes it has had and how many its worker has handled.
 struct HostQueue {
     notify: Notify,
     requested: AtomicU64,
     handled: watch::Sender<u64>,
 }
 
-/// The drain workers of an application: one per macOS host plus one FIFO worker for Linux task
-/// starts waiting on shared Linux node capacity.
+/// One worker per platform, shared by every host.
 #[derive(Default)]
 pub(crate) struct Queues {
-    hosts: Mutex<HashMap<String, Arc<HostQueue>>>,
+    mac_capacity: AtomicU64,
+    mac: Mutex<Option<Arc<HostQueue>>>,
     linux: Mutex<Option<Arc<HostQueue>>>,
 }
 
 impl Queues {
-    fn hosts(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<HostQueue>>> {
-        self.hosts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn linux_slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<HostQueue>>> {
         self.linux
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The host's queue, and whether this call made it (its worker still has to start).
-    fn queue(&self, node: &str) -> (Arc<HostQueue>, bool) {
-        let mut hosts = self.hosts();
-        if let Some(queue) = hosts.get(node) {
+    fn queue(slot: &Mutex<Option<Arc<HostQueue>>>) -> (Arc<HostQueue>, bool) {
+        let mut slot = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(queue) = slot.as_ref() {
             return (Arc::clone(queue), false);
         }
         let queue = Arc::new(HostQueue {
@@ -63,36 +55,44 @@ impl Queues {
             requested: AtomicU64::new(0),
             handled: watch::Sender::new(0),
         });
-        hosts.insert(node.to_owned(), Arc::clone(&queue));
-        (queue, true)
-    }
-
-    /// The Linux FIFO queue, and whether this call made it (its worker still has to start).
-    fn linux_queue(&self) -> (Arc<HostQueue>, bool) {
-        let mut linux = self.linux_slot();
-        if let Some(queue) = linux.as_ref() {
-            return (Arc::clone(queue), false);
-        }
-        let queue = Arc::new(HostQueue {
-            notify: Notify::new(),
-            requested: AtomicU64::new(0),
-            handled: watch::Sender::new(0),
-        });
-        *linux = Some(Arc::clone(&queue));
+        *slot = Some(Arc::clone(&queue));
         (queue, true)
     }
 }
 
-/// Sends the typed wake signal for `node`'s queue. Call it only after the change that may free a slot has committed.
-pub(crate) async fn wake(host: &Arc<dyn Host>, node: &str) {
+/// Sends the typed wake signal for the Mac FIFO. Call it only after the change that may free a slot has committed.
+pub(crate) async fn wake(host: &Arc<dyn Host>) {
+    notify_mac(host, MacWake::CapacityChanged).await;
+}
+
+pub(crate) async fn mac_epoch() -> u64 {
+    laravel::resolve::<Queues>()
+        .await
+        .map_or(0, |queues| queues.mac_capacity.load(Ordering::SeqCst))
+}
+
+/// Redrain a missed wake without announcing new capacity to other in-flight attempts.
+pub(crate) async fn redrain(host: &Arc<dyn Host>) {
+    notify_mac(host, MacWake::Redrain).await;
+}
+
+enum MacWake {
+    CapacityChanged,
+    Redrain,
+}
+
+async fn notify_mac(host: &Arc<dyn Host>, reason: MacWake) {
     let Ok(queues) = laravel::resolve::<Queues>().await else {
-        tracing::warn!(node, "the task VM queues are not registered");
+        tracing::warn!("the task VM queues are not registered");
         return;
     };
-    let (queue, created) = queues.queue(node);
+    if matches!(reason, MacWake::CapacityChanged) {
+        queues.mac_capacity.fetch_add(1, Ordering::SeqCst);
+    }
+    let (queue, created) = Queues::queue(&queues.mac);
     queue.requested.fetch_add(1, Ordering::SeqCst);
     if created {
-        laravel::task::spawn(run(Arc::clone(host), node.to_owned(), Arc::clone(&queue)));
+        laravel::task::spawn(run(Arc::clone(host), Arc::clone(&queue)));
     }
     queue.notify.notify_one();
 }
@@ -104,7 +104,7 @@ pub(crate) async fn wake_linux(host: &Arc<dyn Host>) {
         tracing::warn!("the Linux task queue is not registered");
         return;
     };
-    let (queue, created) = queues.linux_queue();
+    let (queue, created) = Queues::queue(&queues.linux);
     queue.requested.fetch_add(1, Ordering::SeqCst);
     if created {
         laravel::task::spawn(run_linux(Arc::clone(host), Arc::clone(&queue)));
@@ -124,17 +124,19 @@ pub(crate) async fn linux_epoch() -> u64 {
         .map_or(0, |queue| queue.requested.load(Ordering::SeqCst))
 }
 
-/// Waits until every wake sent so far (macOS host queues and the Linux FIFO queue) has been
+/// Waits until every wake sent so far (the Mac FIFO and the Linux FIFO queue) has been
 /// drained. Tests use it to know a drain ended.
 pub(crate) async fn settled() {
     let Ok(queues) = laravel::resolve::<Queues>().await else {
         return;
     };
-    let mut all: Vec<_> = queues.hosts().values().cloned().collect();
-    if let Some(linux) = queues.linux_slot().clone() {
-        all.push(linux);
-    }
-    for queue in all {
+    let mac = queues
+        .mac
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let linux = queues.linux_slot().clone();
+    for queue in [mac, linux].into_iter().flatten() {
         let wanted = queue.requested.load(Ordering::SeqCst);
         let mut handled = queue.handled.subscribe();
         // The sender lives in the queue this call holds, so the channel never closes.
@@ -142,11 +144,11 @@ pub(crate) async fn settled() {
     }
 }
 
-/// Wakes every macOS host and the Linux FIFO queue if any start is queued: the Gateway just
+/// Wakes the Mac FIFO and the Linux FIFO queue if any start is queued: the Gateway just
 /// started, so a wake it lost still runs.
 pub(crate) async fn wake_queued(host: &Arc<dyn Host>) -> HostResult<()> {
-    for node in store::queued_hosts().await? {
-        wake(host, &node).await;
+    if store::has_mac_queued_starts().await? {
+        wake(host).await;
     }
     if store::has_linux_queued_starts().await? {
         wake_linux(host).await;
@@ -154,14 +156,14 @@ pub(crate) async fn wake_queued(host: &Arc<dyn Host>) -> HostResult<()> {
     Ok(())
 }
 
-/// The host's worker. Boxed: a drain starts provisioning that wakes queues again, so the future types would recurse.
-fn run(host: Arc<dyn Host>, node: String, queue: Arc<HostQueue>) -> BoxFuture<'static, ()> {
+/// The Mac worker. Boxed: a drain starts provisioning that wakes queues again, so the future types would recurse.
+fn run(host: Arc<dyn Host>, queue: Arc<HostQueue>) -> BoxFuture<'static, ()> {
     Box::pin(async move {
         loop {
             queue.notify.notified().await;
             let wanted = queue.requested.load(Ordering::SeqCst);
-            if let Err(error) = drain(&host, &node).await {
-                tracing::warn!(node, code = error.code, "a task VM queue did not drain");
+            if let Err(error) = drain(&host).await {
+                tracing::warn!(code = error.code, "a task VM queue did not drain");
             }
             queue
                 .handled
@@ -170,20 +172,16 @@ fn run(host: Arc<dyn Host>, node: String, queue: Arc<HostQueue>) -> BoxFuture<'s
     })
 }
 
-/// Starts the host's queued starts, oldest first, while a slot is free. Each start is tried once per drain: one the host
+/// Starts compatible queued tasks, oldest first, while a slot is free. Each start is tried once per drain: one the host
 /// refuses at once (`instance.vm_limit_reached`) goes back to its place and waits for the next wake.
-async fn drain(host: &Arc<dyn Host>, node: &str) -> HostResult<()> {
+async fn drain(host: &Arc<dyn Host>) -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
     }
     let mut tried = Vec::new();
     loop {
         let next = tasks::transaction(async {
-            let cap = host
-                .node(node)
-                .await?
-                .map_or(0, |facts| facts.max_concurrent_vms);
-            Ok(store::take_next(node, cap, &tried, Utc::now()).await?)
+            Ok(store::take_next(&host.mac_task_nodes().await?, &tried, Utc::now()).await?)
         })
         .await?;
         let Some(task) = next else {

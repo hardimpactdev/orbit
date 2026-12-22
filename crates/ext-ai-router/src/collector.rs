@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     aliases, grpc, quota,
-    snapshot::{Account, AccountStatus, Model, Provider, Snapshot, Window},
+    snapshot::{Account, AccountStatus, Metadata, Model, Provider, Snapshot, Window},
 };
 
 /// The most a management API answer may hold: the account list and provider quota replies are small JSON.
@@ -90,6 +90,22 @@ impl AuthFile {
         nonempty(self.auth_index.as_deref()).unwrap_or(&self.name)
     }
 
+    fn private_values(&self) -> impl Iterator<Item = &str> {
+        [
+            Some(self.name.as_str()),
+            self.auth_index.as_deref(),
+            self.email.as_deref(),
+            self.label.as_deref(),
+            self.account_id.as_deref(),
+            self.project_id.as_deref(),
+            self.id_token
+                .as_ref()
+                .and_then(|token| token.chatgpt_account_id.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     fn provider(&self) -> Option<Provider> {
         [&self.provider, &self.kind, &self.account_type]
             .into_iter()
@@ -145,6 +161,78 @@ struct AuthFileStatus<'a> {
 struct FileModel {
     id: String,
     owned_by: Option<String>,
+    display_name: Option<String>,
+}
+
+#[derive(Default)]
+struct Inventory {
+    models: Vec<Model>,
+    indices: BTreeMap<(String, String), usize>,
+    offered: BTreeMap<Provider, BTreeSet<String>>,
+}
+
+impl Inventory {
+    fn add(&mut self, file: &AuthFile, response: &FileModels, metadata: &Metadata<'_>) {
+        let provider = file.provider();
+        let advertised: BTreeSet<_> = response
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .filter(|id| metadata.model_id(id))
+            .collect();
+        if let Some(provider) = provider.filter(|_| !file.disabled) {
+            self.offered
+                .entry(provider)
+                .or_default()
+                .extend(advertised.iter().copied().map(str::to_owned));
+        }
+        for model in &response.models {
+            if !advertised.contains(model.id.as_str()) {
+                continue;
+            }
+            let owner = nonempty(model.owned_by.as_deref());
+            let owner = owner
+                .and_then(aliases::provider)
+                .map(Provider::as_str)
+                .or(owner)
+                .or_else(|| provider.map(Provider::as_str))
+                .or_else(|| nonempty(file.provider.as_deref()))
+                .or_else(|| nonempty(file.kind.as_deref()));
+            let Some(owner) = owner.filter(|s| metadata.provider_key(s)) else {
+                continue;
+            };
+            let index = self
+                .indices
+                .entry((owner.to_owned(), model.id.clone()))
+                .or_insert_with(|| {
+                    self.models.push(Model {
+                        id: model.id.clone(),
+                        provider: owner.to_owned(),
+                        canonical_id: None,
+                        display_name: None,
+                    });
+                    self.models.len() - 1
+                });
+            let row = &mut self.models[*index];
+            if let Some(target) = aliases::canonical_model(provider, &model.id)
+                && advertised.contains(target)
+            {
+                row.canonical_id = Some(target.to_owned());
+            }
+            if let Some(name) = model
+                .display_name
+                .as_deref()
+                .and_then(|name| metadata.display_name(name))
+                && row.display_name.as_ref().is_none_or(|old| name < *old)
+            {
+                row.display_name = Some(name);
+            }
+        }
+    }
+
+    fn snapshot(self, accounts: Vec<Account>) -> Snapshot {
+        Snapshot::new(Utc::now(), accounts, self.models, self.offered)
+    }
 }
 
 #[derive(Serialize)]
@@ -231,50 +319,20 @@ impl<'a> Management<'a> {
 
     pub(crate) async fn collect(&self) -> Result<Snapshot, FetchError> {
         let AuthFiles { files } = self.auth_files().await?;
+        let metadata = Metadata::new(
+            files
+                .iter()
+                .flat_map(AuthFile::private_values)
+                .chain(std::iter::once(self.config.management_key.expose())),
+        );
         let mut accounts = Vec::new();
-        let mut models = Vec::new();
-        let mut model_ids = BTreeSet::new();
-        let mut offered = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut inventory = Inventory::default();
         for file in files.iter().filter(|file| !file.name.is_empty()) {
             let provider = file.provider();
             let request = self
                 .request(Method::GET, "credentials/models")
                 .query(&[("name", &file.name)]);
-            let FileModels {
-                models: file_models,
-            } = response(request).await?;
-            let advertised: BTreeSet<_> =
-                file_models.iter().map(|model| model.id.as_str()).collect();
-            if let Some(provider) = provider.filter(|_| !file.disabled) {
-                offered.entry(provider).or_default().extend(
-                    advertised
-                        .iter()
-                        .filter(|id| !id.is_empty())
-                        .map(|&id| id.to_owned()),
-                );
-            }
-            for model in file_models.iter().filter(|model| !model.id.is_empty()) {
-                let owner = nonempty(model.owned_by.as_deref());
-                let owner = owner
-                    .and_then(aliases::provider)
-                    .map(Provider::as_str)
-                    .or(owner)
-                    .or_else(|| provider.map(Provider::as_str))
-                    .or_else(|| nonempty(file.provider.as_deref()))
-                    .or_else(|| nonempty(file.kind.as_deref()));
-                if let Some(owner) = owner
-                    && model_ids.insert(model.id.clone())
-                {
-                    let canonical_id = aliases::canonical_model(provider, &model.id)
-                        .filter(|id| advertised.contains(id))
-                        .map(str::to_owned);
-                    models.push(Model {
-                        id: model.id.clone(),
-                        provider: owner.into(),
-                        canonical_id,
-                    });
-                }
-            }
+            inventory.add(file, &response(request).await?, &metadata);
 
             if let Some(provider) = provider {
                 let mut account = file.account(provider);
@@ -290,7 +348,7 @@ impl<'a> Management<'a> {
                 accounts.push(account);
             }
         }
-        Ok(Snapshot::new(Utc::now(), accounts, models, offered))
+        Ok(inventory.snapshot(accounts))
     }
 
     async fn quota(
@@ -401,4 +459,391 @@ async fn checked(request: RequestBuilder) -> Result<reqwest::Response, FetchErro
         return Err(FetchError::Status(response.status()));
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        api::Models,
+        catalog::{Catalog, Pin},
+    };
+    use serde_json::json;
+
+    fn add(inventory: &mut Inventory, provider: &str, status: AccountStatus, rows: Value) {
+        let file: AuthFile = serde_json::from_value(json!({
+            "name": "private-file.json", "email": "private@example.test", "label": "Personal Account",
+            "access_token": "fixture-token", "provider": provider, "disabled": matches!(status, AccountStatus::Disabled),
+        }))
+        .unwrap();
+        let models = serde_json::from_value(Value::Object(serde_json::Map::from_iter([(
+            "models".to_owned(),
+            rows,
+        )])))
+        .unwrap();
+        inventory.add(&file, &models, &Metadata::new(file.private_values()));
+    }
+
+    fn fixture() -> Value {
+        serde_json::from_str(include_str!("../../../contracts/ai-router-models.json")).unwrap()
+    }
+
+    #[test]
+    fn model_family_collector_matches_public_contract_without_private_fields() {
+        let mut inventory = Inventory::default();
+        add(
+            &mut inventory,
+            "antigravity",
+            AccountStatus::Enabled,
+            json!([
+                {"id":"gemini-4-neon", "display_name":"Gemini 4 Neon"},
+                {"id":"gemini-4-neon-xhigh", "display_name":"Gemini 4 Neon XHigh"},
+                {"id":"gemini-helium", "display_name":"Gemini Helium"}
+            ]),
+        );
+        add(
+            &mut inventory,
+            "anthropic",
+            AccountStatus::Enabled,
+            json!([
+                {"id":"claude-opus-5-5", "display_name":"Claude Opus 5.5"}
+            ]),
+        );
+        add(
+            &mut inventory,
+            "OpenAI",
+            AccountStatus::Enabled,
+            json!([
+                {"id":"gpt-6.3-astra", "display_name":"GPT-6.3 Astra", "account":"private@example.test"},
+                {"id":"gpt-6.10-astra", "display_name":" GPT-6.10 Astra "},
+                {"id":"gpt-image-1", "display_name":"Bearer fixture-token"},
+                {"id":"gpt-image-1", "display_name":"Personal Account"},
+                {"id":"gpt-6.10-astra", "display_name":"private@example.test"},
+                {"id":"fixture-secret"}, {"id":"private@example.test"},
+                {"id":"ghp_abcdefghijklmnopqrstuvwxyz0123456789"}
+            ]),
+        );
+        add(
+            &mut inventory,
+            "xai",
+            AccountStatus::Enabled,
+            json!([
+                {"id":"grok-4.7", "display_name":"Grok 4.7"}
+            ]),
+        );
+        let mut snapshot = inventory.snapshot(vec![]);
+        snapshot.refresh_catalog(&Catalog::default()).unwrap();
+        let mut expected = fixture()["list"]["answer"].clone();
+        expected["catalog"]["revision"] = json!(1);
+        assert_eq!(
+            serde_json::to_value(Models::from(Some(snapshot))).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn model_family_metadata_excludes_account_values_and_embedded_credentials() {
+        let file: AuthFile = serde_json::from_value(json!({
+            "name": "private-file", "auth_index": "private-index", "provider": "codex",
+            "account_id": "private-account", "label": "private-label", "project_id": "private-project",
+            "id_token": {"chatgpt_account_id": "private-upstream"}
+        })).unwrap();
+        let models = serde_json::from_value(json!({"models": [
+            {"id":"private-account"}, {"id":"prefix-private-upstream"},
+            {"id":"other", "owned_by":"private-project"},
+            {"id":"private-file"}, {"id":"other", "owned_by":"private-label"},
+            {"id":"other", "owned_by":"private-index"},
+            {"id":"gpt-6-astra", "display_name":"Astra sk-ant-synthetic"},
+            {"id":"extra-sk-ant-synthetic"}, {"id":"other", "owned_by":"owner-sk-ant-synthetic"}
+        ]}))
+        .unwrap();
+        let mut inventory = Inventory::default();
+        inventory.add(&file, &models, &Metadata::new(file.private_values()));
+        let answer = serde_json::to_value(Models::from(Some(inventory.snapshot(vec![])))).unwrap();
+        let public = answer.to_string();
+        assert!(!public.contains("private"));
+        assert!(!public.contains("synthetic"));
+        assert_eq!(
+            answer["data"],
+            json!([{"id":"gpt-6-astra","provider":"codex"}])
+        );
+        assert_eq!(answer["catalog"]["families"][0]["effective"], "gpt-6-astra");
+    }
+
+    #[test]
+    fn model_family_account_rename_preserves_offered_pin_and_clear() {
+        const PINNED: &str = "claude-haiku-4-5-20251001";
+        const NEWER: &str = "claude-haiku-4-6";
+        let collect = |label: &str| {
+            let file: AuthFile = serde_json::from_value(json!({
+                "provider":"claude", "name":"private.json", "label":label
+            }))
+            .unwrap();
+            let models = serde_json::from_value(json!({"models":[
+                {"id":PINNED}, {"id":NEWER, "display_name":label},
+                {"id":"other", "owned_by":format!("owner-{label}")},
+                {"id":format!("unmapped-{label}")}
+            ]}))
+            .unwrap();
+            let mut inventory = Inventory::default();
+            inventory.add(&file, &models, &Metadata::new(file.private_values()));
+            inventory.snapshot(vec![file.account(Provider::Claude)])
+        };
+        let mut pin = Pin {
+            provider: "claude".into(),
+            family: "haiku".into(),
+            model: Some(PINNED.into()),
+        };
+        let mut first = collect("personal");
+        assert!(first.change_pin(&pin).unwrap());
+        let mut renamed = collect("claude");
+        renamed.refresh_catalog(&first.catalog).unwrap();
+        let payload = crate::snapshot::encode(&renamed).unwrap();
+        let mut loaded = crate::snapshot::decode(&payload).unwrap();
+        assert_eq!(loaded.catalog, renamed.catalog);
+        assert_eq!(loaded.catalog, first.catalog);
+        assert_eq!(loaded.models.len(), 2);
+        let catalog = serde_json::to_value(&loaded.catalog).unwrap();
+        assert_eq!(catalog["families"][0]["effective"], PINNED);
+        assert_eq!(catalog["families"][0]["pin"], PINNED);
+        assert!(
+            catalog["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m.get("display_name").is_none())
+        );
+        pin.model = None;
+        assert!(loaded.change_pin(&pin).unwrap());
+        let cleared = crate::snapshot::decode(&crate::snapshot::encode(&loaded).unwrap()).unwrap();
+        let catalog = serde_json::to_value(cleared.catalog).unwrap();
+        assert!(catalog["families"][0]["pin"].is_null());
+        assert_eq!(catalog["families"][0]["effective"], NEWER);
+    }
+
+    #[test]
+    fn model_family_exact_pin_survives_preferred_spelling() {
+        const DATED: &str = "claude-haiku-4-5-20251001";
+        const BASE: &str = "claude-haiku-4-5";
+        let collect = |ids: &[&str]| {
+            let mut inventory = Inventory::default();
+            let rows = ids.iter().map(|id| json!({"id": id})).collect();
+            add(&mut inventory, "claude", AccountStatus::Enabled, rows);
+            inventory.snapshot(vec![])
+        };
+        let mut pin = Pin {
+            provider: "claude".into(),
+            family: "haiku".into(),
+            model: Some(DATED.into()),
+        };
+        let mut first = collect(&[DATED]);
+        assert!(first.change_pin(&pin).unwrap());
+        let mut both = collect(&[DATED, BASE]);
+        both.refresh_catalog(&first.catalog).unwrap();
+        let selection = |s: &Snapshot| {
+            let catalog = serde_json::to_value(&s.catalog).unwrap();
+            let row = &catalog["families"][0];
+            assert_eq!(row["latest"], BASE);
+            let active: Vec<_> = catalog["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["legacy"] == false)
+                .collect();
+            if row["effective"].is_null() {
+                assert_eq!(active.len(), 0);
+            } else {
+                assert_eq!(active.len(), 1);
+                assert_eq!(active[0]["id"], row["effective"]);
+                assert_eq!(active[0]["family"], "haiku");
+            }
+            row.clone()
+        };
+        assert_eq!(selection(&both)["effective"], DATED);
+        assert!(!both.change_pin(&pin).unwrap());
+        let mut absent = collect(&[BASE]);
+        absent.refresh_catalog(&both.catalog).unwrap();
+        assert_eq!(selection(&absent)["pin"], DATED);
+        assert!(selection(&absent)["effective"].is_null());
+        let mut restored = collect(&[BASE, DATED]);
+        restored.refresh_catalog(&absent.catalog).unwrap();
+        assert_eq!(selection(&restored)["effective"], DATED);
+        pin.model = None;
+        assert!(restored.change_pin(&pin).unwrap());
+        assert_eq!(selection(&restored)["effective"], BASE);
+        pin.model = Some(DATED.into());
+        assert!(restored.change_pin(&pin).is_err());
+    }
+
+    #[test]
+    fn model_family_numeric_promotion_and_search_only_rows() {
+        let mut inventory = Inventory::default();
+        for (provider, ids) in [
+            (
+                "claude",
+                &[
+                    "claude-fable-5-9-20261222",
+                    "claude-fable-5-10",
+                    "claude-fable-5.10",
+                    "claude-fable-5-10-2026-10-10",
+                    "claude-sonnet-4-5-20250929",
+                    "claude-haiku-4-5",
+                    "claude-opus-5-5",
+                    "gpt-9-astra",
+                ][..],
+            ),
+            (
+                "codex",
+                &[
+                    "gpt-5.9-astra",
+                    "gpt-5.10-astra",
+                    "gpt-5.10-astra-high",
+                    "gpt-5.6-terra",
+                    "gpt-6.1-sol",
+                    "gpt-6-luna",
+                    "gpt-image-1",
+                    "codex-auto-review",
+                    "gpt-7-astra-voice",
+                    "claude-opus-6-0",
+                    "gpt-5.10-astra",
+                ],
+            ),
+            (
+                "antigravity",
+                &[
+                    "gemini-4-carbon",
+                    "gemini-4-carbon-high",
+                    "gemini-4-neon",
+                    "gemini-4-hydrogen",
+                    "gemini-4-argon",
+                    "gemini-3.8-flash",
+                    "gemini-helium",
+                ],
+            ),
+            (
+                "grok",
+                &["grok-4.7", "grok-5-voice", "grok-5-video", "grok-imagine"],
+            ),
+        ] {
+            let rows = ids.iter().map(|id| json!({"id":id})).collect();
+            add(
+                &mut inventory,
+                provider,
+                if provider == "grok" {
+                    AccountStatus::Disabled
+                } else {
+                    AccountStatus::Enabled
+                },
+                rows,
+            );
+        }
+        let catalog = serde_json::to_value(inventory.snapshot(vec![]).catalog).unwrap();
+        let effective: Vec<_> = catalog["families"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["effective"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            effective,
+            [
+                "gemini-4-carbon",
+                "gemini-helium",
+                "gemini-4-neon",
+                "claude-fable-5-10",
+                "claude-haiku-4-5",
+                "claude-opus-5-5",
+                "claude-sonnet-4-5-20250929",
+                "gpt-5.10-astra",
+                "gpt-6-luna",
+                "gpt-6.1-sol",
+                "gpt-5.6-terra"
+            ]
+        );
+        let models = catalog["models"].as_array().unwrap();
+        assert_eq!(models.len(), 29);
+        for row in models {
+            let id = row["id"].as_str().unwrap();
+            let selected = effective.contains(&id);
+            assert_eq!(row["legacy"], !selected, "{id}");
+            assert_eq!(
+                row.get("family").is_some(),
+                selected || matches!(id, "claude-fable-5-9-20261222" | "gpt-5.9-astra"),
+                "{id}"
+            );
+        }
+        let sonnet = models.iter().find(|m| m["family"] == "sonnet").unwrap();
+        assert_eq!(sonnet["version"], "4.5");
+    }
+
+    #[test]
+    fn model_family_pin_survives_storage_loss_of_member_and_restoration() {
+        let cases = fixture();
+        let pin = |case: &str| Pin::parse(cases[case]["request"].to_string().as_bytes()).unwrap();
+        let collect = |older: bool| {
+            let mut inventory = Inventory::default();
+            let mut rows = vec![json!({"id":"gpt-6.10-astra", "display_name":"GPT-6.10 Astra"})];
+            if older {
+                rows.insert(
+                    0,
+                    json!({"id":"gpt-6.3-astra", "display_name":"GPT-6.3 Astra"}),
+                );
+            }
+            add(
+                &mut inventory,
+                "codex",
+                AccountStatus::Enabled,
+                Value::Array(rows),
+            );
+            inventory.snapshot(vec![])
+        };
+        let mut snapshot = collect(true);
+        let mut prior = cases["pin"]["answer"]["catalog"].clone();
+        prior["revision"] = json!(10);
+        prior["families"] = json!([]);
+        snapshot
+            .refresh_catalog(&serde_json::from_value(prior).unwrap())
+            .unwrap();
+        assert!(snapshot.change_pin(&pin("pin")).unwrap());
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        let mut restarted: Snapshot = serde_json::from_slice(&bytes).unwrap();
+        assert!(!restarted.change_pin(&pin("pin")).unwrap());
+        let error = restarted.change_pin(&pin("invalid")).unwrap_err();
+        assert_eq!(error.body(), cases["invalid"]["answer"]);
+        assert_eq!(serde_json::to_vec(&restarted).unwrap(), bytes);
+        assert_eq!(
+            serde_json::to_value(Models::from(Some(snapshot))).unwrap(),
+            cases["pin"]["answer"]
+        );
+
+        let mut missing = collect(false);
+        missing.refresh_catalog(&restarted.catalog).unwrap();
+        assert_eq!(
+            serde_json::to_value(&missing.catalog).unwrap(),
+            cases["unavailable"]["answer"]["catalog"]
+        );
+        assert!(missing.change_pin(&pin("pin")).is_err());
+        let mut restored = collect(true);
+        restored.refresh_catalog(&missing.catalog).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored.catalog).unwrap()["families"],
+            cases["pin"]["answer"]["catalog"]["families"]
+        );
+        let mut empty = Inventory::default().snapshot(vec![]);
+        empty.refresh_catalog(&missing.catalog).unwrap();
+        let value = serde_json::to_value(&empty.catalog).unwrap();
+        assert!(value["families"][0]["latest"].is_null());
+        assert_eq!(value["families"][0]["pin"], "gpt-6.3-astra");
+        assert!(empty.change_pin(&pin("clear")).unwrap());
+        assert_eq!(
+            serde_json::to_value(empty.catalog).unwrap()["families"],
+            json!([])
+        );
+        assert!(missing.change_pin(&pin("clear")).unwrap());
+        assert!(!missing.change_pin(&pin("clear")).unwrap());
+        assert_eq!(
+            serde_json::to_value(Models::from(Some(missing))).unwrap(),
+            cases["clear"]["answer"]
+        );
+    }
 }

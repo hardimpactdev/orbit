@@ -19,7 +19,7 @@ import release_preview_fixture as fx
 
 BASE = subprocess.run(["git", "rev-parse", "HEAD"], cwd=fx.REPOSITORY, check=True,
                       capture_output=True, text=True).stdout.strip()
-EVERY = sorted([fx.HUB, *fx.TECHNICIANS, fx.DNS, *fx.STATIONS, *fx.COMMANDERS, fx.ORBIT_APP])
+EVERY = sorted([fx.HUB, *fx.TECHNICIANS, fx.DNS, *fx.STATIONS, *fx.COMMANDERS, fx.ORBIT_APP, fx.REMOTE_CONTROL])
 CADDY_ROLES = ["app-dev", "app-prod", "ingress", "websocket"]
 real_graph = unittest.skipUnless(os.environ.get("ORBIT_TEST_RELEASE_GRAPH") == "1",
                                  "runs the real selector on the Cargo graphs; set ORBIT_TEST_RELEASE_GRAPH=1")
@@ -156,7 +156,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_shared_operation_runtime_rebuilds_its_real_consumers(self):
         result = scenario("shared-operation-runtime")
-        self.check_release(result, [fx.HUB, *fx.TECHNICIANS, *fx.STATIONS, *fx.COMMANDERS])
+        self.check_release(result, [fx.HUB, *fx.TECHNICIANS, fx.REMOTE_CONTROL, *fx.STATIONS, *fx.COMMANDERS])
 
     def test_exporter_helper_with_identical_verified_output_releases_nothing(self):
         export = exporter(True)
@@ -182,7 +182,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_caddy_pin_needs_its_role_checks_and_places_the_change_on_nodes(self):
         result = scenario("recipe-caddy-pin")
-        self.check_release(result, [fx.HUB, *fx.TECHNICIANS])
+        self.check_release(result, [fx.HUB, *fx.TECHNICIANS, fx.REMOTE_CONTROL])
         required = {c["name"]: c for c in result["preview"]["release"]["required"]}
         self.assertEqual(required["ingress-tls-routing"],
                          {"name": "ingress-tls-routing", "platforms": ["linux-x86_64"], "roles": CADDY_ROLES})
@@ -216,7 +216,7 @@ class ScenarioTests(unittest.TestCase):
                          {fx.HUB: ["orbit-gateway: resolved release inputs or manifests differ from base (plan.py)"]})
 
     def test_a_gateway_manifest_with_a_caddy_pin_keeps_the_hub_in_phase7(self):
-        real, _ = self.compare_targets("gateway-manifest-and-caddy-pin", [fx.HUB, *fx.TECHNICIANS], [fx.HUB])
+        real, _ = self.compare_targets("gateway-manifest-and-caddy-pin", [fx.HUB, *fx.TECHNICIANS, fx.REMOTE_CONTROL], [fx.HUB])
         self.assertEqual([p["package"] for p in real["preview"]["recipe"]["packages"]], ["caddy"])
         required = {c["name"]: c for c in real["preview"]["release"]["required"]}
         self.assertEqual(required["ingress-tls-routing"]["roles"], CADDY_ROLES)
@@ -224,8 +224,8 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(len(hub["reasons"]), 2, hub)  # the recipe and the manifest, both named
 
     def test_a_workspace_version_with_a_caddy_pin_keeps_every_orbit_binary_in_phase7(self):
-        self.compare_targets("workspace-version-and-caddy-pin", [fx.HUB, *fx.TECHNICIANS, fx.DNS],
-                             [fx.HUB, *fx.TECHNICIANS, fx.DNS])
+        self.compare_targets("workspace-version-and-caddy-pin", [fx.HUB, *fx.TECHNICIANS, fx.DNS, fx.REMOTE_CONTROL],
+                             [fx.HUB, *fx.TECHNICIANS, fx.DNS, fx.REMOTE_CONTROL])
 
     def test_retry_compares_with_the_last_success_not_the_failed_attempt(self):
         result = scenario("retry-after-failed-attempt")

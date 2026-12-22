@@ -166,19 +166,18 @@ async fn wakes_and_both_start_queues_never_start_a_blocked_task_and_its_blocker_
     assert_eq!(copies(project, &free).await, 1);
     waits_for(&s, project, &id, &[&blocker]).await;
 
-    // Placed in the Linux capacity queue and then in a macOS host's queue, the blocked start is drained by neither.
+    // Placed in the Linux capacity queue and then in the Mac FIFO, the blocked start is drained by neither.
     let task = id.as_i64().unwrap();
     let now = db::ts(chrono::Utc::now());
-    for (host, code) in [
-        (None, "instance.task_capacity_reached"),
-        (Some("nick"), "instance.vm_limit_reached"),
+    for code in [
+        "instance.task_capacity_reached",
+        "instance.vm_limit_reached",
     ] {
         db::sql(
-            "UPDATE task_instances SET host = ?2, waiting_code = ?3, queued_at = ?4 WHERE task_id = ?1",
+            "UPDATE task_instances SET host = NULL, waiting_code = ?2, queued_at = ?3 WHERE task_id = ?1",
         )
         .unwrap()
         .bind(task)
-        .bind(host)
         .bind(code)
         .bind(&now)
         .statement()

@@ -16,6 +16,12 @@ pub fn parse(args: &[OsString]) -> anyhow::Result<Config> {
     let mut config = parse_with_env(args, env_upstream.as_deref())?;
     if let Some(dir) = std::env::var_os("ORBIT_PROXY_OWNER_DIR") {
         config.owner_dir = dir.into();
+        let user = config
+            .owner_dir
+            .file_name()
+            .and_then(|v| v.to_str())
+            .context("missing proxy directory name")?;
+        config.policy_dir = crate::egress_policy::directory(user);
     }
     Ok(config)
 }
