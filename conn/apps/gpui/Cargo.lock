@@ -1596,6 +1596,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "image",
+ "log",
  "serde_json",
  "tokio",
  "url",

@@ -32,9 +32,9 @@
 //!
 //! The open screen closes when its instance leaves the Hub's ready list.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use conn_client::screen::{
     KeyPhase, MouseButton as ScreenButton, PointerKind, ScreenClientMessage, mods,
@@ -45,7 +45,6 @@ use conn_ui::chrome::{
 };
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
-use conn_video::SurfaceFrame;
 use conn_video::distributed::{self, UserInfo};
 use conn_video::fit::{FrameRect, fitted_frame_rect, map_window_point_to_screen};
 use gpui_kit::TestSupportExt as _;
@@ -67,10 +66,11 @@ use super::ui::{
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
 use super::vm_stream::{
     HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenCandidate, VmConfig, VmDisplayMode, VmEvent,
-    VmHello, VmStatus, VmStreamHandle, chord_messages, clipboard_payload, configure_message,
-    dynamic_size, input_epoch, is_capture_exit_chord, is_resize, is_stale_frame, mods_of,
-    route_key_down, start_vm_stream,
+    VmFrame, VmHello, VmStatus, VmStreamHandle, chord_messages, clipboard_payload,
+    configure_message, dynamic_size, input_epoch, is_capture_exit_chord, is_resize, is_stale_frame,
+    mods_of, route_key_down, start_vm_stream,
 };
+use super::vm_stream_stats::{FrameStamp, REPORT_INTERVAL, VmStreamStats};
 
 /// How long Paste waits for `clipboard_ack` before giving up on the keystroke.
 const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -92,7 +92,8 @@ pub(super) struct VmState {
     stream_gen: u64,
     pub(super) status: VmStatus,
     /// The newest decoded frame: the decoder's own pixel buffer, painted as it is.
-    frame: Option<SurfaceFrame>,
+    frame: Option<VmFrame>,
+    stats: Rc<RefCell<VmStreamStats>>,
     /// The epoch of the `config` that `frame` was sent under. Input waits until it is the
     /// current `config`'s, so it never lands on a layout the user does not see yet.
     pub(super) frame_epoch: Option<u64>,
@@ -189,6 +190,7 @@ impl VmState {
             stream_gen: 0,
             status: VmStatus::Connecting(None),
             frame: None,
+            stats: Rc::new(RefCell::new(VmStreamStats::new(Instant::now()))),
             frame_epoch: None,
             config: None,
             hello: None,
@@ -389,8 +391,8 @@ impl DevicePanel {
                         }
                         // The previous buffer goes back to the decoder's pool once GPUI's last
                         // frame that drew it is done with it.
-                        panel.vm.frame = Some(frame.frame);
                         panel.vm.frame_epoch = Some(frame.epoch);
+                        panel.vm.frame = Some(frame);
                         panel.vm_announce_focus();
                         cx.notify();
                         true
@@ -420,7 +422,24 @@ impl DevicePanel {
                 }
             }
         });
-        self.vm.stream_tasks = vec![frames, events];
+        let stats = Rc::new(RefCell::new(VmStreamStats::new(Instant::now())));
+        self.vm.stats = Rc::clone(&stats);
+        let reports = cx.spawn(async move |this, cx| {
+            while this
+                .read_with(cx, |panel, _| panel.vm.stream_gen == generation)
+                .unwrap_or(false)
+            {
+                cx.background_executor().timer(REPORT_INTERVAL).await;
+                if let Some(line) = stats.borrow_mut().flush(Instant::now()) {
+                    // Keep the diagnostics file write off the paint thread.
+                    cx.background_spawn(async move {
+                        log::info!(target: "conn::vm_stream_stats", "{line}");
+                    })
+                    .detach();
+                }
+            }
+        });
+        self.vm.stream_tasks = vec![frames, events, reports];
     }
 
     pub(super) fn vm_apply_event(&mut self, event: VmEvent, cx: &mut Context<'_, Self>) {
@@ -1452,6 +1471,7 @@ impl DevicePanel {
         let input_entity = entity.clone();
         let resize_entity = entity.clone();
         let surface = self.vm.frame.as_ref().map(PaintableFrame::new);
+        let stats = Rc::clone(&self.vm.stats);
         let bounds_tracker = canvas(
             move |bounds, _window, cx| {
                 let resized = viewport_bounds
@@ -1467,7 +1487,7 @@ impl DevicePanel {
             move |bounds, (), window, cx| {
                 // The decoder's own buffer, fitted: Metal samples its planes directly.
                 if let Some(surface) = surface {
-                    surface.paint(bounds, window);
+                    surface.paint(bounds, window, &stats);
                 }
                 // Typed text reaches the VM through macOS text input, composed.
                 window.handle_input(
@@ -1709,23 +1729,25 @@ impl EntityInputHandler for DevicePanel {
 
 /// A decoded frame as the viewport's paint step draws it.
 struct PaintableFrame {
+    stamp: FrameStamp,
     #[cfg(target_os = "macos")]
     buffer: conn_video::CFRetained<conn_video::CVPixelBuffer>,
     aspect: f32,
 }
 
 impl PaintableFrame {
-    fn new(frame: &SurfaceFrame) -> Self {
+    fn new(frame: &VmFrame) -> Self {
         Self {
+            stamp: frame.stamp,
             #[cfg(target_os = "macos")]
-            buffer: frame.pixel_buffer(),
-            aspect: frame.width() as f32 / frame.height().max(1) as f32,
+            buffer: frame.surface.pixel_buffer(),
+            aspect: frame.surface.width() as f32 / frame.surface.height().max(1) as f32,
         }
     }
 
     /// Paints the frame fitted into `bounds` (`object-fit: contain`), the same rectangle
     /// pointer input maps to.
-    fn paint(self, bounds: Bounds<Pixels>, window: &mut Window) {
+    fn paint(self, bounds: Bounds<Pixels>, window: &mut Window, stats: &RefCell<VmStreamStats>) {
         let rect = fitted_frame_rect(frame_rect(bounds), self.aspect);
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
@@ -1735,8 +1757,12 @@ impl PaintableFrame {
             size: size(px(rect.width), px(rect.height)),
         };
         #[cfg(target_os = "macos")]
-        window.paint_surface(fitted, self.buffer);
+        {
+            window.paint_surface(fitted, self.buffer);
+            // Metal submits later in this draw. A next-frame callback would add a refresh.
+            stats.borrow_mut().present(self.stamp, Instant::now());
+        }
         #[cfg(not(target_os = "macos"))]
-        let _ = (fitted, window);
+        let _ = (fitted, window, stats, self.stamp);
     }
 }
