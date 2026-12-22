@@ -554,6 +554,29 @@ async fn both_technician_entries_come_from_one_snapshot_at_their_own_commits(_ap
     assert_ne!(technicians.linux.sha256, technicians.darwin.sha256);
 }
 
+#[laravel::test(app = crate::app::testing)]
+async fn harmonized_promotion_supplies_existing_fleet_and_station_pins(_app: Application) {
+    let mut manifest: Value = serde_json::from_slice(&promoted_manifest()).unwrap();
+    for (old, new, component) in promotion::RENAMED_ARTIFACTS {
+        let mut entry = manifest["artifacts"]
+            .as_object_mut()
+            .unwrap()
+            .remove(old)
+            .unwrap();
+        entry["component"] = json!(component);
+        manifest["artifacts"][new] = entry;
+    }
+    manifest["pending"] =
+        json!({"conn-ios-arm64": {"reason": "private-apple-build", "since_commit": SOURCE}});
+    let digest = store(&canonical(&manifest)).await;
+    let technician = Technicians::active().await.unwrap().unwrap();
+    assert_eq!(technician.release, digest);
+    assert_eq!(technician.linux.component, "technician");
+    assert_eq!(technician.darwin.built_at, OLDER);
+    assert_eq!(linux_station().await.unwrap().unwrap().built_at, SOURCE);
+    assert_eq!(darwin_station().await.unwrap().unwrap().built_at, OLDER);
+}
+
 #[test]
 fn a_technician_entry_for_another_platform_or_component_or_without_a_build_is_refused() {
     let release = PromotedRelease::read(&promoted_manifest()).unwrap();

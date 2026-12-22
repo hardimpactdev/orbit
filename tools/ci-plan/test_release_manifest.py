@@ -181,6 +181,44 @@ class CandidateRules(unittest.TestCase):
             evidence = json.loads((env["scratch"] / "evidence.json").read_bytes())
             self.assertEqual(result["manifest"]["evidence_sha256"], rm.sha256(rm.canonical(evidence)))
 
+    def test_harmonized_candidate_preserves_legacy_builds_pending_and_promotion_digest(self):
+        item = {"reason": "private-apple-build", "since_commit": "e" * 40}
+
+        def pending(manifest, repo):
+            return manifest | {"pending": {rs.COMMANDER_IOS: item}}
+
+        with synthetic(*ICON_EDIT, tamper=pending) as env:
+            head = env["ids"][-1]
+            original = env["promoted"].read_bytes()
+            builds = builds_for([rs.STATION_LINUX], head)
+            server = "conn-server-linux-x86_64"
+            workflow = ".github/workflows/station-linux.yml"
+            builds["artifacts"][server] = builds["artifacts"].pop(rs.STATION_LINUX) | {"run_id": 9001}
+            builds["external"] = {server: {"workflow": workflow, "run_id": 9001, "run_attempt": 1}}
+            builds["deferred"] = {"conn-darwin-arm64": "unpinned-cef-bootstrap"}
+            options = dict(version=VERSION, run=RUN, promoted_path=env["promoted"], promoted_sha256=env["digest"],
+                           components=rs.HARMONIZED_COMPONENTS, select=off.stand_in([server, "conn-darwin-arm64"]))
+            prepared = rm.prepare(env["repo"], builds=builds, **options)
+            evidence = evidence_for(prepared["artifacts"], prepared["plan"]["recipe"], [], head)
+            result = rm.candidate(env["repo"], builds_path=fx.write(env["scratch"], "builds.json", builds),
+                                  evidence_path=fx.write(env["scratch"], "evidence.json", evidence), **options)
+            manifest = result["manifest"]
+            self.assertEqual(manifest["previous"]["manifest_sha256"], rm.sha256(original))
+            self.assertEqual(env["promoted"].read_bytes(), original)
+            self.assertEqual(manifest["pending"]["conn-ios-arm64"], item)
+            self.assertEqual(manifest["pending"]["conn-darwin-arm64"]["since_commit"], head)
+            self.assertEqual(manifest["artifacts"][server]["build"]["workflow"], workflow)
+            self.assertEqual(set(manifest["artifacts"]), set(rs.HARMONIZED_COMPONENTS))
+            for name, entry in manifest["artifacts"].items():
+                if name != server:
+                    prior = env["manifest"]["artifacts"][rs.logical_artifact(name)]
+                    self.assertEqual(entry, prior | rs.HARMONIZED_COMPONENTS[name])
+            digest = rm.sha256(rm.canonical(manifest))
+            self.assertEqual(rm.verified_promoted(env["repo"], manifest, digest, digest, rs.COMPONENTS), manifest)
+            builds["external"][server]["workflow"] = RUN["workflow"]
+            with self.assertRaisesRegex(rm.ManifestError, "producer"):
+                rm.prepare(env["repo"], builds=builds, **options)
+
     def test_first_remote_control_release_requires_a_fresh_build(self):
         def before_remote_control(manifest, repo):
             del manifest["artifacts"][rs.REMOTE_CONTROL]
@@ -390,6 +428,22 @@ class Predecessors(unittest.TestCase):
     def test_the_promotion_digest_binds_the_bytes(self):
         self.refuses("not the promotion digest", digest="d" * 64)
         self.refuses("no promotion digest", tamper=lambda m, _: m, digest="")
+
+    def test_mixed_ids_duplicates_components_and_pending_refuse(self):
+        def mixed(manifest, repo):
+            entries = manifest["artifacts"]
+            entries["agent-linux-x86_64"] = entries[rs.TECHNICIAN_LINUX] | {"component": "agent"}
+            if not duplicate:
+                del entries[rs.TECHNICIAN_LINUX]
+            return manifest
+
+        for duplicate in (True, False):
+            with self.subTest(duplicate=duplicate):
+                self.refuses("mixed", tamper=mixed)
+        self.refuses("is not station", tamper=setting("artifacts", rs.STATION_LINUX, "component",
+                                                     value="conn-server"))
+        self.refuses("pending", tamper=setting("pending", value={
+            "conn-ios-arm64": {"reason": "private-apple-build", "since_commit": "a" * 40}}))
 
     def test_manifest_refusals(self):
         older = lambda _, repo: fx.run(repo, "rev-parse", "HEAD~2")  # noqa: E731

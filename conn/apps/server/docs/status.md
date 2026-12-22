@@ -6,6 +6,10 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+Task reviews use the offline background Git guard for HEAD checks, committed files
+and diffs. The review test checks that the guard overrides repository settings for
+the filesystem monitor and network transport.
+
 The generated Gateway client includes the Hub's Remote Control token operation for Commander. The guest Conn Server's screen routes remain available to existing clients.
 
 Conn Server accepts model catalogs from the authenticated Orbit Agent, restores the cached

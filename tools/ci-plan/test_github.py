@@ -1262,7 +1262,7 @@ class FakeRelease:
                 raise subprocess.CalledProcessError(1, "gh", stderr="already_exists (HTTP 422)")
             self.writes.append(("lock", label))
             self.add(name, body, label=label, created_at=self.now_text)
-            return "{}"
+            return json.dumps({"id": self.next_id})
         raise AssertionError(f"unexpected gh call {args}")
 
     now_text = "2026-12-16T00:00:00Z"
@@ -1491,6 +1491,121 @@ class StationPublisherTests(unittest.TestCase):
                                             sleep=lambda s: None, now=lambda: start + 5)
             self.assertEqual(release.writes, [])
 
+    def test_conn_server_lock_blocks_acquisition_and_never_grants_ownership(self):
+        for label, body in (("800-1-prune", b"800-1-prune\n"),
+                            ("900-1-publish", b"900-1-publish\n"),
+                            ("800-1-prune", b"synthetic-secret")):
+            release = FakeRelease()
+            release.add("conn-server-publish.lock", body, label=label)
+            with self.subTest(label=label), patch.object(github, "gh", release.gh), \
+                    patch.object(github, "assets", release.assets):
+                with self.assertRaises(github.StationError) as error:
+                    github.acquire_station_lock("example/orbit", 7, "900-1-publish", wait=0, now=lambda: 0)
+                self.assertNotIn("synthetic-secret", str(error.exception))
+                with self.assertRaises(github.StationError):
+                    github.station_locked_assets(7, "900-1-publish")
+                self.assertEqual(release.writes, [])
+
+    def test_lock_upload_is_rechecked_before_acquisition_returns(self):
+        holder = "900-1-publish"
+        for race in ("missing", "stolen", "same-label", "malformed", "renamed"):
+            release = FakeRelease()
+
+            def upload(*args):
+                result = release.gh(*args)
+                if args[2] == "POST":
+                    if race in ("missing", "stolen", "same-label"):
+                        release.rows.clear()
+                    if race in ("stolen", "same-label"):
+                        label = holder if race == "same-label" else "800-1-prune"
+                        release.add(github.STATION_LOCK, github.station_lock_payload(label), label=label)
+                    elif race == "malformed":
+                        release.rows[0]["digest"] = "synthetic-secret"
+                    elif race == "renamed":
+                        release.rows[0]["name"] = "conn-server-publish.lock"
+                return result
+
+            with self.subTest(race=race), patch.object(github, "gh", upload), \
+                    patch.object(github, "assets", release.assets):
+                with self.assertRaises(github.StationError) as error:
+                    github.acquire_station_lock("example/orbit", 7, holder)
+                self.assertNotIn("synthetic-secret", str(error.exception))
+                self.assertEqual([row["id"] for row in release.rows],
+                                 [release.next_id] if race in ("stolen", "same-label") else [])
+                expected = [("lock", holder)]
+                if race in ("malformed", "renamed"):
+                    name = "conn-server-publish.lock" if race == "renamed" else github.STATION_LOCK
+                    expected.append(("delete", name))
+                self.assertEqual(release.writes, expected)
+
+    def test_failed_or_incomplete_listing_after_upload_releases_the_created_id(self):
+        for failure in ("502", "not yet listed"):
+            release = FakeRelease()
+            reads = []
+
+            def listing(release_id):
+                reads.append(release_id)
+                if len(reads) == 2 and failure == "502":
+                    raise subprocess.CalledProcessError(1, "gh", stderr="HTTP 502")
+                return []
+
+            with self.subTest(failure=failure), patch.object(github, "gh", release.gh), \
+                    patch.object(github, "assets", listing):
+                error = subprocess.CalledProcessError if failure == "502" else github.StationError
+                with self.assertRaises(error):
+                    github.acquire_station_lock("example/orbit", 7, "900-1-publish")
+                self.assertEqual(release.names(), [])
+                self.assertEqual(release.writes, [("lock", "900-1-publish"), ("delete", github.STATION_LOCK)])
+
+    def test_two_publishers_pass_preflight_but_only_one_keeps_its_lock(self):
+        release = FakeRelease()
+        first, second = "900-1-publish", "901-1-publish"
+        other = "conn-server-publish.lock"
+        second_id = None
+
+        def upload(*args):
+            nonlocal second_id
+            if args[2] == "POST":
+                # Both saw an empty release. Finish the other publisher's acquisition
+                # before this publisher's POST reaches GitHub.
+                with patch.object(github, "STATION_LOCK", other), patch.object(github, "gh", release.gh):
+                    second_id = github.acquire_station_lock("example/orbit", 7, second)
+            return release.gh(*args)
+
+        with patch.object(github, "gh", upload), patch.object(github, "assets", release.assets):
+            with self.assertRaisesRegex(github.StationError, "ambiguous"):
+                github.acquire_station_lock("example/orbit", 7, first)
+            self.assertEqual(release.names(), [other])
+            with patch.object(github, "STATION_LOCK", other):
+                self.assertEqual(second_id, release.rows[0]["id"])
+                github.station_locked_assets(7, second, second_id)
+                github.release_station_lock("example/orbit", 7, second, second_id)
+            self.assertEqual(release.names(), [])
+            self.assertEqual(release.writes, [("lock", second), ("lock", first),
+                                             ("delete", github.STATION_LOCK), ("delete", other)])
+
+    def test_dual_locks_can_be_released_or_recovered_after_expiry(self):
+        start = github.calendar.timegm((2026, 12, 16, 0, 0, 0))
+        for expired in (False, True):
+            release = FakeRelease()
+            other = "conn-server-publish.lock"
+            release.add(github.STATION_LOCK, b"900-1-publish\n", label="900-1-publish")
+            release.add(other, b"800-1-prune\n", label="800-1-prune")
+            with self.subTest(expired=expired), patch.object(github, "gh", release.gh), \
+                    patch.object(github, "assets", release.assets):
+                if expired:
+                    github.acquire_station_lock("example/orbit", 7, "901-1-publish", wait=0,
+                                                now=lambda: start + github.LOCK_STALE_SECONDS + 1)
+                    self.assertEqual(release.writes, [("delete", github.STATION_LOCK), ("delete", other),
+                                                     ("lock", "901-1-publish")])
+                    github.release_station_lock("example/orbit", 7, "901-1-publish")
+                else:
+                    github.release_station_lock("example/orbit", 7, "900-1-publish")
+                    self.assertEqual(release.names(), [other])
+                    with patch.object(github, "STATION_LOCK", other):
+                        github.release_station_lock("example/orbit", 7, "800-1-prune")
+                self.assertEqual(release.names(), [])
+
     def test_invalid_lock_blocks_publication_and_cleanup_without_writes(self):
         folder, _ = self.stage()
         own, foreign = "900-1-publish", "800-1-prune"
@@ -1536,9 +1651,11 @@ class StationPublisherTests(unittest.TestCase):
         folder, _ = self.stage()
         release = FakeRelease()
         list_assets = release.assets
+        reads = []
 
         def assets(release_id):
-            if release.rows:
+            reads.append(release_id)
+            if len(reads) == 3:  # acquired and verified, now checking before the first mutation
                 release.rows[0]["digest"] = None
             return list_assets(release_id)
 
@@ -1562,6 +1679,7 @@ class StationPublisherTests(unittest.TestCase):
 
     def test_acquire_station_lock_uploads_real_temp_file_and_cleans_up(self):
         seen = []
+        release = FakeRelease()
 
         def fake_gh(*args, input_text=None):
             self.assertIsNone(input_text)
@@ -1572,9 +1690,9 @@ class StationPublisherTests(unittest.TestCase):
             payload = Path(input_arg)
             self.assertTrue(payload.is_file())
             seen.append((payload, payload.read_bytes()))
-            return "{}"
+            return release.gh(*args)
 
-        with patch.object(github, "gh", fake_gh), patch.object(github, "assets", lambda release_id: []):
+        with patch.object(github, "gh", fake_gh), patch.object(github, "assets", release.assets):
             github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish")
 
         self.assertEqual(len(seen), 1)
@@ -2488,7 +2606,7 @@ class TwoReleases:
             self.writes.append((tag, "lock", query["label"]))
             self.add(tag, query["name"], Path(args[7]).read_bytes(), label=query["label"],
                      created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-            return "{}"
+            return json.dumps({"id": self.next_id})
         if args[0] == "api" and args[1].startswith(prefix):
             path = args[1][len(prefix):]
             if path.startswith("releases/tags/"):
