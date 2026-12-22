@@ -477,7 +477,10 @@ async fn admit(
     }
     match queue_state(repository, pull, &head).await? {
         QueueState::Queued => Ok(()),
-        QueueState::Unavailable => direct_merge(host, repository, pull, &head).await,
+        QueueState::Unavailable => {
+            check_direct_merge_base(host, repository.project, pull).await?;
+            direct_merge(host, repository, pull, &head).await
+        }
         QueueState::Available => enqueue(host, repository, pull, head).await,
     }
 }
@@ -524,6 +527,25 @@ pub(super) async fn queue_state(
         .queue_state(&pull.node_id, head.as_str())
         .await
         .map_err(github_error)
+}
+
+async fn default_branch(host: &dyn Host, project: i64) -> HostResult<Option<String>> {
+    Ok(host
+        .project_by_id(project)
+        .await?
+        .and_then(|project| project.default_branch))
+}
+
+// GitHub's expected SHA guards only the head. A retargeted PR can still have an approved head.
+async fn check_direct_merge_base(
+    host: &dyn Host,
+    project: i64,
+    pull: &PullRequest,
+) -> HostResult<()> {
+    if default_branch(host, project).await?.as_deref() != Some(pull.base.name.as_str()) {
+        return Err(outside_task());
+    }
+    Ok(())
 }
 
 async fn direct_merge(

@@ -84,6 +84,35 @@ async fn without_a_queue_unknown_mergeability_waits_then_merges_the_reviewed_hea
 }
 
 #[tokio::test]
+async fn retargeting_a_reviewed_head_to_release_blocks_automatic_and_manual_direct_merge() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["base"]["ref"] = json!("release");
+
+        tick().await;
+        assert!(operations("tasks.pr_merge").await.is_empty());
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.outside_task"
+        );
+        assert!(merges(&github).is_empty());
+
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        let op = run(&app, &*queue, task, 61).await;
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.pr_merge.outside_task")
+        );
+        assert!(merges(&github).is_empty());
+        assert!(enqueues(&github).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn without_a_queue_red_ci_conflicts_and_unreviewed_pushes_never_merge() {
     for (red, mergeable, head) in [
         (true, true, HEAD),

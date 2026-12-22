@@ -14,9 +14,9 @@ use orbit_proto::instance_check::Commit;
 use super::{
     Author, CheckRun, CommitStatus, Error, Host, HostLock, HostResult, PullRequest, QueueState,
     Refusal, Repository, TASKS, TRUSTED_AUTHOR_ID, TaskReviews, auto_merge, auto_merge_enabled,
-    auto_merge_projects, ci_green, ci_not_green, conflicted, connected_repository,
-    dependency_group, direct_merge, enqueue, github_error, green_ci, merge_queue_unavailable,
-    outside_author, outside_task, queue_state,
+    auto_merge_projects, check_direct_merge_base, ci_green, ci_not_green, conflicted,
+    connected_repository, default_branch, dependency_group, direct_merge, enqueue, github_error,
+    green_ci, merge_queue_unavailable, outside_author, outside_task, queue_state,
     red_ci::{Checked, Red, RedCi, TrustedReviewers},
     resolve_services, reviewed_head, state,
     state::FirstCi,
@@ -790,7 +790,8 @@ impl Admission<'_> {
                 return Ok(false);
             }
             QueueState::Unavailable if pull.mergeable.is_none() => return Ok(false),
-            QueueState::Unavailable | QueueState::Available => {}
+            QueueState::Unavailable => check_direct_merge_base(&**host, project, &pull).await?,
+            QueueState::Available => {}
         }
         auto_merge_enabled(&**host, project).await?;
         let worker = Arc::clone(host);
@@ -1005,13 +1006,6 @@ async fn unpublished(reviews: &dyn TaskReviews, project: i64, number: u64) -> Ho
         .published_tasks(project, TaskPublicationMatch::Number(number))
         .await?
         .is_empty())
-}
-
-async fn default_branch(host: &dyn Host, project: i64) -> HostResult<Option<String>> {
-    Ok(host
-        .project_by_id(project)
-        .await?
-        .and_then(|project| project.default_branch))
 }
 
 fn commit(sha: &str) -> HostResult<Commit> {
