@@ -170,17 +170,16 @@ fn read_lan_routes(host: &Host) -> BTreeMap<String, LanRouteRecord> {
         .unwrap_or_default()
 }
 
-fn save_lan_routes(host: &Host, routes: &BTreeMap<String, LanRouteRecord>) {
-    if routes.is_empty() {
-        let _ = remove(&host.lan_routes());
-        return;
-    }
-    let saved = serde_json::to_vec(routes)
-        .map_err(std::io::Error::other)
-        .and_then(|bytes| host.publish_private(&host.lan_routes(), &bytes));
-    if let Err(error) = saved {
-        tracing::warn!(%error, "could not save recorded WireGuard LAN endpoint routes");
-    }
+fn save_lan_routes(host: &Host, routes: &BTreeMap<String, LanRouteRecord>) -> Result<(), String> {
+    let path = host.lan_routes();
+    let saved = if routes.is_empty() {
+        remove(&path)
+    } else {
+        serde_json::to_vec(routes)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| host.publish_private(&path, &bytes).map(|_| ()))
+    };
+    saved.map_err(|error| format!("wireguard.lan_routes_save_failed: {error}"))
 }
 
 fn lan_key_set(input: &Input) -> BTreeSet<Key> {
@@ -481,7 +480,7 @@ pub(crate) fn converge_at(
         tracing::warn!(%error, "could not save applied WireGuard peer input");
     }
     if lan_plan.routes != recorded_routes {
-        save_lan_routes(host, &lan_plan.routes);
+        save_lan_routes(host, &lan_plan.routes)?;
     }
     Ok(json!({
         "interface": host.interface,
@@ -607,7 +606,9 @@ fn apply_lan_phase(
     )
     .map_err(|error| format!("{code}: {error}"))?;
     if plan.routes != recorded_routes {
-        save_lan_routes(host, &plan.routes);
+        // Reprobing arms another settle. It must see the new pin, or a stale
+        // route would trigger another reset on every deadline.
+        save_lan_routes(host, &plan.routes)?;
     }
     Ok(Some(
         if plan.peers.iter().any(|peer| peer.allowed_ips.is_empty()) {

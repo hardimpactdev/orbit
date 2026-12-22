@@ -1548,13 +1548,7 @@ fn linux_lan_route_change_demotes() {
     let (f, start, key) = linux_lan_probe();
     let raw = keys::decode_public(&key).unwrap();
     let settle = start + LAN_PROBE_DEADLINE;
-    f.kernel.set_endpoint_route(
-        "192.168.6.20".parse().unwrap(),
-        Some(orbit_proto::lan_route::EndpointRoute {
-            out_interface: 3,
-            source_ip: Some("192.168.7.10".parse().unwrap()),
-        }),
-    );
+    roam_lan_peer(&f);
     assert_eq!(
         settle_lan_peers_at(&f.host, settle).unwrap(),
         SettleOutcome::Reprobing
@@ -1593,6 +1587,71 @@ fn linux_lan_stale_handshake_demotes_on_trigger() {
     );
     let device = f.kernel.device("orbit").unwrap().unwrap();
     let peer = device.peer(&keys::decode_public(&key).unwrap()).unwrap();
+    assert!(peer.allowed_ips.is_empty());
+    assert_eq!(peer.last_handshake, None);
+}
+
+fn roam_lan_peer(f: &Fixture) {
+    f.kernel.set_endpoint_route(
+        "192.168.6.20".parse().unwrap(),
+        Some(orbit_proto::lan_route::EndpointRoute {
+            out_interface: 3,
+            source_ip: Some("192.168.7.10".parse().unwrap()),
+        }),
+    );
+}
+
+fn assert_route_save_fails(f: &Fixture, at: Duration) {
+    let path = f.host.lan_routes();
+    let before = fs::read(&path).unwrap();
+    let dir = path.parent().unwrap();
+    let original = fs::metadata(dir).unwrap().permissions();
+    // Atomic replacement requires directory write access. Keep the old pin readable.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let outcome = settle_lan_peers_at(&f.host, at);
+    fs::set_permissions(dir, original).unwrap();
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert!(
+        outcome
+            .unwrap_err()
+            .starts_with("wireguard.lan_routes_save_failed:")
+    );
+}
+
+#[test]
+fn linux_lan_failed_reprobe_pin_does_not_rearm_settle() {
+    let (f, start, _) = linux_lan_probe();
+    roam_lan_peer(&f);
+    let at = start + LAN_PROBE_DEADLINE;
+    assert_route_save_fails(&f, at);
+    assert_eq!(
+        probe_lan_peers_at(&f.host, at).unwrap(),
+        ProbeOutcome::NeedsSettle
+    );
+    assert_eq!(
+        settle_lan_peers_at(&f.host, at + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Changed
+    );
+}
+
+#[test]
+fn linux_lan_failed_promotion_save_preserves_route_baseline() {
+    let (f, start, key) = linux_lan_probe();
+    let at = start + LAN_PROBE_DEADLINE;
+    assert_route_save_fails(&f, at);
+    let raw = keys::decode_public(&key).unwrap();
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    assert_eq!(
+        device.peer(&raw).unwrap().allowed_ips,
+        vec!["10.6.0.6/32".parse().unwrap()]
+    );
+    roam_lan_peer(&f);
+    assert_eq!(
+        probe_lan_peers_at(&f.host, at).unwrap(),
+        ProbeOutcome::NeedsSettle
+    );
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    let peer = device.peer(&raw).unwrap();
     assert!(peer.allowed_ips.is_empty());
     assert_eq!(peer.last_handshake, None);
 }

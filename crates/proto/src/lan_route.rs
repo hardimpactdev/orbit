@@ -175,9 +175,9 @@ pub fn decide_lan_peer(
         return LanDecision::Remove;
     }
     let fresh = live.filter(|p| p.endpoint_matches && handshake_fresh(p.handshake_age));
-    let baseline = recorded
-        .filter(|r| r.probe_started_at.is_none())
-        .map(|r| &r.route);
+    // The kernel can promote before the record is replaced. In that case the
+    // original probe pin still identifies the route that proved reachability.
+    let baseline = recorded.map(|r| &r.route);
     if fresh.is_some_and(|p| p.promoted)
         && decide_promoted_peer_route(baseline, current) == PromotedRouteAction::Keep
     {
