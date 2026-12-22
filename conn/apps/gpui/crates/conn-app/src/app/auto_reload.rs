@@ -284,13 +284,16 @@ fn no_host(signals: &AutoReloadSignals) -> Result<(), AutoReloadBlocker> {
     Ok(())
 }
 
-/// Whether the warm guest observed no CEF host while this app now runs or starts one, so it
-/// could never observe it: its offer named no host (or it said it observed none), and the host
-/// is present now.
+/// Whether the warm guest was offered no CEF host (its offer was written while the host was
+/// absent by every measure) and this app now runs or starts one, so it could never observe it.
+///
+/// Only such a guest is retired: a fresh guest is then offered the host that is present. A guest
+/// offered while a host was already present but not observable (the runtime failed, or runs a
+/// host of unknown incarnation) is never retired for it: its successor would be offered the
+/// same, and retiring each one would warm and kill a guest every backoff period. It is kept as
+/// [`AutoReloadBlocker::IncompatibleHost`] until its time to live runs out.
 pub(crate) fn no_host_guest_stale(signals: &AutoReloadSignals) -> bool {
-    let no_host_guest =
-        signals.offered_cef_host == Some(false) || signals.observer_no_host == Some(true);
-    no_host_guest && signals.host_absent == Some(false)
+    signals.offered_cef_host == Some(false) && signals.host_absent == Some(false)
 }
 
 /// What an automatic handover does right before it seals the pages and sends GO.
@@ -340,10 +343,10 @@ pub(crate) struct AutoRestore {
 }
 
 impl AutoRestore {
-    /// Whether this guest observed no CEF host (its offer named none, or it said so): it may
-    /// take over only while this app still runs none.
+    /// Whether this guest was offered no CEF host: it may take over only while this app still
+    /// runs none (see [`no_host_guest_stale`]).
     pub(crate) fn observed_no_host(&self) -> bool {
-        !self.offered_cef_host || self.observer_no_host == Some(true)
+        !self.offered_cef_host
     }
 }
 
@@ -1012,12 +1015,18 @@ mod tests {
             ..stale
         };
         assert_eq!(pre_go(&busy), PreGo::Retire);
-        // Offered while a host started, and it saw none: stale as well once the host runs.
-        let starting = AutoReloadSignals {
+        // Offered while a host was present but not observable (the runtime failed, or runs a
+        // host of unknown incarnation), and it saw none: never retired for it, since its
+        // successor would be offered the same. It stays blocked as another host.
+        let failed = AutoReloadSignals {
             offered_cef_host: Some(true),
             ..stale
         };
-        assert!(no_host_guest_stale(&starting));
+        assert!(!no_host_guest_stale(&failed));
+        assert_eq!(
+            pre_go(&failed),
+            PreGo::Defer(AutoReloadBlocker::IncompatibleHost)
+        );
         // Still no host, or unknown: not stale.
         assert!(!no_host_guest_stale(&no_host()));
         assert!(!no_host_guest_stale(&AutoReloadSignals {
@@ -1739,5 +1748,66 @@ mod app_tests {
             crate::handover::try_admit_agent_call().is_some(),
             "agents may call again"
         );
+    }
+
+    #[gpui_kit::test]
+    fn auto_reload_never_retires_a_guest_offered_a_failed_or_unknown_host(cx: &mut TestAppContext) {
+        let _state = TestHandover::outgoing();
+        let _system = QuietSystem::on();
+        let (window, app) = mount(cx);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let commit = "b".repeat(40);
+        // The runtime is `Failed` (or runs a host of unknown incarnation): the host counts as
+        // present, yet the offer names none, so the guest observed none.
+        let _present = HostAbsent::set(false);
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.reload_prefs.auto_reload_when_idle = true;
+                app.available_update = Some(crate::update_check::AvailableUpdate {
+                    install_path: "/nonexistent/Commander.app".into(),
+                    new_commit: commit.clone(),
+                    new_short_version: None,
+                    new_bundle_version: None,
+                });
+                app.set_reported_prewarm_for_test(
+                    temp.path().to_owned(),
+                    &commit,
+                    true,
+                    Some(ObserverReport::Unavailable),
+                    Some(true),
+                );
+            })
+        });
+        for _ in 0..5 {
+            cx.update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| app.poll_auto_reload(window, cx));
+            })
+            .expect("window");
+        }
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(app.handover.prewarm.is_some(), "the guest stays");
+            assert!(
+                app.handover.retired.is_empty(),
+                "nothing retired: {:?}",
+                app.handover.retired
+            );
+            assert_eq!(app.handover.planner.failures(), 0);
+            assert_eq!(app.handover.prewarm_consumed, 0);
+            // Blocked (this test runs no bundle, so as an unready guest), never as stale.
+            assert_ne!(
+                app.last_auto_reload_blocker,
+                Some(AutoReloadBlocker::HostStarted)
+            );
+        });
+        // Before GO too: such a guest is never stale.
+        let guest = AutoRestore {
+            observer: Some(ObserverReport::Unavailable),
+            observer_no_host: Some(true),
+            offered_cef_host: true,
+            ..restore(temp.path())
+        };
+        assert!(!cx.read(|cx| app.read(cx).auto_guest_went_stale(&guest, cx)));
+        cx.update(|cx| app.update(cx, |app, _| app.retire_prewarm_on_quit()));
     }
 }
