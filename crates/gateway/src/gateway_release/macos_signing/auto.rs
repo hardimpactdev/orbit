@@ -36,19 +36,20 @@ use orbit_gateway_core::db::{
 };
 use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::macos_signing::{
-    APPROVED_REPOSITORY, ApprovedArtifact, ApprovedRelease, BinaryTarget, ReleaseTarget,
-    RetainedOutcome, RetainedSignedArtifact, SignArtifactRequest, SignError,
+    ANNOTATOR_REPOSITORY, APPROVED_REPOSITORY, ApprovedArtifact, ApprovedRelease, BinaryTarget,
+    ReleaseTarget, RetainedOutcome, RetainedSignedArtifact, SignArtifactRequest, SignError,
     SignedCefRuntimeBinding, SigningTimeouts, error_code, hub_caller,
     lookup_retained_darwin_technician, sign_artifact_retained_with_timeouts,
 };
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
-    ApprovedHelper, COMMANDER_CEF_HOST_BUNDLE_PATH, COMMANDER_FLAT_CEF_HELPERS,
-    COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
-    COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
-    MAX_BINARY_EXTRACTED_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
-    ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY, RemoteControlLaunchAgent,
-    SIGNING_HOST, Sha256Hex, is_valid_release_version, is_valid_source_commit,
+    ANNOTATOR_NATIVE_BUNDLE_PATH, ApprovedHelper, COMMANDER_CEF_HOST_BUNDLE_PATH,
+    COMMANDER_FLAT_CEF_HELPERS, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+    COMMANDER_NESTED_CEF_HOST_HELPERS, COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_EXTRACTED_BYTES,
+    ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY, ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY,
+    ORBIT_CEF_VERSION_PLIST_KEY, RemoteControlLaunchAgent, SIGNING_HOST, Sha256Hex,
+    is_valid_release_version, is_valid_source_commit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -149,13 +150,41 @@ const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
 /// Expected Station manifest schema version matching `conn/apps/server/tools/release/release-lib.mjs`.
 const STATION_MANIFEST_SCHEMA: u32 = 1;
 
-const MINI_SIGNING_PRODUCTS: [SigningProduct; 5] = [
+const MINI_SIGNING_PRODUCTS: [SigningProduct; 6] = [
     SigningProduct::AgentStation,
     SigningProduct::DarwinTechnician,
     SigningProduct::Commander,
     SigningProduct::OrbitApp,
     SigningProduct::RemoteControl,
+    SigningProduct::Annotator,
 ];
+
+/// Maximum byte length accepted for an outer `.sha256` sidecar file inside a verified signing
+/// artifact ZIP (for example `annotator-<semver>-macos-arm64-unsigned.zip.sha256`).
+const MAX_SIDECAR_SHA256_BYTES: u64 = 512;
+
+/// Distinct external signing repositories (outside [`APPROVED_REPOSITORY`]) in
+/// [`MINI_SIGNING_PRODUCTS`], paired with their products in deterministic order so each external
+/// repository is inspected independently without blocking `hardimpactdev/orbit`.
+#[must_use]
+pub(crate) fn external_signing_groups() -> Vec<(&'static str, Vec<SigningProduct>)> {
+    let mut groups: Vec<(&'static str, Vec<SigningProduct>)> = Vec::new();
+    for product in MINI_SIGNING_PRODUCTS {
+        let repo = product.repository();
+        if repo.eq_ignore_ascii_case(APPROVED_REPOSITORY) {
+            continue;
+        }
+        if let Some((_, products)) = groups
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(repo))
+        {
+            products.push(product);
+        } else {
+            groups.push((repo, vec![product]));
+        }
+    }
+    groups
+}
 
 /// Expected Station manifest kind matching `conn/apps/server/tools/release/release-lib.mjs`.
 const STATION_MANIFEST_KIND: &str = "conn-server-macos-arm64-unsigned";
@@ -312,6 +341,8 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
         )
         .await?,
         commander_ios,
+        annotator: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::Annotator)
+            .await?,
     })
 }
 
@@ -756,11 +787,12 @@ pub(crate) fn extract_and_bind_artifact_zip(
 ) -> Result<BoundSigningInput, SignError> {
     if !candidate
         .repository
-        .eq_ignore_ascii_case(APPROVED_REPOSITORY)
+        .eq_ignore_ascii_case(candidate.product.repository())
     {
         return Err(SignError::PolicyViolation(format!(
-            "repository {:?} is not approved for automatic signing",
-            candidate.repository
+            "repository {:?} is not approved for automatic signing of {}",
+            candidate.repository,
+            candidate.product.id()
         )));
     }
     if !is_valid_source_commit(&candidate.source_commit) {
@@ -791,6 +823,7 @@ pub(crate) fn extract_and_bind_artifact_zip(
         SigningProduct::OrbitApp | SigningProduct::RemoteControl => {
             extract_orbit_outer_zip(candidate, &mut archive)
         }
+        SigningProduct::Annotator => extract_annotator_outer_zip(candidate, &mut archive),
         SigningProduct::CommanderIos => Err(SignError::PolicyViolation(
             "CommanderIos signing inputs are orchestrated by Polar release, not mini signing"
                 .into(),
@@ -2331,6 +2364,412 @@ fn verify_orbit_unsigned_zip(
     Ok(())
 }
 
+fn extract_annotator_outer_zip(
+    candidate: &VerifiedCiSigningInput,
+    archive: &mut zip::ZipArchive<File>,
+) -> Result<BoundSigningInput, SignError> {
+    let max_zip = candidate.product.contract().max_inner_payload_bytes;
+    let entries = read_checked_flat_zip_entries(archive, 2, |name| {
+        if name.starts_with("annotator-") && name.ends_with("-macos-arm64-unsigned.zip") {
+            Ok(max_zip)
+        } else if name.starts_with("annotator-")
+            && name.ends_with("-macos-arm64-unsigned.zip.sha256")
+        {
+            Ok(MAX_SIDECAR_SHA256_BYTES)
+        } else {
+            Err(SignError::ArchiveInvalid(format!(
+                "unexpected file {name:?} in verified Annotator signing artifact"
+            )))
+        }
+    })?;
+
+    let mut zip_entry = None;
+    let mut sha_entry = None;
+    for (name, bytes) in entries {
+        if name.ends_with(".zip.sha256") {
+            sha_entry = Some((name, bytes));
+        } else if name.ends_with(".zip") {
+            zip_entry = Some((name, bytes));
+        }
+    }
+    let (Some((zip_name, zip_bytes)), Some((sha_name, sha_bytes))) = (zip_entry, sha_entry) else {
+        return Err(SignError::ArchiveInvalid(
+            "verified Annotator signing artifact must contain exactly one unsigned ZIP and one .sha256 sidecar".into(),
+        ));
+    };
+
+    let expected_sha_name = format!("{zip_name}.sha256");
+    if sha_name != expected_sha_name {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Annotator checksum sidecar {sha_name:?} does not match unsigned ZIP {zip_name:?}"
+        )));
+    }
+
+    let version = zip_name
+        .strip_prefix("annotator-")
+        .and_then(|rest| rest.strip_suffix("-macos-arm64-unsigned.zip"))
+        .ok_or_else(|| {
+            SignError::ArchiveInvalid(format!("unexpected Annotator ZIP name {zip_name:?}"))
+        })?
+        .to_owned();
+    if !is_valid_release_version(&version) {
+        return Err(SignError::ValidationFailed(format!(
+            "invalid Annotator release version {version:?} in {zip_name:?}"
+        )));
+    }
+    if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
+        return Err(SignError::ArchiveInvalid(
+            "extracted Annotator unsigned archive is missing PK local ZIP header".into(),
+        ));
+    }
+
+    let actual_bytes = zip_bytes.len() as u64;
+    let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&zip_bytes));
+    let actual_sha = Sha256Hex::parse(&actual_sha_hex)
+        .ok_or_else(|| SignError::Internal("computed Annotator SHA-256 invalid".into()))?;
+
+    let sha_text = std::str::from_utf8(&sha_bytes).map_err(|_| {
+        SignError::ArchiveInvalid("Annotator .sha256 sidecar is not valid UTF-8".into())
+    })?;
+    let expected_sidecar_line = format!("{actual_sha_hex}  {zip_name}");
+    if !constant_time_eq(
+        sha_text.trim_end_matches(['\r', '\n']).as_bytes(),
+        expected_sidecar_line.as_bytes(),
+    ) {
+        return Err(SignError::PolicyViolation(
+            "Annotator .sha256 sidecar digest or filename does not match extracted unsigned ZIP"
+                .into(),
+        ));
+    }
+
+    verify_annotator_unsigned_zip(&zip_bytes, &version, &candidate.source_commit)?;
+
+    let release = ApprovedRelease::new(
+        ReleaseTarget::Annotator,
+        ANNOTATOR_REPOSITORY,
+        version,
+        candidate.source_commit.clone(),
+        actual_sha.clone(),
+    )?;
+
+    Ok(BoundSigningInput {
+        artifact: ApprovedArtifact::App(release),
+        input_sha256: actual_sha,
+        input_bytes: actual_bytes,
+        payload_bytes: zip_bytes,
+    })
+}
+
+fn verify_annotator_unsigned_zip(
+    zip_bytes: &[u8],
+    expected_version: &str,
+    expected_commit: &str,
+) -> Result<(), SignError> {
+    let mut inner = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|err| {
+        SignError::ArchiveInvalid(format!("Annotator inner archive is not a valid ZIP: {err}"))
+    })?;
+    if inner.is_empty() || inner.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Annotator inner ZIP entry count {} must be within 1..={MAX_ARCHIVE_ENTRIES}",
+            inner.len()
+        )));
+    }
+
+    let policy = ReleaseTarget::Annotator.policy();
+    let app_prefix = format!("{}/", policy.bundle_name());
+    let macos_prefix = format!("{app_prefix}Contents/MacOS/");
+    let info_plist_path = format!("{app_prefix}Contents/Info.plist");
+    let icon_path = format!("{app_prefix}{}", policy.bundle.icon_relative_path());
+    let core_helper_path = format!(
+        "{app_prefix}{}",
+        ApprovedHelper::AnnotatorCore.relative_path()
+    );
+    let native_prefix = format!("{app_prefix}{ANNOTATOR_NATIVE_BUNDLE_PATH}/");
+    let native_macos_prefix = format!("{native_prefix}Contents/MacOS/");
+    let native_info_plist_path = format!("{native_prefix}Contents/Info.plist");
+
+    let mut seen_names = HashSet::with_capacity(inner.len());
+    let mut macos_entries = BTreeSet::new();
+    let mut native_macos_entries = BTreeSet::new();
+    let mut info_plist_bytes: Option<Vec<u8>> = None;
+    let mut native_info_plist_bytes: Option<Vec<u8>> = None;
+    let mut icon_present = false;
+    let mut core_helper_present = false;
+
+    for index in 0..inner.len() {
+        let mut entry = inner.by_index(index).map_err(|err| {
+            SignError::ArchiveInvalid(format!("read Annotator inner ZIP entry {index}: {err}"))
+        })?;
+        let name = entry
+            .name()
+            .map_err(|err| {
+                SignError::ArchiveInvalid(format!(
+                    "invalid Annotator inner ZIP entry name at {index}: {err}"
+                ))
+            })?
+            .into_owned();
+        if name.is_empty()
+            || name.starts_with('/')
+            || name.contains('\\')
+            || name.as_bytes().contains(&0)
+            || name.split('/').any(|seg| seg == "..")
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unsafe path {name:?} in Annotator unsigned ZIP"
+            )));
+        }
+        let folded_name = name.trim_end_matches('/').to_ascii_lowercase();
+        if !seen_names.insert(folded_name) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "duplicate or case-colliding entry {name:?} in Annotator unsigned ZIP"
+            )));
+        }
+        if entry.is_symlink() {
+            return Err(SignError::ArchiveInvalid(format!(
+                "symlink entry {name:?} refused in Annotator unsigned ZIP"
+            )));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170_000;
+            if kind != 0 && kind != 0o100_000 && kind != 0o040_000 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "non-regular entry {name:?} (mode {mode:#o}) in Annotator unsigned ZIP"
+                )));
+            }
+        }
+        if name.contains("_CodeSignature") {
+            return Err(SignError::PolicyViolation(format!(
+                "unsigned Annotator ZIP unexpectedly contains code signature metadata {name:?}"
+            )));
+        }
+        if name
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|leaf| leaf.starts_with("._"))
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "AppleDouble entry {name:?} refused in Annotator unsigned ZIP"
+            )));
+        }
+        if name != policy.bundle_name() && !name.starts_with(&app_prefix) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unexpected top-level entry {name:?} outside {app_prefix:?} in Annotator unsigned ZIP"
+            )));
+        }
+        if entry.is_dir() {
+            continue;
+        }
+
+        if let Some(rel) = name.strip_prefix(&macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under Contents/MacOS/"
+                )));
+            }
+            macos_entries.insert(rel.to_owned());
+        } else if let Some(rel) = name.strip_prefix(&native_macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under {ANNOTATOR_NATIVE_BUNDLE_PATH}/Contents/MacOS/"
+                )));
+            }
+            native_macos_entries.insert(rel.to_owned());
+        } else if name == info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Annotator Info.plist size {declared} must be within 1..={MAX_COMMANDER_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!("read Annotator Info.plist: {err}"))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "Annotator Info.plist extracted length disagreed with ZIP header".into(),
+                ));
+            }
+            info_plist_bytes = Some(raw);
+        } else if name == native_info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "AnnotatorNative Info.plist size {declared} must be within 1..={MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!("read AnnotatorNative Info.plist: {err}"))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "AnnotatorNative Info.plist extracted length disagreed with ZIP header".into(),
+                ));
+            }
+            native_info_plist_bytes = Some(raw);
+        } else if name == icon_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_ARCHIVE_BYTES {
+                return Err(SignError::PolicyViolation(format!(
+                    "Annotator app icon {icon_path:?} size {declared} must be non-empty and within bounds"
+                )));
+            }
+            let mut probe = [0u8; 4];
+            let read = entry.read(&mut probe).map_err(|err| {
+                SignError::ArchiveInvalid(format!("read Annotator app icon {icon_path:?}: {err}"))
+            })?;
+            if read == 0 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Annotator app icon {icon_path:?} extracted empty despite header size {declared}"
+                )));
+            }
+            icon_present = true;
+        } else if name == core_helper_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_ARCHIVE_BYTES {
+                return Err(SignError::PolicyViolation(format!(
+                    "Annotator core helper {core_helper_path:?} size {declared} must be non-empty and within bounds"
+                )));
+            }
+            let mut probe = [0u8; 4];
+            let read = entry.read(&mut probe).map_err(|err| {
+                SignError::ArchiveInvalid(format!(
+                    "read Annotator core helper {core_helper_path:?}: {err}"
+                ))
+            })?;
+            if read == 0 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Annotator core helper {core_helper_path:?} extracted empty despite header size {declared}"
+                )));
+            }
+            core_helper_present = true;
+        }
+    }
+
+    if !icon_present {
+        return Err(SignError::PolicyViolation(format!(
+            "Annotator unsigned ZIP is missing required app icon {icon_path}"
+        )));
+    }
+    if !core_helper_present {
+        return Err(SignError::PolicyViolation(format!(
+            "Annotator unsigned ZIP is missing required helper {core_helper_path}"
+        )));
+    }
+
+    let expected_macos: BTreeSet<String> = [policy.bundle.executable_name().to_owned()].into();
+    if macos_entries != expected_macos {
+        return Err(SignError::PolicyViolation(format!(
+            "Annotator Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
+        )));
+    }
+    let expected_native_macos: BTreeSet<String> = ["annotator-native".to_owned()].into();
+    if native_macos_entries != expected_native_macos {
+        return Err(SignError::PolicyViolation(format!(
+            "AnnotatorNative Contents/MacOS entries {native_macos_entries:?} did not match exact approved set {expected_native_macos:?}"
+        )));
+    }
+
+    let Some(plist_raw) = info_plist_bytes else {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Annotator unsigned ZIP is missing {info_plist_path}"
+        )));
+    };
+    let plist_xml = std::str::from_utf8(&plist_raw).map_err(|_| {
+        SignError::PolicyViolation("Annotator Info.plist is not valid UTF-8 XML".into())
+    })?;
+    let plist = parse_top_level_plist_values(plist_xml)?;
+
+    let require_str = |key: &str, want: &str| -> Result<(), SignError> {
+        match plist.strings.get(key).map(String::as_str) {
+            Some(actual) if actual == want => Ok(()),
+            Some(actual) => Err(SignError::PolicyViolation(format!(
+                "Annotator Info.plist {key} ({actual:?}) does not match expected {want:?}"
+            ))),
+            None => Err(SignError::PolicyViolation(format!(
+                "Annotator Info.plist is missing required string key {key}"
+            ))),
+        }
+    };
+    require_str("CFBundleIdentifier", policy.bundle_id())?;
+    require_str("CFBundleExecutable", policy.bundle.executable_name())?;
+    require_str("CFBundleName", "Annotator")?;
+    require_str("CFBundleDisplayName", "Annotator")?;
+    require_str("CFBundlePackageType", "APPL")?;
+    require_str("CFBundleShortVersionString", expected_version)?;
+    require_str(policy.bundle.source_commit_plist_key(), expected_commit)?;
+    match plist.strings.get("CFBundleIconFile").map(String::as_str) {
+        Some(actual) if policy.bundle.matches_icon_plist_value(actual) => {}
+        Some(actual) => {
+            return Err(SignError::PolicyViolation(format!(
+                "Annotator Info.plist CFBundleIconFile ({actual:?}) does not match expected {:?}",
+                policy.bundle.icon_name()
+            )));
+        }
+        None => {
+            return Err(SignError::PolicyViolation(
+                "Annotator Info.plist is missing required string key CFBundleIconFile".into(),
+            ));
+        }
+    }
+    for key in &plist.present_keys {
+        let lower = key.to_ascii_lowercase();
+        if key != policy.bundle.source_commit_plist_key()
+            && (lower.starts_with("orbit")
+                || lower.starts_with("annotator")
+                || lower.contains("cef")
+                || lower.contains("chromium")
+                || lower.contains("bootstrap"))
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "Annotator Info.plist contains disallowed key {key:?}"
+            )));
+        }
+    }
+
+    let Some(native_plist_raw) = native_info_plist_bytes else {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Annotator unsigned ZIP is missing {native_info_plist_path}"
+        )));
+    };
+    let native_plist_xml = std::str::from_utf8(&native_plist_raw).map_err(|_| {
+        SignError::PolicyViolation("AnnotatorNative Info.plist is not valid UTF-8 XML".into())
+    })?;
+    let native_plist = parse_top_level_plist_values(native_plist_xml)?;
+    for (key, want) in [
+        (
+            "CFBundleIdentifier",
+            ApprovedHelper::AnnotatorNative.identifier(),
+        ),
+        ("CFBundleExecutable", "annotator-native"),
+        ("CFBundlePackageType", "APPL"),
+    ] {
+        match native_plist.strings.get(key).map(String::as_str) {
+            Some(actual) if actual == want => {}
+            Some(actual) => {
+                return Err(SignError::PolicyViolation(format!(
+                    "AnnotatorNative Info.plist {key} ({actual:?}) does not match expected {want:?}"
+                )));
+            }
+            None => {
+                return Err(SignError::PolicyViolation(format!(
+                    "AnnotatorNative Info.plist is missing required string key {key}"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 struct TopLevelPlistValues {
     present_keys: BTreeSet<String>,
     strings: BTreeMap<String, String>,
@@ -2701,7 +3140,8 @@ pub(crate) async fn check_signing_fleet_ready(
         SigningProduct::AgentStation
         | SigningProduct::Commander
         | SigningProduct::OrbitApp
-        | SigningProduct::RemoteControl => {
+        | SigningProduct::RemoteControl
+        | SigningProduct::Annotator => {
             // App signing capability depends strictly on the compatible Technician release
             // selected by this Hub's fleet rollout — never on the app's own `source_commit`, so
             // app-only builds ahead of the last agent commit sign immediately while protocol
@@ -3179,7 +3619,7 @@ where
     D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
     F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
-    reconcile_products_with_policy(
+    Box::pin(reconcile_products_with_policy(
         gateway,
         database_path,
         target_agent_sha,
@@ -3189,7 +3629,7 @@ where
         RecoveryPolicy::default(),
         gate_open,
         download_zip,
-    )
+    ))
     .await
 }
 
@@ -3214,7 +3654,7 @@ where
     D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
     F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
-    reconcile_products_with_policy(
+    Box::pin(reconcile_products_with_policy(
         gateway,
         database_path,
         target_agent_sha,
@@ -3224,7 +3664,7 @@ where
         recovery,
         gate_open,
         download_zip,
-    )
+    ))
     .await
 }
 
@@ -4152,7 +4592,10 @@ where
             }
             if matches!(
                 candidate.product,
-                SigningProduct::AgentStation | SigningProduct::Commander | SigningProduct::OrbitApp
+                SigningProduct::AgentStation
+                    | SigningProduct::Commander
+                    | SigningProduct::OrbitApp
+                    | SigningProduct::Annotator
             ) {
                 crate::gateway_release::app_delivery::spawn_reconcile(
                     gateway.clone(),

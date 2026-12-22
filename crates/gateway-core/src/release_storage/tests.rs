@@ -744,6 +744,21 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
         ArtifactKey::MacosOrbit.revision_from_object_key(&orb.archive_key),
         Some(sha.clone())
     );
+    assert_eq!(
+        ArtifactKey::parse("macos/annotator").unwrap(),
+        ArtifactKey::MacosAnnotator
+    );
+    let ann = ArtifactKey::MacosAnnotator
+        .object_paths(&sha, "annotator-macos-arm64.zip")
+        .expect("annotator paths");
+    assert_eq!(
+        ann.archive_key,
+        format!("macos/annotator/{sha}/annotator-macos-arm64.zip")
+    );
+    assert_eq!(
+        ArtifactKey::MacosAnnotator.revision_from_object_key(&ann.archive_key),
+        Some(sha.clone())
+    );
     assert!(
         ArtifactKey::Static("../evil".into())
             .object_paths("v1", "a.bin")

@@ -45,8 +45,8 @@ use orbit_gateway_core::{
 use orbit_proto::{
     action,
     macos_app_install::{
-        AppInstallOrder, AppInstallReceipt, ApprovedMacApp, MacAppInstallScope,
-        is_valid_public_download_host, is_valid_release_version, redact_download_url,
+        AppInstallOrder, AppInstallReceipt, ApprovedMacApp, is_valid_public_download_host,
+        is_valid_release_version, redact_download_url,
     },
     macos_signing::{SignedCefRuntimeBinding, is_valid_source_commit},
 };
@@ -101,6 +101,7 @@ const MANAGED_APPS: &[ApprovedMacApp] = &[
     ApprovedMacApp::Commander,
     ApprovedMacApp::Station,
     ApprovedMacApp::Orbit,
+    ApprovedMacApp::Annotator,
 ];
 
 /// Error code settled when an agent returns a malformed or mismatched `AppInstallReceipt`.
@@ -111,6 +112,7 @@ const fn artifact_key_for(app: ApprovedMacApp) -> ArtifactKey {
         ApprovedMacApp::Commander => ArtifactKey::MacosCommander,
         ApprovedMacApp::Station => ArtifactKey::MacosStation,
         ApprovedMacApp::Orbit => ArtifactKey::MacosOrbit,
+        ApprovedMacApp::Annotator => ArtifactKey::MacosAnnotator,
     }
 }
 
@@ -119,6 +121,7 @@ const fn signing_bundle_wire_for(app: ApprovedMacApp) -> &'static str {
         ApprovedMacApp::Commander => "conn_gpui",
         ApprovedMacApp::Station => "station",
         ApprovedMacApp::Orbit => "orbit",
+        ApprovedMacApp::Annotator => "annotator",
     }
 }
 
@@ -623,7 +626,13 @@ pub(crate) async fn reconcile_with_options(
         };
 
         let mut pins_shifted = false;
+        let target_nodes = app.target_nodes();
         for node_name in nodes {
+            if let Some(allowed_nodes) = target_nodes
+                && !allowed_nodes.iter().any(|allowed| allowed == node_name)
+            {
+                continue;
+            }
             let shifted = reconcile_node(
                 gateway,
                 &storage_cfg,
@@ -1195,8 +1204,8 @@ async fn reconcile_node(
         expected_bundle_id: app.bundle_id().to_owned(),
         expected_team_id: app.team_id().to_owned(),
         expected_cef_runtime: meta.expected_cef_runtime.clone(),
-        install_scope: MacAppInstallScope::Applications,
-        restart_if_running: app == ApprovedMacApp::Station,
+        install_scope: app.default_install_scope(),
+        restart_if_running: app.allows_restart_if_running(),
     };
     if let Err(err) = order.validate() {
         drop(claim);
@@ -1222,7 +1231,7 @@ async fn reconcile_node(
         "release_version": meta.release_version,
         "expected_archive_sha256": latest.archive_sha256,
         "expected_archive_bytes": latest.archive_bytes,
-        "install_scope": MacAppInstallScope::Applications.as_str(),
+        "install_scope": order.install_scope.as_str(),
         "idempotency_key": idemp_key,
     });
     let fingerprint = format!("{app_id}:{node_name}:{commit}:{}", latest.archive_sha256);
