@@ -21,8 +21,8 @@ use crate::{ClientError, Connection, StreamId};
 mod host;
 
 pub use host::{
-    ApiFuture, DesktopRequests, DesktopTabExecutor, DesktopTabHost, HostOptions, HostedTabState,
-    HostedTarget, PreviewApi, UNAVAILABLE_MESSAGE,
+    Admission, ApiFuture, CallTicket, DesktopRequests, DesktopTabExecutor, DesktopTabHost,
+    HostOptions, HostedTabState, HostedTarget, PreviewApi, UNAVAILABLE_MESSAGE,
 };
 
 /// RPC tag for creating a preview tab record (`preview.open`).

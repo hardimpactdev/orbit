@@ -4,7 +4,8 @@
 //! drives ([`HostRuntime::try_connect_existing_read_only`]), checks it is the host the outgoing
 //! app named in `offer.json`, and observes the visible pages
 //! ([`HostRuntime::observe_view_for_incarnation`]). An observed surface paints the page's own
-//! frames instead of the handed-over PNG; any mismatch or failure falls back to the PNG.
+//! frames in place of the surface it does not mount yet; on any mismatch or failure the place
+//! stays empty until the new copy's own browser draws the page.
 //!
 //! READY waits for a frame that was actually read and is non-empty ([`rendered`]): a page's
 //! frame ring starts at generation 1 before any frame exists, so a generation alone never counts.
@@ -25,7 +26,7 @@ pub use conn_web_proto::{PageId, ReplayId};
 
 use crate::handover_queue::{QueuedInput, QueuedRecord};
 
-/// How long READY waits for an observed page's first rendered frame before the PNG stands in.
+/// How long READY waits for an observed page's first rendered frame before it goes without one.
 pub const OBSERVER_FRAME_WAIT: Duration = Duration::from_secs(2);
 /// The poll of that wait.
 pub const OBSERVER_FRAME_POLL: Duration = Duration::from_millis(15);
@@ -182,7 +183,7 @@ pub fn rendered(frame: &FrameSnapshot) -> bool {
         && u64::try_from(frame.bgra.len()).is_ok_and(|len| len == expected)
 }
 
-/// Why the new copy shows the PNG instead of a live observer.
+/// Why the new copy goes without a live observer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObserverFallback {
     /// No host runs.
@@ -218,11 +219,11 @@ pub struct ObserverSession {
 
 impl ObserverSession {
     /// Connects read-only and observes `visible`, only when the running host is `offered`.
-    /// Pages that cannot be observed are left out (they show the PNG).
+    /// Pages that cannot be observed are left out (their place stays empty).
     ///
     /// # Errors
     ///
-    /// Why the new copy falls back to the PNG for every surface.
+    /// Why the new copy observes no surface.
     pub fn open(
         host: Arc<dyn ObserverHost>,
         offered: ProcessIncarnation,
@@ -306,7 +307,7 @@ impl ObserverSession {
         }
     }
 
-    /// Stops observing `page` (its surface falls back to the PNG).
+    /// Stops observing `page` (its place stays empty until the surface mounts).
     pub fn drop_page(&mut self, page: PageId) {
         self.pages.remove(&page);
     }

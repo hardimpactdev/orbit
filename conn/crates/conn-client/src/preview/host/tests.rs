@@ -91,8 +91,16 @@ struct FakeApi {
         )>,
     >,
     commands: Mutex<Vec<&'static str>>,
-    responses: Mutex<Vec<PreviewAutomationResponse>>,
+    responses: Arc<Mutex<Vec<PreviewAutomationResponse>>>,
     changed: Arc<Notify>,
+    /// Registrations to refuse as a `conflict` before the next one succeeds.
+    conflicts: AtomicUsize,
+    /// When each registration was tried, and for which tab.
+    attempts: Mutex<Vec<(tokio::time::Instant, String)>>,
+    /// How long `preview.resize` and `preview.desktopRespond` take.
+    resize_delay: Mutex<Duration>,
+    respond_delay: Mutex<Duration>,
+    opens: AtomicUsize,
 }
 
 impl FakeApi {
@@ -144,6 +152,7 @@ fn done<T: Send + 'static>(value: Result<T, ClientError>) -> ApiFuture<T> {
 
 impl PreviewApi for FakeApi {
     fn open(&self, _: PreviewOpenInput) -> ApiFuture<PreviewSessionSnapshot> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
         done(Ok(snapshot(None)))
     }
     fn close(&self, _: PreviewCloseInput) -> ApiFuture<()> {
@@ -159,7 +168,23 @@ impl PreviewApi for FakeApi {
             revision: 0,
         }))
     }
-    fn register(&self, _: DesktopTabBinding) -> ApiFuture<DesktopTabConnection> {
+    fn register(&self, binding: DesktopTabBinding) -> ApiFuture<DesktopTabConnection> {
+        self.attempts
+            .lock()
+            .unwrap()
+            .push((tokio::time::Instant::now(), binding.tab_id));
+        let conflict = self
+            .conflicts
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if conflict {
+            self.changed.notify_waiters();
+            return done(Err(ClientError::Rpc(
+                json!({"_tag":"DesktopTabRelayError","reason":"conflict"}),
+            )));
+        }
         let failed = self.failures.lock().unwrap().pop_front().unwrap_or(false);
         if failed {
             self.changed.notify_waiters();
@@ -193,13 +218,30 @@ impl PreviewApi for FakeApi {
     }
     fn respond(&self, response: PreviewAutomationResponse) -> ApiFuture<()> {
         self.commands.lock().unwrap().push("respond");
-        self.responses.lock().unwrap().push(response);
         self.changed.notify_waiters();
-        done(Ok(()))
+        let delay = *self.respond_delay.lock().unwrap();
+        let responses = self.responses.clone();
+        let changed = self.changed.clone();
+        // Recorded once the server heard it.
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            responses.lock().unwrap().push(response);
+            changed.notify_waiters();
+            Ok(())
+        })
     }
     fn resize(&self, _: PreviewResizeInput) -> ApiFuture<PreviewSessionSnapshot> {
         self.commands.lock().unwrap().push("resize");
-        done(Ok(snapshot(None)))
+        self.changed.notify_waiters();
+        let delay = *self.resize_delay.lock().unwrap();
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(snapshot(None))
+        })
     }
     fn adjust(&self, _: PreviewAdjustInput) -> ApiFuture<PreviewSessionSnapshot> {
         self.commands.lock().unwrap().push("adjust");
@@ -214,7 +256,21 @@ type ExecuteFn = dyn Fn(
     + Send
     + Sync;
 
+/// Counts one admitted request until dropped.
+struct FakeTicket(Arc<AtomicUsize>);
+
+impl Drop for FakeTicket {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct FakeExecutor {
+    /// Admitted requests whose reply has not gone out yet.
+    in_flight: Arc<AtomicUsize>,
+    /// Refuses every request with this message while set.
+    refusal: Mutex<Option<String>>,
+    executed: AtomicUsize,
     connects: Mutex<Vec<String>>,
     disconnects: AtomicUsize,
     execute: Box<ExecuteFn>,
@@ -224,6 +280,9 @@ struct FakeExecutor {
 impl FakeExecutor {
     fn new(execute: Box<ExecuteFn>) -> Arc<Self> {
         Arc::new(Self {
+            in_flight: Arc::default(),
+            refusal: Mutex::default(),
+            executed: AtomicUsize::new(0),
             connects: Mutex::default(),
             disconnects: AtomicUsize::new(0),
             execute,
@@ -256,6 +315,13 @@ impl FakeExecutor {
 }
 
 impl DesktopTabExecutor for FakeExecutor {
+    fn admit(&self) -> Admission {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        Admission {
+            ticket: Some(Box::new(FakeTicket(self.in_flight.clone()))),
+            refusal: self.refusal.lock().unwrap().clone(),
+        }
+    }
     fn disconnect(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         self.disconnects.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {})
@@ -275,6 +341,7 @@ impl DesktopTabExecutor for FakeExecutor {
         request: PreviewAutomationRequest,
     ) -> Pin<Box<dyn Future<Output = Result<PreviewAutomationResponse, String>> + Send + 'static>>
     {
+        self.executed.fetch_add(1, Ordering::SeqCst);
         (self.execute)(connection_id, request)
     }
 }
@@ -529,6 +596,145 @@ async fn dropping_the_host_releases_the_registration_and_the_page() {
         1,
         "no registration after drop"
     );
+}
+
+/// The delayed-response regression: a request whose action already ran stays admitted while its
+/// choice is published and while its reply is still on its way, so a drain that waits for zero
+/// never detaches a call that ran but did not answer.
+#[tokio::test(start_paused = true)]
+async fn an_admitted_call_counts_until_its_delayed_reply_was_sent() {
+    let api = Arc::new(FakeApi::default());
+    *api.resize_delay.lock().unwrap() = Duration::from_millis(400);
+    *api.respond_delay.lock().unwrap() = Duration::from_millis(600);
+    let executor = FakeExecutor::new(Box::new(|connection, request| {
+        Box::pin(async move {
+            let result =
+                json!({"tabId":"tab","setting":{"_tag":"freeform","width":500,"height":700}});
+            Ok(FakeExecutor::ok(&connection, &request, result))
+        })
+    }));
+    let state = FakeState::new(Some(snapshot(None)));
+    let (_host, _connected) = start(&api, &executor, &state, true);
+    executor.until_connects(1).await;
+
+    api.send(
+        "connection-1",
+        request("connection-1", PreviewAutomationOperation::Resize),
+    );
+    api.until(|api| api.commands.lock().unwrap().contains(&"resize"))
+        .await;
+    assert_eq!(
+        executor.executed.load(Ordering::SeqCst),
+        1,
+        "the action ran"
+    );
+    assert_eq!(executor.in_flight.load(Ordering::SeqCst), 1, "publishing");
+    api.until(|api| api.commands.lock().unwrap().contains(&"respond"))
+        .await;
+    assert!(api.responses().is_empty(), "the reply is still on its way");
+    assert_eq!(
+        executor.in_flight.load(Ordering::SeqCst),
+        1,
+        "counted until the server heard the reply"
+    );
+    api.until(|api| !api.responses().is_empty()).await;
+    tokio::task::yield_now().await;
+    assert_eq!(executor.in_flight.load(Ordering::SeqCst), 0);
+}
+
+/// Detaching for a handover drops the registration but never the reply of a call already running.
+#[tokio::test(start_paused = true)]
+async fn detaching_keeps_the_reply_of_a_running_call() {
+    let api = Arc::new(FakeApi::default());
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
+    let executor = FakeExecutor::new(Box::new(move |connection, request| {
+        let gate = gate.clone();
+        Box::pin(async move {
+            gate.notified().await;
+            Ok(FakeExecutor::ok(&connection, &request, json!({})))
+        })
+    }));
+    let state = FakeState::new(Some(snapshot(None)));
+    let (host, _connected) = start(&api, &executor, &state, true);
+    executor.until_connects(1).await;
+    api.send(
+        "connection-1",
+        request("connection-1", PreviewAutomationOperation::Click),
+    );
+    while executor.executed.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    host.detach().await;
+    assert!(api.dropped("connection-1"), "the registration is released");
+    release.notify_waiters();
+    api.until(|api| !api.responses().is_empty()).await;
+    assert_eq!(
+        api.responses(),
+        [("connection-1".to_owned(), "Click".to_owned())]
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(executor.in_flight.load(Ordering::SeqCst), 0);
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert_eq!(api.registrations.load(Ordering::SeqCst), 1);
+}
+
+/// A request the app does not admit (it drains for a handover) is answered at once and never runs.
+#[tokio::test(start_paused = true)]
+async fn a_refused_admission_answers_without_running() {
+    let api = Arc::new(FakeApi::default());
+    let executor = FakeExecutor::new(Box::new(|connection, request| {
+        Box::pin(async move { Ok(FakeExecutor::ok(&connection, &request, json!({}))) })
+    }));
+    *executor.refusal.lock().unwrap() = Some("Commander is updating.".to_owned());
+    let state = FakeState::new(Some(snapshot(None)));
+    let (_host, _connected) = start(&api, &executor, &state, true);
+    executor.until_connects(1).await;
+    api.send(
+        "connection-1",
+        request("connection-1", PreviewAutomationOperation::Click),
+    );
+    api.until(|api| !api.responses().is_empty()).await;
+    let response = api.responses.lock().unwrap()[0].clone();
+    assert!(!response.ok);
+    assert_eq!(
+        response.error.expect("refused").message,
+        "Commander is updating."
+    );
+    assert_eq!(executor.executed.load(Ordering::SeqCst), 0);
+    tokio::task::yield_now().await;
+    assert_eq!(executor.in_flight.load(Ordering::SeqCst), 0);
+}
+
+/// A `conflict` (another host's reservation of the same tab that has not lapsed) is retried every
+/// 100 ms for 3 s, then every second, always for the same server tab and never by opening one.
+#[tokio::test(start_paused = true)]
+async fn a_conflict_retries_the_same_tab_fast_then_at_the_normal_pace() {
+    let api = Arc::new(FakeApi::default());
+    api.conflicts.store(35, Ordering::SeqCst);
+    let executor = FakeExecutor::new(Box::new(|connection, request| {
+        Box::pin(async move { Ok(FakeExecutor::ok(&connection, &request, json!({}))) })
+    }));
+    let state = FakeState::new(Some(snapshot(None)));
+    let (_host, _connected) = start(&api, &executor, &state, true);
+    executor.until_connects(1).await;
+
+    let attempts = api.attempts.lock().unwrap().clone();
+    assert_eq!(attempts.len(), 36, "35 conflicts, then the registration");
+    assert!(attempts.iter().all(|(_, tab)| tab == "tab"), "the same tab");
+    assert_eq!(api.opens.load(Ordering::SeqCst), 0, "no record of its own");
+    let first = attempts[0].0;
+    let gaps: Vec<Duration> = attempts.windows(2).map(|w| w[1].0 - w[0].0).collect();
+    for (index, gap) in gaps.iter().enumerate() {
+        let since = attempts[index].0 - first;
+        let expected = if since < Duration::from_secs(3) {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(1)
+        };
+        assert_eq!(*gap, expected, "attempt {index} at {since:?}");
+    }
+    assert!(gaps.iter().any(|gap| *gap == Duration::from_secs(1)));
 }
 
 /// A host that keeps failing to register logs the reason once, not once a second, and logs again

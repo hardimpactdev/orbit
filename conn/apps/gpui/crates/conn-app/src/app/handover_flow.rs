@@ -10,7 +10,7 @@ use conn_panel_browser::handover_observer::{
     self as observer, OBSERVER_FRAME_WAIT, ObserverSession, PageId, RuntimeHost,
 };
 use conn_panel_browser::handover_queue;
-use gpui_kit::{Context, RenderImage, Task, Window};
+use gpui_kit::{Context, Task, Window};
 
 use super::ConnApp;
 use crate::handover::cutover::{
@@ -18,7 +18,6 @@ use crate::handover::cutover::{
     SharedSession,
 };
 use crate::handover::{self, Go, Pid, Started};
-use crate::panels::MaskIdentity;
 
 /// How often the new copy reads the visible page's Observer frame.
 const OBSERVER_PAINT_POLL: Duration = Duration::from_millis(33);
@@ -57,12 +56,8 @@ pub(super) struct HandoverSlot {
     outgoing_lock: Option<std::fs::File>,
     /// The outgoing app's channel while it prepares, so a quit can cancel.
     pub(super) channel: Option<PathBuf>,
-    /// What the handed-over frame showed when it was taken (outgoing app).
-    mask_identity: Option<MaskIdentity>,
     /// GO's view for a thread this copy does not list yet; it applies once that thread opens.
     pending_go: Option<Go>,
-    /// The guest's wait for the mask PNG, read and decoded off the main thread.
-    mask_task: Option<Task<()>>,
     /// When the guest's primary connection started, until its shell synced (`handover.log`).
     connect_started: Option<Instant>,
     /// When that connection's first shell item came (`handover.log`).
@@ -77,9 +72,9 @@ pub(super) struct HandoverSlot {
     observer_page: Option<u64>,
     /// The observer is still connecting.
     observer_pending: bool,
-    /// READY went with the PNG: Observer frames no longer paint (the session stays for the
-    /// commit).
-    observer_png_fallback: bool,
+    /// READY went without a rendered Observer frame: frames no longer paint (the session stays
+    /// for the commit).
+    observer_stopped: bool,
     /// Reads and paints the visible page's Observer frames.
     observer_task: Option<Task<()>>,
     /// The new copy won `outcome.json`.
@@ -166,10 +161,6 @@ impl ConnApp {
             "flush ms={}",
             flush_started.elapsed().as_millis()
         ));
-        let mask = self.right_panel.read(cx).shown_web_frame(cx);
-        self.handover.mask_identity = mask
-            .as_ref()
-            .and_then(|_| self.right_panel.read(cx).shown_web_identity());
         // Before `open`: the new copy reads which host and pages it may observe.
         let handover_nonce = cutover::new_handover_nonce();
         self.handover.handover_nonce = handover_nonce;
@@ -194,12 +185,10 @@ impl ConnApp {
         let args = handover::arguments(prior, &launch);
         self.handover.task = Some(cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
-            // `open` first: the new copy starts while the mask is encoded beside it.
             let launch = executor.spawn(async move {
                 let started = Instant::now();
                 (handover::launch(&bundle, &args), started.elapsed())
             });
-            let mask_written = mask.map(|image| executor.spawn(write_mask(image, dir.clone())));
             let (launched, open_took) = launch.await;
             let launched_at = Instant::now();
             match &launched {
@@ -258,23 +247,15 @@ impl ConnApp {
                     may_signal = false;
                 }
                 (true, Some(started)) => {
-                    let mask_written = match mask_written {
-                        Some(written) => {
-                            let timeout = executor.timer(handover::MASK_WRITE_WAIT);
-                            match futures::future::select(written, timeout).await {
-                                futures::future::Either::Left((written, _)) => written,
-                                futures::future::Either::Right(_) => {
-                                    handover::note("mask timed_out=true");
-                                    false
-                                }
-                            }
-                        }
-                        None => false,
+                    let prepared =
+                        this.update_in(cx, |app, window, cx| app.prepare_go(&dir, window, cx));
+                    // The final admission gate: new agent calls are refused from here, and GO
+                    // waits for every admitted one to reply (its server reply included).
+                    let drained = match prepared {
+                        Ok(Some(_)) => drain_agent_calls(&executor).await,
+                        _ => false,
                     };
-                    let prepared = this.update_in(cx, |app, window, cx| {
-                        app.prepare_go(&dir, mask_written, window, cx)
-                    });
-                    if let Ok(Some((go, pages))) = prepared {
+                    if let (Ok(Some((go, pages))), true) = (prepared, drained) {
                         let pages = Arc::new(pages);
                         let sealing = Arc::clone(&pages);
                         let count = executor
@@ -283,7 +264,7 @@ impl ConnApp {
                         handover::note(format_args!("sealed pages={count}/{}", pages.0.len()));
                         sealed = Some(pages);
                         let sent = this.update_in(cx, |app, window, cx| {
-                            app.send_go(started.pid, &dir, &go, window, cx)
+                            app.send_go(started.pid, &dir, go, window, cx)
                         });
                         if let Ok(Some(active)) = sent {
                             go_active = active;
@@ -413,12 +394,11 @@ impl ConnApp {
 
     /// READY came and the new copy verified: writes the last state and stops writing, refreshes
     /// `offer.json` with the pages now (so a new copy whose outgoing app dies before GO finds
-    /// them), starts queueing their keys, and builds GO (`mask_written`: the mask PNG is whole in
-    /// the channel). The pages are sealed next, off the main thread.
+    /// them), starts queueing their keys, and builds GO. Agent calls drain and the pages are
+    /// sealed next, off the main thread.
     fn prepare_go(
         &mut self,
         dir: &Path,
-        mask_written: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<(Go, ClientPages)> {
@@ -427,7 +407,6 @@ impl ConnApp {
         let active = handover::app_active();
         let frame = handover::outgoing_spot(window).map(|(_, frame)| frame);
         let state = self.current_session_state(cx);
-        let shown = self.right_panel.read(cx).shown_web_identity();
         // Named as the history and reading positions name it.
         let selected_environment = state
             .selected_thread_id
@@ -452,24 +431,27 @@ impl ConnApp {
             sidebar_scroll_y: state.sidebar_scroll_y,
             composer_selection: state.composer_selection,
             focused_surface: state.focused_surface,
-            mask_current: mask_written && shown.is_some() && shown == self.handover.mask_identity,
             handover_nonce,
             pages: offer.pages,
+            // Filled in by [`Self::send_go`], once the tabs are detached.
+            preview_tabs: Vec::new(),
         };
         Some((go, pages))
     }
 
-    /// The pages are sealed: hands activation over and sends GO. Returns GO's `active` once
-    /// sent.
+    /// The pages are sealed and every agent call answered: detaches the preview tabs without
+    /// closing a record (GO hands each exact record over), hands activation over and sends GO.
+    /// Returns GO's `active` once sent.
     fn send_go(
         &mut self,
         incoming: u32,
         dir: &Path,
-        go: &Go,
+        mut go: Go,
         _window: &mut Window,
         _cx: &mut Context<'_, Self>,
     ) -> Option<bool> {
         let active = go.active;
+        go.preview_tabs = self.detach_preview_for_handover();
         handover::stop_taking_clicks();
         if active {
             // While this app is still the active one: the new copy may activate itself, and this
@@ -480,21 +462,38 @@ impl ConnApp {
                 "yield_to pid={incoming} activate_from_outgoing={activated}"
             ));
         }
-        if let Err(err) = handover::write_message(dir, handover::GO, go) {
+        if let Err(err) = handover::write_message(dir, handover::GO, &go) {
             log::warn!("handover: could not send GO: {err}");
             handover::note(format_args!("go_failed error={err}"));
             return None;
         }
-        handover::note(format_args!("go active={active} pages={}", go.pages.len()));
+        handover::note(format_args!(
+            "go active={active} pages={} preview_tabs={}",
+            go.pages.len(),
+            go.preview_tabs.len()
+        ));
         Some(active)
+    }
+
+    /// Stops hosting preview tabs for a handover, without closing a record, and keeps any sync
+    /// from hosting them again until the handover ends. Returns each tab's exact record.
+    pub(crate) fn detach_preview_for_handover(
+        &mut self,
+    ) -> Vec<conn_panel_browser::preview_host::HandoverPreviewTab> {
+        self.preview_detached_for_handover = true;
+        self.preview_host.detach_all()
     }
 
     /// The handover was called off: this app takes clicks and writes again (what changed while
     /// it had handed over, too), and stays.
-    fn fail_handover(&mut self, cx: &mut Context<'_, Self>) {
+    pub(crate) fn fail_handover(&mut self, cx: &mut Context<'_, Self>) {
         handover_queue::stop_capture();
         handover::take_clicks_again();
         handover::set_handed_over(false);
+        // Agents may call again, and the tabs register again under the records they had.
+        handover::admit_agent_calls();
+        self.preview_detached_for_handover = false;
+        self.sync_preview_host(cx);
         self.flush_all_state_now(None, cx);
         self.handover.outgoing_lock = None;
         self.handover.channel = None;
@@ -550,7 +549,6 @@ impl ConnApp {
             linked.count,
             linked.bytes,
         ));
-        self.load_handover_mask(&incoming.dir, cx);
         self.peek_device_cache();
         let offer = handover::read_message::<Offer>(&incoming.dir, cutover::OFFER)
             .filter(|offer| offer.outgoing.pid == incoming.from);
@@ -599,7 +597,7 @@ impl ConnApp {
                 loaded >= handover::LOAD_TIMEOUT,
             ));
             // READY needs an Observer frame that was read, is non-empty and was painted in the
-            // web surface's place (never a ring generation), or the PNG stands in.
+            // web surface's place (never a ring generation), or it goes without one.
             let since = Instant::now();
             loop {
                 let state = this.read_with(cx, |app, cx| {
@@ -620,7 +618,7 @@ impl ConnApp {
                     break;
                 }
                 if since.elapsed() >= OBSERVER_FRAME_WAIT {
-                    handover::note("observer fallback=png reason=no_rendered_frame");
+                    handover::note("observer fallback=none reason=no_rendered_frame");
                     let _ = this.update(cx, |app, cx| app.stop_observer_paint(cx));
                     break;
                 }
@@ -694,8 +692,9 @@ impl ConnApp {
     }
 
     /// Connects read-only to the outgoing app's CEF host, when it is the one `offer` names, and
-    /// observes the visible page; keys typed into it are queued until this copy wins. Any
-    /// failure leaves the PNG in place.
+    /// observes the visible page; keys typed into it are queued until this copy wins. On any
+    /// failure (another host, or a CEF version that does not match) this copy starts its own
+    /// browser once the old process exits, and the surface stays empty until then.
     fn start_observer(&mut self, offer: &Offer, dir: &Path, cx: &mut Context<'_, Self>) {
         if crate::runtime_warmup::disabled() {
             handover::note("observer skipped reason=no_cef");
@@ -733,7 +732,7 @@ impl ConnApp {
                     let stored = this.update(cx, |app, _| {
                         app.handover.observer = Some(shared.clone());
                         app.handover.observer_pending = false;
-                        if !app.handover.observer_png_fallback {
+                        if !app.handover.observer_stopped {
                             app.handover.observer_page = page;
                         }
                     });
@@ -743,7 +742,7 @@ impl ConnApp {
                     (page, shared)
                 }
                 Err(why) => {
-                    handover::note(format_args!("observer fallback=png reason={why:?}"));
+                    handover::note(format_args!("observer fallback=none reason={why:?}"));
                     let _ = this.update(cx, |app, _| app.handover.observer_pending = false);
                     return;
                 }
@@ -788,67 +787,14 @@ impl ConnApp {
         }));
     }
 
-    /// Stops painting Observer frames: the PNG stands in again. The session stays for the
-    /// commit.
+    /// Stops painting Observer frames. The session stays for the commit.
     fn stop_observer_paint(&mut self, cx: &mut Context<'_, Self>) {
         // The paint loop ends on its next read; a connection still under way stays, so the
         // commit can promote through it.
-        self.handover.observer_png_fallback = true;
+        self.handover.observer_stopped = true;
         self.handover.observer_page = None;
         self.right_panel
             .update(cx, |panel, cx| panel.clear_observer_frame(cx));
-    }
-
-    /// Reads the outgoing app's mask PNG off the main thread once it is written whole (the
-    /// outgoing app encodes it while this copy starts), and shows it in place of the web surface.
-    /// GO ends the wait ([`Self::settle_handover_mask`]).
-    fn load_handover_mask(&mut self, dir: &Path, cx: &mut Context<'_, Self>) {
-        let dir = dir.to_owned();
-        self.handover.mask_task = Some(cx.spawn(async move |this, cx| {
-            let executor = cx.background_executor().clone();
-            let timer = executor.clone();
-            let started = Instant::now();
-            let read = executor.spawn(async move {
-                loop {
-                    if let Some(png) = handover::read_file(&dir, handover::MASK) {
-                        return Some((png.len(), handover::mask_image(&png)));
-                    }
-                    if started.elapsed() >= handover::READY_TIMEOUT {
-                        return None;
-                    }
-                    timer.timer(handover::POLL).await;
-                }
-            });
-            let Some((bytes, image)) = read.await else {
-                return;
-            };
-            handover::note(format_args!(
-                "mask_loaded ms={} bytes={bytes} decoded={}",
-                started.elapsed().as_millis(),
-                image.is_some()
-            ));
-            if let Some(image) = image {
-                let _ = this.update(cx, |app, cx| {
-                    app.right_panel
-                        .update(cx, |panel, cx| panel.set_handover_mask(image, cx));
-                });
-            }
-        }));
-    }
-
-    /// GO came (`None`: the outgoing app is gone without one): the mask wait ends. A mask the
-    /// background read already decoded stays when GO calls it current; one still being read (or
-    /// that failed) is dropped, never read on the main thread, and the web surface shows its own
-    /// page loading instead.
-    fn settle_handover_mask(&mut self, go: Option<&Go>, cx: &mut Context<'_, Self>) {
-        self.handover.mask_task = None;
-        let held = self.right_panel.read(cx).handover_mask_held();
-        if !go.is_none_or(|go| go.mask_current) {
-            self.right_panel
-                .update(cx, |panel, cx| panel.clear_handover_mask(cx));
-        } else if !held && go.is_some_and(|go| go.mask_current) {
-            handover::note("mask skipped reason=not_decoded_at_go");
-        }
     }
 
     /// Logs what the device cache already holds for the saved primary environment and the
@@ -988,6 +934,19 @@ impl ConnApp {
         ));
         self.take_over_crashed_outgoing(dir, go, window, cx);
         true
+    }
+
+    /// Takes over with `go`, then runs the exclusive start as once the old process exited
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn take_over_and_start_exclusive_for_test(
+        &mut self,
+        go: &Go,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.take_over(Some(go), window, cx);
+        self.start_exclusive(cx);
     }
 
     /// Gives the new copy an observer session and the old process's lock (tests).
@@ -1176,9 +1135,8 @@ impl ConnApp {
         if !handover::waiting() {
             return;
         }
-        match go {
-            Some(go) => self.apply_handed_over(go, window, cx),
-            None => self.settle_handover_mask(None, cx),
+        if let Some(go) = go {
+            self.apply_handed_over(go, window, cx);
         }
         handover::mark_taken_over();
         self.reveal(go, window, cx);
@@ -1204,7 +1162,9 @@ impl ConnApp {
         let drafts = self.restore_saved_drafts(cx);
         self.sidebar.reload_prefs();
         self.reload_thread_panels(cx);
-        self.settle_handover_mask(Some(go), cx);
+        // Each preview tab the outgoing app detached registers under exactly its record once
+        // hosting starts ([`Self::finish_exclusive`]).
+        self.preview_host.expect_transferred(&go.preview_tabs);
         self.session_saves.drop_pending_view();
         self.replace_reading_positions(&go.reading_positions);
         // Before anything returns: the live draft the reload left alone is the outgoing app's.
@@ -1370,25 +1330,13 @@ impl ConnApp {
         #[cfg(test)]
         self.handover.exclusive_steps.push("delete_channel");
         self.right_panel.update(cx, |_, cx| cx.notify());
-        let released_at = Instant::now();
-        let mut mask_held = self.right_panel.read(cx).handover_mask_held();
-        self.handover.exclusive_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(handover::MASK_POLL).await;
-                let timed_out = released_at.elapsed() >= handover::MASK_TIMEOUT;
-                if mask_held {
-                    let held = this.update(cx, |app, cx| {
-                        app.right_panel
-                            .update(cx, |panel, cx| panel.settle_handover_mask(timed_out, cx))
-                    });
-                    mask_held = matches!(held, Ok(true));
-                }
-                if timed_out {
-                    // Promoted pages no surface took (a tab closed meanwhile) stay in the host.
-                    observer::release_unclaimed_views();
-                    return;
-                }
-            }
+        // Surfaces mount on the promoted views at once; nothing waits on a stand-in frame.
+        // Promoted pages no surface took (a tab closed meanwhile) are let go later.
+        self.handover.exclusive_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(handover::VIEW_CLAIM_TIMEOUT)
+                .await;
+            observer::release_unclaimed_views();
         }));
     }
 }
@@ -1411,28 +1359,26 @@ pub(super) fn serve_agent_panels(connection: &conn_client::Connection, device: S
     connection.subscribe_panel_requests(Some(device));
 }
 
-/// Encodes `image` and writes it whole as the channel's mask PNG. Returns whether it was written;
-/// without it the new copy shows its own page loading.
-async fn write_mask(image: Arc<RenderImage>, dir: PathBuf) -> bool {
-    let started = Instant::now();
-    let png = mask_png(&image);
-    let encoded = started.elapsed();
-    let written = png
-        .as_deref()
-        .is_some_and(|png| handover::write_file(&dir, handover::MASK, png).is_ok());
-    handover::note(format_args!(
-        "mask encode_ms={} write_ms={} bytes={} written={written}",
-        encoded.as_millis(),
-        (started.elapsed() - encoded).as_millis(),
-        png.as_ref().map_or(0, Vec::len),
-    ));
-    written
-}
-
-/// Encodes a drawn frame (GPUI keeps CEF's BGRA pixels) as the mask PNG.
-fn mask_png(image: &RenderImage) -> Option<Vec<u8>> {
-    let size = image.size(0);
-    let width = u32::try_from(size.width.0).ok()?;
-    let height = u32::try_from(size.height.0).ok()?;
-    handover::encode_mask(width, height, image.as_bytes(0)?)
+/// The final admission gate before GO: refuses new agent calls, then waits for every admitted
+/// one to finish, its server reply included, up to [`handover::AGENT_DRAIN_TIMEOUT`]. Returns
+/// whether none is left; when one is, the handover is called off ([`ConnApp::fail_handover`]
+/// admits calls again).
+pub(super) async fn drain_agent_calls(executor: &gpui_kit::BackgroundExecutor) -> bool {
+    handover::drain_agent_calls();
+    // Counted in polls of the executor's clock, so the deadline holds under a test clock too.
+    let polls = handover::AGENT_DRAIN_TIMEOUT.as_millis() / AGENT_WAIT_POLL.as_millis();
+    let mut waited = 0;
+    loop {
+        let left = handover::in_flight_agent_calls();
+        if left == 0 {
+            handover::note(format_args!("agents drained polls={waited}"));
+            return true;
+        }
+        if waited >= polls {
+            handover::note(format_args!("abort reason=agents_busy in_flight={left}"));
+            return false;
+        }
+        waited += 1;
+        executor.timer(AGENT_WAIT_POLL).await;
+    }
 }

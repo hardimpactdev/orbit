@@ -23,15 +23,21 @@ impl ConnApp {
         const NOT_ON_THREAD: &str = "The user is looking at another thread, so Commander did not run this. Ask them to open your thread, then try again.";
 
         let device_name = self.device_name();
-        // Counted until it replies, so an update click waits for it.
-        let call = crate::handover::AgentCallGuard::new();
+        // Counted until it replies, so an update click waits for it. While an update hands over
+        // admission drains: the call is refused, and its refusal still counts until it is sent.
+        let admitted = crate::handover::try_admit_agent_call();
+        let draining = admitted.is_none();
+        let call = admitted.unwrap_or_default();
         cx.spawn(async move |this, cx| {
             let _call = call;
             let thread = request.panel.thread_id.clone();
-            let owner = this
-                .read_with(cx, |app, _| app.request_owner(&origin, &thread))
-                .map_err(|_| "Commander window closed.".to_owned())
-                .and_then(|owner| owner);
+            let owner = if draining {
+                Err(conn_panel_browser::agent_calls::DRAINING_MESSAGE.to_owned())
+            } else {
+                this.read_with(cx, |app, _| app.request_owner(&origin, &thread))
+                    .map_err(|_| "Commander window closed.".to_owned())
+                    .and_then(|owner| owner)
+            };
             let owner = match owner {
                 Ok(owner) => owner,
                 Err(error) => {
