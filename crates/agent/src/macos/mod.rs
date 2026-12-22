@@ -11,6 +11,7 @@ pub mod lan_peers;
 mod metrics;
 pub mod nats;
 pub(crate) mod polar_release;
+mod providers;
 pub(super) mod proxy_job;
 // Native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
 pub(crate) mod scaleset;

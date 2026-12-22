@@ -1,0 +1,611 @@
+use super::*;
+use host::{Account, Descriptor};
+use orbit_agent::provider_cli::{self, AgentCli};
+use orbit_agent_tools::agent_install::runtime::sha256_file;
+use serde_json::{Value, json};
+use std::{
+    cell::{Cell, RefCell},
+    io::{BufRead as _, BufReader, Read as _, Write as _},
+    net::{TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt as _,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+};
+
+// A native arm64 executable with the four version formats and a disposable
+// Station CLI. The service blocks on its private stdin until bootout.
+fn native(dir: &Path, version: &str) -> PathBuf {
+    let source = dir.join("fixture.c");
+    let output = dir.join("conn-server");
+    let [claude, codex, agy, _] = Target::DarwinArm64.pins();
+    fs::write(&source, format!(r#"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {{
+    const char *name = strrchr(argv[0], '/');
+    name = name ? name+1 : argv[0];
+    if (!strcmp(argv[1],"serve")) {{puts("ready"); fflush(stdout); getchar(); return 0;}}
+    if (!strcmp(argv[1],"auth")) {{
+        if (!strcmp(argv[3],"revoke")) {{fclose(fopen("revoked","w"));return 0;}}
+        if (fopen("refuse","r")) {{fputs("synthetic-private",stderr);return 1;}}
+        puts("{{\"sessionId\":\"00000000-0000-0000-0000-000000000001\",\"token\":\"synthetic-private\"}}");return 0;
+    }}
+    if (!strcmp(name,"codex")) puts("codex-cli {}");
+    else if (!strcmp(name,"claude")) puts("{} (Claude Code)");
+    else if (!strcmp(name,"agy")) puts("{}");
+    else puts("grok {}");
+    return 0;
+}}
+"#, codex.version, claude.version, agy.version, version)).unwrap();
+    assert!(
+        Command::new("/usr/bin/cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap()
+            .success()
+    );
+    output
+}
+
+fn archive(dir: &Path, source: &Path, mut pin: Pin) -> Pin {
+    let file = dir.join("archive");
+    let tree = dir.join("package-tree");
+    if pin.cli == AgentCli::Grok {
+        fs::copy(source, &file).unwrap();
+    } else {
+        let mut files = vec![match pin.cli {
+            AgentCli::Claude => "package/claude",
+            AgentCli::Agy => "antigravity",
+            _ => "bin/codex",
+        }];
+        if pin.cli == AgentCli::Codex {
+            files.extend([
+                "bin/codex-exec-server",
+                "bin/codex-code-mode-host",
+                "codex-path/rg",
+                "codex-resources/voice/bin/codex-voice-host",
+            ]);
+        }
+        for rel in files {
+            let path = tree.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::copy(source, path).unwrap();
+        }
+        let v = pin.version;
+        if pin.cli == AgentCli::Claude {
+            fs::write(tree.join("package/package.json"),json!({"version":v,"name":"@anthropic-ai/claude-code-darwin-arm64","os":["darwin"],"cpu":["arm64"]}).to_string()).unwrap();
+        }
+        if pin.cli == AgentCli::Codex {
+            let target = "aarch64-apple-darwin";
+            fs::write(tree.join("codex-package.json"),json!({"version":v,"target":target,"entrypoint":"bin/codex","execServer":"bin/codex-exec-server","pathDir":"codex-path","resourcesDir":"codex-resources"}).to_string()).unwrap();
+            fs::write(
+                tree.join("codex-resources/voice/manifest.json"),
+                json!({"appVersion":v,"appTarget":target}).to_string(),
+            )
+            .unwrap();
+        }
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            fs::File::create(&file).unwrap(),
+            flate2::Compression::fast(),
+        ));
+        tar.append_dir_all(".", &tree).unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+        fs::remove_dir_all(tree).unwrap();
+    }
+    pin.artifact.sha256 = sha256_file(&file).unwrap().leak();
+    let path = dir.join(pin.cli.folder());
+    fs::rename(file, &path).unwrap();
+    pin.artifact.url = path.to_str().unwrap().to_owned().leak();
+    pin
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    account: Account,
+    source: PathBuf,
+    user: bool,
+    listener: TcpListener,
+    pins: [Pin; 4],
+    process: RefCell<Option<Child>>,
+    restarts: Cell<usize>,
+    ambiguous: Cell<bool>,
+    enabled: Cell<bool>,
+    fail_bootstrap: Cell<bool>,
+}
+
+impl Fixture {
+    fn new(user: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let account = Account {
+            home: base.clone(),
+            name: "fixture".into(),
+            uid: crate::macos::host::effective_uid(),
+            gid: rustix::process::getegid().as_raw(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let binary = native(&base, Target::DarwinArm64.pins()[3].version);
+        let pins = Target::DarwinArm64
+            .pins()
+            .map(|pin| archive(&base, &binary, pin));
+        let label = host::LAUNCHD_LABELS[usize::from(!user)];
+        let folder = if user {
+            "Library/LaunchAgents"
+        } else {
+            "Library/LaunchDaemons"
+        };
+        let source = base.join(folder).join(format!("{label}.plist"));
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let shadow = base.join(".vite-plus/bin");
+        fs::create_dir_all(&shadow).unwrap();
+        fs::copy("/usr/bin/false", shadow.join("codex")).unwrap();
+        let path = format!(
+            "{}:/user/bin:/opt/homebrew/bin:/bin:/usr/bin",
+            shadow.display()
+        );
+        let shell = base.join("login-shell");
+        fs::write(
+            &shell,
+            format!("#!/bin/sh\nexport PATH='{path}'\nexec /bin/sh -c \"$2\"\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut plist = json!({"Label":label,"KeepAlive":true,"ProgramArguments":[binary,"serve","--port",listener.local_addr().unwrap().port().to_string()],
+            "EnvironmentVariables":{"PATH":path,"SHELL":shell,"ROUTER":"synthetic-private"}});
+        if !user {
+            plist["UserName"] = json!("fixture");
+            let args = plist["ProgramArguments"].as_array_mut().unwrap();
+            args.insert(0, json!(format!("PATH={path}")));
+            args.insert(0, json!("/usr/bin/env"));
+        }
+        plist::to_file_xml(&source, &plist).unwrap();
+        let f = Self {
+            _dir: dir,
+            account,
+            source,
+            user,
+            listener,
+            pins,
+            process: RefCell::new(None),
+            restarts: Cell::new(0),
+            ambiguous: Cell::new(false),
+            enabled: Cell::new(true),
+            fail_bootstrap: Cell::new(false),
+        };
+        f.start();
+        f
+    }
+
+    fn start(&self) {
+        let job = self.descriptors().pop().unwrap().unwrap();
+        let mut proc = Command::new(&job.program[0])
+            .args(&job.program[1..])
+            .env_clear()
+            .envs(job.environment)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        BufReader::new(proc.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        self.process.replace(Some(proc));
+    }
+    fn stop(&self) {
+        if let Some(mut child) = self.process.take() {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        }
+    }
+    fn root(&self) -> PathBuf {
+        self.account.home.join("runtime")
+    }
+    fn run(&self, expected: &[&str]) -> Outcome<()> {
+        let listener = self.listener.try_clone().unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let mut steps = expected.iter();
+                loop {
+                    let (stream, _) = listener.accept().unwrap();
+                    if done.load(std::sync::atomic::Ordering::Acquire) {
+                        break steps.next();
+                    }
+                    respond(stream, steps.next().expect("unexpected request"));
+                }
+            });
+            let result = reconcile(
+                self,
+                self,
+                &self.root(),
+                &self.account.home.join("pending"),
+                self.pins,
+                |pin, path| {
+                    fs::copy(pin.artifact.url, path).map_err(|_| INSTALL)?;
+                    Ok(())
+                },
+            );
+            done.store(true, std::sync::atomic::Ordering::Release);
+            drop(TcpStream::connect(self.listener.local_addr().unwrap()).unwrap());
+            assert_eq!(
+                server.join().unwrap(),
+                None,
+                "steps {expected:?}, result {result:?}"
+            );
+            result
+        })
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.stop()
+    }
+}
+impl HostSystem for Fixture {
+    fn descriptors(&self) -> Vec<Result<Descriptor, String>> {
+        if !self.source.exists() {
+            return vec![];
+        }
+        let doc = plist::from_file(&self.source).unwrap();
+        let job = host::parse_launchd_job(&self.source, &doc, self.user.then_some(&self.account));
+        if self.ambiguous.get() {
+            vec![job, Err("synthetic-private".into())]
+        } else {
+            vec![job]
+        }
+    }
+    fn account(&self, _: &str) -> Result<Account, String> {
+        Ok(self.account.clone())
+    }
+    fn executable(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+    fn environment_id(&self, _: &Path) -> Result<Option<String>, String> {
+        Ok(Some("fixture".into()))
+    }
+}
+impl Manager for Fixture {
+    fn process(&self, job: &Job) -> Outcome<launchd::Process> {
+        let pid = self.process.borrow().as_ref().ok_or(BUSY)?.id();
+        launchd::inspect(pid as i32, &job.station.binary, self.account.uid)
+    }
+    fn enabled(&self, _: &Job) -> Outcome<()> {
+        self.enabled.get().then_some(()).ok_or(BUSY)
+    }
+    fn bootout(&self, target: &str) -> Outcome<()> {
+        let expected = if self.user {
+            format!("gui/{}/{}", self.account.uid, host::LAUNCHD_LABELS[0])
+        } else {
+            format!("system/{}", host::LAUNCHD_LABELS[1])
+        };
+        assert_eq!(target, expected);
+        self.stop();
+        Ok(())
+    }
+    fn bootstrap(&self, domain: &str, path: &Path) -> Outcome<()> {
+        assert_eq!(domain.starts_with("gui/"), self.user);
+        assert_eq!(path, self.source);
+        if self.fail_bootstrap.replace(false) {
+            return Err(UNAVAILABLE);
+        }
+        self.start();
+        self.restarts.set(self.restarts.get() + 1);
+        Ok(())
+    }
+}
+fn respond(stream: TcpStream, step: &str) {
+    let mut reader = BufReader::new(stream);
+    let mut request = String::new();
+    while !request.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut request).unwrap(), 0)
+    }
+    if step != "env" {
+        assert!(request.contains("Authorization: Bearer synthetic-private"))
+    }
+    let body = match step {
+        "env" => {
+            assert!(request.starts_with("GET /.well-known"));
+            json!({"environmentId":"fixture"})
+        }
+        "logout" => {
+            assert!(request.starts_with("POST /api/auth/logout"));
+            json!({})
+        }
+        "active" | "shell" => {
+            assert!(request.starts_with("GET /api/orchestration/shell "));
+            let status = if step == "active" { "running" } else { "idle" };
+            json!({
+                "snapshotSequence":7,
+                "threads":[{"id":"one","status":status}],
+                "archivedThreads":[]
+            })
+        }
+        "running" | "stopped" | "queued" => {
+            assert!(request.starts_with("GET /api/orchestration/threads/one "));
+            let (session, run) = if step == "queued" {
+                ("stopped", "queued")
+            } else {
+                (step, "completed")
+            };
+            json!({"snapshotSequence":7,"projection":{
+                "thread":{"id":"one"}, "providerSessions":[{"status":session}],
+                "runs":[{"status":run}]
+            }})
+        }
+        "refused" => {
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\nsynthetic-private")
+                .unwrap();
+            return;
+        }
+        "ws" | "stale" => {
+            assert!(request.starts_with("GET /ws?"));
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .unwrap();
+            let mut tags = vec!["server.getConfig", "server.refreshProviders"];
+            if step == "stale" {
+                tags.push("server.refreshProviders");
+            }
+            let version = if step == "stale" {
+                "0.0.0"
+            } else {
+                orbit_agent::pins::CODEX_VERSION
+            };
+            for tag in tags {
+                let mut head = [0; 6];
+                reader.read_exact(&mut head).unwrap();
+                let mut data = vec![0; usize::from(head[1] & 127)];
+                reader.read_exact(&mut data).unwrap();
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b ^= head[2 + i % 4]
+                }
+                let req: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(req["tag"], tag);
+                let providers = json!([{
+                    "driver":"codex", "instanceId":"codex", "enabled":true,
+                    "installed":true, "version":version
+                },{"driver":"grok","instanceId":"off","enabled":false,"installed":false},
+                   {"driver":"claudeAgent","instanceId":"custom","enabled":true,"installed":true,"version":"private"}]);
+                let reply = json!({
+                    "_tag":"Exit", "requestId":req["id"],
+                    "exit":{"_tag":"Success","value":{"providers":providers,"settings":{"providerInstances":{"custom":{"config":{"binaryPath":"/private/claude"}}}}}}
+                })
+                .to_string();
+                let mut buf = vec![0x81, 126];
+                buf.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                buf.extend_from_slice(reply.as_bytes());
+                reader.get_mut().write_all(&buf).unwrap();
+            }
+            return;
+        }
+        _ => panic!("unexpected step"),
+    };
+    let body = body.to_string();
+    write!(
+        reader.get_mut(),
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+const ADOPT: &[&str] = &[
+    "env", "shell", "stopped", "shell", "logout", "env", "ws", "logout",
+];
+
+const REFRESH: &[&str] = &["env", "ws", "logout"];
+
+#[test]
+fn mac_provider_host_busy_and_unreadable_then_idle_login_path() {
+    let f = Fixture::new(true);
+    let original = fs::read(&f.source).unwrap();
+    for steps in [
+        &["env", "active", "logout"][..],
+        &["env", "shell", "running", "logout"],
+        &["env", "refused", "logout"],
+    ] {
+        assert_eq!(f.run(steps), Err(BUSY));
+        assert_eq!(fs::read(&f.source).unwrap(), original);
+        assert_eq!(f.restarts.get(), 0);
+    }
+    assert_eq!(f.run(ADOPT), Ok(()));
+    let job = f.descriptors().pop().unwrap().unwrap();
+    let env = job
+        .environment
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(env["ROUTER"], "synthetic-private");
+    assert_eq!(
+        env["PATH"],
+        format!(
+            "{}/bin:{}/.vite-plus/bin:/user/bin:/opt/homebrew/bin:/bin:/usr/bin",
+            f.root().display(),
+            f.account.home.display()
+        )
+    );
+    let output = Command::new(&env["SHELL"])
+        .args(["-ilc", "codex --version"])
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        format!("codex-cli {}", f.pins[1].version)
+    );
+    assert_eq!(f.run(&[]), Ok(()));
+    assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn mac_provider_host_daemon_stale_process_retries_refresh_and_revokes() {
+    let f = Fixture::new(false);
+    assert_eq!(f.run(ADOPT), Ok(()));
+    let adopted = fs::read(&f.source).unwrap();
+    // launchd still has a stale definition even though the file is correct.
+    f.stop();
+    let mut stale: Value = plist::from_file(&f.source).unwrap();
+    stale["EnvironmentVariables"]["PATH"] = json!("/usr/bin:/bin");
+    stale["ProgramArguments"][1] = json!("PATH=/usr/bin:/bin");
+    plist::to_file_xml(&f.source, &stale).unwrap();
+    f.start();
+    fs::write(&f.source, adopted).unwrap();
+    assert_eq!(f.run(&["env", "shell", "queued", "logout"]), Err(BUSY));
+    assert_eq!(f.run(ADOPT), Ok(()));
+    fs::remove_file(f.root().join("bin/agy")).unwrap();
+    assert_eq!(f.run(&["env", "stale", "refused"]), Err(PENDING));
+    assert!(f.account.home.join("revoked").exists());
+    fs::write(f.account.home.join("refuse"), "").unwrap();
+    assert_eq!(f.run(&["env"]), Err(PENDING));
+    fs::remove_file(f.account.home.join("refuse")).unwrap();
+    assert_eq!(f.run(REFRESH), Ok(()));
+    assert_eq!(f.run(&[]), Ok(()));
+    assert_eq!(f.restarts.get(), 2);
+}
+
+#[test]
+fn mac_provider_host_absent_and_ambiguous_are_untouched() {
+    let f = Fixture::new(true);
+    f.ambiguous.set(true);
+    assert_eq!(f.run(&[]), Err("conn.host_station_ambiguous"));
+    fs::remove_file(&f.source).unwrap();
+    assert_eq!(f.run(&[]), Ok(()));
+    assert!(!f.root().exists());
+    assert_eq!(f.restarts.get(), 0);
+}
+
+#[test]
+fn mac_provider_host_partial_failure_retains_open_binary_and_refreshes() {
+    let mut f = Fixture::new(false);
+    assert_eq!(f.run(ADOPT), Ok(()));
+    let bin = f.root().join("bin/grok");
+    let original = sha256_file(&bin).unwrap();
+    let handle = fs::File::open(&bin).unwrap();
+    let pin = f.pins[3];
+    f.pins[3].version = "99.0.0";
+    f.pins[3].artifact.sha256 = "bad";
+    fs::remove_file(f.root().join("claude/current")).unwrap();
+    assert_eq!(f.run(REFRESH), Err(INSTALL));
+    assert_eq!(sha256_file(&bin).unwrap(), original);
+    assert!(releases::ready(&f.root(), f.pins[0]));
+    f.pins[3].artifact.sha256 = pin.artifact.sha256;
+    assert_eq!(f.run(&[]), Err(INSTALL)); // wrong reported version
+    assert_eq!(sha256_file(&bin).unwrap(), original);
+    assert_eq!(
+        handle.metadata().unwrap().len(),
+        fs::metadata(&bin).unwrap().len()
+    );
+    assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn mac_provider_host_rejects_wrong_arch_and_missing_helper() {
+    let f = Fixture::new(true);
+    let root = f.root();
+    let mut bad = fs::read(f.pins[3].artifact.url).unwrap();
+    bad[4] = 7;
+    let path = f.account.home.join("wrong");
+    fs::write(&path, bad).unwrap();
+    assert!(
+        provider_cli::install(
+            AgentCli::Grok,
+            &root,
+            "1",
+            &sha256_file(&path).unwrap(),
+            &path
+        )
+        .unwrap_err()
+        .contains("wrong native target")
+    );
+    let archive = f.account.home.join("incomplete");
+    let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+        fs::File::create(&archive).unwrap(),
+        flate2::Compression::fast(),
+    ));
+    tar.append_path_with_name(f.pins[3].artifact.url, "bin/codex")
+        .unwrap();
+    tar.into_inner().unwrap().finish().unwrap();
+    assert!(
+        provider_cli::install(
+            AgentCli::Codex,
+            &root,
+            "1",
+            &sha256_file(&archive).unwrap(),
+            &archive
+        )
+        .unwrap_err()
+        .contains("codex-code-mode-host")
+    );
+    assert!(!root.join("codex/1").exists());
+}
+
+#[test]
+fn mac_provider_host_prune_retains_previous_and_in_use_releases() {
+    let f = Fixture::new(true);
+    let root = f.root();
+    releases::prepare(&root).unwrap();
+    let mut pin = f.pins[3];
+    for version in ["1.0.0", "1.1.0", "1.2.0"] {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = native(dir.path(), version);
+        pin.version = version;
+        let release = archive(dir.path(), &binary, pin);
+        releases::activate(
+            &root,
+            release,
+            |pin, path| {
+                fs::copy(pin.artifact.url, path).unwrap();
+                Ok(())
+            },
+            &mut false,
+        )
+        .unwrap();
+    }
+    let dir = root.join("grok");
+    let open = fs::File::open(dir.join("1.0.0/grok")).unwrap();
+    assert_eq!(
+        fs::read_link(dir.join("previous")).unwrap(),
+        Path::new("1.1.0")
+    );
+    releases::prune(&root, &[pin]);
+    assert!(dir.join("1.0.0/grok").is_file());
+    drop(open);
+    releases::prune(&root, &[pin]);
+    assert!(!dir.join("1.0.0").exists());
+    for name in ["previous", "current"] {
+        assert!(dir.join(name).join("grok").is_file())
+    }
+}
+
+#[test]
+fn mac_provider_host_disabled_and_failed_bootstrap_preserve_definition() {
+    let f = Fixture::new(true);
+    let original = fs::read(&f.source).unwrap();
+    f.enabled.set(false);
+    assert_eq!(f.run(&["env"]), Err(BUSY));
+    assert_eq!(f.restarts.get(), 0);
+    f.enabled.set(true);
+    f.fail_bootstrap.set(true);
+    assert_eq!(f.run(&ADOPT[..5]), Err(UNAVAILABLE));
+    assert_eq!(fs::read(&f.source).unwrap(), original);
+    assert!(
+        f.process
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(f.run(ADOPT), Ok(()));
+    assert_eq!(f.run(&[]), Ok(()));
+}
