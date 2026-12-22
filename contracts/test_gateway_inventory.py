@@ -554,8 +554,7 @@ class AiRouterModels(unittest.TestCase):
         doc = json.loads((HERE.parent / "docs/openapi.json").read_text())
         cls.list_models = doc["paths"]["/api/v1/ai-router/models"]["get"]
         cls.components = doc["components"]
-        # Move this operation into paths when the Gateway registers it and Swamp exercises it.
-        cls.pin_model = cls.components["pathItems"]["AiRouterModelPin"]["patch"]
+        cls.pin_model = doc["paths"]["/api/v1/ai-router/models"]["patch"]
         cls.cases = json.loads((HERE / "ai-router-models.json").read_text())
 
     def test_pin_requires_explicit_model_and_uses_the_list_response(self):
