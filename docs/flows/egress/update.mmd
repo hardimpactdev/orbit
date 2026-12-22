@@ -4,9 +4,11 @@ sequenceDiagram
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=records tone=amber
+  %% lane N icon=server pill=policy tone=green
   participant C as API caller
   participant G as Gateway
   participant D as Database
+  participant N as Linux node
   C->>G: PATCH /api/v1/egress
   Note over G: Authenticate and require Project update authority
   alt admitted
@@ -23,3 +25,26 @@ sequenceDiagram
     G--xC: 403 peer.identity_unknown, peer.origin_forbidden or node_access.required · 500 internal
   end
   Note over G: Each Instance uses the union of Hub and Project lists even with AI Router disabled<br/>An empty union allows all public IPv4
+  opt List or Instance membership changes, Hub starts or reconnects
+    G->>D: Read placement including incoming transfers and both lists
+    opt Policy exceeds one NATS frame
+      Note over G: Store all parts before committing the revision and digest
+    end
+    G->>N: Publish full node snapshot at a higher durable KV revision
+    Note over G: Retry publication failures
+  end
+  opt Node starts or reconnects
+    N->>G: Subscribe to own key then request snapshot
+    G-->>N: Full policy with Hub origin
+  end
+  opt Multipart update or bootstrap
+    N->>G: Fetch each part for this node and revision
+    Note over N: Check digest and revision, retry incomplete snapshots
+  end
+  Note over N: Persist only complete higher revisions and load before serving after reboot<br/>Allow public IPv4 before first snapshot
+  alt Host outside nonempty union
+    Note over N: Log Instance, host and reason
+    N--xC: 403 egress.domain_not_allowed
+  else Exact host or wildcard subdomain, or empty union
+    Note over N: Enforce public IPv4 and private name checks including for Hub
+  end

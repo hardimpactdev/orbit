@@ -27,7 +27,7 @@ A Project holds the shared identity and defaults that every Instance of a reposi
 | `node` | Optional node name for a `generic` project (at most one generic project per node). |
 | `instructions` | Optional Markdown guidance for agents working on the Project (1 to 32,768 bytes of UTF-8 text, or `null`). |
 
-A Project will also hold an **egress allow list**, the public domains its Instances may reach through the internet door. It is separate from `external_domains`, and the Hub combines it with a global list. This is planned, see [Egress allow lists](/concepts/orbit-proxy#egress-allow-lists).
+A Project also holds an **egress allow list**, the public domains its Instances may reach through the internet door. It is separate from `external_domains`, and the Hub combines it with a global list. See [Egress allow lists](/concepts/orbit-proxy#egress-allow-lists).
 
 A `generic` Project holds no repository, branch, or web root—it groups work tied to a machine rather than a Git repo. All other types require a repository URL and relative root.
 

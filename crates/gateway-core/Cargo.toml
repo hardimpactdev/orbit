@@ -11,7 +11,7 @@ orbit-ai-forwarder = { path = "../ai-forwarder" }
 orbit-command = { path = "../command" }
 orbit-broker-inspect = { path = "../broker-inspect" }
 orbit-extension = { path = "../extension" }
-orbit-proto = { path = "../proto" }
+orbit-proto = { path = "../proto", features = ["egress"] }
 orbit-redact = { path = "../redact" }
 orbit-vpn-zone = { path = "../vpn-zone" }
 orbit-gateway-operations.workspace = true

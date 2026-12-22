@@ -35,6 +35,7 @@ pub async fn replace(scope: Scope, domains: &[String]) -> Result<()> {
     }
     laravel::db::after_commit(move || async move {
         let state = laravel::container::resolve::<crate::AppState>().await?;
+        state.egress_changed.notify_one();
         if let Some(changed) = state.hooks.egress_changed {
             changed(scope).await;
         }

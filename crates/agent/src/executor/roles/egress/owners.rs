@@ -221,6 +221,10 @@ fn publish(cfg: &Config, read: impl FnOnce() -> anyhow::Result<Owners>) -> anyho
     PUBLISHER.publish(|| {
         let dir = directory(&cfg.user);
         let gid = accounts::gid(&cfg.user).map_err(anyhow::Error::msg)?;
+        let policy = crate::egress_policy::directory(&cfg.user);
+        fs::create_dir_all(&policy)?;
+        chown(&policy, Some(0), Some(gid))?;
+        fs::set_permissions(&policy, fs::Permissions::from_mode(0o750))?;
         replace(&dir, (0, gid), read)
     })
 }
