@@ -9,6 +9,13 @@
 //! sent ([`pre_go`]). A signal that turned busy or unknown between the two defers the reload
 //! without disturbing this app or retiring the warm guest. The update button works whatever the
 //! opt-in says.
+//!
+//! A guest that observed no CEF host ([`ObserverReport::Unavailable`] with
+//! [`crate::handover::Ready::observer_no_host`]) may take over by itself only while this app runs
+//! no host by every measure ([`host_absent`]): no warm-up begun, the runtime idle and no live
+//! page, read when the offer was written, at each poll, after the agent drain and once more right
+//! before GO. When this app starts or runs a host meanwhile, that guest could never observe it:
+//! it is retired with a pre-warm backoff, so a fresh guest that observes the host is warmed.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,6 +33,13 @@ pub(crate) const AUTO_RELOAD_IDLE: Duration = Duration::from_secs(10);
 
 /// How often an opted-in app checks the gate while an update is installed.
 pub(crate) const AUTO_RELOAD_POLL: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for [`ConnApp::cef_host_absent`] in a test (tests never start a host).
+    pub(crate) static HOST_ABSENT_FOR_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// The pre-warmed guest of the installed update, as the outgoing app sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +64,12 @@ pub(crate) struct AutoReloadSignals {
     pub(crate) warm_guest: Option<WarmGuestState>,
     /// What the warm guest's READY said about the CEF host and its Observer frames.
     pub(crate) observer: Option<ObserverReport>,
+    /// Whether its READY said the offer named no CEF host (`None` from a guest too old to say).
+    pub(crate) observer_no_host: Option<bool>,
+    /// Whether a CEF host was present when the warm guest's offer was written.
+    pub(crate) offered_cef_host: Option<bool>,
+    /// Whether this app runs no CEF host now, by every measure ([`host_absent`]).
+    pub(crate) host_absent: Option<bool>,
     /// The window is a plain, shown one ([`crate::handover::can_hand_over`]) with a window
     /// number.
     pub(crate) can_hand_over: Option<bool>,
@@ -121,6 +141,8 @@ pub(crate) enum AutoReloadBlocker {
     IncompatibleHost,
     /// The guest observed the host but never painted a rendered frame of the visible page.
     NoRenderedFrame,
+    /// The guest observed no CEF host, and this app runs or starts one now.
+    HostStarted,
     CannotHandOver,
     SpaceUnverified,
     NotIdleLongEnough,
@@ -149,6 +171,7 @@ impl AutoReloadBlocker {
             Self::WarmGuestExpired => "warm_guest_expired",
             Self::IncompatibleHost => "incompatible_host",
             Self::NoRenderedFrame => "no_rendered_frame",
+            Self::HostStarted => "host_started",
             Self::CannotHandOver => "cannot_hand_over",
             Self::SpaceUnverified => "space_unverified",
             Self::NotIdleLongEnough => "not_idle",
@@ -202,7 +225,7 @@ pub(crate) fn evaluate(signals: &AutoReloadSignals) -> Result<(), AutoReloadBloc
     match known(signals.observer, Signal::Observer)? {
         ObserverReport::Painted | ObserverReport::NoVisiblePage => {}
         ObserverReport::NoFrame => return Err(B::NoRenderedFrame),
-        ObserverReport::Unavailable => return Err(B::IncompatibleHost),
+        ObserverReport::Unavailable => no_host(signals)?,
     }
     if !known(signals.can_hand_over, Signal::CanHandOver)? {
         return Err(B::CannotHandOver);
@@ -240,6 +263,36 @@ pub(crate) fn evaluate(signals: &AutoReloadSignals) -> Result<(), AutoReloadBloc
     Ok(())
 }
 
+/// Whether this app runs no CEF host: no warm-up begun ([`crate::runtime_warmup::active`]), the
+/// host runtime idle (not starting, not running, whatever its host's incarnation, and not failed)
+/// and no live page. Anything else counts as a host.
+pub(crate) fn host_absent(warmup_active: bool, runtime_idle: bool, live_pages: usize) -> bool {
+    !warmup_active && runtime_idle && live_pages == 0
+}
+
+/// An [`ObserverReport::Unavailable`] guest may take over only as a guest of no host: its offer
+/// was written with no host present, its READY says the offer named none (or it is too old to
+/// say), and this app still runs none.
+fn no_host(signals: &AutoReloadSignals) -> Result<(), AutoReloadBlocker> {
+    let offered_none = signals.offered_cef_host == Some(false);
+    if !offered_none || signals.observer_no_host == Some(false) {
+        return Err(AutoReloadBlocker::IncompatibleHost);
+    }
+    if signals.host_absent != Some(true) {
+        return Err(AutoReloadBlocker::HostStarted);
+    }
+    Ok(())
+}
+
+/// Whether the warm guest observed no CEF host while this app now runs or starts one, so it
+/// could never observe it: its offer named no host (or it said it observed none), and the host
+/// is present now.
+pub(crate) fn no_host_guest_stale(signals: &AutoReloadSignals) -> bool {
+    let no_host_guest =
+        signals.offered_cef_host == Some(false) || signals.observer_no_host == Some(true);
+    no_host_guest && signals.host_absent == Some(false)
+}
+
 /// What an automatic handover does right before it seals the pages and sends GO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreGo {
@@ -248,14 +301,29 @@ pub(crate) enum PreGo {
     /// A signal turned busy or unknown since the poll: give the warm guest back, untouched,
     /// and try again at a later poll.
     Defer(AutoReloadBlocker),
+    /// The guest observed no CEF host and this app runs or starts one now: retire it, so a
+    /// fresh guest that observes the host is warmed ([`no_host_guest_stale`]).
+    Retire,
 }
 
 /// The second check of an automatic handover, on signals read again right before GO.
 pub(crate) fn pre_go(now: &AutoReloadSignals) -> PreGo {
+    if no_host_guest_stale(now) {
+        return PreGo::Retire;
+    }
     match evaluate(now) {
         Ok(()) => PreGo::Go,
         Err(blocker) => PreGo::Defer(blocker),
     }
+}
+
+/// The warm guest as the gate reads it: its live state and what it was offered and reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WarmReport {
+    pub(crate) state: WarmGuestState,
+    pub(crate) observer: Option<ObserverReport>,
+    pub(crate) observer_no_host: Option<bool>,
+    pub(crate) offered_cef_host: bool,
 }
 
 /// The warm guest of an automatic handover, kept so a deferral right before GO can give it back
@@ -267,6 +335,16 @@ pub(crate) struct AutoRestore {
     pub(crate) warmed_at: Instant,
     pub(crate) started: Option<Started>,
     pub(crate) observer: Option<ObserverReport>,
+    pub(crate) observer_no_host: Option<bool>,
+    pub(crate) offered_cef_host: bool,
+}
+
+impl AutoRestore {
+    /// Whether this guest observed no CEF host (its offer named none, or it said so): it may
+    /// take over only while this app still runs none.
+    pub(crate) fn observed_no_host(&self) -> bool {
+        !self.offered_cef_host || self.observer_no_host == Some(true)
+    }
 }
 
 /// The warm guest's state from what the outgoing app knows of it, read live: READY and verified
@@ -331,12 +409,26 @@ impl ConnApp {
                 .running_bundle
                 .as_ref()
                 .is_some_and(|bundle| bundle.revalidate_warm(&warm.commit) == WarmCheck::Current);
-            (
-                warm_guest_state(warm.ready, warm.started, &warm.dir, warm.warmed_at, current),
-                warm.observer,
-            )
+            WarmReport {
+                state: warm_guest_state(
+                    warm.ready,
+                    warm.started,
+                    &warm.dir,
+                    warm.warmed_at,
+                    current,
+                ),
+                observer: warm.observer,
+                observer_no_host: warm.observer_no_host,
+                offered_cef_host: warm.offered_cef_host,
+            }
         });
         let signals = self.auto_reload_signals(warm, window, cx);
+        // A guest of no host that went stale is retired now, not left until its time to live
+        // runs out: the next pre-warm observes the host.
+        if no_host_guest_stale(&signals) {
+            self.retire_stale_no_host_guest(cx);
+            return;
+        }
         match evaluate(&signals) {
             Ok(()) => {
                 self.last_auto_reload_blocker = None;
@@ -367,11 +459,37 @@ impl ConnApp {
             )
     }
 
+    /// Whether this app runs no CEF host now, by every measure ([`host_absent`]).
+    pub(crate) fn cef_host_absent(&self, cx: &App) -> bool {
+        #[cfg(test)]
+        if let Some(absent) = HOST_ABSENT_FOR_TEST.with(std::cell::Cell::get) {
+            return absent;
+        }
+        host_absent(
+            crate::runtime_warmup::active(),
+            conn_web::host_runtime::HostRuntime::global().is_idle(),
+            self.right_panel.read(cx).handover_pages(cx).len(),
+        )
+    }
+
+    /// Retires a warm guest of no CEF host now that this app runs or starts one, and backs the
+    /// next pre-warm off, so [`Self::reconcile_prewarm`] warms a fresh guest that observes the host.
+    pub(super) fn retire_stale_no_host_guest(&mut self, cx: &mut Context<'_, Self>) {
+        handover::note("auto_reload retire reason=host_started");
+        self.last_auto_reload_blocker = Some(AutoReloadBlocker::HostStarted);
+        self.retire_prewarm(prewarm::RetireReason::HostStarted, cx);
+        self.handover.planner.note_failure(Instant::now());
+        handover::note(format_args!(
+            "prewarm_backoff failures={}",
+            self.handover.planner.failures()
+        ));
+    }
+
     /// Every signal of the gate, read now. `warm` is the warm guest's state and READY report
     /// (`None` when no guest runs).
     pub(crate) fn auto_reload_signals(
         &self,
-        warm: Option<(WarmGuestState, Option<ObserverReport>)>,
+        warm: Option<WarmReport>,
         window: &Window,
         cx: &App,
     ) -> AutoReloadSignals {
@@ -407,8 +525,11 @@ impl ConnApp {
             || self.chat.read(cx).selection_drag_active();
         AutoReloadSignals {
             opted_in: Some(self.reload_prefs.auto_reload_when_idle),
-            warm_guest: Some(warm.map_or(WarmGuestState::Missing, |(state, _)| state)),
-            observer: warm.and_then(|(_, observer)| observer),
+            warm_guest: Some(warm.map_or(WarmGuestState::Missing, |warm| warm.state)),
+            observer: warm.and_then(|warm| warm.observer),
+            observer_no_host: warm.and_then(|warm| warm.observer_no_host),
+            offered_cef_host: warm.map(|warm| warm.offered_cef_host),
+            host_absent: Some(self.cef_host_absent(cx)),
             can_hand_over: Some(handover::outgoing_spot(window).is_some()),
             // Frontmost app and Space both readable; whether they make GO activating is
             // decided at GO ([`handover::may_activate`]).
@@ -450,7 +571,19 @@ impl ConnApp {
             restore.warmed_at,
             current,
         );
-        self.auto_reload_signals(Some((state, restore.observer)), window, cx)
+        let warm = WarmReport {
+            state,
+            observer: restore.observer,
+            observer_no_host: restore.observer_no_host,
+            offered_cef_host: restore.offered_cef_host,
+        };
+        self.auto_reload_signals(Some(warm), window, cx)
+    }
+
+    /// Whether `restore`'s guest observed no CEF host while this app now runs or starts one:
+    /// the last check right before GO.
+    pub(super) fn auto_guest_went_stale(&self, restore: &AutoRestore, cx: &App) -> bool {
+        restore.observed_no_host() && !self.cef_host_absent(cx)
     }
 
     /// An automatic handover found a signal busy or unknown right before GO: this app takes
@@ -466,6 +599,26 @@ impl ConnApp {
             "auto_reload deferred_before_go reason={}",
             blocker.as_str()
         ));
+        self.give_back_auto_guest(restore, cx);
+        self.last_auto_reload_blocker = Some(blocker);
+    }
+
+    /// An automatic handover found, before GO, that its guest observed no CEF host while this
+    /// app now runs or starts one: this app takes input and writes again as before, and the
+    /// guest, which could never observe the host, is retired with a pre-warm backoff instead of
+    /// given back.
+    pub(super) fn retire_stale_auto_handover(
+        &mut self,
+        restore: AutoRestore,
+        cx: &mut Context<'_, Self>,
+    ) {
+        handover::note("auto_reload stale_before_go reason=host_started");
+        self.give_back_auto_guest(restore, cx);
+        self.retire_stale_no_host_guest(cx);
+    }
+
+    /// Undoes what an automatic handover prepared and puts its guest back in the slot as it was.
+    fn give_back_auto_guest(&mut self, restore: AutoRestore, cx: &mut Context<'_, Self>) {
         handover_queue::stop_capture();
         handover::set_handed_over(false);
         handover::admit_agent_calls();
@@ -473,7 +626,6 @@ impl ConnApp {
         let outgoing_lock = self.handover.outgoing_lock.take();
         self.handover.channel = None;
         self.handover.state = super::HandoverUiState::Idle;
-        self.last_auto_reload_blocker = Some(blocker);
         self.handover.prewarm = Some(super::handover_flow::WarmGuest {
             dir: restore.dir,
             commit: restore.commit,
@@ -481,6 +633,8 @@ impl ConnApp {
             started: restore.started,
             ready: true,
             observer: restore.observer,
+            observer_no_host: restore.observer_no_host,
+            offered_cef_host: restore.offered_cef_host,
             handover_nonce: self.handover.handover_nonce,
             outgoing_lock,
             task: None,
@@ -499,6 +653,9 @@ mod tests {
             opted_in: Some(true),
             warm_guest: Some(WarmGuestState::Ready),
             observer: Some(ObserverReport::Painted),
+            observer_no_host: Some(false),
+            offered_cef_host: Some(true),
+            host_absent: Some(false),
             can_hand_over: Some(true),
             space_verified: Some(true),
             idle_for: Some(AUTO_RELOAD_IDLE),
@@ -714,6 +871,165 @@ mod tests {
         assert_eq!(pre_go(&first), PreGo::Go);
     }
 
+    // ---- A guest of no CEF host ------------------------------------------------------------
+
+    /// Idle, with a warm guest whose offer named no host and which observed none.
+    fn no_host() -> AutoReloadSignals {
+        AutoReloadSignals {
+            observer: Some(ObserverReport::Unavailable),
+            observer_no_host: Some(true),
+            offered_cef_host: Some(false),
+            host_absent: Some(true),
+            ..idle()
+        }
+    }
+
+    fn no_host_blocked(
+        change: impl FnOnce(&mut AutoReloadSignals),
+    ) -> Result<(), AutoReloadBlocker> {
+        let mut signals = no_host();
+        change(&mut signals);
+        evaluate(&signals)
+    }
+
+    #[test]
+    fn auto_reload_ready_says_no_host_across_versions() {
+        use crate::handover::{Pid, Ready};
+        for no_host in [Some(true), Some(false)] {
+            let ready = Ready {
+                pid: 7,
+                observer: Some(ObserverReport::Unavailable),
+                observer_no_host: no_host,
+            };
+            let json = serde_json::to_string(&ready).expect("json");
+            assert!(json.contains("\"observer_no_host\""), "{json}");
+            assert_eq!(serde_json::from_str::<Ready>(&json).expect("ready"), ready);
+            // An older outgoing app reads the same READY: its pid, and the closed report.
+            let pid: Pid = serde_json::from_str(&json).expect("a pid");
+            assert_eq!(pid.pid, 7);
+            let value: serde_json::Value = serde_json::from_str(&json).expect("value");
+            assert_eq!(value["observer"], "unavailable");
+        }
+        // A guest too old to say: no field written, and `None` read.
+        let legacy = Ready {
+            pid: 7,
+            observer: Some(ObserverReport::Unavailable),
+            observer_no_host: None,
+        };
+        let json = serde_json::to_string(&legacy).expect("json");
+        assert!(!json.contains("observer_no_host"), "{json}");
+        let old: Ready =
+            serde_json::from_str("{\"pid\":7,\"observer\":\"unavailable\"}").expect("ready");
+        assert_eq!(old, legacy);
+    }
+
+    #[test]
+    fn auto_reload_guest_says_no_host_only_for_a_valid_offer_without_one() {
+        use super::super::handover_flow::observer_no_host;
+        use crate::handover::cutover::{HostIncarnation, Offer};
+        let offer = |host: Option<HostIncarnation>| Offer {
+            outgoing: cutover::own_identity(),
+            cef_host_incarnation: host,
+            handover_nonce: 1,
+            pages: Vec::new(),
+        };
+        assert!(observer_no_host(Some(&offer(None))));
+        assert!(!observer_no_host(Some(&offer(Some(HostIncarnation {
+            pid: 9,
+            start_time_us: 1,
+        })))));
+        assert!(!observer_no_host(None), "a missing offer is never no-host");
+        // Its READY then blocks the gate.
+        assert_eq!(
+            no_host_blocked(|s| s.observer_no_host = Some(false)),
+            Err(AutoReloadBlocker::IncompatibleHost)
+        );
+    }
+
+    #[test]
+    fn auto_reload_no_host_opens_only_for_a_guest_offered_no_host_while_none_runs() {
+        use AutoReloadBlocker as B;
+        assert_eq!(evaluate(&no_host()), Ok(()));
+        // A legacy guest says nothing more than `Unavailable`.
+        assert_eq!(no_host_blocked(|s| s.observer_no_host = None), Ok(()));
+        // It said the offer named a host it could not observe, or the offer was written with a
+        // host present (starting, or running with an unknown incarnation): another host.
+        assert_eq!(
+            no_host_blocked(|s| s.observer_no_host = Some(false)),
+            Err(B::IncompatibleHost)
+        );
+        assert_eq!(
+            no_host_blocked(|s| s.offered_cef_host = Some(true)),
+            Err(B::IncompatibleHost)
+        );
+        assert_eq!(
+            no_host_blocked(|s| {
+                s.offered_cef_host = Some(true);
+                s.observer_no_host = None;
+            }),
+            Err(B::IncompatibleHost)
+        );
+        assert_eq!(
+            no_host_blocked(|s| s.offered_cef_host = None),
+            Err(B::IncompatibleHost)
+        );
+        // This app runs or starts a host now, or cannot tell.
+        assert_eq!(
+            no_host_blocked(|s| s.host_absent = Some(false)),
+            Err(B::HostStarted)
+        );
+        assert_eq!(
+            no_host_blocked(|s| s.host_absent = None),
+            Err(B::HostStarted)
+        );
+        // Every other signal still gates it.
+        assert_eq!(no_host_blocked(|s| s.typing = Some(true)), Err(B::Typing));
+    }
+
+    #[test]
+    fn auto_reload_host_is_absent_only_with_no_warmup_an_idle_runtime_and_no_page() {
+        assert!(host_absent(false, true, 0));
+        // A warm-up begun (`BEGUN`): a host is on its way.
+        assert!(!host_absent(true, true, 0));
+        // The runtime starting, running (whatever its host's incarnation) or failed.
+        assert!(!host_absent(false, false, 0));
+        // A live page.
+        assert!(!host_absent(false, true, 1));
+        assert!(!host_absent(true, false, 3));
+    }
+
+    #[test]
+    fn auto_reload_retires_a_no_host_guest_once_a_host_runs() {
+        let stale = AutoReloadSignals {
+            host_absent: Some(false),
+            ..no_host()
+        };
+        assert!(no_host_guest_stale(&stale));
+        assert_eq!(pre_go(&stale), PreGo::Retire);
+        // Whatever else is busy: the guest can never observe the host.
+        let busy = AutoReloadSignals {
+            typing: Some(true),
+            ..stale
+        };
+        assert_eq!(pre_go(&busy), PreGo::Retire);
+        // Offered while a host started, and it saw none: stale as well once the host runs.
+        let starting = AutoReloadSignals {
+            offered_cef_host: Some(true),
+            ..stale
+        };
+        assert!(no_host_guest_stale(&starting));
+        // Still no host, or unknown: not stale.
+        assert!(!no_host_guest_stale(&no_host()));
+        assert!(!no_host_guest_stale(&AutoReloadSignals {
+            host_absent: None,
+            ..stale
+        }));
+        // A guest that observes the host is never stale for it.
+        assert!(!no_host_guest_stale(&idle()));
+        assert_eq!(pre_go(&idle()), PreGo::Go);
+        assert_eq!(pre_go(&no_host()), PreGo::Go);
+    }
+
     // ---- Post-GO activation: the rule both sides share ------------------------------------
 
     use crate::handover::{
@@ -873,6 +1189,7 @@ mod tests {
         let ready = crate::handover::Ready {
             pid: 7,
             observer: Some(ObserverReport::Painted),
+            observer_no_host: Some(false),
         };
         let json = serde_json::to_string(&ready).expect("json");
         let pid: crate::handover::Pid = serde_json::from_str(&json).expect("a pid");
@@ -1093,6 +1410,8 @@ mod app_tests {
             warmed_at: Instant::now(),
             started: Some(cutover::own_identity()),
             observer: Some(ObserverReport::Painted),
+            observer_no_host: Some(false),
+            offered_cef_host: true,
         }
     }
 
@@ -1251,5 +1570,174 @@ mod app_tests {
             "agents may call again"
         );
         cx.update(|cx| app.update(cx, |app, _| app.retire_prewarm_on_quit()));
+    }
+
+    fn no_host_restore(dir: &Path) -> AutoRestore {
+        AutoRestore {
+            observer: Some(ObserverReport::Unavailable),
+            observer_no_host: Some(true),
+            offered_cef_host: false,
+            ..restore(dir)
+        }
+    }
+
+    /// Sets what [`ConnApp::cef_host_absent`] reads, until dropped.
+    struct HostAbsent;
+
+    impl HostAbsent {
+        fn set(absent: bool) -> Self {
+            HOST_ABSENT_FOR_TEST.with(|now| now.set(Some(absent)));
+            Self
+        }
+    }
+
+    impl Drop for HostAbsent {
+        fn drop(&mut self) {
+            HOST_ABSENT_FOR_TEST.with(|now| now.set(None));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn auto_reload_host_absence_reads_the_runtime_warmup_and_pages(cx: &mut TestAppContext) {
+        let _state = TestHandover::outgoing();
+        let (_window, app) = mount(cx);
+        // Tests never start a host: no warm-up, an idle runtime, no page.
+        assert!(!crate::runtime_warmup::active());
+        assert!(conn_web::host_runtime::HostRuntime::global().is_idle());
+        assert!(cx.read(|cx| app.read(cx).cef_host_absent(cx)));
+        let _present = HostAbsent::set(false);
+        assert!(!cx.read(|cx| app.read(cx).cef_host_absent(cx)));
+    }
+
+    #[gpui_kit::test]
+    fn auto_reload_poll_retires_a_stale_no_host_guest_with_backoff(cx: &mut TestAppContext) {
+        let _state = TestHandover::outgoing();
+        let _system = QuietSystem::on();
+        let (window, app) = mount(cx);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let commit = "b".repeat(40);
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.reload_prefs.auto_reload_when_idle = true;
+                app.available_update = Some(crate::update_check::AvailableUpdate {
+                    install_path: "/nonexistent/Commander.app".into(),
+                    new_commit: commit.clone(),
+                    new_short_version: None,
+                    new_bundle_version: None,
+                });
+                app.set_reported_prewarm_for_test(
+                    temp.path().to_owned(),
+                    &commit,
+                    false,
+                    Some(ObserverReport::Unavailable),
+                    Some(true),
+                );
+            })
+        });
+        // This app started a host since the guest's offer: it is retired at the poll, not left
+        // to its time to live.
+        let _present = HostAbsent::set(false);
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.poll_auto_reload(window, cx));
+        })
+        .expect("window");
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(app.handover.prewarm.is_none(), "the stale guest is retired");
+            assert_eq!(
+                app.handover.retired,
+                vec![crate::handover::prewarm::RetireReason::HostStarted]
+            );
+            assert_eq!(app.handover.prewarm_consumed, 0, "never handed over to");
+            assert_eq!(
+                app.handover.planner.failures(),
+                1,
+                "the next pre-warm backs off"
+            );
+            assert!(!app.handover.planner.may_start(Instant::now()));
+            assert_eq!(
+                app.last_auto_reload_blocker,
+                Some(AutoReloadBlocker::HostStarted)
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn auto_reload_poll_keeps_a_no_host_guest_while_no_host_runs(cx: &mut TestAppContext) {
+        let _state = TestHandover::outgoing();
+        let _system = QuietSystem::on();
+        let (window, app) = mount(cx);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let guest = no_host_restore(temp.path());
+        let _absent = HostAbsent::set(true);
+        let now = signals(cx, window, &app, &guest);
+        assert_eq!(now.host_absent, Some(true));
+        assert_eq!(now.offered_cef_host, Some(false));
+        assert_eq!(now.observer_no_host, Some(true));
+        assert!(!no_host_guest_stale(&now));
+        // As far as the host goes, the gate is open.
+        let idle_otherwise = AutoReloadSignals {
+            opted_in: Some(true),
+            warm_guest: Some(WarmGuestState::Ready),
+            can_hand_over: Some(true),
+            idle_for: Some(AUTO_RELOAD_IDLE),
+            ..now
+        };
+        assert_eq!(evaluate(&idle_otherwise), Ok(()));
+        drop(_absent);
+        // A warm-up begun, a runtime starting or running, or a page: retired before GO.
+        let _present = HostAbsent::set(false);
+        let now = signals(cx, window, &app, &guest);
+        assert_eq!(pre_go(&now), PreGo::Retire);
+        assert!(cx.read(|cx| app.read(cx).auto_guest_went_stale(&guest, cx)));
+        // A guest that observes the host is never stale for it.
+        let observing = restore(temp.path());
+        assert!(!cx.read(|cx| app.read(cx).auto_guest_went_stale(&observing, cx)));
+    }
+
+    #[gpui_kit::test]
+    fn auto_reload_stale_no_host_guest_consumed_before_go_is_retired(cx: &mut TestAppContext) {
+        let _state = TestHandover::outgoing();
+        let (_window, app) = mount(cx);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let restore = no_host_restore(temp.path());
+        // As `prepare_go` and the drain leave things.
+        crate::handover::set_handed_over(true);
+        crate::handover::drain_agent_calls();
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.handover.channel = Some(temp.path().to_owned());
+                app.handover.state = super::super::HandoverUiState::Preparing;
+                app.handover.handover_nonce = 42;
+                app.retire_stale_auto_handover(restore.clone(), cx);
+            })
+        });
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(
+                app.handover.prewarm.is_none(),
+                "retired, never given back to be restored"
+            );
+            assert_eq!(
+                app.handover.retired,
+                vec![crate::handover::prewarm::RetireReason::HostStarted]
+            );
+            assert_eq!(
+                app.handover.planner.failures(),
+                1,
+                "the next pre-warm backs off"
+            );
+            assert_eq!(app.handover.state, super::super::HandoverUiState::Idle);
+            assert!(app.handover.channel.is_none());
+            assert_eq!(
+                app.last_auto_reload_blocker,
+                Some(AutoReloadBlocker::HostStarted)
+            );
+        });
+        assert!(!crate::handover::handed_over(), "this app writes again");
+        assert!(
+            crate::handover::try_admit_agent_call().is_some(),
+            "agents may call again"
+        );
     }
 }

@@ -25,9 +25,10 @@
 //!   `host.sock` or removes the directory: the host's own bind clears a stale socket under its
 //!   lock.
 //! - **Connect or start** ([`HostSession::connect_or_start`], see [`attach`]). Commander first
-//!   probes the socket and attaches to a host that proves it is exactly the build it would
-//!   launch; it replaces one that is its own but another build (a mismatch reboot), refuses
-//!   anything else, and only then launches one. Contention with another Commander doing the same
+//!   probes the socket and attaches to a host that proves it is Commander's host
+//!   ([`HostCommand::attach_requirement`]) and sends the same `HELLO`; it replaces one that is
+//!   its own but another build (a mismatch reboot), refuses anything else, and only then
+//!   launches one, which must prove exactly the build it launched ([`HostCommand::requirement`]). Contention with another Commander doing the same
 //!   (a lock held, a staged copy in use, a host that lost the lock race and exited
 //!   [`crate::host_process::EXIT_ALREADY_RUNNING`]) is waited out within a bounded budget.
 //! - **Start** ([`HostSession::start`]). The host's stdout is read line by line. A
@@ -749,8 +750,9 @@ impl HostSession {
         Self::launch(command, options, progress)
     }
 
-    /// Attaches to the host that serves `options.socket_dir` when it is exactly the build
-    /// `command` would launch, replaces it when it is Commander's own host of another build, and
+    /// Attaches to the host that serves `options.socket_dir` when it proves
+    /// [`HostCommand::attach_requirement`] and sends `command`'s `HELLO`, replaces it when it is
+    /// Commander's own host of another build (another `HELLO`), and
     /// launches one when none serves; contention is waited out within
     /// [`HostOptions::contention_budget`] (see [`attach`]). Blocking: run it off the UI thread.
     /// [`HostOptions::cancel`] ends it at any step.
@@ -767,8 +769,9 @@ impl HostSession {
         attach::connect_or_start(command, options, progress)
     }
 
-    /// Connects to the host that already serves `options.socket_dir` when it is exactly the
-    /// build `command` would launch, and returns `None` otherwise. It never launches, replaces
+    /// Connects to the host that already serves `options.socket_dir` when it proves
+    /// [`HostCommand::attach_requirement`] and sends `command`'s `HELLO`, and returns `None`
+    /// otherwise. It never launches, replaces
     /// or shuts down a host, never creates the socket directory and never touches its lock:
     /// what an observer that must not disturb a running host uses. Blocking.
     ///
