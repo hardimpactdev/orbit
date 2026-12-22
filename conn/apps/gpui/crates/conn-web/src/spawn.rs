@@ -20,6 +20,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
+/// Spawns may overlap each other, but not a unit test checking last-close flock release.
+#[cfg(test)]
+pub(crate) static TEST_SPAWNS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// `POSIX_SPAWN_SETSID` from `<spawn.h>` (not in `libc`).
 const POSIX_SPAWN_SETSID: libc::c_int = 0x0400;
 
@@ -242,6 +246,8 @@ pub fn spawn_detached(
     }
 
     let mut pid: libc::pid_t = 0;
+    #[cfg(test)]
+    let spawn = TEST_SPAWNS.read().expect("spawn barrier");
     // SAFETY: every pointer is valid for the call: the path and argv strings live in
     // `argv_owned`, `argv` is NULL-terminated, `environ` is this process's NULL-terminated
     // environment, and `actions` and `attr` are initialized.
@@ -256,6 +262,8 @@ pub fn spawn_detached(
             envp.cast_const(),
         )
     };
+    #[cfg(test)]
+    drop(spawn);
     check(rc, "posix_spawn")?;
     // The child has its copies now; these ends close here.
     drop((out_write, err_write, inherited));

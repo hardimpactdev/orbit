@@ -14,8 +14,9 @@
 //!     executable; the peer holds the expected profile's `conn-app.lock`
 //!     ([`crate::profile_lock::held_by`]: one non-blocking, no-follow open of a regular file of
 //!     this user, held, holding the peer's pid); and both the peer's running code directory hash
-//!     and the command executable's are known (never a hash of a path name). Any of these failing
-//!     is an imposter. Equal hashes, and for a bundled host a staged copy that still matches its
+//!     and the command executable's are known (never a hash of a path name). With a verified
+//!     path and identical hashes, an unheld profile permits only a retry. Other proof failures
+//!     are refused. Equal hashes, and for a bundled host a staged copy that still matches its
 //!     source ([`host_staging::staged_bundle_matches_source`]), are a match; anything else a
 //!     mismatch.
 //!
@@ -40,6 +41,7 @@
 use super::{HostCommand, HostOptions, HostSession, LaunchError, StageSource};
 use crate::host_staging;
 use crate::ipc::{self, CEF_HOST_SIGNING_ID, Connection, IpcError, PeerRequirement, ReadLimit};
+use crate::profile_lock::ProfileError;
 use crate::proxy::HostProxy;
 use crate::spawn::process_path;
 use crate::{
@@ -62,6 +64,8 @@ enum Auth {
     Match(Connection),
     /// Commander's host of another build.
     Mismatch(Connection, String),
+    /// No proven profile holder. Drop the connection without sending a frame.
+    Busy(String),
 }
 
 /// What the socket holds.
@@ -186,12 +190,7 @@ fn authenticate_with(
             if facts.verdict() == Ok(DevVerdict::Match) {
                 facts.staged_fresh = staged_freshness(command, options);
             }
-            match facts.verdict() {
-                Ok(DevVerdict::Match) => Ok(Some(Auth::Match(conn))),
-                Ok(DevVerdict::Mismatch(why)) => Ok(Some(Auth::Mismatch(conn, why.to_owned()))),
-                Err(_) if leaving == Some(conn.peer().pid) => Ok(None),
-                Err(why) => Err(integrity(why)),
-            }
+            facts.authenticate(conn, leaving)
         }
     }
 }
@@ -210,7 +209,7 @@ struct DevFacts {
     /// The executables it may run, canonical: the staged copy and the command's own.
     allowed: Vec<PathBuf>,
     /// Whether it holds the expected profile's lock, or why not.
-    profile: Result<(), String>,
+    profile: Result<(), ProfileError>,
     /// The code directory hash of the peer's running code.
     peer_cdhash: Option<Vec<u8>>,
     /// The code directory hash of the command's executable on disk.
@@ -230,11 +229,12 @@ fn staged_freshness(command: &HostCommand, options: &HostOptions) -> Option<Resu
     }
 }
 
-/// A development peer that proved it is Commander's host.
+/// What the development proofs permit. Only a verified holder can match or mismatch.
 #[derive(Debug, PartialEq, Eq)]
 enum DevVerdict {
     Match,
     Mismatch(&'static str),
+    Busy(String),
 }
 
 impl DevFacts {
@@ -249,7 +249,7 @@ impl DevFacts {
                 .filter_map(|path| canonical(&path))
                 .collect(),
             profile: pid.map_or_else(
-                || Err("no valid pid".to_owned()),
+                || Err(ProfileError::Invalid("no valid pid".to_owned())),
                 |pid| crate::profile_lock::held_by(&options.profile_dir, pid),
             ),
             peer_cdhash: peer.cdhash.clone(),
@@ -259,9 +259,22 @@ impl DevFacts {
         }
     }
 
-    /// All three proofs, or a refusal (fail closed): the exact executable, the expected
-    /// profile's lock, and both code directory hashes known. Then equal hashes and a fresh
-    /// staged copy match; anything else is another build.
+    fn authenticate(
+        &self,
+        conn: Connection,
+        leaving: Option<i32>,
+    ) -> Result<Option<Auth>, LaunchError> {
+        match self.verdict() {
+            Ok(DevVerdict::Busy(why)) => Ok(Some(Auth::Busy(why))),
+            Ok(DevVerdict::Match) => Ok(Some(Auth::Match(conn))),
+            Ok(DevVerdict::Mismatch(why)) => Ok(Some(Auth::Mismatch(conn, why.to_owned()))),
+            Err(_) if leaving == Some(conn.peer().pid) => Ok(None),
+            Err(why) => Err(integrity(why)),
+        }
+    }
+
+    /// A profile can become free between connecting and checking its lock. Only retry
+    /// that case for the exact executable with both hashes known and equal.
     fn verdict(&self) -> Result<DevVerdict, String> {
         let pid = self.pid;
         let Some(running) = &self.running else {
@@ -273,11 +286,6 @@ impl DevFacts {
                 running.display()
             ));
         }
-        if let Err(why) = &self.profile {
-            return Err(format!(
-                "the CEF host peer {pid} does not hold the expected profile: {why}"
-            ));
-        }
         // Never a hash of a path name: an unknown hash is no proof.
         let (Some(peer), Some(expected)) = (&self.peer_cdhash, &self.expected_cdhash) else {
             return Err(format!(
@@ -285,6 +293,15 @@ impl DevFacts {
                  unknown"
             ));
         };
+        if let Err(why) = &self.profile {
+            let message =
+                format!("the CEF host peer {pid} does not hold the expected profile: {why}");
+            return if peer == expected && matches!(why, ProfileError::Unheld(_)) {
+                Ok(DevVerdict::Busy(message))
+            } else {
+                Err(message)
+            };
+        }
         if peer != expected {
             return Ok(DevVerdict::Mismatch("the CEF host runs another build"));
         }
@@ -318,6 +335,7 @@ fn probe(
     }
     let mut conn = match authenticate(command, options, leaving)? {
         None => return Ok(Probe::Absent),
+        Some(Auth::Busy(why)) => return Ok(Probe::Busy(why)),
         Some(Auth::Mismatch(conn, why)) => {
             return Ok(Probe::Mismatch {
                 pid: conn.peer().pid,
@@ -356,6 +374,8 @@ enum Reboot {
     Attached(HostSession),
     /// The old host is gone and the locks are free (or something else now serves): probe again.
     Again,
+    /// Revalidation found no proven holder. Retry under the original contention budget.
+    Busy(String),
 }
 
 /// Replaces the mismatched host `target` (see the module docs).
@@ -368,6 +388,7 @@ fn reboot(
     // A fresh connection: is it still the same mismatched host?
     match authenticate(command, options, None)? {
         None => {}
+        Some(Auth::Busy(why)) => return Ok(Reboot::Busy(why)),
         Some(Auth::Mismatch(conn, _) | Auth::Match(conn)) if conn.peer().pid != target => {
             // Someone else serves now: look at it afresh.
             return Ok(Reboot::Again);
@@ -470,6 +491,7 @@ pub(super) fn connect_or_start(
                         return Ok(session);
                     }
                     Reboot::Again => continue,
+                    Reboot::Busy(why) => last = why,
                 }
             }
             Probe::Busy(why) => last = why,
