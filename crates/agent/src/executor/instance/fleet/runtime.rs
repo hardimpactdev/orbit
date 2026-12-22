@@ -2,7 +2,7 @@
 //! what proves it.
 //!
 //! **Identity** ([`Identity`]): what the Gateway's guest actually holds and runs: the runtime id `current` names, the
-//! SHA-256 of its `orbit-gateway` and `nats-server`, of the executables their units run, and of the Gateway's agent.
+//! SHA-256 of its Gateway and `nats-server`, of the executables their units run, and of the Gateway's agent.
 //! A runtime counts only when both units run `current`'s binaries ([`Identity::consistent`]); an unfinished publish
 //! (`current` or `VERSION` moved, the units still on the old binaries, or the agent folder not moved yet) never does.
 //!
@@ -69,7 +69,7 @@ pub struct Record {
     pub commit: String,
     /// `readlink /opt/orbit-runtime/current` in the Gateway's guest.
     pub runtime_id: String,
-    /// The SHA-256 of the runtime's `orbit-gateway`.
+    /// The SHA-256 of the runtime's Gateway.
     pub gateway_sha256: String,
     /// The SHA-256 of the Gateway's agent.
     pub agent_sha256: String,
@@ -107,7 +107,7 @@ pub struct Pending {
 pub struct Identity {
     /// The runtime id `current` names.
     pub runtime_id: String,
-    /// The SHA-256 of `current/bin/orbit-gateway` and `current/bin/nats-server`.
+    /// The SHA-256 of the selected Gateway and `nats-server` in `current/bin`.
     pub gateway: String,
     pub nats: String,
     /// The SHA-256 of the executable each unit's main process runs.
@@ -119,14 +119,24 @@ pub struct Identity {
     pub system: String,
     pub state_gateway: String,
     pub state_nats: String,
+    /// Two installations are ambiguous even when they have identical bytes.
+    conflicting_gateways: bool,
 }
 
 /// Prints one `<name> <value>` line per [`Identity`] member; a missing file or process prints nothing for it.
 pub(super) const IDENTITY: &str = r#"rt=/opt/orbit-runtime/current
 echo "system $(systemctl is-system-running 2>/dev/null)"
 echo "runtime_id $(readlink "$rt")"
-for u in orbit-gateway nats-server; do
+for u in orbit-gateway orbit-hub nats-server; do
   disk=$rt/bin/$u
+  state=$(systemctl show --value -p ActiveState "$u.service" 2>/dev/null)
+  # systemd also reports inactive for a unit that does not exist.
+  if [ "$u" != nats-server ] && [ ! -e "$disk" ]; then
+    case "$state" in
+      active|activating|reloading|deactivating) ;;
+      *) [ "$(systemctl show --value -p LoadState "$u.service" 2>/dev/null)" = loaded ] || continue ;;
+    esac
+  fi
   # Hash the same open file whose inode we compare, even across a rename.
   key= digest=
   {
@@ -134,7 +144,7 @@ for u in orbit-gateway nats-server; do
     digest=$(sha256sum <&3 | cut -d' ' -f1)
   } 2>/dev/null 3< "$disk"
   echo "current_$u $digest"
-  echo "state_$u $(systemctl show --value -p ActiveState "$u.service" 2>/dev/null)"
+  echo "state_$u $state"
   pid=$(systemctl show --value -p MainPID "$u.service" 2>/dev/null)
   [ "${pid:-0}" -gt 0 ] || continue
   exe=/proc/$pid/exe
@@ -156,20 +166,33 @@ impl Identity {
     #[must_use]
     pub fn parse(out: &str) -> Self {
         let mut id = Self::default();
+        let mut gateway_unit = None;
         for line in out.lines() {
             let Some((key, value)) = line.split_once(' ') else {
                 continue;
             };
             let value = value.trim().to_owned();
+            if let Some((field, unit @ ("orbit-gateway" | "orbit-hub"))) = key.split_once('_') {
+                if gateway_unit.replace(unit).is_some_and(|seen| seen != unit) {
+                    return Self {
+                        conflicting_gateways: true,
+                        ..Self::default()
+                    };
+                }
+                match field {
+                    "current" => id.gateway = value,
+                    "running" => id.running_gateway = value,
+                    "state" => id.state_gateway = value,
+                    _ => {}
+                }
+                continue;
+            }
             match key {
                 "runtime_id" => id.runtime_id = value,
-                "current_orbit-gateway" => id.gateway = value,
                 "current_nats-server" => id.nats = value,
-                "running_orbit-gateway" => id.running_gateway = value,
                 "running_nats-server" => id.running_nats = value,
                 "agent" => id.agent = value,
                 "system" => id.system = value,
-                "state_orbit-gateway" => id.state_gateway = value,
                 "state_nats-server" => id.state_nats = value,
                 _ => {}
             }
@@ -184,7 +207,9 @@ impl Identity {
     #[must_use]
     pub fn starting(&self) -> bool {
         // Units that run are judged as they are, however the rest of the guest's boot goes.
-        if !self.running_gateway.is_empty() && !self.running_nats.is_empty() {
+        if self.conflicting_gateways
+            || (!self.running_gateway.is_empty() && !self.running_nats.is_empty())
+        {
             return false;
         }
         let unit = |state: &str| matches!(state, "activating" | "reloading" | "active");
@@ -197,7 +222,8 @@ impl Identity {
     #[must_use]
     pub fn consistent(&self) -> bool {
         let hex = |d: &str| published::is_hex(d, 64);
-        !self.runtime_id.is_empty()
+        !self.conflicting_gateways
+            && !self.runtime_id.is_empty()
             && hex(&self.gateway)
             && hex(&self.nats)
             && hex(&self.agent)
@@ -281,6 +307,12 @@ pub(super) fn ensure(
     pending_path: &str,
 ) -> Result<Runtime, ActionError> {
     let id = found.identity;
+    if id.conflicting_gateways {
+        return Err(unhealthy(
+            "runtime",
+            "the guest has both orbit-gateway and orbit-hub",
+        ));
+    }
     let mut notes = Vec::new();
     let consistent = id.consistent();
     if !consistent {
@@ -815,6 +847,97 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn guest_identity_accepts_one_layout_and_never_combines_probes() {
+        let digest = "a".repeat(64);
+        let common = format!(
+            "runtime_id current\ncurrent_nats-server {digest}\nrunning_nats-server {digest}\nagent {digest}\n"
+        );
+        let probe = |unit: &str| {
+            format!("current_{unit} {digest}\nrunning_{unit} {digest}\nstate_{unit} active\n")
+        };
+        let gateway = probe("orbit-gateway");
+        let hub = probe("orbit-hub");
+        for unit in [&gateway, &hub] {
+            let id = Identity::parse(&format!("{common}{unit}"));
+            assert!(id.consistent());
+            assert_eq!(id.state_gateway, "active");
+        }
+        let conflict = Identity::parse(&format!("{common}{gateway}{hub}"));
+        assert!(!conflict.consistent());
+        assert!(!conflict.starting());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guest_probe_refuses_two_installed_or_active_gateways_before_publish() {
+        use std::{fs, os::unix::fs::symlink, process::Command};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("bin")).unwrap();
+        symlink(".", root.join("current")).unwrap();
+        fs::write(root.join("bin/nats-server"), "nats").unwrap();
+        fs::write(root.join("agent"), "agent").unwrap();
+        let script = format!(
+            r#"
+systemctl() {{
+  case "$1:$4:$5" in
+    is-system-running:*) echo running ;;
+    *:MainPID:*) echo 42 ;;
+    *:ActiveState:*) case "$5" in nats-server.service|"$active.service") echo active ;; *) echo inactive ;; esac ;;
+    *:LoadState:*) echo not-found ;;
+  esac
+}}
+{}
+"#,
+            IDENTITY
+                .replace("/opt/orbit-runtime/current", "current")
+                .replace("/opt/orbit-agent/current/bin/orbit-agent", "agent")
+                .replace("/proc/$pid/exe", "$disk")
+        );
+        let probe = |active| {
+            let out = Command::new("sh")
+                .current_dir(root)
+                .env("active", active)
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            Identity::parse(&String::from_utf8(out.stdout).unwrap())
+        };
+        for unit in ["orbit-gateway", "orbit-hub"] {
+            let file = root.join("bin").join(unit);
+            fs::write(&file, "gateway").unwrap();
+            assert!(probe(unit).consistent());
+            fs::remove_file(file).unwrap();
+        }
+        fs::write(root.join("bin/orbit-hub"), "hub").unwrap();
+        assert!(probe("orbit-gateway").conflicting_gateways);
+        fs::write(root.join("bin/orbit-gateway"), "gateway").unwrap();
+        let id = probe("orbit-hub");
+        assert!(id.conflicting_gateways);
+        let mut sh = Container::default();
+        assert!(
+            ensure(
+                &mut sh,
+                &Budget(Instant::now() + Duration::from_secs(60)),
+                COMMIT,
+                Found {
+                    version: None,
+                    identity: &id,
+                    record: None,
+                    pending: None
+                },
+                Origin::local(),
+                "/stage",
+                "/pending",
+            )
+            .is_err()
+        );
+        assert!(sh.builds.is_empty() && sh.pushed_tools.is_empty());
+    }
 
     #[test]
     fn only_a_planner_declaring_release_only_support_receives_the_flag() {

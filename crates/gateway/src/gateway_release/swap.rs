@@ -11,9 +11,9 @@ use tokio::process::Command;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use uuid::Uuid;
 
-use super::{Outcome, ResultRecord, backup, broker_config, install};
+use super::install::{self, LAYOUTS, Layout};
+use super::{Outcome, ResultRecord, backup, broker_config, records};
 
-const SERVICE: &str = "orbit-gateway.service";
 pub(super) const ARG: &str = "release-swap";
 const HEALTH_DEADLINE: Duration = Duration::from_secs(30);
 const HEALTH_WINDOW: Duration = Duration::from_secs(3);
@@ -23,9 +23,23 @@ const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(90);
 const SWAP_TIMEOUT: Duration = Duration::from_secs(480);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Plan {
     pub operation: Uuid,
+    /// The launching root owns the journal, including after a successful handover.
     pub root: PathBuf,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "layout"
+    )]
+    pub previous_layout: Option<Layout>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "layout"
+    )]
+    pub target_layout: Option<Layout>,
     pub previous: String,
     pub target: String,
     pub snapshot: PathBuf,
@@ -36,14 +50,41 @@ pub(super) struct Plan {
     pub health_url: String,
 }
 
+// Omission denotes a legacy plan. An explicit null is a corrupt layout.
+fn layout<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Layout>, D::Error> {
+    Layout::deserialize(de).map(Some)
+}
+
 impl Plan {
-    fn validate(&self) -> Result<()> {
+    fn previous_layout(&self) -> &Layout {
+        self.previous_layout.as_ref().unwrap_or(&LAYOUTS[0])
+    }
+
+    fn target_layout(&self) -> &Layout {
+        self.target_layout.as_ref().unwrap_or(&LAYOUTS[0])
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        self.validate_in(&LAYOUTS)
+    }
+
+    fn validate_in(&self, layouts: &[Layout; 2]) -> Result<()> {
         ensure!(
             install::is_hex(&self.previous, 40)
                 && install::is_hex(&self.target, 40)
                 && self.previous != self.target
                 && self.root.is_absolute()
-                && self.database.is_absolute(),
+                && self.database.is_absolute()
+                && self.snapshot.is_absolute()
+                && self
+                    .restore_from
+                    .as_ref()
+                    .is_none_or(|path| path.is_absolute())
+                && (self.previous_layout.is_none() || self.restore_from.is_none() || self.rollback)
+                && self.previous_layout.is_some() == self.target_layout.is_some()
+                && self.root == self.previous_layout().root
+                && layouts.contains(self.previous_layout())
+                && layouts.contains(self.target_layout()),
             "invalid Gateway swap plan"
         );
         Ok(())
@@ -85,7 +126,7 @@ impl Plan {
                 "--property=RuntimeMaxSec=450",
                 "--",
             ])
-            .arg(install::binary(&self.root, &self.previous))
+            .arg(install::binary(self.previous_layout(), &self.previous))
             .arg(ARG)
             .arg(plan_path(&self.root, self.operation));
         command
@@ -98,6 +139,37 @@ pub(super) fn journal(root: &Path, operation: Uuid) -> PathBuf {
 
 pub(super) fn plan_path(root: &Path, operation: Uuid) -> PathBuf {
     journal(root, operation).join("plan.json")
+}
+
+/// Either service can resume the same Operation. Never prepare a second plan
+/// when the launching service has already created a journal.
+fn find_plan(layouts: &[Layout; 2], operation: Uuid) -> Result<Option<Plan>> {
+    let mut found = None;
+    for layout in layouts {
+        let dir = journal(&layout.root, operation);
+        if !dir.try_exists()? {
+            continue;
+        }
+        ensure!(found.is_none(), "conflicting Gateway release journals");
+        found = Some(read_plan(&dir.join("plan.json"), layouts)?);
+    }
+    Ok(found)
+}
+
+pub(super) fn resume(rec: &records::Record, serving: &Layout) -> Result<Option<Plan>> {
+    let plan = find_plan(&LAYOUTS, rec.operation_id)?;
+    if let Some(plan) = &plan {
+        ensure!(
+            (serving == plan.previous_layout() || serving == plan.target_layout())
+                && plan.previous == rec.previous
+                && plan.target == rec.sha
+                && plan.restore_from == rec.restore_from
+                && (plan.previous_layout.is_none()
+                    || plan.rollback == (rec.trigger == records::Trigger::Rollback)),
+            "Gateway swap plan conflicts with the admitted release"
+        );
+    }
+    Ok(plan)
 }
 
 async fn after_helper(plan: Plan) -> Result<Option<ResultRecord>> {
@@ -114,8 +186,10 @@ async fn after_helper(plan: Plan) -> Result<Option<ResultRecord>> {
 }
 
 pub(super) async fn dispatch(plan: &Plan) -> Result<ResultRecord> {
-    let result = continue_swap(plan, async |plan| launch(plan, false).await).await;
-    if result.is_err() && plan.started_path().try_exists()? {
+    plan.validate()?;
+    let recovery = plan.started_path().try_exists()?;
+    let result = continue_swap(plan, async |plan| launch(plan, recovery).await).await;
+    if !recovery && result.is_err() && plan.started_path().try_exists()? {
         // A unit that exited without a result after starting the swap gets one recovery
         // attempt. The helper treats the intent marker as a request to put the old version back.
         return continue_swap(plan, async |plan| launch(plan, true).await).await;
@@ -151,12 +225,13 @@ async fn continue_swap(
 }
 
 trait Host {
+    async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()>;
     async fn apply_broker_config(&mut self, commit: &str) -> Result<()>;
-    fn flip(&mut self, commit: &str) -> Result<()>;
-    async fn stop(&mut self) -> Result<()>;
+    fn flip(&mut self, layout: &Layout, commit: &str) -> Result<()>;
+    async fn stop(&mut self, layout: &Layout) -> Result<()>;
     async fn restore(&mut self, source: &Path) -> Result<()>;
     async fn undo_restore(&mut self) -> Result<()>;
-    async fn restart_and_probe(&mut self, commit: &str) -> Result<()>;
+    async fn restart_and_probe(&mut self, layout: &Layout, commit: &str) -> Result<()>;
 }
 
 async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultRecord {
@@ -174,14 +249,18 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultR
             Some(plan.snapshot.clone()),
         );
     }
+    let previous = plan.previous_layout();
+    let target = plan.target_layout();
     let candidate = async {
         ensure!(!interrupted, "the release swap was interrupted");
+        if previous != target || plan.restore_from.is_some() {
+            host.stop(previous).await?;
+        }
         if let Some(source) = &plan.restore_from {
-            host.stop().await?;
             host.restore(source).await?;
         }
-        host.flip(&plan.target)?;
-        host.restart_and_probe(&plan.target).await
+        host.flip(target, &plan.target)?;
+        host.restart_and_probe(target, &plan.target).await
     }
     .await;
     let Err(err) = candidate else {
@@ -190,12 +269,14 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultR
     // Switching back to the previous Hub intentionally keeps any applied broker config in place:
     // the newer broker config is a superset that the previous Hub accepts.
     let recovery: Result<()> = async {
+        if previous != target || plan.restore_from.is_some() {
+            host.stop(target).await?;
+        }
         if plan.restore_from.is_some() {
-            host.stop().await?;
             host.undo_restore().await?;
         }
-        host.flip(&plan.previous)?;
-        host.restart_and_probe(&plan.previous).await
+        host.flip(previous, &plan.previous)?;
+        host.restart_and_probe(previous, &plan.previous).await
     }
     .await;
     let snapshot = Some(plan.snapshot.clone());
@@ -222,21 +303,31 @@ struct System<'a> {
 }
 
 impl Host for System<'_> {
+    async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()> {
+        self.gateway_pid = Some(
+            service_pid(layout)
+                .await
+                .filter(|&pid| runs_binary(pid, &install::binary(layout, commit)))
+                .context("the previous unit is not running the selected Gateway binary")?,
+        );
+        Ok(())
+    }
+
     async fn apply_broker_config(&mut self, commit: &str) -> Result<()> {
         let pid = self
             .gateway_pid
             .context("running Gateway process ID is unavailable")?;
-        let new_binary = install::binary(&self.plan.root, commit);
+        let new_binary = install::binary(self.plan.target_layout(), commit);
         broker_config::apply_on_host(&new_binary, pid, &self.plan.database).await?;
         Ok(())
     }
 
-    fn flip(&mut self, commit: &str) -> Result<()> {
-        install::flip(&self.plan.root, commit)
+    fn flip(&mut self, layout: &Layout, commit: &str) -> Result<()> {
+        install::flip(&layout.root, commit)
     }
 
-    async fn stop(&mut self) -> Result<()> {
-        systemctl(&["stop", SERVICE]).await?;
+    async fn stop(&mut self, layout: &Layout) -> Result<()> {
+        systemctl(&["stop", &layout.service]).await?;
         Ok(())
     }
 
@@ -248,10 +339,10 @@ impl Host for System<'_> {
         backup::undo_restore(&self.plan.database, self.plan.operation).await
     }
 
-    async fn restart_and_probe(&mut self, commit: &str) -> Result<()> {
-        let _ = systemctl(&["reset-failed", SERVICE]).await;
-        systemctl(&["restart", SERVICE]).await?;
-        timeout(HEALTH_DEADLINE, self.probe(commit))
+    async fn restart_and_probe(&mut self, layout: &Layout, commit: &str) -> Result<()> {
+        let _ = systemctl(&["reset-failed", &layout.service]).await;
+        systemctl(&["restart", &layout.service]).await?;
+        timeout(HEALTH_DEADLINE, self.probe(layout, commit))
             .await
             .with_context(|| format!("Gateway did not serve /health at commit {commit}"))?;
         Ok(())
@@ -259,17 +350,17 @@ impl Host for System<'_> {
 }
 
 impl System<'_> {
-    async fn probe(&self, commit: &str) {
+    async fn probe(&self, layout: &Layout, commit: &str) {
         let mut ticks = interval(Duration::from_secs(1));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut healthy = None;
         loop {
             ticks.tick().await;
-            let Some(pid) = service_pid().await else {
+            let Some(pid) = service_pid(layout).await else {
                 healthy = None;
                 continue;
             };
-            if !runs_binary(pid, &install::binary(&self.plan.root, commit)) {
+            if !runs_binary(pid, &install::binary(layout, commit)) {
                 healthy = None;
                 continue;
             }
@@ -303,8 +394,8 @@ impl System<'_> {
     }
 }
 
-async fn service_pid() -> Option<u32> {
-    let output = systemctl(&["show", "--property=MainPID", "--value", SERVICE])
+async fn service_pid(layout: &Layout) -> Option<u32> {
+    let output = systemctl(&["show", "--property=MainPID", "--value", &layout.service])
         .await
         .ok()?;
     std::str::from_utf8(&output)
@@ -358,15 +449,24 @@ async fn command_output(mut command: Command, budget: Duration) -> Result<Output
     Ok(output)
 }
 
-async fn worker(path: &Path) -> Result<()> {
+fn read_plan(path: &Path, layouts: &[Layout; 2]) -> Result<Plan> {
     let plan: Plan = install::read_json(path)?.context("missing Gateway swap plan")?;
-    plan.validate()?;
-    let _lock = plan.lock()?;
-    if plan.result_path().is_file() {
-        return Ok(());
+    plan.validate_in(layouts)?;
+    ensure!(
+        path == plan_path(&plan.root, plan.operation),
+        "misplaced Gateway swap plan"
+    );
+    Ok(plan)
+}
+
+async fn worker(path: &Path) -> Result<()> {
+    let plan = read_plan(path, &LAYOUTS)?;
+    for layout in LAYOUTS.iter().filter(|l| l.root != plan.root) {
+        ensure!(
+            !journal(&layout.root, plan.operation).try_exists()?,
+            "conflicting Gateway release journals"
+        );
     }
-    let started = plan.started_path();
-    let interrupted = install::read_json::<bool>(&started)?.is_some();
     let mut host = System {
         plan: &plan,
         http: orbit_http::hardened_client(Duration::from_secs(2), Duration::from_secs(2))
@@ -374,20 +474,37 @@ async fn worker(path: &Path) -> Result<()> {
             .build()?,
         gateway_pid: None,
     };
+    run_worker(&plan, &mut host).await
+}
+
+async fn run_worker(plan: &Plan, host: &mut impl Host) -> Result<()> {
+    let _lock = plan.lock()?;
+    if plan.result_path().is_file() {
+        return Ok(());
+    }
+    let started = plan.started_path();
+    let interrupted = match install::read_json::<bool>(&started)? {
+        None => false,
+        Some(true) => true,
+        Some(false) => anyhow::bail!("invalid Gateway swap marker"),
+    };
     if !interrupted {
-        let current = install::current(&plan.root)?;
+        let previous = plan.previous_layout();
+        let current = install::current(previous)?;
         ensure!(
             current.commit == plan.previous,
             "the Gateway current link changed before the swap"
         );
-        let pid = service_pid()
-            .await
-            .filter(|&pid| runs_binary(pid, &install::binary(&plan.root, &plan.previous)))
-            .context("orbit-gateway.service is not running the selected Gateway binary")?;
-        host.gateway_pid = Some(pid);
+        let target =
+            install::read_version(plan.target_layout(), install::release_id(&plan.target))?;
+        ensure!(
+            target.commit == plan.target,
+            "the target Gateway release changed before the swap"
+        );
+        host.check_running(previous, &plan.previous).await?;
         install::write_json(&started, &true)?;
     }
-    let result = switch(&plan, &mut host, interrupted).await;
+    let result = switch(plan, host, interrupted).await;
     install::write_json(&plan.result_path(), &result)?;
     if plan.restore_from.is_some() && result.outcome != Outcome::Failed {
         backup::forget_original(&plan.database, plan.operation)?;
@@ -404,7 +521,10 @@ pub(crate) fn main(path: &Path) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("orbit-gateway release swap: {err:#}");
+            eprintln!(
+                "orbit-gateway release swap: {}",
+                orbit_redact::redact_credentials(&format!("{err:#}"))
+            );
             ExitCode::FAILURE
         }
     }
@@ -420,6 +540,8 @@ mod tests {
         Plan {
             operation,
             root: root.into(),
+            previous_layout: None,
+            target_layout: None,
             previous: "a".repeat(40),
             target: "b".repeat(40),
             snapshot: root.join("snapshot"),
@@ -516,14 +638,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn invalid_layouts_are_rejected_before_locking_or_calling_systemd() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut plan = plan(dir.path());
+        let path = plan_path(dir.path(), plan.operation);
+        plan.root = LAYOUTS[0].root.clone();
+        plan.previous_layout = Some(LAYOUTS[0].clone());
+        plan.target_layout = Some(LAYOUTS[1].clone());
+        plan.validate().unwrap();
+        let valid = serde_json::to_value(&plan).unwrap();
+        for (field, value) in [
+            ("previous_layout", serde_json::Value::Null),
+            (
+                "target_layout",
+                serde_json::json!({"service":"orbit-hub.service"}),
+            ),
+            ("root", serde_json::json!("/opt/orbit-hub")),
+            ("binary", serde_json::json!("../bin/orbit-hub")),
+            ("service", serde_json::json!("orbit-gateway.service")),
+            ("root_dir", serde_json::json!("/opt/orbit-gateway")),
+        ] {
+            let mut json = valid.clone();
+            if matches!(field, "binary" | "service" | "root_dir") {
+                json["target_layout"][field] = value;
+            } else {
+                json[field] = value;
+            }
+            install::write_json(&path, &json).unwrap();
+            FORBID_SYSTEMD.scope((), worker(&path)).await.unwrap_err();
+            if let Ok(invalid) = serde_json::from_value::<Plan>(json) {
+                invalid.validate().unwrap_err();
+                FORBID_SYSTEMD
+                    .scope((), dispatch(&invalid))
+                    .await
+                    .unwrap_err();
+            }
+            assert!(!path.with_file_name("swap.lock").exists());
+        }
+        plan.previous_layout = None;
+        plan.validate().unwrap_err();
+        // Even a valid plan at the wrong journal path must be refused.
+        install::write_json(&path, &valid).unwrap();
+        FORBID_SYSTEMD.scope((), worker(&path)).await.unwrap_err();
+        assert!(!path.with_file_name("swap.lock").exists());
+    }
+
     #[derive(Default)]
     struct Fake {
         events: Vec<String>,
+        units: Vec<String>,
+        flip_links: bool,
+        database: Option<(PathBuf, Uuid)>,
         unhealthy: Vec<String>,
         broker_config_error: Option<String>,
     }
 
     impl Host for Fake {
+        async fn check_running(&mut self, layout: &Layout, commit: &str) -> Result<()> {
+            assert!(install::binary(layout, commit).is_file());
+            self.units.push(format!("show {}", layout.service));
+            Ok(())
+        }
+
         async fn apply_broker_config(&mut self, commit: &str) -> Result<()> {
             self.events.push(format!("broker_config:{commit}"));
             if let Some(err) = &self.broker_config_error {
@@ -533,33 +710,183 @@ mod tests {
             Ok(())
         }
 
-        fn flip(&mut self, commit: &str) -> Result<()> {
+        fn flip(&mut self, layout: &Layout, commit: &str) -> Result<()> {
+            if self.flip_links {
+                install::flip(&layout.root, commit)?;
+            }
             self.events.push(format!("flip:{commit}"));
             Ok(())
         }
 
-        async fn stop(&mut self) -> Result<()> {
+        async fn stop(&mut self, layout: &Layout) -> Result<()> {
+            self.units.push(format!("stop {}", layout.service));
             self.events.push("stop".into());
             Ok(())
         }
 
-        async fn restore(&mut self, _source: &Path) -> Result<()> {
+        async fn restore(&mut self, source: &Path) -> Result<()> {
+            if let Some((db, operation)) = &self.database {
+                backup::restore(db, source, *operation).await?;
+            }
             self.events.push("restore".into());
             Ok(())
         }
 
         async fn undo_restore(&mut self) -> Result<()> {
+            if let Some((db, operation)) = &self.database {
+                backup::undo_restore(db, *operation).await?;
+            }
             self.events.push("undo".into());
             Ok(())
         }
 
-        async fn restart_and_probe(&mut self, commit: &str) -> Result<()> {
+        async fn restart_and_probe(&mut self, layout: &Layout, commit: &str) -> Result<()> {
+            self.units.push(format!("restart {}", layout.service));
             self.events.push(format!("probe:{commit}"));
             ensure!(
                 !self.unhealthy.iter().any(|bad| bad == commit),
                 "unhealthy Gateway"
             );
             Ok(())
+        }
+    }
+
+    fn bridge(layouts: &[Layout; 2], rollback: bool) -> Plan {
+        let [gateway, hub] = layouts;
+        let (previous, target) = if rollback {
+            (hub, gateway)
+        } else {
+            (gateway, hub)
+        };
+        let mut plan = plan(&previous.root);
+        plan.previous_layout = Some(previous.clone());
+        plan.target_layout = Some(target.clone());
+        plan.rollback = rollback;
+        if rollback {
+            std::mem::swap(&mut plan.previous, &mut plan.target);
+        }
+        for (layout, commit) in [(previous, &plan.previous), (target, &plan.target)] {
+            let source = layout.root.join("artifacts").join(commit);
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::write(
+                source.join(layout.binary.strip_prefix("bin/").unwrap()),
+                b"abc",
+            )
+            .unwrap();
+            std::fs::write(
+                source.join("sha256"),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            )
+            .unwrap();
+            let selected = install::select(layouts, commit).unwrap().unwrap();
+            assert_eq!(selected, layout);
+            assert!(install::stage_local(selected, commit).unwrap());
+            std::fs::remove_dir_all(source).unwrap();
+            assert_eq!(install::select(layouts, commit).unwrap(), Some(layout));
+        }
+        install::flip(&previous.root, &plan.previous).unwrap();
+        install::write_json(&plan_path(&plan.root, plan.operation), &plan).unwrap();
+        find_plan(layouts, plan.operation).unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn cross_layout_deploy_and_rollback_keep_the_launchers_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let layouts = install::layouts(dir.path());
+        for rollback in [false, true] {
+            let plan = bridge(&layouts, rollback);
+            let previous = plan.previous_layout();
+            let target = plan.target_layout();
+            let path = plan_path(&previous.root, plan.operation);
+            for recovery in [false, true] {
+                let cmd = plan.command(recovery);
+                let args: Vec<_> = cmd.as_std().get_args().collect();
+                assert_eq!(args[0].to_str().unwrap().ends_with("-recover"), recovery);
+                assert_eq!(
+                    args[args.len() - 3],
+                    install::binary(previous, &plan.previous)
+                );
+                assert_eq!(args.last().unwrap(), &path.as_os_str());
+            }
+            let mut host = Fake {
+                flip_links: true,
+                ..Fake::default()
+            };
+            run_worker(&plan, &mut host).await.unwrap();
+            assert_eq!(
+                host.units,
+                [
+                    format!("show {}", previous.service),
+                    format!("stop {}", previous.service),
+                    format!("restart {}", target.service),
+                ]
+            );
+            assert_eq!(install::current(target).unwrap().commit, plan.target);
+            assert_eq!(install::current(previous).unwrap().commit, plan.previous);
+            assert!(path.with_file_name("swap.lock").is_file());
+            assert!(!journal(&target.root, plan.operation).exists());
+            let resumed = find_plan(&layouts, plan.operation).unwrap().unwrap();
+            let result = continue_swap(&resumed, async |_| panic!("already settled"))
+                .await
+                .unwrap();
+            assert_eq!(result.outcome, Outcome::Verified);
+            std::fs::create_dir_all(journal(&target.root, plan.operation)).unwrap();
+            assert!(find_plan(&layouts, plan.operation).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_or_interrupted_cross_layout_restore_recovers_the_original_sqlite_file() {
+        use std::os::unix::fs::MetadataExt as _;
+        for interrupted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let layouts = install::layouts(dir.path());
+            let mut plan = bridge(&layouts, true);
+            let source = dir.path().join("backup");
+            std::fs::create_dir(&source).unwrap();
+            let app = crate::app::tool(plan.database.to_str().unwrap(), None);
+            app.scope(async || {
+                crate::app::migrate().await.unwrap();
+                backup::vacuum(&source.join("gateway.db")).await.unwrap();
+                laravel::db::default_connection().unwrap().close().await;
+            })
+            .await;
+            drop(app);
+            let inode = || std::fs::metadata(&plan.database).unwrap().ino();
+            let original = inode();
+            plan.restore_from = Some(source.clone());
+            install::write_json(&plan_path(&plan.root, plan.operation), &plan).unwrap();
+            if interrupted {
+                install::write_json(&plan.started_path(), &true).unwrap();
+                backup::restore(&plan.database, &source, plan.operation)
+                    .await
+                    .unwrap();
+                assert_ne!(inode(), original);
+                install::flip(&plan.target_layout().root, &plan.target).unwrap();
+            }
+            let mut host = Fake {
+                unhealthy: vec![plan.target.clone()],
+                flip_links: true,
+                database: Some((plan.database.clone(), plan.operation)),
+                ..Fake::default()
+            };
+            let resumed = find_plan(&layouts, plan.operation).unwrap().unwrap();
+            let result = continue_swap(&resumed, async |plan| run_worker(plan, &mut host).await)
+                .await
+                .unwrap();
+            assert_eq!(result.outcome, Outcome::SwitchedBack);
+            assert_eq!(host.events.contains(&"restore".to_string()), !interrupted);
+            assert!(host.events.contains(&"undo".to_string()));
+            assert!(host.units.ends_with(&[
+                "stop orbit-gateway.service".into(),
+                "restart orbit-hub.service".into()
+            ]));
+            assert_eq!(inode(), original);
+            assert!(!journal(&plan.target_layout().root, plan.operation).exists());
+            let replay = continue_swap(&resumed, async |_| panic!("recovery already completed"))
+                .await
+                .unwrap();
+            assert_eq!(replay.outcome, Outcome::SwitchedBack);
         }
     }
 
@@ -586,7 +913,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let plan = plan(root.path());
         let mut host = Fake {
-            broker_config_error: Some("nats-server -t failed".into()),
+            broker_config_error: Some("nats-server -t failed Bearer synthetic-bridge-value".into()),
             ..Fake::default()
         };
         let outcome = switch(&plan, &mut host, false).await;
@@ -602,6 +929,7 @@ mod tests {
                 .unwrap()
                 .contains("nats-server -t failed")
         );
+        assert!(!outcome.message.unwrap().contains("synthetic-bridge-value"));
         assert_eq!(host.events, [format!("broker_config:{}", plan.target)]);
     }
 
