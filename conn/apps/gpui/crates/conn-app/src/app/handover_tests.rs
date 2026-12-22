@@ -592,6 +592,13 @@ fn a_cancelled_handover_guest_quits_detached_and_keeps_the_channel(cx: &mut Test
         "the outgoing app deletes the channel once the guest is gone"
     );
     assert!(handover::waiting(), "it never took over");
+    // Its quit only detaches: it never closes a preview record (the outgoing app's tabs live on)
+    // and never shuts the host or the panel service down.
+    let mode = cx.read(|cx| app.read(cx).host_quit_mode);
+    assert_eq!(
+        cx.update(|cx| app.update(cx, |app, _| app.leave_preview_tabs_on_quit(mode))),
+        crate::app::PreviewQuit::Detached
+    );
 }
 
 #[gpui_kit::test]
@@ -634,4 +641,64 @@ fn a_handover_quit_keeps_shutdown_unless_the_guest_won(cx: &mut TestAppContext) 
         quit(cx, Some(dir)),
         crate::runtime_warmup::HostQuitMode::Detach
     );
+}
+
+/// The final admission gate at GO: new agent calls are refused, and the drain waits for an
+/// admitted call until it replied; past its deadline it gives up, and calling the handover off
+/// admits calls again.
+#[gpui_kit::test]
+fn the_final_agent_gate_drains_admitted_calls_and_gives_up_past_its_deadline(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let _state = TestHandover::outgoing();
+    let (_window, app) = mount(cx, None);
+    conn_panel_browser::agent_calls::reset_for_test();
+    let drain = |cx: &mut TestAppContext| {
+        let done: Rc<Cell<Option<bool>>> = Rc::default();
+        let result = done.clone();
+        let executor = cx.executor();
+        cx.foreground_executor()
+            .spawn(async move {
+                result.set(Some(
+                    super::handover_flow::drain_agent_calls(&executor).await,
+                ));
+            })
+            .detach();
+        done
+    };
+
+    // A call that ran but still sends its reply is waited for.
+    let replying = handover::try_admit_agent_call().expect("admitted");
+    let drained = drain(cx);
+    cx.run_until_parked();
+    assert!(conn_panel_browser::agent_calls::draining());
+    assert!(
+        handover::try_admit_agent_call().is_none(),
+        "new calls are refused"
+    );
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(drained.get(), None, "still waiting for the reply");
+    drop(replying);
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    assert_eq!(drained.get(), Some(true));
+
+    // A call still busy past the deadline calls the handover off.
+    conn_panel_browser::agent_calls::reopen();
+    let busy = handover::try_admit_agent_call().expect("admitted");
+    let drained = drain(cx);
+    cx.executor()
+        .advance_clock(handover::AGENT_DRAIN_TIMEOUT + Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(drained.get(), Some(false));
+    cx.update(|cx| app.update(cx, |app, cx| app.fail_handover(cx)));
+    assert!(
+        !conn_panel_browser::agent_calls::draining(),
+        "calling it off admits calls again"
+    );
+    assert_eq!(ui_state(cx, &app).0, HandoverUiState::Failed);
+    drop(busy);
 }

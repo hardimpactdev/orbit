@@ -7,6 +7,14 @@
 //! gets a fresh registration: when the connection drops and returns, when the stream ends, or
 //! when [`DesktopTabHost::rehost`] asks for it, the host disconnects the executor and
 //! registers again. A reply that belongs to a retired registration is never forwarded.
+//!
+//! The executor admits each request ([`DesktopTabExecutor::admit`]): its [`CallTicket`] lives
+//! through the request's whole lifecycle — the run, any published choice and the server's reply —
+//! so an app that drains its calls before an update handover never detaches a call that ran but
+//! did not answer yet. [`DesktopTabHost::detach`] stops hosting without suppressing replies still
+//! on their way. A registration the server refuses as a `conflict` (another host's reservation of
+//! the same tab that has not lapsed yet) is retried quickly for a while, then at the normal pace,
+//! always for the same tab: the host never opens a record of its own.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -31,6 +39,11 @@ pub const UNAVAILABLE_MESSAGE: &str = "Desktop tab is unavailable.";
 
 /// How long the host waits before it registers again after a failure (T3's 1 second).
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+/// How long the host waits before it registers again after a `conflict`, at first.
+const CONFLICT_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// How long a run of `conflict` refusals is retried at [`CONFLICT_RETRY_DELAY`] before the host
+/// falls back to [`RETRY_DELAY`].
+const CONFLICT_FAST_WINDOW: Duration = Duration::from_secs(3);
 
 /// The boxed future of one preview RPC.
 pub type ApiFuture<T> = Pin<Box<dyn Future<Output = Result<T, ClientError>> + Send + 'static>>;
@@ -66,8 +79,35 @@ pub trait DesktopRequests: Send {
     ) -> Pin<Box<dyn Future<Output = Option<PreviewAutomationStreamEvent>> + Send + '_>>;
 }
 
+/// Counts one agent request in the app until it is dropped: after the server heard its reply (or
+/// the reply was given up).
+pub type CallTicket = Box<dyn Send + 'static>;
+
+/// Whether a request may run now ([`DesktopTabExecutor::admit`]).
+#[derive(Default)]
+pub struct Admission {
+    /// Held until the request's reply was sent, refused or not.
+    pub ticket: Option<CallTicket>,
+    /// Why the request is refused without running; `None` runs it.
+    pub refusal: Option<String>,
+}
+
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admission")
+            .field("ticket", &self.ticket.is_some())
+            .field("refusal", &self.refusal)
+            .finish()
+    }
+}
+
 /// What the host needs from the tab's page (T3's `previewBridge`).
 pub trait DesktopTabExecutor: Send + Sync + 'static {
+    /// Admits one request as it arrives, before it runs. The default admits every request and
+    /// counts none.
+    fn admit(&self) -> Admission {
+        Admission::default()
+    }
     /// Drops what the executor holds for the previous registration (`disconnectTabHost`).
     fn disconnect(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
     /// Readies the page for the registration (`connectTabHost`).
@@ -107,12 +147,19 @@ pub trait HostedTabState: Send + Sync + 'static {
 pub struct HostOptions {
     /// Wait before registering again after a failure.
     pub retry_delay: Duration,
+    /// Wait before registering again after a `conflict`, during [`Self::conflict_fast_window`].
+    pub conflict_retry_delay: Duration,
+    /// How long a run of `conflict` refusals retries at [`Self::conflict_retry_delay`]; later
+    /// ones wait [`Self::retry_delay`]. Either way the same tab is registered again.
+    pub conflict_fast_window: Duration,
 }
 
 impl Default for HostOptions {
     fn default() -> Self {
         Self {
             retry_delay: RETRY_DELAY,
+            conflict_retry_delay: CONFLICT_RETRY_DELAY,
+            conflict_fast_window: CONFLICT_FAST_WINDOW,
         }
     }
 }
@@ -121,6 +168,8 @@ impl Default for HostOptions {
 #[derive(Debug)]
 pub struct DesktopTabHost {
     closed: Arc<AtomicBool>,
+    /// Set by [`Self::detach`]: replies already on their way still go out.
+    detached: Arc<AtomicBool>,
     closed_tx: watch::Sender<bool>,
     rehost_tx: watch::Sender<u64>,
     task: Option<JoinHandle<()>>,
@@ -140,6 +189,7 @@ impl DesktopTabHost {
         options: HostOptions,
     ) -> Self {
         let closed = Arc::new(AtomicBool::new(false));
+        let detached = Arc::new(AtomicBool::new(false));
         let (closed_tx, closed_rx) = watch::channel(false);
         let (rehost_tx, rehost_rx) = watch::channel(0_u64);
         let ctx = Ctx {
@@ -149,15 +199,18 @@ impl DesktopTabHost {
             target,
             options,
             closed: closed.clone(),
+            detached: detached.clone(),
             closed_rx,
             connected,
             rehost_rx,
             generation: Arc::new(AtomicU64::new(0)),
             failures: FailureLog::default(),
+            conflict_since: None,
         };
         let task = runtime.spawn(run(ctx));
         Self {
             closed,
+            detached,
             closed_tx,
             rehost_tx,
             task: Some(task),
@@ -168,6 +221,18 @@ impl DesktopTabHost {
     /// connected directly to the old registration lose access.
     pub fn rehost(&self) {
         self.rehost_tx.send_modify(|count| *count += 1);
+    }
+
+    /// Stops hosting for an update handover: the registration's stream is dropped and the page
+    /// released, as on drop, but a reply already on its way is still sent. Resolves once the
+    /// host's task has ended.
+    pub async fn detach(mut self) {
+        self.detached.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::Release);
+        let _ = self.closed_tx.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
     }
 }
 
@@ -195,11 +260,14 @@ struct Ctx {
     target: HostedTarget,
     options: HostOptions,
     closed: Arc<AtomicBool>,
+    detached: Arc<AtomicBool>,
     closed_rx: watch::Receiver<bool>,
     connected: watch::Receiver<bool>,
     rehost_rx: watch::Receiver<u64>,
     generation: Arc<AtomicU64>,
     failures: FailureLog,
+    /// When the current run of `conflict` refusals started.
+    conflict_since: Option<tokio::time::Instant>,
 }
 
 /// Logs registration failures once per reason, not once per retry.
@@ -244,6 +312,8 @@ enum Attempt {
     Rehost,
     /// Failed, or the stream ended while the connection stayed up: start over after a delay.
     Retry,
+    /// The server refused the registration as a `conflict`: register the same tab again soon.
+    Conflict,
     /// The tab has nothing to register: wait for a change.
     Idle,
 }
@@ -251,6 +321,22 @@ enum Attempt {
 impl Ctx {
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// The wait before the next registration: short while a run of `conflict` refusals is young.
+    fn retry_delay(&mut self, conflict: bool) -> Duration {
+        if !conflict {
+            self.conflict_since = None;
+            return self.options.retry_delay;
+        }
+        let since = *self
+            .conflict_since
+            .get_or_insert_with(tokio::time::Instant::now);
+        if since.elapsed() < self.options.conflict_fast_window {
+            self.options.conflict_retry_delay
+        } else {
+            self.options.retry_delay
+        }
     }
 
     fn connected_now(&self) -> bool {
@@ -301,11 +387,11 @@ async fn run(mut ctx: Ctx) {
         match attempt(&mut ctx, version).await {
             Attempt::Closed => break,
             Attempt::Rehost => {}
-            Attempt::Retry => {
+            attempt @ (Attempt::Retry | Attempt::Conflict) => {
                 if !ctx.live(version) {
                     continue;
                 }
-                let delay = ctx.options.retry_delay;
+                let delay = ctx.retry_delay(matches!(attempt, Attempt::Conflict));
                 tokio::select! {
                     () = tokio::time::sleep(delay) => {}
                     interrupt = ctx.interrupted() => {
@@ -354,6 +440,7 @@ async fn attempt(ctx: &mut Ctx, version: u64) -> Attempt {
     }
     let DesktopTabConnection { connection_id } = match registration {
         Ok(connection) => {
+            ctx.conflict_since = None;
             if ctx.failures.succeeded() {
                 tracing::info!(
                     thread = %ctx.target.thread_id,
@@ -364,6 +451,7 @@ async fn attempt(ctx: &mut Ctx, version: u64) -> Attempt {
             connection
         }
         Err(error) => {
+            let conflict = super::is_desktop_relay_error_reason(&error, "conflict");
             let reason = failure_reason(&error);
             if ctx.failures.failed(reason.clone()) {
                 // `binding` also means the server's relay had no room for the tab.
@@ -374,7 +462,11 @@ async fn attempt(ctx: &mut Ctx, version: u64) -> Attempt {
                     "desktop tab registration failed; retrying"
                 );
             }
-            return Attempt::Retry;
+            return if conflict {
+                Attempt::Conflict
+            } else {
+                Attempt::Retry
+            };
         }
     };
     // Even if a disconnect overtook registration, subscribe and drop the stream so the server
@@ -446,6 +538,10 @@ fn retire(ctx: &Ctx) -> Attempt {
 }
 
 fn unavailable(connection_id: &str, request_id: &str) -> PreviewAutomationResponse {
+    refused(connection_id, request_id, UNAVAILABLE_MESSAGE)
+}
+
+fn refused(connection_id: &str, request_id: &str, message: &str) -> PreviewAutomationResponse {
     PreviewAutomationResponse {
         client_id: "desktop".to_owned(),
         connection_id: connection_id.to_owned(),
@@ -454,20 +550,23 @@ fn unavailable(connection_id: &str, request_id: &str) -> PreviewAutomationRespon
         result: None,
         error: Some(PreviewAutomationResponseError {
             tag: "PreviewAutomationExecutionError".to_owned(),
-            message: UNAVAILABLE_MESSAGE.to_owned(),
+            message: message.to_owned(),
             detail: None,
         }),
     }
 }
 
 /// Runs one request without blocking the stream, and answers it if its registration is still
-/// the live one.
+/// the live one, or the host was detached while it ran. Its admission ticket lives until the
+/// answer was sent.
 fn deliver(ctx: &Ctx, version: u64, connection_id: &str, request: PreviewAutomationRequest) {
+    let Admission { ticket, refusal } = ctx.executor.admit();
     let api = ctx.api.clone();
     let executor = ctx.executor.clone();
     let state = ctx.state.clone();
     let generation = ctx.generation.clone();
     let closed = ctx.closed.clone();
+    let detached = ctx.detached.clone();
     let connected = ctx.connected.clone();
     let thread_id = ctx.target.thread_id.clone();
     let connection_id = connection_id.to_owned();
@@ -476,8 +575,20 @@ fn deliver(ctx: &Ctx, version: u64, connection_id: &str, request: PreviewAutomat
             && *connected.borrow()
             && generation.load(Ordering::Acquire) == version
     };
+    // A detach for an update handover never takes a reply already on its way.
+    let answerable = {
+        let live = live.clone();
+        move || live() || detached.load(Ordering::Acquire)
+    };
     tokio::spawn(async move {
+        let _ticket = ticket;
         if !live() {
+            return;
+        }
+        if let Some(message) = refusal {
+            let _ = api
+                .respond(refused(&connection_id, &request.request_id, &message))
+                .await;
             return;
         }
         let mut response = match executor
@@ -487,7 +598,7 @@ fn deliver(ctx: &Ctx, version: u64, connection_id: &str, request: PreviewAutomat
             Ok(response) => response,
             Err(_) => unavailable(&connection_id, &request.request_id),
         };
-        if !live() {
+        if !answerable() {
             return;
         }
         if response.ok
@@ -501,7 +612,7 @@ fn deliver(ctx: &Ctx, version: u64, connection_id: &str, request: PreviewAutomat
                 response = unavailable(&connection_id, &request.request_id);
             }
         }
-        if !live() {
+        if !answerable() {
             return;
         }
         let _ = api.respond(response).await;

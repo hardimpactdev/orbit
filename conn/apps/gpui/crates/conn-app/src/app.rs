@@ -90,6 +90,8 @@ mod thread_panels;
 mod threads;
 
 pub(crate) use self::handover_flow::{DeferredControl, HandoverUiState};
+#[cfg(test)]
+pub(crate) use self::preview::PreviewQuit;
 pub(crate) use self::sidebar_more::PressMode;
 
 actions!(
@@ -367,6 +369,9 @@ pub(crate) struct ConnApp {
     /// How quitting leaves the browser host: shut down on an explicit quit (the default), left
     /// running for the next Commander on an update restart or a completed handover.
     host_quit_mode: crate::runtime_warmup::HostQuitMode,
+    /// The outgoing app of an update handover detached its preview tabs (from GO until it quits,
+    /// or until the handover is called off): no sync hosts them again meanwhile.
+    preview_detached_for_handover: bool,
     /// Saved `selected_thread_id` waiting to be restored once the live shell synchronizes.
     pending_restore_thread_id: Option<String>,
     /// Saved right-panel open/tab state waiting to be applied if `thread-panels.json` has no entry
@@ -1187,6 +1192,7 @@ impl ConnApp {
             last_deactivated_at: None,
             session_saves,
             host_quit_mode: crate::runtime_warmup::HostQuitMode::Shutdown,
+            preview_detached_for_handover: false,
             pending_restore_thread_id,
             pending_restore_right_panel,
             user_selected_thread: false,
@@ -1311,7 +1317,8 @@ impl ConnApp {
         });
         cx.on_app_quit(|app, cx| {
             app.cancel_handover_on_quit();
-            app.preview_host.close_all();
+            let mode = app.host_quit_mode;
+            app.leave_preview_tabs_on_quit(mode);
             crate::panels::annotator_surfaces::shutdown();
             // After the pages. An explicit quit cancels a start under way (its child reaped) and
             // asks a running host to exit, so no host outlives Commander; an update restart or a

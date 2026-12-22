@@ -6,10 +6,13 @@
 //! The new copy opens a concealed window at the same frame and loads as a quiet guest: no
 //! control socket, outbox, agent panel requests, preview hosting, state writes, and no
 //! Chromium of its own. It connects read-only to the outgoing app's CEF host and observes the
-//! visible pages, so they paint live; READY waits for a rendered observer frame (or falls back
-//! to the handed-over PNG). The outgoing app verifies the new copy's pid and start time, writes
-//! its last state, refreshes `offer.json`, starts queueing keystrokes, freezes and seals its
-//! pages' input and sends GO with the live delta and the final pages. The new copy applies it,
+//! visible pages, so they paint live; READY waits for a rendered observer frame (or, when the
+//! host or its CEF version does not match, goes without one: this copy then starts its own
+//! browser once the old process exits). The outgoing app verifies the new copy's pid and start
+//! time, writes its last state, refreshes `offer.json`, starts queueing keystrokes, freezes and
+//! seals its pages' input, drains its agent calls (refusing new ones, waiting for each admitted
+//! one's reply), detaches its preview tabs without closing a record, and sends GO with the live
+//! delta, the final pages and each preview tab's exact record. The new copy applies it,
 //! shows its window in front, promotes the pages under the commit lock and says DONE; the
 //! outgoing app stops queueing and says it is quiesced; the new copy closes the shared input
 //! queue, replays it, and wins `outcome.json` (see [`cutover`]). Only once the old process has
@@ -46,21 +49,20 @@ pub(crate) use trace::note;
 pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the new copy waits for its restored thread before it says READY anyway.
 pub(crate) const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long GO waits for the mask PNG still being written once READY came; past it GO says the
-/// mask is not current and the new copy shows its own page loading.
-pub(crate) const MASK_WRITE_WAIT: Duration = Duration::from_millis(250);
+/// How long the outgoing app waits, once sealed, for its admitted agent calls to reply before GO;
+/// past it the handover is called off and calls are admitted again.
+pub(crate) const AGENT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the outgoing app waits for DONE after GO (the new copy only applies the delta).
 pub(crate) const DONE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the new copy waits to become the active app before it commits.
 pub(crate) const ACTIVATION_WAIT: Duration = Duration::from_millis(300);
 /// How long a cancelled new copy gets to quit on its own before it is ended.
 pub(crate) const CANCEL_GRACE: Duration = Duration::from_millis(500);
-/// How long a web panel's placeholder may stay after Chromium is released.
-pub(crate) const MASK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long promoted pages wait for a surface to claim them once the exclusive start ran;
+/// pages none claimed (a tab closed meanwhile) are released then.
+pub(crate) const VIEW_CLAIM_TIMEOUT: Duration = Duration::from_secs(10);
 /// The message poll.
 pub(crate) const POLL: Duration = Duration::from_millis(15);
-/// The placeholder's poll for its live page.
-pub(crate) const MASK_POLL: Duration = Duration::from_millis(50);
 
 /// The outgoing app's process id.
 const FROM_FLAG: &str = "--handover-from";
@@ -80,8 +82,6 @@ pub(crate) const READY: &str = "ready.json";
 pub(crate) const GO: &str = "go.json";
 /// The new copy took over: [`Pid`].
 pub(crate) const DONE: &str = "done.json";
-/// The last frame of the Browser tab or web panel on screen, as a PNG.
-pub(crate) const MASK: &str = "right-panel-mask.png";
 /// Held by the outgoing app until it exits.
 pub(crate) const OUTGOING_LOCK: &str = "outgoing.lock";
 /// Held by the new copy from STARTED until it exits.
@@ -162,13 +162,14 @@ pub(crate) struct Go {
     pub(crate) sidebar_scroll_y: Option<f32>,
     pub(crate) composer_selection: Option<SavedSelection>,
     pub(crate) focused_surface: Option<FocusedSurface>,
-    /// The mask PNG is written whole and still shows the surface on screen (else the new copy
-    /// drops it).
-    pub(crate) mask_current: bool,
     /// The handover's nonce (the queue's replay ids name it).
     pub(crate) handover_nonce: u64,
     /// The final pages and focus, as sealed.
     pub(crate) pages: Vec<cutover::HandoverPageBinding>,
+    /// The preview tabs the outgoing app detached, each with its exact server record; an
+    /// outgoing app older than this field leaves it out.
+    #[serde(default)]
+    pub(crate) preview_tabs: Vec<conn_panel_browser::preview_host::HandoverPreviewTab>,
 }
 
 impl Go {
@@ -435,52 +436,6 @@ pub(crate) fn is_ready(elapsed: Duration, settled: bool, history_busy: bool) -> 
     elapsed >= LOAD_TIMEOUT || settled && !history_busy
 }
 
-/// Encodes premultiplied BGRA pixels (CEF's frame layout) as an RGBA PNG.
-pub(crate) fn encode_mask(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
-    use image::ImageEncoder as _;
-    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-    let expected = usize::try_from(width)
-        .ok()?
-        .checked_mul(usize::try_from(height).ok()?)?
-        .checked_mul(4)?;
-    if width == 0 || height == 0 || bgra.len() != expected {
-        return None;
-    }
-    let mut rgba = bgra.to_vec();
-    swap_red_blue(&mut rgba);
-    let mut png = Vec::new();
-    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::NoFilter)
-        .write_image(&rgba, width, height, image::ExtendedColorType::Rgba8)
-        .ok()?;
-    Some(png)
-}
-
-/// Decodes a mask PNG into `(width, height, BGRA pixels)`.
-pub(crate) fn decode_mask(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
-    let (width, height) = decoded.dimensions();
-    let mut bgra = decoded.into_raw();
-    swap_red_blue(&mut bgra);
-    Some((width, height, bgra))
-}
-
-/// A mask PNG as an image GPUI draws (GPUI keeps BGRA inside its RGBA buffer).
-pub(crate) fn mask_image(png: &[u8]) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
-    let (width, height, bgra) = decode_mask(png)?;
-    let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
-    Some(std::sync::Arc::new(gpui_kit::RenderImage::new(vec![
-        image::Frame::new(buffer),
-    ])))
-}
-
-fn swap_red_blue(pixels: &mut [u8]) {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-}
-
 /// Launches the bundle at `bundle` as a new instance without activating it, with `args`.
 pub(crate) fn launch(bundle: &Path, args: &[String]) -> io::Result<()> {
     if !cfg!(target_os = "macos") {
@@ -648,8 +603,11 @@ pub(crate) fn set_handed_over(handed_over: bool) {
     flags().handed_over.store(handed_over, Ordering::Release);
 }
 
+#[cfg(test)]
+pub(crate) use conn_panel_browser::agent_calls::AgentCallGuard;
 pub(crate) use conn_panel_browser::agent_calls::{
-    AgentCallGuard, in_flight as in_flight_agent_calls,
+    begin_drain as drain_agent_calls, in_flight as in_flight_agent_calls,
+    reopen as admit_agent_calls, try_admit as try_admit_agent_call,
 };
 
 /// Gives a test a fresh handover state on its thread, and clears it again when dropped.
@@ -1455,13 +1413,18 @@ mod tests {
                 end: 5,
             }),
             focused_surface: Some(FocusedSurface::Composer),
-            mask_current: true,
             handover_nonce: 7,
             pages: vec![cutover::HandoverPageBinding {
                 owner: cutover::PageOwner::BrowserTab { tab: 3 },
                 page: 11,
                 focused: true,
                 visible: true,
+            }],
+            preview_tabs: vec![conn_panel_browser::preview_host::HandoverPreviewTab {
+                owner: conn_state::PanelOwner::new("env", "thread-1"),
+                browser_tab_id: 3,
+                server_tab_id: "server-tab-9".to_owned(),
+                environment_id: "env".to_owned(),
             }],
         };
         let json = serde_json::to_string(&go).expect("serialize");
@@ -1472,6 +1435,11 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_str::<Go>("{}").expect("parse"),
+            Go::default()
+        );
+        // An outgoing app from before the mask was removed still sends `mask_current`.
+        assert_eq!(
+            serde_json::from_str::<Go>(r#"{"mask_current":true}"#).expect("parse"),
             Go::default()
         );
         // An older outgoing app sends no environment.
@@ -1562,20 +1530,6 @@ mod tests {
             assert!(!process_matches(other));
             terminate(other, true);
         }
-    }
-
-    #[test]
-    fn bgra_to_png_round_trip_keeps_red_and_blue_apart() {
-        // One red pixel and one blue pixel, as BGRA.
-        let bgra = [0, 0, 255, 255, 255, 0, 0, 255];
-        let png = encode_mask(2, 1, &bgra).expect("encode");
-        let rgba = image::load_from_memory(&png).expect("png").into_rgba8();
-        assert_eq!(rgba.get_pixel(0, 0).0, [255, 0, 0, 255], "red stays red");
-        assert_eq!(rgba.get_pixel(1, 0).0, [0, 0, 255, 255], "blue stays blue");
-        assert_eq!(decode_mask(&png), Some((2, 1, bgra.to_vec())));
-        assert!(mask_image(&png).is_some());
-        assert_eq!(encode_mask(2, 2, &bgra), None, "a short buffer is refused");
-        assert_eq!(encode_mask(0, 0, &[]), None);
     }
 
     #[test]

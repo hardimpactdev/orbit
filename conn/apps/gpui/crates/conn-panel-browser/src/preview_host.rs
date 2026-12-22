@@ -17,6 +17,14 @@
 //! of the page it runs on once that page is ready, and reaches the page only while that policy
 //! holds: each change to what a policy allows starts a generation, and a run sees only a page
 //! that came under its own (see [`BrowserHandle::set_policy`]).
+//!
+//! An update handover moves the tabs to the new copy without closing a record: the outgoing app
+//! drains its agent calls ([`crate::agent_calls`]), then [`PreviewHost::detach_all`] stops
+//! hosting and returns each tab's exact server tab ([`HandoverPreviewTab`]), which GO carries.
+//! The new copy expects those tabs ([`PreviewHost::expect_transferred`]) and registers each
+//! under exactly its server tab, retrying a `conflict` until the outgoing reservation lapses; it
+//! never adopts another orphan for it or opens a fresh record. A handover called off re-hosts the
+//! outgoing app's tabs under the same records.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -44,6 +52,7 @@ use conn_state::{BrowserTabId, PanelOwner};
 use conn_web::CdpHandle;
 use conn_web::host_runtime::HostPageControl as PageControl;
 use conn_web_proto::{CredentialField, CredentialSecret, CredentialTarget, FillCredentialOutcome};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -65,6 +74,19 @@ const PANEL_ON_ANOTHER_THREAD: &str = "This panel is showing another thread righ
 const PAGE_POLICY_CHANGED: &str = "This panel reloaded with a different bridge grant while the request ran, so the request stopped. Check the page with preview_status before you try again.";
 /// How long the host waits before it retries opening a tab's record.
 const OPEN_RETRY: Duration = Duration::from_secs(1);
+/// How long [`PreviewHost::detach_all`] waits for the tabs' hosts to let go.
+const DETACH_WAIT: Duration = Duration::from_secs(1);
+
+/// A hosted tab and its exact record, handed from the outgoing app to the new copy of an update
+/// handover (GO's `preview_tabs`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverPreviewTab {
+    pub owner: PanelOwner,
+    pub browser_tab_id: BrowserTabId,
+    /// The tab's record on its server, which the new copy registers again.
+    pub server_tab_id: String,
+    pub environment_id: String,
+}
 
 /// Marks the ids of web-panel tabs. Browser tab ids count up from zero, so they never reach it.
 const PANEL_TAB_BIT: BrowserTabId = 1 << 63;
@@ -642,6 +664,8 @@ struct HostedTab {
     state: Arc<TabState>,
     api: Arc<dyn PreviewApi>,
     task: JoinHandle<()>,
+    /// Asks the task to detach its host gracefully ([`PreviewHost::detach_all`]).
+    detach: Option<oneshot::Sender<()>>,
     /// Reports go out one at a time, in order: the server keeps the last it hears.
     reports: mpsc::UnboundedSender<PreviewReportStatusInput>,
     report_task: JoinHandle<()>,
@@ -660,6 +684,8 @@ pub struct PreviewHost {
     kept: HashMap<BrowserTabId, Arc<TabState>>,
     /// Server tabs this app hosts, so no two tabs adopt the same orphaned record.
     claimed: Arc<Mutex<HashSet<String>>>,
+    /// The exact records GO handed over, by tab, until each tab starts.
+    transferred: HashMap<BrowserTabId, HandoverPreviewTab>,
 }
 
 impl std::fmt::Debug for PreviewHost {
@@ -686,7 +712,62 @@ impl PreviewHost {
             tabs: HashMap::new(),
             kept: HashMap::new(),
             claimed: Arc::default(),
+            transferred: HashMap::new(),
         }
+    }
+
+    /// The new copy of a handover: each tab in `tabs` registers under exactly its record when it
+    /// starts, and no other tab adopts one of those records as an orphan.
+    pub fn expect_transferred(&mut self, tabs: &[HandoverPreviewTab]) {
+        let mut claimed = locked(&self.claimed);
+        for tab in tabs {
+            claimed.insert(tab.server_tab_id.clone());
+            self.transferred.insert(tab.browser_tab_id, tab.clone());
+        }
+    }
+
+    /// Stops hosting every tab for an update handover, without closing a record: each host drops
+    /// its registration and report feed, and this waits (bounded) for them to let go. Returns each
+    /// tab's exact record for GO. The tabs' states stay, so a later [`Self::sync`] (a handover
+    /// called off) hosts them under the same records. Does nothing once detached.
+    pub fn detach_all(&mut self) -> Vec<HandoverPreviewTab> {
+        let mut bindings = Vec::new();
+        let mut waits = Vec::new();
+        for (id, mut hosted) in self.tabs.drain() {
+            hosted.report_task.abort();
+            if let Some(detach) = hosted.detach.take() {
+                let _ = detach.send(());
+            }
+            if let Some(snapshot) = locked(&hosted.state.snapshot).as_ref() {
+                bindings.push(HandoverPreviewTab {
+                    owner: hosted.owner.clone(),
+                    browser_tab_id: id,
+                    server_tab_id: snapshot.tab_id.clone(),
+                    environment_id: hosted.environment.clone(),
+                });
+            }
+            self.kept.insert(id, hosted.state.clone());
+            waits.push(hosted.task);
+        }
+        // The panel-close feeds go too; a later sync links each environment again.
+        self.envs.clear();
+        bindings.sort_by_key(|tab| tab.browser_tab_id);
+        if waits.is_empty() {
+            return bindings;
+        }
+        let aborts: Vec<_> = waits.iter().map(JoinHandle::abort_handle).collect();
+        let wait = futures::future::join_all(waits);
+        let runtime = self.runtime.clone();
+        let _ = std::thread::scope(|scope| {
+            scope
+                .spawn(|| runtime.block_on(async { tokio::time::timeout(DETACH_WAIT, wait).await }))
+                .join()
+        });
+        // A host that did not let go in time is dropped.
+        for abort in aborts {
+            abort.abort();
+        }
+        bindings
     }
 
     pub fn handles(&self) -> Arc<Handles> {
@@ -770,6 +851,8 @@ impl PreviewHost {
         // Handles of tabs that are gone no longer matter.
         let live: HashSet<BrowserTabId> = tabs.iter().map(|tab| tab.id).collect();
         locked(&self.handles.0).retain(|id, _| live.contains(id));
+        self.kept.retain(|id, _| live.contains(id));
+        self.transferred.retain(|id, _| live.contains(id));
     }
 
     fn start(&mut self, tab: &DesiredTab) {
@@ -798,6 +881,15 @@ impl PreviewHost {
             thread_id: tab.owner.thread.clone(),
             tab_id: String::new(),
         };
+        // A tab GO handed over registers under exactly its record.
+        let transferred = self
+            .transferred
+            .remove(&tab.id)
+            .filter(|moved| {
+                moved.owner == tab.owner && moved.environment_id == tab.owner.environment
+            })
+            .map(|moved| moved.server_tab_id);
+        let (detach, detached) = oneshot::channel();
         let task = self.runtime.spawn(drive_tab(
             api.clone(),
             executor,
@@ -805,6 +897,8 @@ impl PreviewHost {
             target,
             connected,
             self.claimed.clone(),
+            transferred,
+            detached,
         ));
         let (reports, mut queued) = mpsc::unbounded_channel::<PreviewReportStatusInput>();
         let report_api = api.clone();
@@ -821,6 +915,7 @@ impl PreviewHost {
                 state,
                 api,
                 task,
+                detach: Some(detach),
                 reports,
                 report_task,
                 last_reported: None,
@@ -891,12 +986,17 @@ impl PreviewHost {
         }
     }
 
-    /// Closes every hosted tab's record, for the app's quit. Waits a moment for the server.
+    /// Closes every hosted tab's record, for the app's quit. Each host lets go of its
+    /// registration first; waits a moment for both.
     pub fn close_all(&mut self) {
         let mut closes = Vec::new();
-        for (_, hosted) in self.tabs.drain() {
-            hosted.task.abort();
+        let mut tasks = Vec::new();
+        for (_, mut hosted) in self.tabs.drain() {
             hosted.report_task.abort();
+            if let Some(detach) = hosted.detach.take() {
+                let _ = detach.send(());
+            }
+            tasks.push(hosted.task);
             if let Some(snapshot) = locked(&hosted.state.snapshot).clone() {
                 let api = hosted.api.clone();
                 closes.push(async move {
@@ -909,20 +1009,28 @@ impl PreviewHost {
                 });
             }
         }
-        if closes.is_empty() {
+        if closes.is_empty() && tasks.is_empty() {
             return;
         }
-        let wait = futures::future::join_all(closes);
+        let aborts: Vec<_> = tasks.iter().map(JoinHandle::abort_handle).collect();
+        let closed = futures::future::join_all(closes);
+        let let_go = futures::future::join_all(tasks);
         let runtime = self.runtime.clone();
         let _ = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     runtime.block_on(async {
-                        tokio::time::timeout(Duration::from_millis(750), wait).await
+                        futures::join!(
+                            tokio::time::timeout(Duration::from_millis(750), closed),
+                            tokio::time::timeout(DETACH_WAIT, let_go),
+                        )
                     })
                 })
                 .join()
         });
+        for abort in aborts {
+            abort.abort();
+        }
     }
 
     /// The browser tab whose record on `environment`'s server is `record`, for an agent's
@@ -1021,7 +1129,12 @@ fn nav_status(facts: &PageFacts) -> Option<(&'static str, PreviewNavStatus)> {
     })
 }
 
-/// Opens the tab's record once (`preview.open`), then hosts the tab until the task is aborted.
+/// Finds the tab's record (`preview.open` once, an orphan, or the exact one a handover moved),
+/// then hosts the tab until the task is aborted, or detached through `detach`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the tab's parts, moved onto its task"
+)]
 async fn drive_tab(
     api: Arc<dyn PreviewApi>,
     executor: Arc<HostExecutor>,
@@ -1029,15 +1142,69 @@ async fn drive_tab(
     mut target: conn_client::preview::HostedTarget,
     mut connected: watch::Receiver<bool>,
     claimed: Arc<Mutex<HashSet<String>>>,
+    transferred: Option<String>,
+    mut detach: oneshot::Receiver<()>,
 ) {
+    let found = tokio::select! {
+        biased;
+        _ = &mut detach => None,
+        found = find_record(&api, &executor, &state, &mut target, &mut connected, &claimed, transferred) => found,
+    };
+    if found.is_none() {
+        return;
+    }
+    if let Some(handle) = executor.handles.get(executor.tab) {
+        handle.set_record(&target.tab_id);
+    }
+    let host = DesktopTabHost::start(
+        &tokio::runtime::Handle::current(),
+        api,
+        executor,
+        state,
+        target,
+        connected,
+        HostOptions::default(),
+    );
+    // The host runs until this task is dropped, or detaches for a handover.
+    if detach.await.is_ok() {
+        host.detach().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The tab's record: the one it holds, else the exact one a handover moved (registered under
+/// that id only, waiting until its server lists it), else an orphan, else a new one.
+async fn find_record(
+    api: &Arc<dyn PreviewApi>,
+    executor: &HostExecutor,
+    state: &TabState,
+    target: &mut conn_client::preview::HostedTarget,
+    connected: &mut watch::Receiver<bool>,
+    claimed: &Mutex<HashSet<String>>,
+    transferred: Option<String>,
+) -> Option<()> {
     loop {
         if let Some(snapshot) = locked(&state.snapshot).clone() {
             target.tab_id = snapshot.tab_id;
-            break;
+            return Some(());
         }
         if !*connected.borrow() {
-            if connected.changed().await.is_err() {
-                return;
+            connected.changed().await.ok()?;
+            continue;
+        }
+        if let Some(record) = &transferred {
+            let listed = api.list(target.thread_id.clone()).await;
+            let exact = listed
+                .ok()
+                .and_then(|listed| listed.sessions.into_iter().find(|s| &s.tab_id == record));
+            match exact {
+                Some(snapshot) => {
+                    locked(claimed).insert(snapshot.tab_id.clone());
+                    *locked(&state.snapshot) = Some(snapshot);
+                }
+                // Not listed yet: never another record in its place.
+                None => tokio::time::sleep(OPEN_RETRY).await,
             }
             continue;
         }
@@ -1045,7 +1212,7 @@ async fn drive_tab(
         // how T3 adopts orphaned tabs, and it keeps the server from filling with dead records.
         if let Ok(listed) = api.list(target.thread_id.clone()).await {
             let orphan = {
-                let mut held = locked(&claimed);
+                let mut held = locked(claimed);
                 listed
                     .sessions
                     .into_iter()
@@ -1093,27 +1260,12 @@ async fn drive_tab(
         match opened {
             // A blank tab starts Idle, as T3's empty tab does.
             Ok(snapshot) => {
-                locked(&claimed).insert(snapshot.tab_id.clone());
+                locked(claimed).insert(snapshot.tab_id.clone());
                 *locked(&state.snapshot) = Some(snapshot);
             }
             Err(_) => tokio::time::sleep(OPEN_RETRY).await,
         }
     }
-    if let Some(handle) = executor.handles.get(executor.tab) {
-        handle.set_record(&target.tab_id);
-    }
-    let host = DesktopTabHost::start(
-        &tokio::runtime::Handle::current(),
-        api,
-        executor,
-        state,
-        target,
-        connected,
-        HostOptions::default(),
-    );
-    // The host runs until this task is dropped.
-    let _host = host;
-    std::future::pending::<()>().await;
 }
 
 /// Runs agent requests for one tab on its page.
@@ -1204,6 +1356,21 @@ impl Drop for PanelPreviewCall {
 }
 
 impl DesktopTabExecutor for HostExecutor {
+    /// Counted from here until the server heard the reply, so an update waits for it; refused
+    /// while the app drains its calls for a handover (the refusal's reply counts too).
+    fn admit(&self) -> conn_client::preview::Admission {
+        match crate::agent_calls::try_admit() {
+            Some(call) => conn_client::preview::Admission {
+                ticket: Some(Box::new(call)),
+                refusal: None,
+            },
+            None => conn_client::preview::Admission {
+                ticket: Some(Box::new(crate::agent_calls::AgentCallGuard::new())),
+                refusal: Some(crate::agent_calls::DRAINING_MESSAGE.to_owned()),
+            },
+        }
+    }
+
     fn disconnect(&self) -> BoxFuture<()> {
         let runner = locked(&self.runner).take();
         let handle = self.handles.get(self.tab);
@@ -1270,10 +1437,7 @@ impl DesktopTabExecutor for HostExecutor {
                 ui: ui.clone(),
             }
         });
-        // Counted until it answers, so an update click waits for it.
-        let call = crate::agent_calls::AgentCallGuard::new();
         Box::pin(async move {
-            let _call = call;
             let _activity = activity;
             let runner = runner.ok_or_else(|| "The tab is not registered.".to_owned())?;
             let mut response = Self::answer(

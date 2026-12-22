@@ -45,6 +45,17 @@ impl TaskPreviews {
     }
 }
 
+/// What a quit did with the preview tabs ([`ConnApp::leave_preview_tabs_on_quit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewQuit {
+    /// Let go of, records kept for the next Commander.
+    Detached,
+    /// Records closed.
+    Closed,
+    /// Already handed to the new copy of an update: left alone.
+    HandedOver,
+}
+
 impl ConnApp {
     /// Reads task `task_id` from Hub on [`crate::live::RT`], for a preview about to open. The
     /// read always goes to the Gateway: nothing cached answers it.
@@ -89,8 +100,10 @@ impl ConnApp {
     /// Brings the preview host in line with the tabs of every thread and the connections of
     /// every environment. Cheap when nothing changed.
     pub(super) fn sync_preview_host(&mut self, cx: &mut Context<'_, Self>) {
-        // A handover guest hosts no agent tab until the old process exits (`start_exclusive`).
-        if crate::handover::outgoing_alive() {
+        // A handover guest hosts no agent tab until the old process exits (`start_exclusive`),
+        // and an outgoing app that detached its tabs for GO hosts none again until the handover
+        // is called off (`fail_handover`).
+        if crate::handover::outgoing_alive() || self.preview_detached_for_handover {
             return;
         }
         let envs = self.preview_envs();
@@ -151,6 +164,29 @@ impl ConnApp {
         self.preview_host.sync(envs, tabs);
         self.right_panel
             .update(cx, |panel, cx| panel.set_addon_preview_tabs(panel_tabs, cx));
+    }
+
+    /// Leaves the preview tabs as the quit leaves the browser host. A detaching quit (a completed
+    /// handover, an update restart, or a cancelled or refused new copy of a handover) only lets
+    /// go of them, so the next Commander registers each again under its record: it never closes
+    /// one. An explicit quit closes their records, unless they were already handed over.
+    pub(crate) fn leave_preview_tabs_on_quit(
+        &mut self,
+        mode: crate::runtime_warmup::HostQuitMode,
+    ) -> PreviewQuit {
+        match mode {
+            crate::runtime_warmup::HostQuitMode::Detach => {
+                self.detach_preview_for_handover();
+                PreviewQuit::Detached
+            }
+            crate::runtime_warmup::HostQuitMode::Shutdown if self.preview_detached_for_handover => {
+                PreviewQuit::HandedOver
+            }
+            crate::runtime_warmup::HostQuitMode::Shutdown => {
+                self.preview_host.close_all();
+                PreviewQuit::Closed
+            }
+        }
     }
 
     /// A Chromium start settled. When the browser turned unusable (or usable again), tells every

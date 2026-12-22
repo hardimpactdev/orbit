@@ -72,6 +72,8 @@ pub struct FakeServer {
     reports: Mutex<Vec<PreviewReportStatusInput>>,
     responses: Mutex<Vec<PreviewAutomationResponse>>,
     orphans: Mutex<Vec<PreviewSessionSnapshot>>,
+    /// Registrations to refuse as a `conflict` (recorded in `registered` too).
+    conflicts: AtomicUsize,
     /// Open request streams: connection id, its sender, whether it still lives.
     streams: Mutex<
         Vec<(
@@ -105,6 +107,17 @@ impl FakeServer {
     }
     pub fn closed(&self) -> Vec<String> {
         self.closed.lock().unwrap().clone()
+    }
+    /// Lists `record` as `thread`'s record, hosted by `host` if any.
+    pub fn list_record(&self, thread: &str, record: &str, host: Option<&str>) {
+        self.orphans
+            .lock()
+            .unwrap()
+            .push(snapshot(thread, record, host));
+    }
+    /// Records opened so far.
+    pub fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
     }
     /// Whether the host reported server tab `record` at `url`.
     pub fn reported(&self, record: &str, url: &str) -> bool {
@@ -162,6 +175,17 @@ impl PreviewApi for FakeServer {
         self.panels.lock().unwrap().push(binding.panel);
         let mut registered = self.registered.lock().unwrap();
         registered.push((binding.thread_id, binding.tab_id));
+        if self
+            .conflicts
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Box::pin(std::future::ready(Err(conn_client::ClientError::Rpc(
+                json!({"_tag":"DesktopTabRelayError","reason":"conflict"}),
+            ))));
+        }
         done(DesktopTabConnection {
             connection_id: format!("connection-{}", registered.len()),
         })
@@ -1356,6 +1380,168 @@ mod unit_tests {
         let mut closed = server.closed();
         closed.sort();
         assert_eq!(closed, ["server-tab-1", "server-tab-2"]);
+    }
+
+    /// Detaching for a handover drops every registration and feed without closing a record, and
+    /// returns each tab's exact record; a handover called off hosts them again under the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detaching_keeps_every_record_and_a_rollback_rehosts_the_same_ones() {
+        let mut fx = Fixture::new();
+        let tabs = vec![
+            Fixture::tab("thread-a", 1, ""),
+            Fixture::tab("thread-b", 2, ""),
+        ];
+        fx.host.sync(vec![fx.env(true)], tabs.clone());
+        eventually("both streams", || fx.server.live_streams() == 2).await;
+        let server = fx.server.clone();
+        let mut host = fx.host;
+        let (mut host, moved) = tokio::task::spawn_blocking(move || {
+            let moved = host.detach_all();
+            (host, moved)
+        })
+        .await
+        .unwrap();
+        let mut records: Vec<(BrowserTabId, String)> = moved
+            .iter()
+            .map(|tab| (tab.browser_tab_id, tab.server_tab_id.clone()))
+            .collect();
+        records.sort();
+        assert_eq!(moved.len(), 2);
+        assert!(moved.iter().all(|tab| tab.environment_id == "env"));
+        assert_eq!(moved[0].owner, PanelOwner::new("env", "thread-a"));
+        assert_eq!(server.live_streams(), 0, "every registration let go");
+        assert!(server.closed().is_empty(), "no record closed");
+        assert!(host.hosted_for_test().is_empty());
+        assert!(host.detach_all().is_empty(), "a second detach does nothing");
+
+        // Called off: the same records register again; none opens.
+        let env = EnvConnection {
+            environment: "env".to_owned(),
+            api: server.clone(),
+            connection: None,
+            connected: true,
+        };
+        host.sync(vec![env], tabs);
+        eventually("both streams again", || server.live_streams() == 2).await;
+        let again: Vec<(BrowserTabId, Option<String>)> = host.hosted_for_test();
+        let expected: Vec<(BrowserTabId, Option<String>)> = records
+            .iter()
+            .map(|(id, record)| (*id, Some(record.clone())))
+            .collect();
+        assert_eq!(again, expected, "each tab keeps its record");
+        assert_eq!(server.opened.load(Ordering::SeqCst), 2, "no record opened");
+        drop(host);
+    }
+
+    /// GO's tabs register under exactly the records they had, even when the server lists them in
+    /// another order next to an orphan; a tab GO does not name still adopts that orphan.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transferred_tabs_register_under_their_exact_records() {
+        let mut fx = Fixture::new();
+        {
+            let mut orphans = fx.server.orphans.lock().unwrap();
+            orphans.push(snapshot("thread-a", "orphan", None));
+            orphans.push(snapshot("thread-a", "record-a", Some("Test Mac")));
+            orphans.push(snapshot("thread-a", "record-b", None));
+        }
+        let moved = |id, record: &str| HandoverPreviewTab {
+            owner: PanelOwner::new("env", "thread-a"),
+            browser_tab_id: id,
+            server_tab_id: record.to_owned(),
+            environment_id: "env".to_owned(),
+        };
+        fx.host
+            .expect_transferred(&[moved(1, "record-b"), moved(2, "record-a")]);
+        fx.host.sync(
+            vec![fx.env(true)],
+            vec![
+                Fixture::tab("thread-a", 1, ""),
+                Fixture::tab("thread-a", 2, ""),
+                Fixture::tab("thread-a", 3, ""),
+            ],
+        );
+        eventually("three streams", || fx.server.live_streams() == 3).await;
+        assert_eq!(
+            fx.host.hosted_for_test(),
+            [
+                (1, Some("record-b".to_owned())),
+                (2, Some("record-a".to_owned())),
+                (3, Some("orphan".to_owned())),
+            ],
+            "no tab swaps records"
+        );
+        assert_eq!(
+            fx.server.opened.load(Ordering::SeqCst),
+            0,
+            "no record opened"
+        );
+        let mut registered: Vec<String> = fx
+            .server
+            .registrations()
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect();
+        registered.sort();
+        assert_eq!(
+            registered,
+            ["orphan", "record-a", "record-b"],
+            "no duplicates"
+        );
+    }
+
+    /// The outgoing reservation of a moved tab outlives its release for a while: the new copy
+    /// retries that exact record and never opens another.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transferred_tab_retries_its_exact_record_through_a_conflict() {
+        let mut fx = Fixture::new();
+        fx.server
+            .orphans
+            .lock()
+            .unwrap()
+            .push(snapshot("thread-a", "record-a", Some("Test Mac")));
+        fx.server.conflicts.store(5, Ordering::SeqCst);
+        fx.host.expect_transferred(&[HandoverPreviewTab {
+            owner: PanelOwner::new("env", "thread-a"),
+            browser_tab_id: 1,
+            server_tab_id: "record-a".to_owned(),
+            environment_id: "env".to_owned(),
+        }]);
+        let began = Instant::now();
+        fx.host
+            .sync(vec![fx.env(true)], vec![Fixture::tab("thread-a", 1, "")]);
+        eventually("the stream", || fx.server.live_streams() == 1).await;
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "conflicts retry fast, not once a second"
+        );
+        let registered = fx.server.registrations();
+        assert_eq!(registered.len(), 6);
+        assert!(registered.iter().all(|(_, record)| record == "record-a"));
+        assert_eq!(fx.server.opened.load(Ordering::SeqCst), 0);
+    }
+
+    /// While the app drains its calls for a handover, an agent call is refused at once and never
+    /// runs; its refusal still counts until it went out.
+    #[tokio::test]
+    async fn a_draining_app_refuses_agent_calls() {
+        crate::agent_calls::reset_for_test();
+        let mut fx = Fixture::new();
+        fx.host
+            .sync(vec![fx.env(true)], vec![Fixture::tab("thread-a", 1, "")]);
+        eventually("the stream", || fx.server.live_streams() == 1).await;
+        crate::agent_calls::begin_drain();
+        let answer = fx.ask(PreviewAutomationOperation::Status, json!({})).await;
+        assert!(!answer.ok);
+        assert_eq!(
+            answer.error.expect("refused").message,
+            crate::agent_calls::DRAINING_MESSAGE
+        );
+        tokio::task::yield_now().await;
+        assert_eq!(crate::agent_calls::in_flight(), 0);
+        crate::agent_calls::reopen();
+        let answer = fx.ask(PreviewAutomationOperation::Status, json!({})).await;
+        assert!(answer.ok, "admitted again once reopened");
+        crate::agent_calls::reset_for_test();
     }
 
     #[test]

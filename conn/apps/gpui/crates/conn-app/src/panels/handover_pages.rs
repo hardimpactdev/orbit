@@ -3,32 +3,77 @@
 //! The outgoing app lists the pages it hands over: every live Browser tab and web panel, with
 //! the one on screen marked visible. The new copy paints the visible page's Observer frames in
 //! place of the web surface it does not mount yet, and queues keys typed into it until it wins
-//! the handover. Without a rendered Observer frame the handed-over PNG stands in.
+//! the handover. Without a rendered Observer frame (a host or CEF version that does not match,
+//! so this copy starts its own browser) the place stays empty until its own page draws.
 
 use std::sync::Arc;
 
 use conn_panel_browser::handover_queue;
+use conn_state::{PanelOwner, PanelSurface, RightPanelTab};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, ImageSource, KeyDownEvent, KeyUpEvent, ObjectFit, RenderImage, div,
-    img,
+    AnyElement, App, Context, Entity, ImageSource, KeyDownEvent, KeyUpEvent, ObjectFit,
+    RenderImage, div, img,
 };
 
-use super::{MaskIdentity, RightPanel, declarative_browser};
+use super::browser::BrowserPanel;
+use super::{RightPanel, addons, declarative_browser};
 use crate::handover::cutover::{HandoverPageBinding, PageOwner};
+
+/// Which thread's which surface an Observer frame shows.
+pub(crate) type SurfaceIdentity = (Option<PanelOwner>, PanelSurface);
 
 /// The visible page's Observer frame (new copy).
 pub(crate) struct ObserverFrame {
     page: u64,
     image: Arc<RenderImage>,
     /// What it stands in for, from the first render that shows a web surface.
-    shows: Option<MaskIdentity>,
+    shows: Option<SurfaceIdentity>,
     /// A rendered frame was installed and drawn in the surface's place.
     painted: bool,
 }
 
 impl RightPanel {
+    /// The Browser tab's browser on screen, legacy or declarative.
+    pub(super) fn shown_browser_panel(&self, cx: &App) -> Option<Entity<BrowserPanel>> {
+        if declarative_browser::is_enabled() {
+            return self.declarative_browser.as_ref()?.read(cx).active_browser();
+        }
+        self.active_browser_entity()
+    }
+
+    /// The web panel add-on the active tab shows, if any.
+    pub(super) fn shown_addon_id(&self) -> Option<&str> {
+        match &self.tab {
+            RightPanelTab::PullRequests => Some(addons::PULL_REQUEST_ADDON_ID),
+            RightPanelTab::Addon(id) if !self.page_covered_by_task_agent(id) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether the active tab is a Chromium surface: a Browser tab or a web panel.
+    fn shows_web_surface(&self) -> bool {
+        self.tab == RightPanelTab::Browser || self.shown_addon_id().is_some()
+    }
+
+    fn identity(&self) -> SurfaceIdentity {
+        (self.owner.clone(), self.surface())
+    }
+
+    /// While Chromium waits for the old process, what stands in for the active web surface
+    /// (which is not mounted): the page's live Observer frame, else an empty place.
+    pub(super) fn deferred_web_surface(&mut self) -> Option<AnyElement> {
+        if !crate::handover::outgoing_alive() || !self.shows_web_surface() {
+            return None;
+        }
+        let identity = self.identity();
+        Some(
+            self.observed_web_surface(&identity)
+                .unwrap_or_else(|| div().size_full().into_any_element()),
+        )
+    }
+
     /// Every page this panel controls, with its binding (the one on screen is visible and
     /// focused) and a handle on its commands (outgoing app).
     pub(crate) fn handover_pages(
@@ -88,7 +133,7 @@ impl RightPanel {
         if !self.surface_visible {
             return None;
         }
-        if self.tab == conn_state::RightPanelTab::Browser {
+        if self.tab == RightPanelTab::Browser {
             let browser = self.shown_browser_panel(cx)?;
             return browser.read(cx).handover_page().map(|(page, _)| page.0);
         }
@@ -127,7 +172,7 @@ impl RightPanel {
             .is_some_and(|frame| frame.painted)
     }
 
-    /// Drops the Observer frame (the PNG, if any, stands in again).
+    /// Drops the Observer frame (an empty place stands in until the page mounts).
     pub(crate) fn clear_observer_frame(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(frame) = self.observer_frame.take() {
             cx.defer(move |cx| cx.drop_image(frame.image, None));
@@ -144,7 +189,7 @@ impl RightPanel {
     }
 
     /// The Observer frame for the surface on screen, bound to the first one it shows.
-    pub(super) fn observed_web_surface(&mut self, identity: &MaskIdentity) -> Option<AnyElement> {
+    fn observed_web_surface(&mut self, identity: &SurfaceIdentity) -> Option<AnyElement> {
         let frame = self.observer_frame.as_mut()?;
         let bound = frame.shows.get_or_insert_with(|| identity.clone());
         if bound != identity {
