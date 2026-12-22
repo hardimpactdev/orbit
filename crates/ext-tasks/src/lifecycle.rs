@@ -128,34 +128,29 @@ enum Origin {
 const DEFAULT_ORIGIN: &str = "default";
 
 impl Start {
-    /// On a bound Instance, changing just the quota must not convert a fixed
-    /// guard to a default one. A replacement list can only narrow a fixed guard.
+    /// A quota-only start keeps a fixed allowlist. Only an explicit replacement
+    /// policy from the operator may authorize additional models.
     async fn keep_fixed_guard(
         &mut self,
         host: &dyn Host,
         task: i64,
         instance: i64,
     ) -> HostResult<()> {
-        let fixed = match origin(task).await? {
-            Origin::Default => return Ok(()),
+        if self.allowed_models.is_some() {
+            return Ok(());
+        }
+        self.allowed_models = match origin(task).await? {
+            Origin::Default => None,
             Origin::Requested(mut models) => {
                 if let Some(live) = TaskPolicy::allowed(host, instance).await? {
                     models.retain(|model| live.contains(model));
                 }
-                models
+                Some(models)
             }
-            Origin::Unknown => match TaskPolicy::allowed(host, instance).await? {
-                Some(models) => models.into_iter().collect(),
-                None => return Ok(()),
-            },
+            Origin::Unknown => TaskPolicy::allowed(host, instance)
+                .await?
+                .map(|models| models.into_iter().collect()),
         };
-        if let Some(models) = &self.allowed_models {
-            if let Some(model) = models.iter().find(|model| !fixed.contains(model)) {
-                return Err(not_allowed(model));
-            }
-        } else {
-            self.allowed_models = Some(fixed);
-        }
         Ok(())
     }
 
