@@ -166,20 +166,9 @@ fn failed() -> BriefReviewFailure {
     BriefReviewFailure::Failed("CLIProxyAPI could not serve the brief review.".into())
 }
 
-/// The router provider family a role's provider instance runs on, or none when it has no read-only route here.
-fn family(provider: &str) -> Option<Provider> {
-    match provider {
-        "claudeAgent" => Some(Provider::Claude),
-        "codex" => Some(Provider::Codex),
-        "grok" => Some(Provider::Grok),
-        "antigravity" => Some(Provider::Antigravity),
-        _ => None,
-    }
-}
-
 /// Refuses a selection the router cannot serve: an unknown provider instance, or a model its family does not offer.
 fn compatible(snapshot: &Snapshot, provider: &str, model: &str) -> Result<(), BriefReviewFailure> {
-    let family = family(provider).ok_or_else(|| {
+    let family = Provider::from_instance(provider).ok_or_else(|| {
         BriefReviewFailure::Unsupported(format!(
             "Provider instance {provider} has no read-only brief review route."
         ))

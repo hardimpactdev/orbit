@@ -189,16 +189,34 @@ The preview lives as long as the task's Instance: through Finish, check, review 
 
 ## Models for the implementer and the reviewer
 
-When the Gateway builds a turn request, it uses the first selection set for that role (`implementer` or `reviewer`).
+Choose a [model family](/concepts/ai-router#model-families-and-automatic-promotion) such as `astra` to follow the Hub's release choice, or an explicit ID such as `gpt-6.3-astra` to stay on one release. Either role accepts both forms in the same `model` field. Orbit keeps the string you set.
+
+For each role, the Gateway takes the first selection it finds.
 
 1. The task override from [`task:model-set`](/api/task/model-set).
 2. The Project default in [`task_models`](/api/project/update#task-models-setting).
 3. The Hub default from [`task-models:update`](/api/task-models/update).
 4. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
 
-Use [`task-models:show`](/api/task-models/show) to see which roles have a Hub default. Project and task views report both Hub and built-in selections as `default`.
+The meaning of `source` depends on the response. `task:show` and `task:list` omit role selections and their sources.
 
-You can change a task's choice at any time until it ends. The change applies to the next turn of that role, and every earlier turn keeps the selection it was sent with ([`task:agent:list`](/api/task/agent-list) shows each turn's `turns` record). The Gateway and `orbit-agent` pass the provider instance, model and effort as they are. The task's Conn Server maps the effort to the option its driver uses, and it refuses a model or effort it does not offer: the turn then fails with `model_refused` or `effort_refused` and Orbit uses no other model. A refused request keeps the state `refused`, and the thread stays on its earlier selection. Set a new selection and send the same turn again with its `request_id` and prompt: the retry uses the new selection and goes back to `accepted`. A request whose outcome is unknown, or that is already `accepted`, replays with the selection it was frozen with. When the task Instance runs under a model guard, the Gateway reconciles it with the turn's model at dispatch: a default guard takes the model, and a requested `allowed_models` list is never widened (see [`task:model-set`](/api/task/model-set#model-guard)).
+| Response | Role source |
+| --- | --- |
+| [`task:model-set`](/api/task/model-set) | `task` for the override you just saved. |
+| [`project:show`](/api/project/show) | Each role under `task_models` reports `project` for a Project choice or `default` for an inherited Hub or built-in choice. |
+| [`task-models:show`](/api/task-models/show) | `hub` for a stored Hub choice or `default` for the built-in choice. |
+
+### When a family becomes a concrete model
+
+Suppose the Project sets the implementer to `astra` with provider instance `codex` and the reviewer to `claude-opus-5-5` with `claudeAgent`. The [Hub catalog](/api/ai-router/model-list) offers Astra 6.3 and 6.10. With no pin, it selects `gpt-6.10-astra` because it compares versions numerically. If an operator [pins Astra to 6.3](/api/ai-router/model-pin) before the task starts, the Project still shows `astra`.
+
+- **At start** the Gateway resolves both roles before calculating the [model guard](/api/task/model-set#model-guard). With that pin, the guard needs `gpt-6.3-astra` and `claude-opus-5-5`. A requested `allowed_models` list missing either ID blocks the start.
+- **For each new turn** the Gateway reads the role's current selection and resolves a family to the catalog's `effective` ID. It freezes the provider instance, concrete ID and effort together. The guard check and launch use that same ID. Inspect `turns` in [`task:agent:list`](/api/task/agent-list) to see it.
+- **On replay** a pending or accepted request keeps its frozen selection. After the pin clears, the next implementer turn selects 6.10 and needs the guard to allow it. Replaying a request frozen at 6.3 still uses 6.3. The explicit reviewer ID stays the same throughout.
+
+If the provider withdraws 6.3 while the pin is in place, Astra becomes unavailable even if 6.10 is still listed. Orbit stops before launch. An unknown family, a provider mismatch or a missing catalog also blocks a fresh family selection. An explicit ID needs no catalog and still has to pass the guard and the Conn Server's availability checks.
+
+After a [refused turn](/api/task/model-set#turn-records-and-retries), correct the choice. For an interactive follow-up, retry with the same request ID and prompt. Orbit resolves the role again on that record.
 
 ## Pull-only usage and model pricing
 

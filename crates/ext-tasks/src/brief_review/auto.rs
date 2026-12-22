@@ -155,12 +155,31 @@ async fn check_task(task: i64) -> HostResult<()> {
         .await
         .map_err(crate::database_error)?
         .into();
-    let (version, request) = match tasks::transaction(claim(task)).await? {
+    let (version, mut request) = match tasks::transaction(claim(task)).await? {
         Next::Hold => return Ok(()),
         Next::Promote => return promote(task).await,
         Next::Review { version, request } => (version, request),
     };
-    let answer = reviewer.review(&*host, &request).await;
+    // Only the owner of the claim reads the live catalog. Record the exact
+    // release that will be asked, leaving a failed lookup eligible for retry.
+    let answer = match roles::concrete_model(&*host, &request.provider, &request.model).await {
+        Ok(model) => {
+            if model != request.model {
+                sql("UPDATE task_brief_review_runs SET model = ?3
+                     WHERE task_id = ?1 AND version = ?2 AND owner = ?4 AND state = 'running'")?
+                .bind(task)
+                .bind(version)
+                .bind(&model)
+                .bind(OWNER.as_str())
+                .statement()
+                .await
+                .map_err(store::Error::from)?;
+                request.model = model;
+            }
+            reviewer.review(&*host, &request).await
+        }
+        Err(error) => Err(BriefReviewFailure::Unsupported(error.message)),
+    };
     let submission = match answer {
         Ok(text) => verdict(&text, version, &request).map_err(Failure::Malformed),
         Err(failure) => Err(Failure::Model(failure)),
