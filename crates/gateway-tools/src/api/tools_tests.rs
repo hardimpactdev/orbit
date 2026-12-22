@@ -2471,6 +2471,114 @@ async fn macos_nodes_adopt_and_manage_mas_and_brew_tools(app: Application) {
     assert!(inv.processes.is_empty());
 }
 
+#[laravel::test(app = crate::app::testing)]
+async fn macos_nodes_refresh_failed_update_availability_only(app: Application) {
+    let _state = state(&app).await;
+    let now = Utc::now();
+    db::access::insert_operator_node("mac1", "10.44.0.6", "macos", now)
+        .await
+        .unwrap();
+    let package = "1663047912";
+    let tool = tdb::insert(
+        &tdb::NewTool {
+            node: "mac1",
+            manager: "mas",
+            package,
+            desired_version: None,
+            version_constraint: None,
+            apt_repository_id: None,
+            release: None,
+            status: "installed",
+            installed_version: Some("5.10.8"),
+            owned: true,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    tdb::set_display_name(tool.id, Some("Screens 5"))
+        .await
+        .unwrap();
+    tdb::set_update_availability(tool.id, Some("5.10.9"), true, Some(now))
+        .await
+        .unwrap();
+    tdb::set_failed(tool.id, "update", "tool.update_failed", now)
+        .await
+        .unwrap();
+    let mut expected = tdb::get(tool.id).await.unwrap().unwrap();
+
+    // The observed version matches the cached offer, but only brew checked for updates.
+    let observed = BTreeMap::from([(
+        "mas".into(),
+        BTreeMap::from([(package.into(), "5.10.9".into())]),
+    )]);
+    let names = BTreeMap::from([(
+        "mas".into(),
+        BTreeMap::from([(package.into(), "Screens".into())]),
+    )]);
+    let refresh = async |tools, updates, at| {
+        tdb::refresh_macos_observed("mac1", tools, &names, updates, Some(at), at)
+            .await
+            .unwrap()
+    };
+    let brew_only = BTreeMap::from([("brew".into(), BTreeMap::new())]);
+    let later = now + chrono::Duration::minutes(5);
+    assert!(!refresh(&observed, &brew_only, later).await);
+    assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), expected);
+
+    let updates = BTreeMap::from([(
+        "mas".into(),
+        BTreeMap::from([(
+            package.into(),
+            orbit_proto::state::ToolUpdateState {
+                available_version: Some("5.10.10".into()),
+                needs_quit: false,
+            },
+        )]),
+    )]);
+    let missing = BTreeMap::from([("mas".into(), BTreeMap::new())]);
+    assert!(!refresh(&missing, &updates, later).await);
+    assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), expected);
+
+    let checked = later + chrono::Duration::minutes(5);
+    assert!(refresh(&observed, &updates, checked).await);
+    expected.available_version = Some("5.10.10".into());
+    expected.updates_checked_at = Some(checked);
+    assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), expected);
+
+    let repeated = checked + chrono::Duration::minutes(5);
+    assert!(!refresh(&observed, &updates, repeated).await);
+    expected.updates_checked_at = Some(repeated);
+    assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), expected);
+
+    let all_clean = BTreeMap::from([
+        ("brew".into(), BTreeMap::new()),
+        ("mas".into(), BTreeMap::new()),
+    ]);
+    let clean = repeated + chrono::Duration::minutes(5);
+    assert!(refresh(&observed, &all_clean, clean).await);
+    expected.available_version = None;
+    expected.updates_checked_at = Some(clean);
+    assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), expected);
+
+    // Only owned update failures are eligible for the new offer.
+    for (operation, owned) in [("install", true), ("remove", true), ("update", false)] {
+        tdb::set_failed(tool.id, operation, "tool.node_offline", clean)
+            .await
+            .unwrap();
+        if !owned {
+            tdb::relinquish(tool.id).await.unwrap();
+        }
+        let before = tdb::get(tool.id).await.unwrap().unwrap();
+        let next = clean + chrono::Duration::minutes(5);
+        assert!(
+            !refresh(&observed, &updates, next).await,
+            "{operation}, owned={owned}"
+        );
+        assert_eq!(tdb::get(tool.id).await.unwrap().unwrap(), before);
+    }
+}
+
 /// A macOS pin is admitted only for the managers that install an exact version, and only as an exact version.
 #[test]
 fn macos_pins_are_admitted_only_for_exact_version_managers() {
