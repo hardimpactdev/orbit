@@ -6193,6 +6193,73 @@ fn inner_state(page: &PageHandle, document: DocumentId, origin: &str) -> Value {
     value(page, document, origin, &main_world(), "window.__inner")
 }
 
+/// Polls the `/seal` iframe's report until it holds `want` or `within` passes.
+fn inner_within(
+    page: &PageHandle,
+    document: DocumentId,
+    origin: &str,
+    want: &Value,
+    within: Duration,
+) -> Result<(), Value> {
+    let deadline = Instant::now() + within;
+    loop {
+        let state = inner_state(page, document, origin);
+        if subset_of(want, &state) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(state);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Clicks the `/seal` iframe's input at (`x`, `y`) until the iframe reports it focused.
+///
+/// The out-of-process iframe's script can report before its compositor surface and hit-test
+/// data reach the browser: a click that lands first hit-tests the main frame and focuses
+/// nothing (the same off-screen click readiness as `picker_ready`). So this first waits for the
+/// main document to be complete with the iframe laid out under the point and a frame painted,
+/// then clicks again, bounded, until the iframe's input has focus. Only focus is retried: a
+/// click into the empty input types nothing, so the key, IME and seal checks that follow see
+/// exactly what they would after one click.
+fn focus_inner_by_click(page: &mut PageHandle, document: DocumentId, origin: &str, x: f32, y: f32) {
+    wait_value(
+        page,
+        document,
+        origin,
+        &format!(
+            "document.readyState === 'complete' && (() => {{\
+               const r = document.getElementById('inner').getBoundingClientRect();\
+               return r.left <= {x} && r.right > {x} && r.top <= {y} && r.bottom > {y};\
+             }})()"
+        ),
+        &json!(true),
+    );
+    // Any painted frame: the page composited with its iframe laid out.
+    wait_pixel(page, |_| true);
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        click(page, x, y);
+        match inner_within(
+            page,
+            document,
+            origin,
+            &json!({"focused": true}),
+            Duration::from_millis(750),
+        ) {
+            Ok(()) => return,
+            Err(state) => assert!(
+                Instant::now() < deadline,
+                "the click focuses the iframe's input after {attempts} clicks: the iframe \
+                 reports {state}"
+            ),
+        }
+    }
+}
+
 fn wait_inner(page: &PageHandle, document: DocumentId, origin: &str, want: &Value, what: &str) {
     let deadline = Instant::now() + EVENT_TIMEOUT;
     loop {
@@ -6318,14 +6385,7 @@ fn an_input_seal_fences_cdp_keys_ime_edits_and_a_focused_oopif(session: &mut Ses
         &json!({"value": ""}),
         "the iframe loads",
     );
-    click(&mut page, 100.0, 160.0);
-    wait_inner(
-        &page,
-        document,
-        &origin,
-        &json!({"focused": true}),
-        "the click focuses the iframe's input",
-    );
+    focus_inner_by_click(&mut page, document, &origin, 100.0, 160.0);
     key(&page, 'a');
     key(&page, 'b');
     page.input(ime("cd")).expect("ime");

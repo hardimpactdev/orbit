@@ -1545,25 +1545,26 @@ fn a_failed_save_of_the_sql_counts_as_unsaved(cx: &mut TestAppContext) {
     assert!(!busy(cx, &panel));
 }
 
+/// The in-flight count `run_sql` and `run_agent_query` keep around each runner call. A real
+/// runner call is not started here: its answer comes on the shared Tokio runtime, which the
+/// deterministic test scheduler refuses (and aborts on once the test has ended).
 #[gpui_kit::test]
 fn a_running_query_counts_as_busy(cx: &mut TestAppContext) {
-    let scenario = Scenario {
-        saved: 1,
-        ..Scenario::default()
-    };
-    let (_window, panel, _folder) = open_panel(cx, scenario, "dark-ocean");
-    cx.update(|cx| {
-        panel.update(cx, |panel, cx| {
-            panel.choose_first_connection_for_test(cx);
-            panel.run_sql("select 1".to_owned(), cx);
-        })
-    });
-    assert!(busy(cx, &panel), "the runner has not answered yet");
-    // Superseded and current runs each end once.
+    let (_window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
     cx.update(|cx| {
         panel.update(cx, |panel, _| {
             panel.begin_query();
-            panel.end_query();
+            panel.begin_query();
+        })
+    });
+    assert!(busy(cx, &panel), "two runs have not answered yet");
+    cx.update(|cx| panel.update(cx, |panel, _| panel.end_query()));
+    assert!(
+        busy(cx, &panel),
+        "a superseded run still holds its connection"
+    );
+    cx.update(|cx| {
+        panel.update(cx, |panel, _| {
             panel.end_query();
             panel.end_query();
         })
