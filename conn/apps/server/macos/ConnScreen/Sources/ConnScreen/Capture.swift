@@ -169,6 +169,15 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         self.onStop = onStop
     }
 
+    /// Allow slightly early refreshes without admitting the intervening refresh on a 120 Hz
+    /// display at 60 fps. ScreenCaptureKit alone limits the capture rate.
+    static func captureInterval(fps: Int) -> CMTime {
+        let requested = CMTime(value: 1, timescale: CMTimeScale(fps))
+        let margin = CMTime(value: 4, timescale: 1_000)
+        let halfInterval = CMTime(value: 1, timescale: CMTimeScale(2 * fps))
+        return max(requested - margin, halfInterval)
+    }
+
     /// Full-range 4:2:0 (`420f`) with BT.601 coefficients in sRGB: the encoder tags the stream
     /// the same way, and the client's decoder hands the planes to its renderer unconverted,
     /// which applies exactly this matrix.
@@ -176,7 +185,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        config.minimumFrameInterval = captureInterval(fps: fps)
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
         // The same string as `kCGDisplayStreamYCbCrMatrix_ITU_R_601_4`, without the deprecated
         // CGDisplayStream API.
