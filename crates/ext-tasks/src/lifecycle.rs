@@ -954,28 +954,43 @@ async fn attempt(
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
     let mut admitted = AdmissionSignal(admitted);
-    // The policy a resumed start runs with, kept for its automatic retry: a refused macOS copy's reservation goes with it.
-    let kept = match trigger {
-        Trigger::Requested => None,
-        Trigger::Resumed | Trigger::LinuxDrain => store::start_record(id)
-            .await?
-            .and_then(|binding| binding.start_policy),
+    // Check identity before taking ownership (a deleted task's ID can be reused), then read
+    // again inside admission so an edit or a withdrawn request cannot launch stale work.
+    let current_start = async || {
+        let task = store::get(id).await?.ok_or_else(superseded)?;
+        if task.created_at != created_at || task.parent_id.is_some() {
+            return Err(superseded());
+        }
+        let binding = store::start_record(id).await?;
+        if trigger != Trigger::Requested && !binding.as_ref().is_some_and(|b| b.requested) {
+            return Err(superseded());
+        }
+        Ok((task, binding))
     };
+    // Commit ownership of an existing reservation before any fallible admission checks.
+    // Their rollback must leave end_wait a valid fence for the failure and any retry.
+    let (mut owner, kept) = tasks::transaction(async {
+        let (_, binding) = current_start().await?;
+        let owner = if binding.as_ref().is_some_and(|b| b.reserved) {
+            Owner::Claimed(store::claim_attempt(id).await?.ok_or_else(superseded)?)
+        } else {
+            Owner::Unclaimed
+        };
+        let kept = binding.and_then(|b| b.start_policy);
+        Ok((owner, kept))
+    })
+    .await?;
     let mut start = start;
     let evidence = start.as_mut().and_then(|start| start.evidence.take());
-    // Every start path claims the task's start for this attempt before it changes anything: a manual, resumed, queued
-    // or retried attempt that ran before stops matching, so its late completion has no effect. A task with no
-    // reservation yet is claimed when provisioning reserves its name.
-    let mut owner = Owner::Unclaimed;
     let result = async {
         let policy = start.as_ref().and_then(Start::stored_text);
-        let (held, claim) = tasks::transaction(async {
-            let task = store::get(id).await?.ok_or_else(superseded)?;
-            if task.created_at != created_at || task.parent_id.is_some() {
-                return Err(superseded());
-            }
-            let binding = store::start_record(id).await?;
-            if trigger != Trigger::Requested && !binding.as_ref().is_some_and(|b| b.requested) {
+        let (held, new_claim) = tasks::transaction(async {
+            let (task, binding) = current_start().await?;
+            if let Owner::Claimed(attempt) = &owner {
+                if !store::fence(id, attempt).await? {
+                    return Err(superseded());
+                }
+            } else if binding.as_ref().is_some_and(|b| b.reserved) {
                 return Err(superseded());
             }
             check_start(&task, binding.as_ref().and_then(|b| b.instance_id)).await?;
@@ -1007,7 +1022,13 @@ async fn attempt(
                     store::reserve_queued(id).await?;
                 }
             }
-            Ok((None, store::claim_attempt(id).await?))
+            // Only a new reservation needs a claim here. Keep the existing generation.
+            let new_claim = if matches!(owner, Owner::Unclaimed) {
+                Some(store::claim_attempt(id).await?.ok_or_else(superseded)?)
+            } else {
+                None
+            };
+            Ok((None, new_claim))
         })
         .await?;
         if let Some((message, freed)) = held {
@@ -1019,7 +1040,9 @@ async fn attempt(
                 message,
             }));
         }
-        owner = Owner::Claimed(claim.ok_or_else(superseded)?);
+        if let Some(claim) = new_claim {
+            owner = Owner::Claimed(claim);
+        }
         Box::pin(provision(
             host,
             id,
@@ -1214,8 +1237,7 @@ async fn turn_failed(
 }
 
 /// Ends the request after a failure that waiting cannot fix. A resumed start has no caller, so the task needs
-/// attention. Only the attempt that still owns the start ends it, flags the task or schedules its retry; `None` is an
-/// attempt that failed before any reservation existed to claim.
+/// attention. Only the attempt that still owns the start ends it, flags the task or schedules its retry.
 async fn end_wait(
     id: i64,
     created_at: chrono::DateTime<Utc>,

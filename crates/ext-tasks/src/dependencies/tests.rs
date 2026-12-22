@@ -415,6 +415,71 @@ async fn the_starting_commit_must_hold_each_same_project_blocker_merge(_app: App
 }
 
 #[laravel::test(app = app)]
+async fn queued_task_edit_reserved_unverified_blocker_ends_resumed_and_manual_starts(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    for manual in [false, true] {
+        let blocker = backlog(1).await;
+        let id = todo(&[blocker]).await;
+        settled(&fake).await;
+        // A pre-upgrade blocked start already holds its name, but has no copy.
+        tasks::transaction(async { Ok(store::reserve_queued(id).await?) })
+            .await
+            .unwrap();
+        let before = store::task_instance(id).await.unwrap().unwrap();
+        assert!(before.requested);
+        assert_eq!(before.instance_id, None);
+        assert_eq!(before.waiting.unwrap().code, BLOCKED);
+        let count = fake.operation_inputs().len();
+        end(blocker, TaskStatus::Completed).await;
+        if manual {
+            lifecycle::start(host(&fake), id, lifecycle::Start::default())
+                .await
+                .unwrap();
+        } else {
+            crate::retries::record_start(id, "temporary failure", None, Some("{}"))
+                .await
+                .unwrap();
+            released(&host(&fake), blocker).await;
+        }
+        settled(&fake).await;
+        let operations = fake.operation_inputs();
+        assert_eq!(operations.len(), count + 1);
+        let (op, kind, _) = &operations[count];
+        assert_eq!(kind, "tasks.provision");
+        let failure = fake.settle(*op).await.unwrap();
+        assert_eq!(
+            failure.error_code.as_deref(),
+            Some("tasks.blocker_unverified")
+        );
+        let after = store::task_instance(id).await.unwrap().unwrap();
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.instance_id, None);
+        assert!(!after.requested);
+        assert!(after.waiting.is_none());
+        assert!(
+            crate::retries::get(id, crate::retries::RetryKind::Start)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let shown = tasks::show(id).await.unwrap();
+        assert_eq!(shown["status"], "todo");
+        if manual {
+            assert_eq!(shown["needs_attention"], false);
+        } else {
+            assert_eq!(shown["attention"]["reason"], "start_failed");
+            assert_eq!(shown["attention"]["message"], failure.error.unwrap());
+        }
+        lifecycle::resume_task(host(&fake), id, lifecycle::Claim::Wait).await;
+        settled(&fake).await;
+        assert_eq!(fake.operation_inputs().len(), count + 1);
+        assert_eq!(fake.clone_calls(), 0);
+    }
+}
+
+#[laravel::test(app = app)]
 async fn a_same_project_blocker_without_merge_evidence_flags_and_clones_nothing(_app: Application) {
     let fake = fake("awake").await;
     let blocker = backlog(1).await;

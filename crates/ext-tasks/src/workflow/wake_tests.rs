@@ -365,6 +365,7 @@ impl Fake {
             } else {
                 OperationStatus::Failed
             };
+            run.facts.error_code = result.as_ref().err().map(|error| error.code.to_owned());
             run.facts.error = result.err().map(|error| error.message);
         }
         self.find(id)

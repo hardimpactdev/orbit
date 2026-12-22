@@ -54,7 +54,7 @@ cases:
     timeout: 1200
     covers:
       - "POST /tasks/{task}/start while the default deploys succeeds tasks.provision with result.waiting instance.default_seed_in_flight"
-      - "task:show shows start_waiting and keeps the task todo with no Instance; task:update refuses 409 tasks.provisioning"
+      - "The default refresh keeps the reservation even with no Instance. task:update and task:destroy refuse 409 tasks.provisioning."
       - "a repeated start is admitted (no lock held) and keeps waiting"
       - "an untouched todo task is never started"
       - "after the default's deploy succeeds, the task-bound resume clones the reserved name: the task's own record shows its Instance and no wait"
@@ -112,6 +112,11 @@ cases:
                   - {path: data.status, equals: todo}
                   - {path: data.instance_id, is_null: true}
                   - {path: data.start_waiting.code, equals: instance.default_seed_in_flight}
+          - api:
+              method: PATCH
+              path: "tasks/${waiting.id}"
+              body: {title: "Too late to edit"}
+              expect: {status: 409, code: tasks.provisioning, request: none}
           - api:
               method: PATCH
               path: "tasks/${waiting.id}"
