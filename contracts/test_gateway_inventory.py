@@ -546,6 +546,113 @@ class RealTree(unittest.TestCase):
         self.assertEqual([c for c in inventory["unserved_calls"] if (c["path"] or "").endswith("/threads")], [])
 
 
+class AiRouterModels(unittest.TestCase):
+    """The hand-written operations and their shared, account-free examples."""
+
+    @classmethod
+    def setUpClass(cls):
+        doc = json.loads((HERE.parent / "docs/openapi.json").read_text())
+        cls.path = doc["paths"]["/api/v1/ai-router/models"]
+        cls.components = doc["components"]
+        cls.cases = json.loads((HERE / "ai-router-models.json").read_text())
+
+    def test_pin_requires_explicit_model_and_uses_the_list_response(self):
+        patch = self.path["patch"]
+        body = patch["requestBody"]["content"]["application/json"]["schema"]
+        self.assertTrue(patch["requestBody"]["required"])
+        self.assertEqual(set(body["required"]), {"provider", "family", "model"})
+        self.assertEqual(body["properties"]["model"]["type"], ["string", "null"])
+        for name in ("pin", "clear", "invalid"):
+            self.assertEqual(set(self.cases[name]["request"]), set(body["required"]))
+        self.assertIsNone(self.cases["clear"]["request"]["model"])
+        invalid = self.cases["invalid"]
+        self.assertEqual(invalid["answer"]["error"]["code"], "validation.failed")
+        self.assertFalse(invalid["request"]["model"] in json.dumps(invalid["answer"]))
+        for method in ("get", "patch"):
+            operation = self.path[method]
+            cases = ["list", "unavailable"] if method == "get" else ["pin", "clear", "invalid"]
+            for name in cases + ["forbidden", "disabled", "snapshot_unavailable"]:
+                case = self.cases[name]
+                response = operation["responses"][str(case["status"])]
+                if "$ref" in response:
+                    response = self.components["responses"][response["$ref"].split("/")[-1]]
+                schema = response["content"]["application/json"]["schema"]
+                expected = "AiRouterModels" if case["status"] == 200 else "ErrorResponse"
+                self.assertEqual(schema["$ref"], "#/components/schemas/" + expected)
+                if expected == "ErrorResponse":
+                    error = case["answer"]["error"]
+                    self.assertTrue(error["message"])
+                    self.assertIn(error["code"], response["description"])
+
+    def test_catalog_keeps_old_rows_and_one_effective_choice_per_family(self):
+        schemas = self.components["schemas"]
+        response = schemas["AiRouterModels"]["properties"]
+        data = response["data"]["items"]
+        self.assertEqual(set(data["required"]), {"provider", "id"})
+        self.assertEqual(set(data["properties"]), {"provider", "id", "canonical_id"})
+        self.assertEqual(set(schemas["AiRouterModels"]["required"]), {"data", "catalog"})
+        self.assertEqual(response["catalog"]["$ref"], "#/components/schemas/AiRouterModelCatalog")
+        version = schemas["AiRouterCatalogModel"]["properties"]["version"]["pattern"]
+        for name in ("list", "pin", "unavailable", "clear"):
+            answer = self.cases[name]["answer"]
+            catalog = answer["catalog"]
+            for schema, rows in (("AiRouterModelCatalog", [catalog]), ("AiRouterModelFamily", catalog["families"]),
+                                 ("AiRouterCatalogModel", catalog["models"])):
+                self.assertFalse(schemas[schema]["additionalProperties"])
+                for row in rows:
+                    self.assertLessEqual(set(schemas[schema]["required"]), row.keys())
+                    self.assertLessEqual(row.keys(), schemas[schema]["properties"].keys())
+            self.assertEqual(catalog["schema_version"], 1)
+            self.assertGreater(catalog["revision"], 0)
+            for row in answer["data"]:
+                for value in row.values():
+                    self.assertTrue(isinstance(value, str) and value.strip())
+                self.assertLessEqual(set(data["required"]), row.keys())
+                self.assertLessEqual(row.keys(), data["properties"].keys())
+            families = [(f["provider"], f["family"]) for f in catalog["families"]]
+            self.assertTrue(families)
+            self.assertEqual(families, sorted(set(families)))
+            models = {(m["provider"], m["id"]): m for m in catalog["models"]}
+            self.assertEqual(len(models), len(catalog["models"]))
+            self.assertEqual(list(models), sorted((r["provider"], r["id"]) for r in answer["data"]))
+            effective = set()
+            for family in catalog["families"]:
+                provider, key = family["provider"], family["family"]
+                self.assertTrue(provider and key and family["label"])
+                self.assertEqual(models[provider, family["latest"]]["family"], key)
+                choice = family["pin"] or family["latest"]
+                if (provider, choice) in models:
+                    self.assertEqual(family["effective"], choice)
+                    self.assertEqual(models[provider, choice]["family"], key)
+                    effective.add((provider, choice))
+                else:
+                    self.assertIsNone(family["effective"])
+            for key, model in models.items():
+                self.assertIs(model["legacy"], key not in effective)
+                if "version" in model:
+                    self.assertRegex(model["version"], version)
+
+    def test_only_the_launchable_neon_id_is_a_choice_and_helium_has_no_version(self):
+        answer = self.cases["list"]["answer"]
+        models = {m["id"]: m for m in answer["catalog"]["models"]}
+        neon = next(r for r in answer["data"] if r["id"] == "gemini-4-neon")
+        self.assertFalse(models[neon["id"]]["legacy"])
+        self.assertNotIn("family", models[neon["canonical_id"]])
+        self.assertEqual(models["gemini-helium"]["display_name"], "Gemini Helium")
+        self.assertNotIn("version", models["gemini-helium"])
+
+    def test_missing_pin_stops_selection_until_cleared(self):
+        snapshots = [self.cases[k]["answer"]["catalog"] for k in ("pin", "unavailable", "clear")]
+        self.assertLess(snapshots[0]["revision"], snapshots[1]["revision"])
+        self.assertLess(snapshots[1]["revision"], snapshots[2]["revision"])
+        pinned, missing, cleared = [s["families"][0] for s in snapshots]
+        self.assertEqual(pinned["pin"], self.cases["pin"]["request"]["model"])
+        self.assertNotEqual(pinned["pin"], pinned["latest"])
+        self.assertEqual(missing["pin"], pinned["pin"])
+        self.assertIsNone(missing["effective"])
+        self.assertIsNone(cleared["pin"])
+
+
 class CredentialGuard(unittest.TestCase):
     """Enforces Conn's `/api/send` credential-endpoint guard against `docs/openapi.json` on Linux.
 
