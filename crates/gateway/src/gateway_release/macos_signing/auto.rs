@@ -47,8 +47,8 @@ use orbit_proto::macos_signing::{
     COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
     COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
     MAX_BINARY_EXTRACTED_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
-    ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY, SIGNING_HOST, Sha256Hex,
-    is_valid_release_version, is_valid_source_commit,
+    ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY, RemoteControlLaunchAgent,
+    SIGNING_HOST, Sha256Hex, is_valid_release_version, is_valid_source_commit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -2017,18 +2017,32 @@ fn verify_remote_control_zip(bytes: &[u8], version: &str, commit: &str) -> Resul
         .rsplit('/')
         .next()
         .unwrap_or_default();
+    enum Member {
+        Info(&'static str, &'static str),
+        Executable,
+        LaunchAgent(RemoteControlLaunchAgent),
+    }
     let mut files = BTreeMap::new();
-    for (base, id, exe) in [
+    for (base, id, exe, role) in [
         (
             root.to_owned(),
             bundle.bundle_id(),
             bundle.executable_name(),
+            RemoteControlLaunchAgent::Service,
         ),
-        (format!("{root}/{nested}"), helper.identifier(), helper_exe),
+        (
+            format!("{root}/{nested}"),
+            helper.identifier(),
+            helper_exe,
+            RemoteControlLaunchAgent::Helper,
+        ),
     ] {
-        files.insert(format!("{base}/Contents/Info.plist"), Some((id, exe)));
-        files.insert(format!("{base}/Contents/MacOS/{exe}"), None);
-        files.insert(format!("{base}/Contents/Resources/{id}.plist"), None);
+        files.insert(format!("{base}/Contents/Info.plist"), Member::Info(id, exe));
+        files.insert(format!("{base}/Contents/MacOS/{exe}"), Member::Executable);
+        files.insert(
+            format!("{base}/Contents/Resources/{id}.plist"),
+            Member::LaunchAgent(role),
+        );
     }
     let invalid =
         || SignError::PolicyViolation("unexpected Remote Control bundle inventory".into());
@@ -2052,18 +2066,21 @@ fn verify_remote_control_zip(bytes: &[u8], version: &str, commit: &str) -> Resul
         if entry.is_dir() && directories.remove(&name) {
             continue;
         }
+        let member = files.remove(&name).ok_or_else(invalid)?;
         let mode = entry.unix_mode().ok_or_else(invalid)?;
         if entry.size() == 0
             || !matches!(mode & 0o170_000, 0 | 0o100_000)
-            || (mode & 0o111 != 0) != name.contains("/Contents/MacOS/")
+            || (mode & 0o111 != 0) != matches!(member, Member::Executable)
         {
             return Err(invalid());
         }
-        let Some((id, exe)) = files.remove(&name).ok_or_else(invalid)? else {
-            continue;
-        };
         let size = entry.size();
-        if size > MAX_COMMANDER_INFO_PLIST_BYTES {
+        let limit = match member {
+            Member::Executable => continue,
+            Member::Info(..) => MAX_COMMANDER_INFO_PLIST_BYTES,
+            Member::LaunchAgent(_) => RemoteControlLaunchAgent::MAX_BYTES,
+        };
+        if size > limit {
             return Err(invalid());
         }
         let mut xml = String::new();
@@ -2074,6 +2091,11 @@ fn verify_remote_control_zip(bytes: &[u8], version: &str, commit: &str) -> Resul
         if xml.len() as u64 != size {
             return Err(invalid());
         }
+        let (id, exe) = match member {
+            Member::LaunchAgent(role) if role.accepts(xml.as_bytes()) => continue,
+            Member::Info(id, exe) => (id, exe),
+            _ => return Err(invalid()),
+        };
         let plist = parse_top_level_plist_values(&xml)?;
         for (key, want) in [
             ("CFBundleIdentifier", id),

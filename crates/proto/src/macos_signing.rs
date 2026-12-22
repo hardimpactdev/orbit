@@ -702,6 +702,73 @@ impl ApprovedHelper {
     }
 }
 
+/// LaunchAgent templates rendered by the Remote Control installer.
+#[cfg(feature = "macos-signing-plist")]
+#[derive(Debug, Clone, Copy)]
+pub enum RemoteControlLaunchAgent {
+    Service,
+    Helper,
+}
+
+#[cfg(feature = "macos-signing-plist")]
+impl RemoteControlLaunchAgent {
+    /// Bound XML decoding independently of the executable archive size.
+    pub const MAX_BYTES: u64 = 4096;
+
+    /// Validate the template before launchd can resolve an alternate command. The installer
+    /// replaces the service executable directly and only the app directory for the helper.
+    /// Never return parser errors containing untrusted plist data.
+    #[must_use]
+    pub fn accepts(self, xml: &[u8]) -> bool {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Template {
+            label: String,
+            associated_bundle_identifiers: Vec<String>,
+            program_arguments: Vec<String>,
+            #[serde(alias = "BundleProgram")]
+            program: Option<String>,
+        }
+        if xml.len() as u64 > Self::MAX_BYTES {
+            return false;
+        }
+        let Ok(xml) = std::str::from_utf8(xml) else {
+            return false;
+        };
+        let (id, placeholder, suffix, trailing): (_, _, _, &[&str]) = match self {
+            Self::Service => (
+                ApprovedBundle::RemoteControl.bundle_id(),
+                "__EXECUTABLE_PATH__",
+                "",
+                &["serve"],
+            ),
+            Self::Helper => (
+                ApprovedHelper::RemoteControlHelper.identifier(),
+                "__APP_PATH__",
+                "/Contents/MacOS/orbit-remote-control-helper",
+                &[],
+            ),
+        };
+        // The installer substitutes raw text before XML decoding. An entity-encoded
+        // placeholder can decode correctly but never be replaced on installation.
+        let matches = |source: &str, path: &str| {
+            let Ok(template) = plist::from_reader_xml::<_, Template>(source.as_bytes()) else {
+                return false;
+            };
+            template.label == id
+                && template.associated_bundle_identifiers == [id]
+                && template.program.is_none()
+                && template
+                    .program_arguments
+                    .split_first()
+                    .is_some_and(|(exe, args)| {
+                        exe.strip_prefix(path) == Some(suffix) && args == trailing
+                    })
+        };
+        matches(xml, placeholder) && matches(&xml.replace(placeholder, "/probe"), "/probe")
+    }
+}
+
 impl ApprovedBundle {
     /// Exact top-level `.app` directory name inside the input and output ZIP archives.
     #[must_use]
@@ -2073,6 +2140,67 @@ mod tests {
             ApprovedHelper::ConnCefHelper,
             ApprovedHelper::ConnCefRenderer,
         ]
+    }
+
+    #[cfg(feature = "macos-signing-plist")]
+    #[test]
+    fn remote_control_launch_agents_bind_the_installer_commands() {
+        use RemoteControlLaunchAgent::{Helper, Service};
+        let service = include_str!(
+            "../../../apps/remote-control/resources/dev.hardimpact.orbit.remote-control.plist"
+        );
+        let helper = include_str!(
+            "../../../apps/remote-control/macos/Resources/dev.hardimpact.orbit.remote-control.helper.plist"
+        );
+        for (role, xml, id) in [
+            (Service, service, ApprovedBundle::RemoteControl.bundle_id()),
+            (
+                Helper,
+                helper,
+                ApprovedHelper::RemoteControlHelper.identifier(),
+            ),
+        ] {
+            assert!(role.accepts(xml.as_bytes()));
+            let wrong_label = xml.replacen(id, "com.nckrtl.conn-screen", 1);
+            let wrong_association =
+                xml.replace(id, "com.nckrtl.conn-screen")
+                    .replacen("com.nckrtl.conn-screen", id, 1);
+            for bad in [
+                wrong_label,
+                wrong_association,
+                xml.replace(
+                    "<key>Label</key>",
+                    "<key>Program</key><string>/tmp/ConnScreen</string><key>Label</key>",
+                ),
+                xml.replace(
+                    "<key>Label</key>",
+                    "<key>Label</key><string>duplicate</string><key>Label</key>",
+                ),
+            ] {
+                assert!(!role.accepts(bad.as_bytes()));
+            }
+        }
+        assert!(
+            !Helper.accepts(
+                helper
+                    .replace("__APP_PATH__", "&#95;_APP_PATH__")
+                    .as_bytes()
+            )
+        );
+        assert!(
+            !Service.accepts(
+                service
+                    .replace("__EXECUTABLE_PATH__", "conn-server")
+                    .as_bytes()
+            )
+        );
+        assert!(
+            !Helper.accepts(
+                helper
+                    .replace("orbit-remote-control-helper", "ConnScreen")
+                    .as_bytes()
+            )
+        );
     }
 
     #[test]

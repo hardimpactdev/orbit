@@ -4233,6 +4233,7 @@ dependencies = [
  "jsonc-parser",
  "orbit-core-yaml",
  "orbit-hub-operations",
+ "plist",
  "semver",
  "serde",
  "serde_json",

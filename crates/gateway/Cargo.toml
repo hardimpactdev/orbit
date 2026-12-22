@@ -17,7 +17,7 @@ orbit-gateway-nodes = { path = "../gateway-nodes" }
 orbit-gateway-instances = { path = "../gateway-instances" }
 orbit-ai-forwarder = { path = "../ai-forwarder", features = ["guard-store"] }
 orbit-core-yaml = { path = "../core-yaml" }
-orbit-proto = { path = "../proto" }
+orbit-proto = { path = "../proto", features = ["macos-signing-plist"] }
 orbit-atomic-file = { path = "../atomic-file" }
 orbit-redact = { path = "../redact" }
 orbit-gateway-operations.workspace = true

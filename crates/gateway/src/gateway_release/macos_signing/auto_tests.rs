@@ -6518,7 +6518,19 @@ async fn station_fleet_readiness_requires_technician_at_or_descending_from_targe
     assert_eq!(descendant, SigningFleetReadiness::Ready);
 }
 
-fn remote_control_fixture(id: &str, exe: &str) -> (Vec<u8>, Vec<u8>) {
+const SERVICE_AGENT: &str = include_str!(
+    "../../../../../apps/remote-control/resources/dev.hardimpact.orbit.remote-control.plist"
+);
+const HELPER_AGENT: &str = include_str!(
+    "../../../../../apps/remote-control/macos/Resources/dev.hardimpact.orbit.remote-control.helper.plist"
+);
+
+fn remote_control_fixture(
+    id: &str,
+    exe: &str,
+    service_agent: &str,
+    helper_agent: &str,
+) -> (Vec<u8>, Vec<u8>) {
     let info = |id: &str, exe: &str| {
         format!(
             r#"<plist version="1.0"><dict>
@@ -6547,7 +6559,7 @@ fn remote_control_fixture(id: &str, exe: &str) -> (Vec<u8>, Vec<u8>) {
         ),
         (
             "Orbit Remote Control.app/Contents/Resources/dev.hardimpact.orbit.remote-control.plist",
-            b"launchd",
+            service_agent.as_bytes(),
             Some(0o100_644),
         ),
         (
@@ -6562,7 +6574,7 @@ fn remote_control_fixture(id: &str, exe: &str) -> (Vec<u8>, Vec<u8>) {
         ),
         (
             "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/Resources/dev.hardimpact.orbit.remote-control.helper.plist",
-            b"launchd",
+            helper_agent.as_bytes(),
             Some(0o100_644),
         ),
     ]);
@@ -6577,24 +6589,27 @@ fn remote_control_fixture(id: &str, exe: &str) -> (Vec<u8>, Vec<u8>) {
 #[test]
 fn remote_control_binds_verified_zip_and_rejects_station_helper() {
     let dir = tempfile::tempdir().unwrap();
-    for (id, exe, valid) in [
-        (
-            "dev.hardimpact.orbit.remote-control.helper",
-            "orbit-remote-control-helper",
-            true,
-        ),
+    let id = "dev.hardimpact.orbit.remote-control.helper";
+    let exe = "orbit-remote-control-helper";
+    let wrong_command = HELPER_AGENT.replace(exe, "ConnScreen");
+    let wrong_identity = SERVICE_AGENT.replace(
+        "dev.hardimpact.orbit.remote-control",
+        "com.nckrtl.conn-server",
+    );
+    for (id, exe, service, helper, valid) in [
+        (id, exe, SERVICE_AGENT, HELPER_AGENT, true),
         (
             "com.nckrtl.conn-screen",
-            "orbit-remote-control-helper",
+            exe,
+            SERVICE_AGENT,
+            HELPER_AGENT,
             false,
         ),
-        (
-            "dev.hardimpact.orbit.remote-control.helper",
-            "ConnScreen",
-            false,
-        ),
+        (id, "ConnScreen", SERVICE_AGENT, HELPER_AGENT, false),
+        (id, exe, SERVICE_AGENT, wrong_command.as_str(), false),
+        (id, exe, wrong_identity.as_str(), HELPER_AGENT, false),
     ] {
-        let (payload, zip) = remote_control_fixture(id, exe);
+        let (payload, zip) = remote_control_fixture(id, exe, service, helper);
         let candidate =
             verified_candidate(SigningProduct::RemoteControl, COMMIT_1, 4200, 1, 9420, &zip);
         let file = write_downloaded_zip(dir.path(), &zip);
@@ -6626,6 +6641,8 @@ async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
         let (_, zip) = remote_control_fixture(
             "dev.hardimpact.orbit.remote-control.helper",
             "orbit-remote-control-helper",
+            SERVICE_AGENT,
+            HELPER_AGENT,
         );
         let product = SigningProduct::RemoteControl;
         let inspection = SigningInspection {

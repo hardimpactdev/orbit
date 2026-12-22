@@ -71,8 +71,8 @@ use orbit_proto::macos_signing::{
     ALLOW_JIT_ENTITLEMENT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper,
     BinarySignOrder, BinarySignReceipt, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
     MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_EXTRACTED_BYTES, OutputObjectRef,
-    SIGNING_HOST, Sha256Hex, SignOrder, SignedCefRuntimeBinding, TRANSFER_TIMEOUT, TRUSTED_TEAM_ID,
-    error_code,
+    RemoteControlLaunchAgent, SIGNING_HOST, Sha256Hex, SignOrder, SignedCefRuntimeBinding,
+    TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, error_code,
 };
 use orbit_proto::object;
 use serde_json::Value;
@@ -4862,8 +4862,43 @@ fn run_app_sign_body(
             in_file_name: in_name.as_str(),
         });
     }
+    // Capture both installer templates from the sealed input. The signed tree comparison
+    // below also requires their bytes to remain unchanged.
+    let agents = if order.bundle == ApprovedBundle::RemoteControl {
+        Some([
+            (
+                RemoteControlLaunchAgent::Service,
+                "Contents/Resources/dev.hardimpact.orbit.remote-control.plist",
+                "service-launchd.plist",
+            ),
+            (
+                RemoteControlLaunchAgent::Helper,
+                "Contents/Helpers/Orbit Remote Control Helper.app/Contents/Resources/dev.hardimpact.orbit.remote-control.helper.plist",
+                "helper-launchd.plist",
+            ),
+        ])
+    } else {
+        None
+    };
+    for &(_, bundle_rel, in_file_name) in agents.iter().flatten() {
+        baseline_captures.push(ZipCaptureTarget {
+            bundle_rel,
+            in_file_name,
+        });
+    }
     let baseline =
         inspect_and_baseline_zip(scratch, "input.zip", bundle_name, false, &baseline_captures)?;
+    for &(role, _, name) in agents.iter().flatten() {
+        if !scratch
+            .read_in_file(name, RemoteControlLaunchAgent::MAX_BYTES)
+            .is_ok_and(|bytes| role.accepts(&bytes))
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "invalid Remote Control LaunchAgent template",
+            ));
+        }
+    }
     if !matches!(
         baseline.get("Contents/Info.plist"),
         Some(TreeEntry {
@@ -6925,26 +6960,65 @@ mod tests {
             "orbit-remote-control-helper",
             "Orbit Remote Control Helper",
         );
-        for (outer, inner, valid) in [
-            (outer.clone(), inner.clone(), true),
+        let service_agent = include_str!(
+            "../../../../apps/remote-control/resources/dev.hardimpact.orbit.remote-control.plist"
+        );
+        let helper_agent = include_str!(
+            "../../../../apps/remote-control/macos/Resources/dev.hardimpact.orbit.remote-control.helper.plist"
+        );
+        let wrong_helper = helper_agent.replace("orbit-remote-control-helper", "ConnScreen");
+        let override_service = service_agent.replace(
+            "<key>Label</key>",
+            "<key>Program</key><string>synthetic-private-value</string><key>Label</key>",
+        );
+        for (outer, inner, service_agent, helper_agent, valid) in [
+            (
+                outer.clone(),
+                inner.clone(),
+                service_agent,
+                helper_agent,
+                true,
+            ),
+            (
+                outer.clone(),
+                inner.clone(),
+                service_agent,
+                wrong_helper.as_str(),
+                false,
+            ),
+            (
+                outer.clone(),
+                inner.clone(),
+                override_service.as_str(),
+                helper_agent,
+                false,
+            ),
             (
                 outer.replace(bundle.bundle_id(), "com.nckrtl.conn-server"),
                 inner.clone(),
+                service_agent,
+                helper_agent,
                 false,
             ),
             (
                 outer.replace(bundle.executable_name(), "conn-server"),
                 inner.clone(),
+                service_agent,
+                helper_agent,
                 false,
             ),
             (
                 outer.clone(),
                 inner.replace(helper.identifier(), "com.nckrtl.conn-screen"),
+                service_agent,
+                helper_agent,
                 false,
             ),
             (
                 outer,
                 inner.replace("orbit-remote-control-helper", "ConnScreen"),
+                service_agent,
+                helper_agent,
                 false,
             ),
         ] {
@@ -6962,7 +7036,7 @@ mod tests {
                 ZipFixtureEntry {
                     path: "Orbit Remote Control.app/Contents/Resources/dev.hardimpact.orbit.remote-control.plist",
                     unix_mode: 0o100_644,
-                    data: b"launchd",
+                    data: service_agent.as_bytes(),
                 },
                 ZipFixtureEntry {
                     path: "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/Info.plist",
@@ -6977,7 +7051,7 @@ mod tests {
                 ZipFixtureEntry {
                     path: "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/Resources/dev.hardimpact.orbit.remote-control.helper.plist",
                     unix_mode: 0o100_644,
-                    data: b"launchd",
+                    data: helper_agent.as_bytes(),
                 },
             ]);
             let params = order_json(bundle, vec![helper], &zip);
@@ -7009,7 +7083,12 @@ mod tests {
                     ]
                 );
             } else {
-                assert!(result.is_err());
+                assert!(
+                    !result
+                        .unwrap_err()
+                        .message()
+                        .contains("synthetic-private-value")
+                );
                 assert!(runner.signed_order.borrow().is_empty());
             }
         }
