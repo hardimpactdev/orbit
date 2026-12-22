@@ -7729,8 +7729,7 @@ fn extract_and_bind_vault_outer_zip_verifies_sidecar_helpers_appex_and_launch_ag
             std::io::Write::write_all(&mut zw, data).unwrap();
         }
         if let Some((path, target)) = extra_symlink {
-            zw.start_file(path, link_opts).unwrap();
-            std::io::Write::write_all(&mut zw, target.as_bytes()).unwrap();
+            zw.add_symlink(path, target, link_opts).unwrap();
         }
         zw.finish().unwrap();
         cursor.into_inner()

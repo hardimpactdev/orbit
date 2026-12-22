@@ -3556,7 +3556,11 @@ fn verify_vault_unsigned_zip(
                 "unexpected top-level entry {name:?} outside {app_prefix:?} in Vault unsigned ZIP"
             )));
         }
-        if entry.is_symlink() {
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| (mode & 0o170_000) == 0o120_000)
+        {
             return Err(SignError::ArchiveInvalid(format!(
                 "symlink entry {name:?} refused in Vault unsigned ZIP"
             )));
