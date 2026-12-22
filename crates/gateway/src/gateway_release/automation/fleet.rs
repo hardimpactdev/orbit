@@ -65,8 +65,10 @@ const REPLICA_TRANSFER_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(120),
 ];
 
-/// Allow twice a typical ten-minute `tasks.check` before pausing for a stuck order.
-const ACTIVE_ORDER_RETRY_DELAYS: [Duration; 20] = [Duration::from_secs(60); 20];
+/// Allow a full `instance.check` plus ten minutes for the order to finish draining.
+const ACTIVE_ORDER_RETRY_DELAY: Duration = Duration::from_secs(60);
+const ACTIVE_ORDER_RETRIES: usize = (orbit_proto::instance_check::TIMEOUT.as_secs() + 10 * 60)
+    .div_ceil(ACTIVE_ORDER_RETRY_DELAY.as_secs()) as usize;
 
 /// Backoff delays before retrying a failed fleet rollout on the same commit target.
 /// Two retries follow the first failed attempt (3 total consecutive attempts before pausing).
@@ -86,7 +88,7 @@ fn retryable_swap(code: &str, reason: Option<&str>) -> bool {
 fn swap_retry_delays(reason: &str) -> Option<&'static [Duration]> {
     match reason {
         REPLICA_TRANSFER => Some(&REPLICA_TRANSFER_RETRY_DELAYS),
-        ACTIVE_ORDERS => Some(&ACTIVE_ORDER_RETRY_DELAYS),
+        ACTIVE_ORDERS => Some(&[ACTIVE_ORDER_RETRY_DELAY; ACTIVE_ORDER_RETRIES]),
         _ => None,
     }
 }
@@ -446,7 +448,7 @@ fn settle_failure(rollout: &mut Rollout, operation: &Operation) {
         .as_deref()
         .unwrap_or("Fleet convergence failed.");
     let outcome = classify(operation);
-    // The Operation's own code is its first failed node's, which may be a busy canary.
+    // A replica transfer can still be the Operation's first failure alongside a genuine failure.
     let code = outcome
         .failure
         .as_deref()

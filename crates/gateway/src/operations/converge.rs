@@ -4,10 +4,11 @@
 //! ([`crate::converge::plan`]) and sends work only for the items that differ: one `node.converge`
 //! action with the roles, then one `tool.converge` action with the Tools. A node whose items all
 //! match gets no request. Nodes run concurrently, except that a change of the agent Tool goes to
-//! one node first: the rest follow only when that node runs the new agent and passed its checks. A node whose work
+//! one node first. Active orders defer that node and pass the canary to the next candidate.
+//! The rest follow only when the canary runs the new agent and passes its checks. A node whose work
 //! converges `nats` reloads the broker every order travels through, so it goes alone, after every other node, one
 //! broker host at a time; a broker that is in sync gets no order and no reload. The Gateway's serving host
-//! always converges alone last, only after every other node in the batch has succeeded.
+//! always converges alone last, after every other non-deferred node has succeeded.
 //! Each request has the role action timeout as its deadline, so the gather ends within it.
 //!
 //! The plans come from the node states in the node state bucket, so the job records them as its `plan` step before it
@@ -273,8 +274,7 @@ async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
     ready: Vec<(usize, Prepared)>,
     apply_node: impl Fn((usize, Prepared)) -> F,
 ) -> impl Iterator<Item = (usize, JobResult)> {
-    // The serving host runs the Gateway itself: it converges alone last, only after every other
-    // node in the batch has succeeded.
+    // The serving host runs the Gateway itself and converges alone last.
     let (serving, ready): (Vec<_>, Vec<_>) = ready
         .into_iter()
         .partition(|(i, _)| serving_node == Some(targets[*i].node.as_str()));
@@ -284,24 +284,29 @@ async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
         ready.into_iter().partition(|(_, p)| reloads_broker(p));
     let (agent_changes, other_nodes): (Vec<_>, Vec<_>) =
         ready.into_iter().partition(|(_, p)| changes_agent(p));
-    // Only the other agent changes wait for the first one.
+    // A swap refused for active orders never tested the new agent. Keep its failure for
+    // the retry and try the next canary alone before releasing the remaining changes.
     let agent_rollout = async {
         let mut changes = agent_changes.into_iter();
-        let Some(first) = changes.next() else {
-            return (Vec::new(), None);
-        };
-        let (i, first) = apply_node(first).await;
-        let (rest, held_by) = match &first {
-            Ok(_) => (join_all(changes.map(&apply_node)).await, None),
-            Err(cause) => {
-                let held_by = held_by(targets, i, cause);
-                let held = changes
-                    .map(|(j, _)| (j, Err(held(targets, i, &held_by))))
-                    .collect();
-                (held, Some((i, held_by)))
+        let mut results = Vec::with_capacity(changes.len());
+        while let Some(candidate) = changes.next() {
+            let (i, result) = apply_node(candidate).await;
+            match &result {
+                Err(cause) if deferred_for_orders(cause) => results.push((i, result)),
+                Err(cause) => {
+                    let by = held_by(targets, i, cause);
+                    results.push((i, result));
+                    results.extend(changes.map(|(j, _)| (j, Err(held(targets, i, &by)))));
+                    return (results, Some((i, by)));
+                }
+                Ok(_) => {
+                    results.push((i, result));
+                    results.extend(join_all(changes.map(&apply_node)).await);
+                    break;
+                }
             }
-        };
-        (std::iter::once((i, first)).chain(rest).collect(), held_by)
+        }
+        (results, None)
     };
     let (ordinary, (agent, held_by)) = futures::join!(
         join_all(other_nodes.into_iter().map(&apply_node)),
@@ -316,7 +321,9 @@ async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
                 continue;
             }
             let (j, result) = apply_node((j, p)).await;
-            if let Err(cause) = &result {
+            if let Err(cause) = &result
+                && !deferred_for_orders(cause)
+            {
                 held_by = Some((j, self::held_by(targets, j, cause)));
             }
             out.push((j, result));
@@ -327,7 +334,9 @@ async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
     if !serving.is_empty() {
         let blocker = prior_failure.or(held_by).or_else(|| {
             out.iter().find_map(|(i, res)| match res {
-                Err(cause) if cause.code() != HELD => Some((*i, self::held_by(targets, *i, cause))),
+                Err(cause) if cause.code() != HELD && !deferred_for_orders(cause) => {
+                    Some((*i, self::held_by(targets, *i, cause)))
+                }
                 _ => None,
             })
         });
@@ -398,9 +407,11 @@ async fn finish(
             .map(|node| orbit_gateway_core::extensions::node_converged(node)),
     )
     .await;
+    // A deferred swap must not mask the failure of the replacement canary.
     if let Some(first) = failures
         .iter()
-        .find(|err| err.code() != HELD)
+        .find(|err| err.code() != HELD && !deferred_for_orders(err))
+        .or_else(|| failures.iter().find(|err| err.code() != HELD))
         .or_else(|| failures.first())
     {
         let detail = failures
@@ -430,6 +441,10 @@ fn busy_reason(error: &JobError) -> Option<&str> {
         return None;
     }
     error.details()?.get("busy_reason")?.as_str()
+}
+
+fn deferred_for_orders(error: &JobError) -> bool {
+    busy_reason(error) == Some(orbit_proto::BusyReason::ActiveOrders.as_str())
 }
 
 /// A failed node's entry in `result.nodes`: its code, a busy swap's reason, the Tools' answer, and
@@ -1372,6 +1387,16 @@ mod tests {
         prior_failure: Option<(usize, Value)>,
         failing: Option<usize>,
     ) -> (HashMap<usize, JobResult>, Vec<String>) {
+        let failure = failing.map(|i| (i, JobError::from("failed")));
+        sequence_with_failures(ready, serving, prior_failure, failure.as_slice()).await
+    }
+
+    async fn sequence_with_failures(
+        ready: Vec<Prepared>,
+        serving: Option<&str>,
+        prior_failure: Option<(usize, Value)>,
+        failures: &[(usize, JobError)],
+    ) -> (HashMap<usize, JobResult>, Vec<String>) {
         let targets: Vec<_> = (0..ready.len())
             .map(|i| Target {
                 node: format!("n{i}"),
@@ -1389,10 +1414,9 @@ mod tests {
                 events.borrow_mut().push(format!("start n{i}"));
                 tokio::task::yield_now().await;
                 events.borrow_mut().push(format!("end n{i}"));
-                let result = if Some(i) == failing {
-                    Err(JobError::from("failed"))
-                } else {
-                    Ok(json!({}))
+                let result = match failures.iter().find(|(node, _)| *node == i) {
+                    Some((_, error)) => Err(error.clone()),
+                    None => Ok(json!({})),
                 };
                 (i, result)
             },
@@ -1437,6 +1461,86 @@ mod tests {
 
         let (results, _) = sequence(vec![prepared(&["nats"], true)], Some(0)).await;
         assert_eq!(results[&0].as_ref().unwrap_err().message(), "failed");
+    }
+
+    fn active_orders() -> JobError {
+        JobError::coded(super::tools::AGENT_UPDATE_BUSY, "orders still running")
+            .with_details(json!({"busy_reason": "active_orders"}))
+    }
+
+    #[tokio::test]
+    async fn active_orders_pass_the_canary_to_the_next_agent_change() {
+        let (results, events) = sequence_with_failures(
+            vec![
+                prepared(&[], true),
+                prepared(&[], true),
+                prepared(&[], true),
+            ],
+            None,
+            None,
+            &[(0, active_orders())],
+        )
+        .await;
+        assert_eq!(
+            events,
+            [
+                "start n0", "end n0", "start n1", "end n1", "start n2", "end n2"
+            ]
+        );
+        let busy = failed_outcome(results[&0].as_ref().unwrap_err());
+        assert_eq!(busy["busy_reason"], "active_orders");
+        assert!(results[&1].is_ok() && results[&2].is_ok());
+    }
+
+    #[tokio::test]
+    async fn active_orders_do_not_hold_brokers_or_the_serving_host() {
+        let (results, events) = sequence_with_failures(
+            vec![
+                prepared(&[], true),
+                prepared(&["nats"], true),
+                prepared(&["gateway"], true),
+            ],
+            Some("n2"),
+            None,
+            &[(0, active_orders()), (1, active_orders())],
+        )
+        .await;
+        assert_eq!(
+            events,
+            [
+                "start n0", "end n0", "start n1", "end n1", "start n2", "end n2"
+            ]
+        );
+        assert!(results[&2].is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_failed_replacement_canary_holds_broker_and_serving_host() {
+        let (results, events) = sequence_with_failures(
+            vec![
+                prepared(&[], true),
+                prepared(&[], true),
+                prepared(&["nats"], true),
+                prepared(&["gateway"], true),
+            ],
+            Some("n3"),
+            None,
+            &[
+                (0, active_orders()),
+                (
+                    1,
+                    JobError::coded("tool.agent_swap_unconfirmed", "unconfirmed"),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(events, ["start n0", "end n0", "start n1", "end n1"]);
+        for i in [2, 3] {
+            let held = failed_outcome(results[&i].as_ref().unwrap_err());
+            assert_eq!(held["error_code"], HELD);
+            assert_eq!(held["held_by"]["node"], "n1");
+            assert_eq!(held["held_by"]["error_code"], "tool.agent_swap_unconfirmed");
+        }
     }
 
     /// The serving host runs alone last, after canary, peer agent changes, ordinary nodes, and
