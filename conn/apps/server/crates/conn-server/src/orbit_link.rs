@@ -882,7 +882,8 @@ impl HubOwner<'_> {
 /// The Hub's HTTP annotation routes (`/api/v1/annotations`), as Station calls them for the
 /// Orbit Project its Instance serves: intake, list, claim, complete, release, update (PATCH),
 /// reassign, screenshot upload and download, and delete.
-pub(crate) struct HubAnnotationClient {
+#[derive(Clone)]
+pub struct HubAnnotationClient {
     transport: HubTransport,
 }
 
@@ -959,7 +960,16 @@ impl HubAnnotationClient {
         owner: HubOwner<'_>,
         project_id: i64,
     ) -> Result<Vec<Value>, HubCallError> {
-        let query = format!("{}&project_id={project_id}", owner.query());
+        self.list_query(format!("{}&project_id={project_id}", owner.query()))
+            .await
+    }
+
+    /// Deliveries name the owner, which may hold annotations in several Projects.
+    pub(crate) async fn list_owner(&self, owner: HubOwner<'_>) -> Result<Vec<Value>, HubCallError> {
+        self.list_query(owner.query()).await
+    }
+
+    async fn list_query(&self, query: String) -> Result<Vec<Value>, HubCallError> {
         let sent = Sent::default();
         let listed = self.call("GET", format!("/api/v1/annotations?{query}"), sent);
         match listed.await? {
@@ -1081,10 +1091,6 @@ impl HubAnnotationClient {
     }
 
     /// Downloads the screenshot held by the annotation's owner thread.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the upcoming Factory deliver route")
-    )]
     pub(crate) async fn download_screenshot(
         &self,
         id: i64,

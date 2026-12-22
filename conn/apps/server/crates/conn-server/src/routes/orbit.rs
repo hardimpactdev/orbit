@@ -1,6 +1,5 @@
-//! Read routes for a sidecar on the same host (Orbit's agent in a task instance). The Conn
-//! Server never calls Orbit: the agent follows events and pulls the rest. Contract:
-//! `docs/orbit-sidecar.md`.
+//! Orbit sidecar routes. The Technician's prompt session can deliver a Hub annotation with
+//! `orchestration:operate`. The read routes follow `docs/orbit-sidecar.md`.
 //!
 //! - `GET /api/orbit/events`: thread and turn events as server-sent events
 //!   ([`crate::orbit_events`]).
@@ -11,11 +10,14 @@
 //!   of the thread's own conversation ([`conn_engine::task_history`]).
 //! - `GET /api/orbit/threads/{threadId}/children`: the threads it delegated to.
 //!
-//! Every route needs a bearer session with `orchestration:read`, as the orchestration
+//! Every read route needs a bearer session with `orchestration:read`, as the orchestration
 //! snapshot routes do. Answers hold counts, IDs, model names, branch names, paths and commit
 //! subjects; never message text, thread titles, error messages or credentials. The one
 //! exception is the task history export: it holds user and assistant message text, so it and
 //! `/children` also need the Orbit agent's observer session ([`OBSERVER_SUBJECT`]).
+
+#[path = "orbit_delivery.rs"]
+mod delivery;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -32,7 +34,7 @@ use axum::{
     extract::{Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use conn_contract::{SubscribeShellInput, from_json, to_json};
 use conn_engine::{
@@ -47,7 +49,7 @@ use crate::{
     orbit_events::{Tracker, sse_frame},
 };
 
-/// The scope every route here needs.
+/// The scope every read route here needs.
 const SCOPE: &str = "orchestration:read";
 /// The only session subject that may read the task history export and children: the Orbit
 /// agent's read-only relay session (`orbit-agent`'s `relay_args(Access::Observe)`).
@@ -59,6 +61,7 @@ const MAX_CHECKOUTS: usize = 32;
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/orbit/annotations/deliver", post(delivery::deliver))
         .route("/api/orbit/events", get(events))
         .route("/api/orbit/threads/{thread_id}/usage", get(usage))
         .route("/api/orbit/threads/{thread_id}/line-diff", get(line_diff))
@@ -69,16 +72,19 @@ pub(super) fn router() -> Router<AppState> {
 
 /// The session behind the request, checked off the runtime thread (the auth store may read
 /// its file).
-async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+async fn principal(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &'static str,
+) -> Result<crate::auth::Principal, Response> {
     let state = state.clone();
     let headers = headers.clone();
     match tokio::task::spawn_blocking(move || {
-        crate::http::require_scope_blocking(&state, &headers, SCOPE).map(drop)
+        crate::http::require_scope_blocking(&state, &headers, scope)
     })
     .await
     {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(response)) => Err(*response),
+        Ok(result) => result.map_err(|response| *response),
         Err(error) => {
             eprintln!("conn-server: orbit route auth task failed: {error}");
             Err(crate::http::internal_reason("auth_verification_failed"))
@@ -86,30 +92,21 @@ async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response
     }
 }
 
-/// [`authorize`], and the session must be the Orbit agent's observer session. Any other
-/// session, whatever its scopes, is refused with `403`.
+async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    principal(state, headers, SCOPE).await.map(drop)
+}
+
+/// Only the Orbit agent's observer session may export task history or list children.
 async fn authorize_observer(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-    let state = state.clone();
-    let headers = headers.clone();
-    match tokio::task::spawn_blocking(move || {
-        crate::http::require_scope_blocking(&state, &headers, SCOPE)
-            .map(|principal| principal.subject == OBSERVER_SUBJECT)
-    })
-    .await
-    {
-        Ok(Ok(true)) => Ok(()),
-        Ok(Ok(false)) => Err(crate::http::error(
+    if principal(state, headers, SCOPE).await?.subject != OBSERVER_SUBJECT {
+        return Err(crate::http::error(
             StatusCode::FORBIDDEN,
             "OrbitObserverRequiredError",
             "forbidden",
             "observer_required",
-        )),
-        Ok(Err(response)) => Err(*response),
-        Err(error) => {
-            eprintln!("conn-server: orbit route auth task failed: {error}");
-            Err(crate::http::internal_reason("auth_verification_failed"))
-        }
+        ));
     }
+    Ok(())
 }
 
 fn engine(state: &AppState) -> Result<Arc<dyn Engine>, Response> {

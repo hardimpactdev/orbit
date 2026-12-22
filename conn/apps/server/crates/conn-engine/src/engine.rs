@@ -3256,6 +3256,41 @@ impl Engine for SqliteEngine {
         })
     }
 
+    fn message_accepted(
+        &self,
+        thread_id: &str,
+        command_id: &str,
+    ) -> BoxFuture<'_, Result<Option<bool>, String>> {
+        let (thread, command) = (thread_id.to_owned(), command_id.to_owned());
+        Box::pin(async move {
+            self.inner
+                .read(move |store| {
+                    if !store.thread_exists(&thread)? {
+                        return Ok(None);
+                    }
+                    store.accepted_first_message(&command, &thread).map(Some)
+                })
+                .await
+        })
+    }
+
+    fn dispatch_message_once(
+        &self,
+        command: Command,
+    ) -> BoxFuture<'_, Result<bool, EngineError<DispatchCommandError>>> {
+        Box::pin(async move {
+            if !matches!(command, Command::MessageDispatch(_)) {
+                return Err(EngineError::Internal("expected message.dispatch".into()));
+            }
+            let message = to_json(&command);
+            self.inner
+                .dispatch_value(message.clone())
+                .await
+                .map(|(_, replay)| !replay)
+                .map_err(|error| dispatch_refusal(&message, error))
+        })
+    }
+
     fn dispatch(
         &self,
         command: Command,

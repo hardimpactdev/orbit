@@ -594,6 +594,25 @@ pub trait Engine: Send + Sync {
         Box::pin(std::future::ready(Ok(None)))
     }
 
+    /// Whether this message command committed on the live thread. None means no live thread.
+    fn message_accepted(
+        &self,
+        _thread_id: &str,
+        _command_id: &str,
+    ) -> BoxFuture<'_, Result<Option<bool>, String>> {
+        Box::pin(std::future::ready(Err(
+            "message receipts unavailable".into()
+        )))
+    }
+
+    /// Dispatch a message and return true only for the transaction that first accepted it.
+    fn dispatch_message_once(
+        &self,
+        _command: Command,
+    ) -> BoxFuture<'_, Result<bool, EngineError<DispatchCommandError>>> {
+        unsupported("message delivery")
+    }
+
     /// Decides, persists and applies one command. Resolves once its events are committed,
     /// with the sequence of the last event, so a client can wait for it on its streams.
     fn dispatch(

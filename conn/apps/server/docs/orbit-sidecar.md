@@ -7,9 +7,9 @@ Server never calls the Gateway for these.** Code: `crates/conn-server/src/routes
 and `src/orbit_events.rs`; `crates/conn-engine/src/usage.rs`, `checkpoint.rs` (`line_diff`),
 `task_history.rs` and `store/task_history.rs`; `crates/conn-vcs/src/work.rs`.
 
-## Access
+## Read access
 
-- Every route needs `Authorization: Bearer <session token>` with the `orchestration:read`
+- Every read route needs `Authorization: Bearer <session token>` with the `orchestration:read`
   scope. Orbit's held session for the Instance has it.
 - No bearer or an unknown one: `401` with `{"_tag": "EnvironmentAuthInvalidError",
   "code": "auth_invalid", "reason": "missing_credential" | "invalid_credential"}`.
@@ -263,3 +263,26 @@ Deleted children are left out; archived ones are listed. Export each child with 
 | `400` | `invalid_query` | The query string cannot be read. |
 | `404` | `thread_not_found` | The thread is unknown or deleted. |
 | `500` | `orbit_export_failed`, `orbit_children_failed` | The store read failed; the cause is logged, never sent. |
+
+## 5. Annotation delivery
+
+The Technician sends `POST /api/orbit/annotations/deliver` with its `orbit-agent-conn-prompt`
+bearer session and the `orchestration:operate` scope. The JSON body identifies the delivery.
+
+```json
+{"environmentId":"env-1","threadId":"t1","annotationId":42,"revision":3}
+```
+
+The Factory checks its environment and the live thread. It reads the annotation from
+Hub as that owner, including a stored screenshot. On a busy thread the user message
+waits behind the active turn. The engine records `annotation:42:3` with the command,
+so the Technician can retry after a timeout or restart.
+
+| HTTP status | Body | Meaning |
+| --- | --- | --- |
+| 200 | `{"posted":true}` | The engine accepted the message. |
+| 200 | `{"posted":false}` | The engine already accepted this delivery or the annotation is done. |
+| 404 | `{"reason":"thread_not_found"}` | The thread is missing or deleted. |
+| 404 | `{"reason":"annotation_not_found"}` | Hub no longer shows this annotation to the owner. |
+| 409 | `{"reason":"environment_mismatch"}` | The delivery names another Factory. |
+| 502 | `{"reason":"hub_unavailable"}` | The Factory could not read from Hub. |
