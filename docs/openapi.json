@@ -32367,7 +32367,18 @@
             "description": "How many icon changes the Project has accepted, clears included; 0 for a Project that never had one. Send it as `expected_icon_revision` with an icon change."
           },
           "egress_allow_domains": {
-            "$ref": "#/components/schemas/EgressAllowDomains"
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 253
+            },
+            "description": "The Project's egress allow list in first-declared order. Each entry is a lowercase hostname or a leading wildcard such as *.githubusercontent.com. The Hub list is separate.",
+            "example": [
+              "api.github.com",
+              "*.githubusercontent.com"
+            ]
           },
           "external_domains": {
             "type": "array",

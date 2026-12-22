@@ -445,6 +445,8 @@ pub struct Project {
     ///Default Git branch name, or null when unset or generic.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub default_branch: ::std::option::Option<::std::string::String>,
+    ///The Project's egress allow list in first-declared order. Each entry is a lowercase hostname or a leading wildcard such as *.githubusercontent.com. The Hub list is separate.
+    pub egress_allow_domains: ::std::vec::Vec<::std::string::String>,
     ///External website hostnames whose annotation captures belong to the Project, matched exactly: no wildcard or suffix rule. Each is a hostname of at least two DNS labels (ASCII; send an internationalized name in its punycode `xn--` form) with no scheme, credentials, port, path, query, fragment or trailing dot, and not an IP address. Stored lowercase, sorted, each once. Another Project may declare the same hostname; annotation target resolution then answers `ambiguous`. Empty when the Project declares none.
     pub external_domains: ::std::vec::Vec<::std::string::String>,
     ///The Project's shared icon, or null when it has none.

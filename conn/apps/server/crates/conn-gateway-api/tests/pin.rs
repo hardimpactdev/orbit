@@ -6,7 +6,7 @@ use conn_gateway_api::contract;
 use conn_gateway_api::ops::{
     CONTRACT_OPERATION_IDS, ConnEnvironmentUnregister, ConnMeProfile, ConnProfileCreate,
     ConnProfileList, ConnProfileSettingsPatch, ConnProfileSettingsShow, OPERATION_IDS,
-    OperationCancel, RealtimeAuth, RealtimeShow, UNSUPPORTED_OPERATION_IDS,
+    OperationCancel, ProjectList, RealtimeAuth, RealtimeShow, UNSUPPORTED_OPERATION_IDS,
 };
 use conn_gateway_api::{AuthKind, DecodeError, GatewayOperation, Method, types};
 use orbit_gateway_operations::{
@@ -66,6 +66,27 @@ where
 {
     let decoded = O::decode_success(status, &bytes(answer))?;
     Ok(serde_json::to_value(decoded).expect("re-encodes"))
+}
+
+#[test]
+fn egress_allow_project_list_preserves_order_and_external_domains() {
+    let answer = json!({
+        "data": [{
+            "id": 1, "name": "Shop", "slug": "shop", "code": "SHP", "type": "generic",
+            "repository_url": null, "source_access": "github_app", "default_branch": null,
+            "root": null, "node": null, "instructions": null, "mail": "mailpit",
+            "icon": null, "icon_revision": 0, "app_bundle_ids": [],
+            "egress_allow_domains": ["api.github.com", "*.githubusercontent.com"],
+            "external_domains": ["shop.example.com"],
+            "created_at": "2026-12-21T00:00:00Z", "updated_at": "2026-12-21T00:00:00Z"
+        }],
+        "meta": {"next_cursor": null}
+    });
+    let decoded = round_trip::<ProjectList>(200, &answer).expect("decode a page of Projects");
+    assert_eq!(
+        decoded, answer,
+        "project-list must retain both domain lists"
+    );
 }
 
 #[test]
