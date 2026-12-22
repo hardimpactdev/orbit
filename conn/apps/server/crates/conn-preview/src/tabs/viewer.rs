@@ -495,7 +495,7 @@ mod tests {
             std::env::temp_dir().join(format!("conn-preview-cast-{}", conn_support::uuid_v4()));
         let preview = Preview::with_fixture(
             root.clone(),
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chrome.py"),
+            std::path::absolute("tests/fake-chrome.py").unwrap(),
         );
         let opened = preview.invoke("t", "a", "open", json!({})).await.unwrap();
         let tab = opened["tabId"].as_str().unwrap();
