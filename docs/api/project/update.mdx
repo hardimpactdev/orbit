@@ -8,7 +8,7 @@ description: "Update one or more fields on a Project."
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
-- **Execution**: Updates the Project record in the Gateway database and returns HTTP `200 OK` with the updated Project. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields are rejected with `422`. `null` clears `instructions`, `php_version`, `bun_version`, and `nested_fleet`, and, with the Tasks extension enabled, resets its Project settings `task_orchestration`, `task_pr_mode`, `task_check`, and `task_runner`. `null` for any other field is rejected with `422`.
+- **Execution**: Updates the Project record in the Gateway database and returns HTTP `200 OK` with the updated Project. Makes no Git remote read, no node contact, and starts no Operation. Unknown JSON fields are rejected with `422`. `null` clears `instructions`, `php_version`, `bun_version`, and `nested_fleet`, and, with the Tasks extension enabled, resets its Project settings `task_models`, `task_orchestration`, `task_pr_mode`, `task_check`, and `task_runner`. `null` for any other field is rejected with `422`.
 - **Rules**:
   - Send at least one field to change: a Project field (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`, `mail`, `php_version`, or `bun_version`), `nested_fleet`, or an extension's Project setting. An empty JSON object (`{}`) returns `422` (`project.update_required`). A request may change only `nested_fleet` or only an extension setting, such as `{"task_check": null}` with the Tasks extension enabled.
   - A `generic` Project can become a repository Project once, through a conversion request (see [Converting a generic Project](#converting-a-generic-project)). A repository Project can never become `generic`: sending `type: "generic"` to it fails validation.
@@ -46,11 +46,11 @@ With the [Tasks](/concepts/tasks) extension, `task_models` sets the default mode
 }
 ```
 
-- **Roles**: `implementer` and `reviewer`. Send only the roles you want to change. A role set to `null` goes back to the built-in default.
+- **Roles** Omit a role to keep its selection. Set `implementer` or `reviewer` to `null` to inherit that role's Hub default, or its built-in default if the Hub has none. Send `"task_models": null` to clear both Project selections.
 - **Selection**: `provider_instance_id`, `model` and optional `effort` follow the rules of [`task:model-set`](/api/task/model-set#request). Orbit stores the model exactly as sent, and omitting `effort` means the model's own default.
-- **Order**: A task's own choice from [`task:model-set`](/api/task/model-set) wins over this default, and this default wins over the built-in one. The setting changes only turns that start after it is saved.
-- **Reading it**: [`project:show`](/api/project/show) returns the effective value for each role in its top-level `task_models` field, not under `settings`, with `source` `project` when the Project sets it and `default` when the built-in default applies.
-- **Refusals**: An unknown role or field, or an invalid selection, returns `422 validation.failed`. Orbit does not check the model against what a Conn Server offers; the Conn Server refuses an unavailable model or effort when the turn reaches it.
+- **Order** For each turn, the Gateway takes the first selection set for the role, starting with the task override ([`task:model-set`](/api/task/model-set)), followed by the Project default (`task_models`), the Hub default ([`task-models:update`](/api/task-models/update)), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer. Changes apply only to turns the Gateway has yet to freeze.
+- **Reading the defaults** [`project:show`](/api/project/show) returns `task_models` at the top level of the Project. Each role reports `source` as `project` for a Project selection or `default` for either inherited selection. Check [`task-models:show`](/api/task-models/show) to distinguish the Hub default from the built-in one.
+- **Refusals**: An unknown role or field, or an invalid selection, returns `422 validation_failed`. Orbit does not check the model against what a Conn Server offers; the Conn Server refuses an unavailable model or effort when the turn reaches it.
 
 ## Converting a generic Project
 
@@ -118,5 +118,5 @@ A refused conversion changes nothing: every check runs before the Project is sav
 | `422` | `project.update_required` | Request body contained no field to change. |
 | `422` | `project.code_update_separate` | `code` was combined with source fields, or with a conversion from `generic`, in one request. |
 | `422` | `validation.failed` | `"The request data is invalid."` — a field is invalid, `null` where the field cannot be cleared, unknown, or disallowed for the Project type (per-field messages in `error.details`). An invalid `task_check` or `task_runner` also returns this code. |
-| `422` | `validation_failed` | An invalid `task_orchestration` or `task_pr_mode` (the Tasks extension's own code, with an underscore). |
+| `422` | `validation_failed` | An invalid `task_models`, `task_orchestration` or `task_pr_mode` (the Tasks extension's own code, with an underscore). |
 | `500` | `internal` | Internal database error. |
