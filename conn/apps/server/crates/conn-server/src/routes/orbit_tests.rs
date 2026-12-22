@@ -1051,3 +1051,6 @@ async fn orbit_delegated_children_are_listed_by_parent() {
         .await;
     assert_eq!(none["children"], json!([]));
 }
+
+#[path = "orbit_delivery_tests.rs"]
+mod delivery;

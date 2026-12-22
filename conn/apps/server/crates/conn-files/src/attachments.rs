@@ -344,6 +344,41 @@ impl AttachmentStore {
         })
     }
 
+    /// Stage an image received directly by the server for the normal message claim.
+    pub fn stage_image(
+        &self,
+        name: String,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<ChatImageAttachment, String> {
+        use std::io::Write;
+        if !UPLOAD_IMAGE_MIME_TYPES.contains(&mime_type)
+            || bytes.is_empty()
+            || bytes.len() as u64 > MAX_IMAGE_BYTES
+        {
+            return Err("Invalid image upload".into());
+        }
+        self.maybe_sweep(now_ms());
+        let id = format!("{PENDING_SEGMENT}-{}", conn_support::uuid_v4());
+        let extension = mime::image_extension(mime_type, &name);
+        let path = self
+            .path_for(&format!("{id}{extension}"))
+            .ok_or("Invalid image path")?;
+        let mut file = fs::File::create_new(&path).map_err(|e| e.to_string())?;
+        if let Err(error) = file.write_all(bytes) {
+            let _ = fs::remove_file(path);
+            return Err(error.to_string());
+        }
+        Ok(ChatImageAttachment {
+            r#type: lit::Image,
+            id,
+            name,
+            mime_type: mime_type.to_owned(),
+            size_bytes: bytes.len() as i64,
+            source: None,
+        })
+    }
+
     /// `attachments.createUploadUrl`: a pending id and a signed URL to POST the bytes to.
     pub fn create_upload(
         &self,

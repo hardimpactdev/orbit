@@ -769,6 +769,7 @@ async fn feature_services(
     // The Orbit Project's checkout keeps its annotations in the Orbit Hub (8D-1a Pt2c-i). An
     // inert copy must not write to the Hub as the original. Reading the Gateway's address
     // reads a state file: off the runtime thread.
+    let mut annotation_delivery = None;
     if !inert {
         let dir = state_dir.to_owned();
         let client = tokio::task::spawn_blocking(move || {
@@ -781,6 +782,7 @@ async fn feature_services(
             // Managed projects then fail loudly; they never fall back to SQLite.
             eprintln!("conn-server: annotations reach no Orbit Hub: {error}");
         }
+        annotation_delivery = client.as_ref().ok().cloned();
         let hub = crate::hub_annotations::HubAnnotations::new(
             client,
             environment,
@@ -800,6 +802,7 @@ async fn feature_services(
         )),
         scheduled_tasks: Some(scheduled_tasks),
         annotations: Some(annotations),
+        annotation_delivery,
         devices: Some(crate::methods::devices::start(environment.clone())),
         tool_results: Some(tool_results),
     })
