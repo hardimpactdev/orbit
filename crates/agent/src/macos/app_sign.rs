@@ -8,7 +8,9 @@
 //!
 //! ## Scope
 //!
-//! Three closed release signing target families are operable over `macos.app_sign`:
+//! Closed release signing targets include:
+//! - **Remote Control** (`ApprovedBundle::RemoteControl`) signs its helper first and requires
+//!   Apple notarization of the verified ZIP using the login keychain profile `orbit-notary`.
 //! - **Agent Station** (`ApprovedBundle::Station`): `.app` bundle release signing target
 //!   (zero entitlements, library validation intact, no `signed_cef_runtime`).
 //! - **Orbit Agent** (`ApprovedBundle::OrbitAgent`): `Orbit Agent.app` Darwin Technician bundle
@@ -99,6 +101,7 @@ pub(crate) const TAR_PATH: &str = "/usr/bin/tar";
 pub(crate) const SECURITY_PATH: &str = "/usr/bin/security";
 pub(crate) const CODESIGN_PATH: &str = "/usr/bin/codesign";
 pub(crate) const PLUTIL_PATH: &str = "/usr/bin/plutil";
+const XCRUN_PATH: &str = "/usr/bin/xcrun";
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Bounded timeouts for individual fixed system tool invocations.
@@ -2786,6 +2789,7 @@ pub(crate) fn is_macho_header(bytes: &[u8]) -> bool {
 const fn primary_bundle_display_name(bundle: ApprovedBundle) -> Option<&'static str> {
     match bundle {
         ApprovedBundle::ConnGpui => Some("Commander"),
+        ApprovedBundle::RemoteControl => Some("Orbit Remote Control"),
         ApprovedBundle::Station | ApprovedBundle::OrbitAgent | ApprovedBundle::Orbit => None,
     }
 }
@@ -2877,7 +2881,12 @@ fn validate_bundle_policy(
     check_plist("CFBundleExecutable", bundle.executable_name())?;
     check_plist("CFBundlePackageType", "APPL")?;
     check_plist("CFBundleShortVersionString", release_version)?;
-    check_plist(bundle.source_commit_plist_key(), source_commit)?;
+    // Remote Control is bound to the verified CI commit by the ordered archive digest.
+    if bundle != ApprovedBundle::RemoteControl
+        || plist.all_keys.contains(bundle.source_commit_plist_key())
+    {
+        check_plist(bundle.source_commit_plist_key(), source_commit)?;
+    }
     // A bundle under its primary (renamed) directory must carry the matching visible name. A
     // legacy transition directory (`Commander.app`) predates the rename, so its CFBundleName is
     // not pinned; it is otherwise held to the identical identity, helper and entitlement policy.
@@ -2888,6 +2897,7 @@ fn validate_bundle_policy(
         check_plist("CFBundleDisplayName", display_name)?;
     }
     match plist.strings.get("CFBundleIconFile").map(String::as_str) {
+        None if bundle == ApprovedBundle::RemoteControl => {}
         Some(actual) if bundle.matches_icon_plist_value(actual) => {}
         Some(_) => {
             return Err(ActionError::coded(
@@ -3088,8 +3098,15 @@ fn validate_bundle_policy(
         }
     }
 
-    let required_icon = bundle.icon_relative_path();
-    match inventory.get(required_icon) {
+    // The headless Remote Control service ships its LaunchAgent instead of a dock icon.
+    let launch_agent;
+    let required_resource = if bundle == ApprovedBundle::RemoteControl {
+        launch_agent = format!("Contents/Resources/{}.plist", bundle.bundle_id());
+        launch_agent.as_str()
+    } else {
+        bundle.icon_relative_path()
+    };
+    match inventory.get(required_resource) {
         Some(TreeEntry {
             kind: EntryKind::File { size, .. },
             ..
@@ -3097,7 +3114,7 @@ fn validate_bundle_policy(
         _ => {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                format!("{required_icon}: required app icon file is missing or empty in bundle"),
+                format!("{required_resource}: required app resource is missing or empty in bundle"),
             ));
         }
     }
@@ -5169,6 +5186,39 @@ fn run_app_sign_body(
     // 9. Refuse upload if the order was cancelled or expired while signing/verifying.
     check_not_fenced(controls)?;
 
+    if order.bundle == ApprovedBundle::RemoteControl {
+        // Submit only the sealed, signature-verified archive. Authentication stays in
+        // mini's login keychain. Neither the order nor CI can select credentials.
+        #[derive(serde::Deserialize)]
+        struct Submission {
+            status: String,
+        }
+        let output = tools.run(
+            XCRUN_PATH,
+            &[
+                "notarytool",
+                "submit",
+                sealed_out_zip_str,
+                "--keychain-profile",
+                "orbit-notary",
+                "--wait",
+                "--output-format",
+                "json",
+            ],
+            Duration::from_secs(480),
+            error_code::VERIFY_FAILED,
+            "notarize Remote Control",
+        )?;
+        if !matches!(serde_json::from_str::<Submission>(&output.stdout), Ok(result) if result.status == "Accepted")
+        {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "Apple did not confirm Remote Control notarization",
+            ));
+        }
+        check_not_fenced(controls)?;
+    }
+
     // 10. Upload immutable verified `in/signed.zip` once (create-once) and confirm digest stability.
     let (uploaded_bytes, uploaded_sha) = objects
         .upload(
@@ -6237,6 +6287,7 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct Faults {
+        reject_notarization: bool,
         managername_output: Option<String>,
         security_output: Option<String>,
         hv_vmm_present: Option<String>,
@@ -6317,6 +6368,7 @@ mod tests {
                             | TAR_PATH
                             | PLUTIL_PATH
                             | CODESIGN_PATH
+                            | XCRUN_PATH
                     )
                 })
                 .map(|rel| env_idx + 1 + rel)
@@ -6354,6 +6406,28 @@ mod tests {
             };
             let fail = |msg: String| ToolRunError::Failed(msg);
             match tool {
+                XCRUN_PATH => {
+                    assert_eq!(&args[..2], ["notarytool", "submit"]);
+                    assert!(args[2].ends_with("/in/signed.zip"));
+                    assert_eq!(
+                        &args[3..],
+                        [
+                            "--keychain-profile",
+                            "orbit-notary",
+                            "--wait",
+                            "--output-format",
+                            "json"
+                        ]
+                    );
+                    if self.faults.reject_notarization {
+                        ok(
+                            r#"{"status":"Invalid","message":"synthetic-private-value"}"#.into(),
+                            "synthetic-private-value".into(),
+                        )
+                    } else {
+                        ok(r#"{"status":"Accepted"}"#.into(), String::new())
+                    }
+                }
                 LAUNCHCTL_PATH => {
                     assert_eq!(args, ["managername"]);
                     let stdout = self
@@ -6651,7 +6725,8 @@ mod tests {
                                 fs::write(&p, resigned).map_err(|e| fail(e.to_string()))?;
                             }
                             let is_nested_helper = target.file_name().and_then(|n| n.to_str())
-                                == Some("Factory Portal.app");
+                                == Some("Factory Portal.app")
+                                || target.ends_with("Orbit Remote Control Helper.app");
                             if !is_nested_helper && self.faults.tamper_resource_on_sign {
                                 fs::write(
                                     target.join("Contents/Resources/AppIcon.icns"),
@@ -6819,6 +6894,125 @@ mod tests {
             output_object: ObjectKey::parse("sign-out-0000001").unwrap(),
         };
         serde_json::to_value(order).unwrap()
+    }
+
+    #[test]
+    fn signs_remote_control_inside_out_and_refuses_mixed_identities() {
+        let bundle = ApprovedBundle::RemoteControl;
+        let helper = ApprovedHelper::RemoteControlHelper;
+        let service = fake_macho(b"remote-control");
+        let screen = fake_macho(b"remote-control-helper");
+        let info = |id: &str, exe: &str, name: &str| {
+            format!(
+                r#"<?xml version="1.0"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>{name}</string>
+<key>CFBundleDisplayName</key><string>{name}</string>
+<key>CFBundleIdentifier</key><string>{id}</string>
+<key>CFBundleExecutable</key><string>{exe}</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+</dict></plist>"#
+            )
+        };
+        let outer = info(
+            bundle.bundle_id(),
+            bundle.executable_name(),
+            "Orbit Remote Control",
+        );
+        let inner = info(
+            helper.identifier(),
+            "orbit-remote-control-helper",
+            "Orbit Remote Control Helper",
+        );
+        for (outer, inner, valid) in [
+            (outer.clone(), inner.clone(), true),
+            (
+                outer.replace(bundle.bundle_id(), "com.nckrtl.conn-server"),
+                inner.clone(),
+                false,
+            ),
+            (
+                outer.replace(bundle.executable_name(), "conn-server"),
+                inner.clone(),
+                false,
+            ),
+            (
+                outer.clone(),
+                inner.replace(helper.identifier(), "com.nckrtl.conn-screen"),
+                false,
+            ),
+            (
+                outer,
+                inner.replace("orbit-remote-control-helper", "ConnScreen"),
+                false,
+            ),
+        ] {
+            let zip = build_zip(&[
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/Info.plist",
+                    unix_mode: 0o100_644,
+                    data: outer.as_bytes(),
+                },
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/MacOS/orbit-remote-control",
+                    unix_mode: 0o100_755,
+                    data: &service,
+                },
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/Resources/dev.hardimpact.orbit.remote-control.plist",
+                    unix_mode: 0o100_644,
+                    data: b"launchd",
+                },
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/Info.plist",
+                    unix_mode: 0o100_644,
+                    data: inner.as_bytes(),
+                },
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/MacOS/orbit-remote-control-helper",
+                    unix_mode: 0o100_755,
+                    data: &screen,
+                },
+                ZipFixtureEntry {
+                    path: "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/Resources/dev.hardimpact.orbit.remote-control.helper.plist",
+                    unix_mode: 0o100_644,
+                    data: b"launchd",
+                },
+            ]);
+            let params = order_json(bundle, vec![helper], &zip);
+            if valid {
+                let rejected = FakeRunner::with_faults(Faults {
+                    reject_notarization: true,
+                    ..Faults::default()
+                });
+                let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
+                let err = run(&mini_root_host(), &objects, &rejected, &params).unwrap_err();
+                assert!(!err.message().contains("synthetic-private-value"));
+                assert!(objects.out_bucket.borrow().is_empty());
+            }
+            let objects = FakeObjects::with_input("sign-in-00000001", zip);
+            let runner = FakeRunner::new();
+            let result = run(&mini_root_host(), &objects, &runner, &params);
+            if valid {
+                let receipt: AppSignReceipt = serde_json::from_value(result.unwrap()).unwrap();
+                assert_eq!(receipt.signed_helpers, [helper]);
+                assert_eq!(receipt.team_id, "9SVJ4SYB9B");
+                assert_eq!(
+                    *runner.signed_order.borrow(),
+                    vec![
+                        (
+                            "Orbit Remote Control Helper.app".into(),
+                            helper.identifier().into()
+                        ),
+                        (bundle.bundle_name().into(), bundle.bundle_id().into()),
+                    ]
+                );
+            } else {
+                assert!(result.is_err());
+                assert!(runner.signed_order.borrow().is_empty());
+            }
+        }
     }
 
     #[test]

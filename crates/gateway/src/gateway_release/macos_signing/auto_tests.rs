@@ -49,6 +49,7 @@ const UNSIGNED_STATION_ZIP: &[u8] = b"PK\x03\x04unsigned-station-bundle-v1";
 const UNSIGNED_STATION_ZIP_CHANGED: &[u8] = b"PK\x03\x04unsigned-station-bundle-v2-changed";
 const SIGNED_STATION_ZIP: &[u8] = b"PK\x03\x04signed-station-bundle-ok";
 const SIGNED_COMMANDER_ZIP: &[u8] = b"PK\x03\x04signed-commander-bundle-ok";
+const SIGNED_REMOTE_CONTROL_ZIP: &[u8] = b"PK\x03\x04signed-remote-control";
 const SIGNED_ORBIT_ZIP: &[u8] = b"PK\x03\x04signed-orbit-bundle-ok";
 const CEF_ARCHIVE_SHA256_1: &str =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -370,6 +371,7 @@ fn make_recording_signing_agent(
                     ApprovedBundle::ConnGpui => SIGNED_COMMANDER_ZIP,
                     ApprovedBundle::OrbitAgent => &signed_tarball,
                     ApprovedBundle::Orbit => SIGNED_ORBIT_ZIP,
+                    ApprovedBundle::RemoteControl => SIGNED_REMOTE_CONTROL_ZIP,
                 };
                 agent.put_object(
                     &out_bucket,
@@ -611,6 +613,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 darwin_technician: ProductDiscovery::Candidate(tech_cand_1.clone()),
                 commander: ProductDiscovery::None,
                 orbit_app: ProductDiscovery::None,
+                remote_control: ProductDiscovery::None,
                 commander_ios: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
@@ -628,7 +631,9 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                         SigningProduct::AgentStation => station_zip_1.clone(),
                         SigningProduct::DarwinTechnician => tech_zip_1.clone(),
                         SigningProduct::Commander => unreachable!("no Commander in this test"),
-                        SigningProduct::OrbitApp => unreachable!("no OrbitApp in this test"),
+                        SigningProduct::RemoteControl | SigningProduct::OrbitApp => {
+                            unreachable!("no OrbitApp in this test")
+                        }
                         SigningProduct::CommanderIos => {
                             unreachable!("no CommanderIos in this test")
                         }
@@ -763,6 +768,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 darwin_technician: ProductDiscovery::None,
                 commander: ProductDiscovery::None,
                 orbit_app: ProductDiscovery::None,
+                remote_control: ProductDiscovery::None,
                 commander_ios: ProductDiscovery::None,
             };
             reconcile(
@@ -844,6 +850,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             darwin_technician: ProductDiscovery::Candidate(tech_cand_1.clone()),
             commander: ProductDiscovery::None,
             orbit_app: ProductDiscovery::None,
+            remote_control: ProductDiscovery::None,
             commander_ios: ProductDiscovery::None,
         };
         reconcile(
@@ -858,7 +865,9 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                     SigningProduct::AgentStation => station_zip_1.clone(),
                     SigningProduct::DarwinTechnician => tech_zip_1.clone(),
                     SigningProduct::Commander => unreachable!("no Commander in this test"),
-                    SigningProduct::OrbitApp => unreachable!("no OrbitApp in this test"),
+                    SigningProduct::RemoteControl | SigningProduct::OrbitApp => {
+                        unreachable!("no OrbitApp in this test")
+                    }
                     SigningProduct::CommanderIos => unreachable!("no CommanderIos in this test"),
                 };
                 let dir = dir.to_path_buf();
@@ -891,6 +900,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             darwin_technician: ProductDiscovery::None,
             commander: ProductDiscovery::None,
             orbit_app: ProductDiscovery::None,
+            remote_control: ProductDiscovery::None,
             commander_ios: ProductDiscovery::None,
         };
         reconcile(
@@ -1007,6 +1017,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         darwin_technician: ProductDiscovery::Candidate(cand),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
 
@@ -1067,6 +1078,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         darwin_technician: inspection.darwin_technician.clone(),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     let outcome = reconcile(
@@ -1404,6 +1416,7 @@ async fn automation_gating_blocks_when_disabled_paused_unadopted_or_during_self_
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     let gateway_ref = gateway.clone();
@@ -1769,6 +1782,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
@@ -1870,6 +1884,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
@@ -1945,6 +1960,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     reconcile_with_policy(
@@ -2057,6 +2073,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
@@ -2095,6 +2112,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
@@ -2138,6 +2156,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     let outcome_0 = reconcile_with_policy(
@@ -2235,6 +2254,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
@@ -2476,6 +2496,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     let post_outcome = reconcile_with_policy(
@@ -3032,6 +3053,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 darwin_technician: ProductDiscovery::None,
                 commander: ProductDiscovery::Candidate(cmd_cand_1.clone()),
                 orbit_app: ProductDiscovery::None,
+                remote_control: ProductDiscovery::None,
                 commander_ios: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
@@ -3125,6 +3147,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 darwin_technician: ProductDiscovery::None,
                 commander: ProductDiscovery::Candidate(cmd_cand_rebuilt),
                 orbit_app: ProductDiscovery::None,
+                remote_control: ProductDiscovery::None,
                 commander_ios: ProductDiscovery::None,
             };
             reconcile_products(
@@ -3180,6 +3203,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             darwin_technician: ProductDiscovery::None,
             commander: ProductDiscovery::Candidate(cmd_cand_1.clone()),
             orbit_app: ProductDiscovery::None,
+            remote_control: ProductDiscovery::None,
             commander_ios: ProductDiscovery::None,
         };
         reconcile_products(
@@ -3224,6 +3248,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             darwin_technician: ProductDiscovery::None,
             commander: ProductDiscovery::Candidate(cmd_cand_changed),
             orbit_app: ProductDiscovery::None,
+            remote_control: ProductDiscovery::None,
             commander_ios: ProductDiscovery::None,
         };
         reconcile_products(
@@ -3354,6 +3379,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             &cmd_outer,
         )),
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
 
@@ -3378,6 +3404,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
                 SigningProduct::DarwinTechnician => tech_zip.clone(),
                 SigningProduct::Commander
                 | SigningProduct::OrbitApp
+                | SigningProduct::RemoteControl
                 | SigningProduct::CommanderIos => unreachable!(),
             };
             let dir = dir.to_path_buf();
@@ -3451,6 +3478,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             darwin_technician: ProductDiscovery::None,
             commander: inspection.commander.clone(),
             orbit_app: ProductDiscovery::None,
+            remote_control: ProductDiscovery::None,
             commander_ios: ProductDiscovery::None,
         };
         let res = reconcile_products(
@@ -3945,6 +3973,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
                 unreachable!("OrbitAgent bundle signing is not triggered by Hub tests yet")
             }
             ApprovedBundle::Orbit => SIGNED_ORBIT_ZIP,
+            ApprovedBundle::RemoteControl => SIGNED_REMOTE_CONTROL_ZIP,
         };
         let agent = slot_cb
             .lock()
@@ -4029,6 +4058,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
             &cmd_outer,
         )),
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
 
@@ -4249,6 +4279,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
             &gpui_new_outer,
         )),
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
 
@@ -4307,6 +4338,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
             &proof_old_outer,
         )),
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     let hub = hub_caller(&gateway).await.unwrap();
@@ -4576,6 +4608,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::Candidate(cand_1.clone()),
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
 
@@ -4718,6 +4751,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::Candidate(cand_2.clone()),
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
 
@@ -5048,6 +5082,7 @@ async fn commander_cef_resolver_verifies_real_228_persisted_sqlite_record_and_li
             &cmd_outer,
         )),
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
     let out = reconcile_products(
@@ -5135,6 +5170,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         darwin_technician: ProductDiscovery::Candidate(tech_cand_1),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
 
@@ -5331,6 +5367,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         darwin_technician: ProductDiscovery::Candidate(tech_cand_2),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
 
@@ -5536,6 +5573,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         darwin_technician: ProductDiscovery::Candidate(tech_cand_2),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
 
@@ -5668,6 +5706,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         darwin_technician: ProductDiscovery::Candidate(tech_cand_4),
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
 
@@ -6384,6 +6423,7 @@ async fn station_fleet_readiness_requires_technician_at_or_descending_from_targe
         darwin_technician: ProductDiscovery::None,
         commander: ProductDiscovery::None,
         orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
     };
 
@@ -6476,4 +6516,166 @@ async fn station_fleet_readiness_requires_technician_at_or_descending_from_targe
     .await
     .unwrap();
     assert_eq!(descendant, SigningFleetReadiness::Ready);
+}
+
+fn remote_control_fixture(id: &str, exe: &str) -> (Vec<u8>, Vec<u8>) {
+    let info = |id: &str, exe: &str| {
+        format!(
+            r#"<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>{id}</string>
+<key>CFBundleExecutable</key><string>{exe}</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.0</string>
+</dict></plist>"#
+        )
+    };
+    let outer = info(
+        "dev.hardimpact.orbit.remote-control",
+        "orbit-remote-control",
+    );
+    let inner = info(id, exe);
+    let payload = make_outer_zip(&[
+        (
+            "Orbit Remote Control.app/Contents/Info.plist",
+            outer.as_bytes(),
+            Some(0o100_644),
+        ),
+        (
+            "Orbit Remote Control.app/Contents/MacOS/orbit-remote-control",
+            b"service",
+            Some(0o100_755),
+        ),
+        (
+            "Orbit Remote Control.app/Contents/Resources/dev.hardimpact.orbit.remote-control.plist",
+            b"launchd",
+            Some(0o100_644),
+        ),
+        (
+            "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/Info.plist",
+            inner.as_bytes(),
+            Some(0o100_644),
+        ),
+        (
+            "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/MacOS/orbit-remote-control-helper",
+            b"screen",
+            Some(0o100_755),
+        ),
+        (
+            "Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app/Contents/Resources/dev.hardimpact.orbit.remote-control.helper.plist",
+            b"launchd",
+            Some(0o100_644),
+        ),
+    ]);
+    let zip = make_outer_zip(&[(
+        "orbit-remote-control-0.1.0-macos-arm64-unsigned.zip",
+        &payload,
+        Some(0o100_644),
+    )]);
+    (payload, zip)
+}
+
+#[test]
+fn remote_control_binds_verified_zip_and_rejects_station_helper() {
+    let dir = tempfile::tempdir().unwrap();
+    for (id, exe, valid) in [
+        (
+            "dev.hardimpact.orbit.remote-control.helper",
+            "orbit-remote-control-helper",
+            true,
+        ),
+        (
+            "com.nckrtl.conn-screen",
+            "orbit-remote-control-helper",
+            false,
+        ),
+        (
+            "dev.hardimpact.orbit.remote-control.helper",
+            "ConnScreen",
+            false,
+        ),
+    ] {
+        let (payload, zip) = remote_control_fixture(id, exe);
+        let candidate =
+            verified_candidate(SigningProduct::RemoteControl, COMMIT_1, 4200, 1, 9420, &zip);
+        let file = write_downloaded_zip(dir.path(), &zip);
+        let result = extract_and_bind_artifact_zip(&candidate, file.file.path(), None);
+        if valid {
+            let bound = result.unwrap();
+            assert_eq!(bound.input_sha256, sha256_hex(&payload));
+            assert!(
+                matches!(bound.artifact, ApprovedArtifact::App(release) if release.target() == ReleaseTarget::RemoteControl)
+            );
+        } else {
+            assert!(matches!(result, Err(SignError::PolicyViolation(_))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
+    let (_dir, db_path) = private_test_db_dir();
+    let key = laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let agent = make_signing_agent(calls.clone(), Arc::new(Vec::new()));
+    let app = crate::app::testing_on(&db_path, &key, agent);
+    app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        record_serving().await;
+        let gateway = state(&app).await;
+        register_mini_baseline(&gateway).await;
+        let (_, zip) = remote_control_fixture(
+            "dev.hardimpact.orbit.remote-control.helper",
+            "orbit-remote-control-helper",
+        );
+        let product = SigningProduct::RemoteControl;
+        let inspection = SigningInspection {
+            branch_head: COMMIT_1.into(),
+            main_commits: vec![COMMIT_1.into(), TRUSTED_BASELINE_SIGNER_COMMIT.into()],
+            agent_station: ProductDiscovery::None,
+            darwin_technician: ProductDiscovery::None,
+            commander: ProductDiscovery::None,
+            orbit_app: ProductDiscovery::None,
+            remote_control: ProductDiscovery::Candidate(verified_candidate(
+                product, COMMIT_1, 4200, 1, 9420, &zip,
+            )),
+            commander_ios: ProductDiscovery::None,
+        };
+        for _ in 0..2 {
+            reconcile(
+                &gateway,
+                &db_path,
+                Some(TRUSTED_BASELINE_SIGNER_COMMIT),
+                &inspection,
+                fast_timeouts(),
+                || async { Ok(true) },
+                |candidate, dir| {
+                    assert_eq!(candidate.product, product);
+                    let file = write_downloaded_zip(dir, &zip);
+                    async move { Ok(file) }
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let hub = hub_caller(&gateway).await.unwrap();
+        let rec = idb::find(
+            &hub.idempotency_scope,
+            action::MACOS_APP_SIGN,
+            &format!("auto:remote-control:{COMMIT_1}"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let path = retention_storage_root(&db_path)
+            .unwrap()
+            .join(rec.operation_id.to_string())
+            .join("signed.zip");
+        assert_eq!(fs::read(path).unwrap(), SIGNED_REMOTE_CONTROL_ZIP);
+        let (storage, filename) =
+            crate::gateway_release::release_storage::product_artifact(product, COMMIT_1).unwrap();
+        assert_eq!(storage.as_str(), "macos/remote-control");
+        assert_eq!(filename, "orbit-remote-control-macos-arm64.zip");
+    })
+    .await;
 }

@@ -534,6 +534,8 @@ pub const COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS: &[ApprovedHelper
 pub enum ApprovedBundle {
     /// Station (`Conn Server.app`, `com.nckrtl.conn-server`) — operable `.app` signing target.
     Station,
+    /// Standalone Orbit Remote Control service.
+    RemoteControl,
     /// Commander release bundle (`Commander.app`, `com.nckrtl.conn`) — operable `.app` signing
     /// target gated on a Hub-verified [`SignedCefRuntimeBinding`]. The variant keeps its historical
     /// `conn_gpui` wire name; see [`Self::transition_legacy_bundle_names`] for the legacy
@@ -582,6 +584,8 @@ pub enum ApprovedHelper {
     /// Factory Portal screen helper nested `.app` bundle
     /// (`Contents/Helpers/Factory Portal.app`, `com.nckrtl.conn-screen`, 0 entitlements).
     FactoryPortal,
+    /// Screen helper sealed inside Orbit Remote Control.app.
+    RemoteControlHelper,
 }
 
 impl ApprovedHelper {
@@ -604,6 +608,9 @@ impl ApprovedHelper {
                 "Contents/Helpers/Commander CEF Host.app/Contents/MacOS/conn-cef-host"
             }
             Self::FactoryPortal => "Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+            Self::RemoteControlHelper => {
+                "Contents/Helpers/Orbit Remote Control Helper.app/Contents/MacOS/orbit-remote-control-helper"
+            }
         }
     }
 
@@ -621,6 +628,7 @@ impl ApprovedHelper {
             | Self::ConnCefHostRenderer => None,
             Self::ConnCefHost => Some(COMMANDER_CEF_HOST_BUNDLE_PATH),
             Self::FactoryPortal => Some("Contents/Helpers/Factory Portal.app"),
+            Self::RemoteControlHelper => Some("Contents/Helpers/Orbit Remote Control Helper.app"),
         }
     }
 
@@ -639,7 +647,8 @@ impl ApprovedHelper {
             | Self::ConnCefRenderer
             | Self::ConnPanelService
             | Self::ConnCefHost
-            | Self::FactoryPortal => None,
+            | Self::FactoryPortal
+            | Self::RemoteControlHelper => None,
         }
     }
 
@@ -648,7 +657,7 @@ impl ApprovedHelper {
     /// `Contents/Resources/<identifier>.plist`.
     #[must_use]
     pub const fn is_launchd_helper_bundle(self) -> bool {
-        matches!(self, Self::FactoryPortal)
+        matches!(self, Self::FactoryPortal | Self::RemoteControlHelper)
     }
 
     /// Exact code-signing identifier embedded when signing this helper.
@@ -662,6 +671,7 @@ impl ApprovedHelper {
             Self::ConnPanelService => "com.nckrtl.conn.panel-service",
             Self::ConnCefHost => "com.nckrtl.conn.cef-host",
             Self::FactoryPortal => "com.nckrtl.conn-screen",
+            Self::RemoteControlHelper => "dev.hardimpact.orbit.remote-control.helper",
         }
     }
 
@@ -679,7 +689,8 @@ impl ApprovedHelper {
             | Self::ConnPanelService
             | Self::ConnCefHostHelper
             | Self::ConnCefHost
-            | Self::FactoryPortal => &[],
+            | Self::FactoryPortal
+            | Self::RemoteControlHelper => &[],
             Self::ConnCefRenderer | Self::ConnCefHostRenderer => &[ALLOW_JIT_ENTITLEMENT],
         }
     }
@@ -697,6 +708,7 @@ impl ApprovedBundle {
     pub const fn bundle_name(self) -> &'static str {
         match self {
             Self::Station => "Conn Server.app",
+            Self::RemoteControl => "Orbit Remote Control.app",
             Self::ConnGpui => "Commander.app",
             Self::OrbitAgent => "Orbit Agent.app",
             Self::Orbit => "Orbit.app",
@@ -714,7 +726,7 @@ impl ApprovedBundle {
     pub const fn transition_legacy_bundle_names(self) -> &'static [&'static str] {
         match self {
             Self::ConnGpui => &[LEGACY_CONN_GPUI_BUNDLE_NAME],
-            Self::Station | Self::OrbitAgent | Self::Orbit => &[],
+            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
         }
     }
 
@@ -730,6 +742,7 @@ impl ApprovedBundle {
     pub const fn bundle_id(self) -> &'static str {
         match self {
             Self::Station => "com.nckrtl.conn-server",
+            Self::RemoteControl => "dev.hardimpact.orbit.remote-control",
             Self::ConnGpui => "com.nckrtl.conn",
             Self::OrbitAgent => ORBIT_AGENT_IDENTIFIER,
             Self::Orbit => "dev.hardimpact.orbit",
@@ -741,6 +754,7 @@ impl ApprovedBundle {
     pub const fn executable_name(self) -> &'static str {
         match self {
             Self::Station => "conn-server",
+            Self::RemoteControl => "orbit-remote-control",
             Self::ConnGpui => "conn-app",
             Self::OrbitAgent => ORBIT_AGENT_BINARY_NAME,
             Self::Orbit => "OrbitApp",
@@ -752,6 +766,7 @@ impl ApprovedBundle {
     pub const fn main_executable_path(self) -> &'static str {
         match self {
             Self::Station => "Contents/MacOS/conn-server",
+            Self::RemoteControl => "Contents/MacOS/orbit-remote-control",
             Self::ConnGpui => "Contents/MacOS/conn-app",
             Self::OrbitAgent => "Contents/MacOS/orbit-agent",
             Self::Orbit => "Contents/MacOS/OrbitApp",
@@ -764,7 +779,7 @@ impl ApprovedBundle {
         match self {
             Self::Station => "AppIcon",
             Self::ConnGpui => "Conn",
-            Self::OrbitAgent | Self::Orbit => "Orbit",
+            Self::RemoteControl | Self::OrbitAgent | Self::Orbit => "Orbit",
         }
     }
 
@@ -774,7 +789,7 @@ impl ApprovedBundle {
         match self {
             Self::Station => "Contents/Resources/AppIcon.icns",
             Self::ConnGpui => "Contents/Resources/Conn.icns",
-            Self::OrbitAgent | Self::Orbit => "Contents/Resources/Orbit.icns",
+            Self::RemoteControl | Self::OrbitAgent | Self::Orbit => "Contents/Resources/Orbit.icns",
         }
     }
 
@@ -792,7 +807,7 @@ impl ApprovedBundle {
     pub const fn source_commit_plist_key(self) -> &'static str {
         match self {
             Self::Station => "ConnServerCommit",
-            Self::ConnGpui => "OrbitSourceCommit",
+            Self::RemoteControl | Self::ConnGpui => "OrbitSourceCommit",
             Self::OrbitAgent => "OrbitAgentCommit",
             Self::Orbit => "OrbitAppCommit",
         }
@@ -803,6 +818,7 @@ impl ApprovedBundle {
     pub const fn permitted_helpers(self) -> &'static [ApprovedHelper] {
         match self {
             Self::Station => &[ApprovedHelper::FactoryPortal],
+            Self::RemoteControl => &[ApprovedHelper::RemoteControlHelper],
             Self::OrbitAgent | Self::Orbit => &[],
             Self::ConnGpui => &[
                 ApprovedHelper::ConnBrowserPanel,
@@ -823,7 +839,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn optional_helpers(self) -> &'static [ApprovedHelper] {
         match self {
-            Self::Station | Self::OrbitAgent | Self::Orbit => &[],
+            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
             Self::ConnGpui => &[ApprovedHelper::ConnPanelService],
         }
     }
@@ -834,6 +850,7 @@ impl ApprovedBundle {
     pub const fn helper_layouts(self) -> &'static [&'static [ApprovedHelper]] {
         match self {
             Self::Station => &[&[ApprovedHelper::FactoryPortal]],
+            Self::RemoteControl => &[&[ApprovedHelper::RemoteControlHelper]],
             Self::OrbitAgent | Self::Orbit => &[&[]],
             Self::ConnGpui => &[
                 COMMANDER_FLAT_CEF_HELPERS,
@@ -886,7 +903,7 @@ impl ApprovedBundle {
         self,
     ) -> &'static [(ApprovedHelper, ApprovedHelper)] {
         match self {
-            Self::Station | Self::OrbitAgent | Self::Orbit => &[],
+            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
             Self::ConnGpui => &[
                 (
                     ApprovedHelper::ConnCefHelper,
@@ -923,7 +940,7 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn cef_distribution_plist_keys(self) -> Option<CefDistributionPlistKeys> {
         match self {
-            Self::Station | Self::OrbitAgent | Self::Orbit => None,
+            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => None,
             Self::ConnGpui => Some(COMMANDER_CEF_PLIST_KEYS),
         }
     }
@@ -945,7 +962,7 @@ impl ApprovedBundle {
     pub const fn is_release_signing_enabled(self) -> bool {
         matches!(
             self,
-            Self::Station | Self::ConnGpui | Self::OrbitAgent | Self::Orbit
+            Self::Station | Self::RemoteControl | Self::ConnGpui | Self::OrbitAgent | Self::Orbit
         )
     }
 
@@ -1391,6 +1408,9 @@ impl AppSignReceipt {
                 "receipt team_id {:?} does not match trusted team {TRUSTED_TEAM_ID:?}",
                 self.team_id
             ));
+        }
+        if order.bundle == ApprovedBundle::RemoteControl {
+            order.bundle.helper_layout(&order.helpers)?;
         }
         let mut got_helpers = BTreeSet::new();
         for &helper in &self.signed_helpers {
@@ -2053,6 +2073,32 @@ mod tests {
             ApprovedHelper::ConnCefHelper,
             ApprovedHelper::ConnCefRenderer,
         ]
+    }
+
+    #[test]
+    fn remote_control_requires_its_own_sealed_helper() {
+        let mut order = station_order();
+        order.bundle = ApprovedBundle::RemoteControl;
+        order.expected_bundle_id = order.bundle.bundle_id().into();
+        assert!(order.validate().is_err());
+        order.helpers.clear();
+        assert!(order.validate().is_err());
+        order.helpers.push(ApprovedHelper::RemoteControlHelper);
+        order.validate().unwrap();
+        assert_eq!(
+            order.bundle.main_executable_path(),
+            "Contents/MacOS/orbit-remote-control"
+        );
+        assert_eq!(
+            order.helpers[0].identifier(),
+            "dev.hardimpact.orbit.remote-control.helper"
+        );
+        assert!(order.helpers[0].is_launchd_helper_bundle());
+        assert!(order.helpers[0].allowed_entitlements().is_empty());
+        order.bundle = ApprovedBundle::Station;
+        order.expected_bundle_id = order.bundle.bundle_id().into();
+        assert!(order.validate().is_err());
+        station_order().validate().unwrap();
     }
 
     #[test]

@@ -53,12 +53,17 @@ pub const NODE_PLATFORM: &str = "linux-x86_64";
 const SIMULATED_REFS: [&str; 2] = ["preview:", "fixture:"];
 
 /// Every artifact a release lists (`release_selection.COMPONENTS`): ID, component, platform.
-pub const COMPONENTS: [(&str, &str, &str); 9] = [
+pub const COMPONENTS: [(&str, &str, &str); 10] = [
     ("commander-darwin-arm64", "commander", "darwin-arm64"),
     ("commander-ios-arm64", "commander", "ios-arm64"),
     ("dns-linux-x86_64", "dns", "linux-x86_64"),
     ("hub-linux-x86_64", "hub", "linux-x86_64"),
     ("orbit-darwin-arm64", "orbit", "darwin-arm64"),
+    (
+        "remote-control-darwin-arm64",
+        "remote-control",
+        "darwin-arm64",
+    ),
     ("station-darwin-arm64", "station", "darwin-arm64"),
     ("station-linux-x86_64", "station", "linux-x86_64"),
     ("technician-darwin-arm64", "technician", "darwin-arm64"),
@@ -483,9 +488,13 @@ fn verify_entry(name: &str, entry: &Value, what: &str) -> Verdict<()> {
 }
 
 /// Every artifact of every platform, each a valid entry.
-fn verify_artifacts(artifacts: &Value, what: &str) -> Verdict<Map<String, Value>> {
+fn verify_artifacts(artifacts: &Value, what: &str, promoted: bool) -> Verdict<Map<String, Value>> {
     let artifacts = object(artifacts, Refusal::Artifacts, &format!("{what}: artifacts"))?;
-    let expected: BTreeSet<&str> = COMPONENTS.iter().map(|(id, ..)| *id).collect();
+    // An immutable predecessor can predate the first Remote Control build.
+    let mut expected: BTreeSet<&str> = COMPONENTS.iter().map(|(id, ..)| *id).collect();
+    if promoted && !artifacts.contains_key("remote-control-darwin-arm64") {
+        expected.remove("remote-control-darwin-arm64");
+    }
     let present = keys(artifacts);
     if present != expected {
         let missing: Vec<_> = expected.difference(&present).collect();
@@ -552,7 +561,7 @@ fn read_promoted(bytes: &[u8]) -> Verdict<Map<String, Value>> {
             "promoted manifest: not a production candidate manifest",
         );
     }
-    verify_artifacts(&manifest["artifacts"], "promoted manifest")?;
+    verify_artifacts(&manifest["artifacts"], "promoted manifest", true)?;
     verify_pending(&manifest["pending"], "promoted manifest")?;
     Ok(manifest)
 }
@@ -599,7 +608,7 @@ impl PromotedRelease {
         };
         let recipe = read_recipe(&manifest["recipe"], "promoted manifest")?;
         let pending = verify_pending(&manifest["pending"], "promoted manifest")?;
-        let entries = verify_artifacts(&manifest["artifacts"], "promoted manifest")?;
+        let entries = verify_artifacts(&manifest["artifacts"], "promoted manifest", true)?;
         let artifacts = entries
             .iter()
             .map(|(name, entry)| {
@@ -733,7 +742,7 @@ pub fn verify(inputs: Inputs<'_>) -> Verdict<VerifiedCandidate> {
         facts,
     )?;
 
-    let artifacts = verify_artifacts(&manifest["artifacts"], "candidate")?;
+    let artifacts = verify_artifacts(&manifest["artifacts"], "candidate", false)?;
     let pending = verify_pending(&manifest["pending"], "candidate")?;
     let context = Context {
         source: &source,

@@ -149,11 +149,12 @@ const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
 /// Expected Station manifest schema version matching `conn/apps/server/tools/release/release-lib.mjs`.
 const STATION_MANIFEST_SCHEMA: u32 = 1;
 
-const MINI_SIGNING_PRODUCTS: [SigningProduct; 4] = [
+const MINI_SIGNING_PRODUCTS: [SigningProduct; 5] = [
     SigningProduct::AgentStation,
     SigningProduct::DarwinTechnician,
     SigningProduct::Commander,
     SigningProduct::OrbitApp,
+    SigningProduct::RemoteControl,
 ];
 
 /// Expected Station manifest kind matching `conn/apps/server/tools/release/release-lib.mjs`.
@@ -305,6 +306,11 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
             .await?,
         orbit_app: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::OrbitApp)
             .await?,
+        remote_control: latest_settled_watermark(
+            caller_scope.as_deref(),
+            SigningProduct::RemoteControl,
+        )
+        .await?,
         commander_ios,
     })
 }
@@ -782,7 +788,9 @@ pub(crate) fn extract_and_bind_artifact_zip(
         SigningProduct::Commander => {
             extract_commander_outer_zip(candidate, &mut archive, expected_cef)
         }
-        SigningProduct::OrbitApp => extract_orbit_outer_zip(candidate, &mut archive),
+        SigningProduct::OrbitApp | SigningProduct::RemoteControl => {
+            extract_orbit_outer_zip(candidate, &mut archive)
+        }
         SigningProduct::CommanderIos => Err(SignError::PolicyViolation(
             "CommanderIos signing inputs are orchestrated by Polar release, not mini signing"
                 .into(),
@@ -1928,9 +1936,18 @@ fn extract_orbit_outer_zip(
     candidate: &VerifiedCiSigningInput,
     archive: &mut zip::ZipArchive<File>,
 ) -> Result<BoundSigningInput, SignError> {
+    let (target, prefix) = match candidate.product {
+        SigningProduct::RemoteControl => (ReleaseTarget::RemoteControl, "orbit-remote-control-"),
+        SigningProduct::OrbitApp => (ReleaseTarget::OrbitApp, "orbit-"),
+        _ => {
+            return Err(SignError::PolicyViolation(
+                "unexpected Orbit app product".into(),
+            ));
+        }
+    };
     let max_zip = candidate.product.contract().max_inner_payload_bytes;
     let mut entries = read_checked_flat_zip_entries(archive, 1, |name| {
-        if name.starts_with("orbit-") && name.ends_with("-macos-arm64-unsigned.zip") {
+        if name.starts_with(prefix) && name.ends_with("-macos-arm64-unsigned.zip") {
             Ok(max_zip)
         } else {
             Err(SignError::ArchiveInvalid(format!(
@@ -1943,7 +1960,7 @@ fn extract_orbit_outer_zip(
         .ok_or_else(|| SignError::ArchiveInvalid("missing Orbit unsigned ZIP".into()))?;
 
     let version = zip_name
-        .strip_prefix("orbit-")
+        .strip_prefix(prefix)
         .and_then(|rest| rest.strip_suffix("-macos-arm64-unsigned.zip"))
         .ok_or_else(|| {
             SignError::ArchiveInvalid(format!("unexpected Orbit ZIP name {zip_name:?}"))
@@ -1960,14 +1977,18 @@ fn extract_orbit_outer_zip(
         ));
     }
 
-    verify_orbit_unsigned_zip(&zip_bytes, &version, &candidate.source_commit)?;
+    if target == ReleaseTarget::RemoteControl {
+        verify_remote_control_zip(&zip_bytes, &version, &candidate.source_commit)?;
+    } else {
+        verify_orbit_unsigned_zip(&zip_bytes, &version, &candidate.source_commit)?;
+    }
 
     let actual_bytes = zip_bytes.len() as u64;
     let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&zip_bytes));
     let actual_sha = Sha256Hex::parse(&actual_sha_hex)
         .ok_or_else(|| SignError::Internal("computed Orbit SHA-256 invalid".into()))?;
     let release = ApprovedRelease::new(
-        ReleaseTarget::OrbitApp,
+        target,
         APPROVED_REPOSITORY,
         version,
         candidate.source_commit.clone(),
@@ -1980,6 +2001,103 @@ fn extract_orbit_outer_zip(
         input_bytes: actual_bytes,
         payload_bytes: zip_bytes,
     })
+}
+
+/// Remote Control has two launchd services and no icon. The verified CI artifact
+/// binds the source commit to these exact bytes even when no plist stamp is present.
+fn verify_remote_control_zip(bytes: &[u8], version: &str, commit: &str) -> Result<(), SignError> {
+    let bundle = ReleaseTarget::RemoteControl.policy().bundle;
+    let helper = ApprovedHelper::RemoteControlHelper;
+    let root = bundle.bundle_name();
+    let nested = helper
+        .nested_bundle_path()
+        .ok_or_else(|| SignError::Internal("missing Remote Control helper path".into()))?;
+    let helper_exe = helper
+        .relative_path()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let mut files = BTreeMap::new();
+    for (base, id, exe) in [
+        (
+            root.to_owned(),
+            bundle.bundle_id(),
+            bundle.executable_name(),
+        ),
+        (format!("{root}/{nested}"), helper.identifier(), helper_exe),
+    ] {
+        files.insert(format!("{base}/Contents/Info.plist"), Some((id, exe)));
+        files.insert(format!("{base}/Contents/MacOS/{exe}"), None);
+        files.insert(format!("{base}/Contents/Resources/{id}.plist"), None);
+    }
+    let invalid =
+        || SignError::PolicyViolation("unexpected Remote Control bundle inventory".into());
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|_| SignError::ArchiveInvalid("invalid Remote Control ZIP".into()))?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(invalid());
+    }
+    let mut directories = HashSet::new();
+    for path in files.keys() {
+        for (index, _) in path.match_indices('/') {
+            directories.insert(path[..=index].to_owned());
+        }
+    }
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(|_| invalid())?;
+        let name = entry.name().map_err(|_| invalid())?.into_owned();
+        if entry.is_symlink() {
+            return Err(invalid());
+        }
+        if entry.is_dir() && directories.remove(&name) {
+            continue;
+        }
+        let mode = entry.unix_mode().ok_or_else(invalid)?;
+        if entry.size() == 0
+            || !matches!(mode & 0o170_000, 0 | 0o100_000)
+            || (mode & 0o111 != 0) != name.contains("/Contents/MacOS/")
+        {
+            return Err(invalid());
+        }
+        let Some((id, exe)) = files.remove(&name).ok_or_else(invalid)? else {
+            continue;
+        };
+        let size = entry.size();
+        if size > MAX_COMMANDER_INFO_PLIST_BYTES {
+            return Err(invalid());
+        }
+        let mut xml = String::new();
+        entry
+            .take(size + 1)
+            .read_to_string(&mut xml)
+            .map_err(|_| invalid())?;
+        if xml.len() as u64 != size {
+            return Err(invalid());
+        }
+        let plist = parse_top_level_plist_values(&xml)?;
+        for (key, want) in [
+            ("CFBundleIdentifier", id),
+            ("CFBundleExecutable", exe),
+            ("CFBundlePackageType", "APPL"),
+            ("CFBundleShortVersionString", version),
+        ] {
+            if plist.strings.get(key).map(String::as_str) != Some(want) {
+                return Err(SignError::PolicyViolation(format!(
+                    "Remote Control {key} mismatch"
+                )));
+            }
+        }
+        let stamp = bundle.source_commit_plist_key();
+        if plist.present_keys.contains(stamp)
+            && plist.strings.get(stamp).map(String::as_str) != Some(commit)
+        {
+            return Err(invalid());
+        }
+    }
+    if !files.is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn verify_orbit_unsigned_zip(
@@ -2558,7 +2676,10 @@ pub(crate) async fn check_signing_fleet_ready(
             )
             .await;
         }
-        SigningProduct::AgentStation | SigningProduct::Commander | SigningProduct::OrbitApp => {
+        SigningProduct::AgentStation
+        | SigningProduct::Commander
+        | SigningProduct::OrbitApp
+        | SigningProduct::RemoteControl => {
             // App signing capability depends strictly on the compatible Technician release
             // selected by this Hub's fleet rollout — never on the app's own `source_commit`, so
             // app-only builds ahead of the last agent commit sign immediately while protocol

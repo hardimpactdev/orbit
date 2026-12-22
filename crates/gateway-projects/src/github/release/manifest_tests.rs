@@ -722,3 +722,24 @@ fn a_promoted_release_reads_approved_entries_and_keeps_pending_as_the_carried_bu
         Refusal::Artifacts
     );
 }
+
+#[test]
+fn remote_control_must_be_built_when_first_added_to_a_promoted_release() {
+    let name = "remote-control-darwin-arm64";
+    let prior = bootstrap().with(|m| {
+        m["artifacts"].as_object_mut().unwrap().remove(name);
+    });
+    let facts = successor_facts(S1, 101);
+    let next = successor(&prior, S1, "1.0.1", 101);
+    assert_eq!(
+        refusal(check(&next, Some(&prior), &facts)),
+        Refusal::Artifacts
+    );
+    let next = next.with(|m| m["artifacts"][name] = built(name, "1.0.1", S1, 101, "rc"));
+    let verified = check(&next, Some(&prior), &facts).unwrap();
+    assert_eq!(verified.artifacts[name].origin, Origin::Built);
+    assert_eq!(
+        verified.artifacts["station-darwin-arm64"].origin,
+        Origin::Carried
+    );
+}
