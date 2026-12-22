@@ -33,6 +33,12 @@ sequenceDiagram
     G-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
     %%> Returns:
     %%> - HTTP `202 Accepted` with the running `instance.deploy` Operation (`poll_after_seconds` starts at `2` s, grows by `1` s every `10` s after `10` s, caps at `15`, and is `null` once finished)
+    %% outcome: superseded | G | cancelled | operation.superseded | A newer deploy superseded a queued one.
+    %% outcome: offline | G | failed | node.offline | The production Node is offline.
+    %% outcome: missing-branch | G | failed | deployment_config.unavailable | A later deploy has no deployment branch to resolve.
+    %% outcome: retained-commit | G | failed | deployment.selection_invalid | The requested commit already serves or is retained.
+    %% outcome: no-route | G | failed | deployment.route_unavailable | No active Route can verify the release.
+    %% outcome: missing-commit | G | failed | deployment.selection_invalid | The clone has no commit for its first deploy.
     Note over G: Resolve commit and refuse live or old<br/>source::head · deployment.selection_invalid · active Routes
     %%> What it does:
     %%> - confirms the target node is online and records a Deployment history row
@@ -43,6 +49,7 @@ sequenceDiagram
     N->>A: Read memory, pool, and container cgroups
     A-->>N: Publish receipt<br/>mem_available · pool · preparation · live
     N-->>G: Deliver receipt
+    %% outcome: capacity | G | failed | deployment.node_capacity | The Node cannot admit the build and candidate.
     Note over G: Compute RAM and pool headroom and reserve capacity<br/>deployment.node_capacity
     %%> What it does:
     %%> - checks the node's free RAM for a preparation and a candidate, each holding what the release really holds (live's or preparation's resident memory plus swap, never its `limits.memory`), plus 1 GiB headroom, and pool free space for the release plus max(1 GiB, 10% of pool), less what other running deploys on the node reserved, and reserves its own need until the release ends
@@ -52,16 +59,24 @@ sequenceDiagram
     %%> What it does:
     %%> - sends one sealed whole-action `instance.deploy` order (`<op>.instance.deploy.0`, 90 min timeout; capacity read is `<op>.instance.capacity-read.0` and readback is `<op>.instance.release-read.0`)
     N->>A: Deliver order<br/>journal check · .release/lock
+    %% outcome: busy | A | failed | deployment.resource_busy | Another release holds the lock.
+    %% outcome: fetch-failed | A | failed | deployment.fetch_failed | The mirror fetch failed.
+    %% outcome: off-branch | A | failed | deployment.commit_not_on_branch | The commit is outside the first-parent chain.
+    %% outcome: build-failed | A | failed | deployment.step_failed | A required build step failed before cloning.
     Note over A: Recover abandoned journal, then build<br/>prepare-instance-{id} · checkout · .env · before_activation steps · digest
     %%> What it does:
     %%> - if a previous Operation's `.release/operation.json` was left unfinished, runs `release_unused` to clean it up first (`recover`)
     %%> - `build`: creates, starts, or thaws a frozen `prepare-instance-{id}` with `/srv/shared` (each wake re-checks its role configuration and the shared volume, repairing a partly created preparation container), fetches mirror and checks first-parent chain (`deployment.commit_not_on_branch`), checks out `commit` keeping `/vendor/` and `/node_modules/`, links shared paths and `public/storage`, writes `.env`, installs FrankenPHP, production Process units, and Schedule timers disabled, runs the Instance's `before_activation` deploy steps (honoring `required: false` best-effort steps; a static panel, whose web root is its Vite build output `dist/`, first runs the required recipe steps `bun install --frozen-lockfile` and `bun run build`, so a failed build creates no candidate and the live keeps serving), and computes the SHA-256 content digest and build size
+    %% outcome: isolation-failed | A | failed | deployment.isolation_violation | The candidate has unexpected profiles or package cache mounts.
+    %% outcome: address-changed | A | failed | release.container_address_changed | The candidate address changed while pinning it.
     Note over A: Seal and clone candidate<br/>built-{op} · instance-{id}-{sha12}
     %%> What it does:
     %%> - `clone`: sets `user.orbit.release.*` keys, snapshots `built-{op}`, clones `instance-{id}-{sha12}` (`boot.autostart=false`), starts it with its own machine ID, and deletes `built-{op}`; the clone of the sealed snapshot is not digested again
+    %% outcome: not-ready | A | failed | deployment.not_ready | Readiness failed and the candidate was discarded before switching.
     Note over A: Check candidate readiness<br/>HEAD · links · FrankenPHP · PHP extensions · 3x exact 200
     %%> What it does:
     %%> - `ready`: verifies `HEAD` equals `commit`, checks `public/storage`, starts FrankenPHP, verifies neither PCOV nor PHP Data Bridge is loaded, pins the bridge IPv4 on `eth0`, and probes three consecutive exact `200` replies on `/up` (Laravel; a static panel answers it with its build's `index.html` and serves only `dist/` without PHP, `index.html` and navigations `no-cache`, fingerprinted `/assets/*` immutable) or `/` for every active Route `Host` within 60 s (`deployment.not_ready`)
+    %% outcome: switch-failed | A | failed | deployment.switch_failed | The switch failed and restoration started.
     Note over A: Switch Routes and hand over work<br/>upstream file · live link · no reload
     %%> What it does:
     %%> - `switch`: replaces `/var/lib/orbit/production/{id}/upstream`, which Caddy reads on each request, so a switch between releases reloads nothing and drops no request (the first release patches the Routes from their 503 answer through the admin socket); then updates the `live` link, clears `boot.autostart`, disables the previous live's Schedule timers and stops its Processes, and enables and starts the candidate's FrankenPHP, running Processes, enabled Schedule timers, and `boot.autostart=true` (an in-flight Schedule run finishes on its own)
@@ -70,16 +85,25 @@ sequenceDiagram
       %% not built yet: guest-loopback SQL listeners
       Note over A: guest-loopback SQL listeners<br/>not built yet
     end
+    %% outcome: public-failed | A | failed | deployment.not_ready | Public verification failed after switching.
+    %% outcome: restore-unstable | A | failed | deployment.restore_unstable | The restored release did not stay stable.
     Note over A: Verify public site<br/>HTTPS 200 per Route · units active · inventory.json
     %%> What it does:
     %%> - `public`: probes every active Route over HTTPS through Caddy (`200`) and confirms desired units are active, then writes `<container>.json`, records the release as verified, and writes `inventory.json` (`live` and `old`); a recovery that finds `inventory.json` already naming the candidate retires instead of switching back
     alt public check passes
+      %% outcome: after-required | A | failed | deployment.step_failed | A required after-activation step failed with the new release still live.
+      %% outcome: after-warning | A | succeeded | verified_with_warning | Derived from the verified release and a named best-effort failure.
       Note over A: Park preparation and run after_activation steps<br/>park · after phase · best-effort · never run twice
       %%> What it does:
       %%> - `park`: freezes `prepare-instance-{id}` into swap via `orbit-power` (or stops it when swap is absent or full), off the switch critical path
       %%> - `after`: runs `after_activation` deploy steps in the new live container
       %%> - a failed required step fails the Operation while the new live keeps serving (still retiring the previous live)
       %%> - a best-effort step (`required: false`) is recorded in `best_effort_failed` and continues; a step interrupted by a crash never runs twice
+      %% outcome: drain-failed | A | failed | deployment.response_wait | The previous web server did not finish draining.
+      %% outcome: stop-failed | A | failed | release.container_not_stopped | The old container did not stop.
+      %% outcome: schedule-running | A | failed | deployment.schedule_running | A Schedule prevented retirement.
+      %% outcome: initial-release | A | succeeded | verified | Derived from the verified first release.
+      %% outcome: cutover | A | succeeded | verified | Derived from the verified replacement and retained previous release.
       Note over A: Drain, stop previous live, remove earlier old<br/>stop web · stop old · discard prior old
       %%> What it does:
       %%> - `retire`: stops the previous live's web server (which finishes its in-flight requests), waits up to 300 s for an in-flight Schedule run to finish (a longer run is never killed: retire fails with `deployment.schedule_running` and the next attempt waits again), stops the previous live as `old`, and deletes the earlier `old` release
@@ -93,6 +117,7 @@ sequenceDiagram
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
     N--)G: Record Operation progress
     N-->>G: Deliver receipt
+    %% outcome: unconfirmed | G | failed | deployment.selection_unconfirmed | The Gateway could not confirm the selected release.
     G->>N: Read live and old back (always)<br/>instance.release_read · orbit.agent.{node}.orders
     %%> What it does:
     %%> - runs after every deploy, success and failure alike, so the Gateway records what truly serves on the node
@@ -108,6 +133,16 @@ sequenceDiagram
       G-->>C: 200 OK<br/>running · succeeded · failed
     end
   else refused
+    %% outcome: unknown-peer | G | 403 | peer.identity_unknown | The Gateway cannot identify the peer.
+    %% outcome: forbidden-origin | G | 403 | peer.origin_forbidden | The browser origin is forbidden.
+    %% outcome: missing-access | G | 403 | node_access.required | The peer lacks Node access.
+    %% outcome: missing-instance | G | 404 | not_found | The Instance does not exist.
+    %% outcome: unsupported | G | 409 | instance.deploy_unsupported | This Instance does not support deployment.
+    %% outcome: target-busy | G | 409 | operation.target_busy | The Instance is inactive or busy.
+    %% outcome: no-repository | G | 409 | project.repository_required | The Project has no repository.
+    %% outcome: idempotency-conflict | G | 409 | operation.idempotency_conflict | The request conflicts with an earlier one.
+    %% outcome: invalid-request | G | 422 | validation.failed | The request fails validation.
+    %% outcome: internal | G | 500 | internal | An internal error prevented admission.
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 500
     %%> Errors:
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`, `409` conflict codes (including `operation.idempotency_conflict`), `422 validation.failed`, or `500 internal`
