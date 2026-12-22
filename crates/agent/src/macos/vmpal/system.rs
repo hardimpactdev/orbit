@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use super::cli::{VmpalCommand, argv};
 use super::lifecycle::{CmdOutput, Host};
 
+const HOST_CONN_APP: &str = "/Applications/Conn Server.app";
+
 /// A `start --wait` boots the guest and waits for it to answer.
 const START_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// A clone copies a VM's disk, copy-on-write when the volume is APFS.
@@ -103,7 +105,23 @@ impl SystemHost {
         contents: &[u8],
     ) -> std::io::Result<(tempfile::TempDir, std::path::PathBuf)> {
         use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        self.stage_file(|file| {
+            std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(file)?
+                .write_all(contents)
+        })
+    }
+
+    fn stage_file(
+        &self,
+        write: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+    ) -> std::io::Result<(tempfile::TempDir, std::path::PathBuf)> {
+        use std::os::unix::fs::{PermissionsExt, chown};
 
         // The root daemon's own temp directory is not one the user can enter; `/tmp` is.
         let dir = if self.run_as.is_some() {
@@ -116,12 +134,7 @@ impl SystemHost {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(dir)?;
         let file = dir.path().join("payload");
-        std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&file)?
-            .write_all(contents)?;
+        write(&file)?;
         if let Some(uid) = self.run_as {
             // Keep the directory private to root until all writes and file ownership changes are done.
             chown(&file, Some(uid), None)?;
@@ -132,6 +145,37 @@ impl SystemHost {
 }
 
 impl Host for SystemHost {
+    fn conn_sha256(&self) -> Result<String, String> {
+        let binary = std::path::Path::new(HOST_CONN_APP).join("Contents/MacOS/conn-server");
+        orbit_agent_tools::agent_install::runtime::sha256_file(&binary)
+            .map_err(|_| "cannot read the host Conn Server".into())
+    }
+
+    fn conn_archive(&self) -> Result<(tempfile::TempDir, std::path::PathBuf), String> {
+        self.stage_file(|file| {
+            let path = file
+                .to_str()
+                .ok_or_else(|| std::io::Error::other("invalid archive path"))?;
+            let argv = [
+                "/usr/bin/ditto",
+                "-c",
+                "-k",
+                "--keepParent",
+                HOST_CONN_APP,
+                path,
+            ]
+            .map(str::to_owned);
+            let output = self
+                .run_argv(&argv, QUICK_LIMIT, None)
+                .map_err(std::io::Error::other)?;
+            if !output.success {
+                return Err(std::io::Error::other("ditto failed"));
+            }
+            Ok(())
+        })
+        .map_err(|_| "cannot archive the host Conn Server".into())
+    }
+
     fn copy_in(&self, name: &str, guest_path: &str, contents: &[u8]) -> Result<CmdOutput, String> {
         let (_dir, staged) = self
             .stage(contents)
