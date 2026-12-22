@@ -3640,6 +3640,13 @@ async fn vault_ios_prepare_and_deliver_verifies_two_entry_outer_zip_and_gates_mu
             Some(AGENT_FRESH),
         )
         .await;
+        set_nick_capabilities(
+            &gateway,
+            vec![
+                POLAR_CI_ARTIFACT_CAPABILITY.into(),
+                POLAR_MULTI_APP_CAPABILITY.into(),
+            ],
+        );
 
         let candidate = verified_vault_candidate(COMMIT_NEW, 890, 1);
         let inspection = vault_inspection_for(&[COMMIT_NEW, COMMIT_OLD], candidate.clone());
@@ -3743,15 +3750,7 @@ async fn vault_ios_prepare_and_deliver_verifies_two_entry_outer_zip_and_gates_mu
     // 2. Rolling-upgrade capability gate: Vault requires `macos.polar_release.multi_app`.
     let agent = Agent::new(move |_kind, _params| unreachable!());
     let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
-    setup_nick(
-        &gateway,
-        &agent,
-        true,
-        Some(AGENT_FRESH),
-        Some(AGENT_FRESH),
-        Some(AGENT_FRESH),
-    )
-    .await;
+    rebind_nick_agent(&gateway, &agent, Some(AGENT_FRESH)).await;
     set_nick_capabilities(&gateway, vec![POLAR_CI_ARTIFACT_CAPABILITY.into()]);
     assert!(matches!(
         check_polar_host_ready_for(&gateway, ApprovedPolarApp::Vault, Some(AGENT_FRESH))
