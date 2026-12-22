@@ -2344,6 +2344,11 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 CHECK_CANCELLED.notify_one();
                 return Ok(json!(rpc::CancelOrderReply::Signaled));
             }
+            if kind == rpc::TaskReviewReady::KIND {
+                // The Agent advertises support for the node before it sees a task prompt.
+                assert!(params.as_object().is_some_and(serde_json::Map::is_empty));
+                return Ok(json!(true));
+            }
             let id = params["instance_id"].as_i64().unwrap();
             Ok(match kind {
                 rpc::kind::TASK_RECEIPT => crate::api::tests::receipt_answer(params),
@@ -2353,7 +2358,6 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                         "No conversation.",
                     ));
                 }
-                rpc::kind::TASK_REVIEW_READY => json!(true),
                 rpc::kind::TASK_TURN => json!({
                     "thread_id": if params["target"]["type"]=="review" {
                         format!("mcp:review:reviewer-{id}")
@@ -2826,11 +2830,15 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert_eq!(listed["data"][0]["line_diff"]["additions"], finished_at * 3);
             assert_eq!(show(&s, task).await["needs_attention"], false);
 
-            let review = agent.runs().into_iter().find(|r| {
-                r.kind == rpc::kind::TASK_TURN
-                    && r.params["instance_id"] == instance
-                    && r.params["target"]["type"]=="review"
-            }).unwrap();
+            let mut calls = agent.runs().into_iter().rev().filter(|r| {
+                matches!(r.kind.as_str(), rpc::kind::TASK_REVIEW_READY | rpc::kind::TASK_TURN)
+            });
+            let review = calls.next().unwrap();
+            assert_eq!(review.kind, rpc::kind::TASK_TURN);
+            assert_eq!(review.params["instance_id"], instance);
+            assert_eq!(review.params["target"]["type"], "review");
+            assert_eq!(review.params["target"]["commit"], COMMIT);
+            assert_eq!(calls.next().unwrap().kind, rpc::kind::TASK_REVIEW_READY);
             let review_run = review.params["request_id"].as_str().unwrap();
             let mut approval = observation("review", Event::TurnFinished { run_id: review_run.into() });
             approval.thread_id = format!("mcp:review:reviewer-{instance}");
