@@ -3,7 +3,10 @@ use std::time::Duration;
 
 use futures::{Stream, TryStreamExt as _};
 use orbit_proto::conn::{LineDiff, MAX_WORK_BYTES, ThreadActivity, Usage, Work};
-use orbit_proto::rpc::{TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget};
+use orbit_proto::rpc::{
+    AnnotationDeliver, AnnotationDeliverReply, TaskMetricsReply, TaskTurn, TaskTurnModel,
+    TaskTurnReply, TaskTurnTarget,
+};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -47,6 +50,66 @@ impl Session {
         http.get(format!("{}/api/orbit/{path}", self.origin))
             .bearer_auth(self.token.as_str())
             .header("accept", "application/json")
+    }
+
+    pub(super) async fn deliver(
+        &self,
+        http: &Client,
+        call: &AnnotationDeliver,
+    ) -> Result<AnnotationDeliverReply, &'static str> {
+        use super::{DELIVERY_UNAVAILABLE, ENVIRONMENT_MISMATCH};
+        use crate::conn_guest::{self, ENVIRONMENT_PATH};
+
+        const MAX_REPLY: usize = 64 * 1024;
+
+        // Check the live server before sending it either the session or the delivery.
+        let document = http
+            .get(format!("{}{ENVIRONMENT_PATH}", self.origin))
+            .send()
+            .await
+            .map_err(|_| DELIVERY_UNAVAILABLE)?;
+        let status = document.status().as_u16();
+        let body = orbit_http::read_bounded_bytes(document, conn_guest::MAX_ANSWER as usize)
+            .await
+            .map_err(|_| DELIVERY_UNAVAILABLE)?;
+        let document = std::str::from_utf8(&body).map_err(|_| DELIVERY_UNAVAILABLE)?;
+        let environment =
+            conn_guest::parse_environment(status, document).map_err(|_| DELIVERY_UNAVAILABLE)?;
+        if environment.id != call.environment_id {
+            return Err(ENVIRONMENT_MISMATCH);
+        }
+
+        let response = http
+            .post(format!("{}/api/orbit/annotations/deliver", self.origin))
+            .bearer_auth(self.token.as_str())
+            .json(&json!({
+                "environmentId": call.environment_id,
+                "threadId": call.thread_id,
+                "annotationId": call.annotation_id,
+                "revision": call.revision,
+            }))
+            .send()
+            .await
+            .map_err(|_| DELIVERY_UNAVAILABLE)?;
+        let status = response.status();
+        let reply: serde_json::Value = orbit_http::read_bounded_json(response, MAX_REPLY)
+            .await
+            .map_err(|_| DELIVERY_UNAVAILABLE)?;
+        // Only a top-level reason with the matching status can make a failure permanent.
+        match (status, reply["reason"].as_str()) {
+            (StatusCode::OK, _) => reply["posted"]
+                .as_bool()
+                .map(|posted| AnnotationDeliverReply { posted })
+                .ok_or(DELIVERY_UNAVAILABLE),
+            (StatusCode::NOT_FOUND, Some("thread_not_found")) => {
+                Err("conn.thread_missing: Conn could not find the thread")
+            }
+            (StatusCode::NOT_FOUND, Some("annotation_not_found")) => {
+                Err("conn.annotation_missing: Conn could not find the annotation")
+            }
+            (StatusCode::CONFLICT, Some("environment_mismatch")) => Err(ENVIRONMENT_MISMATCH),
+            _ => Err(DELIVERY_UNAVAILABLE),
+        }
     }
 
     pub(super) async fn events(

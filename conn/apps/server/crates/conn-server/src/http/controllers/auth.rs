@@ -392,12 +392,6 @@ fn extend_client_blocking(
             "invalid_request",
             "client_session_not_found",
         ),
-        Ok(Err(auth::ExtendError::CarriedFromT3)) => error(
-            StatusCode::CONFLICT,
-            "EnvironmentOperationForbiddenError",
-            "operation_forbidden",
-            "t3_session_extend_not_allowed",
-        ),
         Err(e) => internal("client_session_extend_failed", e),
     }
 }

@@ -1397,6 +1397,8 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         /// `git rev-list --first-parent` of the head, and what the planner answers per base.
         chain: Vec<String>,
         plans: BTreeMap<String, Vec<&'static str>>,
+        /// Exercise the actual launcher against a legacy planner and this target blob.
+        target_plan: Option<&'static str>,
         /// Staged builds that fail the container's check.
         bad_staged: Vec<Binary>,
         /// Nodes whose agent never reports after a switch.
@@ -1695,6 +1697,13 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                             .plans
                             .get(base)
                             .ok_or_else(|| format!("no plan from {base}"))?;
+                        if let Some(target) = self.target_plan {
+                            let source = format!(
+                                "print('releases={}')",
+                                serde_json::to_string(releases).unwrap()
+                            );
+                            return runtime::run_planner(base, &source, target);
+                        }
                         Ok(format!(
                             "rust=true\nreleases={}\ndocs=false\n",
                             serde_json::to_string(releases).unwrap()
@@ -2458,8 +2467,8 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
     }
 
     /// The planner is the base's own: `plan.py` and the listed modules come from the base's Git objects (raw blobs),
-    /// and Python runs isolated with only that private folder on its path. Nothing is read from the checked-out tree,
-    /// the environment or a writable place on the host, and no other sibling is copied.
+    /// and Python runs isolated with only that private folder on its path. HEAD supplies only layout data,
+    /// and no other sibling is copied.
     #[test]
     fn the_planner_command_reads_only_the_bases_listed_modules_and_runs_isolated() {
         let command = runtime::planner_command(C1);
@@ -2663,6 +2672,38 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         );
         assert_eq!(untrusted.built, ["orbit-gateway,orbit-agent"]);
         assert!(out["runtime"]["notes"].to_string().contains("not on main"));
+    }
+
+    #[test]
+    fn incompatible_layout_rejects_both_the_record_and_ancestor_but_keeps_current_pairs() {
+        for target in [
+            "PLANNER_LAYOUT_VERSION = 1",
+            "PLANNER_LAYOUT_VERSION = None",
+            "",
+        ] {
+            let mut sh = recorded();
+            sh.target = Some((G0.into(), NEW.into()));
+            sh.plans.insert(C1.into(), vec![]);
+            sh.target_plan = Some(target);
+            let mut builds = Builds {
+                pairs: vec![(Binary::Gateway, C2.into()), (Binary::Agent, C1.into())],
+                ..Builds::default()
+            };
+            let out = converge(
+                &mut sh,
+                &fleet(),
+                C2,
+                &records(),
+                trusting(&[C1, C2], &mut builds),
+            )
+            .unwrap();
+            assert_eq!(sh.planned, [C1, C1], "record and ancestor");
+            assert_eq!(sh.built, ["orbit-agent"]);
+            assert_eq!(builds.fetched.len(), 1);
+            assert_eq!(out["runtime"]["gateway"]["commit"], C2);
+            assert_eq!(out["runtime"]["gateway"]["from"], "published");
+            assert_eq!(out["runtime"]["agent"]["from"], "build");
+        }
     }
 
     /// Mixed publication: the Gateway's pair is the commit's own; the agent's newest pair is older, and its planner finds

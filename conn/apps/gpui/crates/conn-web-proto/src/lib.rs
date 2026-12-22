@@ -38,7 +38,9 @@ pub use control::{
 pub use ids::{
     ControllerEpoch, DialogId, DocumentId, InputSeq, MenuId, PageId, PickerId, RequestId,
 };
-pub use input::{InputEnvelope, InputEvent, KeyPhase, Modifiers, MouseButton, PointerPhase};
+pub use input::{
+    InputEnvelope, InputEvent, KeyPhase, Modifiers, MouseButton, PointerPhase, ReplayId,
+};
 pub use policy::{
     ConsoleAction, ConsoleLevel, ConsoleRule, DownloadPolicy, NetworkPolicy, NetworkRule,
     PagePolicy, PanelNetworkPolicy, PermissionKind, PermissionPolicy, PopupPolicy, RequestKind,
@@ -50,4 +52,4 @@ pub use snapshot::{FrameGeometry, LoadingState, PageSnapshot};
 
 /// Version of the control-message schema. Bump it with every change to a wire type, and update
 /// the fingerprint pinned in `tests/schema_fingerprint.rs` in the same commit.
-pub const HOST_PROTOCOL_VERSION: u32 = 8;
+pub const HOST_PROTOCOL_VERSION: u32 = 9;

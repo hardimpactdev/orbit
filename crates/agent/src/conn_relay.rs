@@ -1,5 +1,7 @@
 //! Follows Conn's sidecar stream and forwards its observations to the Gateway.
 
+#[cfg(test)]
+mod delivery_tests;
 mod history;
 mod http;
 
@@ -14,8 +16,8 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
 use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile, Work};
 use orbit_proto::rpc::{
-    TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn,
-    TaskTurnReply, TaskWork,
+    AnnotationDeliver, AnnotationDeliverReply, TaskHistory, TaskHistoryReply, TaskMetrics,
+    TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, TaskWork,
 };
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -49,6 +51,11 @@ pub async fn wait_for_connect(state: &mut watch::Receiver<(u64, bool)>) {
     std::future::pending().await
 }
 
+/// Hub's call budget includes opening the prompt session.
+const PROMPT_DEADLINE: Duration = Duration::from_secs(45);
+const DELIVERY_UNAVAILABLE: &str = "conn.unavailable: Conn could not deliver the annotation";
+const ENVIRONMENT_MISMATCH: &str = "conn.environment_mismatch: Conn serves another environment";
+
 const RETRY: Duration = Duration::from_secs(2);
 const SEEN_EVENTS: usize = 4096;
 /// Ended runs remembered per thread, at most.
@@ -73,6 +80,14 @@ pub trait Instances: Send + Sync + 'static {
     fn receipt(&self, instance: u64, handoff: &str) -> impl Future<Output = ReceiptFile> + Send;
 }
 
+/// Prompt sessions for annotation owners, including ordinary development Instances.
+pub trait AnnotationSessions {
+    fn annotation_session(
+        &self,
+        instance: u64,
+    ) -> impl Future<Output = Result<Session, String>> + Send;
+}
+
 #[derive(Clone, Copy)]
 pub enum Access {
     Observe,
@@ -87,7 +102,7 @@ pub struct Relay<I> {
     wait_slots: usize,
 }
 
-impl<I: Instances> Relay<I> {
+impl<I> Relay<I> {
     pub fn new(instances: I, workspace: &'static str) -> Result<Self, reqwest::Error> {
         Ok(Self {
             instances,
@@ -98,10 +113,46 @@ impl<I: Instances> Relay<I> {
         })
     }
 
+    /// Forwards one delivery to the owning Factory. Only host deliveries run the
+    /// blocking host Station lookup. Instance sessions never start a container.
+    pub async fn annotation_deliver(
+        &self,
+        call: AnnotationDeliver,
+        host_prompt: impl FnOnce(&str) -> Result<Session, String> + Send + 'static,
+    ) -> Result<AnnotationDeliverReply, String>
+    where
+        I: AnnotationSessions,
+    {
+        tokio::time::timeout(PROMPT_DEADLINE, async {
+            let session = match call.instance_id {
+                Some(id) => self.instances.annotation_session(id).await,
+                None => {
+                    let environment = call.environment_id.clone();
+                    tokio::task::spawn_blocking(move || host_prompt(&environment))
+                        .await
+                        .map_err(|_| DELIVERY_UNAVAILABLE)?
+                }
+            }
+            .map_err(|error| {
+                if error.starts_with("conn.environment_mismatch:") {
+                    ENVIRONMENT_MISMATCH
+                } else {
+                    DELIVERY_UNAVAILABLE
+                }
+            })?;
+            session.deliver(&self.http, &call).await
+        })
+        .await
+        .map_err(|_| DELIVERY_UNAVAILABLE)?
+        .map_err(str::to_owned)
+    }
+}
+
+impl<I: Instances> Relay<I> {
     /// Sends the prompt and returns when Conn accepts it.
     pub async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
         // The Gateway call expires before the NATS reply permission does.
-        tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::time::timeout(PROMPT_DEADLINE, async {
             let session = self
                 .instances
                 .session(call.instance_id, Access::Prompt)

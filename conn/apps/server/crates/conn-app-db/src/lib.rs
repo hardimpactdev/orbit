@@ -1072,6 +1072,10 @@ define_app_migrations!(
         "2026_12_19_000011_add_source_owner_to_annotations",
         "2026_12_19_000011_add_source_owner_to_annotations.rs",
     ),
+    __11 => (
+        "2026_12_21_000012_drop_t3_auth",
+        "2026_12_21_000012_drop_t3_auth.rs",
+    ),
 );
 
 /// Builds the synchronous `laravel::Application` for non-`serve` CLI commands.
@@ -1299,7 +1303,6 @@ mod tests {
             "scheduled_task_webhook_replay_keys",
             "auth_sessions",
             "pairing_links",
-            "auth_spent_t3_pairings",
             "auth_meta",
         ] {
             let has_table = app
@@ -1341,6 +1344,7 @@ mod tests {
             "2026_12_06_000009_add_queued_thread_id_to_annotations",
             "2026_12_11_000010_add_claimed_by_thread_id_to_annotations",
             "2026_12_19_000011_add_source_owner_to_annotations",
+            "2026_12_21_000012_drop_t3_auth",
         ] {
             assert!(
                 ran.iter().any(|name| name == expected),
@@ -1348,6 +1352,46 @@ mod tests {
             );
         }
         rebooted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn drop_t3_auth_preserves_native_sessions() {
+        let dir = TempDir::new("auth-migration");
+        let app = AppHandle::boot_with_options(&dir.0, None, None)
+            .await
+            .unwrap();
+        let path = app.db_path().to_owned();
+        app.shutdown().await;
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(
+                "DELETE FROM migrations WHERE migration = '2026_12_21_000012_drop_t3_auth';
+                 ALTER TABLE auth_sessions ADD COLUMN t3_signed BOOLEAN DEFAULT 0;
+                 ALTER TABLE pairing_links ADD COLUMN t3 BOOLEAN DEFAULT 0;
+                 CREATE TABLE auth_spent_t3_pairings (id TEXT PRIMARY KEY, expires_at_ms INTEGER);
+                 INSERT INTO auth_sessions
+                    (session_id, token_hash, subject, scopes_json, issued_at_ms, expires_at_ms, t3_signed)
+                 VALUES ('native', 'hash', 'owner', '[]', 1, 200, 0),
+                        ('old', 'legacy', 'owner', '[]', 1, 200, 1);"
+            ).unwrap();
+        }
+        let app = AppHandle::boot_with_options(&dir.0, None, None)
+            .await
+            .unwrap();
+        let db = rusqlite::Connection::open(path).unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM auth_sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let hash: String = db.query_row(
+            "SELECT token_hash FROM auth_sessions WHERE session_id = 'native' AND expires_at_ms = 200",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(hash, "hash");
+        assert!(db.prepare("SELECT t3_signed FROM auth_sessions").is_err());
+        assert!(db.prepare("SELECT * FROM auth_spent_t3_pairings").is_err());
+        app.shutdown().await;
     }
 
     /// The owner migration is additive: a row written before it keeps every value and gets no

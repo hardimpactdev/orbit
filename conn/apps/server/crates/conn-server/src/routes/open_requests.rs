@@ -92,8 +92,8 @@ impl Events {
 
     /// Runs one marker turn and returns every other event the stream sent before it.
     async fn drain(&mut self, server: &Server, marker: &mut u32) -> Vec<Value> {
-        *marker += 1;
-        server.send(MARKER, *marker, "silent").await;
+        // Start the socket read deadline only once the engine has finished this turn.
+        server.marker(marker).await;
         let want = self.markers + 1;
         let events = read_events(&mut self.stream, &mut self.seen, |e| {
             e.iter()
@@ -184,9 +184,8 @@ impl Server {
         }
     }
 
-    /// A marker thread with one finished turn, so its session exists before the tests.
+    /// Finish a turn on the marker thread before checking what reached the stream.
     async fn marker(&self, marker: &mut u32) {
-        self.create(MARKER).await;
         *marker += 1;
         self.send(MARKER, *marker, "silent").await;
         self.wait_shell(MARKER, "status", "completed").await;
@@ -244,6 +243,7 @@ impl Live {
 /// A server, a marker thread, `t1` hanging in a turn and an open stream.
 async fn setup() -> (Server, Live, Events, u32) {
     let server = serve_folder().await;
+    server.create(MARKER).await;
     let mut marker = 0;
     server.marker(&mut marker).await;
     let t1 = server.live("t1").await;

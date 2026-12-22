@@ -26,7 +26,7 @@ use crate::host_page::{
     self, BrowserMessage, CREDENTIAL_FILL_SOURCE, DEVTOOLS_BRIDGE_SOURCE, DEVTOOLS_MESSAGE_NAME,
     DOCUMENT_START_URL, EXECUTE_URL, EXTRA_ARM_PATH, EXTRA_DEVTOOLS_FRONTEND, EXTRA_INERT_CSP,
     FillField, FillOutcome, FillTarget, MESSAGE_NAME, RendererMessage, RendererOutcome,
-    RendererSecret, SEAL_GLOBAL,
+    RendererSecret, SEAL_FENCE_ACK_NAME, SEAL_FENCE_NAME, SEAL_GLOBAL,
 };
 use cef::*;
 use std::cell::RefCell;
@@ -710,7 +710,7 @@ wrap_render_process_handler! {
         fn on_process_message_received(
             &self,
             browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             source_process: ProcessId,
             message: Option<&mut ProcessMessage>,
         ) -> c_int {
@@ -721,6 +721,28 @@ wrap_render_process_handler! {
                 return 0;
             }
             let name = CefString::from(&message.name()).to_string();
+            if name == SEAL_FENCE_NAME {
+                // An input fence: this renderer handles its messages in order, so answering now
+                // tells the browser everything sent to this frame before it was handled. Any
+                // frame's renderer answers, a cross-process iframe's included.
+                let Some(frame) = frame else {
+                    return 0;
+                };
+                let fence = message
+                    .argument_list()
+                    .map(|args| CefString::from(&args.string(0)).to_string())
+                    .unwrap_or_default();
+                let Some(mut ack) =
+                    process_message_create(Some(&CefString::from(SEAL_FENCE_ACK_NAME)))
+                else {
+                    return 1;
+                };
+                if let Some(args) = ack.argument_list() {
+                    args.set_string(0, Some(&CefString::from(fence.as_str())));
+                }
+                frame.send_process_message(ProcessId::BROWSER, Some(&mut ack));
+                return 1;
+            }
             if name == DEVTOOLS_MESSAGE_NAME {
                 if !FRONTENDS.with(|f| f.borrow().contains_key(&browser.identifier())) {
                     return 0;

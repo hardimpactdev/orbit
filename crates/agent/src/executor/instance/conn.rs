@@ -36,6 +36,7 @@ use orbit_agent::conn_guest::{
     MAX_ANSWER, RevokeParams, TurnActivity, http, issue, run_deferred_station_sweep_with,
     sweep_deferred_stations_with, text,
 };
+use orbit_agent::conn_relay::{Access, Session};
 use orbit_command::BoundedCommand;
 use orbit_incus::{DeviceRequest, FileKind, FileOwner, FilePath, Local, LocalCommand};
 use orbit_proto::station::{InstanceStation, InstanceStationState};
@@ -1811,24 +1812,44 @@ pub(super) fn refresh_providers_if_needed(
     outcome
 }
 
-/// Issues a short-lived session directly on a restricted guest, with scopes for this one purpose.
+pub(crate) enum RelayPurpose {
+    Task(Access),
+    Annotation,
+}
+
+/// Read status and the published address together, without starting or thawing the guest.
 pub(crate) fn relay_session(
     s: &roles::Settings,
     project: &str,
     name: &str,
     id: u64,
-    access: orbit_agent::conn_relay::Access,
-) -> Result<orbit_agent::conn_relay::Session, String> {
-    let read = incus::read(project, name)?
-        .filter(super::github::restricted)
-        .ok_or("conn.environment_missing: no restricted Instance on this node")?;
-    let address = published_address(&read)
+    purpose: RelayPurpose,
+) -> Result<Session, String> {
+    let read =
+        incus::read(project, name)?.ok_or("conn.environment_missing: no Instance on this node")?;
+    session_for(&read, purpose, &|args| {
+        cli(s, project, name, id, args, None)
+    })
+}
+
+fn session_for(
+    read: &incus::ExpandedInstance,
+    purpose: RelayPurpose,
+    cli: conn_guest::Cli<'_>,
+) -> Result<Session, String> {
+    let access = match purpose {
+        RelayPurpose::Task(access) if super::github::restricted(read) => access,
+        RelayPurpose::Task(_) => {
+            return Err("conn.environment_missing: no restricted Instance on this node".into());
+        }
+        RelayPurpose::Annotation if read.status == "Running" => Access::Prompt,
+        RelayPurpose::Annotation => {
+            return Err("conn.unavailable: the Instance is not running".into());
+        }
+    };
+    let address = published_address(read)
         .ok_or("conn.environment_missing: the Instance publishes no Conn Server")?;
-    conn_guest::relay_session(
-        &|args| cli(s, project, name, id, args, None),
-        format!("http://{address}"),
-        access,
-    )
+    conn_guest::relay_session(cli, format!("http://{address}"), access)
 }
 
 /// Converges an inactive container's systemd units before `ensure_ready` starts `conn-server.service`.
@@ -1937,6 +1958,36 @@ mod tests {
     use orbit_agent::conn_guest::session_id;
 
     use super::*;
+
+    #[test]
+    fn annotation_deliver_linux_lookup_accepts_ordinary_instances_only_for_delivery() {
+        let mut guest: incus::ExpandedInstance = serde_json::from_value(json!({
+            "status": "Running",
+            "expanded_devices": {"conn": {"listen": "tcp:127.0.0.1:4801"}}
+        }))
+        .unwrap();
+        let issue = |args: &[&str]| {
+            assert!(args.contains(&"orchestration:operate"));
+            Ok(Zeroizing::new(
+                r#"{"sessionId":"0b6f1f0e-3c2a-4b8e-9d4f-2a1b3c4d5e6f","token":"fake"}"#.to_owned(),
+            ))
+        };
+        let refuse = |_: &[&str]| unreachable!("an ineligible guest must never execute the CLI");
+        for access in [Access::Observe, Access::Prompt] {
+            assert!(session_for(&guest, RelayPurpose::Task(access), &refuse).is_err());
+        }
+        session_for(&guest, RelayPurpose::Annotation, &issue).unwrap();
+        guest
+            .config
+            .insert("user.orbit.restricted_guest".into(), "true".into());
+        session_for(&guest, RelayPurpose::Annotation, &issue).unwrap();
+        session_for(&guest, RelayPurpose::Task(Access::Prompt), &issue).unwrap();
+
+        for status in ["Stopped", "Frozen"] {
+            guest.status = status.into();
+            assert!(session_for(&guest, RelayPurpose::Annotation, &refuse).is_err());
+        }
+    }
 
     fn conn() -> Conn {
         Conn {

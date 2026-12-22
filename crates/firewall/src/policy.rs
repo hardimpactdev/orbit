@@ -247,6 +247,10 @@ pub struct HostPolicy {
     pub wireguard_interface: Option<String>,
     /// Configured `WireGuard` UDP listen ports allowed in the lockout floor.
     pub wireguard_ports: Vec<u16>,
+    /// Additional `WireGuard` ports reserved against denies without opening them to every source.
+    /// Admission only, so these do not affect the rendered table or its hash.
+    #[serde(skip)]
+    pub protected_wireguard_ports: Vec<u16>,
     /// Instance bridge interface name (such as `orbitinst0`), if the node hosts Incus containers.
     pub incus_bridge: Option<String>,
     /// Host TCP ports reachable from `incus_bridge` (such as `3128` for `orbit-proxy`, Mailpit SMTP, and Caddy `8443`).
@@ -284,6 +288,7 @@ impl HostPolicy {
             ssh_ports: vec![22],
             wireguard_interface: None,
             wireguard_ports: Vec::new(),
+            protected_wireguard_ports: Vec::new(),
             incus_bridge: None,
             bridge_input_ports: Vec::new(),
             role_ports: Vec::new(),
@@ -320,13 +325,14 @@ impl HostPolicy {
             })
     }
 
-    /// Whether `port` (a single port or `first:last` range) overlaps any `WireGuard` listen port in the floor.
+    /// Whether `port` (a single port or `first:last` range) overlaps any reserved `WireGuard` port.
     pub(crate) fn covers_wireguard_port(&self, port: &str) -> bool {
         let Some((start, end)) = port_range(port) else {
             return false;
         };
         self.wireguard_ports
             .iter()
+            .chain(&self.protected_wireguard_ports)
             .any(|&wg| (start..=end).contains(&wg))
     }
 

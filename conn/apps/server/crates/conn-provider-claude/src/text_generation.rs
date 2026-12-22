@@ -681,12 +681,7 @@ console.log(JSON.stringify({type:"result",structured_output:{title:"test"}}));
     /// accepted manifest lists gets its effort map, its model suffix and its boolean options.
     #[test]
     fn arguments_follow_the_live_catalog() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../conn-server/src/model_manifest/bundled.json"
-        );
-        let mut manifest: Value =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut manifest = crate::catalog::bundled_manifest();
         let catalog = &mut manifest["providers"]["claudeAgent"];
         catalog["profiles"]["next"] = json!({
             "capabilities": {"optionDescriptors": [

@@ -1132,10 +1132,7 @@ impl Panel {
         let guide = if let Some(state_dir) = &self.state_dir {
             guides::load_with_app(
                 self.laravel_app.as_ref(),
-                vec![
-                    state_dir.join(guides::OWN_FILE),
-                    state_dir.join("statev2.sqlite"),
-                ],
+                state_dir.clone(),
                 key.host,
                 key.repository,
                 lookup.number,

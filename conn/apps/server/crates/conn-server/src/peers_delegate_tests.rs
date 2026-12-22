@@ -1146,21 +1146,27 @@ async fn held_session_deadlines_and_sharing_over_http() {
     let (id, url) = (there.id(), there.url.clone());
     let session = session_path(&id);
 
-    // Pending forever, with a 5 s caller limit: reads at 0, 2 and 4 s, then out of time.
+    // Pending forever. The deadline includes HTTP latency, so a slow second
+    // response can leave too little time for another full polling interval.
+    let limit = Duration::from_secs(5);
     gateway.script(|_, _| (409, refused_json("conn.session_pending", "again"), now()));
     let started = std::time::Instant::now();
     let error = peers
-        .orbit_session_within(&id, None, Some(Duration::from_secs(5)))
+        .orbit_session_within(&id, None, Some(limit))
         .await
         .err()
         .expect("out of time");
     let took = started.elapsed();
     assert!(error.message.contains("in time"), "{}", error.message);
-    assert_eq!(gateway.asked().len(), 3, "{:?}", gateway.asked());
-    assert!(
-        took >= Duration::from_secs(4) && took <= Duration::from_millis(5_500),
-        "{took:?}"
-    );
+    let interval = held_session::PENDING_INTERVAL;
+    let waits = match gateway.asked().len() {
+        2 => 1,
+        3 => 2,
+        reads => panic!("{reads} reads in {took:?}"),
+    };
+    assert!(took >= interval * waits, "retried too soon");
+    assert!(took + interval >= limit, "another retry fit after {took:?}");
+    assert!(took <= limit + Duration::from_millis(500), "{took:?}");
 
     // A Gateway that does not answer: the request is cut at the caller's limit.
     gateway.script(|_, _| (200, String::new(), Duration::from_secs(30)));

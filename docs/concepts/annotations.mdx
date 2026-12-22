@@ -78,8 +78,10 @@ After commit, the Hub sends each ready delivery to the node serving the owner's 
 
 A reassignment replaces any pending delivery. Removal cancels it. The Hub ignores replies for an earlier revision or owner. Both a new post and a replay count as success. If the node reports `conn.thread_missing` or `conn.annotation_missing`, delivery fails permanently. Other errors and unanswered calls leave the delivery pending across Hub restarts.
 
+The Hub resends ready deliveries for a Node on each new main agent connection, including the first connection it sees after a restart. When an Instance wakes, the Hub resends only deliveries owned by that Instance’s environment. Each background pass sends each ready delivery once, oldest first. The Hub never schedules resends on a timer.
+
 <Note>
-Technician forwarding and Factory posting are being built. The Factory will post one message per annotation ID and revision. Resends on reconnect and wake are planned. The Hub never schedules resends on a timer.
+Technician forwarding and Factory posting are being built. The Factory will post one message per annotation ID and revision.
 </Note>
 
 ### Screenshot timing

@@ -164,22 +164,42 @@ impl Default for Presence {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectionChange {
+    Duplicate,
+    Added,
+    CameOnline,
+}
+
+#[derive(Default)]
+struct Reconciliation {
+    came_online: Vec<String>,
+    gained: Vec<String>,
+    need_grace: Vec<(String, u64)>,
+}
+
 impl Presence {
     /// Records a main NATS connection `conn` for `node` at `at`, cancelling any pending disconnect
-    /// grace deadline. Returns whether the node transitioned from offline to online.
-    pub(crate) fn connect(&self, node: &str, conn: ConnId, at: DateTime<Utc>) -> bool {
+    /// grace deadline. A buffered advisory can repeat a connection already seen in CONNZ.
+    fn connect(&self, node: &str, conn: ConnId, at: DateTime<Utc>) -> ConnectionChange {
         self.cancel_grace(node);
-        let came_online = {
+        let change = {
             let mut nodes = self.nodes.write().expect("presence lock poisoned");
             let entry = nodes.entry(node.to_owned()).or_default();
-            entry.connections.insert(conn);
+            let added = entry.connections.insert(conn);
             entry.conn_gen = entry.conn_gen.wrapping_add(1);
             entry.last_seen = Some(entry.last_seen.map_or(at, |prev| prev.max(at)));
             entry.offline_since = None;
-            !std::mem::replace(&mut entry.online, true)
+            if !std::mem::replace(&mut entry.online, true) {
+                ConnectionChange::CameOnline
+            } else if added {
+                ConnectionChange::Added
+            } else {
+                ConnectionChange::Duplicate
+            }
         };
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
-        came_online
+        change
     }
 
     /// Removes a main NATS connection `conn` for `node`. When the last main connection closes while
@@ -224,18 +244,12 @@ impl Presence {
     }
 
     /// Replaces the live connection sets from a CONNZ snapshot taken at `at`.
-    ///
-    /// Returns `(came_online, need_grace)`:
-    /// - `came_online`: nodes that became online from this snapshot.
-    /// - `need_grace`: previously online nodes absent from the snapshot, paired with their
-    ///   `conn_gen` so the caller can arm a one-shot [`DISCONNECT_GRACE`] deadline.
-    pub(crate) fn reconcile_connz(
+    fn reconcile_connz(
         &self,
         snapshot: HashMap<String, HashSet<ConnId>>,
         at: DateTime<Utc>,
-    ) -> (Vec<String>, Vec<(String, u64)>) {
-        let mut came_online = Vec::new();
-        let mut need_grace = Vec::new();
+    ) -> Reconciliation {
+        let mut changes = Reconciliation::default();
         {
             let mut nodes = self.nodes.write().expect("presence lock poisoned");
             for (node, conns) in &snapshot {
@@ -243,19 +257,22 @@ impl Presence {
                     continue;
                 }
                 let entry = nodes.entry(node.clone()).or_default();
+                changes
+                    .gained
+                    .extend(conns.difference(&entry.connections).map(|_| node.clone()));
                 entry.connections.clone_from(conns);
                 entry.conn_gen = entry.conn_gen.wrapping_add(1);
                 entry.last_seen = Some(entry.last_seen.map_or(at, |prev| prev.max(at)));
                 entry.offline_since = None;
                 if !std::mem::replace(&mut entry.online, true) {
-                    came_online.push(node.clone());
+                    changes.came_online.push(node.clone());
                 }
             }
             for (node, entry) in nodes.iter_mut() {
                 if entry.online && !snapshot.get(node).is_some_and(|conns| !conns.is_empty()) {
                     entry.connections.clear();
                     entry.conn_gen = entry.conn_gen.wrapping_add(1);
-                    need_grace.push((node.clone(), entry.conn_gen));
+                    changes.need_grace.push((node.clone(), entry.conn_gen));
                 }
             }
         }
@@ -265,7 +282,7 @@ impl Presence {
             }
         }
         self.changed.send_modify(|n| *n = n.wrapping_add(1));
-        (came_online, need_grace)
+        changes
     }
 
     /// Stores admitted agent facts from a `NodeState.agent` put at `at`. Returns whether an online
@@ -527,12 +544,7 @@ pub async fn test_come_online(state: &AppState, node: &str, at: DateTime<Utc>) -
     if db::get_node(node).await?.is_none() {
         return Ok(false);
     }
-    let came_online = state.presence.connect(node, ConnId::new("test", 1), at);
-    if came_online {
-        let _ = db::set_offline_since(node, None).await;
-        on_came_online(state, node).await;
-    }
-    Ok(came_online)
+    Ok(main_connected(state, node, ConnId::new("test", 1), at).await)
 }
 
 /// A synthetic heartbeat for test fixtures that mutate agent facts via [`Presence::test_put`].
@@ -578,10 +590,8 @@ pub async fn test_node_state_put(
     if connect
         && let Ok(Some(record)) = db::get_node(&node).await
         && record.nats_key.is_some()
-        && state.presence.connect(&node, ConnId::new("test", 1), at)
     {
-        let _ = db::set_offline_since(&node, None).await;
-        on_came_online(state, &node).await;
+        main_connected(state, &node, ConnId::new("test", 1), at).await;
     }
     apply_node_state_bytes(state, &node, &payload, at, true).await
 }
@@ -865,8 +875,42 @@ fn schedule_grace(presence: Presence, node: String, conn_gen: u64, delay: Durati
     presence.install_grace_handle(node, handle);
 }
 
+pub(crate) async fn apply_connz(
+    state: &AppState,
+    live: HashMap<String, HashSet<ConnId>>,
+    queue_events: bool,
+    grace: Duration,
+) {
+    let now = Utc::now();
+    let Reconciliation {
+        came_online,
+        gained,
+        need_grace,
+    } = state.presence.reconcile_connz(live, now);
+    // The startup snapshot can be the only indication of an existing connection.
+    for node in gained {
+        db::annotations::Resend::Node(node).after_commit().await;
+    }
+    for node in came_online {
+        if let Err(err) = db::set_offline_since(&node, None).await {
+            tracing::warn!(%node, %err, "clear offline_since on seed");
+        }
+        if queue_events {
+            on_came_online(state, &node).await;
+        }
+    }
+    for (node, conn_gen) in need_grace {
+        schedule_grace(state.presence.clone(), node, conn_gen, grace);
+    }
+}
+
 /// Handles one `$SYS.ACCOUNT.ORBIT.CONNECT` or `$SYS.ACCOUNT.ORBIT.DISCONNECT` advisory message.
-async fn apply_advisory(state: &AppState, subject: &str, payload: &[u8], grace: Duration) {
+pub(crate) async fn apply_advisory(
+    state: &AppState,
+    subject: &str,
+    payload: &[u8],
+    grace: Duration,
+) {
     let is_connect = match subject {
         nats_proto::CONNECT_ADVISORY => true,
         nats_proto::DISCONNECT_ADVISORY => false,
@@ -890,16 +934,27 @@ async fn apply_advisory(state: &AppState, subject: &str, payload: &[u8], grace: 
     };
     let conn = ConnId::new(advisory.server.id, advisory.client.id);
     if is_connect {
-        let came_online = state.presence.connect(&node, conn, Utc::now());
-        if came_online {
-            if let Err(err) = db::set_offline_since(&node, None).await {
-                tracing::warn!(%node, %err, "clear offline_since");
-            }
-            on_came_online(state, &node).await;
-        }
+        main_connected(state, &node, conn, Utc::now()).await;
     } else if let Some(conn_gen) = state.presence.disconnect(&node, &conn) {
         schedule_grace(state.presence.clone(), node, conn_gen, grace);
     }
+}
+
+/// A new connection can restore delivery during grace without changing liveness.
+async fn main_connected(state: &AppState, node: &str, conn: ConnId, at: DateTime<Utc>) -> bool {
+    let change = state.presence.connect(node, conn, at);
+    if change != ConnectionChange::Duplicate {
+        db::annotations::Resend::Node(node.to_owned())
+            .after_commit()
+            .await;
+    }
+    if change == ConnectionChange::CameOnline {
+        if let Err(err) = db::set_offline_since(node, None).await {
+            tracing::warn!(%node, %err, "clear offline_since");
+        }
+        on_came_online(state, node).await;
+    }
+    change == ConnectionChange::CameOnline
 }
 
 /// Fires the online-transition side effects (`node.updated` + ingress catch-up + fleet rollout
@@ -1225,19 +1280,7 @@ impl Follower {
                 live.entry(node).or_default().insert(conn);
             }
         }
-        let now = Utc::now();
-        let (came_online, need_grace) = self.state.presence.reconcile_connz(live, now);
-        for node in came_online {
-            if let Err(err) = db::set_offline_since(&node, None).await {
-                tracing::warn!(%node, %err, "clear offline_since on seed");
-            }
-            if queue_events {
-                on_came_online(&self.state, &node).await;
-            }
-        }
-        for (node, conn_gen) in need_grace {
-            schedule_grace(self.state.presence.clone(), node, conn_gen, self.grace);
-        }
+        apply_connz(&self.state, live, queue_events, self.grace).await;
 
         let (entries, state_seq) = snapshot(&self.node_states).await?;
         for entry in entries {
@@ -1596,12 +1639,18 @@ mod tests {
         let now = Utc::now();
         let c1 = ConnId::new("S1", 1);
         let c2 = ConnId::new("S1", 2);
-        assert!(p.connect("beast", c1.clone(), now));
+        assert_eq!(
+            p.connect("beast", c1.clone(), now),
+            ConnectionChange::CameOnline
+        );
         assert_eq!(p.connection_count("beast"), 1);
-        assert!(!p.connect("beast", c2.clone(), now), "already online");
+        assert_eq!(p.connect("beast", c2.clone(), now), ConnectionChange::Added);
         assert_eq!(p.connection_count("beast"), 2);
         // Duplicate connect for same cid is idempotent.
-        assert!(!p.connect("beast", c2.clone(), now));
+        assert_eq!(
+            p.connect("beast", c2.clone(), now),
+            ConnectionChange::Duplicate
+        );
         assert_eq!(p.connection_count("beast"), 2);
         // Closing one of two does not arm grace.
         assert_eq!(p.disconnect("beast", &c1), None);
@@ -1631,7 +1680,10 @@ mod tests {
         let c1 = ConnId::new("S1", 10);
         let c2 = ConnId::new("S1", 11);
 
-        assert!(p.connect("a", c1.clone(), now));
+        assert_eq!(
+            p.connect("a", c1.clone(), now),
+            ConnectionChange::CameOnline
+        );
         let generation = p.disconnect("a", &c1).expect("grace armed");
 
         // Spawn a one-shot 10 s grace deadline and yield so the sleep registers at t = 0.
@@ -1648,9 +1700,9 @@ mod tests {
         tokio::time::advance(Duration::from_secs(5)).await;
         tokio::task::yield_now().await;
         assert!(p.is_online("a"));
-        assert!(
-            !p.connect("a", c2.clone(), Utc::now()),
-            "never went offline"
+        assert_eq!(
+            p.connect("a", c2.clone(), Utc::now()),
+            ConnectionChange::Added
         );
 
         // Advance well past the original 10 s deadline: node remains online, and stale gen is rejected.
@@ -1690,13 +1742,22 @@ mod tests {
         // Race 1: cid 10 connected between subscribe and CONNZ, so BOTH CONNZ and the buffered
         // CONNECT(10) advisory carry cid 10. It must count once so DISCONNECT(10) drops to 0.
         let snapshot = HashMap::from([("a".to_owned(), HashSet::from([c10.clone()]))]);
-        let (came_online, need_grace) = p.reconcile_connz(snapshot, now);
+        let Reconciliation {
+            came_online,
+            need_grace,
+            gained,
+        } = p.reconcile_connz(snapshot.clone(), now);
+        assert_eq!(gained, vec!["a"]);
+        assert!(p.reconcile_connz(snapshot, now).gained.is_empty());
         assert_eq!(came_online, vec!["a"]);
         assert!(need_grace.is_empty());
         assert_eq!(p.connection_count("a"), 1);
 
         // Buffered duplicate CONNECT(10) arrives after CONNZ.
-        assert!(!p.connect("a", c10.clone(), now));
+        assert_eq!(
+            p.connect("a", c10.clone(), now),
+            ConnectionChange::Duplicate
+        );
         assert_eq!(p.connection_count("a"), 1);
 
         // DISCONNECT(10) arrives: drops cleanly to 0 and arms grace (not stuck at 1).
@@ -1710,13 +1771,17 @@ mod tests {
         assert!(!p.is_online("b"));
 
         // Race 3: CONNECT(11) arrives after CONNZ while grace for c10 is pending -> cancels grace.
-        assert!(!p.connect("a", c11.clone(), now));
+        assert_eq!(p.connect("a", c11.clone(), now), ConnectionChange::Added);
         assert!(!p.expire_grace("a", generation, now));
         assert!(p.is_online("a"));
         assert_eq!(p.connection_count("a"), 1);
 
         // Race 4: Hub reconnects and new CONNZ snapshot no longer lists "a" -> arms grace for "a".
-        let (came_online, need_grace) = p.reconcile_connz(HashMap::new(), now);
+        let Reconciliation {
+            came_online,
+            need_grace,
+            ..
+        } = p.reconcile_connz(HashMap::new(), now);
         assert!(came_online.is_empty());
         assert_eq!(need_grace.len(), 1);
         assert_eq!(need_grace[0].0, "a");

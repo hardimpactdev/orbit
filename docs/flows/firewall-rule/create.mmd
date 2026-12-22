@@ -54,8 +54,8 @@ sequenceDiagram
         Note over N: Lock the firewall and plan the table<br/>host policy · rules file · narrow-first order
         %%> What it does:
         %%> - on a shared host in coexistence mode, refuses operator `allow` rules (`firewall.allow_unavailable`)
-        %%> - refuses a `deny` overlapping any WireGuard port in the node's firewall floor (`firewall.protected_port`)
-        %%> - an allow that the node's own policy already gives to any source (SSH, WireGuard, or a role's port, with no overlapping deny or stored rule of the same ID or identity) adds no rule: the node keeps its rules and sets `protected: true` on success
+        %%> - refuses a `deny` overlapping any protected WireGuard port (`firewall.protected_port`)
+        %%> - an allow that the node's own policy already gives to any source (SSH, WireGuard on `vpn`, or another public role port, with no overlapping deny or stored rule of the same ID or identity) adds no rule: the node keeps its rules and sets `protected: true` on success
         %%> - any other rule is added to the node's rules, or found already there
         %%> - places narrower sources above broader ones, allow or deny, so an exception for one address wins over a rule for anywhere
         %%> - renders the whole `inet orbit_firewall` table from the host policy and the rules: one line per protocol on the input hook, and one on the forward hook for a container's published port

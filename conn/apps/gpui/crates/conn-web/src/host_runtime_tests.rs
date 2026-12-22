@@ -51,6 +51,7 @@ fn fixture(generation: u64) -> Fixture {
         session: None,
         router: Arc::new(Router::default()),
         stopped: AtomicBool::new(false),
+        read_only: AtomicBool::new(false),
     });
     Fixture {
         _root: root,
@@ -899,5 +900,160 @@ fn attaching_by_incarnation_never_hijacks_a_reused_page_id() {
             Err(ReattachError::UnknownPage)
         ));
     });
+    view.detach();
+}
+
+#[test]
+fn read_only_connect_never_spawns_replaces_or_shuts_down() {
+    let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    // No compatible host: nothing happens and the runtime stays idle.
+    assert_eq!(
+        runtime
+            .try_connect_existing_read_only(Box::new(|| Ok(None)))
+            .expect("no host"),
+        None
+    );
+    assert!(!runtime.is_running());
+    assert_eq!(runtime.state(), WebRuntimeState::NotInstalled);
+
+    // The real connector against an empty socket directory: one probe, nothing launched, and
+    // the directory is never created.
+    let root = tempfile::tempdir().expect("tempdir");
+    let missing = root.path().join("never-created");
+    let command = HostCommand::development(root.path().join("no-such-conn-cef-host"));
+    let options = HostOptions::new(missing.clone(), root.path().join("profile"));
+    assert!(
+        HostSession::connect_existing(&command, &options)
+            .expect("probe")
+            .is_none()
+    );
+    assert!(!missing.exists(), "the socket directory is left alone");
+
+    // A running host: the connection turns read-only first, and quitting only lets go.
+    let (seen_tx, seen) = mpsc::channel();
+    let (host, session) = scripted_session(root.path(), move |conn| {
+        let (message, _) = conn.recv_message::<ClientToHost>().expect("read-only");
+        let ClientToHost::SetConnectionReadOnly {
+            request,
+            read_only: true,
+        } = message
+        else {
+            panic!("expected SetConnectionReadOnly first, got {message:?}");
+        };
+        conn.send_message(
+            &HostToClient::ConnectionReadOnlySet {
+                request,
+                read_only: true,
+            },
+            None,
+        )
+        .expect("set");
+        let _ = seen_tx.send(record_until_eof(conn));
+    });
+    let generation = runtime
+        .try_connect_existing_read_only(Box::new(move || Ok(Some(session))))
+        .expect("connect")
+        .expect("a session");
+    assert_eq!(runtime.generation(), Some(generation));
+    assert!(runtime.is_read_only());
+    assert!(matches!(
+        runtime.try_connect_existing_read_only(Box::new(|| Ok(None))),
+        Err(WebError::InvalidArgument(_))
+    ));
+    // Even an explicit quit never asks a read-only session's host to exit.
+    runtime.shutdown();
+    let seen = seen.recv_timeout(Duration::from_secs(10)).expect("seen");
+    assert!(
+        seen.is_empty(),
+        "nothing but the read-only switch: {seen:?}"
+    );
+    host.join().expect("host");
+}
+
+#[test]
+fn an_observer_view_is_promoted_without_a_synthetic_focus_change() {
+    let mut fx = fixture(1);
+    let view = std::thread::scope(|scope| {
+        let live = &fx.live;
+        let pending = scope.spawn(move || HostView::observe(live, INCARNATION, PageId(3)));
+        let ClientToHost::Attach {
+            request,
+            page,
+            role,
+        } = recv(&mut fx.host)
+        else {
+            panic!("expected Attach");
+        };
+        assert_eq!((page, role), (PageId(3), Role::Observer));
+        let mut observed = snapshot(PageId(3), 4, "https://site.test/", "watched", false);
+        observed.frame = Some(conn_web_proto::FrameGeometry {
+            generation: 1,
+            width: 80,
+            height: 40,
+            scale_milli: 2000,
+        });
+        push(
+            &mut fx.host,
+            &HostToClient::Attached {
+                request,
+                role: Role::Observer,
+                epoch: None,
+                snapshot: observed,
+                document_blob: None,
+            },
+        );
+        pending.join().expect("observe thread").expect("observe")
+    });
+    assert_eq!(view.size(), (40, 20), "the page's own size, in points");
+    assert_eq!(view.client().role(), Some(Role::Observer));
+    // An observer sends nothing for input (no epoch), and never resizes the page.
+    view.send_key_event(KeyEvent {
+        kind: KeyEventKind::Char,
+        windows_key_code: 65,
+        native_key_code: 0,
+        character: u16::from(b'a'),
+        unmodified_character: u16::from(b'a'),
+        modifiers: Modifiers::default(),
+        is_system_key: false,
+    });
+
+    let epoch = std::thread::scope(|scope| {
+        let view = &view;
+        let pending = scope.spawn(move || view.promote_to_controller());
+        let ClientToHost::Attach {
+            request,
+            page,
+            role,
+        } = recv(&mut fx.host)
+        else {
+            panic!("expected Attach");
+        };
+        assert_eq!((page, role), (PageId(3), Role::Controller));
+        push(
+            &mut fx.host,
+            &HostToClient::Attached {
+                request,
+                role: Role::Controller,
+                epoch: Some(ControllerEpoch(5)),
+                snapshot: snapshot(PageId(3), 5, "https://site.test/", "watched", false),
+                document_blob: None,
+            },
+        );
+        pending.join().expect("promote thread").expect("promoted")
+    });
+    assert_eq!(epoch, ControllerEpoch(5));
+    // The page stays focused across the handover: no synthetic focus goes out.
+    view.note_page_focus(true);
+    view.set_focus(true);
+    view.set_focus(false);
+    let ClientToHost::Input(envelope) = recv(&mut fx.host) else {
+        panic!("expected Input");
+    };
+    assert_eq!(envelope.epoch, ControllerEpoch(5));
+    assert_eq!(
+        envelope.event,
+        InputEvent::Focus { focused: false },
+        "the first message after the promotion is the real blur"
+    );
     view.detach();
 }

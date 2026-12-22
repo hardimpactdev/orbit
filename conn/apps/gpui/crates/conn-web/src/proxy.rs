@@ -34,6 +34,17 @@
 //!   inside [`CredentialSecret`], whose `Debug` output never shows it.
 //!   [`PageHandle::credential_locked`] reads the lock from the cached snapshot; while it is set
 //!   the host refuses scripts, DevTools and most CDP (`ProxyError::Rejected(CredentialLocked)`).
+//! - **Input gate.** Input and edit commands share one `InputSeq`. Every [`PageClient`] of a
+//!   page shares one gate: allocating a sequence number and sending `Input`, `EditCommand` or
+//!   `Cdp` happen under it, and so does sealing, so nothing slips between a seal's `through` and
+//!   the seal. The receive thread records each page's highest acknowledged and highest resolved
+//!   (`InputAck` or `InputRejected`) input. [`PageClient::freeze_and_seal_input`] freezes the gate
+//!   (later input, edit commands and CDP fail with [`ProxyError::InputFrozen`]), waits until every
+//!   input already sent is resolved, and seals the host at the last acknowledged one;
+//!   [`PageClient::reclaim_controller_and_unfreeze`] takes control again under a new epoch and
+//!   reopens the gate.
+//! - **Read-only.** [`HostProxy::set_read_only`] makes the whole connection an observer: the
+//!   host refuses its page creation, controller attaches, shutdown and every mutation.
 
 use crate::FrameSnapshot;
 use crate::ipc::{
@@ -46,16 +57,16 @@ use conn_web_proto::{
     DocumentBlob, DocumentId, EditCommand, ExecuteJs, FillCredential, FillCredentialOutcome,
     FrameRingAnnouncement, Hello, HiddenMode, HostToClient, InputEnvelope, InputEvent, InputSeq,
     JsOutcome, MenuId, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId, PickerReply,
-    Preamble, ProfileSelector, RejectReason, RequestId, Role, ScriptTokenTemplate, ScriptWorld,
-    ShutdownReason,
+    Preamble, ProfileSelector, RejectReason, ReplayId, RequestId, Role, ScriptTokenTemplate,
+    ScriptWorld, ShutdownReason,
 };
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// How long a request waits for its reply by default.
@@ -85,6 +96,9 @@ pub enum ProxyError {
     /// The host answered with an unexpected message.
     #[error("unexpected reply from the host")]
     UnexpectedReply,
+    /// The page's input is frozen for a handover ([`PageClient::freeze_and_seal_input`]).
+    #[error("the page's input is frozen")]
+    InputFrozen,
 }
 
 /// What [`HostProxy::create_page`] creates.
@@ -120,6 +134,10 @@ struct PageState {
     cursor: Cursor,
     /// The committed document's blob, as a controller attach recovered it.
     document_blob: Option<DocumentBlob>,
+    /// The highest input the host acknowledged in this client's current epoch.
+    acked: u64,
+    /// The highest input the host acknowledged or refused.
+    resolved: u64,
 }
 
 #[derive(Default)]
@@ -146,6 +164,10 @@ impl ProxyClosed {
 
 struct Inner {
     sender: Mutex<Connection>,
+    /// Signalled whenever the receive thread changed [`Self::state`].
+    changed: Arc<Condvar>,
+    /// Each page's input gate, shared by every [`PageClient`] of the page.
+    gates: Mutex<HashMap<PageId, Arc<Mutex<InputGate>>>>,
     /// An independent handle on the socket: [`HostProxy::disconnect`] closes it without the
     /// sender's lock, so it works while another clone is blocked writing.
     closer: ShutdownHandle,
@@ -181,8 +203,23 @@ impl Inner {
         RequestId(self.next_request.fetch_add(1, Ordering::Relaxed))
     }
 
+    /// The page's input gate.
+    fn gate(&self, page: PageId) -> Arc<Mutex<InputGate>> {
+        Arc::clone(lock(&self.gates).entry(page).or_default())
+    }
+
     /// Sends `message` and waits for the reply that carries `request`.
     fn call(&self, request: RequestId, message: &ClientToHost) -> Result<HostToClient, ProxyError> {
+        let rx = self.start_call(request, message)?;
+        self.finish_call(request, &rx, self.timeout)
+    }
+
+    /// Registers the waiter for `request` and sends `message`.
+    fn start_call(
+        &self,
+        request: RequestId,
+        message: &ClientToHost,
+    ) -> Result<Receiver<HostToClient>, ProxyError> {
         let (tx, rx) = mpsc::channel();
         {
             let mut state = lock(&self.state);
@@ -195,7 +232,17 @@ impl Inner {
             lock(&self.state).waiters.remove(&request);
             return Err(err.into());
         }
-        match rx.recv_timeout(self.timeout) {
+        Ok(rx)
+    }
+
+    /// Waits up to `timeout` for the reply to a [`Self::start_call`].
+    fn finish_call(
+        &self,
+        request: RequestId,
+        rx: &Receiver<HostToClient>,
+        timeout: Duration,
+    ) -> Result<HostToClient, ProxyError> {
+        match rx.recv_timeout(timeout) {
             Ok(HostToClient::Rejected { reason, .. }) => Err(ProxyError::Rejected(reason)),
             Ok(reply) => Ok(reply),
             Err(RecvTimeoutError::Timeout) => {
@@ -253,15 +300,19 @@ impl HostProxy {
         let closer = conn.shutdown_handle()?;
         let peer = conn.peer().clone();
         let state = Arc::new(Mutex::new(State::default()));
+        let changed = Arc::new(Condvar::new());
         let (events_tx, events_rx) = mpsc::channel();
         let thread_state = Arc::clone(&state);
+        let thread_changed = Arc::clone(&changed);
         std::thread::Builder::new()
             .name("conn-web-host-proxy".into())
-            .spawn(move || receive_loop(receiver, &thread_state, &events_tx))
+            .spawn(move || receive_loop(receiver, &thread_state, &thread_changed, &events_tx))
             .map_err(IpcError::Io)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 sender: Mutex::new(conn),
+                changed,
+                gates: Mutex::new(HashMap::new()),
                 closer,
                 peer,
                 state,
@@ -344,6 +395,25 @@ impl HostProxy {
         Ok(PageHandle::new(Arc::clone(&self.inner), page))
     }
 
+    /// Makes this connection read-only (an observer of every page it attaches to), or lifts
+    /// that, and waits for the host to confirm.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyError::UnexpectedReply`] when the host confirms another mode, or a transport error.
+    pub fn set_read_only(&self, read_only: bool) -> Result<(), ProxyError> {
+        let request = self.inner.request_id();
+        match self.inner.call(
+            request,
+            &ClientToHost::SetConnectionReadOnly { request, read_only },
+        )? {
+            HostToClient::ConnectionReadOnlySet { read_only: set, .. } if set == read_only => {
+                Ok(())
+            }
+            _ => Err(ProxyError::UnexpectedReply),
+        }
+    }
+
     /// Asks the host to close every page and exit.
     ///
     /// # Errors
@@ -404,7 +474,12 @@ impl HostProxy {
     }
 }
 
-fn receive_loop(mut conn: Connection, state: &Mutex<State>, events: &Sender<HostToClient>) {
+fn receive_loop(
+    mut conn: Connection,
+    state: &Mutex<State>,
+    changed: &Condvar,
+    events: &Sender<HostToClient>,
+) {
     let closed = loop {
         let received = match conn.recv() {
             Ok(received) => received,
@@ -418,20 +493,25 @@ fn receive_loop(mut conn: Connection, state: &Mutex<State>, events: &Sender<Host
                 _ => break ProxyClosed::Disconnected,
             },
         };
-        if let Some(event) = apply(state, message, received.fd)
+        let event = apply(state, message, received.fd);
+        changed.notify_all();
+        if let Some(event) = event
             && events.send(event).is_err()
         {
             break ProxyClosed::Disconnected;
         }
     };
-    let mut state = lock(state);
-    state.closed = Some(closed);
-    // Dropping the waiters wakes every pending request with the close reason.
-    state.waiters.clear();
-    // A closed connection holds no document secrets.
-    for page in state.pages.values_mut() {
-        page.document_blob = None;
+    {
+        let mut state = lock(state);
+        state.closed = Some(closed);
+        // Dropping the waiters wakes every pending request with the close reason.
+        state.waiters.clear();
+        // A closed connection holds no document secrets.
+        for page in state.pages.values_mut() {
+            page.document_blob = None;
+        }
     }
+    changed.notify_all();
 }
 
 /// Applies one pushed message to the cache and returns it when it is an event for the caller.
@@ -446,6 +526,10 @@ fn apply(state: &Mutex<State>, message: HostToClient, fd: Option<OwnedFd>) -> Op
             document_blob,
         } => {
             let page = state.pages.entry(snapshot.page).or_default();
+            // A new controller epoch starts with nothing acknowledged.
+            if role == Role::Controller && page.epoch != epoch {
+                page.acked = 0;
+            }
             page.role = Some(role);
             page.epoch = epoch;
             page.closed = None;
@@ -569,6 +653,64 @@ fn apply(state: &Mutex<State>, message: HostToClient, fd: Option<OwnedFd>) -> Op
                 outcome,
             },
         ),
+        HostToClient::InputAck { page, seq } => {
+            if let Some(state_page) = state.pages.get_mut(&page) {
+                state_page.acked = state_page.acked.max(seq.0);
+                state_page.resolved = state_page.resolved.max(seq.0);
+            }
+            Some(HostToClient::InputAck { page, seq })
+        }
+        HostToClient::InputRejected {
+            page,
+            epoch,
+            seq,
+            reason,
+            detail,
+        } => {
+            if let Some(state_page) = state.pages.get_mut(&page) {
+                state_page.resolved = state_page.resolved.max(seq.0);
+            }
+            Some(HostToClient::InputRejected {
+                page,
+                epoch,
+                seq,
+                reason,
+                detail,
+            })
+        }
+        HostToClient::InputSealed {
+            request,
+            page,
+            epoch,
+            through,
+        } => reply_to(
+            &mut state,
+            request,
+            HostToClient::InputSealed {
+                request,
+                page,
+                epoch,
+                through,
+            },
+        ),
+        HostToClient::ConnectionReadOnlySet { request, read_only } => reply_to(
+            &mut state,
+            request,
+            HostToClient::ConnectionReadOnlySet { request, read_only },
+        ),
+        HostToClient::HandoverReplayFinalized {
+            request,
+            page,
+            handover_nonce,
+        } => reply_to(
+            &mut state,
+            request,
+            HostToClient::HandoverReplayFinalized {
+                request,
+                page,
+                handover_nonce,
+            },
+        ),
         HostToClient::Rejected {
             request: Some(request),
             page,
@@ -670,13 +812,39 @@ pub struct PageHandle {
     detached: bool,
 }
 
-/// The commands of one attached page, without its frame reader. Clones share the input sequence
-/// and never detach the page: only the [`PageHandle`] they came from does.
+/// A page's input gate: its input sequence and whether it is frozen. Every sequenced send and
+/// every seal of the page happens while holding it.
+#[derive(Debug)]
+struct InputGate {
+    /// The next input's sequence number.
+    next_seq: u64,
+    /// Frozen for a handover: input, edit commands and CDP are refused.
+    frozen: bool,
+}
+
+impl Default for InputGate {
+    fn default() -> Self {
+        Self {
+            next_seq: 1,
+            frozen: false,
+        }
+    }
+}
+
+impl InputGate {
+    /// The last sequence number handed out (0 before the first).
+    fn last_sent(&self) -> InputSeq {
+        InputSeq(self.next_seq.saturating_sub(1))
+    }
+}
+
+/// The commands of one attached page, without its frame reader. Clones share the page's input
+/// gate (its sequence) and never detach the page: only the [`PageHandle`] they came from does.
 #[derive(Clone)]
 pub struct PageClient {
     inner: Arc<Inner>,
     page: PageId,
-    next_seq: Arc<AtomicU64>,
+    gate: Arc<Mutex<InputGate>>,
 }
 
 impl std::fmt::Debug for PageClient {
@@ -705,12 +873,9 @@ impl std::ops::Deref for PageHandle {
 
 impl PageHandle {
     fn new(inner: Arc<Inner>, page: PageId) -> Self {
+        let gate = inner.gate(page);
         Self {
-            client: PageClient {
-                inner,
-                page,
-                next_seq: Arc::new(AtomicU64::new(1)),
-            },
+            client: PageClient { inner, page, gate },
             reader: None,
             buf: Vec::new(),
             snapshot_generation: 0,
@@ -838,19 +1003,245 @@ impl PageClient {
         self.epoch().ok_or(ProxyError::NotController)
     }
 
-    /// Runs a standard edit command in the page's focused frame.
+    /// Runs a standard edit command in the page's focused frame, as the next input of the
+    /// page's sequence, and returns its sequence number.
     ///
     /// # Errors
     ///
-    /// As [`PageHandle::navigate`]. The host refuses Copy and Cut on a credential-locked page
-    /// with a `Rejected { CredentialLocked }` event.
-    pub fn execute_edit_command(&self, command: EditCommand) -> Result<(), ProxyError> {
-        let epoch = self.controller_epoch()?;
-        self.inner.send(&ClientToHost::EditCommand {
-            page: self.page,
+    /// As [`Self::input`]. The host answers `InputAck` or `InputRejected` (Copy and Cut on a
+    /// credential-locked page: `CredentialLocked`; a closed or frameless view: `BackendFailed`).
+    pub fn execute_edit_command(&self, command: EditCommand) -> Result<InputSeq, ProxyError> {
+        self.sequenced(|page, epoch, seq| ClientToHost::EditCommand {
+            page,
             epoch,
             command,
+            seq,
+            replay_id: None,
         })
+    }
+
+    /// Replays an edit command another controller sent during a handover: the host applies
+    /// `replay` at most once per page until [`Self::finalize_handover_replay`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::input`].
+    pub fn replay_edit_command(
+        &self,
+        command: EditCommand,
+        replay: ReplayId,
+    ) -> Result<InputSeq, ProxyError> {
+        self.sequenced(|page, epoch, seq| ClientToHost::EditCommand {
+            page,
+            epoch,
+            command,
+            seq,
+            replay_id: Some(replay),
+        })
+    }
+
+    /// Allocates the next sequence number and sends `build`'s message, both under the gate.
+    fn sequenced(
+        &self,
+        build: impl FnOnce(PageId, ControllerEpoch, InputSeq) -> ClientToHost,
+    ) -> Result<InputSeq, ProxyError> {
+        let mut gate = lock(&self.gate);
+        if gate.frozen {
+            return Err(ProxyError::InputFrozen);
+        }
+        let epoch = self.controller_epoch()?;
+        let seq = InputSeq(gate.next_seq);
+        self.inner.send(&build(self.page, epoch, seq))?;
+        gate.next_seq += 1;
+        Ok(seq)
+    }
+
+    /// The highest input the host acknowledged in this client's epoch, and the highest it
+    /// acknowledged or refused.
+    #[must_use]
+    pub fn input_progress(&self) -> (InputSeq, InputSeq) {
+        self.with_state(|page| {
+            page.map_or((InputSeq(0), InputSeq(0)), |p| {
+                (InputSeq(p.acked), InputSeq(p.resolved))
+            })
+        })
+    }
+
+    /// Seals the page's input at `through` (at most the last acknowledged input) and waits up to
+    /// `timeout` for the host's barrier. Holds the gate while it sends.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyError::Rejected`] when the host refuses or its barrier fails (the epoch stays
+    /// sealed), [`ProxyError::Timeout`], or a transport error.
+    pub fn seal_input(&self, through: InputSeq, timeout: Duration) -> Result<InputSeq, ProxyError> {
+        let rx = {
+            let _gate = lock(&self.gate);
+            self.start_seal(through)?
+        };
+        self.finish_seal(&rx, timeout)
+    }
+
+    fn start_seal(
+        &self,
+        through: InputSeq,
+    ) -> Result<(RequestId, Receiver<HostToClient>), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        let request = self.inner.request_id();
+        let rx = self.inner.start_call(
+            request,
+            &ClientToHost::SealInput {
+                request,
+                page: self.page,
+                epoch,
+                through,
+            },
+        )?;
+        Ok((request, rx))
+    }
+
+    fn finish_seal(
+        &self,
+        (request, rx): &(RequestId, Receiver<HostToClient>),
+        timeout: Duration,
+    ) -> Result<InputSeq, ProxyError> {
+        match self.inner.finish_call(*request, rx, timeout)? {
+            HostToClient::InputSealed { page, through, .. } if page == self.page => Ok(through),
+            _ => Err(ProxyError::UnexpectedReply),
+        }
+    }
+
+    /// Freezes the page's outbound input, edit commands and CDP, waits until the host resolved
+    /// every input already sent (`InputAck` or `InputRejected`), then seals the host's input at
+    /// the last acknowledged one and returns it. The whole call takes at most `timeout`. The
+    /// gate stays frozen whatever happens, until [`Self::reclaim_controller_and_unfreeze`] or
+    /// [`Self::unfreeze`].
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyError::Timeout`] when inputs stay unresolved or the barrier does not answer in
+    /// time, [`ProxyError::Rejected`] when the host refuses the seal, or a transport error.
+    pub fn freeze_and_seal_input(&self, timeout: Duration) -> Result<InputSeq, ProxyError> {
+        let deadline = Instant::now() + timeout;
+        let mut gate = lock(&self.gate);
+        gate.frozen = true;
+        let sent = gate.last_sent();
+        // Every input already sent resolves before the seal names its `through`. The gate stays
+        // held: nothing else is sent meanwhile, and nothing is waiting to be.
+        let through = {
+            let mut state = lock(&self.inner.state);
+            loop {
+                if let Some(closed) = state.closed {
+                    return Err(closed.error());
+                }
+                let page = state.pages.get(&self.page);
+                if page.is_none_or(|p| p.resolved >= sent.0) {
+                    break InputSeq(page.map_or(0, |p| p.acked));
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(ProxyError::Timeout);
+                }
+                state = self
+                    .inner
+                    .changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        };
+        let call = self.start_seal(through)?;
+        drop(gate);
+        self.finish_seal(&call, deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// Reopens a frozen gate without asking the host for anything.
+    pub fn unfreeze(&self) {
+        lock(&self.gate).frozen = false;
+    }
+
+    /// Whether the page's input gate is frozen.
+    #[must_use]
+    pub fn is_frozen(&self) -> bool {
+        lock(&self.gate).frozen
+    }
+
+    /// Takes control of the page again under a new epoch (the sealed one stays sealed in the
+    /// host) and reopens the gate. Returns the new epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyError::Rejected`] when the host refuses the attach, or a transport error; the gate
+    /// stays frozen then.
+    pub fn reclaim_controller_and_unfreeze(&self) -> Result<ControllerEpoch, ProxyError> {
+        let mut gate = lock(&self.gate);
+        let epoch = self.attach_controller()?;
+        // Everything sent under the old epoch is settled or moot now.
+        let sent = gate.last_sent();
+        if let Some(page) = lock(&self.inner.state).pages.get_mut(&self.page) {
+            page.resolved = page.resolved.max(sent.0);
+            page.acked = 0;
+        }
+        gate.frozen = false;
+        Ok(epoch)
+    }
+
+    /// Takes control of the page (`Attach` as controller), which revokes the current controller,
+    /// and returns the new epoch. The page's handles keep working under it.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyError::Rejected`] when the host refuses (a read-only connection: `NotController`),
+    /// or a transport error.
+    pub fn promote_to_controller(&self) -> Result<ControllerEpoch, ProxyError> {
+        let _gate = lock(&self.gate);
+        self.attach_controller()
+    }
+
+    fn attach_controller(&self) -> Result<ControllerEpoch, ProxyError> {
+        let request = self.inner.request_id();
+        let reply = self.inner.call(
+            request,
+            &ClientToHost::Attach {
+                request,
+                page: self.page,
+                role: Role::Controller,
+            },
+        )?;
+        match reply {
+            HostToClient::Attached {
+                epoch: Some(epoch),
+                role: Role::Controller,
+                ..
+            } => Ok(epoch),
+            _ => Err(ProxyError::UnexpectedReply),
+        }
+    }
+
+    /// Forgets the replay ids the host holds for `handover_nonce` on this page.
+    ///
+    /// # Errors
+    ///
+    /// [`ProxyError::Rejected`] when the host refuses the sender, or a transport error.
+    pub fn finalize_handover_replay(&self, handover_nonce: u64) -> Result<(), ProxyError> {
+        let epoch = self.controller_epoch()?;
+        let request = self.inner.request_id();
+        match self.inner.call(
+            request,
+            &ClientToHost::FinalizeHandoverReplay {
+                request,
+                page: self.page,
+                epoch,
+                handover_nonce,
+            },
+        )? {
+            HostToClient::HandoverReplayFinalized {
+                page,
+                handover_nonce: nonce,
+                ..
+            } if page == self.page && nonce == handover_nonce => Ok(()),
+            _ => Err(ProxyError::UnexpectedReply),
+        }
     }
 
     /// Loads `url`.
@@ -873,16 +1264,40 @@ impl PageClient {
     /// # Errors
     ///
     /// As [`PageHandle::navigate`].
+    ///
+    /// [`ProxyError::InputFrozen`] while the gate is frozen.
     pub fn input(&self, event: InputEvent) -> Result<InputSeq, ProxyError> {
-        let epoch = self.controller_epoch()?;
-        let seq = InputSeq(self.next_seq.fetch_add(1, Ordering::Relaxed));
-        self.inner.send(&ClientToHost::Input(InputEnvelope {
-            page: self.page,
-            epoch,
-            seq,
-            event,
-        }))?;
-        Ok(seq)
+        self.sequenced(|page, epoch, seq| {
+            ClientToHost::Input(InputEnvelope {
+                page,
+                epoch,
+                seq,
+                event,
+                replay_id: None,
+            })
+        })
+    }
+
+    /// Replays one input event another controller sent during a handover: the host applies
+    /// `replay` at most once per page until [`Self::finalize_handover_replay`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::input`].
+    pub fn replay_input(
+        &self,
+        event: InputEvent,
+        replay: ReplayId,
+    ) -> Result<InputSeq, ProxyError> {
+        self.sequenced(|page, epoch, seq| {
+            ClientToHost::Input(InputEnvelope {
+                page,
+                epoch,
+                seq,
+                event,
+                replay_id: Some(replay),
+            })
+        })
     }
 
     /// Resizes the page; the host announces a new ring that [`PageHandle::read_frame`] follows.
@@ -1126,18 +1541,26 @@ impl PageClient {
     ///
     /// As [`PageHandle::execute_js`].
     pub fn cdp(&self, method: &str, params: serde_json::Value) -> Result<CdpOutcome, ProxyError> {
-        let epoch = self.controller_epoch()?;
         let request = self.inner.request_id();
-        let reply = self.inner.call(
-            request,
-            &ClientToHost::Cdp(CdpRequest {
+        // Sent under the gate, so a seal never overtakes it; the answer is awaited outside it.
+        let rx = {
+            let gate = lock(&self.gate);
+            if gate.frozen {
+                return Err(ProxyError::InputFrozen);
+            }
+            let epoch = self.controller_epoch()?;
+            self.inner.start_call(
                 request,
-                page: self.page,
-                epoch,
-                method: method.to_owned(),
-                params,
-            }),
-        )?;
+                &ClientToHost::Cdp(CdpRequest {
+                    request,
+                    page: self.page,
+                    epoch,
+                    method: method.to_owned(),
+                    params,
+                }),
+            )?
+        };
+        let reply = self.inner.finish_call(request, &rx, self.inner.timeout)?;
         match reply {
             HostToClient::CdpResult { outcome, .. } => Ok(outcome),
             _ => Err(ProxyError::UnexpectedReply),
@@ -1321,6 +1744,9 @@ impl Drop for PageHandle {
             }
             last
         };
+        if last {
+            lock(&self.client.inner.gates).remove(&self.client.page);
+        }
         // Detach only: the page outlives this client.
         if last && !self.detached {
             let _ = self.client.inner.send(&ClientToHost::Detach {

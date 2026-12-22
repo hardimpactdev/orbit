@@ -39,7 +39,6 @@ pub mod session_v3;
 pub mod settings;
 pub mod settlement;
 pub mod systemd_socket;
-pub mod t3_carry;
 pub mod table;
 pub use conn_text_generation as text_generation;
 pub mod thread_filings;

@@ -42,7 +42,7 @@ pub(crate) use read_pool::ReadPool;
 #[cfg(test)]
 pub(crate) use receipts::RECEIPT_SQL;
 pub(crate) use receipts::{Receipt, ReceiptKey, ReceiptOwner, StoredOwner};
-pub(crate) use search::{readable_search_text, refold_message_search};
+pub(crate) use search::readable_search_text;
 #[cfg(test)]
 pub(crate) use task_history::{TASK_CHILDREN_SQL, TASK_EXPORT_SQL};
 #[cfg(test)]
@@ -207,17 +207,6 @@ impl StoreRead<'_> {
         Ok(rows)
     }
 
-    /// One text column per row.
-    pub(crate) fn query_rows_text(&self, sql: &str) -> StoreResult<Vec<String>> {
-        let mut stmt = self.conn.prepare_cached(sql).map_err(err)?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(err)?;
-        Ok(rows)
-    }
-
     /// A text column and a JSON column per row.
     pub(crate) fn query_rows(
         &self,
@@ -363,7 +352,7 @@ impl Store {
         self.next_seq - 1
     }
 
-    /// The T3 import boundary (`t3_import.rs`), 0 when this store was never imported. A cursor
+    /// The T3 import boundary, 0 when this store was never imported. A cursor
     /// at or below it may come from the T3 server, whose rows have no events here.
     pub(crate) fn imported_through(&self) -> u64 {
         self.imported_through
@@ -419,17 +408,6 @@ impl Store {
         args: impl rusqlite::Params,
     ) -> StoreResult<Vec<Value>> {
         self.reader().query_json(sql, args)
-    }
-
-    pub(crate) fn query_rows_text(&self, sql: &str) -> StoreResult<Vec<String>> {
-        self.reader().query_rows_text(sql)
-    }
-
-    /// Moves the write-ahead log into the file and empties it.
-    pub(crate) fn checkpoint(&self) -> StoreResult<()> {
-        self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(err)
     }
 
     /// Reads the steer message and any existing fallback receipt for one steer attempt,
