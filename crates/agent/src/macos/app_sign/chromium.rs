@@ -999,14 +999,13 @@ fn inspect_signed_cef_zip(
             } else {
                 None
             };
-            let (actual_size, sha256, is_macho, is_arm64, is_arm64_dylib) =
-                stream_inspect_cef_member(
-                    &mut consistent,
-                    &mut total_uncompressed,
-                    capture_file.as_mut(),
-                    err_code,
-                )?;
-            if actual_size != uncompressed_size {
+            let member = stream_inspect_cef_member(
+                &mut consistent,
+                &mut total_uncompressed,
+                capture_file.as_mut(),
+                err_code,
+            )?;
+            if member.size != uncompressed_size {
                 return Err(ActionError::coded(
                     err_code,
                     format!(
@@ -1020,17 +1019,18 @@ fn inspect_signed_cef_zip(
                     .seal_in_file_fd(&file)
                     .map_err(|err| ActionError::coded(err_code, err))?;
             }
-            if is_arm64_dylib {
+            if member.is_arm64_dylib {
                 dylib_headers_ok.insert(rel.to_owned());
             }
             inventory.insert(
                 rel.to_owned(),
                 TreeEntry {
                     kind: EntryKind::File {
-                        size: actual_size,
-                        sha256,
-                        is_macho,
-                        is_arm64_macho: is_arm64,
+                        size: member.size,
+                        sha256: member.sha256,
+                        is_macho: member.is_macho,
+                        is_arm64_macho: member.is_arm64,
+                        macho_filetype: member.macho_filetype,
                     },
                     mode: perm,
                 },
@@ -1053,12 +1053,21 @@ fn inspect_signed_cef_zip(
     })
 }
 
+struct InspectedCefMember {
+    size: u64,
+    sha256: String,
+    is_macho: bool,
+    is_arm64: bool,
+    is_arm64_dylib: bool,
+    macho_filetype: Option<u32>,
+}
+
 fn stream_inspect_cef_member<R: std::io::Read>(
     reader: &mut R,
     total_bytes: &mut u64,
     mut capture: Option<&mut std::fs::File>,
     err_code: &'static str,
-) -> Result<(u64, String, bool, bool, bool), ActionError> {
+) -> Result<InspectedCefMember, ActionError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut header = [0u8; 32];
@@ -1097,13 +1106,20 @@ fn stream_inspect_cef_member<R: std::io::Read>(
         }
     }
     let head = &header[..header_len];
-    Ok((
-        file_bytes,
-        hex_digest(&hasher.finalize()),
-        is_macho_header(head),
-        is_arm64_macho(head),
-        is_arm64_macho_dylib(head),
-    ))
+    let arm64 = is_arm64_macho(head);
+    let macho_filetype = if arm64 && head.len() >= 32 && u32_le(head, 8) == Some(0) {
+        u32_le(head, 12)
+    } else {
+        None
+    };
+    Ok(InspectedCefMember {
+        size: file_bytes,
+        sha256: hex_digest(&hasher.finalize()),
+        is_macho: is_macho_header(head),
+        is_arm64: arm64,
+        is_arm64_dylib: is_arm64_macho_dylib(head),
+        macho_filetype,
+    })
 }
 
 /// Validates the independently inspected sealed signed CEF ZIP tree against the closed CEF-only
@@ -1176,7 +1192,7 @@ fn validate_signed_cef_tree(
                             format!("unexpected _CodeSignature directory in signed CEF: {rel}"),
                         ));
                     }
-                    if is_disallowed_nested_bundle_dir(fw_inner, &BTreeSet::new()) {
+                    if is_disallowed_nested_bundle_dir(None, fw_inner, &BTreeSet::new()) {
                         return Err(ActionError::coded(
                             error_code::POLICY_VIOLATION,
                             format!(
@@ -1537,7 +1553,7 @@ pub(super) fn run_chromium_sign_body(
             &target_path,
             target.identifier,
             &req,
-            order.chromium.allowed_entitlements(),
+            &[],
             target.deep_verify,
         )?;
     }

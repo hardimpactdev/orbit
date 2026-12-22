@@ -27,7 +27,7 @@ use data_encoding::HEXLOWER;
 use laravel::http::client::reqwest::Method;
 use orbit_gateway_core::api::constant_time_eq;
 use orbit_gateway_core::macos_signing::{
-    ANNOTATOR_REPOSITORY, APPROVED_REPOSITORY, OPERATOR_REPOSITORY,
+    ANNOTATOR_REPOSITORY, APPROVED_REPOSITORY, OPERATOR_REPOSITORY, VAULT_REPOSITORY,
 };
 use orbit_proto::macos_signing::{MAX_ARCHIVE_BYTES, Sha256Hex};
 use reqwest::{Client, Response, StatusCode, Url, header};
@@ -47,8 +47,8 @@ pub const SIGNING_WORKFLOW_PATH: &str = ".github/workflows/ci.yml";
 /// Approved GitHub repository producing Operator macOS and iOS Apple signing inputs.
 pub const OPERATOR_SIGNING_REPOSITORY: &str = OPERATOR_REPOSITORY;
 
-/// Approved GitHub repository producing Vault iOS Apple signing inputs.
-pub const VAULT_SIGNING_REPOSITORY: &str = orbit_proto::polar_release::VAULT_REPOSITORY;
+/// Approved GitHub repository producing Vault macOS and iOS Apple signing inputs.
+pub const VAULT_SIGNING_REPOSITORY: &str = VAULT_REPOSITORY;
 
 /// Workflow filename segment used for GitHub's `/actions/workflows/{id}/runs` API.
 const SIGNING_WORKFLOW_FILE: &str = "ci.yml";
@@ -105,6 +105,8 @@ pub enum SigningProduct {
     /// Operator iOS app (`Operator.app` + `.appex`, `.zip`) from `hardimpactdev/operator` for
     /// automated Polar delivery on `nick`.
     OperatorIos,
+    /// Vault macOS app (`Vault.app`, `.zip`) from `hardimpactdev/vault`.
+    Vault,
     /// Vault iOS app (`Vault.app` + `VaultAutoFill.appex` + `VaultSafari.appex`, `.zip`) from
     /// `hardimpactdev/vault` for automated Polar delivery on `nick`.
     VaultIos,
@@ -342,6 +344,25 @@ const OPERATOR_IOS_CONTRACT: ProductContract = ProductContract {
     max_inner_payload_bytes: orbit_proto::polar_release::MAX_UNSIGNED_ARCHIVE_BYTES,
 };
 
+const VAULT_CONTRACT: ProductContract = ProductContract {
+    id: "vault",
+    repository: VAULT_SIGNING_REPOSITORY,
+    verified_artifact_prefix: "apple-signing-verified-vault-darwin-arm64",
+    stage_artifact_prefix: Some("apple-signing-stage-vault-darwin-arm64"),
+    build_job: "Apple signing inputs / Build Vault unsigned (macos-arm64)",
+    attest_job: "Apple signing inputs / Attest Vault unsigned provenance",
+    verify_job: "Apple signing inputs / Verify Vault unsigned provenance",
+    verify_steps: &[
+        "Verify Vault provenance and bundle",
+        "Upload verified Vault signing input",
+        "Confirm verified Vault artifact record",
+    ],
+    build_job_implies_signing_intent: true,
+    build_after_checks_verdict: true,
+    max_outer_zip_bytes: MAX_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
+    max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
+};
+
 const VAULT_IOS_CONTRACT: ProductContract = ProductContract {
     id: "vault-ios-arm64",
     repository: VAULT_SIGNING_REPOSITORY,
@@ -365,7 +386,7 @@ const VAULT_IOS_CONTRACT: ProductContract = ProductContract {
 impl SigningProduct {
     /// All closed products eligible for production automatic Hub signing / Polar delivery, in
     /// deterministic order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::AgentStation,
         Self::DarwinTechnician,
         Self::Commander,
@@ -375,6 +396,7 @@ impl SigningProduct {
         Self::Annotator,
         Self::Operator,
         Self::OperatorIos,
+        Self::Vault,
         Self::VaultIos,
     ];
 
@@ -391,6 +413,7 @@ impl SigningProduct {
             Self::Annotator => &ANNOTATOR_CONTRACT,
             Self::Operator => &OPERATOR_CONTRACT,
             Self::OperatorIos => &OPERATOR_IOS_CONTRACT,
+            Self::Vault => &VAULT_CONTRACT,
             Self::VaultIos => &VAULT_IOS_CONTRACT,
         }
     }
@@ -502,6 +525,7 @@ pub struct SigningInspection {
     pub annotator: ProductDiscovery,
     pub operator: ProductDiscovery,
     pub operator_ios: ProductDiscovery,
+    pub vault: ProductDiscovery,
     pub vault_ios: ProductDiscovery,
 }
 
@@ -519,6 +543,7 @@ impl SigningInspection {
             SigningProduct::Annotator => &self.annotator,
             SigningProduct::Operator => &self.operator,
             SigningProduct::OperatorIos => &self.operator_ios,
+            SigningProduct::Vault => &self.vault,
             SigningProduct::VaultIos => &self.vault_ios,
         }
     }
@@ -820,6 +845,7 @@ struct RunIntentFlags {
     annotator: bool,
     operator: bool,
     operator_ios: bool,
+    vault: bool,
     vault_ios: bool,
 }
 
@@ -884,6 +910,7 @@ pub struct SigningSettledWatermarks {
     pub annotator: Option<SigningWatermark>,
     pub operator: Option<SigningWatermark>,
     pub operator_ios: Option<SigningWatermark>,
+    pub vault: Option<SigningWatermark>,
     pub vault_ios: Option<SigningWatermark>,
 }
 
@@ -899,6 +926,7 @@ impl SigningSettledWatermarks {
             SigningProduct::Annotator => self.annotator.as_ref(),
             SigningProduct::Operator => self.operator.as_ref(),
             SigningProduct::OperatorIos => self.operator_ios.as_ref(),
+            SigningProduct::Vault => self.vault.as_ref(),
             SigningProduct::VaultIos => self.vault_ios.as_ref(),
         }
     }
@@ -1183,6 +1211,7 @@ impl SigningSource<'_> {
         let mut annotator: Option<ProductDiscovery> = None;
         let mut operator: Option<ProductDiscovery> = None;
         let mut operator_ios: Option<ProductDiscovery> = None;
+        let mut vault: Option<ProductDiscovery> = None;
         let mut vault_ios: Option<ProductDiscovery> = None;
         let mut station_done = !product_applies(SigningProduct::AgentStation);
         let mut technician_done = !product_applies(SigningProduct::DarwinTechnician);
@@ -1193,6 +1222,7 @@ impl SigningSource<'_> {
         let mut annotator_done = !product_applies(SigningProduct::Annotator);
         let mut operator_done = !product_applies(SigningProduct::Operator);
         let mut operator_ios_done = !product_applies(SigningProduct::OperatorIos);
+        let mut vault_done = !product_applies(SigningProduct::Vault);
         let mut vault_ios_done = !product_applies(SigningProduct::VaultIos);
         let repo_path = self.settings.repository.path();
 
@@ -1206,6 +1236,7 @@ impl SigningSource<'_> {
                 && (annotator.is_some() || annotator_done)
                 && (operator.is_some() || operator_done)
                 && (operator_ios.is_some() || operator_ios_done)
+                && (vault.is_some() || vault_done)
                 && (vault_ios.is_some() || vault_ios_done)
             {
                 break;
@@ -1248,6 +1279,8 @@ impl SigningSource<'_> {
                 operator.is_none() && check_watermark(SigningProduct::Operator, &mut operator_done);
             let need_operator_ios = operator_ios.is_none()
                 && check_watermark(SigningProduct::OperatorIos, &mut operator_ios_done);
+            let need_vault =
+                vault.is_none() && check_watermark(SigningProduct::Vault, &mut vault_done);
             let need_vault_ios = vault_ios.is_none()
                 && check_watermark(SigningProduct::VaultIos, &mut vault_ios_done);
 
@@ -1260,6 +1293,7 @@ impl SigningSource<'_> {
                 && !need_annotator
                 && !need_operator
                 && !need_operator_ios
+                && !need_vault
                 && !need_vault_ios
             {
                 continue;
@@ -1295,6 +1329,7 @@ impl SigningSource<'_> {
                     || (need_annotator && cached.annotator)
                     || (need_operator && cached.operator)
                     || (need_operator_ios && cached.operator_ios)
+                    || (need_vault && cached.vault)
                     || (need_vault_ios && cached.vault_ios))
             {
                 continue;
@@ -1340,6 +1375,9 @@ impl SigningSource<'_> {
                     }
                     if active.contains(&SigningProduct::OperatorIos) && need_operator_ios {
                         operator_ios = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if active.contains(&SigningProduct::Vault) && need_vault {
+                        vault = Some(ProductDiscovery::Rejected(err.clone()));
                     }
                     if active.contains(&SigningProduct::VaultIos) && need_vault_ios {
                         vault_ios = Some(ProductDiscovery::Rejected(err));
@@ -1387,6 +1425,9 @@ impl SigningSource<'_> {
                     if active.contains(&SigningProduct::OperatorIos) && need_operator_ios {
                         operator_ios = Some(ProductDiscovery::Rejected(err.clone()));
                     }
+                    if active.contains(&SigningProduct::Vault) && need_vault {
+                        vault = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
                     if active.contains(&SigningProduct::VaultIos) && need_vault_ios {
                         vault_ios = Some(ProductDiscovery::Rejected(err));
                     }
@@ -1417,6 +1458,8 @@ impl SigningSource<'_> {
                 && has_product_signing_intent(SigningProduct::Operator, &jobs, &artifacts);
             let any_operator_ios_intent = product_applies(SigningProduct::OperatorIos)
                 && has_product_signing_intent(SigningProduct::OperatorIos, &jobs, &artifacts);
+            let any_vault_intent = product_applies(SigningProduct::Vault)
+                && has_product_signing_intent(SigningProduct::Vault, &jobs, &artifacts);
             let any_vault_ios_intent = product_applies(SigningProduct::VaultIos)
                 && has_product_signing_intent(SigningProduct::VaultIos, &jobs, &artifacts);
 
@@ -1442,6 +1485,7 @@ impl SigningSource<'_> {
                         annotator: any_annotator_intent,
                         operator: any_operator_intent,
                         operator_ios: any_operator_ios_intent,
+                        vault: any_vault_intent,
                         vault_ios: any_vault_ios_intent,
                     },
                 );
@@ -1456,6 +1500,7 @@ impl SigningSource<'_> {
             let annotator_intent = need_annotator && any_annotator_intent;
             let operator_intent = need_operator && any_operator_intent;
             let operator_ios_intent = need_operator_ios && any_operator_ios_intent;
+            let vault_intent = need_vault && any_vault_intent;
             let vault_ios_intent = need_vault_ios && any_vault_ios_intent;
             if !station_intent
                 && !technician_intent
@@ -1466,6 +1511,7 @@ impl SigningSource<'_> {
                 && !annotator_intent
                 && !operator_intent
                 && !operator_ios_intent
+                && !vault_intent
                 && !vault_ios_intent
             {
                 continue;
@@ -1584,6 +1630,17 @@ impl SigningSource<'_> {
                     now,
                 ));
             }
+            if vault_intent {
+                vault = Some(verify_product_in_run(
+                    SigningProduct::Vault,
+                    &latest_attempt,
+                    sha,
+                    required_check_passed,
+                    &jobs,
+                    &artifacts,
+                    now,
+                ));
+            }
             if vault_ios_intent {
                 vault_ios = Some(verify_product_in_run(
                     SigningProduct::VaultIos,
@@ -1609,6 +1666,7 @@ impl SigningSource<'_> {
             annotator: annotator.unwrap_or(ProductDiscovery::None),
             operator: operator.unwrap_or(ProductDiscovery::None),
             operator_ios: operator_ios.unwrap_or(ProductDiscovery::None),
+            vault: vault.unwrap_or(ProductDiscovery::None),
             vault_ios: vault_ios.unwrap_or(ProductDiscovery::None),
         })
     }
@@ -4523,6 +4581,7 @@ mod tests {
             annotator: None,
             operator: None,
             operator_ios: None,
+            vault: None,
             vault_ios: None,
         };
         let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
@@ -4551,6 +4610,7 @@ mod tests {
             annotator: None,
             operator: None,
             operator_ios: None,
+            vault: None,
             vault_ios: None,
         };
         let partial = source.inspect(&partial_wm, Utc::now()).await.unwrap();
@@ -4948,6 +5008,7 @@ mod tests {
             annotator: None,
             operator: None,
             operator_ios: None,
+            vault: None,
             vault_ios: None,
         };
         let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
@@ -5887,6 +5948,7 @@ mod tests {
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault: ProductDiscovery::None,
                 vault_ios: ProductDiscovery::None,
             };
             assert!(matches!(
@@ -6398,6 +6460,7 @@ mod tests {
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::Candidate(ios_cand.clone()),
+            vault: ProductDiscovery::None,
             vault_ios: ProductDiscovery::None,
         };
         assert!(matches!(
@@ -6644,6 +6707,7 @@ mod tests {
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault: ProductDiscovery::None,
             vault_ios: ProductDiscovery::Candidate(cand.clone()),
         };
         assert!(matches!(
@@ -6667,6 +6731,192 @@ mod tests {
                 cand.artifact_id as u64,
             ),
             PolarRevalidation::Superseded { newer_commit, .. } if newer_commit == COMMIT_A
+        ));
+    }
+
+    #[test]
+    fn vault_macos_external_repo_contract_verifies_and_rejects_wrong_repo_or_steps() {
+        let mac_contract = SigningProduct::Vault.contract();
+        assert_eq!(mac_contract.id, "vault");
+        assert_eq!(mac_contract.repository, VAULT_SIGNING_REPOSITORY);
+        assert_eq!(
+            mac_contract.stage_artifact_prefix,
+            Some("apple-signing-stage-vault-darwin-arm64")
+        );
+        assert_eq!(
+            mac_contract.verified_artifact_prefix,
+            "apple-signing-verified-vault-darwin-arm64"
+        );
+        assert_eq!(
+            mac_contract.build_job,
+            "Apple signing inputs / Build Vault unsigned (macos-arm64)"
+        );
+        assert_eq!(
+            mac_contract.attest_job,
+            "Apple signing inputs / Attest Vault unsigned provenance"
+        );
+        assert_eq!(
+            mac_contract.verify_job,
+            "Apple signing inputs / Verify Vault unsigned provenance"
+        );
+        assert_eq!(
+            mac_contract.verify_steps,
+            &[
+                "Verify Vault provenance and bundle",
+                "Upload verified Vault signing input",
+                "Confirm verified Vault artifact record",
+            ]
+        );
+
+        let now = DateTime::parse_from_rfc3339("2026-04-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let at = |secs: i64| now - chrono::TimeDelta::seconds(600 - secs);
+        let vault_run = WorkflowRun {
+            id: 99_101,
+            run_number: 72,
+            run_attempt: 1,
+            path: SIGNING_WORKFLOW_PATH.to_owned(),
+            event: "push".to_owned(),
+            head_branch: Some(BRANCH.to_owned()),
+            head_sha: COMMIT_A.to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            created_at: at(0),
+            repository: RunRepository {
+                id: 999_333,
+                full_name: VAULT_SIGNING_REPOSITORY.to_owned(),
+            },
+            head_repository: Some(RunRepository {
+                id: 999_333,
+                full_name: VAULT_SIGNING_REPOSITORY.to_owned(),
+            }),
+        };
+        let mk_job =
+            |id: i64, name: &str, labels: &[&str], s: i64, e: i64, steps: &[&str]| WorkflowJob {
+                id,
+                run_id: vault_run.id,
+                run_attempt: vault_run.run_attempt,
+                head_sha: COMMIT_A.to_owned(),
+                name: name.to_owned(),
+                status: "completed".to_owned(),
+                conclusion: Some("success".to_owned()),
+                started_at: Some(at(s)),
+                completed_at: Some(at(e)),
+                labels: labels.iter().map(|s| (*s).to_owned()).collect(),
+                runner_group_name: Some("GitHub Actions".to_owned()),
+                steps: steps
+                    .iter()
+                    .map(|step| WorkflowStep {
+                        name: (*step).to_owned(),
+                        status: "completed".to_owned(),
+                        conclusion: Some("success".to_owned()),
+                    })
+                    .collect(),
+            };
+        let jobs = vec![
+            mk_job(1, CHECKS_VERDICT_JOB_NAME, &["ubuntu-24.04"], 0, 10, &[]),
+            mk_job(2, mac_contract.build_job, &["xcode-27"], 10, 25, &[]),
+            mk_job(3, mac_contract.attest_job, &["ubuntu-24.04"], 25, 35, &[]),
+            mk_job(
+                4,
+                mac_contract.verify_job,
+                &["ubuntu-24.04"],
+                35,
+                45,
+                mac_contract.verify_steps,
+            ),
+            mk_job(5, REQUIRED_CHECKS_JOB_NAME, &["ubuntu-24.04"], 45, 55, &[]),
+        ];
+        let artifacts = vec![WorkflowArtifact {
+            id: 77_102,
+            name: mac_contract.verified_artifact_name(vault_run.id, vault_run.run_attempt),
+            size_in_bytes: 543_210,
+            expired: false,
+            digest: Some(format!("sha256:{}", "e".repeat(64))),
+            created_at: at(40),
+            updated_at: at(41),
+            expires_at: Some(now + chrono::TimeDelta::days(7)),
+            workflow_run: Some(ArtifactWorkflowRun {
+                id: vault_run.id,
+                repository_id: vault_run.repository.id,
+                head_repository_id: vault_run.repository.id,
+                head_branch: Some(BRANCH.to_owned()),
+                head_sha: COMMIT_A.to_owned(),
+            }),
+        }];
+
+        let verified = verify_product_in_run(
+            SigningProduct::Vault,
+            &vault_run,
+            COMMIT_A,
+            true,
+            &jobs,
+            &artifacts,
+            now,
+        );
+        let ProductDiscovery::Candidate(cand) = verified else {
+            panic!("expected verified Vault macOS candidate, got {verified:?}");
+        };
+        assert_eq!(cand.product, SigningProduct::Vault);
+        assert_eq!(cand.repository, VAULT_SIGNING_REPOSITORY);
+        assert_eq!(
+            cand.artifact_name,
+            "apple-signing-verified-vault-darwin-arm64-99101-1"
+        );
+
+        // Wrong repository rejected.
+        let mut wrong_repo_run = vault_run.clone();
+        wrong_repo_run.repository.full_name = APPROVED_REPOSITORY.to_owned();
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::Vault,
+                &wrong_repo_run,
+                COMMIT_A,
+                true,
+                &jobs,
+                &artifacts,
+                now,
+            ),
+            ProductDiscovery::Rejected(SigningVerificationError {
+                code: "macos_signing.ci_provenance_mismatch",
+                ..
+            })
+        ));
+
+        // Vault macOS is NOT a Polar iOS product.
+        let vault_insp = SigningInspection {
+            branch_head: COMMIT_A.into(),
+            main_commits: vec![COMMIT_A.into()],
+            agent_station: ProductDiscovery::None,
+            darwin_technician: ProductDiscovery::None,
+            commander: ProductDiscovery::None,
+            orbit_app: ProductDiscovery::None,
+            remote_control: ProductDiscovery::None,
+            commander_ios: ProductDiscovery::None,
+            annotator: ProductDiscovery::None,
+            operator: ProductDiscovery::None,
+            operator_ios: ProductDiscovery::None,
+            vault: ProductDiscovery::Candidate(cand.clone()),
+            vault_ios: ProductDiscovery::None,
+        };
+        assert_eq!(
+            vault_insp.get(SigningProduct::Vault),
+            &ProductDiscovery::Candidate(cand.clone())
+        );
+        assert!(matches!(
+            evaluate_ios_product_revalidation(
+                SigningProduct::Vault,
+                vault_insp,
+                COMMIT_A,
+                cand.run_id as u64,
+                cand.run_attempt,
+                cand.artifact_id as u64,
+            ),
+            PolarRevalidation::Ineligible {
+                code: "polar.policy_violation",
+                ..
+            }
         ));
     }
 

@@ -515,6 +515,89 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
         )
         .is_err()
     );
+
+    let vault = ReleaseTarget::Vault.policy();
+    assert_eq!(vault.id, "vault");
+    assert_eq!(vault.repository, "hardimpactdev/vault");
+    assert_eq!(vault.signing_node, "mini");
+    assert_eq!(vault.team_id, "9SVJ4SYB9B");
+    assert_eq!(vault.bundle, ApprovedBundle::Vault);
+    assert_eq!(vault.bundle_name(), "Vault.app");
+    assert_eq!(vault.bundle_id(), "com.nckrtl.vault.mac");
+    assert_eq!(vault.executable_name(), "Vault");
+    assert_eq!(vault.source_commit_plist_key(), "VaultCommit");
+    assert_eq!(vault.helper_layouts, &[VAULT_HELPERS]);
+    assert_eq!(
+        vault.bundle.entitlement_entries(),
+        VAULT_BUNDLE_ENTITLEMENTS
+    );
+    assert!(
+        ApprovedHelper::VaultSshBridge
+            .allowed_entitlements()
+            .is_empty()
+    );
+    assert_eq!(
+        ApprovedHelper::VaultChromeBridge.entitlement_entries(),
+        VAULT_CHROME_BRIDGE_ENTITLEMENTS
+    );
+    assert_eq!(
+        ApprovedHelper::VaultMacAutoFill.entitlement_entries(),
+        VAULT_AUTOFILL_ENTITLEMENTS
+    );
+    assert_eq!(
+        ApprovedHelper::VaultSafariMac.entitlement_entries(),
+        VAULT_SAFARI_ENTITLEMENTS
+    );
+    assert!(vault.is_release_signing_enabled());
+    assert!(!vault.requires_signed_cef_runtime());
+    assert!(vault.cef_distribution_plist_keys().is_none());
+    vault.verify_requirements().expect("vault policy valid");
+    let vault_release = ApprovedRelease::new(
+        ReleaseTarget::Vault,
+        VAULT_REPOSITORY,
+        "0.36.6",
+        "0123456789abcdef0123456789abcdef01234567",
+        Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap(),
+    )
+    .expect("valid Vault release binding");
+    assert_eq!(vault_release.target(), ReleaseTarget::Vault);
+    assert_eq!(vault_release.repository(), "hardimpactdev/vault");
+    assert_eq!(vault_release.helpers(), VAULT_HELPERS);
+    // Reject cross-repo mismatch for Vault.
+    assert!(
+        ApprovedRelease::new(
+            ReleaseTarget::Vault,
+            APPROVED_REPOSITORY,
+            "0.36.6",
+            "0123456789abcdef0123456789abcdef01234567",
+            Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap(),
+        )
+        .is_err()
+    );
+    assert!(
+        ApprovedRelease::new(
+            ReleaseTarget::Vault,
+            OPERATOR_REPOSITORY,
+            "0.36.6",
+            "0123456789abcdef0123456789abcdef01234567",
+            Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap(),
+        )
+        .is_err()
+    );
+    assert!(
+        ApprovedRelease::new(
+            ReleaseTarget::OrbitApp,
+            VAULT_REPOSITORY,
+            "0.36.6",
+            "0123456789abcdef0123456789abcdef01234567",
+            Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap(),
+        )
+        .is_err()
+    );
     assert_eq!(
         COMMANDER_CEF_PLIST_KEYS.archive_bytes,
         "OrbitCefArchiveBytes"

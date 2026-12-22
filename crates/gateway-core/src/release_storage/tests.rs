@@ -774,6 +774,21 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
         ArtifactKey::MacosOperator.revision_from_object_key(&op.archive_key),
         Some(sha.clone())
     );
+    assert_eq!(
+        ArtifactKey::parse("macos/vault").unwrap(),
+        ArtifactKey::MacosVault
+    );
+    let vault = ArtifactKey::MacosVault
+        .object_paths(&sha, "vault-macos-arm64.zip")
+        .expect("vault paths");
+    assert_eq!(
+        vault.archive_key,
+        format!("macos/vault/{sha}/vault-macos-arm64.zip")
+    );
+    assert_eq!(
+        ArtifactKey::MacosVault.revision_from_object_key(&vault.archive_key),
+        Some(sha.clone())
+    );
     assert!(
         ArtifactKey::Static("../evil".into())
             .object_paths("v1", "a.bin")

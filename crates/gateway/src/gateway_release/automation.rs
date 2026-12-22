@@ -1531,8 +1531,9 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 // Reconcile every external Polar iOS app (`Operator`, `Vault`, ...) independently
                 // in its own error-isolated boundary, reusing any already-inspected external repo
                 // `SigningInspection` from the macOS signing pass (zero duplicate API calls for
-                // repos like `hardimpactdev/operator`) and inspecting Polar-only external repos
-                // like `hardimpactdev/vault` cleanly without creating empty `mini` signing groups.
+                // repos like `hardimpactdev/operator` and `hardimpactdev/vault` that ship both
+                // macOS and Polar iOS products) and inspecting any Polar-only external repo cleanly
+                // without creating empty `mini` signing groups.
                 let mut combined_outcome = commander_outcome;
                 let mut external_watermarks: Option<github::release::SigningSettledWatermarks> =
                     None;
@@ -3206,16 +3207,15 @@ mod tests {
             );
         }
 
-        // Verify external_signing_groups discovers both annotator and operator independently,
-        // and does NOT emit an empty mini signing group for Polar-only `hardimpactdev/vault`.
+        // Verify external_signing_groups discovers annotator, operator, and vault independently
+        // (and hardimpactdev/vault reuses the single external SigningInspection for both macOS
+        // signing and Polar iOS).
         let groups = macos_auto::external_signing_groups();
         assert!(groups.contains(&("hardimpactdev/operator", vec![SigningProduct::Operator])));
+        assert!(groups.contains(&("hardimpactdev/vault", vec![SigningProduct::Vault])));
         assert!(
-            groups.iter().all(
-                |(repo, products)| !repo.eq_ignore_ascii_case("hardimpactdev/vault")
-                    && !products.is_empty()
-            ),
-            "Polar-only hardimpactdev/vault must not create an empty mini signing group: {groups:?}"
+            groups.iter().all(|(_, products)| !products.is_empty()),
+            "every external mini signing group must be non-empty: {groups:?}"
         );
 
         // Green CheckSuite and gate CheckRuns on hardimpactdev/vault main wake signing/Polar,

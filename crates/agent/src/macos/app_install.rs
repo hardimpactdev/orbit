@@ -51,7 +51,10 @@ use orbit_proto::macos_app_install::{
     redact_download_url,
 };
 use orbit_proto::macos_signing::{
-    ApprovedHelper, CefDistributionPlistKeys, SignedCefRuntimeBinding, is_valid_source_commit,
+    ApprovedHelper, CefDistributionPlistKeys, SignedCefRuntimeBinding,
+    VAULT_ALLOWED_INFO_PLIST_KEYS, VAULT_APP_GROUP, VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH,
+    VAULT_LAUNCH_AGENT_MAX_BYTES, VAULT_SHARED_KEYCHAIN_GROUP, is_valid_source_commit,
+    validate_vault_appex_info_plist, validate_vault_launch_agent_plist,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1147,6 +1150,11 @@ fn verify_bundle_against_order(
     match order.app {
         ApprovedMacApp::Annotator => expect_str("CFBundleDisplayName", "Annotator")?,
         ApprovedMacApp::Operator => expect_str("CFBundleDisplayName", "Operator")?,
+        ApprovedMacApp::Vault => {
+            expect_str("CFBundleDisplayName", "Vault")?;
+            expect_str("VaultKeychainGroup", VAULT_SHARED_KEYCHAIN_GROUP)?;
+            expect_str("VaultAppGroup", VAULT_APP_GROUP)?;
+        }
         ApprovedMacApp::Commander | ApprovedMacApp::Station | ApprovedMacApp::Orbit => {}
     }
     if !order.app.allows_cef_runtime() {
@@ -1157,6 +1165,8 @@ fn verify_bundle_against_order(
                         key.as_str(),
                         "OperatorBuildDate" | "OperatorDesignKitCommit"
                     ))
+                || (order.app == ApprovedMacApp::Vault
+                    && VAULT_ALLOWED_INFO_PLIST_KEYS.contains(&key.as_str()))
             {
                 continue;
             }
@@ -1164,6 +1174,7 @@ fn verify_bundle_against_order(
             if lower.starts_with("orbit")
                 || lower.starts_with("annotator")
                 || lower.starts_with("operator")
+                || lower.starts_with("vault")
                 || lower.contains("cef")
                 || lower.contains("chromium")
                 || lower.contains("bootstrap")
@@ -1209,6 +1220,36 @@ fn verify_bundle_against_order(
     verify_regular_executable(&main_exec, "main bundle executable")?;
     let icon_path = app_path.join(order.app.icon_relative_path());
     verify_regular_nonempty_file(&icon_path, order.app.icon_relative_path())?;
+
+    if order.app == ApprovedMacApp::Vault {
+        let launch_agent_path = app_path.join(VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH);
+        verify_regular_nonempty_file(&launch_agent_path, VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH)?;
+        let launch_agent_meta = fs::symlink_metadata(&launch_agent_path).map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "failed to stat Vault connected-apps LaunchAgent plist",
+            )
+        })?;
+        if launch_agent_meta.len() > VAULT_LAUNCH_AGENT_MAX_BYTES {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "Vault connected-apps LaunchAgent plist exceeds size limit",
+            ));
+        }
+        let launch_agent_bytes = fs::read(&launch_agent_path).map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "failed to read Vault connected-apps LaunchAgent plist",
+            )
+        })?;
+        validate_vault_launch_agent_plist(&launch_agent_bytes)
+            .map_err(|err| ActionError::coded(error_code::VERIFY_FAILED, err))?;
+
+        for profile in order.app.bundle().provisioning_profiles() {
+            let profile_path = app_path.join(profile.bundle_rel_path);
+            verify_regular_nonempty_file(&profile_path, profile.bundle_rel_path)?;
+        }
+    }
 
     // 4. Select the helper layout the bundle ships (Commander: nested `Commander CEF Host.app`
     // when present, otherwise the legacy flat-CEF layout; each with the optional outer
@@ -1258,6 +1299,18 @@ fn verify_bundle_against_order(
         }
         let helper_exec = app_path.join(helper.relative_path());
         verify_regular_executable(&helper_exec, helper.relative_path())?;
+        if helper.is_appex_bundle()
+            && let Some(nested_rel) = helper.nested_bundle_path()
+        {
+            let nested_dir = app_path.join(nested_rel);
+            let appex_plist_xml = verifier.read_info_plist_xml(&nested_dir, controls)?;
+            validate_vault_appex_info_plist(
+                *helper,
+                appex_plist_xml.as_bytes(),
+                &order.release_version,
+            )
+            .map_err(|err| ActionError::coded(error_code::VERIFY_FAILED, err))?;
+        }
         let sign_target = app_path.join(
             helper
                 .nested_bundle_path()
@@ -1308,6 +1361,19 @@ fn verify_macos_dir_entries(
             // Flat helpers stored under Contents/Resources/ (e.g. Annotator's annotator-core)
             // are verified as regular executables and individually codesigned in step 5.
             continue;
+        } else if app == ApprovedMacApp::Vault
+            && (helper
+                .relative_path()
+                .strip_prefix("Contents/Frameworks/")
+                .is_some()
+                || helper
+                    .relative_path()
+                    .strip_prefix("Contents/Helpers/")
+                    .is_some())
+        {
+            // Vault's single dylib (`libvault_ssh_bridge.dylib`) and standalone helper
+            // (`VaultChromeBridge`) are validated below with exact directory containment.
+            continue;
         } else {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
@@ -1320,6 +1386,23 @@ fn verify_macos_dir_entries(
         &expected,
         "Contents/MacOS",
     )?;
+    if app == ApprovedMacApp::Vault {
+        verify_exact_dir_entries(
+            &app_path.join("Contents").join("Frameworks"),
+            &BTreeSet::from(["libvault_ssh_bridge.dylib"]),
+            "Contents/Frameworks",
+        )?;
+        verify_exact_dir_entries(
+            &app_path.join("Contents").join("Helpers"),
+            &BTreeSet::from(["VaultChromeBridge"]),
+            "Contents/Helpers",
+        )?;
+        verify_exact_dir_entries(
+            &app_path.join("Contents").join("PlugIns"),
+            &BTreeSet::from(["VaultMacAutoFill.appex", "VaultSafariMac.appex"]),
+            "Contents/PlugIns",
+        )?;
+    }
 
     // A nested helper bundle that also hosts flat helpers (Commander CEF Host.app) must contain
     // exactly its main executable plus those helpers.
@@ -1633,6 +1716,12 @@ pub(crate) fn extract_hardened_app_zip(
         let file_type = unix_mode & 0o170000;
 
         if file_type == 0o120000 {
+            if app == ApprovedMacApp::Vault {
+                return Err(ActionError::coded(
+                    error_code::ARCHIVE_INVALID,
+                    "Vault archive must not contain symlinks",
+                ));
+            }
             // Symlink entry: never allowed as the top-level .app root itself.
             if rel_segments.is_empty() || trailing_slash {
                 return Err(ActionError::coded(
@@ -3114,6 +3203,14 @@ mod tests {
                 "AnnotatorNative.app" => ApprovedHelper::AnnotatorNative.identifier().to_owned(),
                 "OperatorNative.app" => ApprovedHelper::OperatorNative.identifier().to_owned(),
                 "OperatorSTT.app" => ApprovedHelper::OperatorStt.identifier().to_owned(),
+                "libvault_ssh_bridge.dylib" => {
+                    ApprovedHelper::VaultSshBridge.identifier().to_owned()
+                }
+                "VaultChromeBridge" => ApprovedHelper::VaultChromeBridge.identifier().to_owned(),
+                "VaultMacAutoFill.appex" => {
+                    ApprovedHelper::VaultMacAutoFill.identifier().to_owned()
+                }
+                "VaultSafariMac.appex" => ApprovedHelper::VaultSafariMac.identifier().to_owned(),
                 "Conn Server.app" => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Station.bundle_id().to_owned())
                 }
@@ -3125,6 +3222,9 @@ mod tests {
                 }
                 "Operator.app" => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Operator.bundle_id().to_owned())
+                }
+                "Vault.app" => {
+                    override_id.unwrap_or_else(|| ApprovedMacApp::Vault.bundle_id().to_owned())
                 }
                 _ => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Commander.bundle_id().to_owned())
@@ -6859,6 +6959,334 @@ mod tests {
                 .await
                 .expect_err(&format!("{label} must fail verification"));
             assert_eq!(err.code(), error_code::VERIFY_FAILED, "{label}: {err}");
+        }
+        server.abort();
+    }
+
+    fn build_vault_zip(
+        version: &str,
+        commit: &str,
+        keychain_group: &str,
+        include_profiles: bool,
+        include_dylib: bool,
+        include_symlink: bool,
+        launch_agent_override: Option<&str>,
+    ) -> (Vec<u8>, String) {
+        let mut buf = io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let dir_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o040_755);
+        let file_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_644);
+        let exec_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_755);
+        let link_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o120_755);
+
+        let outer_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac</string>
+  <key>CFBundleExecutable</key><string>Vault</string>
+  <key>CFBundleDisplayName</key><string>Vault</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleIconFile</key><string>Vault</string>
+  <key>VaultCommit</key><string>{commit}</string>
+  <key>VaultAppGroup</key><string>group.com.nckrtl.vault</string>
+  <key>VaultKeychainGroup</key><string>{keychain_group}</string>
+</dict></plist>"#
+        );
+        let autofill_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac.autofill</string>
+  <key>CFBundleExecutable</key><string>VaultMacAutoFill</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>VaultKeychainGroup</key><string>9SVJ4SYB9B.com.nckrtl.vault.shared</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.authentication-services-credential-provider-ui</string>
+  </dict>
+</dict></plist>"#
+        );
+        let safari_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac.safari</string>
+  <key>CFBundleExecutable</key><string>VaultSafariMac</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string>
+  </dict>
+</dict></plist>"#
+        );
+        let launch_agent = launch_agent_override.unwrap_or(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>group.com.nckrtl.vault.connected-apps</string>
+  <key>BundleProgram</key><string>Contents/MacOS/Vault</string>
+  <key>ProgramArguments</key><array><string>Vault</string><string>--connected-apps-agent</string></array>
+  <key>MachServices</key><dict><key>group.com.nckrtl.vault.connected-apps</key><true/></dict>
+</dict></plist>"#,
+        );
+
+        for dir in [
+            "Vault.app/",
+            "Vault.app/Contents/",
+            "Vault.app/Contents/MacOS/",
+            "Vault.app/Contents/Resources/",
+            "Vault.app/Contents/Frameworks/",
+            "Vault.app/Contents/Helpers/",
+            "Vault.app/Contents/Library/",
+            "Vault.app/Contents/Library/LaunchAgents/",
+            "Vault.app/Contents/PlugIns/",
+            "Vault.app/Contents/PlugIns/VaultMacAutoFill.appex/",
+            "Vault.app/Contents/PlugIns/VaultMacAutoFill.appex/Contents/",
+            "Vault.app/Contents/PlugIns/VaultMacAutoFill.appex/Contents/MacOS/",
+            "Vault.app/Contents/PlugIns/VaultSafariMac.appex/",
+            "Vault.app/Contents/PlugIns/VaultSafariMac.appex/Contents/",
+            "Vault.app/Contents/PlugIns/VaultSafariMac.appex/Contents/MacOS/",
+        ] {
+            zip.add_directory(dir, dir_opts).unwrap();
+        }
+        zip.start_file("Vault.app/Contents/Info.plist", file_opts)
+            .unwrap();
+        zip.write_all(outer_plist.as_bytes()).unwrap();
+        zip.start_file("Vault.app/Contents/MacOS/Vault", exec_opts)
+            .unwrap();
+        zip.write_all(b"vault-bin").unwrap();
+        zip.start_file("Vault.app/Contents/Resources/Vault.icns", file_opts)
+            .unwrap();
+        zip.write_all(b"icns").unwrap();
+        if include_dylib {
+            zip.start_file(
+                "Vault.app/Contents/Frameworks/libvault_ssh_bridge.dylib",
+                exec_opts,
+            )
+            .unwrap();
+            zip.write_all(b"ssh-dylib").unwrap();
+        }
+        zip.start_file("Vault.app/Contents/Helpers/VaultChromeBridge", exec_opts)
+            .unwrap();
+        zip.write_all(b"chrome-bridge").unwrap();
+        zip.start_file(
+            format!("Vault.app/{VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH}"),
+            file_opts,
+        )
+        .unwrap();
+        zip.write_all(launch_agent.as_bytes()).unwrap();
+        zip.start_file(
+            "Vault.app/Contents/PlugIns/VaultMacAutoFill.appex/Contents/Info.plist",
+            file_opts,
+        )
+        .unwrap();
+        zip.write_all(autofill_plist.as_bytes()).unwrap();
+        zip.start_file(
+            "Vault.app/Contents/PlugIns/VaultMacAutoFill.appex/Contents/MacOS/VaultMacAutoFill",
+            exec_opts,
+        )
+        .unwrap();
+        zip.write_all(b"autofill").unwrap();
+        zip.start_file(
+            "Vault.app/Contents/PlugIns/VaultSafariMac.appex/Contents/Info.plist",
+            file_opts,
+        )
+        .unwrap();
+        zip.write_all(safari_plist.as_bytes()).unwrap();
+        zip.start_file(
+            "Vault.app/Contents/PlugIns/VaultSafariMac.appex/Contents/MacOS/VaultSafariMac",
+            exec_opts,
+        )
+        .unwrap();
+        zip.write_all(b"safari").unwrap();
+        if include_profiles {
+            for p in ApprovedMacApp::Vault.bundle().provisioning_profiles() {
+                zip.start_file(format!("Vault.app/{}", p.bundle_rel_path), file_opts)
+                    .unwrap();
+                zip.write_all(b"profile-bytes").unwrap();
+            }
+        }
+        if include_symlink {
+            zip.add_symlink("Vault.app/Contents/Resources/link", "Vault.icns", link_opts)
+                .unwrap();
+        }
+        zip.finish().unwrap();
+        let bytes = buf.into_inner();
+        let sha = hex_digest(&Sha256::digest(&bytes));
+        (bytes, sha)
+    }
+
+    fn make_vault_order(
+        version: &str,
+        commit: &str,
+        bytes: u64,
+        sha: &str,
+        path: &str,
+    ) -> AppInstallOrder {
+        AppInstallOrder {
+            app: ApprovedMacApp::Vault,
+            source_commit: commit.into(),
+            release_version: version.into(),
+            download_url: format!(
+                "https://orbit-releases.eu-central.upcloudobjects.com/{path}?X-Amz-Signature=TEST_PRESIGNED_SIGNATURE"
+            ),
+            allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
+            expected_archive_sha256: sha.into(),
+            expected_archive_bytes: bytes,
+            expected_bundle_id: "com.nckrtl.vault.mac".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: ApprovedMacApp::Vault.default_install_scope(),
+            restart_if_running: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn installs_vault_in_applications_without_restarting_running_app_and_rejects_tampering() {
+        let (valid_zip, valid_sha) = build_vault_zip(
+            "0.37.0",
+            COMMIT_V1,
+            "9SVJ4SYB9B.com.nckrtl.vault.shared",
+            true,
+            true,
+            false,
+            None,
+        );
+        let (no_profiles_zip, no_profiles_sha) = build_vault_zip(
+            "0.37.0",
+            COMMIT_V1,
+            "9SVJ4SYB9B.com.nckrtl.vault.shared",
+            false,
+            true,
+            false,
+            None,
+        );
+        let (no_dylib_zip, no_dylib_sha) = build_vault_zip(
+            "0.37.0",
+            COMMIT_V1,
+            "9SVJ4SYB9B.com.nckrtl.vault.shared",
+            true,
+            false,
+            false,
+            None,
+        );
+        let (bad_kg_zip, bad_kg_sha) = build_vault_zip(
+            "0.37.0",
+            COMMIT_V1,
+            "9SVJ4SYB9B.com.nckrtl.vault.wrong",
+            true,
+            true,
+            false,
+            None,
+        );
+        let (symlink_zip, symlink_sha) = build_vault_zip(
+            "0.37.0",
+            COMMIT_V1,
+            "9SVJ4SYB9B.com.nckrtl.vault.shared",
+            true,
+            true,
+            true,
+            None,
+        );
+
+        let valid_len = valid_zip.len() as u64;
+        let no_profiles_len = no_profiles_zip.len() as u64;
+        let no_dylib_len = no_dylib_zip.len() as u64;
+        let bad_kg_len = bad_kg_zip.len() as u64;
+        let symlink_len = symlink_zip.len() as u64;
+
+        let (fetcher, _requests, server) = serve_release_zips(vec![
+            ("/vault-valid.zip", valid_zip),
+            ("/vault-no-profiles.zip", no_profiles_zip),
+            ("/vault-no-dylib.zip", no_dylib_zip),
+            ("/vault-bad-kg.zip", bad_kg_zip),
+            ("/vault-symlink.zip", symlink_zip),
+        ])
+        .await;
+
+        // 1. Valid Vault.app installs into /Applications/Vault.app and reports
+        //    running_relaunch_needed = true without killing the running app.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let live_app = env.system_applications_dir.join("Vault.app");
+            let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+            verifier.running.store(true, Ordering::SeqCst);
+            let params = serde_json::to_value(make_vault_order(
+                "0.37.0",
+                COMMIT_V1,
+                valid_len,
+                &valid_sha,
+                "vault-valid.zip",
+            ))
+            .unwrap();
+            let out = run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+                .await
+                .expect("valid Vault.app must install");
+            let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
+            assert_eq!(receipt.app, ApprovedMacApp::Vault);
+            assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
+            assert_eq!(receipt.install_path, live_app.to_str().unwrap());
+            assert!(receipt.running_relaunch_needed);
+            assert!(
+                live_app
+                    .join("Contents/Frameworks/libvault_ssh_bridge.dylib")
+                    .is_file()
+            );
+            assert!(
+                live_app
+                    .join("Contents/Helpers/VaultChromeBridge")
+                    .is_file()
+            );
+            assert!(
+                live_app
+                    .join(
+                        "Contents/PlugIns/VaultMacAutoFill.appex/Contents/embedded.provisionprofile"
+                    )
+                    .is_file()
+            );
+        }
+
+        // 2. Missing profiles, missing dylib, wrong VaultKeychainGroup, or symlinks fail closed.
+        for (label, len, sha, path, want_code) in [
+            (
+                "missing embedded.provisionprofile",
+                no_profiles_len,
+                no_profiles_sha.as_str(),
+                "vault-no-profiles.zip",
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "missing libvault_ssh_bridge.dylib",
+                no_dylib_len,
+                no_dylib_sha.as_str(),
+                "vault-no-dylib.zip",
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "wrong VaultKeychainGroup",
+                bad_kg_len,
+                bad_kg_sha.as_str(),
+                "vault-bad-kg.zip",
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "symlink in Vault archive",
+                symlink_len,
+                symlink_sha.as_str(),
+                "vault-symlink.zip",
+                error_code::ARCHIVE_INVALID,
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let live_app = env.system_applications_dir.join("Vault.app");
+            let verifier = Arc::new(FakeVerifier::new(live_app));
+            let params =
+                serde_json::to_value(make_vault_order("0.37.0", COMMIT_V1, len, sha, path))
+                    .unwrap();
+            let err = run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+                .await
+                .expect_err(&format!("{label} must fail"));
+            assert_eq!(err.code(), want_code, "{label}: {err}");
         }
         server.abort();
     }

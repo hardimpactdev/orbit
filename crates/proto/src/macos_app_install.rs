@@ -117,6 +117,9 @@ pub enum ApprovedMacApp {
     /// Operator macOS app (`Operator.app`, `com.nckrtl.operator`, team `9SVJ4SYB9B`, delivered
     /// strictly to `nick` under `~/Applications/Operator.app`).
     Operator,
+    /// Vault macOS app (`Vault.app`, `com.nckrtl.vault.mac`, team `9SVJ4SYB9B`, delivered
+    /// strictly to `nick` under `/Applications/Vault.app`).
+    Vault,
 }
 
 impl ApprovedMacApp {
@@ -129,6 +132,7 @@ impl ApprovedMacApp {
             Self::Orbit => "orbit",
             Self::Annotator => "annotator",
             Self::Operator => "operator",
+            Self::Vault => "vault",
         }
     }
 
@@ -147,6 +151,7 @@ impl ApprovedMacApp {
             Self::Orbit => ApprovedBundle::Orbit,
             Self::Annotator => ApprovedBundle::Annotator,
             Self::Operator => ApprovedBundle::Operator,
+            Self::Vault => ApprovedBundle::Vault,
         }
     }
 
@@ -176,9 +181,12 @@ impl ApprovedMacApp {
     #[must_use]
     pub const fn team_id(self) -> &'static str {
         match self {
-            Self::Commander | Self::Station | Self::Orbit | Self::Annotator | Self::Operator => {
-                TRUSTED_TEAM_ID
-            }
+            Self::Commander
+            | Self::Station
+            | Self::Orbit
+            | Self::Annotator
+            | Self::Operator
+            | Self::Vault => TRUSTED_TEAM_ID,
         }
     }
 
@@ -295,7 +303,7 @@ impl ApprovedMacApp {
     pub const fn allows_restart_if_running(self) -> bool {
         match self {
             Self::Station => true,
-            Self::Commander | Self::Orbit | Self::Annotator | Self::Operator => false,
+            Self::Commander | Self::Orbit | Self::Annotator | Self::Operator | Self::Vault => false,
         }
     }
 
@@ -303,7 +311,7 @@ impl ApprovedMacApp {
     #[must_use]
     pub const fn default_install_scope(self) -> MacAppInstallScope {
         match self {
-            Self::Commander | Self::Station | Self::Orbit | Self::Annotator => {
+            Self::Commander | Self::Station | Self::Orbit | Self::Annotator | Self::Vault => {
                 MacAppInstallScope::Applications
             }
             Self::Operator => MacAppInstallScope::UserApplications,
@@ -316,7 +324,7 @@ impl ApprovedMacApp {
     pub const fn target_nodes(self) -> Option<&'static [&'static str]> {
         match self {
             Self::Commander | Self::Station | Self::Orbit => None,
-            Self::Annotator | Self::Operator => Some(&["nick"]),
+            Self::Annotator | Self::Operator | Self::Vault => Some(&["nick"]),
         }
     }
 
@@ -1465,5 +1473,88 @@ mod tests {
         receipt
             .validate_against(&order)
             .expect("valid user_applications operator receipt");
+    }
+
+    #[test]
+    fn approved_vault_metadata_applications_scope_nick_only_and_order_validation() {
+        let app = ApprovedMacApp::Vault;
+        assert_eq!(app.slug(), "vault");
+        assert_eq!(app.id(), "vault");
+        assert_eq!(app.bundle(), ApprovedBundle::Vault);
+        assert_eq!(app.bundle_id(), "com.nckrtl.vault.mac");
+        assert_eq!(app.app_name(), "Vault.app");
+        assert_eq!(app.team_id(), "9SVJ4SYB9B");
+        assert_eq!(app.executable_name(), "Vault");
+        assert_eq!(app.main_executable_path(), "Contents/MacOS/Vault");
+        assert_eq!(app.icon_name(), "Vault");
+        assert_eq!(app.icon_relative_path(), "Contents/Resources/Vault.icns");
+        assert!(app.matches_icon_plist_value("Vault"));
+        assert!(app.matches_icon_plist_value("Vault.icns"));
+        assert!(!app.matches_icon_plist_value("Orbit"));
+        assert_eq!(app.source_commit_plist_key(), "VaultCommit");
+        assert_eq!(
+            app.select_helper_layout(|_| false),
+            &[
+                ApprovedHelper::VaultSshBridge,
+                ApprovedHelper::VaultChromeBridge,
+                ApprovedHelper::VaultMacAutoFill,
+                ApprovedHelper::VaultSafariMac,
+            ]
+        );
+        assert!(!app.allows_cef_runtime());
+        assert!(!app.allows_restart_if_running());
+        assert_eq!(
+            app.default_install_scope(),
+            MacAppInstallScope::Applications
+        );
+        assert_eq!(app.target_nodes(), Some(&["nick"][..]));
+
+        let order = AppInstallOrder {
+            app: ApprovedMacApp::Vault,
+            source_commit: SAMPLE_COMMIT.into(),
+            release_version: "0.36.6".into(),
+            download_url: format!(
+                "https://orbit-releases.eu-central.upcloudobjects.com/macos/vault/{SAMPLE_COMMIT}/vault-macos-arm64.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={SECRET_SIG}"
+            ),
+            allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
+            expected_archive_sha256: SAMPLE_SHA.into(),
+            expected_archive_bytes: 25_000_000,
+            expected_bundle_id: "com.nckrtl.vault.mac".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: app.default_install_scope(),
+            restart_if_running: false,
+        };
+        order.validate().expect("valid vault install order");
+        assert_eq!(
+            serde_json::to_value(ApprovedMacApp::Vault).unwrap(),
+            json!("vault")
+        );
+
+        let mut with_restart = order.clone();
+        with_restart.restart_if_running = true;
+        assert!(with_restart.validate().is_err());
+
+        let mut with_cef = order.clone();
+        with_cef.expected_cef_runtime = sample_order().expected_cef_runtime;
+        assert!(with_cef.validate().is_err());
+
+        let receipt = AppInstallReceipt {
+            app: ApprovedMacApp::Vault,
+            outcome: AppInstallOutcome::Installed,
+            source_commit: SAMPLE_COMMIT.into(),
+            release_version: "0.36.6".into(),
+            archive_sha256: SAMPLE_SHA.into(),
+            install_path: "/Applications/Vault.app".into(),
+            previous_commit: Some(PREV_COMMIT.into()),
+            running_relaunch_needed: true,
+        };
+        receipt
+            .validate_against(&order)
+            .expect("valid applications vault receipt");
+
+        let mut wrong_scope_receipt = receipt.clone();
+        wrong_scope_receipt.install_path = "/Users/nick/Applications/Vault.app".into();
+        assert!(wrong_scope_receipt.validate_against(&order).is_err());
     }
 }

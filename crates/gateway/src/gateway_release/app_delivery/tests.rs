@@ -2375,3 +2375,136 @@ async fn operator_auto_delivery_targets_only_nick_with_user_applications_scope(a
             .is_some()
     );
 }
+
+async fn publish_vault_release(
+    commit: &str,
+    version: &str,
+    sha256: &str,
+    bytes: u64,
+    now: DateTime<Utc>,
+) {
+    let sign_op = operations::record(
+        SIGNING_HOST,
+        action::MACOS_APP_SIGN,
+        json!({
+            "bundle": "vault",
+            "release_version": version,
+            "source_commit": commit,
+        }),
+    )
+    .await
+    .expect("record vault signing op");
+    let mut finished_sign = sign_op.clone();
+    finished_sign.status = Status::Succeeded;
+    finished_sign.finished_at = Some(now);
+    db::finish_operation(&finished_sign)
+        .await
+        .expect("finish vault signing op");
+
+    let paths = ArtifactKey::MacosVault
+        .object_paths(commit, "vault-macos-arm64.zip")
+        .expect("vault paths");
+    let sign_op_id_str = sign_op.id.to_string();
+    storage_config::record_publication(&NewPublication {
+        artifact_key: &ArtifactKey::MacosVault.as_str(),
+        revision: commit,
+        s3_prefix: &paths.prefix,
+        archive_filename: "vault-macos-arm64.zip",
+        archive_sha256: sha256,
+        archive_bytes: bytes,
+        signing_operation_id: Some(sign_op_id_str.as_str()),
+        published_at: now,
+    })
+    .await
+    .expect("record vault publication");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn vault_auto_delivery_targets_only_nick_with_applications_scope_and_no_restart(
+    app: Application,
+) {
+    let seen_targets: Arc<Mutex<Vec<(String, AppInstallOrder)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_targets);
+    let agent = Agent::new_with_node(move |node, kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("order");
+        let receipt = ok_install_receipt(&order, None);
+        seen_c.lock().expect("lock").push((node.to_owned(), order));
+        Ok(receipt)
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_vault_release(COMMIT_V1, "0.37.0", ARCHIVE_SHA_V1, 31_400_000, t0).await;
+
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        SIGNING_HOST,
+        "10.44.0.13",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        "studio",
+        "10.44.0.14",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    let report = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    let vault = report
+        .apps
+        .get(&ApprovedMacApp::Vault)
+        .expect("vault report");
+    assert_eq!(vault.target_revision.as_deref(), Some(COMMIT_V1));
+    assert_eq!(vault.installed, vec![POLAR_HOST.to_owned()]);
+    assert!(vault.failed.is_empty());
+    assert!(vault.errors.is_empty());
+
+    {
+        let seen = seen_targets.lock().expect("lock");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "nick");
+        assert_eq!(seen[0].1.app, ApprovedMacApp::Vault);
+        assert_eq!(seen[0].1.expected_bundle_id, "com.nckrtl.vault.mac");
+        assert_eq!(seen[0].1.release_version, "0.37.0");
+        assert_eq!(seen[0].1.install_scope, MacAppInstallScope::Applications);
+        assert!(!seen[0].1.restart_if_running);
+        assert!(seen[0].1.expected_cef_runtime.is_none());
+        assert!(seen[0].1.download_url.contains("macos/vault/"));
+    }
+
+    assert!(
+        macos_app_deliveries::get(SIGNING_HOST, "vault")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        macos_app_deliveries::get("studio", "vault")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        macos_app_deliveries::get(POLAR_HOST, "vault")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

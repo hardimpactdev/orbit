@@ -67,7 +67,10 @@ pub use orbit_proto::macos_signing::{
     MIN_CEF_SIGNED_ZIP_BYTES, OPERATOR_HELPERS, OPERATOR_NATIVE_BUNDLE_PATH,
     OPERATOR_SIGNING_REPOSITORY, OPERATOR_STT_BUNDLE_PATH, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
     ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY,
-    SIGNED_CEF_RUNTIME_BINDING_FIELDS, SignedCefRuntimeBinding, cef_signed_release_url,
+    SIGNED_CEF_RUNTIME_BINDING_FIELDS, SignedCefRuntimeBinding, VAULT_AUTOFILL_ENTITLEMENTS,
+    VAULT_BUNDLE_ENTITLEMENTS, VAULT_CHROME_BRIDGE_ENTITLEMENTS, VAULT_HELPERS,
+    VAULT_MAC_AUTOFILL_BUNDLE_PATH, VAULT_SAFARI_ENTITLEMENTS, VAULT_SAFARI_MAC_BUNDLE_PATH,
+    VAULT_SIGNING_REPOSITORY, cef_signed_release_url,
 };
 use orbit_proto::macos_signing::{
     AppSignOrder, AppSignReceipt, ApprovedBinary, ApprovedBundle, ApprovedChromium, ApprovedHelper,
@@ -108,6 +111,9 @@ pub const ANNOTATOR_REPOSITORY: &str = ANNOTATOR_SIGNING_REPOSITORY;
 
 /// Approved external repository for Operator (`Operator.app`) Hub-dispatched macOS release signing.
 pub const OPERATOR_REPOSITORY: &str = OPERATOR_SIGNING_REPOSITORY;
+
+/// Approved external repository for Vault (`Vault.app`) Hub-dispatched macOS release signing.
+pub const VAULT_REPOSITORY: &str = VAULT_SIGNING_REPOSITORY;
 
 /// The sole Apple Developer ID TeamIdentifier approved for Hub-dispatched release signing.
 pub const APPROVED_TEAM_ID: &str = TRUSTED_TEAM_ID;
@@ -256,6 +262,10 @@ pub enum ReleaseTarget {
     /// `com.apple.security.device.audio-input` on outer + `OperatorNative.app`, 0 entitlements on
     /// `OperatorSTT.app`, repository `hardimpactdev/operator`) — operable `.app` release target.
     Operator,
+    /// Vault macOS app (`Vault.app`, `com.nckrtl.vault.mac`, 4 nested components:
+    /// `libvault_ssh_bridge.dylib`, `VaultChromeBridge`, `VaultMacAutoFill.appex`,
+    /// `VaultSafariMac.appex`, repository `hardimpactdev/vault`) — operable `.app` release target.
+    Vault,
 }
 
 /// Closed set of Hub-recognized standalone macOS arm64 executable targets under
@@ -438,6 +448,19 @@ const OPERATOR_POLICY: ApprovedPolicy = ApprovedPolicy {
     helper_layouts: &[OPERATOR_HELPERS],
 };
 
+const VAULT_POLICY: ApprovedPolicy = ApprovedPolicy {
+    target: ReleaseTarget::Vault,
+    id: "vault",
+    repository: VAULT_REPOSITORY,
+    signing_node: APPROVED_SIGNING_NODE,
+    team_id: APPROVED_TEAM_ID,
+    certificate_class: APPROVED_CERTIFICATE_CLASS,
+    developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
+    developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
+    bundle: ApprovedBundle::Vault,
+    helper_layouts: &[VAULT_HELPERS],
+};
+
 const DARWIN_TECHNICIAN_POLICY: ApprovedBinaryPolicy = ApprovedBinaryPolicy {
     target: BinaryTarget::DarwinTechnician,
     id: "darwin-technician",
@@ -474,6 +497,7 @@ impl ReleaseTarget {
             Self::OrbitAgent => &ORBIT_AGENT_POLICY,
             Self::Annotator => &ANNOTATOR_POLICY,
             Self::Operator => &OPERATOR_POLICY,
+            Self::Vault => &VAULT_POLICY,
         }
     }
 
@@ -629,6 +653,7 @@ impl ApprovedPolicy {
         verify_designated_requirement(self.bundle_id(), &self.designated_requirement())?;
         let expected_bundle_entitlements: &[&str] = match self.bundle {
             ApprovedBundle::Operator => &[AUDIO_INPUT_ENTITLEMENT],
+            ApprovedBundle::Vault => ApprovedBundle::Vault.allowed_entitlements(),
             ApprovedBundle::Station
             | ApprovedBundle::RemoteControl
             | ApprovedBundle::ConnGpui
@@ -643,6 +668,11 @@ impl ApprovedPolicy {
                 self.bundle.allowed_entitlements(),
                 expected_bundle_entitlements
             ));
+        }
+        if self.bundle == ApprovedBundle::Vault
+            && self.bundle.entitlement_entries() != VAULT_BUNDLE_ENTITLEMENTS
+        {
+            return Err("outer bundle Vault entitlement entries violate closed policy".into());
         }
         if self.helper_layouts.is_empty() || self.helper_layouts != self.bundle.helper_layouts() {
             return Err(format!(
@@ -664,6 +694,15 @@ impl ApprovedPolicy {
                         &[ALLOW_JIT_ENTITLEMENT]
                     }
                     ApprovedHelper::OperatorNative => &[AUDIO_INPUT_ENTITLEMENT],
+                    ApprovedHelper::VaultChromeBridge => {
+                        ApprovedHelper::VaultChromeBridge.allowed_entitlements()
+                    }
+                    ApprovedHelper::VaultMacAutoFill => {
+                        ApprovedHelper::VaultMacAutoFill.allowed_entitlements()
+                    }
+                    ApprovedHelper::VaultSafariMac => {
+                        ApprovedHelper::VaultSafariMac.allowed_entitlements()
+                    }
                     ApprovedHelper::ConnBrowserPanel
                     | ApprovedHelper::ConnDatabaseHelper
                     | ApprovedHelper::ConnCefHelper
@@ -674,13 +713,28 @@ impl ApprovedPolicy {
                     | ApprovedHelper::FactoryPortal
                     | ApprovedHelper::AnnotatorCore
                     | ApprovedHelper::AnnotatorNative
-                    | ApprovedHelper::OperatorStt => &[],
+                    | ApprovedHelper::OperatorStt
+                    | ApprovedHelper::VaultSshBridge => &[],
                 };
                 if helper.allowed_entitlements() != expected_entitlements {
                     return Err(format!(
                         "helper {helper:?} entitlements {:?} violate closed policy {:?}",
                         helper.allowed_entitlements(),
                         expected_entitlements
+                    ));
+                }
+                let expected_entries = match helper {
+                    ApprovedHelper::VaultChromeBridge => Some(VAULT_CHROME_BRIDGE_ENTITLEMENTS),
+                    ApprovedHelper::VaultMacAutoFill => Some(VAULT_AUTOFILL_ENTITLEMENTS),
+                    ApprovedHelper::VaultSafariMac => Some(VAULT_SAFARI_ENTITLEMENTS),
+                    ApprovedHelper::VaultSshBridge => Some(&[][..]),
+                    _ => None,
+                };
+                if let Some(want_entries) = expected_entries
+                    && helper.entitlement_entries() != want_entries
+                {
+                    return Err(format!(
+                        "helper {helper:?} entitlement entries violate closed Vault policy"
                     ));
                 }
             }
@@ -1558,6 +1612,7 @@ impl ApprovedArtifact {
                 ReleaseTarget::OrbitAgent => RetainedTarget::DarwinTechnician,
                 ReleaseTarget::Annotator => RetainedTarget::Annotator,
                 ReleaseTarget::Operator => RetainedTarget::Operator,
+                ReleaseTarget::Vault => RetainedTarget::Vault,
             },
             Self::Binary(release) => match release.target() {
                 BinaryTarget::DarwinTechnician => RetainedTarget::DarwinTechnician,

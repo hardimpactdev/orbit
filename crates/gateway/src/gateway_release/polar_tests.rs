@@ -132,6 +132,7 @@ fn inspection_for(commits: &[&str], candidate: VerifiedCiSigningInput) -> Box<Si
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     })
 }
@@ -2983,6 +2984,7 @@ fn operator_inspection_for(
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::Candidate(candidate),
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     })
 }
@@ -3588,6 +3590,7 @@ fn vault_inspection_for(
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::Candidate(candidate),
     })
 }

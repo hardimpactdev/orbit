@@ -63,6 +63,9 @@ pub(crate) fn product_artifact(
             ArtifactKey::MacosOperator,
             "operator-macos-arm64.zip".to_owned(),
         )),
+        SigningProduct::Vault => {
+            Some((ArtifactKey::MacosVault, "vault-macos-arm64.zip".to_owned()))
+        }
         SigningProduct::CommanderIos | SigningProduct::OperatorIos | SigningProduct::VaultIos => {
             None
         }

@@ -38,8 +38,9 @@ use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::macos_signing::{
     ANNOTATOR_REPOSITORY, APPROVED_REPOSITORY, ApprovedArtifact, ApprovedRelease, BinaryTarget,
     OPERATOR_REPOSITORY, ReleaseTarget, RetainedOutcome, RetainedSignedArtifact,
-    SignArtifactRequest, SignError, SignedCefRuntimeBinding, SigningTimeouts, error_code,
-    hub_caller, lookup_retained_darwin_technician, sign_artifact_retained_with_timeouts,
+    SignArtifactRequest, SignError, SignedCefRuntimeBinding, SigningTimeouts, VAULT_REPOSITORY,
+    error_code, hub_caller, lookup_retained_darwin_technician,
+    sign_artifact_retained_with_timeouts,
 };
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
@@ -47,7 +48,11 @@ use orbit_proto::macos_signing::{
     MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_EXTRACTED_BYTES,
     OPERATOR_NATIVE_BUNDLE_PATH, OPERATOR_STT_BUNDLE_PATH, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
     ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY, RemoteControlLaunchAgent,
-    SIGNING_HOST, Sha256Hex, is_valid_release_version, is_valid_source_commit,
+    SIGNING_HOST, Sha256Hex, VAULT_ALLOWED_INFO_PLIST_KEYS, VAULT_APP_GROUP,
+    VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH, VAULT_LAUNCH_AGENT_MAX_BYTES,
+    VAULT_MAC_AUTOFILL_BUNDLE_PATH, VAULT_SAFARI_ALLOWED_JS_FILES, VAULT_SAFARI_MAC_BUNDLE_PATH,
+    VAULT_SHARED_KEYCHAIN_GROUP, is_valid_release_version, is_valid_source_commit,
+    validate_vault_appex_info_plist, validate_vault_launch_agent_plist,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -125,7 +130,7 @@ const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
 /// Expected Station manifest schema version matching `conn/apps/server/tools/release/release-lib.mjs`.
 const STATION_MANIFEST_SCHEMA: u32 = 1;
 
-const MINI_SIGNING_PRODUCTS: [SigningProduct; 7] = [
+const MINI_SIGNING_PRODUCTS: [SigningProduct; 8] = [
     SigningProduct::AgentStation,
     SigningProduct::DarwinTechnician,
     SigningProduct::Commander,
@@ -133,6 +138,7 @@ const MINI_SIGNING_PRODUCTS: [SigningProduct; 7] = [
     SigningProduct::RemoteControl,
     SigningProduct::Annotator,
     SigningProduct::Operator,
+    SigningProduct::Vault,
 ];
 
 /// Maximum byte length allowed for an Operator helper relative symlink target inside an unsigned
@@ -337,6 +343,7 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
         operator: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::Operator)
             .await?,
         operator_ios,
+        vault: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::Vault).await?,
         vault_ios,
     })
 }
@@ -818,6 +825,7 @@ pub(crate) fn extract_and_bind_artifact_zip(
         }
         SigningProduct::Annotator => extract_annotator_outer_zip(candidate, &mut archive),
         SigningProduct::Operator => extract_operator_outer_zip(candidate, &mut archive),
+        SigningProduct::Vault => extract_vault_outer_zip(candidate, &mut archive),
         SigningProduct::CommanderIos | SigningProduct::OperatorIos | SigningProduct::VaultIos => {
             Err(SignError::PolicyViolation(format!(
                 "{} signing inputs are orchestrated by Polar release, not mini signing",
@@ -3351,6 +3359,516 @@ fn verify_operator_unsigned_zip(
     Ok(())
 }
 
+fn extract_vault_outer_zip(
+    candidate: &VerifiedCiSigningInput,
+    archive: &mut zip::ZipArchive<File>,
+) -> Result<BoundSigningInput, SignError> {
+    let max_zip = candidate.product.contract().max_inner_payload_bytes;
+    let entries = read_checked_flat_zip_entries(archive, 2, |name| {
+        if name.starts_with("vault-") && name.ends_with("-macos-arm64-unsigned.zip") {
+            Ok(max_zip)
+        } else if name.starts_with("vault-") && name.ends_with("-macos-arm64-unsigned.zip.sha256") {
+            Ok(MAX_SIDECAR_SHA256_BYTES)
+        } else {
+            Err(SignError::ArchiveInvalid(format!(
+                "unexpected file {name:?} in verified Vault signing artifact"
+            )))
+        }
+    })?;
+
+    let mut zip_entry = None;
+    let mut sha_entry = None;
+    for (name, bytes) in entries {
+        if name.ends_with(".zip.sha256") {
+            sha_entry = Some((name, bytes));
+        } else if name.ends_with(".zip") {
+            zip_entry = Some((name, bytes));
+        }
+    }
+    let (Some((zip_name, zip_bytes)), Some((sha_name, sha_bytes))) = (zip_entry, sha_entry) else {
+        return Err(SignError::ArchiveInvalid(
+            "verified Vault signing artifact must contain exactly one unsigned ZIP and one .sha256 sidecar".into(),
+        ));
+    };
+
+    let expected_sha_name = format!("{zip_name}.sha256");
+    if sha_name != expected_sha_name {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Vault checksum sidecar {sha_name:?} does not match unsigned ZIP {zip_name:?}"
+        )));
+    }
+
+    let version = zip_name
+        .strip_prefix("vault-")
+        .and_then(|rest| rest.strip_suffix("-macos-arm64-unsigned.zip"))
+        .ok_or_else(|| {
+            SignError::ArchiveInvalid(format!("unexpected Vault ZIP name {zip_name:?}"))
+        })?
+        .to_owned();
+    if !is_valid_release_version(&version) {
+        return Err(SignError::ValidationFailed(format!(
+            "invalid Vault release version {version:?} in {zip_name:?}"
+        )));
+    }
+    if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
+        return Err(SignError::ArchiveInvalid(
+            "extracted Vault unsigned archive is missing PK local ZIP header".into(),
+        ));
+    }
+
+    let actual_bytes = zip_bytes.len() as u64;
+    let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&zip_bytes));
+    let actual_sha = Sha256Hex::parse(&actual_sha_hex)
+        .ok_or_else(|| SignError::Internal("computed Vault SHA-256 invalid".into()))?;
+
+    let sha_text = std::str::from_utf8(&sha_bytes).map_err(|_| {
+        SignError::ArchiveInvalid("Vault .sha256 sidecar is not valid UTF-8".into())
+    })?;
+    let expected_sidecar_line = format!("{actual_sha_hex}  {zip_name}");
+    if !constant_time_eq(
+        sha_text.trim_end_matches(['\r', '\n']).as_bytes(),
+        expected_sidecar_line.as_bytes(),
+    ) {
+        return Err(SignError::PolicyViolation(
+            "Vault .sha256 sidecar digest or filename does not match extracted unsigned ZIP".into(),
+        ));
+    }
+
+    verify_vault_unsigned_zip(&zip_bytes, &version, &candidate.source_commit)?;
+
+    let release = ApprovedRelease::new(
+        ReleaseTarget::Vault,
+        VAULT_REPOSITORY,
+        version,
+        candidate.source_commit.clone(),
+        actual_sha.clone(),
+    )?;
+
+    Ok(BoundSigningInput {
+        artifact: ApprovedArtifact::App(release),
+        input_sha256: actual_sha,
+        input_bytes: actual_bytes,
+        payload_bytes: zip_bytes,
+    })
+}
+
+fn verify_vault_unsigned_zip(
+    zip_bytes: &[u8],
+    expected_version: &str,
+    expected_commit: &str,
+) -> Result<(), SignError> {
+    let mut inner = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|err| {
+        SignError::ArchiveInvalid(format!("Vault inner archive is not a valid ZIP: {err}"))
+    })?;
+    if inner.is_empty() || inner.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Vault inner ZIP entry count {} must be within 1..={MAX_ARCHIVE_ENTRIES}",
+            inner.len()
+        )));
+    }
+
+    let policy = ReleaseTarget::Vault.policy();
+    let app_prefix = format!("{}/", policy.bundle_name());
+    let macos_prefix = format!("{app_prefix}Contents/MacOS/");
+    let frameworks_prefix = format!("{app_prefix}Contents/Frameworks/");
+    let helpers_prefix = format!("{app_prefix}Contents/Helpers/");
+    let plugins_prefix = format!("{app_prefix}Contents/PlugIns/");
+    let launch_agents_prefix = format!("{app_prefix}Contents/Library/LaunchAgents/");
+    let info_plist_path = format!("{app_prefix}Contents/Info.plist");
+    let icon_path = format!("{app_prefix}{}", policy.bundle.icon_relative_path());
+    let launch_agent_path = format!("{app_prefix}{VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH}");
+    let autofill_prefix = format!("{app_prefix}{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/");
+    let autofill_macos_prefix = format!("{autofill_prefix}Contents/MacOS/");
+    let autofill_info_plist_path = format!("{autofill_prefix}Contents/Info.plist");
+    let safari_prefix = format!("{app_prefix}{VAULT_SAFARI_MAC_BUNDLE_PATH}/");
+    let safari_macos_prefix = format!("{safari_prefix}Contents/MacOS/");
+    let safari_info_plist_path = format!("{safari_prefix}Contents/Info.plist");
+    let safari_res_prefix = format!("{safari_prefix}Contents/Resources/");
+
+    let mut seen_names = HashSet::with_capacity(inner.len());
+    let mut macos_entries = BTreeSet::new();
+    let mut framework_entries = BTreeSet::new();
+    let mut helper_entries = BTreeSet::new();
+    let mut autofill_macos_entries = BTreeSet::new();
+    let mut safari_macos_entries = BTreeSet::new();
+    let mut info_plist_bytes: Option<Vec<u8>> = None;
+    let mut autofill_info_plist_bytes: Option<Vec<u8>> = None;
+    let mut safari_info_plist_bytes: Option<Vec<u8>> = None;
+    let mut launch_agent_bytes: Option<Vec<u8>> = None;
+    let mut icon_present = false;
+
+    for index in 0..inner.len() {
+        let mut entry = inner.by_index(index).map_err(|err| {
+            SignError::ArchiveInvalid(format!("read Vault inner ZIP entry {index}: {err}"))
+        })?;
+        let name = entry
+            .name()
+            .map_err(|err| {
+                SignError::ArchiveInvalid(format!(
+                    "invalid Vault inner ZIP entry name at {index}: {err}"
+                ))
+            })?
+            .into_owned();
+        if name.is_empty()
+            || name.starts_with('/')
+            || name.contains('\\')
+            || name.as_bytes().contains(&0)
+            || name.split('/').any(|seg| seg == "..")
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unsafe path {name:?} in Vault unsigned ZIP"
+            )));
+        }
+        let folded_name = name.trim_end_matches('/').to_ascii_lowercase();
+        if !seen_names.insert(folded_name) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "duplicate or case-colliding entry {name:?} in Vault unsigned ZIP"
+            )));
+        }
+        if name.contains("_CodeSignature") {
+            return Err(SignError::PolicyViolation(format!(
+                "unsigned Vault ZIP unexpectedly contains code signature metadata {name:?}"
+            )));
+        }
+        if name.to_ascii_lowercase().ends_with(".provisionprofile") {
+            return Err(SignError::PolicyViolation(format!(
+                "unsigned Vault ZIP unexpectedly contains provisioning profile {name:?}"
+            )));
+        }
+        if name
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|leaf| leaf.starts_with("._"))
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "AppleDouble entry {name:?} refused in Vault unsigned ZIP"
+            )));
+        }
+        if name != policy.bundle_name() && !name.starts_with(&app_prefix) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unexpected top-level entry {name:?} outside {app_prefix:?} in Vault unsigned ZIP"
+            )));
+        }
+        if entry.is_symlink() {
+            return Err(SignError::ArchiveInvalid(format!(
+                "symlink entry {name:?} refused in Vault unsigned ZIP"
+            )));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170_000;
+            if kind != 0 && kind != 0o100_000 && kind != 0o040_000 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "non-regular entry {name:?} (mode {mode:#o}) in Vault unsigned ZIP"
+                )));
+            }
+        }
+
+        if let Some(after_plugins) = name.strip_prefix(&plugins_prefix)
+            && !after_plugins.is_empty()
+            && !name.starts_with(&autofill_prefix)
+            && !name.starts_with(&safari_prefix)
+            && name.trim_end_matches('/') != autofill_prefix.trim_end_matches('/')
+            && name.trim_end_matches('/') != safari_prefix.trim_end_matches('/')
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "unexpected entry {name:?} under Contents/PlugIns/ in Vault unsigned ZIP"
+            )));
+        }
+        if let Some(after_la) = name.strip_prefix(&launch_agents_prefix)
+            && !after_la.is_empty()
+            && name != launch_agent_path
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "unexpected entry {name:?} under Contents/Library/LaunchAgents/ in Vault unsigned ZIP"
+            )));
+        }
+
+        if entry.is_dir() {
+            continue;
+        }
+
+        if name.to_ascii_lowercase().ends_with(".js") {
+            let allowed_js = name
+                .strip_prefix(&safari_res_prefix)
+                .is_some_and(|leaf| VAULT_SAFARI_ALLOWED_JS_FILES.contains(&leaf));
+            if !allowed_js {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected JavaScript file {name:?} in Vault unsigned ZIP"
+                )));
+            }
+        }
+
+        if let Some(rel) = name.strip_prefix(&macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under Contents/MacOS/"
+                )));
+            }
+            macos_entries.insert(rel.to_owned());
+        } else if let Some(rel) = name.strip_prefix(&frameworks_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under Contents/Frameworks/"
+                )));
+            }
+            framework_entries.insert(rel.to_owned());
+        } else if let Some(rel) = name.strip_prefix(&helpers_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under Contents/Helpers/"
+                )));
+            }
+            helper_entries.insert(rel.to_owned());
+        } else if let Some(rel) = name.strip_prefix(&autofill_macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under {VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/MacOS/"
+                )));
+            }
+            autofill_macos_entries.insert(rel.to_owned());
+        } else if let Some(rel) = name.strip_prefix(&safari_macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under {VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/MacOS/"
+                )));
+            }
+            safari_macos_entries.insert(rel.to_owned());
+        } else if name == info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Vault Info.plist size {declared} must be within 1..={MAX_COMMANDER_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!("read Vault Info.plist: {err}"))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "Vault Info.plist extracted length disagreed with ZIP header".into(),
+                ));
+            }
+            info_plist_bytes = Some(raw);
+        } else if name == autofill_info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "VaultMacAutoFill Info.plist size {declared} must be within 1..={MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!("read VaultMacAutoFill Info.plist: {err}"))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "VaultMacAutoFill Info.plist extracted length disagreed with ZIP header".into(),
+                ));
+            }
+            autofill_info_plist_bytes = Some(raw);
+        } else if name == safari_info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "VaultSafariMac Info.plist size {declared} must be within 1..={MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!("read VaultSafariMac Info.plist: {err}"))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "VaultSafariMac Info.plist extracted length disagreed with ZIP header".into(),
+                ));
+            }
+            safari_info_plist_bytes = Some(raw);
+        } else if name == launch_agent_path {
+            let declared = entry.size();
+            if declared == 0 || declared > VAULT_LAUNCH_AGENT_MAX_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Vault connected-apps LaunchAgent plist size {declared} must be within 1..={VAULT_LAUNCH_AGENT_MAX_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(VAULT_LAUNCH_AGENT_MAX_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!(
+                        "read Vault connected-apps LaunchAgent plist: {err}"
+                    ))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "Vault LaunchAgent plist extracted length disagreed with ZIP header".into(),
+                ));
+            }
+            launch_agent_bytes = Some(raw);
+        } else if name == icon_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_ARCHIVE_BYTES {
+                return Err(SignError::PolicyViolation(format!(
+                    "Vault app icon {icon_path:?} size {declared} must be non-empty and within bounds"
+                )));
+            }
+            let mut probe = [0u8; 4];
+            let read = entry.read(&mut probe).map_err(|err| {
+                SignError::ArchiveInvalid(format!("read Vault app icon {icon_path:?}: {err}"))
+            })?;
+            if read == 0 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Vault app icon {icon_path:?} extracted empty despite header size {declared}"
+                )));
+            }
+            icon_present = true;
+        }
+    }
+
+    if !icon_present {
+        return Err(SignError::PolicyViolation(format!(
+            "Vault unsigned ZIP is missing required app icon {icon_path}"
+        )));
+    }
+    let expected_macos: BTreeSet<String> = [policy.bundle.executable_name().to_owned()].into();
+    if macos_entries != expected_macos {
+        return Err(SignError::PolicyViolation(format!(
+            "Vault Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
+        )));
+    }
+    let expected_frameworks: BTreeSet<String> = ["libvault_ssh_bridge.dylib".to_owned()].into();
+    if framework_entries != expected_frameworks {
+        return Err(SignError::PolicyViolation(format!(
+            "Vault Contents/Frameworks entries {framework_entries:?} did not match exact approved set {expected_frameworks:?}"
+        )));
+    }
+    let expected_helpers: BTreeSet<String> = ["VaultChromeBridge".to_owned()].into();
+    if helper_entries != expected_helpers {
+        return Err(SignError::PolicyViolation(format!(
+            "Vault Contents/Helpers entries {helper_entries:?} did not match exact approved set {expected_helpers:?}"
+        )));
+    }
+    let expected_autofill_macos: BTreeSet<String> = ["VaultMacAutoFill".to_owned()].into();
+    if autofill_macos_entries != expected_autofill_macos {
+        return Err(SignError::PolicyViolation(format!(
+            "VaultMacAutoFill Contents/MacOS entries {autofill_macos_entries:?} did not match exact approved set {expected_autofill_macos:?}"
+        )));
+    }
+    let expected_safari_macos: BTreeSet<String> = ["VaultSafariMac".to_owned()].into();
+    if safari_macos_entries != expected_safari_macos {
+        return Err(SignError::PolicyViolation(format!(
+            "VaultSafariMac Contents/MacOS entries {safari_macos_entries:?} did not match exact approved set {expected_safari_macos:?}"
+        )));
+    }
+
+    let Some(plist_raw) = info_plist_bytes else {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Vault unsigned ZIP is missing {info_plist_path}"
+        )));
+    };
+    let plist_xml = std::str::from_utf8(&plist_raw).map_err(|_| {
+        SignError::PolicyViolation("Vault Info.plist is not valid UTF-8 XML".into())
+    })?;
+    let plist = parse_top_level_plist_values(plist_xml)?;
+
+    let require_str = |key: &str, want: &str| -> Result<(), SignError> {
+        match plist.strings.get(key).map(String::as_str) {
+            Some(actual) if actual == want => Ok(()),
+            Some(actual) => Err(SignError::PolicyViolation(format!(
+                "Vault Info.plist {key} ({actual:?}) does not match expected {want:?}"
+            ))),
+            None => Err(SignError::PolicyViolation(format!(
+                "Vault Info.plist is missing required string key {key}"
+            ))),
+        }
+    };
+    require_str("CFBundleIdentifier", policy.bundle_id())?;
+    require_str("CFBundleExecutable", policy.bundle.executable_name())?;
+    require_str("CFBundleName", "Vault")?;
+    require_str("CFBundleDisplayName", "Vault")?;
+    require_str("CFBundlePackageType", "APPL")?;
+    require_str("CFBundleShortVersionString", expected_version)?;
+    require_str(policy.bundle.source_commit_plist_key(), expected_commit)?;
+    require_str("VaultAppGroup", VAULT_APP_GROUP)?;
+    require_str("VaultKeychainGroup", VAULT_SHARED_KEYCHAIN_GROUP)?;
+    match plist.strings.get("CFBundleIconFile").map(String::as_str) {
+        Some(actual) if policy.bundle.matches_icon_plist_value(actual) => {}
+        Some(actual) => {
+            return Err(SignError::PolicyViolation(format!(
+                "Vault Info.plist CFBundleIconFile ({actual:?}) does not match expected {:?}",
+                policy.bundle.icon_name()
+            )));
+        }
+        None => {
+            return Err(SignError::PolicyViolation(
+                "Vault Info.plist is missing required string key CFBundleIconFile".into(),
+            ));
+        }
+    }
+    for key in &plist.present_keys {
+        if VAULT_ALLOWED_INFO_PLIST_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        if lower.starts_with("orbit")
+            || lower.starts_with("annotator")
+            || lower.starts_with("operator")
+            || lower.starts_with("vault")
+            || lower.contains("cef")
+            || lower.contains("chromium")
+            || lower.contains("bootstrap")
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "Vault Info.plist contains disallowed key {key:?}"
+            )));
+        }
+    }
+
+    let Some(launch_agent_raw) = launch_agent_bytes else {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Vault unsigned ZIP is missing {launch_agent_path}"
+        )));
+    };
+    validate_vault_launch_agent_plist(&launch_agent_raw).map_err(SignError::PolicyViolation)?;
+
+    let Some(autofill_raw) = autofill_info_plist_bytes else {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Vault unsigned ZIP is missing {autofill_info_plist_path}"
+        )));
+    };
+    validate_vault_appex_info_plist(
+        ApprovedHelper::VaultMacAutoFill,
+        &autofill_raw,
+        expected_version,
+    )
+    .map_err(SignError::PolicyViolation)?;
+
+    let Some(safari_raw) = safari_info_plist_bytes else {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Vault unsigned ZIP is missing {safari_info_plist_path}"
+        )));
+    };
+    validate_vault_appex_info_plist(
+        ApprovedHelper::VaultSafariMac,
+        &safari_raw,
+        expected_version,
+    )
+    .map_err(SignError::PolicyViolation)?;
+
+    Ok(())
+}
+
 struct TopLevelPlistValues {
     present_keys: BTreeSet<String>,
     strings: BTreeMap<String, String>,
@@ -3723,7 +4241,8 @@ pub(crate) async fn check_signing_fleet_ready(
         | SigningProduct::OrbitApp
         | SigningProduct::RemoteControl
         | SigningProduct::Annotator
-        | SigningProduct::Operator => {
+        | SigningProduct::Operator
+        | SigningProduct::Vault => {
             // App signing capability depends strictly on the compatible Technician release
             // selected by this Hub's fleet rollout — never on the app's own `source_commit`, so
             // app-only builds ahead of the last agent commit sign immediately while protocol

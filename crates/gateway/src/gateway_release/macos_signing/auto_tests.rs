@@ -437,7 +437,9 @@ fn make_recording_signing_agent(
                     ApprovedBundle::OrbitAgent => &signed_tarball,
                     ApprovedBundle::Orbit => SIGNED_ORBIT_ZIP,
                     ApprovedBundle::RemoteControl => SIGNED_REMOTE_CONTROL_ZIP,
-                    ApprovedBundle::Annotator | ApprovedBundle::Operator => SIGNED_ORBIT_ZIP,
+                    ApprovedBundle::Annotator
+                    | ApprovedBundle::Operator
+                    | ApprovedBundle::Vault => SIGNED_ORBIT_ZIP,
                 };
                 agent.put_object(
                     &out_bucket,
@@ -684,6 +686,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault: ProductDiscovery::None,
                 vault_ios: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
@@ -708,6 +711,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                         | SigningProduct::Annotator
                         | SigningProduct::Operator
                         | SigningProduct::OperatorIos
+                        | SigningProduct::Vault
                         | SigningProduct::VaultIos => {
                             unreachable!(
                                 "no CommanderIos/Annotator/Operator/OperatorIos/VaultIos in this test"
@@ -849,6 +853,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault: ProductDiscovery::None,
                 vault_ios: ProductDiscovery::None,
             };
             reconcile(
@@ -935,6 +940,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault: ProductDiscovery::None,
             vault_ios: ProductDiscovery::None,
         };
         reconcile(
@@ -956,6 +962,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                     | SigningProduct::Annotator
                     | SigningProduct::Operator
                     | SigningProduct::OperatorIos
+                    | SigningProduct::Vault
                     | SigningProduct::VaultIos => {
                         unreachable!(
                             "no CommanderIos/Annotator/Operator/OperatorIos/VaultIos in this test"
@@ -997,6 +1004,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault: ProductDiscovery::None,
             vault_ios: ProductDiscovery::None,
         };
         reconcile(
@@ -1118,6 +1126,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
 
@@ -1183,6 +1192,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile(
@@ -1525,6 +1535,7 @@ async fn automation_gating_blocks_when_disabled_paused_unadopted_or_during_self_
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     let gateway_ref = gateway.clone();
@@ -1895,6 +1906,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
@@ -2001,6 +2013,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
@@ -2081,6 +2094,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     reconcile_with_policy(
@@ -2198,6 +2212,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
@@ -2241,6 +2256,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
@@ -2289,6 +2305,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     let outcome_0 = reconcile_with_policy(
@@ -2391,6 +2408,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
@@ -2637,6 +2655,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     let post_outcome = reconcile_with_policy(
@@ -3218,6 +3237,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault: ProductDiscovery::None,
                 vault_ios: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
@@ -3316,6 +3336,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault: ProductDiscovery::None,
                 vault_ios: ProductDiscovery::None,
             };
             reconcile_products(
@@ -3376,6 +3397,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault: ProductDiscovery::None,
             vault_ios: ProductDiscovery::None,
         };
         reconcile_products(
@@ -3425,6 +3447,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault: ProductDiscovery::None,
             vault_ios: ProductDiscovery::None,
         };
         reconcile_products(
@@ -3560,6 +3583,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
 
@@ -3589,6 +3613,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
                 | SigningProduct::Annotator
                 | SigningProduct::Operator
                 | SigningProduct::OperatorIos
+                | SigningProduct::Vault
                 | SigningProduct::VaultIos => unreachable!(),
             };
             let dir = dir.to_path_buf();
@@ -3667,6 +3692,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault: ProductDiscovery::None,
             vault_ios: ProductDiscovery::None,
         };
         let res = reconcile_products(
@@ -4161,9 +4187,10 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
             ApprovedBundle::OrbitAgent => {
                 unreachable!("OrbitAgent bundle signing is not triggered by Hub tests yet")
             }
-            ApprovedBundle::Orbit | ApprovedBundle::Annotator | ApprovedBundle::Operator => {
-                SIGNED_ORBIT_ZIP
-            }
+            ApprovedBundle::Orbit
+            | ApprovedBundle::Annotator
+            | ApprovedBundle::Operator
+            | ApprovedBundle::Vault => SIGNED_ORBIT_ZIP,
             ApprovedBundle::RemoteControl => SIGNED_REMOTE_CONTROL_ZIP,
         };
         let agent = slot_cb
@@ -4254,6 +4281,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
 
@@ -4479,6 +4507,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
 
@@ -4542,6 +4571,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     let hub = hub_caller(&gateway).await.unwrap();
@@ -4816,6 +4846,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
 
@@ -4963,6 +4994,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
 
@@ -5298,6 +5330,7 @@ async fn commander_cef_resolver_verifies_real_228_persisted_sqlite_record_and_li
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
     let out = reconcile_products(
@@ -5390,6 +5423,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
 
@@ -5591,6 +5625,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
 
@@ -5801,6 +5836,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
 
@@ -5938,6 +5974,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
 
@@ -6725,6 +6762,7 @@ async fn station_fleet_readiness_requires_technician_at_or_descending_from_targe
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault: ProductDiscovery::None,
         vault_ios: ProductDiscovery::None,
     };
 
@@ -6960,6 +6998,7 @@ async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault: ProductDiscovery::None,
             vault_ios: ProductDiscovery::None,
         };
         for _ in 0..2 {
@@ -7174,6 +7213,10 @@ fn extract_and_bind_annotator_outer_zip_verifies_sidecar_helpers_and_designkit_b
             (
                 orbit_gateway_core::macos_signing::OPERATOR_REPOSITORY,
                 vec![SigningProduct::Operator],
+            ),
+            (
+                orbit_gateway_core::macos_signing::VAULT_REPOSITORY,
+                vec![SigningProduct::Vault],
             ),
         ]
     );
@@ -7483,6 +7526,359 @@ fn extract_and_bind_operator_outer_zip_verifies_sidecar_helpers_and_symlinks() {
                 None
             )
             .is_err(),
+            "{label} must fail closed"
+        );
+    }
+}
+
+#[test]
+fn extract_and_bind_vault_outer_zip_verifies_sidecar_helpers_appex_and_launch_agent() {
+    use orbit_gateway_core::macos_signing::VAULT_REPOSITORY;
+    use orbit_proto::macos_signing::{
+        VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH, VAULT_HELPERS, VAULT_MAC_AUTOFILL_BUNDLE_PATH,
+        VAULT_SAFARI_MAC_BUNDLE_PATH,
+    };
+
+    let build_inner = |version: &str,
+                       commit: &str,
+                       keychain_group: &str,
+                       extra_file: Option<(&str, &[u8])>,
+                       extra_symlink: Option<(&str, &str)>,
+                       launch_agent_override: Option<&str>| {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let dir_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o040_755);
+        let file_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_644);
+        let exec_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_755);
+        let link_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o120_755);
+
+        let outer_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac</string>
+  <key>CFBundleExecutable</key><string>Vault</string>
+  <key>CFBundleName</key><string>Vault</string>
+  <key>CFBundleDisplayName</key><string>Vault</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleIconFile</key><string>Vault</string>
+  <key>VaultCommit</key><string>{commit}</string>
+  <key>VaultAppGroup</key><string>group.com.nckrtl.vault</string>
+  <key>VaultKeychainGroup</key><string>{keychain_group}</string>
+</dict></plist>"#
+        );
+        let autofill_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac.autofill</string>
+  <key>CFBundleExecutable</key><string>VaultMacAutoFill</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>VaultKeychainGroup</key><string>9SVJ4SYB9B.com.nckrtl.vault.shared</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.authentication-services-credential-provider-ui</string>
+  </dict>
+</dict></plist>"#
+        );
+        let safari_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac.safari</string>
+  <key>CFBundleExecutable</key><string>VaultSafariMac</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string>
+  </dict>
+</dict></plist>"#
+        );
+        let launch_agent = launch_agent_override.unwrap_or(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>group.com.nckrtl.vault.connected-apps</string>
+  <key>BundleProgram</key><string>Contents/MacOS/Vault</string>
+  <key>ProgramArguments</key><array><string>Vault</string><string>--connected-apps-agent</string></array>
+  <key>MachServices</key><dict><key>group.com.nckrtl.vault.connected-apps</key><true/></dict>
+</dict></plist>"#,
+        );
+
+        zw.add_directory("Vault.app/", dir_opts).unwrap();
+        zw.add_directory("Vault.app/Contents/", dir_opts).unwrap();
+        zw.add_directory("Vault.app/Contents/MacOS/", dir_opts)
+            .unwrap();
+        zw.add_directory("Vault.app/Contents/Resources/", dir_opts)
+            .unwrap();
+        zw.add_directory("Vault.app/Contents/Frameworks/", dir_opts)
+            .unwrap();
+        zw.add_directory("Vault.app/Contents/Helpers/", dir_opts)
+            .unwrap();
+        zw.add_directory("Vault.app/Contents/PlugIns/", dir_opts)
+            .unwrap();
+        zw.add_directory("Vault.app/Contents/Library/", dir_opts)
+            .unwrap();
+        zw.add_directory("Vault.app/Contents/Library/LaunchAgents/", dir_opts)
+            .unwrap();
+
+        zw.start_file("Vault.app/Contents/Info.plist", file_opts)
+            .unwrap();
+        std::io::Write::write_all(&mut zw, outer_plist.as_bytes()).unwrap();
+        zw.start_file("Vault.app/Contents/MacOS/Vault", exec_opts)
+            .unwrap();
+        std::io::Write::write_all(&mut zw, b"vault-bin").unwrap();
+        zw.start_file("Vault.app/Contents/Resources/Vault.icns", file_opts)
+            .unwrap();
+        std::io::Write::write_all(&mut zw, b"icns-payload").unwrap();
+        zw.start_file(
+            "Vault.app/Contents/Frameworks/libvault_ssh_bridge.dylib",
+            exec_opts,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut zw, b"ssh-dylib").unwrap();
+        zw.start_file("Vault.app/Contents/Helpers/VaultChromeBridge", exec_opts)
+            .unwrap();
+        std::io::Write::write_all(&mut zw, b"chrome-bridge").unwrap();
+        zw.start_file(
+            format!("Vault.app/{VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH}"),
+            file_opts,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut zw, launch_agent.as_bytes()).unwrap();
+
+        zw.add_directory(
+            format!("Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/"),
+            dir_opts,
+        )
+        .unwrap();
+        zw.add_directory(
+            format!("Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/"),
+            dir_opts,
+        )
+        .unwrap();
+        zw.add_directory(
+            format!("Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/MacOS/"),
+            dir_opts,
+        )
+        .unwrap();
+        zw.start_file(
+            format!("Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/Info.plist"),
+            file_opts,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut zw, autofill_plist.as_bytes()).unwrap();
+        zw.start_file(
+            format!("Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/MacOS/VaultMacAutoFill"),
+            exec_opts,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut zw, b"autofill-bin").unwrap();
+
+        zw.add_directory(
+            format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/"),
+            dir_opts,
+        )
+        .unwrap();
+        zw.add_directory(
+            format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/"),
+            dir_opts,
+        )
+        .unwrap();
+        zw.add_directory(
+            format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/MacOS/"),
+            dir_opts,
+        )
+        .unwrap();
+        zw.add_directory(
+            format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/Resources/"),
+            dir_opts,
+        )
+        .unwrap();
+        zw.start_file(
+            format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/Info.plist"),
+            file_opts,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut zw, safari_plist.as_bytes()).unwrap();
+        zw.start_file(
+            format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/MacOS/VaultSafariMac"),
+            exec_opts,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut zw, b"safari-bin").unwrap();
+        for js in [
+            "background.js",
+            "content.js",
+            "inline.js",
+            "picker.js",
+            "setup.js",
+        ] {
+            zw.start_file(
+                format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/Resources/{js}"),
+                file_opts,
+            )
+            .unwrap();
+            std::io::Write::write_all(&mut zw, b"console.log(1);").unwrap();
+        }
+
+        if let Some((path, data)) = extra_file {
+            zw.start_file(path, file_opts).unwrap();
+            std::io::Write::write_all(&mut zw, data).unwrap();
+        }
+        if let Some((path, target)) = extra_symlink {
+            zw.start_file(path, link_opts).unwrap();
+            std::io::Write::write_all(&mut zw, target.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        cursor.into_inner()
+    };
+
+    let build_outer = |zip_name: &str, inner_bytes: &[u8], sidecar: &str| {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_644);
+        zw.start_file(zip_name, opts).unwrap();
+        std::io::Write::write_all(&mut zw, inner_bytes).unwrap();
+        zw.start_file(format!("{zip_name}.sha256"), opts).unwrap();
+        std::io::Write::write_all(&mut zw, sidecar.as_bytes()).unwrap();
+        zw.finish().unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), cursor.into_inner()).unwrap();
+        tmp
+    };
+
+    let candidate = VerifiedCiSigningInput {
+        repository: VAULT_REPOSITORY.to_owned(),
+        repository_id: 888_333,
+        product: SigningProduct::Vault,
+        source_commit: COMMIT_1.to_owned(),
+        workflow_path: ".github/workflows/ci.yml".to_owned(),
+        run_id: 9101,
+        run_number: 61,
+        run_attempt: 1,
+        producer_job_id: 9201,
+        producer_job_name: SigningProduct::Vault.contract().build_job.to_owned(),
+        attest_job_id: 9202,
+        attest_job_name: SigningProduct::Vault.contract().attest_job.to_owned(),
+        verify_job_id: 9203,
+        verify_job_name: SigningProduct::Vault.contract().verify_job.to_owned(),
+        checks_verdict_job_id: 9204,
+        required_checks_job_id: 9205,
+        artifact_id: 9301,
+        artifact_name: format!("apple-signing-verified-vault-darwin-arm64-{COMMIT_1}"),
+        artifact_digest_sha256: Sha256Hex::parse(&"c".repeat(64)).unwrap(),
+        artifact_size_bytes: 1024,
+        artifact_created_at: Utc::now(),
+        artifact_updated_at: Utc::now(),
+    };
+
+    let inner = build_inner(
+        "0.37.0",
+        COMMIT_1,
+        "9SVJ4SYB9B.com.nckrtl.vault.shared",
+        None,
+        None,
+        None,
+    );
+    let inner_sha = HEXLOWER.encode(&Sha256::digest(&inner));
+    let zip_name = "vault-0.37.0-macos-arm64-unsigned.zip";
+    let outer = build_outer(zip_name, &inner, &format!("{inner_sha}  {zip_name}\n"));
+
+    let bound = extract_and_bind_artifact_zip(&candidate, outer.path(), None)
+        .expect("valid Vault verified artifact binds");
+    assert_eq!(bound.input_sha256.as_str(), inner_sha);
+    assert_eq!(bound.input_bytes, inner.len() as u64);
+    match &bound.artifact {
+        ApprovedArtifact::App(rel) => {
+            assert_eq!(rel.target(), ReleaseTarget::Vault);
+            assert_eq!(rel.repository(), VAULT_REPOSITORY);
+            assert_eq!(rel.release_version(), "0.37.0");
+            assert_eq!(rel.source_commit(), COMMIT_1);
+            assert_eq!(rel.helpers(), VAULT_HELPERS);
+        }
+        other => panic!("expected App release, got {other:?}"),
+    }
+
+    for (label, broken_inner) in [
+        (
+            "pre-existing embedded.provisionprofile",
+            build_inner(
+                "0.37.0",
+                COMMIT_1,
+                "9SVJ4SYB9B.com.nckrtl.vault.shared",
+                Some((
+                    "Vault.app/Contents/embedded.provisionprofile",
+                    b"pre-existing",
+                )),
+                None,
+                None,
+            ),
+        ),
+        (
+            "symlink anywhere in Vault.app",
+            build_inner(
+                "0.37.0",
+                COMMIT_1,
+                "9SVJ4SYB9B.com.nckrtl.vault.shared",
+                None,
+                Some(("Vault.app/Contents/Resources/link", "Vault.icns")),
+                None,
+            ),
+        ),
+        (
+            "unexpected .js outside Safari 5",
+            build_inner(
+                "0.37.0",
+                COMMIT_1,
+                "9SVJ4SYB9B.com.nckrtl.vault.shared",
+                Some(("Vault.app/Contents/Resources/evil.js", b"alert(1);")),
+                None,
+                None,
+            ),
+        ),
+        (
+            "wrong VaultKeychainGroup",
+            build_inner(
+                "0.37.0",
+                COMMIT_1,
+                "9SVJ4SYB9B.com.nckrtl.vault.wrong",
+                None,
+                None,
+                None,
+            ),
+        ),
+        (
+            "LaunchAgent with disallowed WatchPaths",
+            build_inner(
+                "0.37.0",
+                COMMIT_1,
+                "9SVJ4SYB9B.com.nckrtl.vault.shared",
+                None,
+                None,
+                Some(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>group.com.nckrtl.vault.connected-apps</string>
+  <key>BundleProgram</key><string>Contents/MacOS/Vault</string>
+  <key>ProgramArguments</key><array><string>Vault</string><string>--connected-apps-agent</string></array>
+  <key>MachServices</key><dict><key>group.com.nckrtl.vault.connected-apps</key><true/></dict>
+  <key>WatchPaths</key><array><string>/tmp</string></array>
+</dict></plist>"#,
+                ),
+            ),
+        ),
+    ] {
+        let broken_sha = HEXLOWER.encode(&Sha256::digest(&broken_inner));
+        let broken_outer = build_outer(
+            zip_name,
+            &broken_inner,
+            &format!("{broken_sha}  {zip_name}\n"),
+        );
+        assert!(
+            extract_and_bind_artifact_zip(&candidate, broken_outer.path(), None).is_err(),
             "{label} must fail closed"
         );
     }

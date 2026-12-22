@@ -68,11 +68,17 @@ use chrono::{DateTime, Utc};
 use flate2::bufread::GzDecoder;
 use orbit_proto::ActionError;
 use orbit_proto::macos_signing::{
-    ALLOW_JIT_ENTITLEMENT, AUDIO_INPUT_ENTITLEMENT, AppSignOrder, AppSignReceipt, ApprovedBundle,
-    ApprovedHelper, BinarySignOrder, BinarySignReceipt, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
+    AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper, BinarySignOrder,
+    BinarySignReceipt, EntitlementEntry, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
     MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_EXTRACTED_BYTES, OutputObjectRef,
-    RemoteControlLaunchAgent, SIGNING_HOST, Sha256Hex, SignOrder, SignedCefRuntimeBinding,
-    TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, error_code,
+    ProvisioningProfileSpec, RemoteControlLaunchAgent, SIGNING_HOST, Sha256Hex, SignOrder,
+    SignedCefRuntimeBinding, TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, VAULT_ALLOWED_INFO_PLIST_KEYS,
+    VAULT_APP_GROUP, VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH, VAULT_LAUNCH_AGENT_MAX_BYTES,
+    VAULT_MAC_AUTOFILL_BUNDLE_PATH, VAULT_PROVISIONING_PROFILE_DIR_REL,
+    VAULT_SAFARI_ALLOWED_JS_FILES, VAULT_SAFARI_MAC_BUNDLE_PATH, VAULT_SHARED_KEYCHAIN_GROUP,
+    error_code, render_entitlements_xml_plist, validate_vault_appex_info_plist,
+    validate_vault_launch_agent_plist, validate_vault_provisioning_profile_plist,
+    verify_entitlements_xml_plist,
 };
 use orbit_proto::object;
 use serde_json::Value;
@@ -121,7 +127,14 @@ const MAX_BINARY_TAR_STREAM_BYTES: u64 = MAX_BINARY_EXTRACTED_BYTES + 128 * 1024
 const MAX_DIAGNOSTIC_BYTES: usize = 256;
 /// Maximum byte length allowed for an Operator helper relative symlink target (`../Resources/<name>`).
 const MAX_OPERATOR_SYMLINK_TARGET_BYTES: u64 = 256;
+/// Maximum byte length allowed for one pre-staged macOS `.provisionprofile` file (1 MiB).
+const MAX_PROVISIONING_PROFILE_BYTES: u64 = 1024 * 1024;
 const TOOL_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Mach-O `filetype` constant for executables (`MH_EXECUTE`).
+const MACHO_FILETYPE_EXECUTE: u32 = 2;
+/// Mach-O `filetype` constant for dynamic libraries (`MH_DYLIB`).
+const MACHO_FILETYPE_DYLIB: u32 = 6;
 
 /// World-traversable parent for private `0700` per-order workspaces owned by `primary_user`.
 /// Root's `/var/folders/.../T` on macOS is `0700 root:wheel` and unreachable after dropping uid.
@@ -1850,6 +1863,16 @@ fn inspect_and_baseline_zip(
                 "unsigned input must not contain _CodeSignature",
             ));
         }
+        if !expect_signed
+            && normalized
+                .to_ascii_lowercase()
+                .ends_with(".provisionprofile")
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "unsigned input must not contain embedded.provisionprofile",
+            ));
+        }
         if entry_type == ZipEntryType::File && normalized == code_resources_path {
             has_code_resources = true;
         }
@@ -2048,12 +2071,13 @@ fn inspect_and_baseline_zip(
                     ),
                     None => None,
                 };
-                let (actual_size, sha256, is_macho, is_arm64_macho) = hash_and_inspect_reader(
-                    &mut consistent,
-                    &mut total_uncompressed,
-                    capture_file.as_mut(),
-                    err_code,
-                )?;
+                let (actual_size, sha256, is_macho, is_arm64_macho, macho_filetype) =
+                    hash_and_inspect_reader(
+                        &mut consistent,
+                        &mut total_uncompressed,
+                        capture_file.as_mut(),
+                        err_code,
+                    )?;
                 if actual_size != uncompressed_size {
                     return Err(ActionError::coded(
                         err_code,
@@ -2073,6 +2097,7 @@ fn inspect_and_baseline_zip(
                             sha256,
                             is_macho,
                             is_arm64_macho,
+                            macho_filetype,
                         },
                         mode: perm,
                     },
@@ -2163,6 +2188,7 @@ enum EntryKind {
         sha256: String,
         is_macho: bool,
         is_arm64_macho: bool,
+        macho_filetype: Option<u32>,
     },
     Symlink {
         target: String,
@@ -2364,12 +2390,13 @@ fn walk_bundle_dir_fd(
                     })?;
                 let mode = stat_mode_bits(&file_st);
                 check_unix_mode(&rel, mode, false)?;
-                let (size, sha256, is_macho, is_arm64_macho) = hash_and_inspect_reader(
-                    &mut file,
-                    total_bytes,
-                    None,
-                    error_code::ARCHIVE_INVALID,
-                )?;
+                let (size, sha256, is_macho, is_arm64_macho, macho_filetype) =
+                    hash_and_inspect_reader(
+                        &mut file,
+                        total_bytes,
+                        None,
+                        error_code::ARCHIVE_INVALID,
+                    )?;
                 inventory.insert(
                     rel,
                     TreeEntry {
@@ -2378,6 +2405,7 @@ fn walk_bundle_dir_fd(
                             sha256,
                             is_macho,
                             is_arm64_macho,
+                            macho_filetype,
                         },
                         mode,
                     },
@@ -2424,10 +2452,10 @@ fn hash_and_inspect_reader<R: io::Read>(
     total_bytes: &mut u64,
     mut capture: Option<&mut File>,
     err_code: &'static str,
-) -> Result<(u64, String, bool, bool), ActionError> {
+) -> Result<(u64, String, bool, bool, Option<u32>), ActionError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
-    let mut header = [0u8; 8];
+    let mut header = [0u8; 32];
     let mut header_len = 0usize;
     let mut file_bytes = 0u64;
     loop {
@@ -2463,11 +2491,18 @@ fn hash_and_inspect_reader<R: io::Read>(
         }
     }
     let head = &header[..header_len];
+    let arm64 = is_arm64_macho(head);
+    let macho_filetype = if arm64 && head.len() >= 32 && u32_le(head, 8) == Some(0) {
+        u32_le(head, 12)
+    } else {
+        None
+    };
     Ok((
         file_bytes,
         hex_digest(&hasher.finalize()),
         is_macho_header(head),
-        is_arm64_macho(head),
+        arm64,
+        macho_filetype,
     ))
 }
 
@@ -3001,6 +3036,7 @@ const fn primary_bundle_display_name(bundle: ApprovedBundle) -> Option<&'static 
         ApprovedBundle::RemoteControl => Some("Orbit Remote Control"),
         ApprovedBundle::Annotator => Some("Annotator"),
         ApprovedBundle::Operator => Some("Operator"),
+        ApprovedBundle::Vault => Some("Vault"),
         ApprovedBundle::Station | ApprovedBundle::OrbitAgent | ApprovedBundle::Orbit => None,
     }
 }
@@ -3107,6 +3143,10 @@ fn validate_bundle_policy(
         check_plist("CFBundleName", display_name)?;
         check_plist("CFBundleDisplayName", display_name)?;
     }
+    if bundle == ApprovedBundle::Vault {
+        check_plist("VaultAppGroup", VAULT_APP_GROUP)?;
+        check_plist("VaultKeychainGroup", VAULT_SHARED_KEYCHAIN_GROUP)?;
+    }
     match plist.strings.get("CFBundleIconFile").map(String::as_str) {
         None if bundle == ApprovedBundle::RemoteControl => {}
         Some(actual) if bundle.matches_icon_plist_value(actual) => {}
@@ -3145,6 +3185,7 @@ fn validate_bundle_policy(
                     && (lower.starts_with("orbit")
                         || lower.starts_with("annotator")
                         || lower.starts_with("operator")
+                        || lower.starts_with("vault")
                         || lower.contains("cef")
                         || lower.contains("chromium")
                         || lower.contains("bootstrap"))
@@ -3211,6 +3252,8 @@ fn validate_bundle_policy(
                             key.as_str(),
                             "OperatorBuildDate" | "OperatorDesignKitCommit"
                         ))
+                    || (bundle == ApprovedBundle::Vault
+                        && VAULT_ALLOWED_INFO_PLIST_KEYS.contains(&key.as_str()))
                 {
                     continue;
                 }
@@ -3218,6 +3261,7 @@ fn validate_bundle_policy(
                 if lower.starts_with("orbit")
                     || lower.starts_with("annotator")
                     || lower.starts_with("operator")
+                    || lower.starts_with("vault")
                     || lower.contains("cef")
                     || lower.contains("chromium")
                     || lower.contains("bootstrap")
@@ -3236,13 +3280,22 @@ fn validate_bundle_policy(
 
     let mut allowed_executables: BTreeSet<&str> = BTreeSet::new();
     allowed_executables.insert(bundle.main_executable_path());
+    let mut allowed_dylibs: BTreeSet<&str> = BTreeSet::new();
     let mut allowed_nested_bundles: BTreeSet<&str> = BTreeSet::new();
     for helper in helpers {
         allowed_executables.insert(helper.relative_path());
+        if helper.is_dylib() {
+            allowed_dylibs.insert(helper.relative_path());
+        }
         if let Some(nested) = helper.nested_bundle_path() {
             allowed_nested_bundles.insert(nested);
         }
     }
+    let allowed_profile_paths: BTreeSet<&str> = bundle
+        .provisioning_profiles()
+        .iter()
+        .map(|spec| spec.bundle_rel_path)
+        .collect();
 
     for (rel, entry) in inventory {
         if !allow_code_signature && rel.split('/').any(|seg| seg == "_CodeSignature") {
@@ -3252,10 +3305,86 @@ fn validate_bundle_policy(
             ));
         }
 
+        // LaunchAgents directory/plists are permitted ONLY for Vault at its single exact path.
+        if (rel == "Contents/Library/LaunchAgents"
+            || rel.starts_with("Contents/Library/LaunchAgents/"))
+            && (bundle != ApprovedBundle::Vault
+                || (rel != "Contents/Library/LaunchAgents"
+                    && rel != VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH))
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "{}: LaunchAgents entry is outside approved bundle policy",
+                    bounded_label(rel, 96)
+                ),
+            ));
+        }
+
+        // Vault strict subdirectory containment for Frameworks/, Helpers/, and PlugIns/.
+        if bundle == ApprovedBundle::Vault {
+            if let Some(rest) = rel.strip_prefix("Contents/Frameworks/")
+                && !rest.is_empty()
+                && rel != ApprovedHelper::VaultSshBridge.relative_path()
+            {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "{}: unexpected entry under Contents/Frameworks/",
+                        bounded_label(rel, 96)
+                    ),
+                ));
+            }
+            if let Some(rest) = rel.strip_prefix("Contents/Helpers/")
+                && !rest.is_empty()
+                && rel != ApprovedHelper::VaultChromeBridge.relative_path()
+            {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "{}: unexpected entry under Contents/Helpers/",
+                        bounded_label(rel, 96)
+                    ),
+                ));
+            }
+            if let Some(rest) = rel.strip_prefix("Contents/PlugIns/")
+                && !rest.is_empty()
+            {
+                let in_approved_appex =
+                    [VAULT_MAC_AUTOFILL_BUNDLE_PATH, VAULT_SAFARI_MAC_BUNDLE_PATH]
+                        .iter()
+                        .any(|appex| {
+                            rel == *appex
+                                || rel
+                                    .strip_prefix(appex)
+                                    .is_some_and(|after| after.starts_with('/'))
+                        });
+                if !in_approved_appex {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!(
+                            "{}: unexpected entry under Contents/PlugIns/",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
+            }
+            // No _CodeSignature inside resource *.bundle directories even when signed.
+            if rel.contains(".bundle/") && rel.split('/').any(|seg| seg == "_CodeSignature") {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "{}: resource .bundle must not contain _CodeSignature",
+                        bounded_label(rel, 96)
+                    ),
+                ));
+            }
+        }
+
         match &entry.kind {
             EntryKind::Dir => {
                 if !allowed_nested_bundles.contains(rel.as_str())
-                    && is_disallowed_nested_bundle_dir(rel, &allowed_nested_bundles)
+                    && is_disallowed_nested_bundle_dir(Some(bundle), rel, &allowed_nested_bundles)
                 {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
@@ -3339,16 +3468,52 @@ fn validate_bundle_policy(
             EntryKind::File {
                 is_macho,
                 is_arm64_macho: is_arm64,
+                macho_filetype,
                 ..
             } => {
                 let is_exec_mode = (entry.mode & 0o111) != 0;
                 let lower = rel.to_ascii_lowercase();
                 let is_shared_lib = lower.ends_with(".dylib") || lower.ends_with(".so");
+                if lower.ends_with(".provisionprofile")
+                    && (!allow_code_signature || !allowed_profile_paths.contains(rel.as_str()))
+                {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!(
+                            "{}: provisioning profile is outside approved bundle policy",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
+                if lower.ends_with(".js") && !is_allowed_js_path(bundle, rel) {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!(
+                            "{}: JavaScript file is outside approved bundle policy",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
                 if allowed_executables.contains(rel.as_str()) {
                     if !*is_arm64 {
                         return Err(ActionError::coded(
                             error_code::POLICY_VIOLATION,
                             format!("{rel}: approved executable is not a thin arm64 Mach-O binary"),
+                        ));
+                    }
+                    if allowed_dylibs.contains(rel.as_str()) {
+                        if *macho_filetype != Some(MACHO_FILETYPE_DYLIB) {
+                            return Err(ActionError::coded(
+                                error_code::POLICY_VIOLATION,
+                                format!("{rel}: approved dynamic library is not an arm64 MH_DYLIB"),
+                            ));
+                        }
+                    } else if bundle == ApprovedBundle::Vault
+                        && *macho_filetype != Some(MACHO_FILETYPE_EXECUTE)
+                    {
+                        return Err(ActionError::coded(
+                            error_code::POLICY_VIOLATION,
+                            format!("{rel}: approved executable is not an arm64 MH_EXECUTE"),
                         ));
                     }
                     if (entry.mode & 0o777) != 0o755 {
@@ -3369,6 +3534,23 @@ fn validate_bundle_policy(
                         ),
                     ));
                 }
+            }
+        }
+    }
+
+    if bundle == ApprovedBundle::Vault {
+        match inventory.get(VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH) {
+            Some(TreeEntry {
+                kind: EntryKind::File { size, .. },
+                ..
+            }) if *size > 0 => {}
+            _ => {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "{VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH}: required Vault LaunchAgent plist is missing or empty"
+                    ),
+                ));
             }
         }
     }
@@ -3447,12 +3629,35 @@ fn validate_bundle_policy(
     Ok(())
 }
 
+fn is_allowed_js_path(bundle: ApprovedBundle, rel: &str) -> bool {
+    match bundle {
+        ApprovedBundle::Vault => {
+            let safari_res_prefix = format!("{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/Resources/");
+            rel.strip_prefix(&safari_res_prefix)
+                .is_some_and(|name| VAULT_SAFARI_ALLOWED_JS_FILES.contains(&name))
+        }
+        // Station ships its Node.js `sdk-host` runtime under `Contents/Resources/sdk-host/`.
+        ApprovedBundle::Station => rel.starts_with("Contents/Resources/sdk-host/"),
+        ApprovedBundle::RemoteControl
+        | ApprovedBundle::ConnGpui
+        | ApprovedBundle::OrbitAgent
+        | ApprovedBundle::Orbit
+        | ApprovedBundle::Annotator
+        | ApprovedBundle::Operator => false,
+    }
+}
+
 /// Rejects nested code bundle directories (`.app`, `.xpc`, `.framework`, `.appex`, `.plugin`,
 /// `.kext`, `.qlgenerator`, `.mdimporter`). Pure SwiftPM resource `*.bundle` directories inside
 /// outer `Contents/Resources/` or `<approved_nested_helper_bundle>/Contents/Resources/` are
 /// permitted only when they contain no Mach-O or executable files (enforced on every file member
-/// above).
-fn is_disallowed_nested_bundle_dir(rel: &str, allowed_nested_bundles: &BTreeSet<&str>) -> bool {
+/// above). For [`ApprovedBundle::Vault`], only `DesignKit_DesignKit.bundle` is permitted in those
+/// exact resource directories.
+pub(crate) fn is_disallowed_nested_bundle_dir(
+    bundle: Option<ApprovedBundle>,
+    rel: &str,
+    allowed_nested_bundles: &BTreeSet<&str>,
+) -> bool {
     let last = rel.rsplit('/').next().unwrap_or(rel);
     let lower = last.to_ascii_lowercase();
     const FORBIDDEN_SUFFIXES: &[&str] = &[
@@ -3480,21 +3685,34 @@ fn is_disallowed_nested_bundle_dir(rel: &str, allowed_nested_bundles: &BTreeSet<
         if !in_outer_resources && !in_helper_resources {
             return true;
         }
+        if bundle == Some(ApprovedBundle::Vault) && last != "DesignKit_DesignKit.bundle" {
+            return true;
+        }
     }
     false
+}
+
+/// Validated pre-staged provisioning profile sealed into `in/` before embedding into `Vault.app`.
+struct StagedProvisioningProfile {
+    spec: &'static ProvisioningProfileSpec,
+    in_file_name: String,
+    size: u64,
+    sha256: String,
 }
 
 /// Verifies the re-extracted signed bundle against the pre-sign baseline:
 /// - Every baseline entry remains present with identical type and Unix mode.
 /// - Every non-executable file is byte-for-byte unchanged (identical SHA-256).
-/// - Only allowed executables (main executable + approved helpers) may have changed bytes.
-/// - Every newly added entry sits strictly under `Contents/_CodeSignature`, and
-///   `Contents/_CodeSignature/CodeResources` is present.
+/// - Only allowed executables/dylibs (main executable + approved helpers) may have changed bytes.
+/// - Every newly added entry sits strictly under `Contents/_CodeSignature` (or is one of the exact
+///   validated `embedded_profiles` for `Vault`), and `Contents/_CodeSignature/CodeResources` is
+///   present.
 fn verify_signed_tree_diff(
     baseline: &BTreeMap<String, TreeEntry>,
     signed: &BTreeMap<String, TreeEntry>,
     bundle: ApprovedBundle,
     helpers: &[ApprovedHelper],
+    embedded_profiles: &[StagedProvisioningProfile],
 ) -> Result<(), ActionError> {
     let mut allowed_executables: BTreeSet<&str> = BTreeSet::new();
     allowed_executables.insert(bundle.main_executable_path());
@@ -3574,9 +3792,16 @@ fn verify_signed_tree_diff(
             allowed_sig_dirs.push(format!("{nested}/Contents/_CodeSignature"));
         }
     }
+    let expected_profiles: BTreeMap<&str, &StagedProvisioningProfile> = embedded_profiles
+        .iter()
+        .map(|p| (p.spec.bundle_rel_path, p))
+        .collect();
 
     for rel in signed.keys() {
         if baseline.contains_key(rel) {
+            continue;
+        }
+        if expected_profiles.contains_key(rel.as_str()) {
             continue;
         }
         let under_sig_dir = allowed_sig_dirs.iter().any(|dir| {
@@ -3590,6 +3815,23 @@ fn verify_signed_tree_diff(
                 error_code::VERIFY_FAILED,
                 format!("{rel}: unexpected file added outside Contents/_CodeSignature"),
             ));
+        }
+    }
+
+    for (rel, staged) in &expected_profiles {
+        match signed.get(*rel) {
+            Some(TreeEntry {
+                kind: EntryKind::File { size, sha256, .. },
+                mode,
+            }) if *size == staged.size && sha256 == &staged.sha256 && (*mode & 0o777) == 0o644 => {}
+            _ => {
+                return Err(ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!(
+                        "{rel}: embedded provisioning profile missing or mismatched in signed bundle"
+                    ),
+                ));
+            }
         }
     }
 
@@ -3628,7 +3870,10 @@ struct RetainedLayout {
     padding_start: usize,
 }
 
-fn retained_layout(pair: ExecutablePair<'_>) -> Option<RetainedLayout> {
+fn retained_layout_with_filetype(
+    pair: ExecutablePair<'_>,
+    expected_filetype: u32,
+) -> Option<RetainedLayout> {
     const PAGE: usize = 16_384;
     const PAGE_U64: u64 = 16_384;
     const TEXT_NAME: [u8; 16] = *b"__TEXT\0\0\0\0\0\0\0\0\0\0";
@@ -3639,8 +3884,7 @@ fn retained_layout(pair: ExecutablePair<'_>) -> Option<RetainedLayout> {
     if file.len() < 32
         || !is_arm64_macho(file)
         || u32_le(file, 8) != Some(0) // CPU_SUBTYPE_ARM64_ALL
-        || u32_le(file, 12) != Some(2)
-    // MH_EXECUTE
+        || u32_le(file, 12) != Some(expected_filetype)
     {
         return None;
     }
@@ -3788,7 +4032,16 @@ fn retained_layout(pair: ExecutablePair<'_>) -> Option<RetainedLayout> {
 /// Compares unsigned and signed executables after `codesign --remove-signature`, always proving
 /// that both stripped outputs derive byte-for-byte from their immutable originals (preserving
 /// Station's exact byte-level checks in `conn/apps/server/tools/release/release-lib.mjs:486`).
+#[cfg(test)]
 fn same_executable(unsigned: ExecutablePair<'_>, signed: ExecutablePair<'_>) -> bool {
+    same_executable_with_filetype(unsigned, signed, MACHO_FILETYPE_EXECUTE)
+}
+
+fn same_executable_with_filetype(
+    unsigned: ExecutablePair<'_>,
+    signed: ExecutablePair<'_>,
+    expected_filetype: u32,
+) -> bool {
     let a = unsigned.stripped;
     let b = signed.stripped;
     if a.len() != b.len() || a.len() < 32 || !is_arm64_macho(a) {
@@ -3796,13 +4049,13 @@ fn same_executable(unsigned: ExecutablePair<'_>, signed: ExecutablePair<'_>) -> 
     }
     // Always prove `signed.stripped` was produced from the immutable `signed.original` by removing
     // only `LC_CODE_SIGNATURE`, preventing a substituted `compare/` file from forging `a == b`.
-    let Some(candidate) = retained_layout(signed) else {
+    let Some(candidate) = retained_layout_with_filetype(signed, expected_filetype) else {
         return false;
     };
     let linker = if unsigned.original == unsigned.stripped {
         None
     } else {
-        let Some(layout) = retained_layout(unsigned) else {
+        let Some(layout) = retained_layout_with_filetype(unsigned, expected_filetype) else {
             return false;
         };
         Some(layout)
@@ -3854,9 +4107,9 @@ fn verify_signed_executables(
     scratch: &SigningScratch,
     baseline: &BTreeMap<String, TreeEntry>,
     verified: &BTreeMap<String, TreeEntry>,
-    executables: &[String],
+    executables: &[(String, u32)],
 ) -> Result<(), ActionError> {
-    for (idx, rel) in executables.iter().enumerate() {
+    for (idx, (rel, expected_filetype)) in executables.iter().enumerate() {
         let Some(TreeEntry {
             kind:
                 EntryKind::File {
@@ -3979,7 +4232,7 @@ fn verify_signed_executables(
                 )
             })?;
 
-        if !same_executable(
+        if !same_executable_with_filetype(
             ExecutablePair {
                 original: &unsigned_orig,
                 stripped: &unsigned_stripped,
@@ -3988,6 +4241,7 @@ fn verify_signed_executables(
                 original: &signed_orig,
                 stripped: &signed_stripped,
             },
+            *expected_filetype,
         ) {
             return Err(ActionError::coded(
                 error_code::VERIFY_FAILED,
@@ -4445,261 +4699,39 @@ fn verify_designated_requirement(output: &str, expected: &str) -> Result<(), Act
     Ok(())
 }
 
-fn is_closed_policy_entitlement(key: &str) -> bool {
-    matches!(key, ALLOW_JIT_ENTITLEMENT | AUDIO_INPUT_ENTITLEMENT)
-}
-
-fn validate_closed_entitlement_set(
-    entitlements: &[&str],
-) -> Result<BTreeSet<&'static str>, ActionError> {
-    let mut unique: BTreeSet<&'static str> = BTreeSet::new();
-    for &key in entitlements {
-        let canonical = match key {
-            ALLOW_JIT_ENTITLEMENT => ALLOW_JIT_ENTITLEMENT,
-            AUDIO_INPUT_ENTITLEMENT => AUDIO_INPUT_ENTITLEMENT,
-            _ => {
-                return Err(ActionError::coded(
-                    error_code::POLICY_VIOLATION,
-                    "requested entitlement set is outside closed signing policy",
-                ));
-            }
-        };
-        if !unique.insert(canonical) {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "duplicate entitlement key in signing policy",
-            ));
-        }
-    }
-    debug_assert!(unique.iter().all(|k| is_closed_policy_entitlement(k)));
-    Ok(unique)
-}
-
 /// Builds the closed-policy entitlements XML plist for a signing target.
 ///
-/// Only the closed set `{ALLOW_JIT_ENTITLEMENT, AUDIO_INPUT_ENTITLEMENT}` is permitted (still
-/// zero arbitrary entitlements, hardened runtime + macOS Library Validation intact). An empty
-/// slice returns `Ok(None)` so `--entitlements` is omitted, and any key outside the closed set is
-/// rejected fail-closed.
-fn build_entitlements_plist(allowed_entitlements: &[&str]) -> Result<Option<Vec<u8>>, ActionError> {
-    if allowed_entitlements.is_empty() {
-        return Ok(None);
-    }
-    let keys = validate_closed_entitlement_set(allowed_entitlements)?;
-    let mut xml = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-"#,
-    );
-    for key in keys {
-        xml.push_str(&format!("    <key>{key}</key>\n    <true/>\n"));
-    }
-    xml.push_str("</dict>\n</plist>\n");
-    Ok(Some(xml.into_bytes()))
+/// Only the static declarative [`EntitlementEntry`] profiles defined in `orbit-proto` are
+/// permitted (never caller-supplied; hardened runtime + macOS Library Validation intact). An empty
+/// slice returns `Ok(None)` so `--entitlements` is omitted.
+fn build_entitlements_plist(
+    allowed_entitlements: &[EntitlementEntry],
+) -> Result<Option<Vec<u8>>, ActionError> {
+    render_entitlements_xml_plist(allowed_entitlements)
+        .map_err(|err| ActionError::coded(error_code::POLICY_VIOLATION, err))
 }
 
-/// Verifies `codesign -d --entitlements - --xml` stdout matches the exact closed entitlement set
-/// for the signed target (either zero entitlements, or an exact subset of
-/// `{ALLOW_JIT_ENTITLEMENT, AUDIO_INPUT_ENTITLEMENT}` with all values `<true/>`). Library
-/// validation is never disabled.
+/// Verifies `codesign -d --entitlements - --xml` stdout matches the exact closed entitlement
+/// profile for the signed target (either zero entitlements, or exact key + typed value equality
+/// against `expected_entitlements`). Library validation is never disabled.
 fn verify_expected_entitlements(
     stdout: &str,
-    expected_entitlements: &[&str],
+    expected_entitlements: &[EntitlementEntry],
 ) -> Result<(), ActionError> {
     if expected_entitlements.is_empty() {
         return verify_no_entitlements(stdout);
     }
-    let expected = validate_closed_entitlement_set(expected_entitlements)?;
-    verify_exact_boolean_entitlements(stdout, &expected)
+    verify_entitlements_xml_plist(stdout, expected_entitlements)
+        .map_err(|err| ActionError::coded(error_code::POLICY_VIOLATION, err))
 }
 
 #[cfg(test)]
 fn verify_allow_jit_only_entitlements(stdout: &str) -> Result<(), ActionError> {
-    let expected = BTreeSet::from([ALLOW_JIT_ENTITLEMENT]);
-    verify_exact_boolean_entitlements(stdout, &expected)
-}
-
-/// Verifies `codesign -d --entitlements - --xml` stdout grants ONLY the exact closed boolean
-/// entitlements in `expected` (`<true/>`) and zero other entitlements.
-fn verify_exact_boolean_entitlements(
-    stdout: &str,
-    expected: &BTreeSet<&'static str>,
-) -> Result<(), ActionError> {
-    let text = stdout.trim_start_matches('\u{feff}').trim();
-    if text.is_empty() {
-        return Err(ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            "signed binary is missing required closed-policy entitlement",
-        ));
-    }
-    let Some(plist_pos) = text.find("<plist") else {
-        return Err(ActionError::coded(
-            error_code::VERIFY_FAILED,
-            "entitlements output is not an XML property list",
-        ));
-    };
-    let after_open = &text[plist_pos..];
-    let Some(tag_end) = after_open.find('>') else {
-        return Err(ActionError::coded(
-            error_code::VERIFY_FAILED,
-            "malformed entitlements property list",
-        ));
-    };
-    let Some(close_pos) = after_open.rfind("</plist>") else {
-        return Err(ActionError::coded(
-            error_code::VERIFY_FAILED,
-            "unclosed entitlements property list",
-        ));
-    };
-    let s = after_open[tag_end + 1..close_pos].trim();
-
-    let mut cursor = 0usize;
-    let mut depth = 0usize;
-    let mut seen_root_dict = false;
-    let mut pending_key: Option<String> = None;
-    let mut entries: BTreeMap<String, bool> = BTreeMap::new();
-
-    while cursor < s.len() {
-        let rest = &s[cursor..];
-        let trimmed = rest.trim_start();
-        cursor += rest.len() - trimmed.len();
-        if cursor >= s.len() {
-            break;
-        }
-        if s[cursor..].starts_with("<!--") {
-            let Some(end) = s[cursor..].find("-->") else {
-                return Err(ActionError::coded(
-                    error_code::VERIFY_FAILED,
-                    "unterminated XML comment in entitlements property list",
-                ));
-            };
-            cursor += end + 3;
-            continue;
-        }
-        if !s[cursor..].starts_with('<') {
-            return Err(ActionError::coded(
-                error_code::VERIFY_FAILED,
-                "unexpected character data in entitlements property list",
-            ));
-        }
-        let Some(tag_end_rel) = s[cursor..].find('>') else {
-            return Err(ActionError::coded(
-                error_code::VERIFY_FAILED,
-                "unterminated XML tag in entitlements property list",
-            ));
-        };
-        let tag = s[cursor + 1..cursor + tag_end_rel].trim();
-        cursor += tag_end_rel + 1;
-
-        match tag {
-            "dict" => {
-                if depth == 0 {
-                    if seen_root_dict {
-                        return Err(ActionError::coded(
-                            error_code::VERIFY_FAILED,
-                            "entitlements property list has multiple root dicts",
-                        ));
-                    }
-                    seen_root_dict = true;
-                } else {
-                    return Err(ActionError::coded(
-                        error_code::POLICY_VIOLATION,
-                        "entitlements property list contains disallowed nested dict",
-                    ));
-                }
-                depth += 1;
-            }
-            "/dict" => {
-                if depth == 0 || pending_key.is_some() {
-                    return Err(ActionError::coded(
-                        error_code::VERIFY_FAILED,
-                        "malformed entitlements dict structure",
-                    ));
-                }
-                depth -= 1;
-            }
-            "dict/" => {
-                if depth == 0 {
-                    seen_root_dict = true;
-                } else {
-                    return Err(ActionError::coded(
-                        error_code::POLICY_VIOLATION,
-                        "entitlements property list contains disallowed nested dict",
-                    ));
-                }
-            }
-            "key" => {
-                if depth != 1 || pending_key.is_some() {
-                    return Err(ActionError::coded(
-                        error_code::VERIFY_FAILED,
-                        "unexpected <key> in entitlements property list",
-                    ));
-                }
-                let (content, next) = read_xml_text_until(s, cursor, "</key>")
-                    .map_err(|err| err.with_code(error_code::VERIFY_FAILED))?;
-                cursor = next;
-                let key = unescape_xml(content)
-                    .map_err(|err| err.with_code(error_code::VERIFY_FAILED))?;
-                if entries.contains_key(&key) {
-                    return Err(ActionError::coded(
-                        error_code::POLICY_VIOLATION,
-                        "entitlements property list contains duplicate key",
-                    ));
-                }
-                pending_key = Some(key);
-            }
-            "true/" => {
-                let Some(key) = pending_key.take() else {
-                    return Err(ActionError::coded(
-                        error_code::VERIFY_FAILED,
-                        "unexpected <true/> without key in entitlements property list",
-                    ));
-                };
-                entries.insert(key, true);
-            }
-            "false/" => {
-                let Some(key) = pending_key.take() else {
-                    return Err(ActionError::coded(
-                        error_code::VERIFY_FAILED,
-                        "unexpected <false/> without key in entitlements property list",
-                    ));
-                };
-                entries.insert(key, false);
-            }
-            "string" | "integer" | "real" | "data" | "date" | "array" | "string/" | "array/" => {
-                return Err(ActionError::coded(
-                    error_code::POLICY_VIOLATION,
-                    "signed binary carries non-boolean entitlement outside policy",
-                ));
-            }
-            _ => {
-                return Err(ActionError::coded(
-                    error_code::VERIFY_FAILED,
-                    "unexpected XML tag in entitlements property list",
-                ));
-            }
-        }
-    }
-
-    if !seen_root_dict || depth != 0 || pending_key.is_some() {
-        return Err(ActionError::coded(
-            error_code::VERIFY_FAILED,
-            "entitlements property list has unbalanced structure",
-        ));
-    }
-
-    if entries.len() == expected.len()
-        && expected.iter().all(|key| entries.get(*key) == Some(&true))
-    {
-        Ok(())
-    } else {
-        Err(ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            "signed binary entitlements did not match exact closed signing policy",
-        ))
-    }
+    const ALLOW_JIT_ONLY: &[EntitlementEntry] = &[EntitlementEntry {
+        key: orbit_proto::macos_signing::ALLOW_JIT_ENTITLEMENT,
+        value: orbit_proto::macos_signing::EntitlementValue::Bool(true),
+    }];
+    verify_expected_entitlements(stdout, ALLOW_JIT_ONLY)
 }
 
 /// Verifies `codesign -d --entitlements - --xml` stdout grants zero entitlements.
@@ -4825,7 +4857,7 @@ fn verify_signed_target(
     target: &Path,
     expected_identifier: &str,
     expected_requirement: &str,
-    expected_entitlements: &[&str],
+    expected_entitlements: &[EntitlementEntry],
     deep: bool,
 ) -> Result<(), ActionError> {
     let target_str = target
@@ -5102,6 +5134,11 @@ fn load_and_validate_nested_helper_plists(
             err_code,
             "plutil convert helper Info.plist",
         )?;
+        if helper.is_appex_bundle() {
+            validate_vault_appex_info_plist(*helper, out.stdout.as_bytes(), release_version)
+                .map_err(|err| ActionError::coded(err_code, err))?;
+            continue;
+        }
         let parsed =
             parse_top_level_plist_values(&out.stdout).map_err(|err| err.with_code(err_code))?;
         let exec_name = helper
@@ -5141,6 +5178,176 @@ fn load_and_validate_nested_helper_plists(
                 format!("{launchd_plist}: required nested helper resource is missing or empty"),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Stages and verifies pre-staged `Mac Team Direct` `.provisionprofile` files from
+/// `<primary_user.home>/.config/vault-macos-signing/` for [`ApprovedBundle::Vault`].
+///
+/// Opens every directory and file with `O_NOFOLLOW`, enforces `0700` on `vault-macos-signing` and
+/// `0600` + `nlink == 1` + `primary_user.uid` on every profile file, seals immutable copies into
+/// root-owned `in/`, decodes each CMS container with `/usr/bin/security cms -D -i`, and validates
+/// pinned UUID, application identifier, team identifier, `ProvisionsAllDevices == true`, unexpired
+/// `ExpirationDate`, and entitlement coverage before anything is embedded into `Vault.app`.
+fn stage_and_verify_provisioning_profiles(
+    scratch: &SigningScratch,
+    tools: ToolContext<'_>,
+    bundle: ApprovedBundle,
+) -> Result<Vec<StagedProvisioningProfile>, ActionError> {
+    let specs = bundle.provisioning_profiles();
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expected_uid = scratch.expected_user_uid();
+    let home_fd = open_dir_nofollow(&tools.user.home).map_err(|_| {
+        ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "failed to open primary_user home directory for provisioning profiles",
+        )
+    })?;
+    let mut current_fd = home_fd;
+    for component in VAULT_PROVISIONING_PROFILE_DIR_REL.split('/') {
+        let next_fd =
+            open_child_dir_nofollow(current_fd.as_fd(), component, expected_uid).map_err(|_| {
+                ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "missing or unsafe provisioning profile directory {VAULT_PROVISIONING_PROFILE_DIR_REL}"
+                    ),
+                )
+            })?;
+        current_fd = next_fd;
+    }
+    let dir_st = fstat_fd(current_fd.as_fd()).map_err(|_| {
+        ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "failed to stat provisioning profile directory",
+        )
+    })?;
+    if stat_mode_bits(&dir_st) != 0o700 {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!(
+                "{VAULT_PROVISIONING_PROFILE_DIR_REL} must have mode 0700 (found 0o{:o})",
+                stat_mode_bits(&dir_st)
+            ),
+        ));
+    }
+
+    let now = Utc::now();
+    let mut staged = Vec::with_capacity(specs.len());
+    for (idx, spec) in specs.iter().enumerate() {
+        let (file, file_st) = open_child_file_nofollow(
+            current_fd.as_fd(),
+            spec.staged_filename,
+            expected_uid,
+            true,
+        )
+        .map_err(|_| {
+            ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "{}: missing, symlinked, hardlinked, or wrong-owner provisioning profile",
+                    spec.staged_filename
+                ),
+            )
+        })?;
+        let mode = stat_mode_bits(&file_st);
+        if mode != 0o600 {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "{}: provisioning profile must have mode 0600 (found 0o{mode:o})",
+                    spec.staged_filename
+                ),
+            ));
+        }
+        let bytes =
+            read_bounded_file(file, &file_st, MAX_PROVISIONING_PROFILE_BYTES).map_err(|err| {
+                ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!("{}: {err}", spec.staged_filename),
+                )
+            })?;
+        if bytes.is_empty() {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!("{}: provisioning profile is empty", spec.staged_filename),
+            ));
+        }
+        let size = bytes.len() as u64;
+        let sha256 = hex_digest(&Sha256::digest(&bytes));
+        let in_file_name = format!("vault-profile-{idx}.provisionprofile");
+        let mut dst = scratch
+            .create_in_file(&in_file_name)
+            .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
+        dst.write_all(&bytes).map_err(|_| {
+            ActionError::coded(
+                error_code::SIGN_FAILED,
+                "failed to stage immutable provisioning profile",
+            )
+        })?;
+        scratch
+            .seal_in_file_fd(&dst)
+            .map_err(|err| ActionError::coded(error_code::SIGN_FAILED, err))?;
+
+        let in_path = scratch.in_file_path(&in_file_name);
+        let in_path_str = path_str(&in_path, error_code::POLICY_VIOLATION)?;
+        let decoded = tools.run(
+            SECURITY_PATH,
+            &["cms", "-D", "-i", in_path_str],
+            QUICK_TOOL_TIMEOUT,
+            error_code::POLICY_VIOLATION,
+            &format!("security cms decode {}", spec.staged_filename),
+        )?;
+        validate_vault_provisioning_profile_plist(spec, decoded.stdout.as_bytes(), now)
+            .map_err(|err| ActionError::coded(error_code::POLICY_VIOLATION, err))?;
+
+        staged.push(StagedProvisioningProfile {
+            spec,
+            in_file_name,
+            size,
+            sha256,
+        });
+    }
+
+    Ok(staged)
+}
+
+/// Copies sealed, verified provisioning profiles into `Vault.app` as `primary_user` with mode
+/// `0644` immediately before inside-out code signing.
+fn embed_provisioning_profiles(
+    scratch: &SigningScratch,
+    tools: ToolContext<'_>,
+    app_dir: &Path,
+    staged: &[StagedProvisioningProfile],
+) -> Result<(), ActionError> {
+    for profile in staged {
+        let src = scratch.in_file_path(&profile.in_file_name);
+        let dst = app_dir.join(profile.spec.bundle_rel_path);
+        let src_str = path_str(&src, error_code::SIGN_FAILED)?;
+        let dst_str = path_str(&dst, error_code::SIGN_FAILED)?;
+        tools.run(
+            CP_PATH,
+            &[src_str, dst_str],
+            QUICK_TOOL_TIMEOUT,
+            error_code::SIGN_FAILED,
+            &format!(
+                "embed provisioning profile {}",
+                profile.spec.staged_filename
+            ),
+        )?;
+        tools.run(
+            CHMOD_PATH,
+            &["0644", dst_str],
+            QUICK_TOOL_TIMEOUT,
+            error_code::SIGN_FAILED,
+            &format!(
+                "chmod provisioning profile {}",
+                profile.spec.staged_filename
+            ),
+        )?;
     }
     Ok(())
 }
@@ -5187,9 +5394,24 @@ fn run_app_sign_body(
     let bundle_name = resolve_input_bundle_root(scratch, "input.zip", order.bundle)?;
     let mut sorted_helpers = order.helpers.clone();
     sorted_helpers.sort();
-    let allowed_executables: Vec<String> = std::iter::once(order.bundle.main_executable_path())
-        .chain(sorted_helpers.iter().map(|helper| helper.relative_path()))
-        .map(str::to_owned)
+    let allowed_executables_with_type: Vec<(String, u32)> = std::iter::once((
+        order.bundle.main_executable_path().to_owned(),
+        MACHO_FILETYPE_EXECUTE,
+    ))
+    .chain(sorted_helpers.iter().map(|helper| {
+        (
+            helper.relative_path().to_owned(),
+            if helper.is_dylib() {
+                MACHO_FILETYPE_DYLIB
+            } else {
+                MACHO_FILETYPE_EXECUTE
+            },
+        )
+    }))
+    .collect();
+    let allowed_executables: Vec<String> = allowed_executables_with_type
+        .iter()
+        .map(|(rel, _)| rel.clone())
         .collect();
     let baseline_exe_names: Vec<String> = (0..allowed_executables.len())
         .map(|idx| format!("baseline-exe-{idx}"))
@@ -5237,6 +5459,13 @@ fn run_app_sign_body(
             in_file_name,
         });
     }
+    let vault_launch_agent_in_name = "vault-launch-agent.plist";
+    if order.bundle == ApprovedBundle::Vault {
+        baseline_captures.push(ZipCaptureTarget {
+            bundle_rel: VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH,
+            in_file_name: vault_launch_agent_in_name,
+        });
+    }
     let baseline = inspect_and_baseline_zip(
         scratch,
         "input.zip",
@@ -5255,6 +5484,18 @@ fn run_app_sign_body(
                 "invalid Remote Control LaunchAgent template",
             ));
         }
+    }
+    if order.bundle == ApprovedBundle::Vault {
+        let launch_agent_bytes = scratch
+            .read_in_file(vault_launch_agent_in_name, VAULT_LAUNCH_AGENT_MAX_BYTES)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "Vault connected-apps LaunchAgent plist is missing or oversized",
+                )
+            })?;
+        validate_vault_launch_agent_plist(&launch_agent_bytes)
+            .map_err(|err| ActionError::coded(error_code::POLICY_VIOLATION, err))?;
     }
     if !matches!(
         baseline.get("Contents/Info.plist"),
@@ -5296,6 +5537,7 @@ fn run_app_sign_body(
         &order.release_version,
         error_code::POLICY_VIOLATION,
     )?;
+    let staged_profiles = stage_and_verify_provisioning_profiles(scratch, tools, order.bundle)?;
 
     // 5. Create mutable subdirectories strictly as primary_user and extract immutable input ZIP.
     let work_dir_str = path_str(&scratch.work_dir, error_code::ARCHIVE_INVALID)?;
@@ -5334,9 +5576,11 @@ fn run_app_sign_body(
         "ditto extract input zip",
     )?;
 
-    // 6. Sign permitted nested helpers inside-out first, then sign the outer app bundle.
+    // 6. Embed validated host-staged provisioning profiles (Vault only), then sign permitted
+    // nested helpers inside-out first, then sign the outer app bundle.
     check_not_fenced(controls)?;
     let app_dir = scratch.work_dir.join(bundle_name);
+    embed_provisioning_profiles(scratch, tools, &app_dir, &staged_profiles)?;
     for (idx, &helper) in sorted_helpers.iter().enumerate() {
         let helper_path = app_dir.join(
             helper
@@ -5346,7 +5590,7 @@ fn run_app_sign_body(
         let helper_str = path_str(&helper_path, error_code::SIGN_FAILED)?;
         let req_arg = format!("=designated => {}", helper.designated_requirement());
         let ent_path =
-            if let Some(plist_bytes) = build_entitlements_plist(helper.allowed_entitlements())? {
+            if let Some(plist_bytes) = build_entitlements_plist(helper.entitlement_entries())? {
                 let in_name = format!("entitlements-helper-{idx}.plist");
                 let mut file = scratch
                     .create_in_file(&in_name)
@@ -5391,7 +5635,7 @@ fn run_app_sign_body(
     }
 
     let bundle_ent_path =
-        if let Some(plist_bytes) = build_entitlements_plist(order.bundle.allowed_entitlements())? {
+        if let Some(plist_bytes) = build_entitlements_plist(order.bundle.entitlement_entries())? {
             let in_name = "entitlements-bundle.plist";
             let mut file = scratch
                 .create_in_file(in_name)
@@ -5536,13 +5780,19 @@ fn run_app_sign_body(
         &order.release_version,
         error_code::VERIFY_FAILED,
     )?;
-    verify_signed_tree_diff(&baseline, &verified_tree, order.bundle, &sorted_helpers)?;
+    verify_signed_tree_diff(
+        &baseline,
+        &verified_tree,
+        order.bundle,
+        &sorted_helpers,
+        &staged_profiles,
+    )?;
     verify_signed_executables(
         tools,
         scratch,
         &baseline,
         &verified_tree,
-        &allowed_executables,
+        &allowed_executables_with_type,
     )?;
 
     let sealed_out_zip_str = path_str(&scratch.sealed_out_zip, error_code::VERIFY_FAILED)?;
@@ -5574,7 +5824,7 @@ fn run_app_sign_body(
             &verify_helper,
             helper.identifier(),
             &helper.designated_requirement(),
-            helper.allowed_entitlements(),
+            helper.entitlement_entries(),
             helper.nested_bundle_path().is_some(),
         )?;
     }
@@ -5583,7 +5833,7 @@ fn run_app_sign_body(
         &verify_app,
         order.bundle.bundle_id(),
         &bundle_req,
-        order.bundle.allowed_entitlements(),
+        order.bundle.entitlement_entries(),
         true,
     )?;
 
@@ -5852,6 +6102,9 @@ fn run_binary_sign_body(
                 sha256: baseline_bin.sha256.clone(),
                 is_macho: true,
                 is_arm64_macho: baseline_bin.is_arm64_execute,
+                macho_filetype: baseline_bin
+                    .is_arm64_execute
+                    .then_some(MACHO_FILETYPE_EXECUTE),
             },
             mode: baseline_bin.mode,
         },
@@ -5864,6 +6117,9 @@ fn run_binary_sign_body(
                 sha256: signed_bin.sha256.clone(),
                 is_macho: true,
                 is_arm64_macho: signed_bin.is_arm64_execute,
+                macho_filetype: signed_bin
+                    .is_arm64_execute
+                    .then_some(MACHO_FILETYPE_EXECUTE),
             },
             mode: signed_bin.mode,
         },
@@ -5873,7 +6129,7 @@ fn run_binary_sign_body(
         scratch,
         &baseline_map,
         &signed_map,
-        &[binary_name.to_owned()],
+        &[(binary_name.to_owned(), MACHO_FILETYPE_EXECUTE)],
     )?;
 
     let sealed_out_tar_str = path_str(&sealed_out_tar, error_code::VERIFY_FAILED)?;
@@ -5900,7 +6156,7 @@ fn run_binary_sign_body(
         &verify_bin,
         order.binary.identifier(),
         &binary_req,
-        order.binary.allowed_entitlements(),
+        &[],
         false,
     )?;
 
@@ -6872,6 +7128,14 @@ mod tests {
                     ok(stdout, String::new())
                 }
                 SECURITY_PATH => {
+                    if args.first().map(String::as_str) == Some("cms") {
+                        assert_eq!(args.get(1).map(String::as_str), Some("-D"));
+                        assert_eq!(args.get(2).map(String::as_str), Some("-i"));
+                        let profile_path = Path::new(&args[3]);
+                        let xml =
+                            fs::read_to_string(profile_path).map_err(|e| fail(e.to_string()))?;
+                        return ok(xml, String::new());
+                    }
                     let stdout = self.faults.security_output.clone().unwrap_or_else(|| {
                         "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Example Signer (9SVJ4SYB9B)\"\n     1 valid identities found\n".to_owned()
                     });
@@ -8886,6 +9150,7 @@ mod tests {
                 sha256: sha256_bytes(bytes),
                 is_macho: true,
                 is_arm64_macho: true,
+                macho_filetype: Some(MACHO_FILETYPE_EXECUTE),
             },
             mode: 0o755,
         };
@@ -8897,7 +9162,10 @@ mod tests {
             (main_rel.to_owned(), file_entry(&main_signed)),
             (helper_rel.to_owned(), file_entry(&signed_helper_tampered)),
         ]);
-        let executables = vec![main_rel.to_owned(), helper_rel.to_owned()];
+        let executables = vec![
+            (main_rel.to_owned(), MACHO_FILETYPE_EXECUTE),
+            (helper_rel.to_owned(), MACHO_FILETYPE_EXECUTE),
+        ];
         let helper_err =
             verify_signed_executables(tools, &scratch, &baseline, &verified, &executables)
                 .expect_err("tampered helper must fail verify_signed_executables");
@@ -11840,8 +12108,8 @@ mod tests {
                 .get(target_name)
                 .and_then(|opt| opt.as_deref())
                 .unwrap_or_else(|| panic!("{target_name} must receive audio-input entitlement"));
-            assert!(xml.contains(AUDIO_INPUT_ENTITLEMENT));
-            assert!(!xml.contains(ALLOW_JIT_ENTITLEMENT));
+            assert!(xml.contains(orbit_proto::macos_signing::AUDIO_INPUT_ENTITLEMENT));
+            assert!(!xml.contains(orbit_proto::macos_signing::ALLOW_JIT_ENTITLEMENT));
         }
         assert_eq!(
             entitlements.get("OperatorSTT.app"),
@@ -11937,7 +12205,7 @@ mod tests {
         faults.override_target_entitlements.insert(
             "OperatorSTT.app".to_owned(),
             String::from_utf8(
-                build_entitlements_plist(&[AUDIO_INPUT_ENTITLEMENT])
+                build_entitlements_plist(ApprovedBundle::Operator.entitlement_entries())
                     .unwrap()
                     .unwrap(),
             )
@@ -11963,6 +12231,594 @@ mod tests {
             &order_json(ApprovedBundle::Operator, helpers, &valid_zip),
         )
         .expect_err("missing audio-input entitlement on Operator.app must fail verification");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+    }
+
+    #[test]
+    fn vault_macos_inside_out_signing_profiles_entitlements_and_negative_policy_checks() {
+        use orbit_proto::macos_signing::{VAULT_HELPERS, VAULT_PROVISIONING_PROFILES};
+
+        let build_arm64_dylib = |code_tag: &[u8]| {
+            let mut buf = build_arm64_macho(code_tag, b"linker-sig", 0);
+            buf[12..16].copy_from_slice(&MACHO_FILETYPE_DYLIB.to_le_bytes());
+            buf
+        };
+
+        let profile_xml = |uuid: &str, app_id: &str, expiry: &str, extra_ent: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>UUID</key><string>{uuid}</string>
+  <key>Platform</key><array><string>OSX</string></array>
+  <key>TeamIdentifier</key><array><string>9SVJ4SYB9B</string></array>
+  <key>ProvisionsAllDevices</key><true/>
+  <key>ExpirationDate</key><date>{expiry}</date>
+  <key>Entitlements</key><dict>
+    <key>com.apple.application-identifier</key><string>{app_id}</string>
+    <key>com.apple.developer.team-identifier</key><string>9SVJ4SYB9B</string>
+    <key>com.apple.security.application-groups</key><array><string>group.com.nckrtl.vault</string></array>
+    {extra_ent}
+  </dict>
+</dict></plist>"#
+            )
+        };
+
+        let stage_profiles = |home: &Path,
+                              dir_mode: u32,
+                              file_mode: u32,
+                              uuid_override: Option<&str>,
+                              expiry: &str| {
+            let cfg_dir = home.join(".config");
+            let prof_dir = cfg_dir.join("vault-macos-signing");
+            fs::create_dir_all(&prof_dir).unwrap();
+            fs::set_permissions(&prof_dir, fs::Permissions::from_mode(dir_mode)).unwrap();
+            let autofill_ent = r#"<key>com.apple.developer.authentication-services.autofill-credential-provider</key><true/>
+    <key>keychain-access-groups</key><array><string>9SVJ4SYB9B.*</string></array>"#;
+            for (idx, spec) in VAULT_PROVISIONING_PROFILES.iter().enumerate() {
+                let uuid = if idx == 0 {
+                    uuid_override.unwrap_or(spec.expected_uuid)
+                } else {
+                    spec.expected_uuid
+                };
+                let extra = if idx == 2 { "" } else { autofill_ent };
+                let xml = profile_xml(uuid, spec.expected_app_id, expiry, extra);
+                let p = prof_dir.join(spec.staged_filename);
+                fs::write(&p, xml.as_bytes()).unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(file_mode)).unwrap();
+            }
+        };
+
+        let vault_outer_plist = |keychain_group: &str, extra: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac</string>
+  <key>CFBundleExecutable</key><string>Vault</string>
+  <key>CFBundleName</key><string>Vault</string>
+  <key>CFBundleDisplayName</key><string>Vault</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleIconFile</key><string>Vault</string>
+  <key>VaultCommit</key><string>{SAMPLE_COMMIT}</string>
+  <key>VaultAppGroup</key><string>group.com.nckrtl.vault</string>
+  <key>VaultKeychainGroup</key><string>{keychain_group}</string>
+  <key>VaultSharedStorage</key><true/>
+  {extra}
+</dict></plist>"#
+            )
+        };
+
+        let autofill_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac.autofill</string>
+  <key>CFBundleExecutable</key><string>VaultMacAutoFill</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>VaultKeychainGroup</key><string>9SVJ4SYB9B.com.nckrtl.vault.shared</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.authentication-services-credential-provider-ui</string>
+  </dict>
+</dict></plist>"#
+        );
+
+        let safari_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac.safari</string>
+  <key>CFBundleExecutable</key><string>VaultSafariMac</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string>
+  </dict>
+</dict></plist>"#
+        );
+
+        let valid_launch_agent = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>group.com.nckrtl.vault.connected-apps</string>
+  <key>BundleProgram</key><string>Contents/MacOS/Vault</string>
+  <key>ProgramArguments</key><array><string>Vault</string><string>--connected-apps-agent</string></array>
+  <key>MachServices</key><dict><key>group.com.nckrtl.vault.connected-apps</key><true/></dict>
+</dict></plist>"#;
+
+        let build_vault_zip = |outer_plist: &str,
+                               launch_agent: &str,
+                               dylib_bytes: &[u8],
+                               extra_files: &[(&str, &[u8], u32)],
+                               extra_symlinks: &[(&str, &str)]| {
+            let main_bin = build_arm64_macho(b"vault-main", b"linker-sig", 0);
+            let chrome_bin = build_arm64_macho(b"vault-chrome", b"linker-sig", 0);
+            let autofill_bin = build_arm64_macho(b"vault-autofill", b"linker-sig", 0);
+            let safari_bin = build_arm64_macho(b"vault-safari", b"linker-sig", 0);
+
+            let mut entries: Vec<(String, Option<Vec<u8>>, u32)> = vec![
+                ("Vault.app/".into(), None, 0o040_755),
+                ("Vault.app/Contents/".into(), None, 0o040_755),
+                (
+                    "Vault.app/Contents/Info.plist".into(),
+                    Some(outer_plist.as_bytes().to_vec()),
+                    0o100_644,
+                ),
+                ("Vault.app/Contents/MacOS/".into(), None, 0o040_755),
+                (
+                    "Vault.app/Contents/MacOS/Vault".into(),
+                    Some(main_bin),
+                    0o100_755,
+                ),
+                ("Vault.app/Contents/Resources/".into(), None, 0o040_755),
+                (
+                    "Vault.app/Contents/Resources/Vault.icns".into(),
+                    Some(b"icns".to_vec()),
+                    0o100_644,
+                ),
+                (
+                    "Vault.app/Contents/Resources/DesignKit_DesignKit.bundle/".into(),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    "Vault.app/Contents/Resources/DesignKit_DesignKit.bundle/Assets.car".into(),
+                    Some(b"car".to_vec()),
+                    0o100_644,
+                ),
+                ("Vault.app/Contents/Frameworks/".into(), None, 0o040_755),
+                (
+                    "Vault.app/Contents/Frameworks/libvault_ssh_bridge.dylib".into(),
+                    Some(dylib_bytes.to_vec()),
+                    0o100_755,
+                ),
+                ("Vault.app/Contents/Helpers/".into(), None, 0o040_755),
+                (
+                    "Vault.app/Contents/Helpers/VaultChromeBridge".into(),
+                    Some(chrome_bin),
+                    0o100_755,
+                ),
+                ("Vault.app/Contents/Library/".into(), None, 0o040_755),
+                (
+                    "Vault.app/Contents/Library/LaunchAgents/".into(),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    format!("Vault.app/{VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH}"),
+                    Some(launch_agent.as_bytes().to_vec()),
+                    0o100_644,
+                ),
+                ("Vault.app/Contents/PlugIns/".into(), None, 0o040_755),
+                (
+                    format!("Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/"),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    format!("Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/"),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    format!("Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/Info.plist"),
+                    Some(autofill_plist.as_bytes().to_vec()),
+                    0o100_644,
+                ),
+                (
+                    format!("Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/MacOS/"),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    format!(
+                        "Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/MacOS/VaultMacAutoFill"
+                    ),
+                    Some(autofill_bin),
+                    0o100_755,
+                ),
+                (
+                    format!("Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/Resources/"),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    format!(
+                        "Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/Resources/DesignKit_DesignKit.bundle/"
+                    ),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    format!(
+                        "Vault.app/{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/Resources/DesignKit_DesignKit.bundle/Assets.car"
+                    ),
+                    Some(b"car".to_vec()),
+                    0o100_644,
+                ),
+                (
+                    format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/"),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/"),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/Info.plist"),
+                    Some(safari_plist.as_bytes().to_vec()),
+                    0o100_644,
+                ),
+                (
+                    format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/MacOS/"),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    format!(
+                        "Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/MacOS/VaultSafariMac"
+                    ),
+                    Some(safari_bin),
+                    0o100_755,
+                ),
+                (
+                    format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/Resources/"),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    format!(
+                        "Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/Resources/DesignKit_DesignKit.bundle/"
+                    ),
+                    None,
+                    0o040_755,
+                ),
+                (
+                    format!(
+                        "Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/Resources/DesignKit_DesignKit.bundle/Assets.car"
+                    ),
+                    Some(b"car".to_vec()),
+                    0o100_644,
+                ),
+            ];
+            for js in VAULT_SAFARI_ALLOWED_JS_FILES {
+                entries.push((
+                    format!("Vault.app/{VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/Resources/{js}"),
+                    Some(b"console.log(1);".to_vec()),
+                    0o100_644,
+                ));
+            }
+            for &(path, bytes, mode) in extra_files {
+                entries.push((path.to_owned(), Some(bytes.to_vec()), mode));
+            }
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            for (name, data, mode) in entries {
+                if let Some(bytes) = data {
+                    let opts = zip::write::SimpleFileOptions::default()
+                        .compression_method(CompressionMethod::Stored)
+                        .unix_permissions(mode);
+                    zw.start_file(&name, opts).unwrap();
+                    zw.write_all(&bytes).unwrap();
+                } else {
+                    let opts = zip::write::SimpleFileOptions::default()
+                        .compression_method(CompressionMethod::Stored)
+                        .unix_permissions(mode);
+                    zw.add_directory(&name, opts).unwrap();
+                }
+            }
+            for &(path, target) in extra_symlinks {
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .unix_permissions(0o120_755);
+                zw.add_symlink(path, target, opts).unwrap();
+            }
+            zw.finish().unwrap();
+            cursor.into_inner()
+        };
+
+        let host_with_home = |home: PathBuf| HostState {
+            node: SIGNING_HOST.to_owned(),
+            is_macos: true,
+            effective_uid: 0,
+            console_uid: Some(501),
+            primary_user: Some(SigningUser {
+                name: "signer".to_owned(),
+                uid: 501,
+                gid: 20,
+                home,
+            }),
+            simulate_unprivileged_fs: true,
+        };
+
+        let home_tmp = tempfile::tempdir().unwrap();
+        stage_profiles(home_tmp.path(), 0o700, 0o600, None, "2040-01-01T00:00:00Z");
+        let host = host_with_home(home_tmp.path().to_path_buf());
+        let valid_dylib = build_arm64_dylib(b"vault-ssh");
+        let valid_zip = build_vault_zip(
+            &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.shared", ""),
+            valid_launch_agent,
+            &valid_dylib,
+            &[],
+            &[],
+        );
+        let helpers = VAULT_HELPERS.to_vec();
+
+        // 1. Positive end-to-end inside-out signing with all 3 staged profiles + exact entitlements.
+        let objects = FakeObjects::with_input("sign-in-00000001", valid_zip.clone());
+        let runner = FakeRunner::new();
+        let val = run(
+            &host,
+            &objects,
+            &runner,
+            &order_json(ApprovedBundle::Vault, helpers.clone(), &valid_zip),
+        )
+        .expect("valid Vault.app must sign end-to-end");
+        let receipt: AppSignReceipt = serde_json::from_value(val).unwrap();
+        assert_eq!(receipt.bundle, ApprovedBundle::Vault);
+        assert_eq!(receipt.bundle_id, "com.nckrtl.vault.mac");
+        assert_eq!(receipt.signed_helpers, helpers);
+
+        assert_eq!(
+            *runner.signed_order.borrow(),
+            vec![
+                (
+                    "libvault_ssh_bridge.dylib".to_owned(),
+                    "libvault_ssh_bridge".to_owned()
+                ),
+                (
+                    "VaultChromeBridge".to_owned(),
+                    "com.nckrtl.vault.chrome-bridge".to_owned()
+                ),
+                (
+                    "VaultMacAutoFill.appex".to_owned(),
+                    "com.nckrtl.vault.mac.autofill".to_owned()
+                ),
+                (
+                    "VaultSafariMac.appex".to_owned(),
+                    "com.nckrtl.vault.mac.safari".to_owned()
+                ),
+                ("Vault.app".to_owned(), "com.nckrtl.vault.mac".to_owned()),
+            ]
+        );
+        let ents = runner.signed_entitlements.borrow();
+        assert!(
+            ents.get("libvault_ssh_bridge.dylib").unwrap().is_none(),
+            "libvault_ssh_bridge.dylib must carry zero entitlements"
+        );
+        verify_expected_entitlements(
+            ents.get("VaultChromeBridge").unwrap().as_deref().unwrap(),
+            ApprovedHelper::VaultChromeBridge.entitlement_entries(),
+        )
+        .unwrap();
+        verify_expected_entitlements(
+            ents.get("VaultMacAutoFill.appex")
+                .unwrap()
+                .as_deref()
+                .unwrap(),
+            ApprovedHelper::VaultMacAutoFill.entitlement_entries(),
+        )
+        .unwrap();
+        verify_expected_entitlements(
+            ents.get("VaultSafariMac.appex")
+                .unwrap()
+                .as_deref()
+                .unwrap(),
+            ApprovedHelper::VaultSafariMac.entitlement_entries(),
+        )
+        .unwrap();
+        verify_expected_entitlements(
+            ents.get("Vault.app").unwrap().as_deref().unwrap(),
+            ApprovedBundle::Vault.entitlement_entries(),
+        )
+        .unwrap();
+
+        // Signed output ZIP embeds all 3 validated profiles at 0644.
+        let signed_bytes = objects
+            .out_bucket
+            .borrow()
+            .get(receipt.output.object.as_str())
+            .unwrap()
+            .clone();
+        let mut signed_zip = ZipArchive::new(std::io::Cursor::new(&signed_bytes)).unwrap();
+        for spec in VAULT_PROVISIONING_PROFILES {
+            let member = format!("Vault.app/{}", spec.bundle_rel_path);
+            let entry = signed_zip
+                .by_name(&member)
+                .expect("embedded profile present");
+            assert_eq!(entry.unix_mode().unwrap() & 0o777, 0o644);
+        }
+
+        // 2. Rejects pre-existing embedded.provisionprofile in unsigned input.
+        let pre_embedded_zip = build_vault_zip(
+            &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.shared", ""),
+            valid_launch_agent,
+            &valid_dylib,
+            &[(
+                "Vault.app/Contents/embedded.provisionprofile",
+                b"smuggled",
+                0o100_644,
+            )],
+            &[],
+        );
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", pre_embedded_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(ApprovedBundle::Vault, helpers.clone(), &pre_embedded_zip),
+        )
+        .expect_err("pre-existing embedded.provisionprofile must fail");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // 3. Rejects loose profile permissions (0644 file or 0755 dir), wrong UUID, and expired profile.
+        for (label, dmode, fmode, uuid_ov, exp) in [
+            (
+                "loose profile file mode 0644",
+                0o700,
+                0o644,
+                None,
+                "2040-01-01T00:00:00Z",
+            ),
+            (
+                "loose profile dir mode 0755",
+                0o755,
+                0o600,
+                None,
+                "2040-01-01T00:00:00Z",
+            ),
+            (
+                "wrong pinned UUID",
+                0o700,
+                0o600,
+                Some("00000000-0000-0000-0000-000000000000"),
+                "2040-01-01T00:00:00Z",
+            ),
+            (
+                "expired profile",
+                0o700,
+                0o600,
+                None,
+                "2020-01-01T00:00:00Z",
+            ),
+        ] {
+            let bad_home = tempfile::tempdir().unwrap();
+            stage_profiles(bad_home.path(), dmode, fmode, uuid_ov, exp);
+            let bad_host = host_with_home(bad_home.path().to_path_buf());
+            let err = run(
+                &bad_host,
+                &FakeObjects::with_input("sign-in-00000001", valid_zip.clone()),
+                &FakeRunner::new(),
+                &order_json(ApprovedBundle::Vault, helpers.clone(), &valid_zip),
+            )
+            .expect_err(&format!("{label} must fail"));
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+        }
+
+        // 4. Rejects symlinks, extra dylib, extra .js outside Safari 5, bad LaunchAgent, wrong
+        //    VaultKeychainGroup, and non-MH_DYLIB dylib.
+        let wrong_filetype_dylib = build_arm64_macho(b"not-a-dylib", b"linker-sig", 0);
+        let bad_la = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>group.com.nckrtl.vault.connected-apps</string>
+  <key>BundleProgram</key><string>Contents/MacOS/Vault</string>
+  <key>ProgramArguments</key><array><string>Vault</string><string>--connected-apps-agent</string></array>
+  <key>MachServices</key><dict><key>group.com.nckrtl.vault.connected-apps</key><true/></dict>
+  <key>WatchPaths</key><array><string>/tmp</string></array>
+</dict></plist>"#;
+        for (label, zip_bytes, expected_code) in [
+            (
+                "symlink in Vault.app",
+                build_vault_zip(
+                    &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.shared", ""),
+                    valid_launch_agent,
+                    &valid_dylib,
+                    &[],
+                    &[("Vault.app/Contents/Resources/link", "Vault.icns")],
+                ),
+                error_code::ARCHIVE_INVALID,
+            ),
+            (
+                "extra .js outside Safari 5",
+                build_vault_zip(
+                    &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.shared", ""),
+                    valid_launch_agent,
+                    &valid_dylib,
+                    &[(
+                        "Vault.app/Contents/Resources/extra.js",
+                        b"alert(1)",
+                        0o100_644,
+                    )],
+                    &[],
+                ),
+                error_code::POLICY_VIOLATION,
+            ),
+            (
+                "disallowed LaunchAgent WatchPaths",
+                build_vault_zip(
+                    &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.shared", ""),
+                    bad_la,
+                    &valid_dylib,
+                    &[],
+                    &[],
+                ),
+                error_code::POLICY_VIOLATION,
+            ),
+            (
+                "wrong VaultKeychainGroup",
+                build_vault_zip(
+                    &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.wrong", ""),
+                    valid_launch_agent,
+                    &valid_dylib,
+                    &[],
+                    &[],
+                ),
+                error_code::POLICY_VIOLATION,
+            ),
+            (
+                "MH_EXECUTE instead of MH_DYLIB for libvault_ssh_bridge.dylib",
+                build_vault_zip(
+                    &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.shared", ""),
+                    valid_launch_agent,
+                    &wrong_filetype_dylib,
+                    &[],
+                    &[],
+                ),
+                error_code::POLICY_VIOLATION,
+            ),
+        ] {
+            let err = run(
+                &host,
+                &FakeObjects::with_input("sign-in-00000001", zip_bytes.clone()),
+                &FakeRunner::new(),
+                &order_json(ApprovedBundle::Vault, helpers.clone(), &zip_bytes),
+            )
+            .expect_err(&format!("{label} must fail"));
+            assert_eq!(err.code(), expected_code, "{label}: {err}");
+        }
+
+        // 5. Rejects entitlement drift on Safari extension (e.g. gaining AutoFill entitlements).
+        let mut faults = Faults::default();
+        faults.override_target_entitlements.insert(
+            "VaultSafariMac.appex".to_owned(),
+            String::from_utf8(
+                build_entitlements_plist(ApprovedHelper::VaultMacAutoFill.entitlement_entries())
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap(),
+        );
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", valid_zip.clone()),
+            &FakeRunner::with_faults(faults),
+            &order_json(ApprovedBundle::Vault, helpers, &valid_zip),
+        )
+        .expect_err("entitlement drift on VaultSafariMac.appex must fail");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
     }
 }

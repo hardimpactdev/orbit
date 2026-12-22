@@ -54,6 +54,9 @@ pub const ANNOTATOR_SIGNING_REPOSITORY: &str = "hardimpactdev/annotator";
 /// Approved external source repository for Operator (`Operator.app`) signed release artifacts.
 pub const OPERATOR_SIGNING_REPOSITORY: &str = "hardimpactdev/operator";
 
+/// Approved external source repository for Vault (`Vault.app`) signed release artifacts.
+pub const VAULT_SIGNING_REPOSITORY: &str = "hardimpactdev/vault";
+
 /// Hardened-runtime JIT entitlement permitted in the closed signing policy — restricted
 /// exclusively to [`ApprovedHelper::ConnCefRenderer`] and [`ApprovedHelper::ConnCefHostRenderer`]
 /// for arm64 V8 `MAP_JIT`. macOS Library Validation is never disabled.
@@ -63,6 +66,267 @@ pub const ALLOW_JIT_ENTITLEMENT: &str = "com.apple.security.cs.allow-jit";
 /// exclusively to [`ApprovedBundle::Operator`] and [`ApprovedHelper::OperatorNative`] for local
 /// voice recording/dictation. macOS Library Validation is never disabled.
 pub const AUDIO_INPUT_ENTITLEMENT: &str = "com.apple.security.device.audio-input";
+
+/// Static closed-policy entitlement value kinds permitted for Apple Developer ID signing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntitlementValue {
+    /// Boolean `<true/>` or `<false/>` entitlement value.
+    Bool(bool),
+    /// String `<string>...</string>` entitlement value.
+    String(&'static str),
+    /// String array `<array><string>...</string></array>` entitlement value.
+    StringArray(&'static [&'static str]),
+}
+
+/// One static closed-policy entitlement `(key, value)` entry for a signing target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntitlementEntry {
+    /// Exact Apple entitlement key.
+    pub key: &'static str,
+    /// Exact static entitlement value.
+    pub value: EntitlementValue,
+}
+
+/// Relative directory under `primary_user`'s home on `mini` holding pre-staged `Mac Team Direct`
+/// `.provisionprofile` files for [`ApprovedBundle::Vault`].
+pub const VAULT_PROVISIONING_PROFILE_DIR_REL: &str = ".config/vault-macos-signing";
+
+/// Bundle-relative path of Vault's embedded native SSH bridge dynamic library.
+pub const VAULT_SSH_BRIDGE_DYLIB_PATH: &str = "Contents/Frameworks/libvault_ssh_bridge.dylib";
+
+/// Bundle-relative path of Vault's standalone Chrome Native Messaging helper executable.
+pub const VAULT_CHROME_BRIDGE_PATH: &str = "Contents/Helpers/VaultChromeBridge";
+
+/// Bundle-relative path of Vault's macOS AutoFill credential provider `.appex` bundle.
+pub const VAULT_MAC_AUTOFILL_BUNDLE_PATH: &str = "Contents/PlugIns/VaultMacAutoFill.appex";
+
+/// Bundle-relative path of Vault's macOS Safari web extension `.appex` bundle.
+pub const VAULT_SAFARI_MAC_BUNDLE_PATH: &str = "Contents/PlugIns/VaultSafariMac.appex";
+
+/// Bundle-relative path of Vault's SMAppService connected-apps LaunchAgent plist.
+pub const VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH: &str =
+    "Contents/Library/LaunchAgents/group.com.nckrtl.vault.connected-apps.plist";
+
+/// Exact `Label` and `MachServices` key enforced on [`VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH`].
+pub const VAULT_CONNECTED_APPS_LABEL: &str = "group.com.nckrtl.vault.connected-apps";
+
+/// Exact `VaultAppGroup` and `com.apple.security.application-groups` value for Vault.
+pub const VAULT_APP_GROUP: &str = "group.com.nckrtl.vault";
+
+/// Exact shared keychain access group for Vault macOS app and AutoFill extension.
+pub const VAULT_SHARED_KEYCHAIN_GROUP: &str = "9SVJ4SYB9B.com.nckrtl.vault.shared";
+
+/// Exact legacy macOS keychain access group for Vault outer app.
+pub const VAULT_LEGACY_KEYCHAIN_GROUP: &str = "9SVJ4SYB9B.com.nckrtl.vault.mac";
+
+/// Exact `NSExtension.NSExtensionPointIdentifier` required on [`ApprovedHelper::VaultMacAutoFill`].
+pub const VAULT_AUTOFILL_EXTENSION_POINT: &str =
+    "com.apple.authentication-services-credential-provider-ui";
+
+/// Exact `NSExtension.NSExtensionPointIdentifier` required on [`ApprovedHelper::VaultSafariMac`].
+pub const VAULT_SAFARI_EXTENSION_POINT: &str = "com.apple.Safari.web-extension";
+
+/// Exact JavaScript filenames permitted exclusively under
+/// `Contents/PlugIns/VaultSafariMac.appex/Contents/Resources/` for [`ApprovedBundle::Vault`].
+pub const VAULT_SAFARI_ALLOWED_JS_FILES: &[&str] = &[
+    "background.js",
+    "content.js",
+    "inline.js",
+    "picker.js",
+    "setup.js",
+];
+
+/// Exact `Info.plist` `Vault*` keys allowlisted on outer `Vault.app/Contents/Info.plist`.
+pub const VAULT_ALLOWED_INFO_PLIST_KEYS: &[&str] = &[
+    "VaultCommit",
+    "VaultAppGroup",
+    "VaultKeychainGroup",
+    "VaultLegacyKeychainGroup",
+    "VaultSharedStorage",
+    "VaultLegacyCacheMigration",
+];
+
+/// Closed static specification for one pre-staged macOS provisioning profile embedded on `mini`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProvisioningProfileSpec {
+    /// Filename under `<primary_user.home>/.config/vault-macos-signing/`.
+    pub staged_filename: &'static str,
+    /// Bundle-relative path where the verified profile is embedded before signing.
+    pub bundle_rel_path: &'static str,
+    /// Exact pinned `UUID` inside the decoded CMS profile plist.
+    pub expected_uuid: &'static str,
+    /// Exact `Entitlements["com.apple.application-identifier"]` value inside the profile plist.
+    pub expected_app_id: &'static str,
+    /// Exact closed entitlements of the target covered by this profile.
+    pub required_entitlements: &'static [EntitlementEntry],
+}
+
+/// Exact static entitlements for [`ApprovedHelper::VaultChromeBridge`].
+pub const VAULT_CHROME_BRIDGE_ENTITLEMENTS: &[EntitlementEntry] = &[EntitlementEntry {
+    key: "com.apple.application-identifier",
+    value: EntitlementValue::String("9SVJ4SYB9B.com.nckrtl.vault.chrome-bridge"),
+}];
+
+/// Exact static entitlements for [`ApprovedHelper::VaultMacAutoFill`].
+pub const VAULT_AUTOFILL_ENTITLEMENTS: &[EntitlementEntry] = &[
+    EntitlementEntry {
+        key: "com.apple.application-identifier",
+        value: EntitlementValue::String("9SVJ4SYB9B.com.nckrtl.vault.mac.autofill"),
+    },
+    EntitlementEntry {
+        key: "com.apple.developer.authentication-services.autofill-credential-provider",
+        value: EntitlementValue::Bool(true),
+    },
+    EntitlementEntry {
+        key: "com.apple.developer.team-identifier",
+        value: EntitlementValue::String(TRUSTED_TEAM_ID),
+    },
+    EntitlementEntry {
+        key: "com.apple.security.app-sandbox",
+        value: EntitlementValue::Bool(true),
+    },
+    EntitlementEntry {
+        key: "com.apple.security.application-groups",
+        value: EntitlementValue::StringArray(&[VAULT_APP_GROUP]),
+    },
+    EntitlementEntry {
+        key: "com.apple.security.network.client",
+        value: EntitlementValue::Bool(true),
+    },
+    EntitlementEntry {
+        key: "keychain-access-groups",
+        value: EntitlementValue::StringArray(&[VAULT_SHARED_KEYCHAIN_GROUP]),
+    },
+];
+
+/// Exact static entitlements for [`ApprovedHelper::VaultSafariMac`].
+pub const VAULT_SAFARI_ENTITLEMENTS: &[EntitlementEntry] = &[
+    EntitlementEntry {
+        key: "com.apple.application-identifier",
+        value: EntitlementValue::String("9SVJ4SYB9B.com.nckrtl.vault.mac.safari"),
+    },
+    EntitlementEntry {
+        key: "com.apple.developer.team-identifier",
+        value: EntitlementValue::String(TRUSTED_TEAM_ID),
+    },
+    EntitlementEntry {
+        key: "com.apple.security.app-sandbox",
+        value: EntitlementValue::Bool(true),
+    },
+    EntitlementEntry {
+        key: "com.apple.security.application-groups",
+        value: EntitlementValue::StringArray(&[VAULT_APP_GROUP]),
+    },
+    EntitlementEntry {
+        key: "com.apple.security.network.client",
+        value: EntitlementValue::Bool(true),
+    },
+];
+
+/// Exact static entitlements for outer [`ApprovedBundle::Vault`] (`Vault.app`).
+pub const VAULT_BUNDLE_ENTITLEMENTS: &[EntitlementEntry] = &[
+    EntitlementEntry {
+        key: "com.apple.application-identifier",
+        value: EntitlementValue::String("9SVJ4SYB9B.com.nckrtl.vault.mac"),
+    },
+    EntitlementEntry {
+        key: "com.apple.developer.authentication-services.autofill-credential-provider",
+        value: EntitlementValue::Bool(true),
+    },
+    EntitlementEntry {
+        key: "com.apple.developer.team-identifier",
+        value: EntitlementValue::String(TRUSTED_TEAM_ID),
+    },
+    EntitlementEntry {
+        key: "com.apple.security.app-sandbox",
+        value: EntitlementValue::Bool(true),
+    },
+    EntitlementEntry {
+        key: "com.apple.security.application-groups",
+        value: EntitlementValue::StringArray(&[VAULT_APP_GROUP]),
+    },
+    EntitlementEntry {
+        key: "com.apple.security.files.user-selected.read-only",
+        value: EntitlementValue::Bool(true),
+    },
+    EntitlementEntry {
+        key: "com.apple.security.network.client",
+        value: EntitlementValue::Bool(true),
+    },
+    EntitlementEntry {
+        key: "keychain-access-groups",
+        value: EntitlementValue::StringArray(&[
+            VAULT_LEGACY_KEYCHAIN_GROUP,
+            VAULT_SHARED_KEYCHAIN_GROUP,
+        ]),
+    },
+];
+
+/// Exact 3 pre-staged `Mac Team Direct` provisioning profiles embedded into `Vault.app` on `mini`.
+pub const VAULT_PROVISIONING_PROFILES: &[ProvisioningProfileSpec] = &[
+    ProvisioningProfileSpec {
+        staged_filename: "vault-mac.provisionprofile",
+        bundle_rel_path: "Contents/embedded.provisionprofile",
+        expected_uuid: "016f37d9-ff26-4f2c-9df0-69b1a68e6e8f",
+        expected_app_id: "9SVJ4SYB9B.com.nckrtl.vault.mac",
+        required_entitlements: VAULT_BUNDLE_ENTITLEMENTS,
+    },
+    ProvisioningProfileSpec {
+        staged_filename: "vault-mac-autofill.provisionprofile",
+        bundle_rel_path: "Contents/PlugIns/VaultMacAutoFill.appex/Contents/embedded.provisionprofile",
+        expected_uuid: "dae361a6-8411-405e-8350-63d044fe17b3",
+        expected_app_id: "9SVJ4SYB9B.com.nckrtl.vault.mac.autofill",
+        required_entitlements: VAULT_AUTOFILL_ENTITLEMENTS,
+    },
+    ProvisioningProfileSpec {
+        staged_filename: "vault-mac-safari.provisionprofile",
+        bundle_rel_path: "Contents/PlugIns/VaultSafariMac.appex/Contents/embedded.provisionprofile",
+        expected_uuid: "0df9d170-e2e4-44d2-9a67-7b40fc88b2c8",
+        expected_app_id: "9SVJ4SYB9B.com.nckrtl.vault.mac.safari",
+        required_entitlements: VAULT_SAFARI_ENTITLEMENTS,
+    },
+];
+
+const ALLOW_JIT_ENTITLEMENT_ENTRIES: &[EntitlementEntry] = &[EntitlementEntry {
+    key: ALLOW_JIT_ENTITLEMENT,
+    value: EntitlementValue::Bool(true),
+}];
+
+const AUDIO_INPUT_ENTITLEMENT_ENTRIES: &[EntitlementEntry] = &[EntitlementEntry {
+    key: AUDIO_INPUT_ENTITLEMENT,
+    value: EntitlementValue::Bool(true),
+}];
+
+const VAULT_CHROME_BRIDGE_ENTITLEMENT_KEYS: &[&str] = &["com.apple.application-identifier"];
+
+const VAULT_AUTOFILL_ENTITLEMENT_KEYS: &[&str] = &[
+    "com.apple.application-identifier",
+    "com.apple.developer.authentication-services.autofill-credential-provider",
+    "com.apple.developer.team-identifier",
+    "com.apple.security.app-sandbox",
+    "com.apple.security.application-groups",
+    "com.apple.security.network.client",
+    "keychain-access-groups",
+];
+
+const VAULT_SAFARI_ENTITLEMENT_KEYS: &[&str] = &[
+    "com.apple.application-identifier",
+    "com.apple.developer.team-identifier",
+    "com.apple.security.app-sandbox",
+    "com.apple.security.application-groups",
+    "com.apple.security.network.client",
+];
+
+const VAULT_BUNDLE_ENTITLEMENT_KEYS: &[&str] = &[
+    "com.apple.application-identifier",
+    "com.apple.developer.authentication-services.autofill-credential-provider",
+    "com.apple.developer.team-identifier",
+    "com.apple.security.app-sandbox",
+    "com.apple.security.application-groups",
+    "com.apple.security.files.user-selected.read-only",
+    "com.apple.security.network.client",
+    "keychain-access-groups",
+];
 
 /// Maximum compressed ZIP size accepted for input or produced for output (512 MiB).
 pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -516,6 +780,19 @@ pub const OPERATOR_STT_BUNDLE_PATH: &str = "Contents/Helpers/OperatorSTT.app";
 pub const OPERATOR_HELPERS: &[ApprovedHelper] =
     &[ApprovedHelper::OperatorNative, ApprovedHelper::OperatorStt];
 
+/// Exact approved helper/component layout for Vault (`Vault.app`), listed in strict inside-out
+/// signing order before outer `Vault.app`:
+/// 1. `Contents/Frameworks/libvault_ssh_bridge.dylib` (zero entitlements)
+/// 2. `Contents/Helpers/VaultChromeBridge` (`com.apple.application-identifier`)
+/// 3. `Contents/PlugIns/VaultMacAutoFill.appex` (sandbox + autofill + app group + shared keychain)
+/// 4. `Contents/PlugIns/VaultSafariMac.appex` (sandbox + app group + network client)
+pub const VAULT_HELPERS: &[ApprovedHelper] = &[
+    ApprovedHelper::VaultSshBridge,
+    ApprovedHelper::VaultChromeBridge,
+    ApprovedHelper::VaultMacAutoFill,
+    ApprovedHelper::VaultSafariMac,
+];
+
 /// Legacy (rollback-compatible) Commander helper layout: four flat helpers under
 /// `Contents/MacOS/`, no nested CEF host bundle.
 pub const COMMANDER_FLAT_CEF_HELPERS: &[ApprovedHelper] = &[
@@ -594,6 +871,11 @@ pub enum ApprovedBundle {
     /// `com.apple.security.device.audio-input` on outer + `OperatorNative.app`, 0 entitlements on
     /// `OperatorSTT.app`) — operable `.app` signing target from `hardimpactdev/operator`.
     Operator,
+    /// Vault macOS app (`Vault.app`, `com.nckrtl.vault.mac`, 4 nested components:
+    /// `libvault_ssh_bridge.dylib`, `VaultChromeBridge`, `VaultMacAutoFill.appex`,
+    /// `VaultSafariMac.appex`, plus 3 pre-staged `Mac Team Direct` provisioning profiles) —
+    /// operable `.app` signing target from `hardimpactdev/vault`.
+    Vault,
 }
 
 /// Closed set of approved nested helpers (flat executables or nested `.app` bundles) that may be
@@ -648,6 +930,21 @@ pub enum ApprovedHelper {
     /// (`Contents/Helpers/OperatorSTT.app`, executable `operator-stt`,
     /// `com.nckrtl.operator.whisper`, 0 entitlements).
     OperatorStt,
+    /// Vault native SSH bridge dynamic library (`Contents/Frameworks/libvault_ssh_bridge.dylib`,
+    /// `MH_DYLIB` arm64, `libvault_ssh_bridge`, 0 entitlements).
+    VaultSshBridge,
+    /// Vault Chrome Native Messaging standalone helper (`Contents/Helpers/VaultChromeBridge`,
+    /// `MH_EXECUTE` arm64, `com.nckrtl.vault.chrome-bridge`, `com.apple.application-identifier`).
+    VaultChromeBridge,
+    /// Vault macOS AutoFill credential provider `.appex` bundle
+    /// (`Contents/PlugIns/VaultMacAutoFill.appex`, executable `VaultMacAutoFill`,
+    /// `com.nckrtl.vault.mac.autofill`).
+    #[serde(rename = "vault_mac_autofill")]
+    VaultMacAutoFill,
+    /// Vault macOS Safari web extension `.appex` bundle
+    /// (`Contents/PlugIns/VaultSafariMac.appex`, executable `VaultSafariMac`,
+    /// `com.nckrtl.vault.mac.safari`).
+    VaultSafariMac,
 }
 
 impl ApprovedHelper {
@@ -681,11 +978,19 @@ impl ApprovedHelper {
                 "Contents/Helpers/OperatorNative.app/Contents/MacOS/operator-native"
             }
             Self::OperatorStt => "Contents/Helpers/OperatorSTT.app/Contents/MacOS/operator-stt",
+            Self::VaultSshBridge => VAULT_SSH_BRIDGE_DYLIB_PATH,
+            Self::VaultChromeBridge => VAULT_CHROME_BRIDGE_PATH,
+            Self::VaultMacAutoFill => {
+                "Contents/PlugIns/VaultMacAutoFill.appex/Contents/MacOS/VaultMacAutoFill"
+            }
+            Self::VaultSafariMac => {
+                "Contents/PlugIns/VaultSafariMac.appex/Contents/MacOS/VaultSafariMac"
+            }
         }
     }
 
-    /// Bundle-relative path of the nested `.app` directory when this helper is a nested app bundle,
-    /// or `None` for flat helper executables under `Contents/MacOS/` or `Contents/Resources/`.
+    /// Bundle-relative path of the nested `.app` or `.appex` directory when this helper is a
+    /// nested bundle, or `None` for flat helper executables/dylibs.
     #[must_use]
     pub const fn nested_bundle_path(self) -> Option<&'static str> {
         match self {
@@ -696,13 +1001,17 @@ impl ApprovedHelper {
             | Self::ConnPanelService
             | Self::ConnCefHostHelper
             | Self::ConnCefHostRenderer
-            | Self::AnnotatorCore => None,
+            | Self::AnnotatorCore
+            | Self::VaultSshBridge
+            | Self::VaultChromeBridge => None,
             Self::ConnCefHost => Some(COMMANDER_CEF_HOST_BUNDLE_PATH),
             Self::FactoryPortal => Some("Contents/Helpers/Factory Portal.app"),
             Self::RemoteControlHelper => Some("Contents/Helpers/Orbit Remote Control Helper.app"),
             Self::AnnotatorNative => Some(ANNOTATOR_NATIVE_BUNDLE_PATH),
             Self::OperatorNative => Some(OPERATOR_NATIVE_BUNDLE_PATH),
             Self::OperatorStt => Some(OPERATOR_STT_BUNDLE_PATH),
+            Self::VaultMacAutoFill => Some(VAULT_MAC_AUTOFILL_BUNDLE_PATH),
+            Self::VaultSafariMac => Some(VAULT_SAFARI_MAC_BUNDLE_PATH),
         }
     }
 
@@ -726,7 +1035,50 @@ impl ApprovedHelper {
             | Self::AnnotatorCore
             | Self::AnnotatorNative
             | Self::OperatorNative
-            | Self::OperatorStt => None,
+            | Self::OperatorStt
+            | Self::VaultSshBridge
+            | Self::VaultChromeBridge
+            | Self::VaultMacAutoFill
+            | Self::VaultSafariMac => None,
+        }
+    }
+
+    /// Whether this helper is a Mach-O dynamic library (`MH_DYLIB`) rather than an executable
+    /// (`MH_EXECUTE`). Restricted strictly to [`Self::VaultSshBridge`].
+    #[must_use]
+    pub const fn is_dylib(self) -> bool {
+        matches!(self, Self::VaultSshBridge)
+    }
+
+    /// Whether this helper is a macOS `.appex` extension bundle (`CFBundlePackageType == "XPC!"`).
+    #[must_use]
+    pub const fn is_appex_bundle(self) -> bool {
+        matches!(self, Self::VaultMacAutoFill | Self::VaultSafariMac)
+    }
+
+    /// Expected `NSExtension.NSExtensionPointIdentifier` for `.appex` extension bundles, or `None`
+    /// for non-`.appex` helpers.
+    #[must_use]
+    pub const fn extension_point_identifier(self) -> Option<&'static str> {
+        match self {
+            Self::VaultMacAutoFill => Some(VAULT_AUTOFILL_EXTENSION_POINT),
+            Self::VaultSafariMac => Some(VAULT_SAFARI_EXTENSION_POINT),
+            Self::ConnBrowserPanel
+            | Self::ConnDatabaseHelper
+            | Self::ConnCefHelper
+            | Self::ConnCefRenderer
+            | Self::ConnPanelService
+            | Self::ConnCefHostHelper
+            | Self::ConnCefHostRenderer
+            | Self::ConnCefHost
+            | Self::FactoryPortal
+            | Self::RemoteControlHelper
+            | Self::AnnotatorCore
+            | Self::AnnotatorNative
+            | Self::OperatorNative
+            | Self::OperatorStt
+            | Self::VaultSshBridge
+            | Self::VaultChromeBridge => None,
         }
     }
 
@@ -754,16 +1106,17 @@ impl ApprovedHelper {
             Self::AnnotatorNative => "com.nckrtl.annotator.native",
             Self::OperatorNative => "com.nckrtl.operator.native",
             Self::OperatorStt => "com.nckrtl.operator.whisper",
+            Self::VaultSshBridge => "libvault_ssh_bridge",
+            Self::VaultChromeBridge => "com.nckrtl.vault.chrome-bridge",
+            Self::VaultMacAutoFill => "com.nckrtl.vault.mac.autofill",
+            Self::VaultSafariMac => "com.nckrtl.vault.mac.safari",
         }
     }
 
-    /// Exact hardened-runtime entitlement keys permitted for this helper.
+    /// Exact closed-policy entitlement keys permitted for this helper.
     ///
-    /// Only the CEF renderers ([`Self::ConnCefRenderer`], [`Self::ConnCefHostRenderer`]) receive
-    /// [`ALLOW_JIT_ENTITLEMENT`], and only [`Self::OperatorNative`] receives
-    /// [`AUDIO_INPUT_ENTITLEMENT`]. Every other helper, including [`Self::ConnCefHost`] and
-    /// [`Self::OperatorStt`], gets zero entitlements, and macOS Library Validation stays enabled
-    /// everywhere.
+    /// Only explicitly declared targets receive entitlements; every other helper receives zero
+    /// entitlements, and macOS Library Validation stays enabled everywhere.
     #[must_use]
     pub const fn allowed_entitlements(self) -> &'static [&'static str] {
         match self {
@@ -777,9 +1130,37 @@ impl ApprovedHelper {
             | Self::RemoteControlHelper
             | Self::AnnotatorCore
             | Self::AnnotatorNative
-            | Self::OperatorStt => &[],
+            | Self::OperatorStt
+            | Self::VaultSshBridge => &[],
             Self::ConnCefRenderer | Self::ConnCefHostRenderer => &[ALLOW_JIT_ENTITLEMENT],
             Self::OperatorNative => &[AUDIO_INPUT_ENTITLEMENT],
+            Self::VaultChromeBridge => VAULT_CHROME_BRIDGE_ENTITLEMENT_KEYS,
+            Self::VaultMacAutoFill => VAULT_AUTOFILL_ENTITLEMENT_KEYS,
+            Self::VaultSafariMac => VAULT_SAFARI_ENTITLEMENT_KEYS,
+        }
+    }
+
+    /// Exact closed-policy static entitlement `(key, value)` entries for this helper.
+    #[must_use]
+    pub const fn entitlement_entries(self) -> &'static [EntitlementEntry] {
+        match self {
+            Self::ConnBrowserPanel
+            | Self::ConnDatabaseHelper
+            | Self::ConnCefHelper
+            | Self::ConnPanelService
+            | Self::ConnCefHostHelper
+            | Self::ConnCefHost
+            | Self::FactoryPortal
+            | Self::RemoteControlHelper
+            | Self::AnnotatorCore
+            | Self::AnnotatorNative
+            | Self::OperatorStt
+            | Self::VaultSshBridge => &[],
+            Self::ConnCefRenderer | Self::ConnCefHostRenderer => ALLOW_JIT_ENTITLEMENT_ENTRIES,
+            Self::OperatorNative => AUDIO_INPUT_ENTITLEMENT_ENTRIES,
+            Self::VaultChromeBridge => VAULT_CHROME_BRIDGE_ENTITLEMENTS,
+            Self::VaultMacAutoFill => VAULT_AUTOFILL_ENTITLEMENTS,
+            Self::VaultSafariMac => VAULT_SAFARI_ENTITLEMENTS,
         }
     }
 
@@ -855,6 +1236,408 @@ impl RemoteControlLaunchAgent {
         };
         matches(xml, placeholder) && matches(&xml.replace(placeholder, "/probe"), "/probe")
     }
+}
+
+/// Maximum byte size accepted for Vault's embedded SMAppService LaunchAgent plist.
+#[cfg(feature = "macos-signing-plist")]
+pub const VAULT_LAUNCH_AGENT_MAX_BYTES: u64 = 4096;
+
+/// Maximum byte size accepted for a Vault `.appex` `Contents/Info.plist`.
+#[cfg(feature = "macos-signing-plist")]
+pub const VAULT_APPEX_INFO_PLIST_MAX_BYTES: u64 = 64 * 1024;
+
+/// Strictly validates Vault's `Contents/Library/LaunchAgents/group.com.nckrtl.vault.connected-apps.plist`.
+///
+/// Enforces exact keys `{Label, BundleProgram, ProgramArguments, MachServices}` with exact values
+/// and rejects any unexpected key (`Program`, `WatchPaths`, `StartInterval`, `RunAtLoad`, etc.).
+#[cfg(feature = "macos-signing-plist")]
+pub fn validate_vault_launch_agent_plist(xml: &[u8]) -> Result<(), String> {
+    if xml.is_empty() || xml.len() as u64 > VAULT_LAUNCH_AGENT_MAX_BYTES {
+        return Err("Vault LaunchAgent plist size is out of bounds".into());
+    }
+    let root = plist::Value::from_reader_xml(xml)
+        .map_err(|_| "Vault LaunchAgent plist is not a valid XML property list".to_owned())?;
+    let Some(dict) = root.as_dictionary() else {
+        return Err("Vault LaunchAgent plist root must be a dictionary".into());
+    };
+    const EXPECTED_KEYS: &[&str] = &["BundleProgram", "Label", "MachServices", "ProgramArguments"];
+    if dict.len() != EXPECTED_KEYS.len()
+        || !dict.keys().all(|k| EXPECTED_KEYS.contains(&k.as_str()))
+    {
+        return Err(
+            "Vault LaunchAgent plist must contain only Label, BundleProgram, ProgramArguments, and MachServices"
+                .into(),
+        );
+    }
+    if dict.get("Label").and_then(plist::Value::as_string) != Some(VAULT_CONNECTED_APPS_LABEL) {
+        return Err("Vault LaunchAgent Label does not match approved policy".into());
+    }
+    if dict.get("BundleProgram").and_then(plist::Value::as_string) != Some("Contents/MacOS/Vault") {
+        return Err("Vault LaunchAgent BundleProgram must be Contents/MacOS/Vault".into());
+    }
+    let Some(args) = dict
+        .get("ProgramArguments")
+        .and_then(plist::Value::as_array)
+    else {
+        return Err("Vault LaunchAgent ProgramArguments must be an array".into());
+    };
+    let arg_strings: Option<Vec<&str>> = args.iter().map(plist::Value::as_string).collect();
+    if arg_strings.as_deref() != Some(&["Vault", "--connected-apps-agent"][..]) {
+        return Err(
+            "Vault LaunchAgent ProgramArguments must be [\"Vault\", \"--connected-apps-agent\"]"
+                .into(),
+        );
+    }
+    let Some(mach_services) = dict
+        .get("MachServices")
+        .and_then(plist::Value::as_dictionary)
+    else {
+        return Err("Vault LaunchAgent MachServices must be a dictionary".into());
+    };
+    if mach_services.len() != 1
+        || mach_services
+            .get(VAULT_CONNECTED_APPS_LABEL)
+            .and_then(plist::Value::as_boolean)
+            != Some(true)
+    {
+        return Err(
+            "Vault LaunchAgent MachServices must declare only group.com.nckrtl.vault.connected-apps = true"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Strictly validates a Vault `.appex` bundle's `Contents/Info.plist` XML.
+///
+/// Enforces `CFBundleIdentifier`, `CFBundleExecutable`, `CFBundlePackageType == "XPC!"`,
+/// `CFBundleShortVersionString == expected_version`, `NSExtension.NSExtensionPointIdentifier`,
+/// and `VaultKeychainGroup == "9SVJ4SYB9B.com.nckrtl.vault.shared"` on
+/// [`ApprovedHelper::VaultMacAutoFill`].
+#[cfg(feature = "macos-signing-plist")]
+pub fn validate_vault_appex_info_plist(
+    helper: ApprovedHelper,
+    xml: &[u8],
+    expected_version: &str,
+) -> Result<(), String> {
+    let Some(expected_ext_point) = helper.extension_point_identifier() else {
+        return Err("helper is not an approved Vault .appex extension".into());
+    };
+    if xml.is_empty() || xml.len() as u64 > VAULT_APPEX_INFO_PLIST_MAX_BYTES {
+        return Err("Vault .appex Info.plist size is out of bounds".into());
+    }
+    let root = plist::Value::from_reader_xml(xml)
+        .map_err(|_| "Vault .appex Info.plist is not a valid XML property list".to_owned())?;
+    let Some(dict) = root.as_dictionary() else {
+        return Err("Vault .appex Info.plist root must be a dictionary".into());
+    };
+    let expected_exec = helper
+        .relative_path()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    for (key, want) in [
+        ("CFBundleIdentifier", helper.identifier()),
+        ("CFBundleExecutable", expected_exec),
+        ("CFBundlePackageType", "XPC!"),
+        ("CFBundleShortVersionString", expected_version),
+    ] {
+        if dict.get(key).and_then(plist::Value::as_string) != Some(want) {
+            return Err(format!(
+                "Vault .appex Info.plist {key} does not match expected policy value"
+            ));
+        }
+    }
+    let ext_point = dict
+        .get("NSExtension")
+        .and_then(plist::Value::as_dictionary)
+        .and_then(|ns| ns.get("NSExtensionPointIdentifier"))
+        .and_then(plist::Value::as_string);
+    if ext_point != Some(expected_ext_point) {
+        return Err(
+            "Vault .appex Info.plist NSExtension.NSExtensionPointIdentifier does not match expected policy value"
+                .into(),
+        );
+    }
+    if helper == ApprovedHelper::VaultMacAutoFill
+        && dict
+            .get("VaultKeychainGroup")
+            .and_then(plist::Value::as_string)
+            != Some(VAULT_SHARED_KEYCHAIN_GROUP)
+    {
+        return Err(
+            "VaultMacAutoFill.appex Info.plist VaultKeychainGroup does not match 9SVJ4SYB9B.com.nckrtl.vault.shared"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Strictly validates a CMS-decoded `Mac Team Direct` provisioning profile XML plist against
+/// `spec` and current UTC timestamp `now`.
+///
+/// Verifies exact `UUID`, `Platform` contains `"OSX"`, `TeamIdentifier` contains `"9SVJ4SYB9B"`,
+/// `ProvisionsAllDevices == true`, unexpired `ExpirationDate`, exact
+/// `Entitlements["com.apple.application-identifier"]`, `Entitlements["com.apple.developer.team-identifier"]`,
+/// and that profile `Entitlements` cover every profile-authorized entitlement required by `spec`.
+#[cfg(feature = "macos-signing-plist")]
+pub fn validate_vault_provisioning_profile_plist(
+    spec: &ProvisioningProfileSpec,
+    xml: &[u8],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let root = plist::Value::from_reader_xml(xml)
+        .map_err(|_| "decoded provisioning profile is not a valid XML property list".to_owned())?;
+    let Some(dict) = root.as_dictionary() else {
+        return Err("decoded provisioning profile root must be a dictionary".into());
+    };
+    if dict.get("UUID").and_then(plist::Value::as_string) != Some(spec.expected_uuid) {
+        return Err(format!(
+            "provisioning profile {} UUID does not match pinned UUID",
+            spec.staged_filename
+        ));
+    }
+    let team_ok = dict
+        .get("TeamIdentifier")
+        .and_then(plist::Value::as_array)
+        .is_some_and(|teams| teams.iter().any(|v| v.as_string() == Some(TRUSTED_TEAM_ID)));
+    if !team_ok {
+        return Err(format!(
+            "provisioning profile {} TeamIdentifier does not contain {TRUSTED_TEAM_ID}",
+            spec.staged_filename
+        ));
+    }
+    let platform_ok = dict
+        .get("Platform")
+        .and_then(plist::Value::as_array)
+        .is_some_and(|platforms| platforms.iter().any(|v| v.as_string() == Some("OSX")));
+    if !platform_ok {
+        return Err(format!(
+            "provisioning profile {} Platform does not include OSX",
+            spec.staged_filename
+        ));
+    }
+    if dict
+        .get("ProvisionsAllDevices")
+        .and_then(plist::Value::as_boolean)
+        != Some(true)
+    {
+        return Err(format!(
+            "provisioning profile {} must set ProvisionsAllDevices = true",
+            spec.staged_filename
+        ));
+    }
+    let Some(exp_date) = dict.get("ExpirationDate").and_then(plist::Value::as_date) else {
+        return Err(format!(
+            "provisioning profile {} is missing ExpirationDate",
+            spec.staged_filename
+        ));
+    };
+    let exp_utc: chrono::DateTime<chrono::Utc> = std::time::SystemTime::from(exp_date).into();
+    if exp_utc <= now {
+        return Err(format!(
+            "provisioning profile {} is expired",
+            spec.staged_filename
+        ));
+    }
+    let Some(entitlements) = dict
+        .get("Entitlements")
+        .and_then(plist::Value::as_dictionary)
+    else {
+        return Err(format!(
+            "provisioning profile {} is missing Entitlements dictionary",
+            spec.staged_filename
+        ));
+    };
+    if entitlements
+        .get("com.apple.application-identifier")
+        .and_then(plist::Value::as_string)
+        != Some(spec.expected_app_id)
+    {
+        return Err(format!(
+            "provisioning profile {} com.apple.application-identifier does not match {}",
+            spec.staged_filename, spec.expected_app_id
+        ));
+    }
+    if entitlements
+        .get("com.apple.developer.team-identifier")
+        .and_then(plist::Value::as_string)
+        != Some(TRUSTED_TEAM_ID)
+    {
+        return Err(format!(
+            "provisioning profile {} com.apple.developer.team-identifier does not match {TRUSTED_TEAM_ID}",
+            spec.staged_filename
+        ));
+    }
+    for required in spec.required_entitlements {
+        // macOS App Sandbox entitlements are not carried in Apple provisioning profiles.
+        if matches!(
+            required.key,
+            "com.apple.security.app-sandbox"
+                | "com.apple.security.network.client"
+                | "com.apple.security.files.user-selected.read-only"
+        ) {
+            continue;
+        }
+        let Some(profile_val) = entitlements.get(required.key) else {
+            return Err(format!(
+                "provisioning profile {} does not authorize required entitlement {}",
+                spec.staged_filename, required.key
+            ));
+        };
+        let covered = match required.value {
+            EntitlementValue::Bool(want) => profile_val.as_boolean() == Some(want),
+            EntitlementValue::String(want) => {
+                profile_val.as_string().is_some_and(|actual| actual == want)
+            }
+            EntitlementValue::StringArray(wants) => profile_val.as_array().is_some_and(|allowed| {
+                wants.iter().all(|want| {
+                    allowed
+                        .iter()
+                        .filter_map(plist::Value::as_string)
+                        .any(|pat| {
+                            pat == *want
+                                || pat
+                                    .strip_suffix('*')
+                                    .is_some_and(|prefix| want.starts_with(prefix))
+                        })
+                })
+            }),
+        };
+        if !covered {
+            return Err(format!(
+                "provisioning profile {} entitlement {} does not cover required value",
+                spec.staged_filename, required.key
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Closed set of entitlement keys permitted anywhere in the static macOS signing policy.
+#[cfg(feature = "macos-signing-plist")]
+const CLOSED_ENTITLEMENT_KEYS: &[&str] = &[
+    ALLOW_JIT_ENTITLEMENT,
+    AUDIO_INPUT_ENTITLEMENT,
+    "com.apple.application-identifier",
+    "com.apple.developer.authentication-services.autofill-credential-provider",
+    "com.apple.developer.team-identifier",
+    "com.apple.security.app-sandbox",
+    "com.apple.security.application-groups",
+    "com.apple.security.files.user-selected.read-only",
+    "com.apple.security.network.client",
+    "keychain-access-groups",
+];
+
+/// Renders a canonical Apple XML entitlements plist for a closed static entitlement entry slice.
+///
+/// Returns `Ok(None)` when `entries` is empty (caller omits `--entitlements`). Rejects duplicate
+/// keys or any key outside the closed policy.
+#[cfg(feature = "macos-signing-plist")]
+pub fn render_entitlements_xml_plist(
+    entries: &[EntitlementEntry],
+) -> Result<Option<Vec<u8>>, String> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut ordered = std::collections::BTreeMap::new();
+    for entry in entries {
+        if !CLOSED_ENTITLEMENT_KEYS.contains(&entry.key) {
+            return Err(format!(
+                "requested entitlement key {:?} is outside closed signing policy",
+                entry.key
+            ));
+        }
+        if ordered.insert(entry.key, entry.value).is_some() {
+            return Err(format!(
+                "duplicate entitlement key {:?} in signing policy",
+                entry.key
+            ));
+        }
+    }
+    let mut dict = plist::Dictionary::new();
+    for (key, value) in ordered {
+        let plist_val = match value {
+            EntitlementValue::Bool(b) => plist::Value::Boolean(b),
+            EntitlementValue::String(s) => plist::Value::String(s.to_owned()),
+            EntitlementValue::StringArray(items) => plist::Value::Array(
+                items
+                    .iter()
+                    .map(|item| plist::Value::String((*item).to_owned()))
+                    .collect(),
+            ),
+        };
+        dict.insert(key.to_owned(), plist_val);
+    }
+    let mut out = Vec::new();
+    plist::to_writer_xml(&mut out, &plist::Value::Dictionary(dict))
+        .map_err(|_| "failed to encode closed entitlements XML plist".to_owned())?;
+    Ok(Some(out))
+}
+
+/// Verifies `codesign -d --entitlements - --xml` stdout matches the exact closed-policy
+/// `expected` entitlement `(key, value)` entries (exact keys, exact types, exact values, no
+/// duplicates, no extra keys).
+#[cfg(feature = "macos-signing-plist")]
+pub fn verify_entitlements_xml_plist(
+    stdout: &str,
+    expected: &[EntitlementEntry],
+) -> Result<(), String> {
+    let text = stdout.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return Err("signed binary is missing required closed-policy entitlement".into());
+    }
+    let Some(plist_pos) = text.find("<plist") else {
+        return Err("entitlements output is not an XML property list".into());
+    };
+    let xml_slice = &text[plist_pos..];
+    if !xml_slice.contains("</plist>") {
+        return Err("unclosed entitlements property list".into());
+    }
+    // Guard against duplicate `<key>` entries that `plist::Dictionary` would silently overwrite.
+    let key_tag_count = xml_slice.matches("<key>").count();
+    let root = plist::Value::from_reader_xml(xml_slice.as_bytes())
+        .map_err(|_| "malformed entitlements XML property list".to_owned())?;
+    let Some(dict) = root.as_dictionary() else {
+        return Err("entitlements property list root must be a dictionary".into());
+    };
+    if key_tag_count != dict.len() {
+        return Err(
+            "entitlements property list contains duplicate or nested dictionary keys".into(),
+        );
+    }
+    if dict.len() != expected.len() {
+        return Err("signed binary entitlements did not match exact closed signing policy".into());
+    }
+    for entry in expected {
+        if !CLOSED_ENTITLEMENT_KEYS.contains(&entry.key) {
+            return Err("expected entitlement key is outside closed signing policy".into());
+        }
+        let Some(actual) = dict.get(entry.key) else {
+            return Err(format!(
+                "signed binary is missing required entitlement {}",
+                entry.key
+            ));
+        };
+        let matches_value = match entry.value {
+            EntitlementValue::Bool(want) => actual.as_boolean() == Some(want),
+            EntitlementValue::String(want) => actual.as_string() == Some(want),
+            EntitlementValue::StringArray(wants) => actual.as_array().is_some_and(|arr| {
+                arr.len() == wants.len()
+                    && arr
+                        .iter()
+                        .zip(wants.iter())
+                        .all(|(got, want)| got.as_string() == Some(*want))
+            }),
+        };
+        if !matches_value {
+            return Err(format!(
+                "signed binary entitlement {} value did not match closed policy",
+                entry.key
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One approved combination of archive root, plist identity and helper policy.
@@ -1071,6 +1854,13 @@ impl ApprovedBundle {
                 executable: "operator",
                 executable_path: "Contents/MacOS/operator",
             }],
+            Self::Vault => &[BundleIdentity {
+                bundle: Self::Vault,
+                names: &["Vault.app"],
+                identifier: "com.nckrtl.vault.mac",
+                executable: "Vault",
+                executable_path: "Contents/MacOS/Vault",
+            }],
         }
     }
 
@@ -1150,6 +1940,7 @@ impl ApprovedBundle {
             Self::RemoteControl | Self::OrbitAgent | Self::Orbit => "Orbit",
             Self::Annotator => "Annotator",
             Self::Operator => "icon",
+            Self::Vault => "Vault",
         }
     }
 
@@ -1162,6 +1953,7 @@ impl ApprovedBundle {
             Self::RemoteControl | Self::OrbitAgent | Self::Orbit => "Contents/Resources/Orbit.icns",
             Self::Annotator => "Contents/Resources/Annotator.icns",
             Self::Operator => "Contents/Resources/icon.icns",
+            Self::Vault => "Contents/Resources/Vault.icns",
         }
     }
 
@@ -1184,6 +1976,7 @@ impl ApprovedBundle {
             Self::Orbit => "OrbitAppCommit",
             Self::Annotator => "AnnotatorCommit",
             Self::Operator => "OperatorCommit",
+            Self::Vault => "VaultCommit",
         }
     }
 
@@ -1196,6 +1989,7 @@ impl ApprovedBundle {
             Self::OrbitAgent | Self::Orbit => &[],
             Self::Annotator => ANNOTATOR_HELPERS,
             Self::Operator => OPERATOR_HELPERS,
+            Self::Vault => VAULT_HELPERS,
             Self::ConnGpui => &[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
@@ -1220,7 +2014,8 @@ impl ApprovedBundle {
             | Self::OrbitAgent
             | Self::Orbit
             | Self::Annotator
-            | Self::Operator => &[],
+            | Self::Operator
+            | Self::Vault => &[],
             Self::ConnGpui => &[ApprovedHelper::ConnPanelService],
         }
     }
@@ -1235,6 +2030,7 @@ impl ApprovedBundle {
             Self::OrbitAgent | Self::Orbit => &[&[]],
             Self::Annotator => &[ANNOTATOR_HELPERS],
             Self::Operator => &[OPERATOR_HELPERS],
+            Self::Vault => &[VAULT_HELPERS],
             Self::ConnGpui => &[
                 COMMANDER_FLAT_CEF_HELPERS,
                 COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
@@ -1291,7 +2087,8 @@ impl ApprovedBundle {
             | Self::OrbitAgent
             | Self::Orbit
             | Self::Annotator
-            | Self::Operator => &[],
+            | Self::Operator
+            | Self::Vault => &[],
             Self::ConnGpui => &[
                 (
                     ApprovedHelper::ConnCefHelper,
@@ -1316,20 +2113,52 @@ impl ApprovedBundle {
             .filter(|(first, second)| helpers.contains(first) && helpers.contains(second))
     }
 
-    /// Exact hardened-runtime entitlements permitted on the outer `.app` bundle.
+    /// Exact closed-policy entitlement keys permitted on the outer `.app` bundle.
     ///
-    /// Only [`Self::Operator`] receives [`AUDIO_INPUT_ENTITLEMENT`]; every other outer bundle gets
-    /// zero entitlements, and macOS Library Validation stays enabled everywhere.
+    /// Only [`Self::Operator`] and [`Self::Vault`] receive outer bundle entitlements; every other
+    /// outer bundle gets zero entitlements, and macOS Library Validation stays enabled everywhere.
     #[must_use]
     pub const fn allowed_entitlements(self) -> &'static [&'static str] {
         match self {
             Self::Operator => &[AUDIO_INPUT_ENTITLEMENT],
+            Self::Vault => VAULT_BUNDLE_ENTITLEMENT_KEYS,
             Self::Station
             | Self::RemoteControl
             | Self::ConnGpui
             | Self::OrbitAgent
             | Self::Orbit
             | Self::Annotator => &[],
+        }
+    }
+
+    /// Exact closed-policy static entitlement `(key, value)` entries for the outer `.app` bundle.
+    #[must_use]
+    pub const fn entitlement_entries(self) -> &'static [EntitlementEntry] {
+        match self {
+            Self::Operator => AUDIO_INPUT_ENTITLEMENT_ENTRIES,
+            Self::Vault => VAULT_BUNDLE_ENTITLEMENTS,
+            Self::Station
+            | Self::RemoteControl
+            | Self::ConnGpui
+            | Self::OrbitAgent
+            | Self::Orbit
+            | Self::Annotator => &[],
+        }
+    }
+
+    /// Exact pre-staged `Mac Team Direct` provisioning profiles embedded on `mini` before signing.
+    /// Empty for every bundle except [`Self::Vault`].
+    #[must_use]
+    pub const fn provisioning_profiles(self) -> &'static [ProvisioningProfileSpec] {
+        match self {
+            Self::Vault => VAULT_PROVISIONING_PROFILES,
+            Self::Station
+            | Self::RemoteControl
+            | Self::ConnGpui
+            | Self::OrbitAgent
+            | Self::Orbit
+            | Self::Annotator
+            | Self::Operator => &[],
         }
     }
 
@@ -1343,7 +2172,8 @@ impl ApprovedBundle {
             | Self::OrbitAgent
             | Self::Orbit
             | Self::Annotator
-            | Self::Operator => None,
+            | Self::Operator
+            | Self::Vault => None,
             Self::ConnGpui => Some(COMMANDER_CEF_PLIST_KEYS),
         }
     }
@@ -1359,8 +2189,9 @@ impl ApprovedBundle {
     ///
     /// Agent Station ([`Self::Station`]), Commander ([`Self::ConnGpui`], gated on a Hub-verified
     /// [`SignedCefRuntimeBinding`]), Orbit Agent ([`Self::OrbitAgent`]), Orbit ([`Self::Orbit`]),
-    /// Annotator ([`Self::Annotator`]), and Operator ([`Self::Operator`]) are enabled. Standalone
-    /// Chromium runtime signing remains gated separately via [`ApprovedChromium`].
+    /// Annotator ([`Self::Annotator`]), Operator ([`Self::Operator`]), and Vault ([`Self::Vault`])
+    /// are enabled. Standalone Chromium runtime signing remains gated separately via
+    /// [`ApprovedChromium`].
     #[must_use]
     pub const fn is_release_signing_enabled(self) -> bool {
         matches!(
@@ -1372,6 +2203,7 @@ impl ApprovedBundle {
                 | Self::Orbit
                 | Self::Annotator
                 | Self::Operator
+                | Self::Vault
         )
     }
 
@@ -4418,5 +5250,347 @@ mod tests {
         receipt
             .validate_against(&order, "orbit-out-mini")
             .expect("operator receipt valid");
+    }
+
+    #[test]
+    fn vault_bundle_policy_helpers_entitlements_profiles_and_order_receipt_round_trip() {
+        assert_eq!(VAULT_SIGNING_REPOSITORY, "hardimpactdev/vault");
+        let bundle = ApprovedBundle::Vault;
+        assert_eq!(bundle.bundle_name(), "Vault.app");
+        assert!(bundle.transition_legacy_bundle_names().is_empty());
+        assert_eq!(bundle.bundle_id(), "com.nckrtl.vault.mac");
+        assert_eq!(bundle.executable_name(), "Vault");
+        assert_eq!(bundle.main_executable_path(), "Contents/MacOS/Vault");
+        assert_eq!(bundle.icon_name(), "Vault");
+        assert_eq!(bundle.icon_relative_path(), "Contents/Resources/Vault.icns");
+        assert!(bundle.matches_icon_plist_value("Vault"));
+        assert!(bundle.matches_icon_plist_value("Vault.icns"));
+        assert!(!bundle.matches_icon_plist_value("Orbit"));
+        assert_eq!(bundle.source_commit_plist_key(), "VaultCommit");
+        assert_eq!(bundle.permitted_helpers(), VAULT_HELPERS);
+        assert_eq!(bundle.helper_layouts(), &[VAULT_HELPERS]);
+        assert!(bundle.optional_helpers().is_empty());
+        assert!(bundle.identical_presign_helper_pairs().is_empty());
+        assert_eq!(bundle.entitlement_entries(), VAULT_BUNDLE_ENTITLEMENTS);
+        assert_eq!(bundle.allowed_entitlements().len(), 8);
+        assert_eq!(bundle.provisioning_profiles().len(), 3);
+        assert!(bundle.cef_distribution_plist_keys().is_none());
+        assert!(!bundle.requires_signed_cef_runtime());
+        assert!(bundle.is_release_signing_enabled());
+
+        // Zero loosening: no other bundle gets provisioning profiles.
+        for other in [
+            ApprovedBundle::Station,
+            ApprovedBundle::RemoteControl,
+            ApprovedBundle::ConnGpui,
+            ApprovedBundle::OrbitAgent,
+            ApprovedBundle::Orbit,
+            ApprovedBundle::Annotator,
+            ApprovedBundle::Operator,
+        ] {
+            assert!(
+                other.provisioning_profiles().is_empty(),
+                "{other:?} must not allow provisioning profiles"
+            );
+        }
+
+        // Inside-out Ord must strictly match VAULT_HELPERS.
+        let mut sorted = VAULT_HELPERS.to_vec();
+        sorted.reverse();
+        sorted.sort();
+        assert_eq!(sorted, VAULT_HELPERS);
+
+        assert_eq!(
+            ApprovedHelper::VaultSshBridge.relative_path(),
+            "Contents/Frameworks/libvault_ssh_bridge.dylib"
+        );
+        assert!(ApprovedHelper::VaultSshBridge.is_dylib());
+        assert_eq!(ApprovedHelper::VaultSshBridge.nested_bundle_path(), None);
+        assert_eq!(
+            ApprovedHelper::VaultSshBridge.identifier(),
+            "libvault_ssh_bridge"
+        );
+        assert!(
+            ApprovedHelper::VaultSshBridge
+                .allowed_entitlements()
+                .is_empty()
+        );
+        assert!(
+            ApprovedHelper::VaultSshBridge
+                .entitlement_entries()
+                .is_empty()
+        );
+
+        assert_eq!(
+            ApprovedHelper::VaultChromeBridge.relative_path(),
+            "Contents/Helpers/VaultChromeBridge"
+        );
+        assert!(!ApprovedHelper::VaultChromeBridge.is_dylib());
+        assert_eq!(ApprovedHelper::VaultChromeBridge.nested_bundle_path(), None);
+        assert_eq!(
+            ApprovedHelper::VaultChromeBridge.identifier(),
+            "com.nckrtl.vault.chrome-bridge"
+        );
+        assert_eq!(
+            ApprovedHelper::VaultChromeBridge.entitlement_entries(),
+            VAULT_CHROME_BRIDGE_ENTITLEMENTS
+        );
+
+        assert_eq!(
+            ApprovedHelper::VaultMacAutoFill.relative_path(),
+            "Contents/PlugIns/VaultMacAutoFill.appex/Contents/MacOS/VaultMacAutoFill"
+        );
+        assert!(ApprovedHelper::VaultMacAutoFill.is_appex_bundle());
+        assert_eq!(
+            ApprovedHelper::VaultMacAutoFill.nested_bundle_path(),
+            Some(VAULT_MAC_AUTOFILL_BUNDLE_PATH)
+        );
+        assert_eq!(
+            ApprovedHelper::VaultMacAutoFill.identifier(),
+            "com.nckrtl.vault.mac.autofill"
+        );
+        assert_eq!(
+            ApprovedHelper::VaultMacAutoFill.extension_point_identifier(),
+            Some(VAULT_AUTOFILL_EXTENSION_POINT)
+        );
+        assert_eq!(
+            ApprovedHelper::VaultMacAutoFill.entitlement_entries(),
+            VAULT_AUTOFILL_ENTITLEMENTS
+        );
+
+        assert_eq!(
+            ApprovedHelper::VaultSafariMac.relative_path(),
+            "Contents/PlugIns/VaultSafariMac.appex/Contents/MacOS/VaultSafariMac"
+        );
+        assert!(ApprovedHelper::VaultSafariMac.is_appex_bundle());
+        assert_eq!(
+            ApprovedHelper::VaultSafariMac.nested_bundle_path(),
+            Some(VAULT_SAFARI_MAC_BUNDLE_PATH)
+        );
+        assert_eq!(
+            ApprovedHelper::VaultSafariMac.identifier(),
+            "com.nckrtl.vault.mac.safari"
+        );
+        assert_eq!(
+            ApprovedHelper::VaultSafariMac.extension_point_identifier(),
+            Some(VAULT_SAFARI_EXTENSION_POINT)
+        );
+        assert_eq!(
+            ApprovedHelper::VaultSafariMac.entitlement_entries(),
+            VAULT_SAFARI_ENTITLEMENTS
+        );
+        // Safari must NOT carry keychain-access-groups or autofill-credential-provider.
+        assert!(
+            !ApprovedHelper::VaultSafariMac
+                .allowed_entitlements()
+                .contains(&"keychain-access-groups")
+        );
+        assert!(
+            !ApprovedHelper::VaultSafariMac
+                .allowed_entitlements()
+                .contains(
+                    &"com.apple.developer.authentication-services.autofill-credential-provider"
+                )
+        );
+
+        let order = AppSignOrder {
+            bundle: ApprovedBundle::Vault,
+            helpers: VAULT_HELPERS.to_vec(),
+            expected_bundle_id: "com.nckrtl.vault.mac".into(),
+            release_version: "0.36.6".into(),
+            source_commit: SAMPLE_COMMIT.into(),
+            signed_cef_runtime: None,
+            input: InputArchive {
+                object: ObjectKey::parse("in-vault-01").expect("key"),
+                sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
+                bytes: 25_000_000,
+            },
+            output_object: ObjectKey::parse("out-vault-01").expect("key"),
+        };
+        order.validate().expect("vault order valid");
+
+        let wire = serde_json::to_value(&order).expect("serialize");
+        assert_eq!(wire["bundle"], json!("vault"));
+        assert_eq!(
+            wire["helpers"],
+            json!([
+                "vault_ssh_bridge",
+                "vault_chrome_bridge",
+                "vault_mac_autofill",
+                "vault_safari_mac"
+            ])
+        );
+        assert!(wire.get("signed_cef_runtime").is_none());
+        let back: AppSignOrder = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back, order);
+
+        // Missing helper, extra helper, or CEF binding fails closed.
+        let mut missing_helper = order.clone();
+        missing_helper.helpers.pop();
+        assert!(missing_helper.validate().is_err());
+
+        let mut extra_helper = order.clone();
+        extra_helper.helpers.push(ApprovedHelper::OperatorNative);
+        assert!(extra_helper.validate().is_err());
+
+        let mut with_cef = order.clone();
+        with_cef.signed_cef_runtime = Some(sample_signed_cef_binding());
+        assert!(with_cef.validate().is_err());
+
+        let receipt = AppSignReceipt {
+            bundle: ApprovedBundle::Vault,
+            bundle_id: "com.nckrtl.vault.mac".into(),
+            team_id: TRUSTED_TEAM_ID.into(),
+            signed_helpers: VAULT_HELPERS.to_vec(),
+            signed_cef_runtime: None,
+            sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
+            bytes: 25_100_000,
+            output: OutputObjectRef {
+                bucket: "orbit-out-mini".into(),
+                object: order.output_object.clone(),
+            },
+        };
+        receipt
+            .validate_against(&order, "orbit-out-mini")
+            .expect("vault receipt valid");
+    }
+
+    #[cfg(feature = "macos-signing-plist")]
+    #[test]
+    fn vault_plist_launch_agent_appex_and_provisioning_profile_validators() {
+        let valid_agent = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>group.com.nckrtl.vault.connected-apps</string>
+    <key>BundleProgram</key><string>Contents/MacOS/Vault</string>
+    <key>ProgramArguments</key><array><string>Vault</string><string>--connected-apps-agent</string></array>
+    <key>MachServices</key><dict><key>group.com.nckrtl.vault.connected-apps</key><true/></dict>
+</dict>
+</plist>"#;
+        validate_vault_launch_agent_plist(valid_agent).expect("valid launch agent");
+
+        // Reject unexpected keys (Program, WatchPaths, StartInterval).
+        let extra_key_agent = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>Label</key><string>group.com.nckrtl.vault.connected-apps</string>
+    <key>BundleProgram</key><string>Contents/MacOS/Vault</string>
+    <key>Program</key><string>/bin/sh</string>
+    <key>ProgramArguments</key><array><string>Vault</string><string>--connected-apps-agent</string></array>
+    <key>MachServices</key><dict><key>group.com.nckrtl.vault.connected-apps</key><true/></dict>
+</dict></plist>"#;
+        assert!(validate_vault_launch_agent_plist(extra_key_agent).is_err());
+
+        let wrong_arg_agent = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>Label</key><string>group.com.nckrtl.vault.connected-apps</string>
+    <key>BundleProgram</key><string>Contents/MacOS/Vault</string>
+    <key>ProgramArguments</key><array><string>Vault</string><string>--evil</string></array>
+    <key>MachServices</key><dict><key>group.com.nckrtl.vault.connected-apps</key><true/></dict>
+</dict></plist>"#;
+        assert!(validate_vault_launch_agent_plist(wrong_arg_agent).is_err());
+
+        // Appex Info.plist validation (AutoFill + Safari).
+        let valid_autofill = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac.autofill</string>
+    <key>CFBundleExecutable</key><string>VaultMacAutoFill</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleShortVersionString</key><string>0.36.6</string>
+    <key>VaultKeychainGroup</key><string>9SVJ4SYB9B.com.nckrtl.vault.shared</string>
+    <key>NSExtension</key><dict>
+        <key>NSExtensionPointIdentifier</key><string>com.apple.authentication-services-credential-provider-ui</string>
+    </dict>
+</dict></plist>"#;
+        validate_vault_appex_info_plist(ApprovedHelper::VaultMacAutoFill, valid_autofill, "0.36.6")
+            .expect("valid autofill appex plist");
+        assert!(
+            validate_vault_appex_info_plist(
+                ApprovedHelper::VaultMacAutoFill,
+                valid_autofill,
+                "0.36.7"
+            )
+            .is_err()
+        );
+
+        let missing_kc_autofill = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac.autofill</string>
+    <key>CFBundleExecutable</key><string>VaultMacAutoFill</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleShortVersionString</key><string>0.36.6</string>
+    <key>NSExtension</key><dict>
+        <key>NSExtensionPointIdentifier</key><string>com.apple.authentication-services-credential-provider-ui</string>
+    </dict>
+</dict></plist>"#;
+        assert!(
+            validate_vault_appex_info_plist(
+                ApprovedHelper::VaultMacAutoFill,
+                missing_kc_autofill,
+                "0.36.6"
+            )
+            .is_err()
+        );
+
+        let valid_safari = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>com.nckrtl.vault.mac.safari</string>
+    <key>CFBundleExecutable</key><string>VaultSafariMac</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleShortVersionString</key><string>0.36.6</string>
+    <key>NSExtension</key><dict>
+        <key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string>
+    </dict>
+</dict></plist>"#;
+        validate_vault_appex_info_plist(ApprovedHelper::VaultSafariMac, valid_safari, "0.36.6")
+            .expect("valid safari appex plist");
+
+        // Provisioning profile validation.
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let valid_profile = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>UUID</key><string>016f37d9-ff26-4f2c-9df0-69b1a68e6e8f</string>
+    <key>Platform</key><array><string>OSX</string></array>
+    <key>TeamIdentifier</key><array><string>9SVJ4SYB9B</string></array>
+    <key>ProvisionsAllDevices</key><true/>
+    <key>ExpirationDate</key><date>2044-10-08T23:23:22Z</date>
+    <key>Entitlements</key><dict>
+        <key>com.apple.application-identifier</key><string>9SVJ4SYB9B.com.nckrtl.vault.mac</string>
+        <key>com.apple.developer.team-identifier</key><string>9SVJ4SYB9B</string>
+        <key>com.apple.developer.authentication-services.autofill-credential-provider</key><true/>
+        <key>com.apple.security.application-groups</key><array><string>group.com.nckrtl.vault</string><string>9SVJ4SYB9B.*</string></array>
+        <key>keychain-access-groups</key><array><string>9SVJ4SYB9B.*</string></array>
+    </dict>
+</dict></plist>"#;
+        validate_vault_provisioning_profile_plist(
+            &VAULT_PROVISIONING_PROFILES[0],
+            valid_profile,
+            now,
+        )
+        .expect("valid vault mac provisioning profile");
+
+        // Expired profile rejected.
+        let future_now = chrono::DateTime::parse_from_rfc3339("2045-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert!(
+            validate_vault_provisioning_profile_plist(
+                &VAULT_PROVISIONING_PROFILES[0],
+                valid_profile,
+                future_now
+            )
+            .is_err()
+        );
+        // Wrong target spec (UUID/app-id mismatch) rejected.
+        assert!(
+            validate_vault_provisioning_profile_plist(
+                &VAULT_PROVISIONING_PROFILES[1],
+                valid_profile,
+                now
+            )
+            .is_err()
+        );
     }
 }
