@@ -122,7 +122,7 @@ impl Host {
         self.path(&format!("{}.peer-input.json", self.interface))
     }
 
-    /// Recorded host endpoint routes (`out_interface`, `source_ip`) for promoted Cluster LAN peers.
+    /// Pinned endpoint routes and in-flight probe start times for Cluster LAN peers.
     pub fn lan_routes(&self) -> PathBuf {
         self.path(&format!("{}.lan-routes.json", self.interface))
     }
