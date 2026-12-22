@@ -118,8 +118,10 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
     let failed = Arc::new(tokio::sync::Notify::new());
     let notify = Arc::clone(&failed);
     let router = Router::new()
-        .route("/v8/management/credentials", get(|| async {
-            Json(json!({"files":[{"name":"private.json", "email":"private@example.test", "provider":"codex",
+        .route("/v8/management/credentials", get(|State(state): State<Arc<AtomicU8>>| async move {
+            let renamed = state.load(Ordering::SeqCst) >= 2;
+            Json(json!({"files":[{"name":"private.json", "provider":"codex",
+                "email":(!renamed).then_some("private@example.test"), "label":renamed.then_some("codex"),
                 "account_id":"private-account", "access_token":"private-token"}]}))
         }))
         .route("/v8/management/credentials/models", get(move |State(state): State<Arc<AtomicU8>>| async move {
@@ -130,11 +132,11 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
                 json!({"id":"other","display_name":"Astra sk-ant-private"}),
             ];
             let stage = state.load(Ordering::SeqCst);
-            if stage == 3 {
+            if stage == 4 {
                 notify.notify_one();
                 return Json(json!({"error":"private-error"}));
             }
-            if stage == 2 { rows.clear(); }
+            if stage == 3 { rows.clear(); }
             if stage != 0 { rows.push(json!({"id":"gpt-6.10-astra","display_name":"GPT-6.10 Astra"})); }
             Json(json!({"models":rows}))
         }))
@@ -210,26 +212,30 @@ async fn live_nats_model_family_pin_refresh_replay_and_refusals() {
             assert!(!body.to_string().contains("private"));
         }
         assert_eq!(call(&s, Method::GET, PATH, None).await, pinned);
-        // Restart the worker with identical inputs. The next event must still
-        // be the missing member, with no intermediate refresh or repeat pin.
+        // Change just the account label on restart. The next public event must
+        // still be the missing member, with no intermediate refresh or repeat pin.
         assert_eq!(switch(&s, "ai-router", "disable").await.0, StatusCode::OK);
+        phase.store(2, Ordering::SeqCst);
         let snapshot_key = "snapshot";
         let mut snapshots = bucket.watch(snapshot_key).await.unwrap();
         assert_eq!(switch(&s, "ai-router", "enable").await.0, StatusCode::OK);
-        timeout(LIMIT, snapshots.next())
+        let refreshed = timeout(LIMIT, snapshots.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        let stored: Value = serde_json::from_slice(&refreshed.value).unwrap();
+        assert_eq!(stored["accounts"][0]["label"], "codex");
+        assert_eq!(stored["catalog"], pinned.1["catalog"]);
         assert_eq!(call(&s, Method::GET, PATH, None).await, pinned);
-        phase.store(2, Ordering::SeqCst);
+        phase.store(3, Ordering::SeqCst);
         setup().await;
         let missing = next(4).await;
         assert_eq!(
             missing["catalog"]["families"],
             cases["unavailable"]["answer"]["catalog"]["families"]
         );
-        phase.store(3, Ordering::SeqCst);
+        phase.store(4, Ordering::SeqCst);
         setup().await;
         timeout(LIMIT, failed.notified()).await.unwrap();
         assert_eq!(switch(&s, "ai-router", "disable").await.0, StatusCode::OK);

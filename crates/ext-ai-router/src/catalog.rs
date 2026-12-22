@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::{
     aliases, api,
-    snapshot::{self, Metadata, Model, Snapshot},
+    snapshot::{self, Model, Snapshot},
 };
 
 const FAMILIES: &[(&str, &[&str])] = &[
@@ -84,6 +84,14 @@ fn curated(provider: &str, family: &str) -> bool {
     FAMILIES
         .iter()
         .any(|&(p, keys)| p == provider && keys.contains(&family))
+}
+
+// A native ID remains public even when an account label happens to match
+// part of it. Family membership still requires the correct provider and offer.
+pub(crate) fn native_model_id(id: &str) -> bool {
+    FAMILIES
+        .iter()
+        .any(|(provider, _)| release(provider, id).is_some())
 }
 
 fn numeric(raw: &str) -> Option<Vec<u32>> {
@@ -207,10 +215,10 @@ impl Snapshot {
 }
 
 impl Catalog {
-    pub(crate) fn restore(&self, models: &mut [Model], metadata: &Metadata<'_>) -> HostResult<()> {
+    pub(crate) fn restore(&self, models: &mut [Model]) -> HostResult<()> {
         for row in &self.families {
             if let Some(pin) = &row.pin
-                && (!metadata.public_id(pin)
+                && (!snapshot::valid_id(pin)
                     || !matches!(release(&row.provider, pin), Some((key, _, false)) if key == row.family))
             {
                 return Err(snapshot::unavailable());

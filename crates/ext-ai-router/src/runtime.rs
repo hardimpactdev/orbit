@@ -245,7 +245,7 @@ async fn save(bucket: &jetstream::kv::Store, snapshot: &Snapshot) -> HostResult<
     // retained value so the next normal collection also repairs a missed publish.
     let catalog = serde_json::to_vec(&snapshot.catalog).map_err(|_| unavailable())?;
     let retained = bucket.get(CATALOG_KEY).await.map_err(|_| unavailable())?;
-    let payload = serde_json::to_vec(snapshot).map_err(|_| unavailable())?;
+    let payload = snapshot::encode(snapshot)?;
     bucket
         .put(KEY, payload.into())
         .await

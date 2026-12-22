@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::catalog::Catalog;
+use crate::{
+    aliases,
+    catalog::{self, Catalog},
+};
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use orbit_extension::{Host, HostResult, Refusal};
@@ -125,35 +128,19 @@ impl<'a> Metadata<'a> {
         }
     }
 
-    fn sensitive(&self, value: &str) -> bool {
-        let lower = value.to_ascii_lowercase();
-        [
-            "bearer",
-            "token",
-            "secret",
-            "password",
-            "credential",
-            "api_key",
-            "api-key",
-            "sk-",
-            ".json",
-            "://",
-        ]
-        .iter()
-        .any(|marker| lower.contains(marker))
-            || self
-                .private
-                .iter()
-                .any(|&private| value == private || (private.len() >= 6 && value.contains(private)))
-            || orbit_gateway_core::redact::redact_credentials(value) != value
+    fn contains_private(&self, value: &str) -> bool {
+        self.private
+            .iter()
+            .any(|&private| value == private || (private.len() >= 6 && value.contains(private)))
     }
 
-    pub(crate) fn public_id(&self, value: &str) -> bool {
-        (1..=256).contains(&value.len())
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.:/[]".contains(&b))
-            && !self.sensitive(value)
+    pub(crate) fn provider_key(&self, value: &str) -> bool {
+        aliases::provider(value).is_some_and(|p| p.as_str() == value)
+            || (valid_id(value) && !self.contains_private(value))
+    }
+
+    pub(crate) fn model_id(&self, value: &str) -> bool {
+        valid_id(value) && (!self.contains_private(value) || catalog::native_model_id(value))
     }
 
     pub(crate) fn display_name(&self, name: &str) -> Option<String> {
@@ -163,9 +150,37 @@ impl<'a> Metadata<'a> {
             && name
                 .chars()
                 .all(|c| c.is_alphanumeric() || " .-_()+/".contains(c))
-            && !self.sensitive(name))
+            && !self.contains_private(name)
+            && !sensitive(name))
         .then(|| name.to_owned())
     }
+}
+
+fn sensitive(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    [
+        "bearer",
+        "token",
+        "secret",
+        "password",
+        "credential",
+        "api_key",
+        "api-key",
+        "sk-",
+        ".json",
+        "://",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        || orbit_gateway_core::redact::redact_credentials(value) != value
+}
+
+pub(crate) fn valid_id(value: &str) -> bool {
+    (1..=256).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:/[]".contains(&b))
+        && !sensitive(value)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -232,7 +247,17 @@ pub(crate) async fn load(bucket: &jetstream::kv::Store) -> HostResult<Option<Sna
     entry.map(|payload| decode(&payload)).transpose()
 }
 
-fn decode(payload: &[u8]) -> HostResult<Snapshot> {
+// A committed snapshot is the starting point for both refresh and PATCH.
+// Check the actual bytes before replacing the last readable revision.
+pub(crate) fn encode(snapshot: &Snapshot) -> HostResult<Vec<u8>> {
+    let payload = serde_json::to_vec(snapshot).map_err(|_| unavailable())?;
+    if decode(&payload)?.catalog != snapshot.catalog {
+        return Err(unavailable());
+    }
+    Ok(payload)
+}
+
+pub(crate) fn decode(payload: &[u8]) -> HostResult<Snapshot> {
     let mut snapshot: Snapshot = serde_json::from_slice(payload).map_err(|_| unavailable())?;
     let metadata = Metadata::new(snapshot.accounts.iter().flat_map(|account| {
         [
@@ -244,12 +269,12 @@ fn decode(payload: &[u8]) -> HostResult<Snapshot> {
     // Only names and validated pins survive from a stored catalog. Rebuild
     // all public rows from sanitized data, including on pre-catalog upgrades.
     let previous = std::mem::take(&mut snapshot.catalog);
-    previous.restore(&mut snapshot.models, &metadata)?;
+    previous.restore(&mut snapshot.models)?;
     snapshot.models.retain_mut(|row| {
-        if !metadata.public_id(&row.id) || !metadata.public_id(&row.provider) {
+        if !metadata.model_id(&row.id) || !metadata.provider_key(&row.provider) {
             return false;
         }
-        row.canonical_id = row.canonical_id.take().filter(|id| metadata.public_id(id));
+        row.canonical_id = row.canonical_id.take().filter(|id| metadata.model_id(id));
         row.display_name = row
             .display_name
             .as_deref()
@@ -299,6 +324,29 @@ mod tests {
         }
         assert_eq!(
             decode(b"private").unwrap_err().code,
+            "ai_router.snapshot_unavailable"
+        );
+    }
+
+    #[test]
+    fn model_family_write_refuses_unreadable_or_inconsistent_catalog() {
+        let mut snapshot = decode(
+            br#"{
+            "collected_at":"2026-12-22T00:00:00Z", "accounts":[], "providers":[],
+            "models":[{"provider":"codex","id":"gpt-6-astra"}],
+            "offered":{"codex":["gpt-6-astra"]}
+        }"#,
+        )
+        .unwrap();
+        let mut catalog = serde_json::to_value(&snapshot.catalog).unwrap();
+        catalog["families"][0]["pin"] = serde_json::json!("private@example.test");
+        snapshot.catalog = serde_json::from_value(catalog).unwrap();
+        let refusal = encode(&snapshot).unwrap_err();
+        assert_eq!(refusal.code, "ai_router.snapshot_unavailable");
+        assert!(!refusal.body().to_string().contains("private"));
+        snapshot.catalog = Catalog::default();
+        assert_eq!(
+            encode(&snapshot).unwrap_err().code,
             "ai_router.snapshot_unavailable"
         );
     }

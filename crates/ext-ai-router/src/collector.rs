@@ -178,7 +178,7 @@ impl Inventory {
             .models
             .iter()
             .map(|model| model.id.as_str())
-            .filter(|id| metadata.public_id(id))
+            .filter(|id| metadata.model_id(id))
             .collect();
         if let Some(provider) = provider.filter(|_| !file.disabled) {
             self.offered
@@ -198,7 +198,7 @@ impl Inventory {
                 .or_else(|| provider.map(Provider::as_str))
                 .or_else(|| nonempty(file.provider.as_deref()))
                 .or_else(|| nonempty(file.kind.as_deref()));
-            let Some(owner) = owner.filter(|s| metadata.public_id(s)) else {
+            let Some(owner) = owner.filter(|s| metadata.provider_key(s)) else {
                 continue;
             };
             let index = self
@@ -568,6 +568,57 @@ mod tests {
             json!([{"id":"gpt-6-astra","provider":"codex"}])
         );
         assert_eq!(answer["catalog"]["families"][0]["effective"], "gpt-6-astra");
+    }
+
+    #[test]
+    fn model_family_account_rename_preserves_offered_pin_and_clear() {
+        const PINNED: &str = "claude-haiku-4-5-20251001";
+        const NEWER: &str = "claude-haiku-4-6";
+        let collect = |label: &str| {
+            let file: AuthFile = serde_json::from_value(json!({
+                "provider":"claude", "name":"private.json", "label":label
+            }))
+            .unwrap();
+            let models = serde_json::from_value(json!({"models":[
+                {"id":PINNED}, {"id":NEWER, "display_name":label},
+                {"id":"other", "owned_by":format!("owner-{label}")},
+                {"id":format!("unmapped-{label}")}
+            ]}))
+            .unwrap();
+            let mut inventory = Inventory::default();
+            inventory.add(&file, &models, &Metadata::new(file.private_values()));
+            inventory.snapshot(vec![file.account(Provider::Claude)])
+        };
+        let mut pin = Pin {
+            provider: "claude".into(),
+            family: "haiku".into(),
+            model: Some(PINNED.into()),
+        };
+        let mut first = collect("personal");
+        assert!(first.change_pin(&pin).unwrap());
+        let mut renamed = collect("claude");
+        renamed.refresh_catalog(&first.catalog).unwrap();
+        let payload = crate::snapshot::encode(&renamed).unwrap();
+        let mut loaded = crate::snapshot::decode(&payload).unwrap();
+        assert_eq!(loaded.catalog, renamed.catalog);
+        assert_eq!(loaded.catalog, first.catalog);
+        assert_eq!(loaded.models.len(), 2);
+        let catalog = serde_json::to_value(&loaded.catalog).unwrap();
+        assert_eq!(catalog["families"][0]["effective"], PINNED);
+        assert_eq!(catalog["families"][0]["pin"], PINNED);
+        assert!(
+            catalog["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m.get("display_name").is_none())
+        );
+        pin.model = None;
+        assert!(loaded.change_pin(&pin).unwrap());
+        let cleared = crate::snapshot::decode(&crate::snapshot::encode(&loaded).unwrap()).unwrap();
+        let catalog = serde_json::to_value(cleared.catalog).unwrap();
+        assert!(catalog["families"][0]["pin"].is_null());
+        assert_eq!(catalog["families"][0]["effective"], NEWER);
     }
 
     #[test]
