@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { attest } from "../lib/world";
 import { readWorld } from "../lib/incus";
 import { api, get, observe, subscribe } from "../lib/api";
-import { inputRules, listen, probe, removeHandle } from "../lib/traffic";
+import { inputRules, listen, probe, removeHandle, withAgentPaused } from "../lib/traffic";
 import { operationFact, ruleFact, timings } from "../lib/evidence";
 import { checkConnection } from "./traffic";
 
@@ -31,13 +31,17 @@ test("firewall-rule:create controls fresh TCP connections", async () => {
   });
   const stored = () => get(w, list)[0].rules;
 
-  function traffic(stage: string, expected: "both" | "only-allowed" | "none") {
+  function traffic(
+    stage: string,
+    expected: "both" | "only-allowed" | "none",
+    first?: ReturnType<typeof probe>,
+  ) {
     const probes = [];
     facts.push({ stage, probes });
     const effects: Record<number, number> = {};
     for (const peer of ["allowed", "denied"] as const) {
       for (const port of ports) {
-        const sample = probe(w, peer, port);
+        const sample = first?.peer === peer && first.port === port ? first : probe(w, peer, port);
         effects[port] ??= now();
         probes.push(sample);
         checkConnection(
@@ -55,13 +59,15 @@ test("firewall-rule:create controls fresh TCP connections", async () => {
       probes.push(listener);
       checkConnection(listener, true);
     }
-    return effects;
+    return { stage, effects };
   }
 
   async function mutate(request: ReturnType<typeof body> | number, outcome: string) {
     const start = now();
     const deleting = typeof request === "number";
-    const reply = deleting ? api(w, path + "/" + request, "DELETE") : api(w, path, "POST", request);
+    const method = deleting ? "DELETE" : "POST";
+    const endpoint = deleting ? path + "/" + request : path;
+    const reply = api(w, endpoint, method, deleting ? undefined : request);
     const admitted = now();
     expect(reply.status).toBe(202);
     const id = reply.data.id;
@@ -72,6 +78,7 @@ test("firewall-rule:create controls fresh TCP connections", async () => {
     const fact = {
       ...operationFact(op),
       request,
+      http: { method, path: endpoint, status: reply.status },
       transport,
       admission_ms: admitted - start,
       terminal_ms: terminalAt - start,
@@ -89,8 +96,8 @@ test("firewall-rule:create controls fresh TCP connections", async () => {
     return {
       rule,
       id,
-      finish(effects: Record<number, number>, chartId?: string) {
-        Object.assign(fact, timings(start, admitted, terminalAt, effects[port], now()));
+      finish({ stage, effects }: ReturnType<typeof traffic>, chartId?: string) {
+        Object.assign(fact, { stage }, timings(start, admitted, terminalAt, effects[port], now()));
         if (chartId)
           outcomes.push({ id: chartId, operation: id, status: op.status, code: op.result.outcome });
       },
@@ -179,7 +186,10 @@ test("firewall-rule:create controls fresh TCP connections", async () => {
       const reply = api(w, path, "POST", request);
       expect(reply.status).toBe(status);
       expect(reply.code).toBe(code);
-      facts.push({ request, status: reply.status, code: reply.code });
+      facts.push({
+        request,
+        http: { method: "POST", path, status: reply.status, code: reply.code },
+      });
       const after = records();
       expect(after.ids).toEqual(before.ids);
       expect(Bun.deepEquals(after.rules, before.rules)).toBe(true);
@@ -197,17 +207,23 @@ test("firewall-rule:create controls fresh TCP connections", async () => {
     const again = await mutate(body("allow", 19410, source, "sabotage"), "applied");
     again.finish(traffic("restored", "only-allowed"), "applied-allow");
 
-    const comment = "orbit:rule-" + again.rule;
-    const matches = inputRules(w).filter((r: any) => r.comment === comment);
-    expect(matches).toHaveLength(1);
-    const [{ handle, expr }] = matches;
-    expect(expr.some((e: any) => "accept" in e)).toBe(true);
-    removeHandle(w, handle);
-    const after = inputRules(w).map((r: any) => r.comment);
-    facts.push({ removed: { comment, handle }, remaining: after });
-    expect(after).not.toContain(comment);
-    for (const deny of denies) expect(after).toContain("orbit:rule-" + deny.rule);
-    traffic("sabotage", "none");
+    const agent = identity.processes.find((p) => p.service === "orbit-agent")!;
+    const sabotaged = withAgentPaused(w, agent.pid, () => {
+      const comment = "orbit:rule-" + again.rule;
+      const matches = inputRules(w).filter((r: any) => r.comment === comment);
+      expect(matches).toHaveLength(1);
+      const [{ handle, expr }] = matches;
+      expect(expr.some((e: any) => "accept" in e)).toBe(true);
+      removeHandle(w, handle);
+      const sample = probe(w, "allowed", 19410);
+      const after = inputRules(w).map((r: any) => r.comment);
+      facts.push({ removed: { comment, handle }, paused_agent_pid: agent.pid, remaining: after });
+      expect(after).not.toContain(comment);
+      for (const deny of denies) expect(after).toContain("orbit:rule-" + deny.rule);
+      return sample;
+    });
+    // Reuse the one connection attempted while reconciliation was suspended.
+    traffic("sabotage", "none", sabotaged);
     expect(attest(w).digest).toBe(identity.digest);
     receipt.passed = true;
   } finally {

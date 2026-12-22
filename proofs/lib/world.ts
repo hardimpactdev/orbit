@@ -1,16 +1,7 @@
 import { existsSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes, createHash } from "node:crypto";
-import {
-  command,
-  exec,
-  guests,
-  incus,
-  memory,
-  readWorld,
-  script,
-  until,
-  type World,
-} from "./incus";
+import { exec, guests, incus, memory, readWorld, script, until, type World } from "./incus";
+import { bin, hash, sha, verifiedBuild } from "./candidates";
 import { api, get, observe, Events } from "./api";
 
 const runtime = "/opt/orbit-runtime/current/bin";
@@ -19,10 +10,6 @@ const services = [
   ["gateway", "orbit-gateway", runtime],
   ["app-dev", "orbit-agent", agent],
 ] as const;
-const bin = process.env.WORLD_BIN || "target/debug";
-const sha = () => command(["git", "rev-parse", "HEAD"]);
-const hash = (file: string) => command(["sha256sum", file]).split(" ")[0];
-
 export function verifyProcess(expected: string, before: string, after: string, hashes: string[]) {
   if (
     !/^[1-9]\d*$/.test(before) ||
@@ -302,10 +289,7 @@ export function down(w: World, run = incus) {
 export async function manage(action: string, path: string) {
   if (action === "down" && !existsSync(path)) return { removed: false };
   if (action === "up") {
-    const build_sha = sha();
-    if (command([bin + "/orbit-gateway", "--version"]) !== "orbit-gateway " + build_sha)
-      throw Error("build Gateway with ORBIT_GATEWAY_BUILD_COMMIT set to HEAD");
-    const candidates = Object.fromEntries(services.map(([, s]) => [s, hash(bin + "/" + s)]));
+    const { build_sha, candidates } = verifiedBuild();
     writeFileSync(
       path,
       JSON.stringify({ id: "op" + randomBytes(6).toString("hex"), build_sha, candidates, ips: {} }),

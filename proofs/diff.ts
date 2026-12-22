@@ -1,12 +1,18 @@
+import { isIPv4 } from "node:net";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const required = [
-  "applied-deny",
-  "applied-allow",
-  "unchanged-repeat",
-  "refused-protected-port",
-  "refused-conflict",
-];
+// Each chart ID describes a particular request and a particular kind of evidence.
+// A missing Operation never converts a successful create into an HTTP refusal.
+const requirements = new Map([
+  [
+    "applied-deny",
+    { kind: "operation", action: "deny", ports: ["19410", "19419"], restricted: false },
+  ],
+  ["applied-allow", { kind: "operation", action: "allow", ports: ["19410"], restricted: true }],
+  ["unchanged-repeat", { kind: "operation", action: "allow", ports: ["19410"], restricted: true }],
+  ["refused-protected-port", { kind: "refusal", action: "deny", ports: ["22"], restricted: false }],
+  ["refused-conflict", { kind: "refusal", action: "deny", ports: ["19410"], restricted: true }],
+]);
 type Outcome = { id: string; status: string; code: string; operation?: string };
 export function chart(): Outcome[] {
   const result = Bun.spawnSync([
@@ -24,12 +30,12 @@ export function coverage(rows: Outcome[], exported = chart()) {
   const errors = [];
   for (const row of rows) {
     const expected = exported.find((o) => o.id === row.id);
-    if (!expected || !required.includes(row.id)) errors.push("unknown outcome " + row.id);
+    if (!expected || !requirements.has(row.id)) errors.push("unknown outcome " + row.id);
     else if (expected.status !== row.status || expected.code !== row.code)
       errors.push("mismatched outcome " + row.id);
     else covered.add(row.id);
   }
-  for (const id of required) if (!covered.has(id)) errors.push("missing " + id);
+  for (const id of requirements.keys()) if (!covered.has(id)) errors.push("missing " + id);
   return {
     covered: [...covered],
     unexercised: exported.map((o) => o.id).filter((id) => !covered.has(id)),
@@ -37,29 +43,79 @@ export function coverage(rows: Outcome[], exported = chart()) {
   };
 }
 
-// An outcome belongs to a measured Operation or the observed HTTP refusal.
-// Offline chart fixtures have neither and must never add coverage to an artifact.
-export function compare(receipt: {
+type Receipt = {
   outcomes: Outcome[];
   facts: any[];
+  ips?: { allowed: string };
   identity: { digest: string };
   build_sha: string;
-}) {
+};
+
+function witnessed(row: Outcome, { facts, ips }: Receipt) {
+  const spec = requirements.get(row.id);
+  if (!spec || (spec.restricted && !isIPv4(ips?.allowed ?? ""))) return false;
+  const source = spec.restricted ? ips!.allowed + "/32" : "any";
+  return facts.some((f) => {
+    const { request, http } = f;
+    if (
+      http?.method !== "POST" ||
+      http.path !== "/nodes/app-dev/firewall-rules" ||
+      request?.protocol !== "tcp" ||
+      request.action !== spec.action ||
+      !spec.ports.includes(request.port) ||
+      request.source !== source
+    )
+      return false;
+
+    if (spec.kind === "refusal") {
+      return (
+        row.operation === undefined && http.status === Number(row.status) && http.code === row.code
+      );
+    }
+    const { admission_ms, terminal_ms, effect_ms, verify_ms } = f;
+    if (
+      typeof row.operation !== "string" ||
+      !row.operation.trim() ||
+      f.id !== row.operation ||
+      http.status !== 202 ||
+      f.kind !== "firewall." + spec.action ||
+      f.status !== row.status ||
+      f.outcome !== row.code ||
+      !Number.isSafeInteger(f.rule_id) ||
+      f.rule_id <= 0 ||
+      !["operation.updated", "http"].includes(f.transport) ||
+      ![admission_ms, terminal_ms, effect_ms, verify_ms].every(Number.isFinite) ||
+      admission_ms < 0 ||
+      terminal_ms < admission_ms ||
+      effect_ms <= terminal_ms ||
+      verify_ms < effect_ms
+    )
+      return false;
+    // Link effect_ms to the first peer sample on the requested port. The
+    // individual test checks the traffic verdict for every connection.
+    return (
+      typeof f.stage === "string" &&
+      facts.some(
+        (group) =>
+          group.stage === f.stage &&
+          Array.isArray(group.probes) &&
+          group.probes.some(
+            (p: any) =>
+              p.peer === "allowed" &&
+              p.port === Number(request.port) &&
+              ["connect=0", "connect=124"].includes(p.output),
+          ),
+      )
+    );
+  });
+}
+
+export function compare(receipt: Receipt) {
   if (!/^[a-f0-9]{64}$/.test(receipt.identity?.digest) || !/^[a-f0-9]{40}$/.test(receipt.build_sha))
     throw Error("missing execution identity");
   const errors = [];
   const executed = receipt.outcomes.filter((row) => {
-    const found = receipt.facts.some((f) =>
-      row.operation
-        ? f.id === row.operation &&
-          f.status === row.status &&
-          f.outcome === row.code &&
-          Number.isFinite(f.effect_ms) &&
-          f.transport &&
-          (row.id !== "applied-deny" || f.kind === "firewall.deny") &&
-          (row.id !== "applied-allow" || f.kind === "firewall.allow")
-        : f.request && String(f.status) === row.status && f.code === row.code,
-    );
+    const found = witnessed(row, receipt);
     if (!found) errors.push("no execution evidence for " + row.id);
     return found;
   });

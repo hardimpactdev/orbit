@@ -36,7 +36,7 @@ jobs:
           shared-key: proofs-spike
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build candidates
-        run: time dev/cargo.sh build --locked -p orbit-gateway -p orbit-agent --bin orbit-gateway --bin orbit-agent
+        run: time bun proofs/build.ts
       - name: Install NATS
         working-directory: ${{ runner.temp }}
         run: |

@@ -1,3 +1,5 @@
+import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { test, expect } from "bun:test";
 import { checkConnection } from "../firewall-rule/traffic";
 import { chart, coverage, compare } from "../diff";
@@ -110,4 +112,89 @@ test("compare to the real chart, including every uncovered ID and exact status/c
     expect(coverage([...rows, { ...rows[0], ...change }], exported).errors.length).toBeGreaterThan(
       0,
     );
+});
+
+test("diff CLI gives no credit for copied chart rows with empty requests and no Operations", () => {
+  const dir = mkdtempSync(tmpdir() + "/proof-");
+  try {
+    const path = dir + "/receipt.json";
+    const outcomes = chart().filter((o) =>
+      [
+        "applied-deny",
+        "applied-allow",
+        "unchanged-repeat",
+        "refused-protected-port",
+        "refused-conflict",
+      ].includes(o.id),
+    );
+    expect(outcomes).toHaveLength(5);
+    writeFileSync(
+      path,
+      JSON.stringify({
+        passed: true,
+        identity: { digest: "a".repeat(64) },
+        build_sha: "b".repeat(40),
+        outcomes,
+        facts: outcomes.map(({ status, code }) => ({ request: {}, status, code })),
+      }),
+    );
+    const result = Bun.spawnSync([process.execPath, "proofs/diff.ts"], {
+      env: { ...process.env, WORLD_RECEIPT: path },
+    });
+    expect(result.exitCode).toBe(1);
+    const diff = JSON.parse(readFileSync(path, "utf8")).coverage;
+    expect(diff.covered).toEqual([]);
+    for (const { id } of outcomes) expect(diff.errors).toContain("missing " + id);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("coverage links the actual scoped POST to a measured Operation or an HTTP refusal", () => {
+  const post = { method: "POST", path: "/nodes/app-dev/firewall-rules" };
+  const ips = { allowed: "192.0.2.1" };
+  const request = { action: "allow", protocol: "tcp", port: "19410", source: ips.allowed + "/32" };
+  const operation = {
+    ...operationFact({
+      id: "op1",
+      kind: "firewall.allow",
+      status: "succeeded",
+      result: { rule_id: 3, outcome: "applied" },
+    }),
+    stage: "restricted allow",
+    request,
+    http: { ...post, status: 202 },
+    transport: "operation.updated",
+    ...timings(0, 1, 2, 3, 4),
+  };
+  const traffic = {
+    stage: operation.stage,
+    probes: [{ peer: "allowed", port: 19410, output: "connect=0" }],
+  };
+  const refusal = {
+    request: { ...request, action: "deny" },
+    http: { ...post, status: 409, code: "firewall_rule.conflict" },
+  };
+  const receipt = {
+    outcomes: [
+      { id: "applied-allow", operation: "op1", status: "succeeded", code: "applied" },
+      { id: "refused-conflict", status: "409", code: "firewall_rule.conflict" },
+    ],
+    identity: { digest: "a".repeat(64) },
+    build_sha: "b".repeat(40),
+    ips,
+  };
+  const covered = (...facts: unknown[]) => compare({ ...receipt, facts }).covered;
+  expect(covered(operation, traffic, refusal)).toEqual(["applied-allow", "refused-conflict"]);
+  expect(
+    covered(operation, { ...refusal, request: { ...refusal.request, source: "any" } }),
+  ).toEqual([]);
+  expect(
+    covered({ ...operation, id: "op2" }, traffic, {
+      ...refusal,
+      http: { ...refusal.http, status: 422 },
+    }),
+  ).toEqual([]);
+  expect(covered({ ...operation, effect_ms: operation.terminal_ms }, traffic)).toEqual([]);
+  expect(covered({ ...operation, transport: "" }, traffic)).toEqual([]);
 });
