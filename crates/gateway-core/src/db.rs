@@ -1232,11 +1232,18 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     // A live release that settled: its record is already filled in, by the deploy or rollback job before it returned
     // (`deployments::finish`, or `interrupt::release` for a rollback a restart ended) or earlier in this transaction by
     // the release's settle hook (`gateway_release::records::finish`). Tell the extensions once it commits.
+    let transfer = matches!(
+        op.kind.as_str(),
+        crate::operations::kinds::INSTANCE_TRANSFER | crate::operations::kinds::ROLE_RELOCATE
+    );
     let deployment_settled = deployments::settled(&op.kind, &op.id.to_string()).await?;
     laravel::db::after_commit(move || async move {
         // The Operation ended: its holds go, and every waiter checks again.
         if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
             state.locks.release(id);
+            if transfer {
+                state.egress_changed.notify_one();
+            }
             if cleanup {
                 state.replica_cleanup.notify_one();
             }

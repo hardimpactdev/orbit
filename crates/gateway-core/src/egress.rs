@@ -6,9 +6,12 @@ use std::{
 };
 
 use async_nats::jetstream::{self, kv};
-use orbit_proto::egress::{self, Instance, Snapshot};
+use orbit_proto::egress::{self, Instance, Manifest, Request, Snapshot};
 
-use crate::{AppState, db, node_requests::NodeRequests};
+use crate::{
+    AppState, db,
+    node_requests::{NodeRequest, NodeRequests},
+};
 
 /// Keep membership and source lists for change detection even when their union is unchanged.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -46,9 +49,20 @@ impl Policy {
 async fn inventory() -> db::Result<BTreeMap<String, Policy>> {
     // One SQLite statement sees one committed version, including both ends of a move.
     let rows = db::sql(
-        "SELECT n.name, h.egress_allow_domains, i.id, i.project_id, p.egress_allow_domains
+        "WITH placement(id, node) AS (
+            SELECT id, node FROM instances
+            UNION SELECT id, worker_node FROM instances WHERE worker_node IS NOT NULL
+            UNION SELECT json_extract(params, '$.instance_id'), json_extract(params, '$.destination')
+                FROM operations WHERE kind = 'instance.transfer' AND status = 'running'
+            UNION SELECT member.value, o.node
+                FROM operations o, json_each(o.params, '$.instance_ids') member
+                WHERE o.kind = 'node.role_relocate' AND o.status = 'running'
+                  AND json_extract(o.params, '$.role') IN ('app-dev', 'app-prod')
+        )
+        SELECT n.name, h.egress_allow_domains, i.id, i.project_id, p.egress_allow_domains
         FROM nodes n CROSS JOIN hub_egress h
-        LEFT JOIN instances i ON i.node = n.name OR i.worker_node = n.name
+        LEFT JOIN placement m ON m.node = n.name
+        LEFT JOIN instances i ON i.id = m.id
         LEFT JOIN projects p ON p.id = i.project_id WHERE h.id = 1",
     )?
     .select()
@@ -108,10 +122,13 @@ pub async fn start(state: &AppState) -> anyhow::Result<Publisher> {
 }
 
 fn next_revision(stored: Option<&[u8]>) -> anyhow::Result<u64> {
-    let revision = stored
-        .map(Snapshot::decode)
-        .transpose()?
-        .map_or(0, |snapshot| snapshot.revision);
+    let revision = match stored {
+        None => 0,
+        Some(head) => match Manifest::parse(head) {
+            Some(manifest) => manifest.revision,
+            None => Snapshot::decode(head)?.revision,
+        },
+    };
     revision
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("egress revision exhausted"))
@@ -152,12 +169,58 @@ impl Publisher {
         let entry = self.store.entry(&key).await?;
         let expected = entry.as_ref().map_or(0, |entry| entry.revision);
         let next = next_revision(entry.as_ref().map(|entry| entry.value.as_ref()))?;
-        let body = axum::body::Bytes::from(policy.snapshot(next, origin).encode(self.max_payload)?);
+        let (body, parts) = policy.snapshot(next, origin).encode(self.max_payload)?;
+        if !parts.is_empty() {
+            let manifest: Manifest = serde_json::from_slice(&body)?;
+            for (index, part) in parts.into_iter().enumerate() {
+                self.store.put(manifest.key(node, index), part).await?;
+            }
+        }
         // Core NATS delivers a CAS attempt before JetStream can reject it. Only
         // announce a snapshot on the node's key after its revision has committed.
         self.store.update(&key, body.clone(), expected).await?;
-        self.store.put(node, body).await?;
+        let announced = self.store.put(node, body).await;
+        // A reader racing this replacement restarts its fetch from the committed head.
+        if let Some(old) = entry.and_then(|entry| Manifest::parse(&entry.value)) {
+            for index in 0..old.parts {
+                if let Err(error) = self.store.purge(&old.key(node, index)).await {
+                    tracing::warn!(%error, %node, "remove superseded egress part");
+                }
+            }
+        }
+        announced?;
         Ok(())
+    }
+
+    async fn answer(&mut self, state: &AppState, request: NodeRequest) -> anyhow::Result<()> {
+        let node = &request.node;
+        let action = if request.payload.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_slice::<Request>(&request.payload)?)
+        };
+        // An import can beat the post-commit notification. Reconcile under the same
+        // single writer before letting the destination start the guest.
+        if matches!(action, Some(Request::Import)) {
+            self.publish(state.node_http_address).await?;
+        }
+        let head = self
+            .store
+            .get(format!("state.{node}"))
+            .await?
+            .unwrap_or_default();
+        let reply = match action {
+            Some(Request::Part { revision, index }) => match Manifest::parse(&head) {
+                Some(m) if m.revision == revision && index < m.parts => self
+                    .store
+                    .get(m.key(node, index))
+                    .await?
+                    .unwrap_or_default(),
+                _ => Default::default(),
+            },
+            _ => head,
+        };
+        request.reply.bytes(reply).await
     }
 
     /// Reconcile on startup, committed changes and broker reconnects. Retry only failed writes.
@@ -186,13 +249,7 @@ impl Publisher {
                     }
                     request = self.requests.next() => {
                         let Some(request) = request else { return };
-                        let result: anyhow::Result<()> = async {
-                            if let Some(value) = self.store.get(format!("state.{}", request.node)).await? {
-                                request.reply.bytes(value).await?;
-                            }
-                            Ok(())
-                        }.await;
-                        if let Err(error) = result {
+                        if let Err(error) = self.answer(&state, request).await {
                             tracing::warn!(%error, "answer egress snapshot request");
                         }
                     }
@@ -284,12 +341,153 @@ mod tests {
         assert_eq!(inventory().await.unwrap()["n1"].global, ["example.org"]);
     }
 
+    #[laravel::test(app = crate::testing::testing)]
+    async fn egress_snapshot_transfer_covers_import_and_rollback(app: Application) {
+        let state = app.resolve::<AppState>().await;
+        let id = instance("shop").await;
+        let now = Utc::now();
+        db::insert_node("dest", "host", &[], now).await.unwrap();
+        replace(Scope::Hub, &["example.org".into()]).await.unwrap();
+        let mut op = db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: "n1".into(),
+            kind: crate::operations::kinds::INSTANCE_TRANSFER.into(),
+            input: serde_json::json!({"instance_id":id,"source":"n1","destination":"dest"}),
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        };
+        db::insert_operation(&op).await.unwrap();
+        let before = inventory().await.unwrap();
+        for node in ["n1", "dest"] {
+            assert_eq!(
+                before[node].snapshot(1, None).instances[&id.cast_unsigned()].allow,
+                ["example.org"]
+            );
+        }
+        let _ = state.egress_changed.notified().now_or_never();
+        op.status = db::Status::Failed;
+        op.finished_at = Some(now);
+        db::finish_operation(&op).await.unwrap();
+        assert!(state.egress_changed.notified().now_or_never().is_some());
+        let rollback = inventory().await.unwrap();
+        assert_eq!(rollback["n1"], before["n1"]);
+        assert!(rollback["dest"].members.is_empty());
+
+        // Role relocation uses the same import order inside a parent Operation.
+        op.id = uuid::Uuid::new_v4();
+        op.node = "dest".into();
+        op.kind = crate::operations::kinds::ROLE_RELOCATE.into();
+        op.input =
+            serde_json::json!({"role":"app-dev","from":"n1","to":"dest","instance_ids":[id]});
+        op.status = db::Status::Running;
+        op.finished_at = None;
+        db::insert_operation(&op).await.unwrap();
+        assert_eq!(inventory().await.unwrap()["dest"], before["dest"]);
+    }
+
     #[test]
     fn egress_snapshot_revision_survives_restart() {
         let first = Policy::default().snapshot(next_revision(None).unwrap(), None);
         let stored = serde_json::to_vec(&first).unwrap();
         assert_eq!(next_revision(Some(&stored)).unwrap(), first.revision + 1);
         assert!(next_revision(Some(b"invalid")).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_egress_snapshot_multipart_update_and_bootstrap() {
+        let key = nkeys::KeyPair::new_user();
+        let live = crate::nats_auth::tests::Live::start(&[("n1", &key)]).await;
+        let app = crate::testing::testing();
+        app.scope(async || {
+            let mut state = (*app.resolve::<AppState>().await).clone();
+            state.nats = live.gateway.clone();
+            state.subject_prefix = "alt".into();
+            let id = instance("shop").await;
+            let project_id = db::instances::get(id).await.unwrap().unwrap().project_id;
+            for index in 1..32 {
+                db::instances::insert(
+                    &db::instances::NewInstance {
+                        project_id,
+                        node: "n1".into(),
+                        worker_node: None,
+                        name: format!("dev-{index}"),
+                        branch: None,
+                        root: None,
+                        domain: None,
+                        source_instance_id: None,
+                        environment: Default::default(),
+                    },
+                    Utc::now(),
+                )
+                .await
+                .unwrap();
+            }
+            let mut seed = 42_u64;
+            let domains: Vec<String> = (0..256)
+                .map(|_| {
+                    (0..4)
+                        .map(|_| {
+                            (0..62)
+                                .map(|_| {
+                                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                    char::from(b'a' + ((seed >> 32) % 26) as u8)
+                                })
+                                .collect::<String>()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(".")
+                })
+                .collect();
+            let client = live.node("n1", &key).await;
+            let mut updates = client
+                .subscribe(egress::updates("alt", "n1"))
+                .await
+                .unwrap();
+            client.flush().await.unwrap();
+            let publisher = start(&state).await.unwrap();
+            let check = async {
+                let subject = egress::request("alt", "n1");
+                let initial = updates.next().await.unwrap();
+                assert_eq!(
+                    Snapshot::decode(&initial.payload).unwrap().instances.len(),
+                    32
+                );
+                replace(Scope::Hub, &domains).await.unwrap();
+                let update = updates.next().await.unwrap().payload;
+                let manifest = Manifest::parse(&update).unwrap();
+                assert!(manifest.parts > 1);
+                let full = egress::assemble(&client, &subject, update.clone())
+                    .await
+                    .unwrap();
+                let snapshot = Snapshot::decode(&full).unwrap();
+                assert_eq!(snapshot.instances.len(), 32);
+                assert!(snapshot.instances.values().all(|i| i.allow == domains));
+                let bootstrap = client
+                    .request(subject.clone(), Default::default())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    egress::assemble(&client, &subject, bootstrap.payload)
+                        .await
+                        .unwrap(),
+                    full
+                );
+                replace(Scope::Hub, &[]).await.unwrap();
+                let cleared = updates.next().await.unwrap();
+                assert!(Snapshot::decode(&cleared.payload).unwrap().revision > manifest.revision);
+                assert!(egress::assemble(&client, &subject, update).await.is_err());
+            };
+            tokio::select! {
+                () = publisher.serve(state.clone()) => panic!("publisher stopped"),
+                result = tokio::time::timeout(Duration::from_secs(30), check) => result.unwrap(),
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

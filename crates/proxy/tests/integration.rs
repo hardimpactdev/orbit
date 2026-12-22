@@ -126,6 +126,7 @@ impl Dialer for ForbidDirectDialer {
 struct RunningProxy {
     publisher: Mutex<Option<std::fs::File>>,
     dir: tempfile::TempDir,
+    policy_dir: tempfile::TempDir,
     addr: SocketAddr,
     policies: PolicyMap,
     shutdown: Option<oneshot::Sender<()>>,
@@ -159,11 +160,29 @@ async fn start_proxy_with_limit(
     dialer: Arc<dyn Dialer>,
     max_connections: usize,
 ) -> RunningProxy {
+    start_with_policy(
+        client_cidr,
+        upstream_proxy,
+        dialer,
+        max_connections,
+        tempfile::tempdir().expect("policy directory"),
+    )
+    .await
+}
+
+async fn start_with_policy(
+    client_cidr: Ipv4Cidr,
+    upstream_proxy: Option<UpstreamProxy>,
+    dialer: Arc<dyn Dialer>,
+    max_connections: usize,
+    policy_dir: tempfile::TempDir,
+) -> RunningProxy {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
     let addr = listener.local_addr().expect("local addr");
     let mut cfg = Config::new(addr, client_cidr);
     let dir = tempfile::tempdir().expect("owner directory");
     dir.path().clone_into(&mut cfg.owner_dir);
+    policy_dir.path().clone_into(&mut cfg.policy_dir);
     cfg.upstream_proxy = upstream_proxy;
     cfg.connect_timeout = Duration::from_secs(5);
     cfg.max_connections = max_connections;
@@ -178,6 +197,7 @@ async fn start_proxy_with_limit(
     RunningProxy {
         publisher: Mutex::default(),
         dir,
+        policy_dir,
         addr,
         policies,
         shutdown: Some(tx),
@@ -940,7 +960,7 @@ async fn proxy_identity_strips_orbit_headers_via_upstream_parent() {
 
 impl RunningProxy {
     fn snapshot(&self, revision: u64, allow: &[&str]) {
-        let path = self.dir.path().join("egress.json");
+        let path = self.policy_dir.path().join("egress.json");
         let data = serde_json::json!({
             "revision":revision, "origin":"10.0.0.1:8080", "instances":{"7":{"allow":allow}}
         });
@@ -975,8 +995,53 @@ async fn egress_enforce_keeps_last_policy_on_disconnect() {
     proxy.publish(1, Some(7));
     proxy.snapshot(3, &["private.example"]);
     assert_eq!(proxy.get().await.0, StatusCode::FORBIDDEN);
-    std::fs::remove_file(proxy.dir.path().join("egress.json")).unwrap();
+    std::fs::remove_file(proxy.policy_dir.path().join("egress.json")).unwrap();
     assert_eq!(proxy.get().await.0, StatusCode::FORBIDDEN);
     proxy.snapshot(2, &[]);
     assert_eq!(proxy.get().await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn egress_enforce_offline_reboot_loads_restriction_before_serving() {
+    let policy = tempfile::tempdir().unwrap();
+    std::fs::write(
+        policy.path().join("egress.json"),
+        br#"{"revision":7,"origin":null,"instances":{"7":{"allow":["only.example"]}}}"#,
+    )
+    .unwrap();
+    let public = SocketAddr::from((PUBLIC_IP, 80));
+    let dialer = TestDialer::new(
+        HashMap::from([("public.example".into(), vec![public])]),
+        HashMap::from([(public, start_http_origin().await)]),
+    );
+    let proxy = start_with_policy(
+        "127.0.0.1/32".parse().unwrap(),
+        None,
+        Arc::new(dialer),
+        8,
+        policy,
+    )
+    .await;
+    assert_eq!(
+        proxy.get().await,
+        (StatusCode::FORBIDDEN, "egress.identity_unavailable".into())
+    );
+    proxy.publish(1, Some(7));
+    proxy.snapshot(6, &[]);
+    assert_eq!(
+        proxy.get().await,
+        (StatusCode::FORBIDDEN, "egress.domain_not_allowed".into())
+    );
+    proxy.snapshot(8, &[]);
+    assert_eq!(proxy.get().await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn egress_enforce_missing_import_member_waits_for_explicit_policy() {
+    let proxy = identity_proxy().await;
+    proxy.snapshot(1, &[]);
+    proxy.publish(1, Some(8));
+    assert_eq!(proxy.get().await.0, StatusCode::FORBIDDEN);
+    proxy.publish(2, Some(7));
+    assert_eq!(proxy.get().await.0, StatusCode::OK);
 }

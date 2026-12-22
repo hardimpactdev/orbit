@@ -58,8 +58,8 @@ cases:
   - id: live-instance-policy
     batch: service-fleet
     exclusive: true
-    covers: [project, publication, denial, clear]
-    summary: A running Instance receives a Project restriction and loses it after the list is cleared.
+    covers: [project, publication, denial, restart, clear]
+    summary: A Project restriction survives a proxy restart and disappears when the list is cleared.
     setup:
       - project_fixture: {as: proj, type: laravel-package}
       - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: default}
@@ -80,6 +80,19 @@ cases:
               sleep 1
             done
             exit 1
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -e
+            test -s /var/lib/orbit-proxy/egress.json
+            systemctl restart orbit-proxy.service
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            proxy="http://$(ip route show default | awk 'NR==1 {print $3}'):3128"
+            result=$(curl --noproxy '' --retry 5 --retry-connrefused -sS -x "$proxy" -w '%{http_code}' http://hub.orbit/)
+            test "$result" = 'egress.domain_not_allowed403'
       - api:
           method: PATCH
           path: "projects/${proj.slug}"

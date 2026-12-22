@@ -607,7 +607,7 @@ async fn serve() -> anyhow::Result<()> {
         config.subject_prefix.clone(),
         config.node.clone(),
         connected.clone(),
-        executor::roles::egress::owners::directory(&executor::roles::egress::user(&ctx.roles)),
+        egress_policy::directory(&executor::roles::egress::user(&ctx.roles)),
     ));
     let model_forwarding = tokio::spawn(ai_forwarder::watch_activation(
         client.clone(),

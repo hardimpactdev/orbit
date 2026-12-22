@@ -6,8 +6,13 @@ use std::{
 };
 
 use futures::StreamExt as _;
-use orbit_proto::egress::{self, Snapshot};
+use orbit_proto::egress::{self, Request, Snapshot};
 use tokio::sync::watch;
+
+/// Keep the policy in a root-owned directory separate from the volatile owner list.
+pub(crate) fn directory(user: &str) -> PathBuf {
+    Path::new("/var/lib").join(user)
+}
 
 pub(crate) async fn follow(
     client: async_nats::Client,
@@ -25,9 +30,15 @@ pub(crate) async fn follow(
         let mut updates = client.subscribe(subject.clone()).await?;
         client.flush().await?;
         let reply = client.request(request.clone(), Default::default()).await?;
-        install(&path, &reply.payload)?;
+        install(
+            &path,
+            &egress::assemble(&client, &request, reply.payload).await?,
+        )?;
         while let Some(message) = updates.next().await {
-            install(&path, &message.payload)?;
+            install(
+                &path,
+                &egress::assemble(&client, &request, message.payload).await?,
+            )?;
         }
         anyhow::bail!("egress subscription ended")
     })
@@ -55,25 +66,78 @@ async fn sessions<F: Future<Output = anyhow::Result<()>>>(
     }
 }
 
-fn install(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let incoming = Snapshot::decode(bytes)?;
-    let revision = match std::fs::read(path) {
-        Ok(previous) => Snapshot::decode(&previous)?.revision,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(error.into()),
-    };
-    if incoming.revision > revision {
-        // Owner convergence grants the proxy group access to this root-owned directory.
-        orbit_atomic_file::Publish::new(0o644)
-            .create_parent(0o750)
-            .write(path, bytes)?;
-    }
+/// Import is a blocking executor action. Do not start a transferred guest until
+/// the Hub has reconciled incoming placement and its policy is on disk.
+pub(crate) fn before_import(
+    ctx: &crate::executor::Context,
+    nats: &crate::executor::Nats,
+    id: u64,
+) -> Result<(), String> {
+    let path = directory(&crate::executor::roles::egress::user(&ctx.roles)).join("egress.json");
+    let subject = egress::request(&ctx.subject_prefix, &ctx.node);
+    let result: anyhow::Result<()> = nats.runtime.block_on(async {
+        let reply = nats
+            .client
+            .request(
+                subject.clone(),
+                serde_json::to_vec(&Request::Import)?.into(),
+            )
+            .await?;
+        let body = egress::assemble(&nats.client, &subject, reply.payload).await?;
+        require_member(&path, &body, id)
+    });
+    result.map_err(|error| format!("instance.host_unavailable: incoming egress policy: {error}"))
+}
+
+fn require_member(path: &Path, body: &[u8], id: u64) -> anyhow::Result<()> {
+    let current = install(path, body)?;
+    anyhow::ensure!(current.instances.contains_key(&id), "missing Instance {id}");
     Ok(())
+}
+
+fn install(path: &Path, bytes: &[u8]) -> anyhow::Result<Snapshot> {
+    // The watcher and import actions can receive different revisions concurrently.
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let incoming = Snapshot::decode(bytes)?;
+    anyhow::ensure!(incoming.revision > 0, "missing egress revision");
+    let _writer = WRITER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match std::fs::read(path) {
+        Ok(previous) => {
+            let previous = Snapshot::decode(&previous)?;
+            if incoming.revision <= previous.revision {
+                return Ok(previous);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    // Owner convergence grants the proxy group access to this root-owned directory.
+    orbit_atomic_file::Publish::new(0o644)
+        .create_parent(0o750)
+        .write(path, bytes)?;
+    Ok(incoming)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egress_enforce_import_requires_current_destination_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("egress.json");
+        let empty = br#"{"revision":1,"origin":null,"instances":{}}"#;
+        let incoming =
+            br#"{"revision":2,"origin":null,"instances":{"7":{"allow":["example.org"]}}}"#;
+        let rollback = br#"{"revision":3,"origin":null,"instances":{}}"#;
+        assert!(require_member(&path, empty, 7).is_err());
+        require_member(&path, incoming, 7).unwrap();
+        install(&path, rollback).unwrap();
+        assert!(require_member(&path, incoming, 7).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), rollback);
+    }
 
     #[tokio::test]
     async fn egress_enforce_keeps_last_policy_on_disconnect() {

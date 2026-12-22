@@ -375,23 +375,6 @@ pub(crate) fn check_target_host(
     Ok(None)
 }
 
-/// Select from a single policy snapshot, including the node-wide refusal rule.
-pub(crate) fn policy_for(
-    policies: &PolicyMap,
-    identity: crate::identity::Identity,
-) -> Option<DomainPolicy> {
-    let policies = policies.read().ok()?;
-    match identity {
-        crate::identity::Identity::Instance(id) => {
-            Some(policies.get(&id).cloned().unwrap_or(DomainPolicy::AllowAll))
-        }
-        _ if policies.values().all(|p| *p == DomainPolicy::AllowAll) => {
-            Some(DomainPolicy::AllowAll)
-        }
-        _ => None,
-    }
-}
-
 /// Validates the result of a single DNS lookup and extracts only globally routable IPv4 socket
 /// addresses.
 ///
@@ -453,6 +436,29 @@ pub(crate) struct Loaded {
 }
 
 impl Loaded {
+    /// Select from a single policy snapshot, including the node-wide refusal rule.
+    pub(crate) fn policy_for(
+        &self,
+        policies: &PolicyMap,
+        identity: crate::identity::Identity,
+    ) -> Option<DomainPolicy> {
+        let policies = policies.read().ok()?;
+        match identity {
+            crate::identity::Identity::Instance(id) => {
+                // An explicit empty list authorizes public access. A missing member
+                // of a received snapshot has no such grant, even during placement changes.
+                policies
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| (self.revision == 0).then_some(DomainPolicy::AllowAll))
+            }
+            _ if policies.values().all(|p| *p == DomainPolicy::AllowAll) => {
+                Some(DomainPolicy::AllowAll)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn refresh(
         &mut self,
         directory: &std::path::Path,

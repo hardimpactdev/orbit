@@ -91,6 +91,8 @@ pub struct Config {
     pub private_tlds: Vec<String>,
     /// Root-managed directory containing the owner list and its revision.
     pub owner_dir: std::path::PathBuf,
+    /// Persistent, root-managed directory containing the last accepted policy.
+    pub policy_dir: std::path::PathBuf,
     /// Extensible in-memory per-Instance domain policy map.
     pub policies: PolicyMap,
     /// Timeout applied to upstream TCP connections and parent `CONNECT` handshakes.
@@ -112,6 +114,7 @@ impl Config {
                 .map(|tld| (*tld).to_owned())
                 .collect(),
             owner_dir: "/run/orbit-proxy".into(),
+            policy_dir: "/var/lib/orbit-proxy".into(),
             policies: crate::policy::empty_policy_map(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
@@ -124,6 +127,7 @@ struct SharedState {
     upstream_proxy: Option<UpstreamProxy>,
     private_tlds: Vec<String>,
     owner_dir: std::path::PathBuf,
+    policy_dir: std::path::PathBuf,
     policies: PolicyMap,
     snapshot: std::sync::Mutex<crate::policy::Loaded>,
     connect_timeout: Duration,
@@ -142,13 +146,16 @@ pub async fn serve_listener(
     dialer: Arc<dyn Dialer>,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    let mut snapshot = crate::policy::Loaded::default();
+    snapshot.refresh(&config.policy_dir, &config.policies)?;
     let state = Arc::new(SharedState {
         client_cidr: config.client_cidr,
         upstream_proxy: config.upstream_proxy,
         private_tlds: config.private_tlds,
         owner_dir: config.owner_dir,
+        policy_dir: config.policy_dir,
         policies: config.policies,
-        snapshot: std::sync::Mutex::default(),
+        snapshot: std::sync::Mutex::new(snapshot),
         connect_timeout: config.connect_timeout,
         dialer,
     });
@@ -189,11 +196,11 @@ async fn handle_request(
     let source = Arc::clone(&state);
     let policy = tokio::task::spawn_blocking(move || {
         let mut loaded = source.snapshot.lock().ok()?;
-        if let Err(error) = loaded.refresh(&source.owner_dir, &source.policies) {
+        if let Err(error) = loaded.refresh(&source.policy_dir, &source.policies) {
             tracing::warn!(%error, "cannot read egress policy");
             return None;
         }
-        crate::policy::policy_for(&source.policies, identity)
+        loaded.policy_for(&source.policies, identity)
     })
     .await
     .ok()
