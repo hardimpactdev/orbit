@@ -837,6 +837,24 @@ where
         return Ok(PolarReconcileOutcome::Idle);
     }
 
+    // Rolling-upgrade safety: never admit a non-Commander Polar operation until `nick` explicitly
+    // advertises `macos.polar_release.multi_app` (while Commander remains compatible with older
+    // `nick` agents advertising only `macos.polar_release.ci_artifact`).
+    if app.requires_multi_app_capability()
+        && !gateway
+            .node_states
+            .known_roles(POLAR_HOST)
+            .supports(POLAR_MULTI_APP_CAPABILITY)
+    {
+        tracing::debug!(
+            app = app.slug(),
+            commit = %candidate.source_commit,
+            capability = POLAR_MULTI_APP_CAPABILITY,
+            "waiting for Polar host nick to advertise multi-app capability before admitting release"
+        );
+        return Ok(PolarReconcileOutcome::Idle);
+    }
+
     let input =
         match PolarOperationInput::from_candidate(candidate, target_agent_sha.map(str::to_owned)) {
             Ok(input) => input,

@@ -3374,7 +3374,8 @@ async fn operator_requires_multi_app_capability_while_commander_stays_compatible
         other => panic!("expected AgentOutdated for Operator, got {other:?}"),
     }
 
-    // Reconcile for Operator returns Idle without recording an operation while nick lacks multi_app.
+    // Reconcile for Operator returns Idle without recording an operation while nick lacks multi_app,
+    // whereas Commander admits cleanly with only `ci_artifact`.
     let op_insp = operator_inspection_for(
         &[COMMIT_NEW],
         verified_operator_candidate(COMMIT_NEW, 985, 1),
@@ -3397,7 +3398,23 @@ async fn operator_requires_multi_app_capability_while_commander_stays_compatible
             .is_none()
     );
 
-    // Upgraded nick agent advertising both capabilities becomes Ready for Operator.
+    let cmd_insp = inspection_for(&[COMMIT_NEW], verified_candidate(COMMIT_NEW, 984, 1));
+    let cmd_out = reconcile_app(
+        &gateway,
+        ApprovedPolarApp::Commander,
+        Some(AGENT_FRESH),
+        &cmd_insp,
+        true,
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile commander compatible");
+    assert!(
+        matches!(cmd_out, PolarReconcileOutcome::Started(_)),
+        "Commander must admit with ci_artifact capability only, got {cmd_out:?}"
+    );
+
+    // Upgraded nick agent advertising both capabilities becomes Ready and admits Operator.
     set_nick_capabilities(
         &gateway,
         vec![
@@ -3410,6 +3427,20 @@ async fn operator_requires_multi_app_capability_while_commander_stays_compatible
             .await
             .expect("operator readiness upgraded"),
         PolarHostReadiness::Ready
+    );
+    let op_upgraded_out = reconcile_app(
+        &gateway,
+        ApprovedPolarApp::Operator,
+        Some(AGENT_FRESH),
+        &op_insp,
+        true,
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile operator upgraded");
+    assert!(
+        matches!(op_upgraded_out, PolarReconcileOutcome::Started(_)),
+        "Operator must admit once nick advertises multi_app capability, got {op_upgraded_out:?}"
     );
 
     // Commander wire order omits `app` for rolling-upgrade compatibility with older nick agents;
