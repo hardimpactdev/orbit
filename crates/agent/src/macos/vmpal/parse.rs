@@ -15,6 +15,7 @@ use super::names::{is_ephemeral_clone, orbit_clone_instance};
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct VmEntry {
     pub(crate) name: String,
+    pub(crate) id: Option<String>,
     #[serde(default)]
     pub(crate) state: Option<String>,
 }
@@ -161,14 +162,45 @@ pub(crate) fn is_vm_limit_error(stdout: &str, stderr: &str) -> bool {
     })
 }
 
-/// The clones of `listed` that belong to Orbit and whose Instance is not in `inventory`.
-///
-/// Anything else, `mac-base` and `mac-vm` included, is never returned.
-pub(crate) fn orphans(listed: &[VmEntry], inventory: &HashSet<u64>) -> Vec<String> {
+/// A name is a usable VMPal address only when both the name and VM identity are unique.
+pub(super) fn stopped_identity(listed: &[VmEntry], name: &str) -> Option<uuid::Uuid> {
+    let mut matching = listed
+        .iter()
+        .filter(|vm| vm.name.eq_ignore_ascii_case(name));
+    let vm = matching.next()?;
+    if vm.name != name || matching.next().is_some() || !vm.is_stopped() {
+        return None;
+    }
+    let identity = |vm: &VmEntry| vm.id.as_deref()?.parse::<uuid::Uuid>().ok();
+    let id = identity(vm)?;
+    (!id.is_nil()
+        && listed
+            .iter()
+            .filter_map(identity)
+            .filter(|other| *other == id)
+            .count()
+            == 1)
+        .then_some(id)
+}
+
+/// Only canonical, uniquely identified, stopped task clones from the original snapshot.
+pub(super) fn orphans(listed: &[VmEntry], inventory: &HashSet<u64>) -> Vec<(u64, uuid::Uuid)> {
     listed
         .iter()
-        .filter(|vm| orbit_clone_instance(&vm.name).is_some_and(|id| !inventory.contains(&id)))
-        .map(|vm| vm.name.clone())
+        .filter_map(|vm| {
+            let instance = orbit_clone_instance(&vm.name)?;
+            if instance == 0 || i64::try_from(instance).is_err() || inventory.contains(&instance) {
+                return None;
+            }
+            let Some(id) = stopped_identity(listed, &vm.name) else {
+                tracing::warn!(
+                    instance,
+                    "keeping task VM without a unique identity and confirmed stopped state"
+                );
+                return None;
+            };
+            Some((instance, id))
+        })
         .collect()
 }
 
@@ -272,6 +304,7 @@ mod tests {
     fn templates_are_stopped_vms_that_are_not_ephemeral_clones() {
         let vm = |name: &str, state: &str| VmEntry {
             name: name.into(),
+            id: None,
             state: Some(state.into()),
         };
         let listed = [
@@ -285,6 +318,7 @@ mod tests {
             vm("mac-base", "stopped"),
             VmEntry {
                 name: "unknown".into(),
+                id: None,
                 state: None,
             },
         ];
@@ -320,23 +354,23 @@ mod tests {
 
     #[test]
     fn orphans_are_only_orbit_clones_missing_from_the_inventory() {
-        let vm = |name: &str| VmEntry {
-            name: name.into(),
-            state: None,
-        };
-        let listed = [
-            vm("mac-base"),
-            vm("mac-vm"),
-            vm("orbit-task-1"),
-            vm("orbit-task-2"),
-            vm("orbit-task-abc"),
-            vm("nick-vm"),
-        ];
-        let inventory = HashSet::from([1]);
-        assert_eq!(orphans(&listed, &inventory), ["orbit-task-2"]);
+        let listed = parse_list(
+            r#"{"vms":[
+            {"name":"orbit-task-1","state":"stopped","id":"00000000-0000-0000-0000-000000000001"},
+            {"name":"orbit-task-2","state":"Stopped","id":"00000000-0000-0000-0000-000000000002"},
+            {"name":"orbit-task-3","state":"running","id":"00000000-0000-0000-0000-000000000003"},
+            {"name":"orbit-task-4","id":"00000000-0000-0000-0000-000000000004"},
+            {"name":"orbit-task-5","state":"stopped"},
+            {"name":"orbit-task-006","state":"stopped","id":"00000000-0000-0000-0000-000000000006"},
+            {"name":"mac-base","state":"stopped","id":"00000000-0000-0000-0000-000000000007"}
+        ]}"#,
+        )
+        .unwrap();
+        let second = (2, uuid::Uuid::from_u128(2));
+        assert_eq!(orphans(&listed, &HashSet::from([1])), [second]);
         assert_eq!(
             orphans(&listed, &HashSet::new()),
-            ["orbit-task-1", "orbit-task-2"]
+            [(1, uuid::Uuid::from_u128(1)), second]
         );
     }
 }

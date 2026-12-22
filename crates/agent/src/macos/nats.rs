@@ -1200,6 +1200,81 @@ pub(super) fn clone_address(user: Option<&str>, id: u64) -> Option<std::net::IpA
     )
 }
 
+/// One best-effort pass before restoring clone identities, routes or accepting orders.
+pub async fn reconcile_task_orphans(
+    ctx: &Arc<MacContext>,
+    client: &async_nats::Client,
+    prefix: &str,
+    shutdown: &CancellationToken,
+) {
+    let prefix = prefix.to_owned();
+    let ctx = Arc::clone(ctx);
+    let client = client.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let stop = shutdown.clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let uid = vmpal_run_as(ctx.primary_user.as_deref()).map_err(|e| e.message().to_owned())?;
+        let state = Path::new(&ctx.state_dir);
+        let host = vmpal::SystemHost::with_cancel(uid, Some(flag));
+        let sweep = vmpal::TaskSweep {
+            host: &host,
+            cancel: &stop,
+            deadline,
+            state_dir: state,
+            routes: &ctx.routes,
+            links: &ctx.links,
+        };
+        vmpal::reconcile_task_orphans(
+            vmpal::try_exclusive()?,
+            &sweep,
+            &prefix,
+            &ctx.node,
+            |topic, payload| {
+                tokio::runtime::Handle::current()
+                    .block_on(request_inventory(&client, topic, payload, &stop, deadline))
+            },
+        )
+    });
+    let outcome = tokio::select! {
+        result = &mut worker => result,
+        () = shutdown.cancelled() => {
+            cancel.store(true, Ordering::Release);
+            let _ = worker.await;
+            return;
+        }
+    };
+    match outcome {
+        Ok(Ok(removed)) if removed.is_empty() => {}
+        Ok(Ok(removed)) => tracing::info!(?removed, "removed orphaned task VMs"),
+        Ok(Err(err)) => tracing::warn!(%err, "task VM reconciliation incomplete"),
+        Err(err) => tracing::warn!(%err, "task VM reconciliation worker failed"),
+    }
+}
+
+async fn request_inventory(
+    client: &async_nats::Client,
+    topic: String,
+    payload: Vec<u8>,
+    shutdown: &CancellationToken,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, String> {
+    let until = deadline.min(std::time::Instant::now() + Duration::from_secs(3));
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Err("cancelled".into()),
+        () = tokio::time::sleep_until(until.into()) => Err("Instance inventory timed out".into()),
+        reply = client.request(topic, payload.into()) => {
+            let message = reply.map_err(|_| "Instance inventory unavailable")?;
+            if message.status.is_some() {
+                return Err("Instance inventory request failed".into());
+            }
+            Ok(message.payload.to_vec())
+        }
+    }
+}
+
 /// Recover the VMPal inventory before taking orders.
 pub async fn restore_ai_clones(
     ctx: &Arc<MacContext>,

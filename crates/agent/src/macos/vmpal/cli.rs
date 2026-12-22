@@ -54,6 +54,8 @@ pub(crate) enum VmpalCommand {
     Stop { name: String, force: bool },
     /// `delete <name> --force --permanently`: turns the VM off if it runs and deletes it for good.
     Delete { name: String },
+    /// Reconciliation never grants permission to power off a VM.
+    DeleteStopped { name: String },
     /// `list --json`.
     List,
     /// `status <name> --json`.
@@ -160,6 +162,9 @@ impl VmpalCommand {
                 "--force".into(),
                 "--permanently".into(),
             ],
+            Self::DeleteStopped { name } => {
+                vec!["delete".into(), name.clone(), "--permanently".into()]
+            }
             Self::List => vec!["list".into(), "--json".into()],
             Self::Status { name } => vec!["status".into(), name.clone(), "--json".into()],
             Self::Info { name } => vec!["info".into(), name.clone(), "--json".into()],

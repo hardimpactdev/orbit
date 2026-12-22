@@ -6,7 +6,7 @@ use std::future::{Future, ready};
 use async_nats::{Client, HeaderMap, Message, Subject, Subscriber};
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
-use orbit_proto::subject;
+use orbit_proto::{instance_inventory, subject};
 
 /// A request admitted on the authenticated node\'s subject.
 pub struct NodeRequest {
@@ -117,6 +117,36 @@ impl<S: Stream<Item = Message> + Unpin> NodeRequests<S> {
     }
 }
 
+/// Register the full inventory separately from the filtered Conn relay subscription.
+pub async fn register_instance_inventory(
+    state: &crate::AppState,
+    ready: &mut crate::ready::ReadySubscribers,
+) -> anyhow::Result<()> {
+    let mut requests = NodeRequests::subscribe(
+        &state.nats,
+        instance_inventory::subject(&state.subject_prefix, "*"),
+    )
+    .await?;
+    ready.listen("Instance inventory", async move {
+        requests
+            .serve(1, |request| async move {
+                let reply = inventory_reply(&request).await?;
+                request.reply.json(&reply).await
+            })
+            .await;
+    });
+    Ok(())
+}
+
+async fn inventory_reply(request: &NodeRequest) -> anyhow::Result<instance_inventory::Reply> {
+    let query: instance_inventory::Request = serde_json::from_slice(&request.payload)
+        .map_err(|_| anyhow::anyhow!("malformed Instance inventory request"))?;
+    let ids = crate::db::instances::inventory_ids(&request.node)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(query.complete(&request.node, ids))
+}
+
 #[cfg(any(test, feature = "test-fixtures"))]
 pub fn test_message(subject: String, reply: Option<&str>, payload: Vec<u8>) -> Message {
     Message {
@@ -157,6 +187,113 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn instance_inventory_binds_subject_and_reads_all_states(app: laravel::Application) {
+        use crate::db::{self, instances};
+        use chrono::Utc;
+        use std::collections::HashSet;
+
+        let state = crate::testing::state(&app).await;
+        let mut expected = HashSet::new();
+        for (slug, status, power) in [
+            ("creating", "creating", "awake"),
+            ("awake", "active", "awake"),
+            ("parked", "active", "asleep"),
+            // Any additional in-flight states must stay visible without an allowlist.
+            ("provisioning", "provisioning", "asleep"),
+            ("waking", "active", "waking"),
+            ("failed", "failed", "asleep"),
+            ("destroying", "destroying", "awake"),
+        ] {
+            let id = crate::testing::instance(slug).await;
+            instances::set_status(id, status, Utc::now()).await.unwrap();
+            instances::set_power(id, power, Utc::now()).await.unwrap();
+            expected.insert(id.unsigned_abs());
+        }
+        db::insert_node("other", "host2", &[], Utc::now())
+            .await
+            .unwrap();
+        db::set_nats_key("n1", "fixture-one").await.unwrap();
+        db::set_nats_key("other", "fixture-two").await.unwrap();
+        let query = instance_inventory::Request::fresh();
+        let mut body = serde_json::to_value(&query).unwrap();
+        // A payload cannot choose the Node, and the reply must go to its own inbox.
+        body["node"] = "other".into();
+        let message = |node: &str, inbox: &str| {
+            test_message(
+                instance_inventory::subject("alt", node),
+                Some(inbox),
+                serde_json::to_vec(&body).unwrap(),
+            )
+        };
+        let mut requests = NodeRequests::fixture(
+            &state.nats,
+            instance_inventory::subject("alt", "*"),
+            [
+                message("other", "_INBOX.n1.abc"),
+                message("n1", "_INBOX.other.abc"),
+                message("n1", "_INBOX.n1.abc"),
+                message("other", "_INBOX.other.abc"),
+            ],
+        );
+        let local = requests.next().await.unwrap();
+        let remote = requests.next().await.unwrap();
+        assert!(requests.next().await.is_none());
+        let read = async |request: &NodeRequest| {
+            let reply = inventory_reply(request).await.unwrap();
+            query
+                .validate(&request.node, &serde_json::to_vec(&reply).unwrap())
+                .unwrap()
+        };
+        assert_eq!(read(&local).await, expected);
+        assert!(read(&remote).await.is_empty());
+        let foreign = crate::testing::instance("foreign").await;
+        db::sql("UPDATE instances SET node = 'other' WHERE id = ?1")
+            .unwrap()
+            .bind(foreign)
+            .update()
+            .await
+            .unwrap();
+        assert_eq!(read(&local).await, expected);
+        assert_eq!(read(&remote).await, HashSet::from([foreign.unsigned_abs()]));
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn instance_inventory_never_answers_a_failed_read(app: laravel::Application) {
+        let state = crate::testing::state(&app).await;
+        let mut requests = NodeRequests::fixture(
+            &state.nats,
+            instance_inventory::subject("alt", "*"),
+            [test_message(
+                instance_inventory::subject("alt", "mac"),
+                Some("_INBOX.mac.abc"),
+                serde_json::to_vec(&instance_inventory::Request::fresh()).unwrap(),
+            )],
+        );
+        let mut request = requests.next().await.unwrap();
+        assert!(inventory_reply(&request).await.is_err());
+        crate::db::insert_node("mac", "host", &[], chrono::Utc::now())
+            .await
+            .unwrap();
+        assert!(inventory_reply(&request).await.is_err(), "unenrolled Node");
+        crate::db::set_nats_key("mac", "fixture").await.unwrap();
+        assert!(inventory_reply(&request).await.is_ok());
+        crate::db::sql("ALTER TABLE instances RENAME TO unavailable")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        assert!(inventory_reply(&request).await.is_err());
+        request.payload = Bytes::from_static(b"synthetic-secret");
+        assert!(
+            !inventory_reply(&request)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("synthetic-secret")
+        );
+    }
 
     fn invalid_requests() -> Vec<Message> {
         let topic = subject::power("orbit", "node");

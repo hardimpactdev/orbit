@@ -657,6 +657,33 @@ pub async fn vm_create_refused(id: i64) -> Result<bool> {
     }))
 }
 
+/// One snapshot of every Instance on an enrolled Node, including in-flight and parked VMs.
+/// A left join distinguishes an empty inventory from a removed or revoked Node.
+pub(crate) async fn inventory_ids(node: &str) -> Result<Vec<u64>> {
+    let rows = sql(
+        "SELECT i.id FROM nodes n LEFT JOIN instances i ON i.node = n.name
+         WHERE n.name = ?1 AND n.nats_key IS NOT NULL ORDER BY i.id",
+    )?
+    .bind(node)
+    .select()
+    .await?;
+    if rows.is_empty() {
+        return Err(laravel::Error::msg(
+            "Instance inventory requires an enrolled Node",
+        ));
+    }
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(id) = row.try_get::<Option<i64>>(0)? {
+            if id <= 0 {
+                return Err(laravel::Error::msg("invalid Instance ID"));
+            }
+            ids.push(id.unsigned_abs());
+        }
+    }
+    Ok(ids)
+}
+
 /// A task runner gets its `VMPal` clone record at admission, before the VM boots.
 pub async fn task_vm_count(node: &str) -> Result<usize> {
     let count: i64 = sql(

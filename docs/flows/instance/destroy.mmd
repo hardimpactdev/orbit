@@ -9,7 +9,6 @@ sequenceDiagram
   %% deviation: a macOS Instance (a VMPal clone) is stopped and its clone bundle deleted by the macOS host's agent; the Linux path is unchanged
   %% not built yet: --force guard, Conn unsaved-work acknowledgement, and cancelling/waiting behind a running create
   %% not built yet: owned database drops and CI runner holds on destroy
-  %% not built yet: the macOS VMPal delete is charted for stage 3, which builds its core and agent contracts
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -23,6 +22,30 @@ sequenceDiagram
   participant N as NATS JetStream<br/>orders · receipts
   participant A as Node agent<br/>orbit-agent · Incus
   participant H as macOS host<br/>orbit-agent · VMPal
+  opt Mac agent startup before orders, independent of destroy
+    Note over H: Lock VM operations and snapshot local task clones
+    H->>G: Core NATS · orbit.agent.{node}.instance_inventory<br/>fresh request ID · Node-owned inbox
+    G->>D: Read every Instance ID on the authenticated Node in one query
+    alt Complete read for this Node
+      G-->>H: Node · request ID · complete · count · IDs
+      opt Earlier confirmed deletion with unfinished local cleanup
+        H->>H: Finish only if the VM and Instance are both still absent
+      end
+      loop Each stopped task clone in the snapshot missing from the reply
+        H->>H: Check reservation and recheck unique name, VM ID and stopped state
+        alt Ownership and power confirmed within deadline
+          H->>H: Delete permanently without force
+          %%> Only after success, close this Instance's routes and state link, remove its mirror and release its reservation. Log failures for retry on restart. The Gateway's slot policy is unchanged.
+        else Missing or ambiguous evidence
+          Note over H: Keep the VM and its resources
+        end
+      end
+    else Failed read, unavailable, stale, invalid or incomplete reply
+      Note over H: Skip cleanup
+    end
+    Note over H: Release lock before accepting orders
+    %%> Shutdown or timeout cancels the pass. Report and keep running or unknown-power orphans. The separate converge sweep handles its own work and verification clones.
+  end
   C->>G: Destroy an Instance<br/>DELETE /api/v1/instances/{instance}
   %%> Request:
   %%> - `DELETE /api/v1/instances/{instance}`, optional `Idempotency-Key` header, and numeric Instance `id` (no request body)

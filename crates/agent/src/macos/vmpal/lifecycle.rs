@@ -1,5 +1,4 @@
-//! Creation, power operations, destruction and orphan reconciliation for macOS VMPal clones. Reconciliation is tested but
-//! not yet run at startup; see the module note in `mod.rs`.
+//! Creation, power operations, destruction and startup reconciliation for macOS VMPal clones.
 //!
 //! `instance.create` runs its phases in this order, and a failure in any of them deletes the clone:
 //!
@@ -22,7 +21,7 @@
 //! All decisions live here against the [`Host`] trait, so Linux CI runs them with a fake host. VMPal addresses VMs by
 //! name, so the template and the clone are names here, never bundle paths.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::orbit_instance::OrbitInstance;
@@ -34,14 +33,15 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::cli::{DisplayPreset, GUEST_CONN_PORT, VmpalCommand};
-use super::done;
 use super::git::{FirstCheckout, Origin, apply_guest_bundle, prepare_host_bundle};
 use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GuestFile, GuestVm};
 use super::names::{clone_name, is_converge_clone, orbit_clone_instance, validate_template_name};
 use super::parse::{
-    VmEntry, is_vm_limit_error, orphans, parse_info, parse_list, parse_status, templates,
+    VmEntry, is_vm_limit_error, orphans, parse_info, parse_list, parse_status, stopped_identity,
+    templates,
 };
 use super::ports::MIN_PORT;
+use super::{TaskSweep, done};
 
 /// What one `vmpal` run answered.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1014,27 +1014,115 @@ pub(crate) fn destroy(
     }))
 }
 
-/// Deletes the Orbit clones missing from `inventory` (the Instance IDs the Gateway knows).
-///
-/// Returns the clones removed. One clone that cannot be removed does not stop the rest; the first failure is returned
-/// after the sweep.
-///
-/// # Errors
-/// The list could not be read, or a clone could not be removed.
-// Unwired until the Gateway serves a node-scoped inventory of non-destroyed Instances; tests exercise it.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn reconcile_orphans(
-    host: &dyn Host,
-    inventory: &HashSet<u64>,
-) -> Result<Vec<String>, String> {
-    let listed = list(host)?;
+impl TaskSweep<'_> {
+    fn check(&self) -> Result<(), String> {
+        if self.cancel.is_cancelled() || Instant::now() >= self.deadline {
+            return Err("task VM reconciliation cancelled or expired".into());
+        }
+        Ok(())
+    }
+
+    fn list(&self) -> Result<Vec<VmEntry>, String> {
+        self.check()?;
+        let output = self.host.run_until(&VmpalCommand::List, self.deadline)?;
+        if !output.success {
+            return Err("cannot list task VMs".into());
+        }
+        parse_list(&output.stdout)
+    }
+
+    fn finish(&self, ports: &super::Ports, instance: u64) -> Result<(), String> {
+        self.routes.close(instance);
+        self.links
+            .try_close(instance)
+            .map_err(|e| format!("cannot remove state link: {e}"))?;
+        super::git::MirrorOrigin::new(self.state_dir)
+            .remove_mirror(instance)
+            .map_err(|e| format!("cannot remove task mirror: {e}"))?;
+        ports
+            .release(instance)
+            .map_err(|e| format!("cannot release task reservation: {e}"))
+    }
+
+    fn remove(
+        &self,
+        ports: &super::Ports,
+        instance: u64,
+        id: uuid::Uuid,
+        reservation: &super::Reservation,
+    ) -> Result<(), String> {
+        let name = clone_name(instance);
+        let current = self.list()?;
+        if stopped_identity(&current, &name) != Some(id)
+            || ports.reservation(instance).as_ref() != Some(reservation)
+        {
+            return Err("task VM identity, power or reservation changed".into());
+        }
+        self.check()?;
+        let deleted = self
+            .host
+            .run_until(&VmpalCommand::DeleteStopped { name }, self.deadline)?;
+        if !deleted.success {
+            return Err("VMPal refused to delete the stopped task VM".into());
+        }
+        if let Err(error) = ports.orphan_deleted(instance) {
+            tracing::warn!(instance, %error, "cannot record the task VM deletion for retry");
+        }
+        self.finish(ports, instance)
+    }
+}
+
+/// Keep discovery, the fresh Gateway read and all removals under the same lifecycle guard.
+/// Rechecks can disqualify an original candidate, never introduce one.
+pub(super) fn reconcile_orphans(
+    sweep: &TaskSweep<'_>,
+    inventory: impl FnOnce() -> Result<HashSet<u64>, String>,
+) -> Result<Vec<u64>, String> {
+    let listed = sweep.list()?;
+    let ports = super::Ports::new(sweep.state_dir);
+    let pending = ports
+        .deleted_orphans()
+        .map_err(|e| format!("cannot read task teardown records: {e}"))?;
+    // Only the reservation written after create verified the guest and its forward proves ownership.
+    let mut reservations = HashMap::new();
+    for vm in &listed {
+        sweep.check()?;
+        if let Some(instance) = orbit_clone_instance(&vm.name)
+            && let Some(reservation) = ports.reservation(instance)
+        {
+            reservations.insert(instance, reservation);
+        }
+    }
+    sweep.check()?;
+    let inventory = inventory()?;
+    sweep.check()?;
     let mut removed = Vec::new();
     let mut first_error = None;
-    for name in orphans(&listed, inventory) {
-        match remove_clone(host, &name) {
-            Ok(()) => removed.push(name),
-            Err(e) => {
-                first_error.get_or_insert(format!("{name}: {e}"));
+    for instance in pending {
+        sweep.check()?;
+        let name = clone_name(instance);
+        if !inventory.contains(&instance)
+            && !listed.iter().any(|vm| vm.name.eq_ignore_ascii_case(&name))
+            && ports
+                .orphan_cleanup_pending(instance)
+                .map_err(|e| format!("cannot confirm task teardown: {e}"))?
+            && let Err(error) = sweep.finish(&ports, instance)
+        {
+            tracing::warn!(instance, %error, "could not finish task VM cleanup");
+            first_error.get_or_insert(error);
+        }
+    }
+    for (instance, id) in orphans(&listed, &inventory) {
+        sweep.check()?;
+        let Some(reservation) = reservations.get(&instance) else {
+            tracing::warn!(instance, "keeping task VM without a trusted reservation");
+            continue;
+        };
+        match sweep.remove(&ports, instance, id, reservation) {
+            Ok(()) => removed.push(instance),
+            Err(error) => {
+                tracing::warn!(instance, %error, "could not reconcile orphaned task VM");
+                first_error.get_or_insert(error);
             }
         }
     }
@@ -1309,7 +1397,10 @@ pub(crate) mod fake {
     pub(crate) fn list_of(names: &[&str]) -> String {
         let vms: Vec<Value> = names
             .iter()
-            .map(|name| json!({"name": name, "state": "stopped"}))
+            .map(|name| {
+                let id = orbit_clone_instance(name).map(|id| uuid::Uuid::from_u128(id.into()));
+                json!({"name": name, "state": "stopped", "id": id})
+            })
             .collect();
         json!({ "vms": vms }).to_string()
     }
@@ -1415,7 +1506,7 @@ pub(crate) mod fake {
                     self.vms.borrow_mut().insert(clone.clone());
                     ok("")
                 }
-                VmpalCommand::Delete { name } => {
+                VmpalCommand::Delete { name } | VmpalCommand::DeleteStopped { name } => {
                     if *self.delete_fails.borrow()
                         || (cloned_before && *self.delete_fails_after_clone.borrow())
                     {
@@ -2745,38 +2836,6 @@ fi"#,
     }
 
     #[test]
-    fn reconciliation_removes_only_orbit_clones_the_gateway_does_not_know() {
-        let host = FakeHost::default();
-        host.answer(
-            "list",
-            ok(&list_of(&[
-                "mac-base",
-                "mac-vm",
-                "orbit-task-1",
-                "orbit-task-2",
-            ])),
-        );
-        for name in ["orbit-task-1", "orbit-task-2", "mac-base", "mac-vm"] {
-            host.vms.borrow_mut().insert(name.into());
-        }
-        let removed = reconcile_orphans(&host, &HashSet::from([1])).unwrap();
-        assert_eq!(removed, ["orbit-task-2"]);
-        let deleted: Vec<String> = host
-            .runs
-            .borrow()
-            .iter()
-            .filter_map(|c| match c {
-                VmpalCommand::Delete { name } => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(deleted, ["orbit-task-2"]);
-        for kept in ["orbit-task-1", "mac-base", "mac-vm"] {
-            assert!(host.has_vm(kept), "{kept}");
-        }
-    }
-
-    #[test]
     fn the_sweep_removes_only_converge_clones_and_stops_running_ones_first() {
         let host = FakeHost::default();
         let listed = [
@@ -2870,13 +2929,5 @@ fi"#,
         assert_eq!(clone_instances(&host).unwrap(), [2, 9]);
         host.answer("list", ok("garbage"));
         assert!(clone_instances(&host).is_err());
-    }
-
-    #[test]
-    fn reconciliation_reads_nothing_it_cannot_parse() {
-        let host = FakeHost::default();
-        host.answer("list", ok("garbage"));
-        assert!(reconcile_orphans(&host, &HashSet::new()).is_err());
-        assert_eq!(host.words(), ["list"]);
     }
 }
