@@ -36,8 +36,18 @@ pub const POLAR_HOST: &str = "nick";
 /// so rolling upgrades wait cleanly instead of sending an unsupported order schema.
 pub const POLAR_CI_ARTIFACT_CAPABILITY: &str = "macos.polar_release.ci_artifact";
 
-/// The sole public GitHub repository approved for Polar release builds.
+/// Node capability advertised by `orbit-agent` builds that support multi-app Polar iOS delivery
+/// (`app != commander`, per-app ledgers/config directories, and nested `.appex` extensions).
+///
+/// The Hub gates non-`Commander` `macos.polar_release` dispatch on `nick` advertising this
+/// capability so rolling upgrades never send an `"app": "operator"` order to an older agent.
+pub const POLAR_MULTI_APP_CAPABILITY: &str = "macos.polar_release.multi_app";
+
+/// The public GitHub repository approved for Commander (`Conn.app`) Polar release builds.
 pub const APPROVED_REPOSITORY: &str = "hardimpactdev/orbit";
+
+/// The public GitHub repository approved for Operator (`Operator.app`) Polar release builds.
+pub const OPERATOR_REPOSITORY: &str = "hardimpactdev/operator";
 
 /// The sole Git ref recorded and accepted for Polar release builds.
 pub const APPROVED_REF: &str = "refs/heads/main";
@@ -48,9 +58,263 @@ pub const POLAR_BUNDLE_ID: &str = "com.nckrtl.conn.ios";
 /// Expected Apple Developer TeamIdentifier for Polar signing.
 pub const POLAR_TEAM_ID: &str = "9SVJ4SYB9B";
 
-/// Minimum baseline build number floor: allocated builds must be strictly greater than this value
-/// (as well as strictly greater than the installed Polar build and local high-water).
+/// Minimum baseline build number floor for Commander: allocated builds must be strictly greater
+/// than this value (as well as strictly greater than the installed Polar build and local
+/// high-water).
 pub const POLAR_BASELINE_BUILD_NUMBER: u64 = 144;
+
+/// Static closed specification for one nested `.appex` extension inside an [`ApprovedPolarApp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ApprovedPolarExtension {
+    /// Extension bundle directory name (e.g. `"OperatorKeyboard.appex"`).
+    pub bundle_name: &'static str,
+    /// Relative path under the outer `.app` directory (e.g. `"PlugIns/OperatorKeyboard.appex"`).
+    pub bundle_rel_path: &'static str,
+    /// Exact iOS bundle identifier (e.g. `"com.nckrtl.operator.ios.keyboard"`).
+    pub bundle_id: &'static str,
+    /// Exact Mach-O executable filename inside the `.appex` bundle.
+    pub executable_name: &'static str,
+    /// Required `NSExtension.NSExtensionPointIdentifier` inside the `.appex/Info.plist`.
+    pub extension_point_id: &'static str,
+    /// Provisioning profile filename inside `~/.config/<signing_config_dir>/`.
+    pub profile_filename: &'static str,
+    /// Release entitlements `.xcent` filename inside `~/.config/<signing_config_dir>/`.
+    pub xcent_filename: &'static str,
+    /// Exact required `com.apple.security.application-groups` entries (empty when unused).
+    pub required_app_groups: &'static [&'static str],
+}
+
+/// Nested custom keyboard extension shipped inside iOS `Operator.app`.
+pub const OPERATOR_KEYBOARD_EXT: ApprovedPolarExtension = ApprovedPolarExtension {
+    bundle_name: "OperatorKeyboard.appex",
+    bundle_rel_path: "PlugIns/OperatorKeyboard.appex",
+    bundle_id: "com.nckrtl.operator.ios.keyboard",
+    executable_name: "OperatorKeyboard",
+    extension_point_id: "com.apple.keyboard-service",
+    profile_filename: "operator-keyboard.mobileprovision",
+    xcent_filename: "OperatorKeyboard-Release.xcent",
+    required_app_groups: &["group.com.nckrtl.operator"],
+};
+
+/// Nested Live Activity WidgetKit extension shipped inside iOS `Operator.app`.
+pub const OPERATOR_RECORDING_EXT: ApprovedPolarExtension = ApprovedPolarExtension {
+    bundle_name: "OperatorRecording.appex",
+    bundle_rel_path: "PlugIns/OperatorRecording.appex",
+    bundle_id: "com.nckrtl.operator.ios.recording",
+    executable_name: "OperatorRecording",
+    extension_point_id: "com.apple.widgetkit-extension",
+    profile_filename: "operator-recording.mobileprovision",
+    xcent_filename: "OperatorRecording-Release.xcent",
+    required_app_groups: &[],
+};
+
+const OPERATOR_EXTENSIONS: &[ApprovedPolarExtension] =
+    &[OPERATOR_KEYBOARD_EXT, OPERATOR_RECORDING_EXT];
+
+/// Closed declarative allowlist of iOS applications approved for automated Polar delivery on
+/// `nick`.
+///
+/// Defaults to [`Self::Commander`] so legacy orders, receipts, and SQLite rows without an `"app"`
+/// field remain 100% backwards compatible across rolling Hub <-> `nick` upgrades.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovedPolarApp {
+    /// Conn / Commander iOS (`Conn.app`, `com.nckrtl.conn.ios`) from `hardimpactdev/orbit`.
+    #[default]
+    Commander,
+    /// Operator iOS (`Operator.app`, `com.nckrtl.operator.ios` + `.appex` extensions) from
+    /// `hardimpactdev/operator`.
+    Operator,
+}
+
+impl ApprovedPolarApp {
+    /// All approved Polar apps in deterministic order.
+    pub const ALL: [Self; 2] = [Self::Commander, Self::Operator];
+
+    /// Returns `true` when `self` is the default [`Self::Commander`] app (used for backwards-
+    /// compatible wire serialization on [`PolarOrder`]).
+    #[must_use]
+    pub const fn is_commander(&self) -> bool {
+        matches!(self, Self::Commander)
+    }
+
+    /// Returns `true` when dispatching this app requires `nick` to advertise
+    /// [`POLAR_MULTI_APP_CAPABILITY`].
+    #[must_use]
+    pub const fn requires_multi_app_capability(self) -> bool {
+        !matches!(self, Self::Commander)
+    }
+
+    /// Stable machine-readable snake_case app slug (`"commander"`, `"operator"`).
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Commander => "commander",
+            Self::Operator => "operator",
+        }
+    }
+
+    /// Approved GitHub `owner/name` repository producing this app's unsigned iOS builds.
+    #[must_use]
+    pub const fn repository(self) -> &'static str {
+        match self {
+            Self::Commander => APPROVED_REPOSITORY,
+            Self::Operator => OPERATOR_REPOSITORY,
+        }
+    }
+
+    /// Expected top-level `.app` bundle directory name.
+    #[must_use]
+    pub const fn bundle_name(self) -> &'static str {
+        match self {
+            Self::Commander => "Conn.app",
+            Self::Operator => "Operator.app",
+        }
+    }
+
+    /// Expected outer iOS `CFBundleIdentifier`.
+    #[must_use]
+    pub const fn bundle_id(self) -> &'static str {
+        match self {
+            Self::Commander => POLAR_BUNDLE_ID,
+            Self::Operator => "com.nckrtl.operator.ios",
+        }
+    }
+
+    /// Expected outer Mach-O `CFBundleExecutable`.
+    #[must_use]
+    pub const fn executable_name(self) -> &'static str {
+        match self {
+            Self::Commander => "Conn",
+            Self::Operator => "Operator",
+        }
+    }
+
+    /// Expected outer `CFBundleDisplayName`.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Commander => "Commander",
+            Self::Operator => "Operator",
+        }
+    }
+
+    /// Expected `Info.plist` key binding the full 40-character lowercase Git commit SHA.
+    #[must_use]
+    pub const fn commit_plist_key(self) -> &'static str {
+        match self {
+            Self::Commander => "OrbitAppCommit",
+            Self::Operator => "OperatorCommit",
+        }
+    }
+
+    /// Expected Xcode scheme recorded in immutable release evidence.
+    #[must_use]
+    pub const fn scheme(self) -> &'static str {
+        match self {
+            Self::Commander => "Conn",
+            Self::Operator => "Operator",
+        }
+    }
+
+    /// Expected Xcode project path recorded in immutable release evidence.
+    #[must_use]
+    pub const fn project_path(self) -> &'static str {
+        match self {
+            Self::Commander => "conn/apps/ios/Conn.xcodeproj",
+            Self::Operator => "ios/Operator.xcodeproj",
+        }
+    }
+
+    /// Minimum baseline build number floor: allocated builds must be strictly greater than this.
+    #[must_use]
+    pub const fn baseline_build_number(self) -> u64 {
+        match self {
+            Self::Commander => POLAR_BASELINE_BUILD_NUMBER,
+            Self::Operator => 45,
+        }
+    }
+
+    /// Leaf directory under `~/.config/` on `nick` holding this app's signing profiles & `.xcent`.
+    #[must_use]
+    pub const fn signing_config_dir(self) -> &'static str {
+        match self {
+            Self::Commander => "conn-ios-signing",
+            Self::Operator => "operator-ios-signing",
+        }
+    }
+
+    /// Outer provisioning profile filename inside `~/.config/<signing_config_dir>/`.
+    #[must_use]
+    pub const fn outer_profile_filename(self) -> &'static str {
+        match self {
+            Self::Commander => "conn.mobileprovision",
+            Self::Operator => "operator.mobileprovision",
+        }
+    }
+
+    /// Outer release entitlements `.xcent` filename inside `~/.config/<signing_config_dir>/`.
+    #[must_use]
+    pub const fn outer_xcent_filename(self) -> &'static str {
+        match self {
+            Self::Commander => "Conn-Release.xcent",
+            Self::Operator => "Operator-Release.xcent",
+        }
+    }
+
+    /// Exact required `com.apple.security.application-groups` entries for the outer `.app`.
+    #[must_use]
+    pub const fn required_app_groups(self) -> &'static [&'static str] {
+        match self {
+            Self::Commander => &[],
+            Self::Operator => &["group.com.nckrtl.operator"],
+        }
+    }
+
+    /// Closed static list of approved nested `.appex` extensions for this app, in deterministic
+    /// signing order.
+    #[must_use]
+    pub const fn extensions(self) -> &'static [ApprovedPolarExtension] {
+        match self {
+            Self::Commander => &[],
+            Self::Operator => OPERATOR_EXTENSIONS,
+        }
+    }
+
+    /// Builds the canonical `release_id` for a validated 40-char lowercase Git SHA:
+    /// - `Self::Commander`: `"polar-<40hex>"` (exact backwards compatibility)
+    /// - `Self::Operator`: `"polar-operator-<40hex>"`
+    #[must_use]
+    pub fn release_id_for_commit(self, source_commit: &str) -> Option<String> {
+        if !is_valid_source_commit(source_commit) {
+            return None;
+        }
+        Some(match self {
+            Self::Commander => format!("polar-{source_commit}"),
+            Self::Operator => format!("polar-operator-{source_commit}"),
+        })
+    }
+
+    /// Validates a canonical `release_id` for this app.
+    #[must_use]
+    pub fn is_valid_release_id(self, release_id: &str) -> bool {
+        let prefix = match self {
+            Self::Commander => "polar-",
+            Self::Operator => "polar-operator-",
+        };
+        release_id
+            .strip_prefix(prefix)
+            .is_some_and(is_valid_source_commit)
+    }
+}
+
+impl fmt::Display for ApprovedPolarApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
 
 /// Maximum unsigned `Conn.app` ZIP size accepted or retained (256 MiB, matching `ios_release.py`).
 pub const MAX_UNSIGNED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -77,6 +341,7 @@ pub const DELIVER_WORK_BUDGET: Duration = Duration::from_secs(12 * 60);
 /// Exact JSON field names emitted on [`PolarReceipt::Prepared`].
 pub const PREPARED_RECEIPT_FIELDS: &[&str] = &[
     "phase",
+    "app",
     "release_id",
     "source_commit",
     "marketing_version",
@@ -89,6 +354,7 @@ pub const PREPARED_RECEIPT_FIELDS: &[&str] = &[
 /// Exact JSON field names emitted on [`PolarReceipt::Delivered`].
 pub const DELIVERED_RECEIPT_FIELDS: &[&str] = &[
     "phase",
+    "app",
     "release_id",
     "source_commit",
     "marketing_version",
@@ -217,13 +483,17 @@ impl PolarObjectInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PolarOrder {
-    /// Stream CI-attested unsigned `Conn.app` ZIP from JetStream, validate bundle + Mach-O +
-    /// `OrbitAppCommit`, allocate monotonic build number, stamp `CFBundleVersion`, assemble
-    /// immutable v2 evidence on `nick`, and retain privately.
+    /// Stream CI-attested unsigned iOS `.app` ZIP from JetStream, validate bundle + Mach-O +
+    /// commit plist binding (+ any declared `.appex` extensions), allocate monotonic build number,
+    /// stamp `CFBundleVersion`, assemble immutable v2 evidence on `nick`, and retain privately.
     Prepare {
-        /// Canonical release identifier (`"polar-<40hex>"`, matching `source_commit`).
+        /// Approved Polar app target (defaults to [`ApprovedPolarApp::Commander`]; omitted on the
+        /// wire for `Commander` so rolling upgrades remain compatible with older `nick` agents).
+        #[serde(default, skip_serializing_if = "ApprovedPolarApp::is_commander")]
+        app: ApprovedPolarApp,
+        /// Canonical release identifier matching `app.release_id_for_commit(source_commit)`.
         release_id: String,
-        /// Immutable 40-character lowercase Git commit SHA on `hardimpactdev/orbit` `main`.
+        /// Immutable 40-character lowercase Git commit SHA on `app.repository()` `main`.
         source_commit: String,
         /// Positive GitHub Actions workflow run ID that produced and verified the iOS input.
         ci_run_id: u64,
@@ -237,17 +507,21 @@ pub enum PolarOrder {
     /// Revalidate the exact retained prepared release and run trusted `ios_release.py` to sign and
     /// install in-place on Polar without launching the app.
     Deliver {
-        /// Canonical release identifier (`"polar-<40hex>"`, matching `source_commit`).
+        /// Approved Polar app target (defaults to [`ApprovedPolarApp::Commander`]; omitted on the
+        /// wire for `Commander` so rolling upgrades remain compatible with older `nick` agents).
+        #[serde(default, skip_serializing_if = "ApprovedPolarApp::is_commander")]
+        app: ApprovedPolarApp,
+        /// Canonical release identifier matching `app.release_id_for_commit(source_commit)`.
         release_id: String,
-        /// Immutable 40-character lowercase Git commit SHA on `hardimpactdev/orbit` `main`.
+        /// Immutable 40-character lowercase Git commit SHA on `app.repository()` `main`.
         source_commit: String,
         /// Positive GitHub Actions workflow run ID matching the prepared run.
         ci_run_id: u64,
         /// Positive GitHub Actions run attempt matching the prepared run.
         ci_run_attempt: u32,
-        /// Exact decimal build number allocated during `prepare` (must be `> 144`).
+        /// Exact decimal build number allocated during `prepare` (must exceed `app.baseline_build_number()`).
         build_number: String,
-        /// Exact 64-character lowercase SHA-256 of the prepared unsigned `Conn.app` ZIP.
+        /// Exact 64-character lowercase SHA-256 of the prepared unsigned iOS `.app` ZIP.
         unsigned_sha256: Sha256Hex,
         /// Exact 64-character lowercase SHA-256 of the prepared immutable `evidence.json`.
         evidence_sha256: Sha256Hex,
@@ -255,6 +529,14 @@ pub enum PolarOrder {
 }
 
 impl PolarOrder {
+    /// Returns the approved Polar app targeted by this order.
+    #[must_use]
+    pub const fn app(&self) -> ApprovedPolarApp {
+        match self {
+            Self::Prepare { app, .. } | Self::Deliver { app, .. } => *app,
+        }
+    }
+
     /// Returns the order's canonical `release_id`.
     #[must_use]
     pub fn release_id(&self) -> &str {
@@ -315,16 +597,17 @@ impl PolarOrder {
     /// Returns a human-readable diagnostic when any identifier, commit SHA, CI run metadata, or
     /// build number violates the closed Polar release contract.
     pub fn validate(&self) -> Result<(), String> {
+        let app = self.app();
         let source_commit = self.source_commit();
-        if !is_valid_source_commit(source_commit) {
+        let Some(expected_release_id) = app.release_id_for_commit(source_commit) else {
             return Err(
                 "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
             );
-        }
-        let expected_release_id = format!("polar-{source_commit}");
+        };
         if self.release_id() != expected_release_id {
             return Err(format!(
-                "release_id must match canonical polar-<source_commit> ({expected_release_id})"
+                "release_id must match canonical {expected_release_id} for app {}",
+                app.slug()
             ));
         }
         if self.ci_run_id() == 0 {
@@ -348,9 +631,11 @@ impl PolarOrder {
                 let parsed = parse_build_number(build_number).ok_or_else(|| {
                     "build_number must be a positive base-10 decimal integer string".to_owned()
                 })?;
-                if parsed <= POLAR_BASELINE_BUILD_NUMBER {
+                let baseline = app.baseline_build_number();
+                if parsed <= baseline {
                     return Err(format!(
-                        "build_number {parsed} must be strictly greater than baseline {POLAR_BASELINE_BUILD_NUMBER}"
+                        "build_number {parsed} must be strictly greater than baseline {baseline} for app {}",
+                        app.slug()
                     ));
                 }
             }
@@ -398,24 +683,30 @@ impl fmt::Display for DeliveryStatus {
 pub enum PolarReceipt {
     /// Receipt for a completed `phase = "prepare"` order.
     Prepared {
-        /// Canonical release identifier (`"polar-<40hex>"`).
+        /// Approved Polar app target (defaults to [`ApprovedPolarApp::Commander`] for legacy receipts).
+        #[serde(default)]
+        app: ApprovedPolarApp,
+        /// Canonical release identifier matching `app.release_id_for_commit(source_commit)`.
         release_id: String,
         /// Pinned 40-character lowercase Git commit SHA.
         source_commit: String,
-        /// Verified `CFBundleShortVersionString` read from `Conn.app/Info.plist`.
+        /// Verified `CFBundleShortVersionString` read from `<App>.app/Info.plist`.
         marketing_version: String,
         /// Allocated monotonic decimal `CFBundleVersion` persisted for this release.
         build_number: String,
-        /// SHA-256 digest of the privately retained unsigned `Conn.app` ZIP.
+        /// SHA-256 digest of the privately retained unsigned `<App>.app` ZIP.
         unsigned_sha256: Sha256Hex,
         /// SHA-256 digest of the privately retained immutable `evidence.json`.
         evidence_sha256: Sha256Hex,
-        /// Exact byte size of the retained unsigned `Conn.app` ZIP.
+        /// Exact byte size of the retained unsigned `<App>.app` ZIP.
         unsigned_bytes: u64,
     },
     /// Receipt for a completed `phase = "deliver"` order.
     Delivered {
-        /// Canonical release identifier (`"polar-<40hex>"`).
+        /// Approved Polar app target (defaults to [`ApprovedPolarApp::Commander`] for legacy receipts).
+        #[serde(default)]
+        app: ApprovedPolarApp,
+        /// Canonical release identifier matching `app.release_id_for_commit(source_commit)`.
         release_id: String,
         /// Pinned 40-character lowercase Git commit SHA.
         source_commit: String,
@@ -423,11 +714,11 @@ pub enum PolarReceipt {
         marketing_version: String,
         /// Verified decimal `CFBundleVersion`.
         build_number: String,
-        /// SHA-256 digest of the unsigned `Conn.app` ZIP bound to this delivery.
+        /// SHA-256 digest of the unsigned `<App>.app` ZIP bound to this delivery.
         unsigned_sha256: Sha256Hex,
         /// Closed delivery status (`installed`, `already_installed`, or `skipped_equal`).
         status: DeliveryStatus,
-        /// SHA-256 digest of the privately retained signed `Conn.app` ZIP when signed/replayed.
+        /// SHA-256 digest of the privately retained signed `<App>.app` ZIP when signed/replayed.
         signed_sha256: Option<Sha256Hex>,
         /// Always `false`: Polar release never launches the app.
         app_launched: bool,
@@ -435,20 +726,30 @@ pub enum PolarReceipt {
 }
 
 impl PolarReceipt {
+    /// Returns the approved Polar app reported by this receipt.
+    #[must_use]
+    pub const fn app(&self) -> ApprovedPolarApp {
+        match self {
+            Self::Prepared { app, .. } | Self::Delivered { app, .. } => *app,
+        }
+    }
+
     /// Verifies this receipt matches the Hub-approved [`PolarOrder`] and static policy invariants.
     ///
     /// # Errors
-    /// Returns a human-readable diagnostic when phase, identifiers, digests, version/build
+    /// Returns a human-readable diagnostic when phase, app, identifiers, digests, version/build
     /// bounds, status/signature pairing, or `app_launched == false` are violated.
     pub fn validate_against(&self, order: &PolarOrder) -> Result<(), String> {
         match (order, self) {
             (
                 PolarOrder::Prepare {
+                    app: want_app,
                     release_id: want_release,
                     source_commit: want_commit,
                     ..
                 },
                 Self::Prepared {
+                    app,
                     release_id,
                     source_commit,
                     marketing_version,
@@ -457,6 +758,9 @@ impl PolarReceipt {
                     ..
                 },
             ) => {
+                if app != want_app {
+                    return Err("receipt app does not match prepare order".into());
+                }
                 if release_id != want_release {
                     return Err("receipt release_id does not match prepare order".into());
                 }
@@ -468,9 +772,11 @@ impl PolarReceipt {
                 }
                 let parsed_build = parse_build_number(build_number)
                     .ok_or_else(|| "receipt build_number is invalid".to_owned())?;
-                if parsed_build <= POLAR_BASELINE_BUILD_NUMBER {
+                let baseline = want_app.baseline_build_number();
+                if parsed_build <= baseline {
                     return Err(format!(
-                        "receipt build_number {parsed_build} must exceed baseline {POLAR_BASELINE_BUILD_NUMBER}"
+                        "receipt build_number {parsed_build} must exceed baseline {baseline} for app {}",
+                        want_app.slug()
                     ));
                 }
                 if *unsigned_bytes == 0 || *unsigned_bytes > MAX_UNSIGNED_ARCHIVE_BYTES {
@@ -482,6 +788,7 @@ impl PolarReceipt {
             }
             (
                 PolarOrder::Deliver {
+                    app: want_app,
                     release_id: want_release,
                     source_commit: want_commit,
                     build_number: want_build,
@@ -489,6 +796,7 @@ impl PolarReceipt {
                     ..
                 },
                 Self::Delivered {
+                    app,
                     release_id,
                     source_commit,
                     marketing_version,
@@ -499,6 +807,9 @@ impl PolarReceipt {
                     app_launched,
                 },
             ) => {
+                if app != want_app {
+                    return Err("receipt app does not match deliver order".into());
+                }
                 if release_id != want_release {
                     return Err("receipt release_id does not match deliver order".into());
                 }
@@ -539,6 +850,158 @@ impl PolarReceipt {
     }
 }
 
+/// Strict XML `Info.plist` parsing and validation helpers shared between `orbit-agent` and tests.
+#[cfg(feature = "macos-signing-plist")]
+pub mod plist_validation {
+    pub use plist::{Dictionary as PlistDictionary, Value as PlistValue};
+
+    use super::{ApprovedPolarApp, ApprovedPolarExtension, is_valid_marketing_version};
+
+    /// Parses an XML (or binary) Apple property list into a top-level dictionary.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when the input is not a valid plist dictionary.
+    pub fn parse_plist_dict(bytes: &[u8]) -> Result<plist::Dictionary, String> {
+        let value = plist::Value::from_reader(std::io::Cursor::new(bytes))
+            .map_err(|_| "Info.plist is not a valid Apple property list".to_owned())?;
+        value
+            .into_dictionary()
+            .ok_or_else(|| "Info.plist root must be a dictionary".to_owned())
+    }
+
+    /// Validates required outer `<App>.app/Info.plist` fields for `app`, returning its validated
+    /// `CFBundleShortVersionString`.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when any required identifier, platform, commit binding, or build
+    /// number violates the closed Polar app contract.
+    pub fn validate_outer_ios_info_plist(
+        dict: &plist::Dictionary,
+        app: ApprovedPolarApp,
+        expected_source_commit: &str,
+        expected_build_number: Option<u64>,
+    ) -> Result<String, String> {
+        let check_str = |key: &str, want: &str| -> Result<(), String> {
+            match dict.get(key).and_then(plist::Value::as_string) {
+                Some(actual) if actual == want => Ok(()),
+                _ => Err(format!(
+                    "{} Info.plist {key} does not match expected Polar release policy",
+                    app.bundle_name()
+                )),
+            }
+        };
+        if dict.contains_key("NSExtension") {
+            return Err(format!(
+                "{} Info.plist must not declare NSExtension",
+                app.bundle_name()
+            ));
+        }
+        check_str("CFBundleIdentifier", app.bundle_id())?;
+        check_str("CFBundleExecutable", app.executable_name())?;
+        check_str("CFBundlePackageType", "APPL")?;
+        check_str("DTPlatformName", "iphoneos")?;
+        check_str(app.commit_plist_key(), expected_source_commit)?;
+
+        let supported_platforms = dict
+            .get("CFBundleSupportedPlatforms")
+            .and_then(plist::Value::as_array)
+            .ok_or_else(|| {
+                format!(
+                    "{} Info.plist CFBundleSupportedPlatforms must be ['iPhoneOS']",
+                    app.bundle_name()
+                )
+            })?;
+        let platforms_ok = supported_platforms.len() == 1
+            && supported_platforms[0].as_string() == Some("iPhoneOS");
+        if !platforms_ok {
+            return Err(format!(
+                "{} Info.plist CFBundleSupportedPlatforms must be ['iPhoneOS']",
+                app.bundle_name()
+            ));
+        }
+
+        if let Some(build_number) = expected_build_number {
+            let want_build = build_number.to_string();
+            check_str("CFBundleVersion", &want_build)?;
+        }
+
+        let marketing = dict
+            .get("CFBundleShortVersionString")
+            .and_then(plist::Value::as_string)
+            .filter(|v| is_valid_marketing_version(v))
+            .ok_or_else(|| {
+                format!(
+                    "{} Info.plist CFBundleShortVersionString is missing or invalid",
+                    app.bundle_name()
+                )
+            })?;
+        Ok(marketing.to_owned())
+    }
+
+    /// Validates a declared nested `.appex/Info.plist` against `ext` and outer app version parity.
+    ///
+    /// # Errors
+    /// Returns a diagnostic when bundle ID, executable, package type (`XPC!`), extension point ID,
+    /// marketing version parity, or stamped build number parity fail.
+    pub fn validate_extension_ios_info_plist(
+        dict: &plist::Dictionary,
+        ext: &ApprovedPolarExtension,
+        expected_marketing_version: &str,
+        expected_build_number: Option<u64>,
+    ) -> Result<(), String> {
+        let check_str = |key: &str, want: &str| -> Result<(), String> {
+            match dict.get(key).and_then(plist::Value::as_string) {
+                Some(actual) if actual == want => Ok(()),
+                _ => Err(format!(
+                    "{} Info.plist {key} does not match expected extension policy",
+                    ext.bundle_name
+                )),
+            }
+        };
+        check_str("CFBundleIdentifier", ext.bundle_id)?;
+        check_str("CFBundleExecutable", ext.executable_name)?;
+        check_str("CFBundlePackageType", "XPC!")?;
+        check_str("CFBundleShortVersionString", expected_marketing_version)?;
+        if let Some(build_number) = expected_build_number {
+            let want_build = build_number.to_string();
+            check_str("CFBundleVersion", &want_build)?;
+        }
+        let ext_point = dict
+            .get("NSExtension")
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|ns| ns.get("NSExtensionPointIdentifier"))
+            .and_then(plist::Value::as_string);
+        if ext_point != Some(ext.extension_point_id) {
+            return Err(format!(
+                "{} Info.plist NSExtension.NSExtensionPointIdentifier does not match expected {}",
+                ext.bundle_name, ext.extension_point_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Proves that `after` differs from `before` ONLY in the `CFBundleVersion` key.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if any other key was added, removed, or modified.
+    pub fn verify_only_bundle_version_changed(
+        before: &plist::Dictionary,
+        after: &plist::Dictionary,
+        label: &str,
+    ) -> Result<(), String> {
+        let mut lhs = before.clone();
+        let mut rhs = after.clone();
+        lhs.remove("CFBundleVersion");
+        rhs.remove("CFBundleVersion");
+        if lhs != rhs {
+            return Err(format!(
+                "stamping CFBundleVersion unexpectedly altered other keys in {label}"
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -562,6 +1025,7 @@ mod tests {
 
     fn sample_prepare() -> PolarOrder {
         PolarOrder::Prepare {
+            app: ApprovedPolarApp::Commander,
             release_id: release_id_for_commit(SAMPLE_COMMIT).expect("valid release id"),
             source_commit: SAMPLE_COMMIT.into(),
             ci_run_id: 123_456,
@@ -573,6 +1037,7 @@ mod tests {
 
     fn sample_deliver() -> PolarOrder {
         PolarOrder::Deliver {
+            app: ApprovedPolarApp::Commander,
             release_id: release_id_for_commit(SAMPLE_COMMIT).expect("valid release id"),
             source_commit: SAMPLE_COMMIT.into(),
             ci_run_id: 123_456,
@@ -583,14 +1048,48 @@ mod tests {
         }
     }
 
+    fn sample_operator_prepare() -> PolarOrder {
+        PolarOrder::Prepare {
+            app: ApprovedPolarApp::Operator,
+            release_id: ApprovedPolarApp::Operator
+                .release_id_for_commit(SAMPLE_COMMIT)
+                .expect("valid release id"),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 987_654,
+            ci_run_attempt: 2,
+            ci_artifact_id: 111_222,
+            input: sample_input(),
+        }
+    }
+
+    fn sample_operator_deliver(build_number: &str) -> PolarOrder {
+        PolarOrder::Deliver {
+            app: ApprovedPolarApp::Operator,
+            release_id: ApprovedPolarApp::Operator
+                .release_id_for_commit(SAMPLE_COMMIT)
+                .expect("valid release id"),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 987_654,
+            ci_run_attempt: 2,
+            build_number: build_number.into(),
+            unsigned_sha256: Sha256Hex::parse(SAMPLE_SHA_A).expect("sha"),
+            evidence_sha256: Sha256Hex::parse(SAMPLE_SHA_B).expect("sha"),
+        }
+    }
+
     #[test]
     fn polar_orders_round_trip_with_internal_phase_tag_and_budgets() {
         let prep = sample_prepare();
         prep.validate().expect("prepare valid");
+        assert_eq!(prep.app(), ApprovedPolarApp::Commander);
         assert_eq!(prep.timeout(), PREPARE_TIMEOUT);
         assert_eq!(prep.work_budget(), PREPARE_WORK_BUDGET);
         let prep_wire = serde_json::to_value(&prep).expect("serialize prepare");
         assert_eq!(prep_wire["phase"], json!("prepare"));
+        assert!(
+            prep_wire.get("app").is_none(),
+            "commander order omits app for backwards compatibility with older nick agents"
+        );
         assert_eq!(
             prep_wire["release_id"],
             json!(format!("polar-{SAMPLE_COMMIT}"))
@@ -600,19 +1099,112 @@ mod tests {
 
         let deliv = sample_deliver();
         deliv.validate().expect("deliver valid");
+        assert_eq!(deliv.app(), ApprovedPolarApp::Commander);
         assert_eq!(deliv.timeout(), DELIVER_TIMEOUT);
         assert_eq!(deliv.work_budget(), DELIVER_WORK_BUDGET);
         let deliv_wire = serde_json::to_value(&deliv).expect("serialize deliver");
         assert_eq!(deliv_wire["phase"], json!("deliver"));
+        assert!(deliv_wire.get("app").is_none());
         assert_eq!(deliv_wire["build_number"], json!("145"));
         let deliv_back: PolarOrder = serde_json::from_value(deliv_wire).expect("deserialize");
         assert_eq!(deliv_back, deliv);
+
+        // Operator orders serialize `"app": "operator"` explicitly and validate against baseline 45.
+        let op_prep = sample_operator_prepare();
+        op_prep.validate().expect("operator prepare valid");
+        assert_eq!(op_prep.app(), ApprovedPolarApp::Operator);
+        let op_prep_wire = serde_json::to_value(&op_prep).expect("serialize op prepare");
+        assert_eq!(op_prep_wire["app"], json!("operator"));
+        assert_eq!(
+            op_prep_wire["release_id"],
+            json!(format!("polar-operator-{SAMPLE_COMMIT}"))
+        );
+        assert_eq!(
+            serde_json::from_value::<PolarOrder>(op_prep_wire).expect("round trip"),
+            op_prep
+        );
+
+        let op_deliv = sample_operator_deliver("46");
+        op_deliv.validate().expect("operator build 46 valid (> 45)");
+        assert!(sample_operator_deliver("45").validate().is_err());
+        assert!(sample_operator_deliver("44").validate().is_err());
+    }
+
+    #[test]
+    fn approved_polar_app_metadata_and_extensions_match_locked_contract() {
+        let cmd = ApprovedPolarApp::Commander;
+        assert_eq!(cmd.slug(), "commander");
+        assert_eq!(cmd.repository(), "hardimpactdev/orbit");
+        assert_eq!(cmd.bundle_name(), "Conn.app");
+        assert_eq!(cmd.bundle_id(), "com.nckrtl.conn.ios");
+        assert_eq!(cmd.executable_name(), "Conn");
+        assert_eq!(cmd.display_name(), "Commander");
+        assert_eq!(cmd.commit_plist_key(), "OrbitAppCommit");
+        assert_eq!(cmd.baseline_build_number(), 144);
+        assert_eq!(cmd.signing_config_dir(), "conn-ios-signing");
+        assert_eq!(cmd.outer_profile_filename(), "conn.mobileprovision");
+        assert_eq!(cmd.outer_xcent_filename(), "Conn-Release.xcent");
+        assert!(cmd.required_app_groups().is_empty());
+        assert!(cmd.extensions().is_empty());
+        assert!(!cmd.requires_multi_app_capability());
+        assert_eq!(
+            cmd.release_id_for_commit(SAMPLE_COMMIT).as_deref(),
+            Some(format!("polar-{SAMPLE_COMMIT}").as_str())
+        );
+
+        let op = ApprovedPolarApp::Operator;
+        assert_eq!(op.slug(), "operator");
+        assert_eq!(op.repository(), "hardimpactdev/operator");
+        assert_eq!(op.bundle_name(), "Operator.app");
+        assert_eq!(op.bundle_id(), "com.nckrtl.operator.ios");
+        assert_eq!(op.executable_name(), "Operator");
+        assert_eq!(op.display_name(), "Operator");
+        assert_eq!(op.commit_plist_key(), "OperatorCommit");
+        assert_eq!(op.baseline_build_number(), 45);
+        assert_eq!(op.signing_config_dir(), "operator-ios-signing");
+        assert_eq!(op.outer_profile_filename(), "operator.mobileprovision");
+        assert_eq!(op.outer_xcent_filename(), "Operator-Release.xcent");
+        assert_eq!(op.required_app_groups(), &["group.com.nckrtl.operator"]);
+        assert!(op.requires_multi_app_capability());
+        assert_eq!(
+            op.release_id_for_commit(SAMPLE_COMMIT).as_deref(),
+            Some(format!("polar-operator-{SAMPLE_COMMIT}").as_str())
+        );
+        assert_eq!(op.extensions().len(), 2);
+        assert_eq!(op.extensions()[0], OPERATOR_KEYBOARD_EXT);
+        assert_eq!(op.extensions()[1], OPERATOR_RECORDING_EXT);
+        assert_eq!(
+            op.extensions()[0].bundle_rel_path,
+            "PlugIns/OperatorKeyboard.appex"
+        );
+        assert_eq!(
+            op.extensions()[0].required_app_groups,
+            &["group.com.nckrtl.operator"]
+        );
+        assert_eq!(
+            op.extensions()[1].bundle_rel_path,
+            "PlugIns/OperatorRecording.appex"
+        );
+        assert!(op.extensions()[1].required_app_groups.is_empty());
+
+        // Cross-app release_id validation fails closed.
+        let cmd_id = cmd.release_id_for_commit(SAMPLE_COMMIT).unwrap();
+        let op_id = op.release_id_for_commit(SAMPLE_COMMIT).unwrap();
+        assert!(cmd.is_valid_release_id(&cmd_id));
+        assert!(!cmd.is_valid_release_id(&op_id));
+        assert!(op.is_valid_release_id(&op_id));
+        assert!(!op.is_valid_release_id(&cmd_id));
     }
 
     #[test]
     fn rejects_invalid_orders_unknown_fields_and_baseline_downgrades() {
         // Unknown fields rejected on both phases.
-        for base in [sample_prepare(), sample_deliver()] {
+        for base in [
+            sample_prepare(),
+            sample_deliver(),
+            sample_operator_prepare(),
+            sample_operator_deliver("46"),
+        ] {
             let mut wire = serde_json::to_value(&base).expect("serialize");
             wire["repository"] = json!("evil/repo");
             assert!(serde_json::from_value::<PolarOrder>(wire).is_err());
@@ -621,6 +1213,11 @@ mod tests {
             wire_path["artifact_path"] = json!("/tmp/evil.zip");
             assert!(serde_json::from_value::<PolarOrder>(wire_path).is_err());
         }
+
+        // Unknown app rejected.
+        let mut unknown_app = serde_json::to_value(sample_prepare()).expect("serialize");
+        unknown_app["app"] = json!("unapproved_app");
+        assert!(serde_json::from_value::<PolarOrder>(unknown_app).is_err());
 
         // Unknown phase rejected.
         assert!(
@@ -634,8 +1231,9 @@ mod tests {
             .is_err()
         );
 
-        // Mismatched release_id/commit, zero run id/attempt/artifact id, bad input, and bad build numbers rejected.
+        // Mismatched release_id/commit or cross-app release_id prefix rejected.
         let bad_release = PolarOrder::Prepare {
+            app: ApprovedPolarApp::Commander,
             release_id: "polar-ffffffffffffffffffffffffffffffffffffffff".into(),
             source_commit: SAMPLE_COMMIT.into(),
             ci_run_id: 1,
@@ -645,7 +1243,19 @@ mod tests {
         };
         assert!(bad_release.validate().is_err());
 
+        let wrong_prefix_for_operator = PolarOrder::Prepare {
+            app: ApprovedPolarApp::Operator,
+            release_id: format!("polar-{SAMPLE_COMMIT}"),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 1,
+            ci_run_attempt: 1,
+            ci_artifact_id: 777,
+            input: sample_input(),
+        };
+        assert!(wrong_prefix_for_operator.validate().is_err());
+
         let zero_run = PolarOrder::Prepare {
+            app: ApprovedPolarApp::Commander,
             release_id: format!("polar-{SAMPLE_COMMIT}"),
             source_commit: SAMPLE_COMMIT.into(),
             ci_run_id: 0,
@@ -656,6 +1266,7 @@ mod tests {
         assert!(zero_run.validate().is_err());
 
         let zero_artifact = PolarOrder::Prepare {
+            app: ApprovedPolarApp::Commander,
             release_id: format!("polar-{SAMPLE_COMMIT}"),
             source_commit: SAMPLE_COMMIT.into(),
             ci_run_id: 1,
@@ -667,6 +1278,7 @@ mod tests {
 
         for bad_bytes in [0, MAX_UNSIGNED_ARCHIVE_BYTES + 1] {
             let bad_input = PolarOrder::Prepare {
+                app: ApprovedPolarApp::Commander,
                 release_id: format!("polar-{SAMPLE_COMMIT}"),
                 source_commit: SAMPLE_COMMIT.into(),
                 ci_run_id: 1,
@@ -691,6 +1303,7 @@ mod tests {
 
         for bad_build in ["", "0", "0145", "144", "143", "145.1", "-145", "abc"] {
             let deliv = PolarOrder::Deliver {
+                app: ApprovedPolarApp::Commander,
                 release_id: format!("polar-{SAMPLE_COMMIT}"),
                 source_commit: SAMPLE_COMMIT.into(),
                 ci_run_id: 1,
@@ -707,6 +1320,7 @@ mod tests {
     fn receipts_round_trip_validate_and_tolerate_future_additive_fields() {
         let prep_order = sample_prepare();
         let prepared = PolarReceipt::Prepared {
+            app: ApprovedPolarApp::Commander,
             release_id: format!("polar-{SAMPLE_COMMIT}"),
             source_commit: SAMPLE_COMMIT.into(),
             marketing_version: "0.1.0".into(),
@@ -726,15 +1340,23 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(prep_keys, PREPARED_RECEIPT_FIELDS.iter().copied().collect());
-        let mut future_prep = prep_wire;
+        let mut future_prep = prep_wire.clone();
         future_prep["added_later"] = json!(true);
         assert_eq!(
             serde_json::from_value::<PolarReceipt>(future_prep).expect("rolling upgrade"),
             prepared
         );
+        // Legacy receipt without `app` defaults to Commander.
+        let mut legacy_prep = prep_wire;
+        legacy_prep.as_object_mut().unwrap().remove("app");
+        assert_eq!(
+            serde_json::from_value::<PolarReceipt>(legacy_prep).expect("legacy receipt"),
+            prepared
+        );
 
         let deliv_order = sample_deliver();
         let delivered = PolarReceipt::Delivered {
+            app: ApprovedPolarApp::Commander,
             release_id: format!("polar-{SAMPLE_COMMIT}"),
             source_commit: SAMPLE_COMMIT.into(),
             marketing_version: "0.1.0".into(),
@@ -761,11 +1383,28 @@ mod tests {
         assert_eq!(deliv_wire["status"], json!("installed"));
         assert_eq!(deliv_wire["app_launched"], json!(false));
 
-        // Phase mismatch, app_launched=true, and invalid status/signed_sha256 pairing rejected.
+        // Phase mismatch, app mismatch, app_launched=true, and invalid status/signed_sha256 pairing rejected.
         assert!(prepared.validate_against(&deliv_order).is_err());
         assert!(delivered.validate_against(&prep_order).is_err());
 
+        let op_prep_order = sample_operator_prepare();
+        let op_prepared = PolarReceipt::Prepared {
+            app: ApprovedPolarApp::Operator,
+            release_id: format!("polar-operator-{SAMPLE_COMMIT}"),
+            source_commit: SAMPLE_COMMIT.into(),
+            marketing_version: "0.1.0".into(),
+            build_number: "46".into(),
+            unsigned_sha256: Sha256Hex::parse(SAMPLE_SHA_A).expect("sha"),
+            evidence_sha256: Sha256Hex::parse(SAMPLE_SHA_B).expect("sha"),
+            unsigned_bytes: 12_345_678,
+        };
+        op_prepared
+            .validate_against(&op_prep_order)
+            .expect("operator prepared receipt valid");
+        assert!(op_prepared.validate_against(&prep_order).is_err());
+
         let launched = PolarReceipt::Delivered {
+            app: ApprovedPolarApp::Commander,
             release_id: format!("polar-{SAMPLE_COMMIT}"),
             source_commit: SAMPLE_COMMIT.into(),
             marketing_version: "0.1.0".into(),
@@ -778,6 +1417,7 @@ mod tests {
         assert!(launched.validate_against(&deliv_order).is_err());
 
         let skipped_ok = PolarReceipt::Delivered {
+            app: ApprovedPolarApp::Commander,
             release_id: format!("polar-{SAMPLE_COMMIT}"),
             source_commit: SAMPLE_COMMIT.into(),
             marketing_version: "0.1.0".into(),

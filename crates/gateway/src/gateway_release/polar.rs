@@ -20,6 +20,7 @@
 //! - Never silently re-signs or retries permanent failures, and never blocks or pauses Gateway
 //!   or fleet release automation.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::future::Future;
 use std::io::Read as _;
@@ -29,6 +30,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use data_encoding::HEXLOWER;
+use orbit_gateway_core::api::constant_time_eq;
 use orbit_gateway_core::db::{
     self, Operation,
     activities::{self, NewActivity},
@@ -42,9 +44,9 @@ use orbit_gateway_core::operations::{self, JobError, JobResult, Resumed, kinds};
 use orbit_proto::action;
 use orbit_proto::macos_signing::{ObjectKey, Sha256Hex, TRANSFER_TIMEOUT, is_valid_source_commit};
 use orbit_proto::polar_release::{
-    DeliveryStatus, MAX_UNSIGNED_ARCHIVE_BYTES, POLAR_CI_ARTIFACT_CAPABILITY, POLAR_HOST,
-    PolarObjectInput, PolarOrder, PolarReceipt, error_code, is_valid_marketing_version,
-    release_id_for_commit,
+    ApprovedPolarApp, DeliveryStatus, MAX_UNSIGNED_ARCHIVE_BYTES, POLAR_CI_ARTIFACT_CAPABILITY,
+    POLAR_HOST, POLAR_MULTI_APP_CAPABILITY, PolarObjectInput, PolarOrder, PolarReceipt, error_code,
+    is_valid_marketing_version,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -119,12 +121,36 @@ pub(crate) fn polar_wake() -> &'static Arc<Notify> {
     POLAR_WAKE.get_or_init(|| Arc::new(Notify::new()))
 }
 
-/// Process-local burst-debounce tracker shared by background [`reconcile`] calls.
-static POLAR_DEBOUNCE: OnceLock<Mutex<PolarDebounceState>> = OnceLock::new();
+/// Process-local per-app burst-debounce tracker shared by background [`reconcile_app`] calls.
+static POLAR_DEBOUNCE: OnceLock<Mutex<BTreeMap<ApprovedPolarApp, PolarDebounceState>>> =
+    OnceLock::new();
 
-fn global_debounce_state() -> &'static Mutex<PolarDebounceState> {
-    POLAR_DEBOUNCE.get_or_init(|| Mutex::new(PolarDebounceState::default()))
+fn global_debounce_map() -> &'static Mutex<BTreeMap<ApprovedPolarApp, PolarDebounceState>> {
+    POLAR_DEBOUNCE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
+
+/// Maps an [`ApprovedPolarApp`] to its corresponding CI [`SigningProduct`].
+#[must_use]
+pub(crate) const fn signing_product_for_app(app: ApprovedPolarApp) -> SigningProduct {
+    match app {
+        ApprovedPolarApp::Commander => SigningProduct::CommanderIos,
+        ApprovedPolarApp::Operator => SigningProduct::OperatorIos,
+    }
+}
+
+/// Maps a Polar iOS [`SigningProduct`] to its [`ApprovedPolarApp`], or `None` for non-Polar products.
+#[must_use]
+pub(crate) const fn polar_app_for_product(product: SigningProduct) -> Option<ApprovedPolarApp> {
+    match product {
+        SigningProduct::CommanderIos => Some(ApprovedPolarApp::Commander),
+        SigningProduct::OperatorIos => Some(ApprovedPolarApp::Operator),
+        _ => None,
+    }
+}
+
+/// Maximum byte length accepted for an outer `.sha256` sidecar file inside a verified Operator iOS
+/// artifact ZIP (`operator-<semver>-ios-arm64-unsigned.zip.sha256`).
+const MAX_SIDECAR_SHA256_BYTES: u64 = 512;
 
 /// Coalescing timing controls for automated Polar iOS delivery admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,10 +266,19 @@ pub(crate) fn polar_node_lock_key() -> Key {
     Key::new(ResourceKind::Node, POLAR_HOST)
 }
 
-/// Canonical durable idempotency key for one logical Polar release (`auto:commander-ios-arm64:<commit>`).
+/// Canonical durable idempotency key for one logical Polar release:
+/// - `Commander`: `"auto:commander-ios-arm64:<commit>"`
+/// - `Operator`: `"auto:operator-ios-arm64:<commit>"`
+#[must_use]
+pub(crate) fn idempotency_key_for(app: ApprovedPolarApp, source_commit: &str) -> String {
+    format!("auto:{}:{source_commit}", signing_product_for_app(app).id())
+}
+
+/// Canonical durable idempotency key for Commander Polar release (`auto:commander-ios-arm64:<commit>`).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn idempotency_key(source_commit: &str) -> String {
-    format!("auto:commander-ios-arm64:{source_commit}")
+    idempotency_key_for(ApprovedPolarApp::Commander, source_commit)
 }
 
 /// Bounded backoff and retry limits for offline/transient Polar delivery waits.
@@ -287,6 +322,8 @@ impl PolarBackoff {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PolarOperationInput {
+    #[serde(default)]
+    pub app: ApprovedPolarApp,
     pub release_id: String,
     pub source_commit: String,
     pub ci_run_id: u64,
@@ -301,15 +338,17 @@ impl PolarOperationInput {
         candidate: &VerifiedCiSigningInput,
         target_agent_sha: Option<String>,
     ) -> Result<Self, String> {
-        if candidate.product != SigningProduct::CommanderIos {
+        let Some(app) = polar_app_for_product(candidate.product) else {
             return Err(format!(
-                "expected SigningProduct::CommanderIos candidate, got {}",
+                "expected Polar iOS SigningProduct candidate, got {}",
                 candidate.product.id()
             ));
-        }
-        let release_id = release_id_for_commit(&candidate.source_commit).ok_or_else(|| {
-            "source_commit must be a 40-character lowercase hexadecimal Git SHA".to_owned()
-        })?;
+        };
+        let release_id = app
+            .release_id_for_commit(&candidate.source_commit)
+            .ok_or_else(|| {
+                "source_commit must be a 40-character lowercase hexadecimal Git SHA".to_owned()
+            })?;
         let ci_run_id = u64::try_from(candidate.run_id)
             .ok()
             .filter(|&id| id > 0)
@@ -319,12 +358,13 @@ impl PolarOperationInput {
             .filter(|&id| id > 0)
             .ok_or_else(|| "ci_artifact_id must be positive".to_owned())?;
         let input = Self {
+            app,
             release_id,
             source_commit: candidate.source_commit.clone(),
             ci_run_id,
             ci_run_attempt: candidate.run_attempt,
             ci_artifact_id,
-            idempotency_key: idempotency_key(&candidate.source_commit),
+            idempotency_key: idempotency_key_for(app, &candidate.source_commit),
             target_agent_sha,
         };
         input.validate()?;
@@ -332,12 +372,11 @@ impl PolarOperationInput {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if !is_valid_source_commit(&self.source_commit) {
+        let Some(expected_release) = self.app.release_id_for_commit(&self.source_commit) else {
             return Err(
                 "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
             );
-        }
-        let expected_release = format!("polar-{}", self.source_commit);
+        };
         if self.release_id != expected_release {
             return Err(format!(
                 "release_id {:?} must match {expected_release:?}",
@@ -347,7 +386,7 @@ impl PolarOperationInput {
         if self.ci_run_id == 0 || self.ci_run_attempt == 0 || self.ci_artifact_id == 0 {
             return Err("ci_run_id, ci_run_attempt, and ci_artifact_id must be positive".into());
         }
-        let expected_key = idempotency_key(&self.source_commit);
+        let expected_key = idempotency_key_for(self.app, &self.source_commit);
         if self.idempotency_key != expected_key {
             return Err(format!(
                 "idempotency_key {:?} must match {expected_key:?}",
@@ -367,6 +406,8 @@ impl PolarOperationInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreparedStepRecord {
+    #[serde(default)]
+    app: ApprovedPolarApp,
     release_id: String,
     source_commit: String,
     marketing_version: String,
@@ -382,6 +423,8 @@ struct PreparedStepRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DeliveredStepRecord {
+    #[serde(default)]
+    pub app: ApprovedPolarApp,
     pub release_id: String,
     pub source_commit: String,
     pub ci_run_id: u64,
@@ -417,9 +460,20 @@ pub(crate) enum PolarHostReadiness {
 }
 
 /// Checks whether physical macOS host `nick` is ready to receive a sealed `macos.polar_release`
-/// order without racing an agent update or dispatching to an older agent build.
+/// order for `Commander` without racing an agent update or dispatching to an older agent build.
+#[cfg(test)]
 pub(crate) async fn check_polar_host_ready(
     gateway: &AppState,
+    expected_agent_sha: Option<&str>,
+) -> db::Result<PolarHostReadiness> {
+    check_polar_host_ready_for(gateway, ApprovedPolarApp::Commander, expected_agent_sha).await
+}
+
+/// Checks whether physical macOS host `nick` is ready to receive a sealed `macos.polar_release`
+/// order for `app` (gating non-`Commander` apps on [`POLAR_MULTI_APP_CAPABILITY`]).
+pub(crate) async fn check_polar_host_ready_for(
+    gateway: &AppState,
+    app: ApprovedPolarApp,
     expected_agent_sha: Option<&str>,
 ) -> db::Result<PolarHostReadiness> {
     let Some(node) = db::get_node(POLAR_HOST).await? else {
@@ -477,13 +531,16 @@ pub(crate) async fn check_polar_host_ready(
             "waiting for {POLAR_HOST} orbit-agent update to {expected} (running={running})"
         )));
     }
-    if !gateway
-        .node_states
-        .known_roles(POLAR_HOST)
-        .supports(POLAR_CI_ARTIFACT_CAPABILITY)
-    {
+    let known = gateway.node_states.known_roles(POLAR_HOST);
+    if !known.supports(POLAR_CI_ARTIFACT_CAPABILITY) {
         return Ok(PolarHostReadiness::AgentOutdated(format!(
             "waiting for {POLAR_HOST} orbit-agent to advertise capability {POLAR_CI_ARTIFACT_CAPABILITY}"
+        )));
+    }
+    if app.requires_multi_app_capability() && !known.supports(POLAR_MULTI_APP_CAPABILITY) {
+        return Ok(PolarHostReadiness::AgentOutdated(format!(
+            "waiting for {POLAR_HOST} orbit-agent to advertise capability {POLAR_MULTI_APP_CAPABILITY} before delivering {}",
+            app.slug()
         )));
     }
 
@@ -491,17 +548,29 @@ pub(crate) async fn check_polar_host_ready(
 }
 
 /// Returns the newest succeeded `macos.polar_release` `(source_commit, ci_run_id, ci_run_attempt)`
-/// watermark so shared `inspect_signing_inputs_since` can stop scanning already-delivered history.
+/// watermark for `Commander`.
+#[allow(dead_code)]
 pub(crate) async fn settled_watermark() -> db::Result<Option<SigningWatermark>> {
+    settled_watermark_for(ApprovedPolarApp::Commander).await
+}
+
+/// Returns the newest succeeded `macos.polar_release` `(source_commit, ci_run_id, ci_run_attempt)`
+/// watermark scoped to `app` (treating legacy rows with no `$.app` as `"commander"`).
+pub(crate) async fn settled_watermark_for(
+    app: ApprovedPolarApp,
+) -> db::Result<Option<SigningWatermark>> {
     let row = db::sql(
         "SELECT json_extract(params, '$.source_commit'),
                 json_extract(params, '$.ci_run_id'),
                 json_extract(params, '$.ci_run_attempt')
          FROM operations
-         WHERE kind = ?1 AND status = 'succeeded'
+         WHERE kind = ?1
+           AND status = 'succeeded'
+           AND COALESCE(json_extract(params, '$.app'), 'commander') = ?2
          ORDER BY rowid DESC LIMIT 1",
     )?
     .bind(kinds::MACOS_POLAR_RELEASE)
+    .bind(app.slug())
     .select_one()
     .await?;
     let Some(row) = row else {
@@ -539,12 +608,10 @@ pub(crate) enum PolarReconcileOutcome {
     RetryAfter(tokio::time::Instant),
 }
 
-/// Reconciles automated Conn iOS Polar delivery inside the enabled, adopted, unpaused release
-/// automation loop without ever blocking Gateway releases, fleet rollouts, or `mini` signing.
-///
-/// Admits at most one durable `macos.polar_release` Operation per `auto:commander-ios-arm64:<commit>`
-/// and spawns its background recovery/delivery loop. Pass `force = true` from explicit manual
-/// flush helpers to bypass both the 15-minute post-delivery cooldown and 2-minute burst debounce.
+/// Reconciles automated Commander iOS Polar delivery inside the enabled, adopted, unpaused
+/// release automation loop without ever blocking Gateway releases, fleet rollouts, or `mini`
+/// signing.
+#[cfg(test)]
 pub(crate) async fn reconcile<G, GF>(
     gateway: &AppState,
     target_agent_sha: Option<&str>,
@@ -556,8 +623,33 @@ where
     G: FnMut() -> GF + Send,
     GF: Future<Output = db::Result<bool>> + Send,
 {
-    reconcile_with_options(
+    reconcile_app(
         gateway,
+        ApprovedPolarApp::Commander,
+        target_agent_sha,
+        inspection,
+        force,
+        gate_open,
+    )
+    .await
+}
+
+/// Reconciles automated Polar delivery for one [`ApprovedPolarApp`] (`Commander` or `Operator`).
+pub(crate) async fn reconcile_app<G, GF>(
+    gateway: &AppState,
+    app: ApprovedPolarApp,
+    target_agent_sha: Option<&str>,
+    inspection: &SigningInspection,
+    force: bool,
+    gate_open: G,
+) -> db::Result<PolarReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+{
+    reconcile_app_with_options(
+        gateway,
+        app,
         target_agent_sha,
         inspection,
         &PolarReconcileOptions {
@@ -569,8 +661,8 @@ where
     .await
 }
 
-/// Reconciles Polar delivery with injectable timing, clocks, and debounce state for deterministic
-/// tests and manual flush overrides.
+/// Reconciles Commander Polar delivery with injectable timing, clocks, and debounce state.
+#[allow(dead_code)]
 pub(crate) async fn reconcile_with_options<G, GF>(
     gateway: &AppState,
     target_agent_sha: Option<&str>,
@@ -582,8 +674,34 @@ where
     G: FnMut() -> GF + Send,
     GF: Future<Output = db::Result<bool>> + Send,
 {
-    Box::pin(reconcile_with_options_inner(
+    reconcile_app_with_options(
         gateway,
+        ApprovedPolarApp::Commander,
+        target_agent_sha,
+        inspection,
+        options,
+        gate_open,
+    )
+    .await
+}
+
+/// Reconciles Polar delivery for `app` with injectable timing, clocks, and debounce state for
+/// deterministic tests and manual flush overrides.
+pub(crate) async fn reconcile_app_with_options<G, GF>(
+    gateway: &AppState,
+    app: ApprovedPolarApp,
+    target_agent_sha: Option<&str>,
+    inspection: &SigningInspection,
+    options: &PolarReconcileOptions<'_>,
+    gate_open: G,
+) -> db::Result<PolarReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+{
+    Box::pin(reconcile_app_with_options_inner(
+        gateway,
+        app,
         target_agent_sha,
         inspection,
         options,
@@ -592,8 +710,9 @@ where
     .await
 }
 
-async fn reconcile_with_options_inner<G, GF>(
+async fn reconcile_app_with_options_inner<G, GF>(
     gateway: &AppState,
+    app: ApprovedPolarApp,
     target_agent_sha: Option<&str>,
     inspection: &SigningInspection,
     options: &PolarReconcileOptions<'_>,
@@ -607,23 +726,41 @@ where
         return Ok(PolarReconcileOutcome::Idle);
     }
 
-    let debounce: &Mutex<PolarDebounceState> = match options.debounce_state {
-        Some(state) => state,
-        None => global_debounce_state(),
-    };
     let clear_debounce = || {
-        let mut state = debounce.lock().unwrap_or_else(|e| e.into_inner());
-        state.clear();
+        if let Some(state) = options.debounce_state {
+            state.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        } else {
+            let mut map = global_debounce_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = map.get_mut(&app) {
+                state.clear();
+            }
+        }
     };
+    let observe_debounce =
+        |commit: &str, now: tokio::time::Instant, timing: PolarDeliveryTiming| {
+            if let Some(state) = options.debounce_state {
+                state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe(commit, now, timing)
+            } else {
+                let mut map = global_debounce_map()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.entry(app).or_default().observe(commit, now, timing)
+            }
+        };
 
-    let candidate = match &inspection.commander_ios {
+    let candidate = match inspection.get(signing_product_for_app(app)) {
         ProductDiscovery::None => {
             clear_debounce();
             return Ok(PolarReconcileOutcome::Idle);
         }
         ProductDiscovery::Rejected(err) => {
             clear_debounce();
-            record_rejection_if_new(err).await?;
+            record_rejection_if_new(app, err).await?;
             return Ok(PolarReconcileOutcome::Idle);
         }
         ProductDiscovery::Candidate(candidate) => candidate,
@@ -633,8 +770,9 @@ where
         Ok(caller) => caller,
         Err(err) => {
             record_audit_if_new(
+                app,
                 candidate,
-                &idempotency_key(&candidate.source_commit),
+                &idempotency_key_for(app, &candidate.source_commit),
                 "failed",
                 "failed",
                 Some(err.code()),
@@ -646,7 +784,7 @@ where
         }
     };
 
-    let key = idempotency_key(&candidate.source_commit);
+    let key = idempotency_key_for(app, &candidate.source_commit);
     if let Some(existing) =
         idb::find(&hub.idempotency_scope, action::MACOS_POLAR_RELEASE, &key).await?
     {
@@ -660,17 +798,19 @@ where
     }
 
     if let Some(newer) =
-        newer_or_equal_delivered_on_main(inspection, &candidate.source_commit).await?
+        newer_or_equal_delivered_on_main(app, inspection, &candidate.source_commit).await?
     {
         clear_debounce();
         record_audit_if_new(
+            app,
             candidate,
             &key,
             "superseded",
             "succeeded",
             Some(ERROR_SUPERSEDED),
             Some(&format!(
-                "skipping older Polar commit {} because {newer} was already delivered",
+                "skipping older {} Polar commit {} because {newer} was already delivered",
+                app.slug(),
                 candidate.source_commit
             )),
             None,
@@ -684,6 +824,7 @@ where
     };
     if node.platform != "macos" || !node.agent {
         record_audit_if_new(
+            app,
             candidate,
             &key,
             "failed",
@@ -696,11 +837,30 @@ where
         return Ok(PolarReconcileOutcome::Idle);
     }
 
+    // Rolling-upgrade safety: never admit a non-Commander Polar operation until `nick` explicitly
+    // advertises `macos.polar_release.multi_app` (while Commander remains compatible with older
+    // `nick` agents advertising only `macos.polar_release.ci_artifact`).
+    if app.requires_multi_app_capability()
+        && !gateway
+            .node_states
+            .known_roles(POLAR_HOST)
+            .supports(POLAR_MULTI_APP_CAPABILITY)
+    {
+        tracing::debug!(
+            app = app.slug(),
+            commit = %candidate.source_commit,
+            capability = POLAR_MULTI_APP_CAPABILITY,
+            "waiting for Polar host nick to advertise multi-app capability before admitting release"
+        );
+        return Ok(PolarReconcileOutcome::Idle);
+    }
+
     let input =
         match PolarOperationInput::from_candidate(candidate, target_agent_sha.map(str::to_owned)) {
             Ok(input) => input,
             Err(msg) => {
                 record_audit_if_new(
+                    app,
                     candidate,
                     &key,
                     "failed",
@@ -714,24 +874,21 @@ where
             }
         };
 
-    // If an older Polar operation is already open, wake it immediately so it revalidates and
-    // yields cleanly before `deliver` rather than deferring the supersession signal.
-    if open_polar_operation().await?.is_some() {
+    // If an older Polar operation for THIS app is already open, wake it immediately so it
+    // revalidates and yields cleanly before `deliver` rather than deferring supersession.
+    if open_polar_operation(app).await?.is_some() {
         polar_wake().notify_one();
         return Ok(PolarReconcileOutcome::Idle);
     }
 
-    // Apply 15-minute post-delivery cooldown and 2-minute burst debounce (with max-wait cap)
-    // unless `force` is set.
+    // Apply per-app 15-minute post-delivery cooldown and 2-minute burst debounce (with max-wait
+    // cap) unless `force` is set.
     if !options.force {
         let now_utc = options.current_utc();
         let now_instant = options.current_instant();
         let cooldown_wait =
-            polar_cooldown_deadline(now_utc, now_instant, options.timing.cooldown).await?;
-        let debounce_wait = {
-            let mut state = debounce.lock().unwrap_or_else(|e| e.into_inner());
-            state.observe(&candidate.source_commit, now_instant, options.timing)
-        };
+            polar_cooldown_deadline(app, now_utc, now_instant, options.timing.cooldown).await?;
+        let debounce_wait = observe_debounce(&candidate.source_commit, now_instant, options.timing);
         let wait_until = match (cooldown_wait, debounce_wait) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) => Some(a),
@@ -740,6 +897,7 @@ where
         };
         if let Some(deadline) = wait_until {
             tracing::debug!(
+                app = app.slug(),
                 commit = %candidate.source_commit,
                 cooldown_active = cooldown_wait.is_some(),
                 debounce_active = debounce_wait.is_some(),
@@ -756,7 +914,10 @@ where
 
     let input_json = serde_json::to_value(&input)
         .map_err(|err| laravel::Error::msg(format!("serialize PolarOperationInput: {err}")))?;
-    let fingerprint = format!("polar:{}", candidate.source_commit);
+    let fingerprint = match app {
+        ApprovedPolarApp::Commander => format!("polar:{}", candidate.source_commit),
+        ApprovedPolarApp::Operator => format!("polar-operator:{}", candidate.source_commit),
+    };
     let admit_now = options.current_utc();
 
     let admitted = db::transaction(async |_| {
@@ -766,13 +927,13 @@ where
         {
             return Ok(AdmissionOutcome::AlreadyExists);
         }
-        if newer_or_equal_delivered_on_main(inspection, &candidate.source_commit)
+        if newer_or_equal_delivered_on_main(app, inspection, &candidate.source_commit)
             .await?
             .is_some()
         {
             return Ok(AdmissionOutcome::AlreadyExists);
         }
-        if open_polar_operation().await?.is_some() {
+        if open_polar_operation(app).await?.is_some() {
             return Ok(AdmissionOutcome::OtherOpen);
         }
 
@@ -884,6 +1045,7 @@ async fn run_polar_operation_live(
     let source_for_download = service.source.clone();
     let api_for_download = gateway.github_api.clone();
 
+    let product = signing_product_for_app(input.app);
     run_polar_operation(
         gateway,
         operation_id,
@@ -899,7 +1061,8 @@ async fn run_polar_operation_live(
             Box::pin(async move {
                 tokio::time::timeout(
                     crate::github::release::CHECK_TIMEOUT,
-                    source.revalidate_commander_ios(
+                    source.revalidate_ios_product(
+                        product,
                         &api,
                         &commit,
                         run_id,
@@ -1137,34 +1300,33 @@ async fn delete_polar_object_bounded(state: &AppState, name: &str) {
 }
 
 fn polar_input_object_key(
+    app: ApprovedPolarApp,
     source_commit: &str,
     sha256: &Sha256Hex,
     attempt: u32,
 ) -> Result<ObjectKey, String> {
-    let key = format!(
-        "polar-in-{}-{}-a{attempt}",
-        &source_commit[..12],
-        &sha256.as_str()[..16]
-    );
+    let key = match app {
+        ApprovedPolarApp::Commander => format!(
+            "polar-in-{}-{}-a{attempt}",
+            &source_commit[..12],
+            &sha256.as_str()[..16]
+        ),
+        ApprovedPolarApp::Operator => format!(
+            "polar-in-operator-{}-{}-a{attempt}",
+            &source_commit[..12],
+            &sha256.as_str()[..16]
+        ),
+    };
     ObjectKey::parse(&key).ok_or_else(|| format!("invalid Polar staging object key {key:?}"))
 }
 
-fn extract_commander_ios_unsigned_zip(
-    outer_zip_path: &Path,
-) -> Result<ExtractedIosUnsignedZip, String> {
-    let file = File::open(outer_zip_path)
-        .map_err(|err| format!("open downloaded outer iOS artifact ZIP: {err}"))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .map_err(|err| format!("outer GitHub iOS artifact is not a valid ZIP: {err}"))?;
-    if archive.len() != 1 {
-        return Err(format!(
-            "verified outer iOS artifact ZIP must contain exactly 1 entry, got {}",
-            archive.len()
-        ));
-    }
-
+fn read_checked_flat_entry(
+    archive: &mut zip::ZipArchive<File>,
+    index: usize,
+    max_bytes: u64,
+) -> Result<(String, Vec<u8>), String> {
     let entry = archive
-        .by_index(0)
+        .by_index(index)
         .map_err(|err| format!("read outer iOS artifact ZIP entry: {err}"))?;
     let name = entry
         .name()
@@ -1193,52 +1355,167 @@ fn extract_commander_ios_unsigned_zip(
             ));
         }
     }
-    let version = name
-        .strip_prefix("conn-")
-        .and_then(|rest| rest.strip_suffix("-ios-arm64-unsigned.zip"))
-        .ok_or_else(|| format!("unexpected file {name:?} in verified iOS signing artifact"))?;
-    if !is_valid_marketing_version(version) {
-        return Err(format!(
-            "invalid iOS marketing version {version:?} in {name:?}"
-        ));
-    }
-
     let declared_size = entry.size();
-    if declared_size == 0 || declared_size > MAX_UNSIGNED_ARCHIVE_BYTES {
+    if declared_size == 0 || declared_size > max_bytes {
         return Err(format!(
-            "inner iOS unsigned ZIP {name:?} size {declared_size} must be within 1..={MAX_UNSIGNED_ARCHIVE_BYTES}"
+            "outer iOS artifact entry {name:?} size {declared_size} must be within 1..={max_bytes}"
         ));
     }
     let mut payload = Vec::with_capacity(declared_size.min(64 * 1024 * 1024) as usize);
     entry
-        .take(MAX_UNSIGNED_ARCHIVE_BYTES + 1)
+        .take(max_bytes + 1)
         .read_to_end(&mut payload)
-        .map_err(|err| format!("extract inner iOS unsigned ZIP {name:?}: {err}"))?;
+        .map_err(|err| format!("extract outer iOS artifact entry {name:?}: {err}"))?;
     let actual_bytes = payload.len() as u64;
-    if actual_bytes == 0 || actual_bytes > MAX_UNSIGNED_ARCHIVE_BYTES {
+    if actual_bytes == 0 || actual_bytes > max_bytes {
         return Err(format!(
-            "extracted inner iOS unsigned ZIP {name:?} size {actual_bytes} out of bounds"
+            "extracted outer iOS artifact entry {name:?} size {actual_bytes} out of bounds"
         ));
     }
     if actual_bytes != declared_size {
         return Err(format!(
-            "extracted inner iOS unsigned ZIP {name:?} size {actual_bytes} disagreed with ZIP header {declared_size}"
+            "extracted outer iOS artifact entry {name:?} size {actual_bytes} disagreed with ZIP header {declared_size}"
         ));
     }
-    if !payload.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
-        return Err(format!(
-            "extracted inner iOS unsigned ZIP {name:?} is missing PK local ZIP header"
-        ));
-    }
-    let sha_hex = HEXLOWER.encode(&Sha256::digest(&payload));
-    let sha256 = Sha256Hex::parse(&sha_hex)
-        .ok_or_else(|| "computed inner iOS unsigned ZIP SHA-256 invalid".to_owned())?;
+    Ok((name, payload))
+}
 
-    Ok(ExtractedIosUnsignedZip {
-        bytes: actual_bytes,
-        sha256,
-        payload,
-    })
+fn extract_ios_unsigned_zip(
+    app: ApprovedPolarApp,
+    outer_zip_path: &Path,
+) -> Result<ExtractedIosUnsignedZip, String> {
+    let file = File::open(outer_zip_path)
+        .map_err(|err| format!("open downloaded outer iOS artifact ZIP: {err}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|err| format!("outer GitHub iOS artifact is not a valid ZIP: {err}"))?;
+
+    match app {
+        ApprovedPolarApp::Commander => {
+            if archive.len() != 1 {
+                return Err(format!(
+                    "verified outer iOS artifact ZIP must contain exactly 1 entry, got {}",
+                    archive.len()
+                ));
+            }
+            let (name, payload) =
+                read_checked_flat_entry(&mut archive, 0, MAX_UNSIGNED_ARCHIVE_BYTES)?;
+            let version = name
+                .strip_prefix("conn-")
+                .and_then(|rest| rest.strip_suffix("-ios-arm64-unsigned.zip"))
+                .ok_or_else(|| {
+                    format!("unexpected file {name:?} in verified iOS signing artifact")
+                })?;
+            if !is_valid_marketing_version(version) {
+                return Err(format!(
+                    "invalid iOS marketing version {version:?} in {name:?}"
+                ));
+            }
+            if !payload.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
+                return Err(format!(
+                    "extracted inner iOS unsigned ZIP {name:?} is missing PK local ZIP header"
+                ));
+            }
+            let actual_bytes = payload.len() as u64;
+            let sha_hex = HEXLOWER.encode(&Sha256::digest(&payload));
+            let sha256 = Sha256Hex::parse(&sha_hex)
+                .ok_or_else(|| "computed inner iOS unsigned ZIP SHA-256 invalid".to_owned())?;
+            Ok(ExtractedIosUnsignedZip {
+                bytes: actual_bytes,
+                sha256,
+                payload,
+            })
+        }
+        ApprovedPolarApp::Operator => {
+            if archive.len() != 2 {
+                return Err(format!(
+                    "verified outer Operator iOS artifact ZIP must contain exactly 2 entries, got {}",
+                    archive.len()
+                ));
+            }
+            let mut zip_entry: Option<(String, Vec<u8>)> = None;
+            let mut sha_entry: Option<(String, Vec<u8>)> = None;
+            for i in 0..2 {
+                let entry_name = archive
+                    .by_index(i)
+                    .map_err(|err| format!("read outer Operator iOS ZIP entry: {err}"))?
+                    .name()
+                    .map_err(|err| format!("invalid outer Operator iOS ZIP entry name: {err}"))?
+                    .into_owned();
+                let limit = if entry_name.ends_with(".zip.sha256") {
+                    MAX_SIDECAR_SHA256_BYTES
+                } else if entry_name.ends_with(".zip") {
+                    MAX_UNSIGNED_ARCHIVE_BYTES
+                } else {
+                    return Err(format!(
+                        "unexpected file {entry_name:?} in verified Operator iOS signing artifact"
+                    ));
+                };
+                let (name, bytes) = read_checked_flat_entry(&mut archive, i, limit)?;
+                if name.ends_with(".zip.sha256") {
+                    if sha_entry.replace((name, bytes)).is_some() {
+                        return Err(
+                            "duplicate .sha256 sidecar in verified Operator iOS signing artifact"
+                                .into(),
+                        );
+                    }
+                } else if zip_entry.replace((name, bytes)).is_some() {
+                    return Err(
+                        "duplicate .zip entry in verified Operator iOS signing artifact".into(),
+                    );
+                }
+            }
+            let (Some((zip_name, payload)), Some((sha_name, sha_bytes))) = (zip_entry, sha_entry)
+            else {
+                return Err(
+                    "verified Operator iOS artifact must contain exact 1 unsigned ZIP and 1 .sha256 sidecar"
+                        .into(),
+                );
+            };
+            let expected_sha_name = format!("{zip_name}.sha256");
+            if sha_name != expected_sha_name {
+                return Err(format!(
+                    "Operator iOS checksum sidecar {sha_name:?} does not match unsigned ZIP {zip_name:?}"
+                ));
+            }
+            let version = zip_name
+                .strip_prefix("operator-")
+                .and_then(|rest| rest.strip_suffix("-ios-arm64-unsigned.zip"))
+                .ok_or_else(|| {
+                    format!(
+                        "unexpected file {zip_name:?} in verified Operator iOS signing artifact"
+                    )
+                })?;
+            if !is_valid_marketing_version(version) {
+                return Err(format!(
+                    "invalid Operator iOS marketing version {version:?} in {zip_name:?}"
+                ));
+            }
+            if !payload.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
+                return Err(format!(
+                    "extracted inner Operator iOS unsigned ZIP {zip_name:?} is missing PK local ZIP header"
+                ));
+            }
+            let actual_bytes = payload.len() as u64;
+            let sha_hex = HEXLOWER.encode(&Sha256::digest(&payload));
+            let sha256 = Sha256Hex::parse(&sha_hex).ok_or_else(|| {
+                "computed inner Operator iOS unsigned ZIP SHA-256 invalid".to_owned()
+            })?;
+            let sha_text = std::str::from_utf8(&sha_bytes)
+                .map_err(|_| "Operator iOS .sha256 sidecar is not valid UTF-8".to_owned())?;
+            let expected_sidecar = format!("{sha_hex}  {zip_name}\n");
+            if !constant_time_eq(sha_text.as_bytes(), expected_sidecar.as_bytes()) {
+                return Err(
+                    "Operator iOS .sha256 sidecar digest or filename does not match extracted unsigned ZIP"
+                        .into(),
+                );
+            }
+            Ok(ExtractedIosUnsignedZip {
+                bytes: actual_bytes,
+                sha256,
+                payload,
+            })
+        }
+    }
 }
 
 async fn run_prepare_phase<G, GF, R, RF, D, DF>(
@@ -1323,9 +1600,9 @@ where
         };
 
         let outer_path = downloaded.file.path().to_path_buf();
+        let app = ctx.input.app;
         let extracted_res =
-            tokio::task::spawn_blocking(move || extract_commander_ios_unsigned_zip(&outer_path))
-                .await;
+            tokio::task::spawn_blocking(move || extract_ios_unsigned_zip(app, &outer_path)).await;
         drop(downloaded);
         let extracted = match extracted_res {
             Ok(Ok(extracted)) => extracted,
@@ -1351,20 +1628,24 @@ where
             }
         };
 
-        let object_key =
-            match polar_input_object_key(&ctx.input.source_commit, &extracted.sha256, attempt) {
-                Ok(key) => key,
-                Err(msg) => {
-                    drop(claim);
-                    return Err(fail_and_audit(
-                        ctx.operation_id,
-                        ctx.input,
-                        error_code::VALIDATION_FAILED,
-                        msg,
-                    )
-                    .await);
-                }
-            };
+        let object_key = match polar_input_object_key(
+            ctx.input.app,
+            &ctx.input.source_commit,
+            &extracted.sha256,
+            attempt,
+        ) {
+            Ok(key) => key,
+            Err(msg) => {
+                drop(claim);
+                return Err(fail_and_audit(
+                    ctx.operation_id,
+                    ctx.input,
+                    error_code::VALIDATION_FAILED,
+                    msg,
+                )
+                .await);
+            }
+        };
 
         let mut staging_guard = PolarStagingCleanupGuard {
             state: ctx.gateway.clone(),
@@ -1452,6 +1733,7 @@ where
         }
 
         let order = PolarOrder::Prepare {
+            app: ctx.input.app,
             release_id: ctx.input.release_id.clone(),
             source_commit: ctx.input.source_commit.clone(),
             ci_run_id: ctx.input.ci_run_id,
@@ -1503,6 +1785,7 @@ where
                     .await);
                 }
                 let PolarReceipt::Prepared {
+                    app,
                     release_id,
                     source_commit,
                     marketing_version,
@@ -1522,6 +1805,7 @@ where
                 };
 
                 let record = PreparedStepRecord {
+                    app,
                     release_id,
                     source_commit,
                     marketing_version,
@@ -1682,6 +1966,7 @@ where
             };
 
         let order = PolarOrder::Deliver {
+            app: ctx.input.app,
             release_id: ctx.input.release_id.clone(),
             source_commit: ctx.input.source_commit.clone(),
             ci_run_id: ctx.input.ci_run_id,
@@ -1725,6 +2010,7 @@ where
                     .await);
                 }
                 let PolarReceipt::Delivered {
+                    app,
                     release_id,
                     source_commit,
                     marketing_version,
@@ -1743,7 +2029,8 @@ where
                     )
                     .await);
                 };
-                if marketing_version != prepared.marketing_version
+                if app != ctx.input.app
+                    || marketing_version != prepared.marketing_version
                     || build_number != prepared.build_number
                     || unsigned_sha256 != prepared.unsigned_sha256
                     || app_launched
@@ -1758,6 +2045,7 @@ where
                 }
 
                 let delivered = DeliveredStepRecord {
+                    app,
                     release_id,
                     source_commit,
                     ci_run_id: ctx.input.ci_run_id,
@@ -1939,9 +2227,10 @@ where
             inspection,
             candidate,
         }) => {
-            if let Some(newer) = newer_or_equal_delivered_on_main(&inspection, &input.source_commit)
-                .await
-                .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?
+            if let Some(newer) =
+                newer_or_equal_delivered_on_main(input.app, &inspection, &input.source_commit)
+                    .await
+                    .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?
             {
                 let msg = format!(
                     "Polar commit {} was superseded by already-delivered commit {newer}",
@@ -2036,7 +2325,7 @@ async fn acquire_nick_for_dispatch(
     let expected_agent = effective_target_agent_sha(input)
         .await
         .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?;
-    match check_polar_host_ready(gateway, expected_agent.as_deref())
+    match check_polar_host_ready_for(gateway, input.app, expected_agent.as_deref())
         .await
         .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?
     {
@@ -2286,29 +2575,37 @@ async fn effective_target_agent_sha(input: &PolarOperationInput) -> db::Result<O
         .or_else(|| input.target_agent_sha.clone()))
 }
 
-async fn open_polar_operation() -> db::Result<Option<Uuid>> {
+async fn open_polar_operation(app: ApprovedPolarApp) -> db::Result<Option<Uuid>> {
     let id: Option<String> = db::sql(
         "SELECT id FROM operations
-         WHERE kind = ?1 AND status IN ('queued', 'running')
+         WHERE kind = ?1
+           AND status IN ('queued', 'running')
+           AND COALESCE(json_extract(params, '$.app'), 'commander') = ?2
          ORDER BY rowid DESC LIMIT 1",
     )?
     .bind(kinds::MACOS_POLAR_RELEASE)
+    .bind(app.slug())
     .scalar()
     .await?;
     Ok(id.and_then(|s| s.parse().ok()))
 }
 
-/// Returns the settlement timestamp of the most recent succeeded `macos.polar_release` operation,
-/// or `None` when Polar has never been delivered yet.
-async fn last_successful_polar_delivery_at() -> db::Result<Option<DateTime<Utc>>> {
+/// Returns the settlement timestamp of the most recent succeeded `macos.polar_release` operation
+/// for `app`, or `None` when `app` has never been delivered yet.
+async fn last_successful_polar_delivery_at(
+    app: ApprovedPolarApp,
+) -> db::Result<Option<DateTime<Utc>>> {
     let row = db::sql(
         "SELECT COALESCE(finished_at, created_at)
          FROM operations
-         WHERE kind = ?1 AND status = 'succeeded'
+         WHERE kind = ?1
+           AND status = 'succeeded'
+           AND COALESCE(json_extract(params, '$.app'), 'commander') = ?2
          ORDER BY COALESCE(finished_at, created_at) DESC, rowid DESC
          LIMIT 1",
     )?
     .bind(kinds::MACOS_POLAR_RELEASE)
+    .bind(app.slug())
     .select_one()
     .await?;
     match row {
@@ -2317,10 +2614,11 @@ async fn last_successful_polar_delivery_at() -> db::Result<Option<DateTime<Utc>>
     }
 }
 
-/// Computes the monotonic deadline until the post-delivery Polar cooldown expires, or `None` when
-/// no prior delivery exists, the stored `delivered_at` is skewed into the future
+/// Computes the monotonic deadline until the post-delivery Polar cooldown expires for `app`, or
+/// `None` when no prior delivery exists, the stored `delivered_at` is skewed into the future
 /// (`now_utc < delivered_at`), or the cooldown has already elapsed.
 async fn polar_cooldown_deadline(
+    app: ApprovedPolarApp,
     now_utc: DateTime<Utc>,
     now_instant: tokio::time::Instant,
     cooldown: Duration,
@@ -2328,7 +2626,7 @@ async fn polar_cooldown_deadline(
     if cooldown.is_zero() {
         return Ok(None);
     }
-    let Some(delivered_at) = last_successful_polar_delivery_at().await? else {
+    let Some(delivered_at) = last_successful_polar_delivery_at(app).await? else {
         return Ok(None);
     };
     if now_utc < delivered_at {
@@ -2349,19 +2647,24 @@ async fn polar_cooldown_deadline(
         .flatten())
 }
 
-/// Returns a previously succeeded Polar commit if it equals or descends from `candidate_commit` on
-/// `inspection.main_commits`, preventing any older commit from superseding a newer delivered build.
+/// Returns a previously succeeded Polar commit for `app` if it equals or descends from
+/// `candidate_commit` on `inspection.main_commits`, preventing any older commit from superseding a
+/// newer delivered build.
 async fn newer_or_equal_delivered_on_main(
+    app: ApprovedPolarApp,
     inspection: &SigningInspection,
     candidate_commit: &str,
 ) -> db::Result<Option<String>> {
     let rows = db::sql(
         "SELECT json_extract(params, '$.source_commit')
          FROM operations
-         WHERE kind = ?1 AND status = 'succeeded'
+         WHERE kind = ?1
+           AND status = 'succeeded'
+           AND COALESCE(json_extract(params, '$.app'), 'commander') = ?2
          ORDER BY rowid DESC LIMIT 64",
     )?
     .bind(kinds::MACOS_POLAR_RELEASE)
+    .bind(app.slug())
     .select()
     .await?;
     for row in rows {
@@ -2415,6 +2718,7 @@ async fn fail_and_audit(
         operation_id: Some(operation_id.to_string()),
         duration_ms: 0,
         properties: json!({
+            "app": input.app.slug(),
             "release_id": input.release_id,
             "source_commit": input.source_commit,
             "idempotency_key": input.idempotency_key,
@@ -2451,6 +2755,7 @@ async fn record_delivery_success(
         operation_id: Some(operation_id.to_string()),
         duration_ms: 0,
         properties: json!({
+            "app": delivered.app.slug(),
             "release_id": delivered.release_id,
             "source_commit": delivered.source_commit,
             "idempotency_key": input.idempotency_key,
@@ -2515,6 +2820,7 @@ async fn record_operation_transient(
         operation_id: Some(operation_id.to_string()),
         duration_ms: 0,
         properties: json!({
+            "app": input.app.slug(),
             "release_id": input.release_id,
             "source_commit": input.source_commit,
             "idempotency_key": input.idempotency_key,
@@ -2528,11 +2834,18 @@ async fn record_operation_transient(
     Ok(())
 }
 
-async fn record_rejection_if_new(error: &SigningVerificationError) -> db::Result<()> {
-    let target_id = format!(
-        "polar-{}",
-        error.source_commit.as_deref().unwrap_or("unknown")
-    );
+async fn record_rejection_if_new(
+    app: ApprovedPolarApp,
+    error: &SigningVerificationError,
+) -> db::Result<()> {
+    let target_id = error
+        .source_commit
+        .as_deref()
+        .and_then(|sha| app.release_id_for_commit(sha))
+        .unwrap_or_else(|| match app {
+            ApprovedPolarApp::Commander => "polar-unknown".into(),
+            ApprovedPolarApp::Operator => "polar-operator-unknown".into(),
+        });
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
          WHERE command = ?1
@@ -2556,6 +2869,7 @@ async fn record_rejection_if_new(error: &SigningVerificationError) -> db::Result
     }
 
     tracing::warn!(
+        app = app.slug(),
         commit = error.source_commit.as_deref().unwrap_or("unknown"),
         run_id = error.run_id,
         run_attempt = error.run_attempt,
@@ -2581,6 +2895,7 @@ async fn record_rejection_if_new(error: &SigningVerificationError) -> db::Result
         operation_id: None,
         duration_ms: 0,
         properties: json!({
+            "app": app.slug(),
             "source_commit": error.source_commit,
             "ci_run_id": error.run_id,
             "ci_run_attempt": error.run_attempt,
@@ -2593,7 +2908,12 @@ async fn record_rejection_if_new(error: &SigningVerificationError) -> db::Result
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "structured audit record fields for deduplicated Polar reconciliation events"
+)]
 async fn record_audit_if_new(
+    app: ApprovedPolarApp,
     candidate: &VerifiedCiSigningInput,
     key: &str,
     outcome: &'static str,
@@ -2602,7 +2922,9 @@ async fn record_audit_if_new(
     message: Option<&str>,
     operation_id: Option<Uuid>,
 ) -> db::Result<()> {
-    let target_id = format!("polar-{}", candidate.source_commit);
+    let target_id = app
+        .release_id_for_commit(&candidate.source_commit)
+        .unwrap_or_else(|| format!("polar-{}-{}", app.slug(), candidate.source_commit));
     let existing: Option<i64> = db::sql(
         "SELECT 1 FROM activities
          WHERE command = ?1
@@ -2643,6 +2965,7 @@ async fn record_audit_if_new(
         operation_id: operation_id.map(|id| id.to_string()),
         duration_ms: 0,
         properties: json!({
+            "app": app.slug(),
             "repository": candidate.repository,
             "repository_id": candidate.repository_id,
             "source_commit": candidate.source_commit,

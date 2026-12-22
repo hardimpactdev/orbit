@@ -324,7 +324,14 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
         .await
         .ok()
         .map(|caller| caller.idempotency_scope);
-    let commander_ios = crate::gateway_release::polar::settled_watermark().await?;
+    let commander_ios = crate::gateway_release::polar::settled_watermark_for(
+        orbit_proto::polar_release::ApprovedPolarApp::Commander,
+    )
+    .await?;
+    let operator_ios = crate::gateway_release::polar::settled_watermark_for(
+        orbit_proto::polar_release::ApprovedPolarApp::Operator,
+    )
+    .await?;
     Ok(SigningSettledWatermarks {
         agent_station: latest_settled_watermark(
             caller_scope.as_deref(),
@@ -350,6 +357,7 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
             .await?,
         operator: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::Operator)
             .await?,
+        operator_ios,
     })
 }
 
@@ -832,10 +840,12 @@ pub(crate) fn extract_and_bind_artifact_zip(
         }
         SigningProduct::Annotator => extract_annotator_outer_zip(candidate, &mut archive),
         SigningProduct::Operator => extract_operator_outer_zip(candidate, &mut archive),
-        SigningProduct::CommanderIos => Err(SignError::PolicyViolation(
-            "CommanderIos signing inputs are orchestrated by Polar release, not mini signing"
-                .into(),
-        )),
+        SigningProduct::CommanderIos | SigningProduct::OperatorIos => {
+            Err(SignError::PolicyViolation(format!(
+                "{} signing inputs are orchestrated by Polar release, not mini signing",
+                candidate.product.id()
+            )))
+        }
     }
 }
 
@@ -3700,10 +3710,13 @@ pub(crate) async fn check_signing_fleet_ready(
                 });
             }
         }
-        SigningProduct::CommanderIos => {
+        SigningProduct::CommanderIos | SigningProduct::OperatorIos => {
             return Ok(SigningFleetReadiness::NotConfigured {
                 code: error_code::POLICY_VIOLATION,
-                message: "CommanderIos is orchestrated by Polar release, not mini signing".into(),
+                message: format!(
+                    "{} is orchestrated by Polar release, not mini signing",
+                    candidate.product.id()
+                ),
             });
         }
     }
