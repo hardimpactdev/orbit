@@ -751,7 +751,7 @@ pub fn pick_address(addrs: impl IntoIterator<Item = SocketAddr>, ipv6: bool) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::config::parse_config;
     use super::super::config::tests::{KEY_A, KEY_B, KEY_C};
     use super::super::utun::ChannelTun;
@@ -801,13 +801,32 @@ mod tests {
     }
 
     async fn receive(socket: &UdpSocket) -> Vec<u8> {
+        receive_from(socket).await.0
+    }
+
+    async fn receive_from(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
         let mut buf = vec![0; BUF_SIZE];
-        let n = tokio::time::timeout(Duration::from_secs(3), socket.recv(&mut buf))
+        let (n, from) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
             .await
             .expect("loopback datagram")
             .unwrap();
         buf.truncate(n);
-        buf
+        (buf, from)
+    }
+
+    pub(in crate::macos::wireguard) async fn answer_lan_probe(socket: &UdpSocket, key: &str) {
+        let (init, mac) = receive_from(socket).await;
+        let mut peer = remote(key);
+        let mut out = vec![0; BUF_SIZE];
+        let TunnResult::WriteToNetwork(response) = peer.decapsulate(None, &init, &mut out) else {
+            panic!("expected response to LAN probe");
+        };
+        socket.send_to(response, mac).await.unwrap();
+        let confirmation = receive(socket).await;
+        assert!(matches!(
+            peer.decapsulate(None, &confirmation, &mut out),
+            TunnResult::Done
+        ));
     }
 
     fn remote(key: &str) -> Tunn {

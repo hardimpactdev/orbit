@@ -773,7 +773,7 @@ fn a_disconnect_does_not_wait_for_the_engine_to_resolve_its_endpoint() {
     assert_eq!(wg.connect("home").unwrap(), "utun41", "a retry connects");
 }
 
-fn with_promoted_peer(check: impl FnOnce(&WireGuardManager, &MockSysNet, &[String])) {
+async fn with_promoted_peer(check: impl FnOnce(&WireGuardManager, &MockSysNet, &[String])) {
     let dir = tempfile::tempdir().unwrap();
     let sys = Arc::new(MockSysNet::default());
     let (wg, _ends) = mock_manager(dir.path(), Arc::clone(&sys));
@@ -782,30 +782,30 @@ fn with_promoted_peer(check: impl FnOnce(&WireGuardManager, &MockSysNet, &[Strin
     let profile_commands = sys.commands();
     let handle = wg.current_handle().unwrap();
     let ip = "10.44.0.10".parse().unwrap();
-    let public_key = *PublicKey::from(&StaticSecret::from([42; 32])).as_bytes();
-    let key = base64::engine::general_purpose::STANDARD.encode(public_key);
+    let key = public_of(KEY_C);
+    let lan = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let route = EndpointRoute {
         out_interface: 4,
-        source_ip: None,
+        source_ip: Some("192.168.1.180".parse().unwrap()),
     };
-    let plan = lan_peers::MacLanPlan {
-        peers: vec![lan_peers::DesiredDynamicPeer {
-            public_key,
-            endpoint: "127.0.0.1:51820".parse().unwrap(),
-            keepalive: 25,
-            allowed_ip: Some(ip),
+    wg.apply_lan_peers_order(&WireGuardLanPeers {
+        lan_peers: vec![orbit_proto::lan_route::LanPeer {
+            name: "studio".into(),
+            public_key: key.clone(),
+            endpoint: lan.local_addr().unwrap().to_string(),
+            allowed_ips: format!("{ip}/32"),
         }],
-        reset_keys: BTreeSet::new(),
-        routes: BTreeMap::from([(key.clone(), route.clone())]),
-        probing_routes: BTreeMap::new(),
-        outcome: ProbeOutcome::Settled,
-    };
-    handle
-        .lan_routes
-        .lock()
-        .unwrap()
-        .apply(&handle, plan)
-        .unwrap();
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Wait for handshake confirmation before settling. The engine expires a
+    // promoted peer without a session on its next timer tick.
+    engine::tests::answer_lan_probe(&lan, KEY_C).await;
+    assert_eq!(
+        wg.settle_lan_peers().unwrap(),
+        lan_peers::SettleOutcome::Changed
+    );
     assert_eq!(
         handle.snapshot().unwrap().live_lan_peers[0].promoted_ip,
         Some(ip)
@@ -819,15 +819,16 @@ fn with_promoted_peer(check: impl FnOnce(&WireGuardManager, &MockSysNet, &[Strin
     wg.disconnect().unwrap();
 }
 
-#[test]
-fn no_host_routes_promote_adds_no_os_route() {
+#[tokio::test]
+async fn no_host_routes_promote_adds_no_os_route() {
     with_promoted_peer(|_, sys, profile_commands| {
         assert_eq!(sys.commands(), profile_commands);
-    });
+    })
+    .await;
 }
 
-#[test]
-fn no_host_routes_demote_removes_no_os_route() {
+#[tokio::test]
+async fn no_host_routes_demote_removes_no_os_route() {
     with_promoted_peer(|wg, sys, profile_commands| {
         wg.apply_lan_peers_order(&WireGuardLanPeers::default())
             .unwrap();
@@ -835,7 +836,8 @@ fn no_host_routes_demote_removes_no_os_route() {
         assert!(handle.snapshot().unwrap().live_lan_peers.is_empty());
         assert!(handle.lan_routes.lock().unwrap().recorded_routes.is_empty());
         assert_eq!(sys.commands(), profile_commands);
-    });
+    })
+    .await;
 }
 
 #[test]
