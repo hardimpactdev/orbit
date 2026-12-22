@@ -65,6 +65,15 @@ impl RealProxyHost {
         }
     }
 
+    fn receive_pid(&self) -> Option<u32> {
+        let mut bytes = [0; 512];
+        let count = self.notify.recv(&mut bytes).ok()?;
+        std::str::from_utf8(&bytes[..count])
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("MAINPID=")?.parse().ok())
+    }
+
     fn stop_proxy(&mut self) {
         if let Some(pid) = self.successor.take() {
             let _ = kill_process(Pid::from_raw(pid as i32).unwrap(), Signal::KILL);
@@ -159,14 +168,11 @@ impl Host for RealProxyHost {
         kill_process(Pid::from_raw(old as i32).unwrap(), Signal::HUP).unwrap();
         // Simulate systemd's notify socket, including acknowledgement of its
         // barrier (recv drops the accompanying file descriptor).
-        let mut bytes = [0; 512];
-        let Ok(count) = self.notify.recv(&mut bytes) else {
+        self.successor = self.receive_pid();
+        if self.successor.is_none() {
             return false;
-        };
-        let message = std::str::from_utf8(&bytes[..count]).unwrap();
-        self.successor = message
-            .lines()
-            .find_map(|line| line.strip_prefix("MAINPID=")?.parse().ok());
+        }
+        let mut bytes = [0; 512];
         let count = self.notify.recv(&mut bytes).unwrap();
         assert_eq!(&bytes[..count], b"BARRIER=1");
         self.successor.is_some()
@@ -218,6 +224,11 @@ impl Host for RealProxyHost {
     fn managed_proxy(&mut self, root: &Path) -> Option<ManagedProxy> {
         let pid = self.proxy_alive_pid()?;
         let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let expected = root.join("current").join(runtime::AGENT);
+        if cmdline.split(|&byte| byte == 0).next()? != expected.as_os_str().as_encoded_bytes() {
+            return None;
+        }
         let previous_version = runtime::version_for_root(root, &exe);
         Some(ManagedProxy {
             unit: PROXY_UNIT.into(),
@@ -258,30 +269,84 @@ fn install_binary(root: &Path, version: &str, source_bin: &Path) {
     runtime::build(root, version, &staged, &[]).expect("build version folder");
 }
 
-/// Sends a real HTTP proxy request for a blocked `.orbit` TLD to prove `orbit-agent proxy`
-/// (not merely an open socket) is serving and enforcing policy on `addr`.
-fn assert_proxy_serves_http(addr: SocketAddr) {
-    let mut stream =
-        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect to proxy");
+/// Read through EOF and check the full body, since a connection may be
+/// reset after connect() or truncated after receiving the response headers.
+fn exchange(addr: SocketAddr, request: &[u8], status: &str) -> String {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
-        .expect("set read timeout");
-    stream
-        .write_all(b"GET http://blocked.orbit/ HTTP/1.1\r\nHost: blocked.orbit\r\nConnection: close\r\n\r\n")
-        .expect("send HTTP proxy request");
+        .unwrap();
+    stream.write_all(request).unwrap();
     let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .expect("read proxy HTTP response");
-    assert!(
-        response.starts_with("HTTP/1.1 403"),
-        "expected orbit-proxy 403 for private .orbit TLD, got: {response:?}"
-    );
+    stream.read_to_string(&mut response).unwrap();
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with(status), "{response:?}");
+    let length = headers.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().unwrap())
+    });
+    assert_eq!(length, Some(body.len()));
+    body.to_owned()
 }
 
-#[test]
-#[ignore = "starts real proxy processes on loopback and uses wall-clock time"]
-fn real_proxy_follows_agent_upgrade_and_serves_on_new_binary() {
+fn assert_proxy_serves_http(addr: SocketAddr) {
+    let body = exchange(
+        addr,
+        b"GET http://blocked.orbit/ HTTP/1.1\r\nHost: blocked.orbit\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 403 ",
+    );
+    assert_eq!(body, "forbidden");
+}
+
+fn assert_services_respond(addr: SocketAddr) {
+    let body = exchange(
+        addr,
+        b"GET /_orbit/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 ",
+    );
+    body.strip_prefix("orbit-proxy ")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+}
+
+fn begin_download(host: &RealProxyHost) -> (TcpStream, TcpStream) {
+    let mut download = TcpStream::connect(host.listen).unwrap();
+    download
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    download.write_all(b"GET http://example.org/package HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n").unwrap();
+    host.parent.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut upstream = loop {
+        match host.parent.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("waiting for the upstream request: {e}"),
+        }
+    };
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut bytes = [0; 1024];
+    assert!(upstream.read(&mut bytes).unwrap() > 0);
+    upstream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfirst")
+        .unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"first") {
+        let n = download.read(&mut bytes).unwrap();
+        assert!(n > 0);
+        response.extend_from_slice(&bytes[..n]);
+    }
+
+    (download, upstream)
+}
+
+fn running_proxy() -> (tempfile::TempDir, RealProxyHost, Plan) {
     let agent_bin = Path::new(env!("CARGO_BIN_EXE_orbit-agent"));
     let dir = tempfile::tempdir().expect("create tempdir");
     let root = dir.path().join("agent");
@@ -312,59 +377,132 @@ fn real_proxy_follows_agent_upgrade_and_serves_on_new_binary() {
     let mut host = RealProxyHost::new(plan.clone(), listen, &["v1", "v2"]);
     assert!(host.spawn_proxy(), "start initial v1 proxy");
     host.wait_initial_proxy_ready();
-    let old_pid = host.proxy_alive_pid().expect("v1 proxy alive");
+    (dir, host, plan)
+}
+
+#[test]
+#[ignore = "starts real proxy processes and stalls a systemd barrier"]
+fn proxy_merge_failed_converge_drains_candidate_then_updates() {
+    use rustix::net::{RecvAncillaryBuffer, RecvFlags, recvmsg};
+    use std::io::IoSliceMut;
+    use std::mem::MaybeUninit;
+
+    let (_dir, mut host, mut plan) = running_proxy();
+    let original = host.proxy_alive_pid().unwrap();
+    let pid = Pid::from_raw(original as i32).unwrap();
+    runtime::flip(&plan.root, "v2").unwrap();
+    kill_process(pid, Signal::HUP).unwrap();
+    let candidate = host.receive_pid().unwrap();
+    assert_ne!(candidate, original);
+    // Keep the barrier FD open until the promotion times out. Pause just
+    // the parent while connecting, so the stream must belong to the child.
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut barrier = RecvAncillaryBuffer::new(&mut space);
+    let mut bytes = [0; 64];
+    let msg = recvmsg(
+        &host.notify,
+        &mut [IoSliceMut::new(&mut bytes)],
+        &mut barrier,
+        RecvFlags::empty(),
+    )
+    .unwrap();
+    assert_eq!(&bytes[..msg.bytes], b"BARRIER=1");
+    kill_process(pid, Signal::STOP).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !fs::read_to_string(format!("/proc/{original}/status"))
+        .unwrap()
+        .contains("State:\tT")
+    {
+        assert!(Instant::now() < deadline, "parent did not stop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (mut download, mut upstream) = begin_download(&host);
+    kill_process(pid, Signal::CONT).unwrap();
+    host.notify
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    assert_eq!(host.receive_pid(), Some(original));
+    drop(barrier);
+    let count = host.notify.recv(&mut bytes).unwrap();
+    assert_eq!(&bytes[..count], b"BARRIER=1");
+    // Wait for the child to release both inherited listeners. Only its
+    // already accepted stream may remain by the time the final chunk arrives.
+    let sockets = |pid| {
+        fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| fs::read_link(entry.path()).ok())
+            .filter(|target| target.to_string_lossy().starts_with("socket:["))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let original_sockets = sockets(original);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !original_sockets.is_disjoint(&sockets(candidate)) {
+        assert!(Instant::now() < deadline, "candidate did not retire");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(swap::services_ready(host.services, original));
+    upstream.write_all(b"last").unwrap();
+    let mut remainder = String::new();
+    download.read_to_string(&mut remainder).unwrap();
+    assert_eq!(remainder, "last");
+
+    // The failed converge left the agent on v2 and the proxy on v1.
+    // The next updater must still find it, move it to v3 and probe both ports.
+    install_binary(
+        &plan.root,
+        "v3",
+        Path::new(env!("CARGO_BIN_EXE_orbit-agent")),
+    );
+    plan.previous = "v2".into();
+    plan.version = "v3".into();
+    host.agent_running = Some("v2".into());
+    host.agent_good.push("v3".into());
+    let record = swap::run(&plan, &mut host).unwrap();
+    assert_eq!(record.outcome, InstallOutcome::Installed, "{record:?}");
+    let next = host.proxy_alive_pid().unwrap();
+    assert_ne!(next, original);
+    assert_eq!(host.exe(next), Some(runtime::agent(&plan.root, "v3")));
+    assert!(swap::services_ready(host.services, next));
+    assert_proxy_serves_http(host.listen);
+}
+
+#[test]
+#[ignore = "starts real proxy processes on loopback and uses wall-clock time"]
+fn real_proxy_follows_agent_upgrade_and_serves_on_new_binary() {
+    let (_dir, mut host, plan) = running_proxy();
+    let root = &plan.root;
+    let listen = host.listen;
+    let old_pid = host.proxy_alive_pid().unwrap();
     let old_exe = fs::read_link(format!("/proc/{old_pid}/exe")).expect("read v1 proxy exe");
     assert_eq!(
-        runtime::version_for_root(&root, &old_exe).as_deref(),
+        runtime::version_for_root(root, &old_exe).as_deref(),
         Some("v1")
     );
     assert_proxy_serves_http(listen);
 
-    let mut download = TcpStream::connect(listen).unwrap();
-    download
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    download.write_all(b"GET http://example.org/package HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n").unwrap();
-    let (mut upstream, _) = host.parent.accept().unwrap();
-    upstream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut bytes = [0; 1024];
-    assert!(upstream.read(&mut bytes).unwrap() > 0);
-    upstream
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfirst")
-        .unwrap();
-    let mut response = Vec::new();
-    while !response.ends_with(b"first") {
-        let n = download.read(&mut bytes).unwrap();
-        assert!(n > 0);
-        response.extend_from_slice(&bytes[..n]);
-    }
-
+    let (mut download, mut upstream) = begin_download(&host);
     let services = host.services;
     let record = std::thread::scope(|scope| {
-        let (finished, until) = std::sync::mpsc::channel::<()>();
-        let connections = scope.spawn(move || {
-            loop {
-                for address in [listen, services] {
-                    TcpStream::connect_timeout(&address, Duration::from_secs(1))
-                        .expect("neither listener may refuse a connection during reload");
+        let (finished, until) = tokio::sync::watch::channel(());
+        for i in 0..16 {
+            let until = until.clone();
+            scope.spawn(move || {
+                while until.has_changed().is_ok() {
+                    if i % 2 == 0 {
+                        assert_proxy_serves_http(listen);
+                    } else {
+                        assert_services_respond(services);
+                    }
                 }
-                if !matches!(
-                    until.recv_timeout(Duration::from_millis(2)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    break;
-                }
-            }
-        });
+            });
+        }
         let result = swap::run(&plan, &mut host);
         drop(finished);
-        connections.join().unwrap();
         result.unwrap()
     });
     assert_eq!(record.outcome, InstallOutcome::Installed, "{record:?}");
-    assert_eq!(runtime::current(&root).unwrap().as_deref(), Some("v2"));
+    assert_eq!(runtime::current(root).unwrap().as_deref(), Some("v2"));
 
     let new_pid = host.proxy_alive_pid().expect("v2 proxy alive");
     assert!(
@@ -383,7 +521,7 @@ fn real_proxy_follows_agent_upgrade_and_serves_on_new_binary() {
     assert_ne!(new_pid, old_pid, "proxy process must be replaced");
     let new_exe = fs::read_link(format!("/proc/{new_pid}/exe")).expect("read v2 proxy exe");
     assert_eq!(
-        runtime::version_for_root(&root, &new_exe).as_deref(),
+        runtime::version_for_root(root, &new_exe).as_deref(),
         Some("v2"),
         "real /proc/<pid>/exe must resolve to upgraded v2 binary: {}",
         new_exe.display()

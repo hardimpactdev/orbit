@@ -380,6 +380,7 @@ where
     let slots = Arc::new(Semaphore::new(limits.max_connections));
     let mut backoff = AcceptBackoff::default();
     tokio::pin!(shutdown);
+    let mut drain_deadline = None;
     loop {
         let accepted = tokio::select! {
             biased;
@@ -412,10 +413,20 @@ where
         let Some(peer) = admit(&stream, &addr) else {
             continue;
         };
+        let acquire = Arc::clone(&slots).acquire_owned();
+        tokio::pin!(acquire);
         let permit = tokio::select! {
             biased;
-            () = &mut shutdown => break,
-            permit = Arc::clone(&slots).acquire_owned() => permit,
+            () = &mut shutdown => {
+                let Some(budget) = limits.drain else { break };
+                // This stream has left the shared kernel queue. Serve it here,
+                // charging the slot wait to the same deadline as the drain.
+                let deadline = tokio::time::Instant::now() + budget;
+                drain_deadline = Some(deadline);
+                let Ok(permit) = tokio::time::timeout_at(deadline, acquire).await else { break };
+                permit
+            }
+            permit = &mut acquire => permit,
         };
         let Ok(permit) = permit else {
             // The semaphore is never closed.
@@ -429,11 +440,15 @@ where
                 tracing::debug!(%error, "HTTP/1 connection ended");
             }
         });
+        if drain_deadline.is_some() {
+            break;
+        }
     }
     drop(listener);
     if let Some(budget) = limits.drain {
+        let deadline = drain_deadline.unwrap_or_else(|| tokio::time::Instant::now() + budget);
         let count = u32::try_from(limits.max_connections).map_err(io::Error::other)?;
-        if tokio::time::timeout(budget, slots.acquire_many(count))
+        if tokio::time::timeout_at(deadline, slots.acquire_many(count))
             .await
             .is_err()
         {

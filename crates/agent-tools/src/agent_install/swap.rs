@@ -526,7 +526,7 @@ pub fn services_addr(internet: SocketAddr) -> SocketAddr {
     SocketAddr::new(internet.ip(), 8319)
 }
 
-/// A TCP handshake alone can hit an old process in the reuseport group.
+/// The old process can still accept from the shared queue during handover.
 pub fn services_ready(addr: SocketAddr, pid: u32) -> bool {
     use std::io::{Read as _, Write as _};
     let probe = || -> std::io::Result<bool> {

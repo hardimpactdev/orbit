@@ -58,6 +58,9 @@ cases:
             test ! -e /etc/systemd/system/orbit-ai-forwarder.service
             test "$(stat -c '%U:%G:%a' /run/orbit-proxy/node.proof)" = root:orbit-proxy:640
             gateway=$(incus network get orbitinst0 ipv4.address | cut -d/ -f1)
+            for port in 3128 8319; do
+              grep -Fxq "ListenStream=$gateway:$port" /etc/systemd/system/orbit-proxy.socket
+            done
             pid=$(systemctl show -p MainPID --value "$unit")
             test "$(curl --noproxy '*' -fsS --max-time 5 "http://$gateway:8319/_orbit/ready")" = "orbit-proxy $pid"
             test "$(curl --max-time 5 --noproxy '' -sx "http://$gateway:3128" -o /dev/null -w '%{http_code}' http://blocked.orbit/)" = 403

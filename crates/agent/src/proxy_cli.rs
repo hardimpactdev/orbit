@@ -2,6 +2,8 @@
 
 use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,9 +21,50 @@ fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
         TcpSocket::new_v6()?
     };
     socket.set_reuseaddr(true)?;
-    socket.set_reuseport(true)?;
     socket.bind(addr)?;
     socket.listen(1024)
+}
+
+// A single systemd socket unit passes its two ListenStream descriptors in
+// order. On HUP the accepting process passes those same open file descriptions
+// to the successor, including connections still waiting in the kernel queues.
+fn inherited() -> anyhow::Result<Vec<RawFd>> {
+    if let Ok(value) = std::env::var("ORBIT_PROXY_FDS") {
+        let fds = value
+            .split(',')
+            .map(str::parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        anyhow::ensure!((1..=2).contains(&fds.len()), "invalid proxy listener count");
+        return Ok(fds);
+    }
+    if std::env::var("LISTEN_PID").ok().as_deref() == Some(&std::process::id().to_string()) {
+        anyhow::ensure!(
+            std::env::var("LISTEN_FDS").as_deref() == Ok("2"),
+            "expected both proxy listeners"
+        );
+        return Ok(vec![3, 4]);
+    }
+    Ok(Vec::new())
+}
+
+fn listener(fd: Option<RawFd>, addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let Some(fd) = fd else {
+        return bind(addr);
+    };
+    // SAFETY: F_GETFD only checks the descriptor number. Runtime-owned FDs
+    // have CLOEXEC and cannot be mistaken for an inherited listener.
+    if fd < 3 || unsafe { libc::fcntl(fd, libc::F_GETFD) } != 0 {
+        return Err(std::io::Error::other("missing inherited proxy listener"));
+    }
+    // SAFETY: systemd or our parent transferred ownership through exec.
+    // Marking it CLOEXEC immediately also prevents taking the same FD twice.
+    let socket = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
+    if !rustix::net::sockopt::socket_acceptconn(&socket)? || socket.local_addr()? != addr {
+        return Err(std::io::Error::other("unexpected proxy listener address"));
+    }
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket)
 }
 
 pub(crate) async fn serve(args: &[OsString]) -> anyhow::Result<()> {
@@ -37,17 +80,29 @@ pub(crate) async fn serve(args: &[OsString]) -> anyhow::Result<()> {
     );
     let mut reload = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut drain = signal(SignalKind::user_defined1())?;
     let (retire, shutdown) = watch::channel(());
-    let internet = bind(address)?;
+    let fds = inherited()?;
+    let internet = listener(fds.first().copied(), address)?;
+    let service = match listener(fds.get(1).copied(), services) {
+        Ok(socket) => Some(socket),
+        // A pre-merge updater may launch this release under the split unit.
+        // On cutover the child inherits 3128 and acquires the vacated 8319.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AddrInUse && awaiting_cutover(&config) =>
+        {
+            None
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let listeners: Arc<[OwnedFd]> = std::iter::once(&internet)
+        .chain(service.as_ref())
+        .map(|socket| socket.as_fd().try_clone_to_owned())
+        .collect::<Result<_, _>>()?;
     let servers = async {
-        match bind(services) {
-            Ok(listener) => serve_pair(config, internet, listener, shutdown).await,
-            // The *previous* updater runs from the previous release. It may
-            // launch this binary under the split unit before role convergence.
-            // Only the old forwarder can own 8319 during that interval.
-            Err(error)
-                if error.kind() == std::io::ErrorKind::AddrInUse && awaiting_cutover(&config) =>
-            {
+        match service {
+            Some(socket) => serve_pair(config, internet, socket, shutdown).await,
+            None => {
                 tracing::info!(
                     "old forwarder still owns the services listener until role convergence"
                 );
@@ -63,13 +118,13 @@ pub(crate) async fn serve(args: &[OsString]) -> anyhow::Result<()> {
                 .await?;
                 Ok(())
             }
-            Err(error) => Err(error.into()),
         }
     };
     tokio::pin!(servers);
     let replacement = async {
         while reload.recv().await.is_some() {
-            match tokio::task::spawn_blocking(move || replace(address, services)).await {
+            let fds = Arc::clone(&listeners);
+            match tokio::task::spawn_blocking(move || replace(address, services, fds)).await {
                 Ok(Ok(())) => break,
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "proxy replacement failed, keeping current listeners")
@@ -81,11 +136,14 @@ pub(crate) async fn serve(args: &[OsString]) -> anyhow::Result<()> {
     tokio::select! {
         result = &mut servers => { result?; return Ok(()); }
         // An explicit stop (including a failed cutover) must release both
-        // addresses promptly. Only a successful HUP retires into a drain.
+        // addresses promptly. Both a replaced main process and a rejected
+        // successor drain the requests they have already accepted.
         _ = terminate.recv() => return Ok(()),
         _ = tokio::signal::ctrl_c() => return Ok(()),
+        _ = drain.recv() => {}
         () = replacement => {}
     }
+    drop(listeners);
     retire.send_replace(());
     servers.await?;
     Ok(())
@@ -143,15 +201,45 @@ async fn serve_pair(
     Ok(())
 }
 
-// The supervisor tracks only the accepting process. systemd-notify waits for
-// the manager's barrier before we close either listener or leave the unit.
-fn replace(internet: SocketAddr, services: SocketAddr) -> anyhow::Result<()> {
+fn notify_main(pid: u32) -> bool {
+    let mut notify = orbit_command::BoundedCommand::new("systemd-notify", Duration::from_secs(3));
+    // A pre-merge process acquired notification access at daemon-reload.
+    if std::env::var_os("NOTIFY_SOCKET").is_none() {
+        notify.env("NOTIFY_SOCKET", "/run/systemd/notify");
+    }
+    notify.args([format!("--pid={pid}")]);
+    notify.run().is_ok_and(|out| out.success())
+}
+
+fn replace(
+    internet: SocketAddr,
+    services: SocketAddr,
+    listeners: Arc<[OwnedFd]>,
+) -> anyhow::Result<()> {
     let mut args = std::env::args_os();
     let binary = args.next().context("missing stable agent path")?;
     let mut candidate = std::process::Command::new(binary);
+    let descriptors = listeners
+        .iter()
+        .map(|fd| fd.as_raw_fd().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     candidate
         .args(args)
+        .env_remove("LISTEN_PID")
+        .env_remove("LISTEN_FDS")
+        .env("ORBIT_PROXY_FDS", descriptors)
         .env("ORBIT_PROXY_SERVICES", services.to_string());
+    // SAFETY: the command owns these duplicates. Only the child clears CLOEXEC,
+    // using the async-signal-safe fcntl syscall without allocating after fork.
+    unsafe {
+        candidate.pre_exec(move || {
+            for fd in listeners.iter() {
+                rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())?;
+            }
+            Ok(())
+        });
+    }
     let mut child = candidate.spawn()?;
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
@@ -161,23 +249,23 @@ fn replace(internet: SocketAddr, services: SocketAddr) -> anyhow::Result<()> {
         if swap::services_ready(services, child.id())
             && std::net::TcpStream::connect_timeout(&internet, Duration::from_millis(500)).is_ok()
         {
-            let mut notify =
-                orbit_command::BoundedCommand::new("systemd-notify", Duration::from_secs(3));
-            // The pre-merge unit did not request notification access. After
-            // daemon-reload it has access but its environment predates the unit.
-            if std::env::var_os("NOTIFY_SOCKET").is_none() {
-                notify.env("NOTIFY_SOCKET", "/run/systemd/notify");
-            }
-            notify.args([format!("--pid={}", child.id())]);
-            if notify.run().is_ok_and(|out| out.success()) {
+            if notify_main(child.id()) {
                 return Ok(());
+            }
+            // The manager may have received MAINPID before its barrier timed out.
+            if !notify_main(std::process::id()) {
+                tracing::warn!("could not confirm original proxy PID");
             }
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    // The failed candidate can already own open streams. Retire only its
+    // accept loops and reap it independently so another reload need not wait.
+    if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::USR1);
+    }
+    std::thread::spawn(move || child.wait());
     bail!("candidate did not take over both listeners")
 }
 

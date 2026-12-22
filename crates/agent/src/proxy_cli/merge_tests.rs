@@ -14,6 +14,7 @@ struct Pair {
     _marker: fs::File,
     config: Config,
     services: SocketAddr,
+    sockets: [std::net::TcpListener; 2],
     hub: TcpListener,
     retire: watch::Sender<()>,
     task: JoinHandle<anyhow::Result<()>>,
@@ -61,6 +62,9 @@ impl Pair {
         let internet = bind("127.0.0.2:0".parse().unwrap()).unwrap();
         let listener = bind("127.0.0.2:0".parse().unwrap()).unwrap();
         let services = listener.local_addr().unwrap();
+        let sockets = [&internet, &listener].map(|socket| {
+            std::net::TcpListener::from(socket.as_fd().try_clone_to_owned().unwrap())
+        });
         let mut config = Config::new(
             internet.local_addr().unwrap(),
             "127.0.0.0/8".parse().unwrap(),
@@ -75,6 +79,7 @@ impl Pair {
             _marker: marker,
             config,
             services,
+            sockets,
             hub,
             retire,
             task,
@@ -82,8 +87,10 @@ impl Pair {
     }
 
     async fn replace(&mut self) -> JoinHandle<anyhow::Result<()>> {
-        let internet = bind(self.config.listen).unwrap();
-        let services = bind(self.services).unwrap();
+        let [internet, services] = self
+            .sockets
+            .each_ref()
+            .map(|socket| TcpListener::from_std(socket.try_clone().unwrap()).unwrap());
         let (retire, shutdown) = watch::channel(());
         let next = tokio::spawn(serve_pair(
             self.config.clone(),

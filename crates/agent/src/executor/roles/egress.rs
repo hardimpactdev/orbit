@@ -105,10 +105,13 @@ impl Config {
         }
     }
 
-    /// The paths whose change asks the running proxy to restart: its unit file in `unit_dir` and the agent's
-    /// `current` link, so a self-update also moves the proxy to the new binary.
+    /// Watch both unit files and the agent's current link for proxy drift.
     pub fn restart_paths(&self, unit_dir: &str) -> Vec<String> {
-        vec![format!("{unit_dir}/{}", self.unit), self.current.clone()]
+        vec![
+            format!("{unit_dir}/{}", self.unit),
+            format!("{unit_dir}/{}.socket", self.user),
+            self.current.clone(),
+        ]
     }
 }
 
@@ -124,12 +127,31 @@ pub fn prerequisites(s: &Settings) -> Vec<Step> {
 /// and remove the dedicated system user.
 pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
+        Step::RemoveUnit {
+            unit: format!("{}.socket", user(s)),
+        },
         Step::RemoveUnit { unit: unit(s) },
         Step::Remove {
             path: format!("/run/{}", user(s)),
         },
         Step::RemoveUser { name: user(s) },
     ]
+}
+
+/// One socket unit keeps both TCP queues alive across process replacement.
+/// The service pulls it in, so it needs no independent boot enablement.
+pub(super) fn render_socket_unit(cfg: &Config, gateway: &str) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Orbit Instance bridge listeners\n\
+         [Socket]\n\
+         ListenStream={gateway}:{}\n\
+         ListenStream={gateway}:{}\n\
+         FreeBind=yes\n\
+         Backlog=1024\n",
+        cfg.port,
+        orbit_ai_forwarder::PORT,
+    )
 }
 
 /// Renders the hardened systemd unit serving both ports on the bridge gateway.
@@ -141,6 +163,7 @@ pub fn render_proxy_unit(cfg: &Config, gateway: &str, cidr: &str) -> String {
     format!(
         "[Unit]\n\
          Description=Orbit Instance egress proxy\n\
+         Requires={user}.socket\n\
          After=network-online.target incus.service\n\
          Wants=network-online.target incus.service\n\
          StartLimitIntervalSec=0\n\
@@ -424,26 +447,75 @@ impl Previous {
                 }))
     }
 
-    fn restore(&self, cfg: &Config) -> Result<(), String> {
-        // Pin only the rollback copy. The running command still uses current
-        // and can reload across simultaneous unit and binary changes.
-        let mut contents = self.contents.clone();
-        if let Some(exe) = &self.executable {
-            let root = Path::new(&cfg.current)
-                .parent()
-                .ok_or("missing agent root")?;
-            if orbit_agent_tools::agent_install::runtime::version_for_root(root, exe).is_some()
-                && std::fs::canonicalize(&cfg.binary).ok().as_ref() != Some(exe)
-            {
-                contents = contents.replacen(
-                    &format!("ExecStart={} ", cfg.binary),
-                    &format!("ExecStart={} ", exe.display()),
-                    1,
-                );
-            }
-        }
-        runner::write_file(&Owned::root(&self.path, 0o644), contents.as_bytes(), None).map(drop)
+    fn restore(&self) -> Result<(), String> {
+        runner::write_file(
+            &Owned::root(&self.path, 0o644),
+            self.contents.as_bytes(),
+            None,
+        )
+        .map(drop)
     }
+
+    fn rollback_start(&self, cfg: &Config) -> Option<String> {
+        let exe = self.executable.as_ref()?;
+        let root = Path::new(&cfg.current).parent()?;
+        orbit_agent_tools::agent_install::runtime::version_for_root(root, exe)?;
+        if std::fs::canonicalize(&cfg.binary).ok().as_ref() == Some(exe) {
+            return None;
+        }
+        let command = self
+            .contents
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart="))?;
+        command.strip_prefix(&cfg.binary)?.strip_prefix(' ')?;
+        // systemd's @ prefix lets us start the previous executable with the
+        // original argv[0]. A subsequent HUP therefore follows current again.
+        Some(format!(
+            "[Service]\nExecStart=\nExecStart=@{} {command}\n",
+            exe.display()
+        ))
+    }
+
+    fn restart(&self, cfg: &Config, unit: &str) -> Result<(), String> {
+        let start = || runner::command(&["systemctl", "start", unit]).map(drop);
+        let Some(command) = self.rollback_start(cfg) else {
+            return start();
+        };
+        temporary_start(
+            Path::new("/run/systemd/system"),
+            unit,
+            &command,
+            || runner::command(&["systemctl", "daemon-reload"]).map(drop),
+            start,
+        )
+    }
+}
+
+// Never pin the installed unit. A runtime drop-in selects the old binary for
+// this start only, including when the start fails. Reload the original command
+// before returning so updater discovery still sees the managed current path.
+fn temporary_start(
+    root: &Path,
+    unit: &str,
+    command: &str,
+    mut reload: impl FnMut() -> Result<(), String>,
+    start: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Write as _;
+    let dir = root.join(format!("{unit}.d"));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut dropin = tempfile::Builder::new()
+        .prefix("90-rollback-")
+        .suffix(".conf")
+        .tempfile_in(&dir)
+        .map_err(|e| e.to_string())?;
+    dropin
+        .write_all(command.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let result = reload().and_then(|()| start());
+    dropin.close().map_err(|e| e.to_string())?;
+    reload()?;
+    result
 }
 
 /// Converge both listeners as one unit. An unchanged service is probed in
@@ -455,21 +527,40 @@ pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String>
     let old_unit = format!("{}-ai-forwarder.service", cfg.prefix);
     let forwarder = Previous::capture(&old_unit)?;
     let proxy = Previous::capture(&cfg.unit)?;
+    let socket_unit = format!("{}.socket", cfg.user);
+    let socket = Previous::capture(&socket_unit)?;
+    let socket_path = format!("/etc/systemd/system/{socket_unit}");
     let old_pid = proxy.as_ref().and_then(|old| old.pid);
     let path = format!("/etc/systemd/system/{}", cfg.unit);
     let systemctl =
         |action: &str, unit: &str| runner::command(&["systemctl", action, unit]).map(drop);
     let mut modified = false;
-    let mut restore = false;
+    let mut files_changed = false;
+    let mut restart_previous = false;
     let mut replacing = None;
     handover(forwarder.is_some(), |step| match step {
         StopForwarder => systemctl("stop", &old_unit),
         ApplyProxy => {
             let desired = render_proxy_unit(cfg, gateway, cidr);
-            modified = runner::write_file(&Owned::root(&path, 0o644), desired.as_bytes(), None)?;
-            let reloadable = proxy
-                .as_ref()
-                .is_some_and(|old| old.can_reload(&desired, &cfg.binary));
+            let sockets = render_socket_unit(cfg, gateway);
+            let rebind = socket.as_ref().is_some_and(|old| old.contents != sockets);
+            let reloadable = !rebind
+                && proxy
+                    .as_ref()
+                    .is_some_and(|old| old.can_reload(&desired, &cfg.binary));
+            // An exclusive pre-merge listener must vacate 3128 before systemd
+            // can bind it. A live, reloadable process hands down its own queues
+            // until the first cold start under the new socket unit.
+            if rebind {
+                systemctl("stop", &socket_unit)?;
+            }
+            if old_pid.is_some() && !reloadable {
+                systemctl("stop", &cfg.unit)?;
+            }
+            files_changed =
+                runner::write_file(&Owned::root(&socket_path, 0o644), sockets.as_bytes(), None)?;
+            files_changed |=
+                runner::write_file(&Owned::root(&path, 0o644), desired.as_bytes(), None)?;
             let action = if reloadable { "reload" } else { "restart" };
             let mut ops = UnitActions {
                 read_unit: check::read_unit,
@@ -492,12 +583,12 @@ pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String>
                     systemctl(action, unit)
                 },
             };
-            modified |= converge_unit(
+            modified = converge_unit(
                 &cfg.unit,
                 &path,
                 &cfg.current,
                 &cfg.binary,
-                modified,
+                files_changed,
                 &check::Clock::now(),
                 &mut ops,
             )?;
@@ -512,29 +603,41 @@ pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String>
             let pid = check::read_unit(&cfg.unit).and_then(|u| u.main_pid);
             // A failed reload leaves the original process accepting. Do not
             // interrupt it just because the candidate could not bind.
-            restore = modified || pid != old_pid || forwarder.is_some();
-            if restore && (old_pid.is_none() || pid != old_pid) {
-                systemctl("stop", &cfg.unit)?;
+            restart_previous = old_pid.is_none() || pid != old_pid;
+            if restart_previous {
+                // Stop both in one job so queued clients cannot reactivate a
+                // rejected service before its previous unit is back in place.
+                if Path::new(&socket_path).exists() {
+                    runner::command(&["systemctl", "stop", &cfg.unit, &socket_unit])?;
+                } else {
+                    systemctl("stop", &cfg.unit)?;
+                }
             }
             Ok(())
         }
-        RestoreUnits if restore => {
+        RestoreUnits if files_changed => {
             if let Some(old) = &proxy {
-                old.restore(cfg)?;
+                old.restore()?;
             } else {
                 runner::run(&[Step::RemoveUnit {
                     unit: cfg.unit.clone(),
                 }])?;
             }
-            if let Some(old) = &forwarder {
-                old.restore(cfg)?;
+            if let Some(old) = &socket {
+                old.restore()?;
+            } else {
+                std::fs::remove_file(&socket_path).map_err(|e| e.to_string())?;
             }
             runner::manager()
         }
-        StartForwarder if forwarder.as_ref().is_some_and(|old| old.pid.is_some()) => {
-            systemctl("start", &old_unit)
-        }
-        StartProxy if restore && old_pid.is_some() => systemctl("start", &cfg.unit),
+        StartForwarder => match &forwarder {
+            Some(old) if old.pid.is_some() => old.restart(cfg, &old_unit),
+            _ => Ok(()),
+        },
+        StartProxy if restart_previous => match &proxy {
+            Some(old) if old.pid.is_some() => old.restart(cfg, &cfg.unit),
+            _ => Ok(()),
+        },
         _ => Ok(()),
     })?;
     changed |= modified || forwarder.is_some();
@@ -603,6 +706,9 @@ mod tests {
             "10.1.0.1",
             "10.1.0.0/24",
         );
+        let sockets = render_socket_unit(&Config::from_settings(&settings("test")), "10.1.0.1");
+        assert!(unit.contains("Requires=test-proxy.socket\n"));
+        assert!(sockets.contains("ListenStream=10.1.0.1:3128\nListenStream=10.1.0.1:8319\n"));
         assert!(unit.contains("User=test-proxy\n"));
         assert!(unit.contains(" proxy --listen 10.1.0.1:3128 "));
         assert!(unit.contains("ORBIT_PROXY_SERVICES=10.1.0.1:8319"));
@@ -625,6 +731,56 @@ mod tests {
             .contents
             .replace("ExecReload=/bin/kill -HUP $MAINPID", "");
         assert!(!previous.can_reload(&desired, &cfg.binary));
+    }
+
+    #[test]
+    fn proxy_merge_rollback_start_keeps_the_managed_command_for_retries() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for version in ["v1", "v2"] {
+            fs::create_dir_all(root.join(version).join("bin")).unwrap();
+            fs::write(root.join(version).join("bin/orbit-agent"), version).unwrap();
+        }
+        let mut cfg = Config::from_settings(&settings("test"));
+        cfg.current = root.join("current").display().to_string();
+        cfg.binary = format!("{}/bin/orbit-agent", cfg.current);
+        std::os::unix::fs::symlink("v2", &cfg.current).unwrap();
+        let desired = render_proxy_unit(&cfg, "10.1.0.1", "10.1.0.0/24");
+        let v1 = root.join("v1/bin/orbit-agent");
+        let previous = Previous {
+            contents: desired.clone(),
+            path: root.join(&cfg.unit).display().to_string(),
+            executable: Some(v1.clone()),
+            pid: Some(23),
+        };
+        let override_start = previous.rollback_start(&cfg).unwrap();
+        assert!(override_start.starts_with(&format!(
+            "[Service]\nExecStart=\nExecStart=@{} {} proxy --listen ",
+            v1.display(),
+            cfg.binary
+        )));
+        for result in [Ok(()), Err("start failed".to_owned())] {
+            let mut loaded = Vec::new();
+            let start = temporary_start(
+                root,
+                &cfg.unit,
+                &override_start,
+                || {
+                    let mut files = fs::read_dir(root.join(format!("{}.d", cfg.unit))).unwrap();
+                    loaded.push(
+                        files
+                            .next()
+                            .map(|f| fs::read_to_string(f.unwrap().path()).unwrap()),
+                    );
+                    Ok(())
+                },
+                || result.clone(),
+            );
+            assert_eq!(start, result);
+            assert_eq!(loaded, [Some(override_start.clone()), None]);
+            assert!(previous.can_reload(&desired, &cfg.binary));
+        }
     }
 
     #[test]
