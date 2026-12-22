@@ -1,7 +1,14 @@
-// Run from the checkout before world.ts up. Only stamp Cargo's output
-// directory, never an arbitrary WORLD_BIN supplied by a proof consumer.
+// Only stamp Cargo's output directory, never a consumer-supplied WORLD_BIN.
 import { renameSync, rmSync, writeFileSync } from "node:fs";
-import { builtCandidates, manifest, sha, target } from "./lib/candidates";
+import {
+  builtCandidates,
+  builtGateway,
+  checkRelease,
+  manifest,
+  sha,
+  target,
+  testStamp,
+} from "./lib/candidates";
 import { command } from "./lib/incus";
 
 const build_sha = sha();
@@ -11,38 +18,50 @@ command(["git", "diff", "--quiet", "HEAD", "--"]);
 const dir = target + "/debug";
 const path = dir + "/" + manifest;
 rmSync(path, { force: true });
-const build = Bun.spawnSync(
-  [
-    "timeout",
-    "-k",
-    "15",
-    "40m",
-    "dev/cargo.sh",
-    "build",
-    "--locked",
-    "--message-format=json-render-diagnostics",
-    "--target-dir",
-    target,
-    "-p",
-    "orbit-gateway",
-    "-p",
-    "orbit-agent",
-    "--bin",
-    "orbit-gateway",
-    "--bin",
-    "orbit-agent",
-  ],
-  {
-    env: { ...process.env, CARGO_INCREMENTAL: "0", ORBIT_GATEWAY_BUILD_COMMIT: build_sha },
-    stdout: "pipe",
-    maxBuffer: 32 * 1024 * 1024,
-    stderr: "inherit",
-  },
-);
-if (!build.success) throw Error("locked candidate build failed");
-const candidates = builtCandidates(dir, build.stdout.toString());
+
+function build(commit: string, names: string[]) {
+  const result = Bun.spawnSync(
+    [
+      "timeout",
+      "-k",
+      "15",
+      "40m",
+      "dev/cargo.sh",
+      "build",
+      "--locked",
+      "--message-format=json-render-diagnostics",
+      "--target-dir",
+      target,
+      ...names.flatMap((name) => ["-p", name, "--bin", name]),
+    ],
+    {
+      env: { ...process.env, CARGO_INCREMENTAL: "0", ORBIT_GATEWAY_BUILD_COMMIT: commit },
+      stdout: "pipe",
+      maxBuffer: 32 * 1024 * 1024,
+      stderr: "inherit",
+    },
+  );
+  if (!result.success) throw Error("locked candidate build failed");
+  return result.stdout.toString();
+}
+
+const candidates = builtCandidates(dir, build(build_sha, ["orbit-gateway", "orbit-agent"]));
+// Cargo uses the same output name for both builds. Keep A and Agent at the
+// paths used by the firewall proof. Only B has a synthetic version stamp.
+const gateway = dir + "/orbit-gateway";
+const commit = testStamp(build_sha);
+renameSync(gateway, gateway + "-a");
+let release;
+try {
+  const sha256 = builtGateway(dir, build(commit, ["orbit-gateway"]));
+  renameSync(gateway, gateway + "-b");
+  release = { commit, sha256 };
+} finally {
+  renameSync(gateway + "-a", gateway);
+}
+checkRelease(dir, { build_sha, candidates, release });
 if (sha() !== build_sha) throw Error("checkout changed during build");
 command(["git", "diff", "--quiet", "HEAD", "--"]);
 const temp = path + "." + process.pid;
-writeFileSync(temp, JSON.stringify({ build_sha, candidates }), { flag: "wx" });
+writeFileSync(temp, JSON.stringify({ build_sha, candidates, release }), { flag: "wx" });
 renameSync(temp, path);

@@ -17,10 +17,13 @@ import { api, get, observe, Events } from "./api";
 
 const runtime = "/opt/orbit-runtime/current/bin";
 const agent = "/opt/orbit-agent/current/bin";
-const services = [
-  ["gateway", "orbit-gateway", runtime],
-  ["app-dev", "orbit-agent", agent],
-] as const;
+export const root = "/opt/orbit-gateway";
+const gatewayDir = (w: World) => (w.release ? root + "/current/bin" : runtime);
+const services = (w: World) =>
+  [
+    ["gateway", "orbit-gateway", gatewayDir(w)],
+    ["app-dev", "orbit-agent", agent],
+  ] as const;
 export function verifyProcess(expected: string, before: string, after: string, hashes: string[]) {
   if (
     !/^[1-9]\d*$/.test(before) ||
@@ -34,7 +37,7 @@ export function verifyProcess(expected: string, before: string, after: string, h
 
 export function attest(w: World) {
   if (sha() !== w.build_sha) throw Error("checkout changed");
-  const processes = services.map(([guest, service, dir]) => {
+  const processes = services(w).map(([guest, service, dir]) => {
     const pid = () => exec(w, guest, ["systemctl", "show", service, "-p", "MainPID", "--value"]);
     const before = pid();
     if (!/^[1-9]\d*$/.test(before)) throw Error(service + " absent");
@@ -58,7 +61,25 @@ export function attest(w: World) {
   return { build_sha: w.build_sha, processes, digest, memory_bytes };
 }
 
+// Keep the initial managed install separate from the raw upload. Only the
+// native updater creates B's version directory and switches current.
+export function layout(w: Pick<World, "build_sha" | "release" | "candidates">) {
+  const b = w.release!;
+  const a = w.build_sha.slice(0, 12);
+  const version = JSON.stringify({ commit: w.build_sha, sha256: w.candidates["orbit-gateway"] });
+  const upload = root + "/artifacts/" + b.commit;
+  return {
+    upload,
+    setup: `install -d ${root}/${a}/bin ${upload}
+ln -s ${a} ${root}/current
+echo '${version}' >${root}/${a}/release.json
+printf %s ${b.sha256} >${upload}/sha256`,
+  };
+}
+
 function configure(w: World, cidr: string) {
+  const gateway = gatewayDir(w);
+  const managed = w.release && layout(w);
   const ip = w.ips.gateway;
   script(
     w,
@@ -66,17 +87,29 @@ function configure(w: World, cidr: string) {
     `
 install -d ${runtime} /opt/orbit-agent/candidate/bin /etc/orbit/ssh /var/lib/orbit /var/lib/nats /etc/nats
 ln -s candidate /opt/orbit-agent/current
+${managed?.setup ?? ""}
 ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/gateway
 `,
   );
-  for (const [, name, dir] of services)
+  if (managed)
+    incus(
+      "file",
+      "push",
+      bin + "/orbit-gateway-b",
+      w.id + "-gateway" + managed.upload + "/orbit-gateway",
+      "--mode",
+      "0755",
+    );
+  for (const [, name, dir] of services(w))
     incus(
       "file",
       "push",
       bin + "/" + name,
       w.id +
         "-gateway" +
-        dir.replace("/orbit-agent/current", "/orbit-agent/candidate") +
+        dir
+          .replace("/orbit-agent/current", "/orbit-agent/candidate")
+          .replace(root + "/current", root + "/" + w.build_sha.slice(0, 12)) +
         "/" +
         name,
       "--mode",
@@ -104,6 +137,7 @@ ORBIT_NATS_SEED=base64:$(openssl rand -base64 32)
 ORBIT_DB=/var/lib/orbit/gateway.db
 ORBIT_DOMAIN_SUFFIX=test
 ORBIT_LISTEN=0.0.0.0:8080
+${managed ? "ORBIT_GITHUB_API_URL=http://127.0.0.1:1" : ""}
 ORBIT_NATS_URL=nats://127.0.0.1:4222
 ORBIT_AGENT_NATS_URL=nats://${ip}:4222
 ORBIT_SUBJECT_PREFIX=orbit
@@ -118,7 +152,14 @@ source /etc/orbit/gateway.env
 set +a
 echo 'listen: 0.0.0.0:4222
 jetstream { store_dir: "/var/lib/nats" }' >/etc/nats/nats.conf
-${runtime}/orbit-gateway nats-config >>/etc/nats/nats.conf
+${
+  managed
+    ? `echo 'include "nats-auth.conf"' >>/etc/nats/nats.conf
+${gateway}/orbit-gateway nats-config >/etc/nats/nats-auth.conf
+echo '# proof-stale' >>/etc/nats/nats-auth.conf
+chmod 0640 /etc/nats/nats-auth.conf`
+    : `${gateway}/orbit-gateway nats-config >>/etc/nats/nats.conf`
+}
 umask 022
 cat >/etc/systemd/system/nats-server.service <<UNIT
 [Unit]
@@ -126,6 +167,12 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 ExecStart=${runtime}/nats-server -c /etc/nats/nats.conf
+${
+  managed
+    ? `ExecReload=/bin/kill -HUP \\$MAINPID
+ExecReload=/usr/bin/touch /run/proof-nats-reloaded`
+    : ""
+}
 Restart=on-failure
 [Install]
 WantedBy=multi-user.target
@@ -136,7 +183,8 @@ After=nats-server.service
 Requires=nats-server.service
 [Service]
 EnvironmentFile=/etc/orbit/gateway.env
-ExecStart=${runtime}/orbit-gateway
+${managed ? "EnvironmentFile=-/opt/orbit-gateway/current/proof.env" : ""}
+ExecStart=${gateway}/orbit-gateway
 Restart=on-failure
 RestartSec=2
 [Install]
@@ -184,7 +232,9 @@ export function disks(w: World, restore: boolean, run = incus) {
 // Keep the policy intact and only admit this bridge's peers, APT and replies.
 export function runnerForwarding(id: string, add: boolean, run = command) {
   const tool = ["sudo", "-n", "iptables", "-w", "5"];
-  const rules = run([...tool, "-S", "FORWARD"]).replaceAll('"', "").split("\n");
+  const rules = run([...tool, "-S", "FORWARD"])
+    .replaceAll('"', "")
+    .split("\n");
   if (add && !rules.includes("-P FORWARD DROP")) return;
   for (const [label, match] of [
     ["peers", ["-i", id, "-o", id]],
@@ -317,13 +367,12 @@ export function down(w: World, run = incus, host = command) {
 export async function manage(action: string, path: string) {
   if (action === "down" && !existsSync(path)) return { removed: false };
   if (action === "up") {
-    const { build_sha, candidates } = verifiedBuild();
+    const build = verifiedBuild(bin, process.env.WORLD_RELEASE === "1");
     writeFileSync(
       path,
       JSON.stringify({
         id: "op" + randomBytes(6).toString("hex"),
-        build_sha,
-        candidates,
+        ...build,
         ips: {},
         runner_forwarding: process.env.WORLD_RUNNER_FORWARDING === "1",
       }),
