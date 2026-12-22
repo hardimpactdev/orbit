@@ -26,6 +26,8 @@ pub mod dependencies;
 mod development_mail;
 pub mod dns_binary;
 pub mod docker;
+#[cfg(feature = "egress")]
+pub mod egress;
 pub use development_mail::DevelopmentMail;
 pub mod firewall;
 pub mod github_credentials;

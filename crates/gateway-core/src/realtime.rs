@@ -320,6 +320,12 @@ async fn queue(kind: &'static str, data: EventData) -> db::Result<()> {
     laravel::db::after_commit(move || async move {
         // A tool run of the Gateway binary has no state and no clients.
         if let Ok(state) = laravel::container::resolve::<AppState>().await {
+            if matches!(
+                kind,
+                "instance.created" | "instance.updated" | "instance.deleted" | "node.created"
+            ) {
+                state.egress_changed.notify_one();
+            }
             state.events.send(event);
         }
         Ok(())

@@ -398,6 +398,8 @@ pub struct AppState {
     pub presence: presence::Presence,
     /// Hub's NATS connection transitions (`(generation, connected)`), bumped on every connect, disconnect, and slow consumer.
     pub nats_connection: Arc<tokio::sync::watch::Sender<(u64, bool)>>,
+    /// Coalesced post-commit changes to the node egress inventory.
+    pub egress_changed: Arc<tokio::sync::Notify>,
     /// Where API clients subscribe to record events (`ORBIT_REALTIME_URL`).
     pub realtime_url: Option<Arc<str>>,
     /// The idle sleep of development containers.
@@ -498,6 +500,7 @@ impl AppState {
             bootstrap: Arc::new(ssh),
             presence: presence::Presence::default(),
             nats_connection,
+            egress_changed: Arc::default(),
             realtime_url: config.realtime_url.as_deref().map(Into::into),
             log_streams: logs::Streams::default(),
             github_api: config.github_api.as_str().into(),
@@ -559,6 +562,7 @@ impl AppState {
             ),
             presence: presence::Presence::default(),
             nats_connection: Arc::new(tokio::sync::watch::Sender::new((0_u64, false))),
+            egress_changed: Arc::default(),
             realtime_url: None,
             log_streams: logs::Streams::default(),
             github_api: DEFAULT_GITHUB_API.into(),

@@ -232,6 +232,7 @@ pub enum DomainPolicy {
     /// Allow only destinations whose normalized hostname matches an entry.
     ///
     /// A rule without a leading dot (`"api.github.com"`) matches that exact hostname.
+    /// A wildcard (`*.npmjs.org`) matches only subdomains.
     /// A rule with a leading dot (`".npmjs.org"`) matches that domain and any subdomain
     /// (`"npmjs.org"`, `"registry.npmjs.org"`).
     AllowList(Vec<String>),
@@ -251,8 +252,7 @@ impl DomainPolicy {
     }
 }
 
-/// Shared in-memory per-Instance policy map, structured for live updates (for example from a
-/// future NATS KV watcher).
+/// Shared in-memory per-Instance policy map.
 pub type PolicyMap = Arc<RwLock<HashMap<u64, DomainPolicy>>>;
 
 /// Creates an empty [`PolicyMap`].
@@ -284,7 +284,7 @@ impl DenyReason {
             Self::PrivateTld => "private_tld",
             Self::PrivateIp => "private_ip",
             Self::Ipv6Blocked => "ipv6_blocked",
-            Self::DomainPolicyDenied => "domain_policy_denied",
+            Self::DomainPolicyDenied => "egress.domain_not_allowed",
         }
     }
 }
@@ -426,6 +426,12 @@ fn domain_matches(normalized_host: &str, rule: &str) -> bool {
     if rule.is_empty() {
         return false;
     }
+    if let Some(suffix) = rule.strip_prefix("*.") {
+        return !suffix.is_empty()
+            && normalized_host
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'));
+    }
     if let Some(suffix) = rule.strip_prefix('.') {
         if suffix.is_empty() {
             return false;
@@ -436,6 +442,63 @@ fn domain_matches(normalized_host: &str, rule: &str) -> bool {
                 && normalized_host.as_bytes()[normalized_host.len() - suffix.len() - 1] == b'.')
     } else {
         normalized_host == rule
+    }
+}
+
+/// The agent publishes by atomic rename. Holding the old file open prevents inode reuse.
+#[derive(Default)]
+pub(crate) struct Loaded {
+    revision: u64,
+    file: Option<std::fs::File>,
+}
+
+impl Loaded {
+    pub(crate) fn refresh(
+        &mut self,
+        directory: &std::path::Path,
+        policies: &PolicyMap,
+    ) -> std::io::Result<()> {
+        use std::{
+            fs::File,
+            io::{Error, ErrorKind, Read as _},
+        };
+        let mut file = match File::open(directory.join("egress.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        #[cfg(unix)]
+        if let Some(old) = &self.file {
+            use std::os::unix::fs::MetadataExt as _;
+            let before = old.metadata()?;
+            let after = file.metadata()?;
+            if (before.dev(), before.ino()) == (after.dev(), after.ino()) {
+                return Ok(());
+            }
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let snapshot = orbit_proto::egress::Snapshot::decode(&bytes)?;
+        if snapshot.revision > self.revision {
+            let replacement = snapshot
+                .instances
+                .into_iter()
+                .map(|(id, entry)| {
+                    let policy = if entry.allow.is_empty() {
+                        DomainPolicy::AllowAll
+                    } else {
+                        DomainPolicy::AllowList(entry.allow)
+                    };
+                    (id, policy)
+                })
+                .collect();
+            *policies
+                .write()
+                .map_err(|_| Error::other("policy lock poisoned"))? = replacement;
+            self.revision = snapshot.revision;
+        }
+        self.file = Some(file);
+        Ok(())
     }
 }
 

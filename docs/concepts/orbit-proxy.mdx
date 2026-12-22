@@ -51,7 +51,7 @@ Both doors check each request against the current revision. The agent holds a lo
 
 ## Egress allow lists
 
-The Hub decides which public domains an Instance may reach through the internet door. There are two lists, both planned:
+The Hub decides which public domains an Instance may reach through the internet door. The Hub combines two lists.
 
 | List | Where it is set | Applies to |
 | --- | --- | --- |
@@ -60,7 +60,9 @@ The Hub decides which public domains an Instance may reach through the internet 
 
 The effective list for an Instance is the union of the global list and its Project's list. Both lists start empty, and an empty union allows every public IPv4 destination. Once either list has an entry, the internet door admits only hostnames that match the union and refuses the rest. There are no deny lists.
 
-Each entry is a hostname. An entry without a leading dot (`api.github.com`) matches that exact name. An entry with a leading dot (`.npmjs.org`) matches the domain and every subdomain (`npmjs.org`, `registry.npmjs.org`). The allow list narrows the internet door only: a listed name that resolves to a private or IPv6 address is still refused.
+Each entry is a hostname. An entry without a leading dot (`api.github.com`) matches that exact name. A wildcard such as `*.npmjs.org` matches subdomains such as `registry.npmjs.org`. Add `npmjs.org` separately to include the domain itself. The allow list narrows the internet door only: a listed name that resolves to a private or IPv6 address is still refused.
+
+The Hub publishes a complete policy for each Linux node when a list or Instance placement changes. The node accepts only newer revisions and keeps the last policy while disconnected. Before the first snapshot, the internet door allows public IPv4. A refused hostname returns `403 egress.domain_not_allowed`. The proxy logs the Instance ID, hostname and reason. The Hub has no exemption.
 
 The Project allow list is separate from the Project's `external_domains`, which tell [annotations](/concepts/annotations) which outside domains belong to the Project's app and grant no network access. Egress allow lists work whether or not [AI Router](/concepts/ai-router) is enabled. Model access and budgets stay with AI Router and its task model guard.
 
@@ -84,10 +86,9 @@ The two doors run in separate processes on Linux.
 | Internet egress on `:3128` | `orbit-agent proxy` in `orbit-proxy.service`, as the dedicated `orbit-proxy` user | None |
 | Model forwarder on `:8319` | `orbit-agent ai-forwarder` in `orbit-ai-forwarder.service`, as root | Inside the agent |
 
-These gaps remain:
+One gap remains.
 
 - **Mac VMs have unrestricted internet.** They reach the internet directly through the host's NAT, without any proxy or filter.
-- **Allow lists have no writer.** The internet door can enforce a per-Instance domain allow list, but nothing on the Hub sets one, so every Instance may reach every public IPv4 destination.
 
 ## Next steps
 

@@ -17,6 +17,8 @@ mod cli;
 #[cfg(unix)]
 mod credentials;
 #[cfg(target_os = "linux")]
+mod egress_policy;
+#[cfg(target_os = "linux")]
 mod executor;
 #[cfg(target_os = "linux")]
 mod github_credentials;
@@ -600,6 +602,13 @@ async fn serve() -> anyhow::Result<()> {
         let connection = connected.clone();
         tokio::spawn(async move { relay.follow(client, &prefix, &node, connection).await })
     };
+    let egress_policy = tokio::spawn(egress_policy::follow(
+        client.clone(),
+        config.subject_prefix.clone(),
+        config.node.clone(),
+        connected.clone(),
+        executor::roles::egress::owners::directory(&executor::roles::egress::user(&ctx.roles)),
+    ));
     let model_forwarding = tokio::spawn(ai_forwarder::watch_activation(
         client.clone(),
         std::sync::Arc::clone(&ctx),
@@ -675,6 +684,7 @@ async fn serve() -> anyhow::Result<()> {
     let result = tokio::select! {
         res = executor => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = conn_events => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = egress_policy => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = model_forwarding => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = calls => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = wake => res.map_err(anyhow::Error::from).and_then(|res| res),

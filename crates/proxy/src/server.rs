@@ -125,6 +125,7 @@ struct SharedState {
     private_tlds: Vec<String>,
     owner_dir: std::path::PathBuf,
     policies: PolicyMap,
+    snapshot: std::sync::Mutex<crate::policy::Loaded>,
     connect_timeout: Duration,
     dialer: Arc<dyn Dialer>,
 }
@@ -147,6 +148,7 @@ pub async fn serve_listener(
         private_tlds: config.private_tlds,
         owner_dir: config.owner_dir,
         policies: config.policies,
+        snapshot: std::sync::Mutex::default(),
         connect_timeout: config.connect_timeout,
         dialer,
     });
@@ -184,7 +186,19 @@ async fn handle_request(
     slot: Slot,
 ) -> Response<ProxyBody> {
     let identity = crate::identity::resolve(&state.owner_dir, client_ip).await;
-    let Some(policy) = crate::policy::policy_for(&state.policies, identity) else {
+    let source = Arc::clone(&state);
+    let policy = tokio::task::spawn_blocking(move || {
+        let mut loaded = source.snapshot.lock().ok()?;
+        if let Err(error) = loaded.refresh(&source.owner_dir, &source.policies) {
+            tracing::warn!(%error, "cannot read egress policy");
+            return None;
+        }
+        crate::policy::policy_for(&source.policies, identity)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(policy) = policy else {
         return text_response(
             StatusCode::FORBIDDEN,
             "egress.identity_unavailable",
@@ -198,15 +212,16 @@ async fn handle_request(
         );
     };
     if req.method() == Method::CONNECT {
-        handle_connect(req, client_ip, &policy, state, slot).await
+        handle_connect(req, client_ip, identity, &policy, state, slot).await
     } else {
-        handle_http(req, client_ip, &policy, state).await
+        handle_http(req, client_ip, identity, &policy, state).await
     }
 }
 
 async fn handle_connect(
     req: Request<Incoming>,
     client_ip: IpAddr,
+    identity: crate::identity::Identity,
     policy: &DomainPolicy,
     state: Arc<SharedState>,
     slot: Slot,
@@ -229,6 +244,7 @@ async fn handle_connect(
 
     let literal_v4 = match check_target_host(policy, &host, &state.private_tlds) {
         Ok(v4) => v4,
+        Err(DenyReason::DomainPolicyDenied) => return domain_denied(identity, &host),
         Err(reason) => {
             log_deny(client_ip, "CONNECT", &authority, reason);
             return text_response(
@@ -498,6 +514,7 @@ async fn handle_connect_via_parent(
 async fn handle_http(
     req: Request<Incoming>,
     client_ip: IpAddr,
+    identity: crate::identity::Identity,
     policy: &DomainPolicy,
     state: Arc<SharedState>,
 ) -> Response<ProxyBody> {
@@ -520,6 +537,7 @@ async fn handle_http(
 
     let literal_v4 = match check_target_host(policy, &parsed.host, &state.private_tlds) {
         Ok(v4) => v4,
+        Err(DenyReason::DomainPolicyDenied) => return domain_denied(identity, &parsed.host),
         Err(reason) => {
             log_deny(client_ip, &method_str, &target, reason);
             return text_response(
@@ -908,6 +926,21 @@ fn text_response(
     resp
 }
 
+fn domain_denied(identity: crate::identity::Identity, host: &str) -> Response<ProxyBody> {
+    let reason = DenyReason::DomainPolicyDenied.as_str();
+    if let crate::identity::Identity::Instance(instance) = identity {
+        tracing::warn!(
+            event = "proxy.deny",
+            instance,
+            host,
+            reason,
+            "egress request denied"
+        );
+    }
+    // A domain denial has its own single audit line and never logs the request path.
+    text_response(StatusCode::FORBIDDEN, reason, None)
+}
+
 fn log_deny(client: IpAddr, method: &str, target: &str, reason: DenyReason) {
     tracing::warn!(
         event = "proxy.deny",
@@ -1016,6 +1049,30 @@ impl<B> Drop for CountingBody<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egress_enforce_logs_denials_with_instance() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            drop(domain_denied(
+                crate::identity::Identity::Instance(7),
+                "blocked.example",
+            ));
+        });
+        let line = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(line.lines().count(), 1);
+        assert!(
+            line.contains("instance=7")
+                && line.contains("blocked.example")
+                && line.contains("egress.domain_not_allowed"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn hop_by_hop_headers_and_connection_listed_headers_are_stripped() {
