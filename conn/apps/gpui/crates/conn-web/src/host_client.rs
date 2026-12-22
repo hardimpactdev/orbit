@@ -117,9 +117,24 @@ enum StageSource {
 pub struct HostCommand {
     exe: PathBuf,
     hello: Hello,
+    /// What the host this command launches must prove ([`HostSession::launch`]).
     requirement: PeerRequirement,
+    /// What a host already serving the socket must prove before its `HELLO` is read
+    /// ([`HostSession::connect_or_start`], [`HostSession::connect_existing`]).
+    attach_requirement: PeerRequirement,
     channel: AppChannel,
     stage: Option<StageSource>,
+}
+
+/// What a host that already serves the socket must prove before its `HELLO` decides whether it
+/// is kept: for Release the launch requirement without its code directory hash pin (any build of
+/// Commander's Developer ID host; every build stamps its own commit into the host bundle, so a
+/// pin would replace the host on every update), otherwise the launch requirement itself.
+fn attach_requirement_for(requirement: &PeerRequirement, channel: AppChannel) -> PeerRequirement {
+    match channel {
+        AppChannel::Release => requirement.without_cdhash_pin(),
+        AppChannel::Dev => requirement.clone(),
+    }
 }
 
 impl HostCommand {
@@ -142,9 +157,15 @@ impl HostCommand {
                 Ok(Self {
                     exe: host.host_exe,
                     hello: Hello::new(host.archive_sha256, AppChannel::Release.hello_channel()),
+                    // The child this Commander spawns must be exactly its verified host build.
                     requirement: PeerRequirement::developer_id_pinned(
                         PeerRole::CefHost.signing_identifier(),
                         &host.host_cdhash,
+                    ),
+                    // A host already running may be any build of Commander's Developer ID
+                    // host: its frozen `HELLO` decides whether it is kept or replaced.
+                    attach_requirement: PeerRequirement::developer_id(
+                        PeerRole::CefHost.signing_identifier(),
                     ),
                     channel: AppChannel::Release,
                     stage: Some(StageSource::Release {
@@ -167,16 +188,20 @@ impl HostCommand {
     /// build's requirement for a CEF host.
     #[must_use]
     pub fn development(exe: PathBuf) -> Self {
+        let requirement = PeerRequirement::for_role(PeerRole::CefHost);
         Self {
             exe,
             hello: Hello::new(PINNED_CEF_ARCHIVE_SHA256, AppChannel::Dev.hello_channel()),
-            requirement: PeerRequirement::for_role(PeerRole::CefHost),
+            attach_requirement: attach_requirement_for(&requirement, AppChannel::Dev),
+            requirement,
             channel: AppChannel::Dev,
             stage: None,
         }
     }
 
-    /// A host at `exe` that must send exactly `hello` and satisfy `requirement`.
+    /// A host at `exe` that must send exactly `hello` and, once launched, satisfy
+    /// `requirement`. A Release host already serving the socket need only satisfy
+    /// `requirement` without its code directory hash pin ([`HostCommand::attach_requirement`]).
     #[must_use]
     pub fn new(
         exe: PathBuf,
@@ -187,6 +212,7 @@ impl HostCommand {
         Self {
             exe,
             hello,
+            attach_requirement: attach_requirement_for(&requirement, channel),
             requirement,
             channel,
             stage: None,
@@ -215,10 +241,18 @@ impl HostCommand {
         &self.hello
     }
 
-    /// What the host must prove.
+    /// What the host this command launches must prove: for Release, exactly the verified
+    /// build ([`PeerRequirement::DeveloperIdPinned`]).
     #[must_use]
     pub fn requirement(&self) -> &PeerRequirement {
         &self.requirement
+    }
+
+    /// What a host already serving the socket must prove before its `HELLO` is read: for
+    /// Release, any build of Commander's Developer ID host ([`PeerRequirement::DeveloperId`]).
+    #[must_use]
+    pub fn attach_requirement(&self) -> &PeerRequirement {
+        &self.attach_requirement
     }
 
     /// The channel.

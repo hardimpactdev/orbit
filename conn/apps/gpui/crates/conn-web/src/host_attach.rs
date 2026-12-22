@@ -3,11 +3,15 @@
 //!
 //! - **Probe.** Nothing on the socket (no `host.sock`, or nobody accepts) is *absent*. Anything
 //!   that answers is authenticated before a byte of protocol is read, and classified:
-//!   - **Release** first requires the pinned build ([`PeerRequirement::DeveloperIdPinned`],
-//!     Commander's verified host code directory hash). A peer that fails that is tried once more
-//!     against the plain Developer ID requirement for `com.nckrtl.conn.cef-host` of Commander's
-//!     team: one that passes is Commander's host of another build (*mismatch*); one that fails
-//!     both is an imposter, and the start fails closed. An imposter is never sent `Replaced`.
+//!   - **Release** requires the command's attach requirement
+//!     ([`HostCommand::attach_requirement`]): the Developer ID requirement for
+//!     `com.nckrtl.conn.cef-host` of Commander's team under the hardened runtime, with no code
+//!     directory hash pin. Every build stamps its commit into the host bundle's `Info.plist`, so
+//!     the hash differs between builds that are otherwise compatible; the frozen `HELLO`
+//!     (protocol version, CEF archive digest, channel) decides whether a running host is kept.
+//!     A peer that fails the requirement is an imposter, and the start fails closed. An imposter
+//!     is never sent `Replaced`. A host this Commander launches itself must still be exactly its
+//!     verified build ([`HostCommand::requirement`], pinned; see [`HostSession::launch`]).
 //!   - **Dev** requires the command's own requirement (same user), then *all* of: the peer's
 //!     executable (`proc_pidpath`) is exactly, canonically, the staged host
 //!     (`<stage dir>/Commander CEF Host.app/Contents/MacOS/conn-cef-host`) or the command's
@@ -30,6 +34,10 @@
 //!   cancellable deadline. Then it waits until `host.lock` is free, the old process is gone and
 //!   the staging lock is free, probing the socket throughout so a matching successor another
 //!   Commander started is attached to at once.
+//! - **Outcome.** Each probe that decides what happens to a running host is reported to the
+//!   process's [`set_attach_observer`] observer as an [`AttachNote`]: kept (attached), skipped
+//!   (left alone by [`HostSession::connect_existing`]), replaced, launched or absent, with the
+//!   host's pid and why. Nothing secret is in it.
 //! - **Launch and contention.** With nothing on the socket and its lock free, the host is
 //!   staged and launched ([`HostSession::launch`]). A held lock with no socket (a host starting
 //!   or leaving), a staged copy another host still runs from ([`host_staging::is_contention`]),
@@ -40,7 +48,7 @@
 
 use super::{HostCommand, HostOptions, HostSession, LaunchError, StageSource};
 use crate::host_staging;
-use crate::ipc::{self, CEF_HOST_SIGNING_ID, Connection, IpcError, PeerRequirement, ReadLimit};
+use crate::ipc::{self, Connection, IpcError, PeerRequirement, ReadLimit};
 use crate::profile_lock::ProfileError;
 use crate::proxy::HostProxy;
 use crate::spawn::process_path;
@@ -58,11 +66,118 @@ const REPLACE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the `SHUTDOWN` (`replaced`) frame may take to write.
 const REPLACE_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Which attach entry point reported an [`AttachNote`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachCall {
+    /// [`HostSession::connect_existing`]: observe a running host, never disturb it.
+    ConnectExisting,
+    /// [`HostSession::connect_or_start`]: attach, replace or launch.
+    ConnectOrStart,
+}
+
+impl AttachCall {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ConnectExisting => "connect_existing",
+            Self::ConnectOrStart => "connect_or_start",
+        }
+    }
+}
+
+/// What an attach did with the host on the socket.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachOutcome {
+    /// The running host proved itself and sent the expected `HELLO`: it is kept and attached.
+    Keep {
+        /// The host's process id.
+        pid: i32,
+    },
+    /// A running host was left alone ([`HostSession::connect_existing`] never replaces one).
+    Skip {
+        /// The host's process id, when it was identified.
+        pid: Option<i32>,
+        /// Why it was not attached.
+        why: String,
+    },
+    /// Commander's host of another build (another `HELLO`) is being replaced.
+    Replace {
+        /// The replaced host's process id.
+        pid: i32,
+        /// Why it is replaced.
+        why: String,
+    },
+    /// Nobody served the socket and a host was launched.
+    Launched {
+        /// The new host's process id.
+        pid: u32,
+    },
+    /// Nobody served the socket ([`HostSession::connect_existing`]).
+    Absent,
+}
+
+/// One attach decision, for a log line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachNote {
+    /// Which entry point decided.
+    pub call: AttachCall,
+    /// What it decided.
+    pub outcome: AttachOutcome,
+}
+
+impl std::fmt::Display for AttachNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let call = self.call.as_str();
+        match &self.outcome {
+            AttachOutcome::Keep { pid } => {
+                write!(f, "cef_host_attach call={call} outcome=keep pid={pid}")
+            }
+            AttachOutcome::Skip { pid, why } => match pid {
+                Some(pid) => write!(
+                    f,
+                    "cef_host_attach call={call} outcome=skip pid={pid} why={why:?}"
+                ),
+                None => write!(f, "cef_host_attach call={call} outcome=skip why={why:?}"),
+            },
+            AttachOutcome::Replace { pid, why } => write!(
+                f,
+                "cef_host_attach call={call} outcome=replace pid={pid} why={why:?}"
+            ),
+            AttachOutcome::Launched { pid } => {
+                write!(f, "cef_host_attach call={call} outcome=launched pid={pid}")
+            }
+            AttachOutcome::Absent => write!(f, "cef_host_attach call={call} outcome=absent"),
+        }
+    }
+}
+
+/// Receives every [`AttachNote`] of this process.
+pub type AttachObserver = fn(&AttachNote);
+
+static ATTACH_OBSERVER: std::sync::RwLock<Option<AttachObserver>> = std::sync::RwLock::new(None);
+
+/// Sets the function that receives every [`AttachNote`] of this process (Commander logs them to
+/// its `handover.log`); `None` stops reporting.
+pub fn set_attach_observer(observer: Option<AttachObserver>) {
+    *ATTACH_OBSERVER
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = observer;
+}
+
+fn report(call: AttachCall, outcome: AttachOutcome) {
+    let observer = *ATTACH_OBSERVER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(observer) = observer {
+        observer(&AttachNote { call, outcome });
+    }
+}
+
 /// What an authenticated peer on the socket is.
 enum Auth {
-    /// Exactly the build this Commander launches: go on to the `HELLO`.
+    /// A peer that proved the attach requirement (Release) or every development proof: go on to
+    /// the `HELLO`.
     Match(Connection),
-    /// Commander's host of another build.
+    /// Commander's development host of another build.
     Mismatch(Connection, String),
     /// No proven profile holder. Drop the connection without sending a frame.
     Busy(String),
@@ -155,23 +270,13 @@ fn authenticate_with(
     connect: &Connector<'_>,
 ) -> Result<Option<Auth>, LaunchError> {
     match command.channel {
-        AppChannel::Release => match connect(&command.requirement) {
+        // Any build of Commander's Developer ID host: its `HELLO` decides (see the module docs).
+        AppChannel::Release => match connect(&command.attach_requirement) {
             Ok(conn) => Ok(Some(Auth::Match(conn))),
-            Err(IpcError::PeerRejected(pinned)) => {
-                let any_build = PeerRequirement::developer_id(CEF_HOST_SIGNING_ID);
-                match connect(&any_build) {
-                    Ok(conn) => Ok(Some(Auth::Mismatch(
-                        conn,
-                        format!("another build of the official CEF host ({pinned})"),
-                    ))),
-                    Err(err) if is_absent(&err) => Ok(None),
-                    Err(IpcError::PeerRejected(why)) => Err(integrity(format!(
-                        "the process on the CEF host socket is not Commander's host: {why}"
-                    ))),
-                    Err(err) => Err(ipc_error(err)),
-                }
-            }
             Err(err) if is_absent(&err) => Ok(None),
+            Err(IpcError::PeerRejected(why)) => Err(integrity(format!(
+                "the process on the CEF host socket is not Commander's host: {why}"
+            ))),
             Err(err) => Err(ipc_error(err)),
         },
         AppChannel::Dev => {
@@ -330,10 +435,22 @@ fn probe(
     options: &HostOptions,
     leaving: Option<i32>,
 ) -> Result<Probe, LaunchError> {
+    probe_with(command, options, leaving, &|requirement| {
+        ipc::connect(&options.socket_dir, requirement)
+    })
+}
+
+/// [`probe`] with the connection attempts injected.
+fn probe_with(
+    command: &HostCommand,
+    options: &HostOptions,
+    leaving: Option<i32>,
+    connect: &Connector<'_>,
+) -> Result<Probe, LaunchError> {
     if options.cancelled() {
         return Err(LaunchError::cancelled());
     }
-    let mut conn = match authenticate(command, options, leaving)? {
+    let mut conn = match authenticate_with(command, options, leaving, connect)? {
         None => return Ok(Probe::Absent),
         Some(Auth::Busy(why)) => return Ok(Probe::Busy(why)),
         Some(Auth::Mismatch(conn, why)) => {
@@ -480,13 +597,29 @@ pub(super) fn connect_or_start(
         ipc::ensure_private_dir(&options.socket_dir).map_err(ipc_error)?;
         match probe(command, options, None)? {
             Probe::Attached(session) => {
+                report(
+                    AttachCall::ConnectOrStart,
+                    AttachOutcome::Keep {
+                        pid: session.proxy().peer().pid,
+                    },
+                );
                 progress(WebRuntimeState::Running);
                 return Ok(session);
             }
             Probe::Mismatch { pid, why } => {
                 tracing::info!(pid, "replacing the CEF host: {why}");
+                report(
+                    AttachCall::ConnectOrStart,
+                    AttachOutcome::Replace { pid, why },
+                );
                 match reboot(command, options, pid, budget)? {
                     Reboot::Attached(session) => {
+                        report(
+                            AttachCall::ConnectOrStart,
+                            AttachOutcome::Keep {
+                                pid: session.proxy().peer().pid,
+                            },
+                        );
                         progress(WebRuntimeState::Running);
                         return Ok(session);
                     }
@@ -500,7 +633,13 @@ pub(super) fn connect_or_start(
                     last = "a CEF host holds the socket directory but does not answer yet".into();
                 } else {
                     match HostSession::launch(command, options, progress) {
-                        Ok(session) => return Ok(session),
+                        Ok(session) => {
+                            report(
+                                AttachCall::ConnectOrStart,
+                                AttachOutcome::Launched { pid: session.pid() },
+                            );
+                            return Ok(session);
+                        }
                         Err(err) if err.already_running() || err.lost_race() => {
                             last = err.to_string();
                         }
@@ -534,11 +673,37 @@ pub(super) fn connect_existing(
     if options.cancelled() {
         return Err(LaunchError::cancelled());
     }
+    let call = AttachCall::ConnectExisting;
     match probe(command, options, None)? {
-        Probe::Attached(session) => Ok(Some(session)),
+        Probe::Attached(session) => {
+            report(
+                call,
+                AttachOutcome::Keep {
+                    pid: session.proxy().peer().pid,
+                },
+            );
+            Ok(Some(session))
+        }
         // Another build, nobody, or a host starting or leaving: nothing to observe. A mismatched
         // host is never sent `Replaced`; its connection only closes.
-        Probe::Mismatch { .. } | Probe::Absent | Probe::Busy(_) => Ok(None),
+        Probe::Mismatch { pid, why } => {
+            report(
+                call,
+                AttachOutcome::Skip {
+                    pid: Some(pid),
+                    why,
+                },
+            );
+            Ok(None)
+        }
+        Probe::Busy(why) => {
+            report(call, AttachOutcome::Skip { pid: None, why });
+            Ok(None)
+        }
+        Probe::Absent => {
+            report(call, AttachOutcome::Absent);
+            Ok(None)
+        }
     }
 }
 
