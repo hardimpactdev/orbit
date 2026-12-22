@@ -29,6 +29,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { fileURLToPath } from "node:url";
+import { releaseBinaryProblems } from "./release/release-lib.mjs";
 import { cargoBuildEnv, sealedNodeEnv } from "./sealed-env.mjs";
 
 /** Per platform: the Rust target and the host that builds it (`process.platform`, `arch`). */
@@ -105,6 +106,10 @@ if (binary === undefined) {
   binary = NodePath.join(targetDir, TARGET, "release", "conn-server");
 }
 binary = NodePath.resolve(binary);
+// Checked from the bytes before the binary runs: a dynamically linked (glibc) linux-x64 build
+// never reaches `--version`, let alone the tarball.
+const binaryProblems = releaseBinaryProblems(PLATFORM, binary);
+if (binaryProblems.length > 0) fail(`not a static x86-64 Linux executable:\n  ${binaryProblems.join("\n  ")}`);
 const reported = NodeChildProcess.spawnSync(binary, ["--version"], { encoding: "utf8", env: plainEnv });
 if (reported.status !== 0 || !reported.stdout.includes(version)) {
   fail(`${binary} --version printed ${JSON.stringify(reported.stdout ?? "")}, not version ${version}`);
