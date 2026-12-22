@@ -785,6 +785,31 @@ def verified_base(root, base):
                      + ("; this clone is shallow, so fetch the base commit first" if shallow else ""))
 
 
+def remote_control_workspace_changed(root, base):
+    """Compare only root values inherited by Remote Control's path dependencies.
+
+    The app owns its profiles and lockfile. Changes to a member manifest are
+    selected separately, so the current declarations identify the keys to compare.
+    """
+    old = git_show(root, base, "Cargo.toml") if base else None
+    if old is None:
+        return True
+    before = tomllib.loads(old)["workspace"]
+    after = plan.read_toml(root / "Cargo.toml")["workspace"]
+    for folder in surfaces.REMOTE_CONTROL_INPUTS:
+        if not folder.startswith("crates/"):
+            continue  # The contracts crates belong to their own workspace.
+        member = plan.read_toml(root / folder / "Cargo.toml")
+        for section in ("package", "dependencies", "build-dependencies"):
+            keys = "package" if section == "package" else "dependencies"
+            for name, spec in member.get(section, {}).items():
+                # Neither path dependency enables optional features in this build.
+                if isinstance(spec, dict) and spec.get("workspace") and not spec.get("optional"):
+                    if before.get(keys, {}).get(name) != after.get(keys, {}).get(name):
+                        return True
+    return False
+
+
 def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
            base: str | None = None) -> dict:
     """The dry-run release selection for `paths` (repository-relative, as `git diff --name-only`).
@@ -820,13 +845,18 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
     finally:
         if older is not None:
             older.close()
-    # This standalone workspace shares the check surface, except for dependency
-    # tests and modules excluded by the resolved production features above.
+    # Checks cover the full dependency folders. The app links their libraries,
+    # excluding separate binaries (such as the Core YAML updaters) and tests.
     for path in paths:
-        if surfaces.remote_control_input(path) and (
-            path.startswith(surfaces.REMOTE_CONTROL) or (path not in result.excluded and not plan.test_path(path))
+        if not surfaces.remote_control_input(path):
+            continue
+        if path == "Cargo.toml" and not remote_control_workspace_changed(root, base):
+            continue
+        if path.startswith(surfaces.REMOTE_CONTROL_INPUTS) and (
+            "/src/bin/" in path or path in result.excluded or plan.test_path(path)
         ):
-            result.add((REMOTE_CONTROL,), f"{path}: Remote Control bundle or dependency", path)
+            continue
+        result.add((REMOTE_CONTROL,), f"{path}: Remote Control bundle or dependency", path)
     station = _station_verdict(result, before, selection)
     if station["selected"] and publishing.enabled("builds-main"):
         current_releases.append(STATION_LINUX)

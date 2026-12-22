@@ -225,7 +225,7 @@ class ScenarioTests(unittest.TestCase):
 
     def test_a_workspace_version_with_a_caddy_pin_keeps_every_orbit_binary_in_phase7(self):
         self.compare_targets("workspace-version-and-caddy-pin", [fx.HUB, *fx.TECHNICIANS, fx.DNS, fx.REMOTE_CONTROL],
-                             [fx.HUB, *fx.TECHNICIANS, fx.DNS])
+                             [fx.HUB, *fx.TECHNICIANS, fx.DNS, fx.REMOTE_CONTROL])
 
     def test_retry_compares_with_the_last_success_not_the_failed_attempt(self):
         result = scenario("retry-after-failed-attempt")

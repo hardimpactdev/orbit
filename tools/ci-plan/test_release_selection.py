@@ -80,21 +80,6 @@ class InterfaceTests(unittest.TestCase):
         reached.update((ORBIT_MACOS, rs.REMOTE_CONTROL))
         self.assertEqual(reached, set(COMPONENTS), "every artifact has a real build root")
 
-    def test_remote_control_release_tracks_its_own_workspace_and_shared_inputs(self):
-        empty = plan.Plan([], [], [], False, False)
-        with (
-            mock.patch.object(rs, "orbit_current", return_value=empty),
-            mock.patch.object(plan, "metadata", return_value=mock.Mock(paths={})),
-            mock.patch.object(plan, "plan", return_value=empty),
-            mock.patch.object(rs, "_conn"),
-        ):
-            for path in ("apps/remote-control/src/main.rs", "apps/remote-control/macos/Package.swift",
-                         "apps/remote-control/tools/build-app.sh", "apps/remote-control/Cargo.lock",
-                         "crates/proto/src/lib.rs", rs.CORE_YAML):
-                with self.subTest(path=path):
-                    self.assertEqual(set(select(path)["artifacts"]), {rs.REMOTE_CONTROL})
-            self.assertEqual(select("docs/index.mdx")["artifacts"], {})
-
     def test_orbit_dns_is_a_linux_only_artifact_of_release_binaries(self):
         self.assertEqual(rs.BINARY_ARTIFACTS["orbit-dns"], (DNS_LINUX,))
         self.assertIn(DNS_LINUX, rs.RELEASE_WORKFLOWS[".github/workflows/ci.yml"]["release-binaries"])
@@ -108,6 +93,44 @@ class InterfaceTests(unittest.TestCase):
         self.assertLessEqual({"checks", "artifacts", "current_releases", "uncertainties", "station_linux",
                               "manifest_simulation"}, set(result))
         self.assertEqual(set(result["manifest_simulation"]), {"artifacts", "recipes", "uncertainties", "note"})
+
+
+class RemoteControlTests(unittest.TestCase):
+    def setUp(self):
+        # Exercise the selector offline without resolving other products' Cargo graphs.
+        self.enterContext(mock.patch.object(rs, "orbit_current", return_value=plan.Plan([], [], [], False, False)))
+        orbit = {"releases": set(), "gated": set(), "attributed": {}}
+        self.enterContext(mock.patch.object(rs, "_orbit", return_value=orbit))
+        self.enterContext(mock.patch.object(rs, "_conn"))
+
+    def test_remote_control_release_tracks_its_own_workspace_and_shared_inputs(self):
+        for path in ("apps/remote-control/src/main.rs", "apps/remote-control/macos/Package.swift",
+                     "apps/remote-control/tools/build-app.sh", "apps/remote-control/Cargo.lock",
+                     "crates/proto/src/lib.rs", "crates/core-yaml/src/lib.rs", rs.CORE_YAML,
+                     "rust-toolchain.toml", ".cargo/config.toml", "apps/.cargo/config"):
+            with self.subTest(path=path):
+                result = select(path)
+                self.assertEqual(set(result["artifacts"]), {rs.REMOTE_CONTROL})
+                self.assertEqual(result["uncertainties"], [])
+        for path in ("docs/index.mdx", "crates/core-yaml/src/bin/nightly/main.rs",
+                     "crates/core-yaml/src/bin/provider-releases/feeds.rs"):
+            with self.subTest(path=path):
+                self.assertEqual(select(path)["artifacts"], {})
+
+    def test_remote_control_compares_inherited_workspace_inputs_with_the_release_base(self):
+        manifest = (ROOT / "Cargo.toml").read_text()
+        for field, replacement, expected in (
+            ('"rt-multi-thread"', '"rt"', True),  # tokio features inherited by orbit-proto
+            ('edition = "2024"', 'edition = "2021"', True),
+            ('axum = "0.8"', 'axum = "0.7"', False),  # the app declares its own axum
+            ('tempfile = "3"', 'tempfile = "2"', False),  # optional updater dependency
+        ):
+            previous = manifest.replace(field, replacement)
+            self.assertNotEqual(previous, manifest)
+            with self.subTest(field=field), mock.patch.object(rs, "git_show", return_value=previous):
+                result = select("Cargo.toml", base="HEAD")
+                self.assertEqual(rs.REMOTE_CONTROL in result["artifacts"], expected)
+                self.assertEqual(rs.REMOTE_CONTROL in result["manifest_simulation"]["artifacts"], expected)
 
 
 class RealSourceTests(unittest.TestCase):

@@ -217,7 +217,7 @@ SCENARIOS = {
         "commits": [("workspace version and Caddy pin", {
             "Cargo.toml": workspace_version, "Cargo.lock": workspace_lock, rp.RECIPE: caddy_pin})],
         "today": [HUB, *TECHNICIANS, DNS, REMOTE_CONTROL],
-        "phase7-simulated": [HUB, *TECHNICIANS, DNS],
+        "phase7-simulated": [HUB, *TECHNICIANS, DNS, REMOTE_CONTROL],
     },
     "embedded-font": {
         # Embedded by conn-assets' RustEmbed folder (no build script, outside src): only the Mac client,

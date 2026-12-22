@@ -572,6 +572,17 @@ class SelectionTests(unittest.TestCase):
     def test_real_graph_selects_affected_mac_products(self):
         import surfaces
 
+        for path, expected in (
+            ("crates/core-yaml/src/bin/nightly/main.rs", False),
+            ("crates/core-yaml/src/bin/provider-releases/main.rs", False),
+            (rs.CORE_YAML, True),
+            ("rust-toolchain.toml", True),
+        ):
+            with self.subTest(path=path):
+                selected, uncertainties = asp.select_targets(ROOT, [path], base="HEAD")
+                self.assertEqual(uncertainties, [])
+                self.assertEqual(selected["apple_sign_remote_control"], expected)
+
         # Changing only chromium-pin.json selects conn-gpui + tooling with zero unknown paths,
         # triggers ONLY apple_deliver_chromium (no per-app Commander/Station/Technician/Polar rebuild).
         sel = surfaces.select({asp.CHROMIUM_PIN_PATH}, ROOT)
