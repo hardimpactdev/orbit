@@ -341,6 +341,37 @@ pub(crate) fn desired_for_phase(
     desired_with_lan_peers(host, input, plan.peers)
 }
 
+/// Retire the old sessions before changing their pins, then persist the new
+/// pins before installing any probes. A failed save leaves those peers absent.
+/// Keep other peers' records until their promotions or removals actually apply.
+fn prepare_lan_probes(
+    host: &Host,
+    private_key: &Zeroizing<Key>,
+    plan: &LanPlan,
+    recorded: &mut BTreeMap<String, LanRouteRecord>,
+) -> Result<(), String> {
+    reset_lan_peers(host, private_key, &plan.reset_keys)?;
+    let mut changed = false;
+    for peer in plan.peers.iter().filter(|peer| peer.allowed_ips.is_empty()) {
+        let key = keys::encode(&peer.public_key);
+        let pin = plan.routes.get(&key);
+        if recorded.get(&key) == pin {
+            continue;
+        }
+        changed = true;
+        if let Some(pin) = pin {
+            recorded.insert(key, pin.clone());
+        } else {
+            // A probe without a route must not inherit an earlier route's pin.
+            recorded.remove(&key);
+        }
+    }
+    if changed {
+        save_lan_routes(host, recorded)?;
+    }
+    Ok(())
+}
+
 /// Removes only the named LAN peers from the kernel device (never touching the hub peer or
 /// `listen_port`) so a subsequent probe starts with a clean session and cleared handshake time.
 fn reset_lan_peers(host: &Host, private_key: &Zeroizing<Key>, keys: &[Key]) -> Result<(), String> {
@@ -396,8 +427,11 @@ pub(crate) fn converge_at(
         // Without a resolver off the tunnel, every public name would fail while the hub is down.
         return Err("wireguard.peer_dns_uplink_missing".into());
     }
-    let existing = host.kernel.device(&host.interface).ok().flatten();
-    let recorded_routes = read_lan_routes(host);
+    let existing = host
+        .kernel
+        .device(&host.interface)
+        .map_err(|error| format!("wireguard.peer_start_failed: {error}"))?;
+    let mut recorded_routes = read_lan_routes(host);
     let lan_plan = plan_lan_peers(
         host,
         input,
@@ -406,7 +440,7 @@ pub(crate) fn converge_at(
         LanPhase::Probe,
         &recorded_routes,
     );
-    reset_lan_peers(host, &private_key, &lan_plan.reset_keys)?;
+    prepare_lan_probes(host, &private_key, &lan_plan, &mut recorded_routes)?;
     let desired = desired_with_lan_peers(host, input, lan_plan.peers)?;
 
     let config = host.config();
@@ -580,9 +614,9 @@ fn apply_lan_phase(
         return Ok(None);
     }
     let private_key = host::private_key(host).map_err(String::from)?;
-    let recorded_routes = read_lan_routes(host);
+    let mut recorded_routes = read_lan_routes(host);
     let plan = plan_lan_peers(host, &input, Some(&live), now, phase, &recorded_routes);
-    reset_lan_peers(host, &private_key, &plan.reset_keys)?;
+    prepare_lan_probes(host, &private_key, &plan, &mut recorded_routes)?;
     let live_after = if plan.reset_keys.is_empty() {
         live
     } else {
@@ -606,8 +640,6 @@ fn apply_lan_phase(
     )
     .map_err(|error| format!("{code}: {error}"))?;
     if plan.routes != recorded_routes {
-        // Reprobing arms another settle. It must see the new pin, or a stale
-        // route would trigger another reset on every deadline.
         save_lan_routes(host, &plan.routes)?;
     }
     Ok(Some(

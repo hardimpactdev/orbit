@@ -1601,16 +1601,19 @@ fn roam_lan_peer(f: &Fixture) {
     );
 }
 
-fn assert_route_save_fails(f: &Fixture, at: Duration) {
+fn assert_route_save_fails<T: std::fmt::Debug>(
+    f: &Fixture,
+    apply: impl FnOnce() -> Result<T, String>,
+) {
     let path = f.host.lan_routes();
     let before = fs::read(&path).unwrap();
     let dir = path.parent().unwrap();
     let original = fs::metadata(dir).unwrap().permissions();
     // Atomic replacement requires directory write access. Keep the old pin readable.
     fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
-    let outcome = settle_lan_peers_at(&f.host, at);
+    let outcome = apply();
     fs::set_permissions(dir, original).unwrap();
-    assert_eq!(fs::read(path).unwrap(), before);
+    assert!(fs::read(path).unwrap() == before, "previous pin changed");
     assert!(
         outcome
             .unwrap_err()
@@ -1620,25 +1623,81 @@ fn assert_route_save_fails(f: &Fixture, at: Duration) {
 
 #[test]
 fn linux_lan_failed_reprobe_pin_does_not_rearm_settle() {
-    let (f, start, _) = linux_lan_probe();
+    let (f, start, key) = linux_lan_probe();
+    let raw = keys::decode_public(&key).unwrap();
+    let ip = "192.168.6.20".parse().unwrap();
+    let route_a = f.kernel.endpoint_route(ip).unwrap();
     roam_lan_peer(&f);
     let at = start + LAN_PROBE_DEADLINE;
-    assert_route_save_fails(&f, at);
+    assert_route_save_fails(&f, || settle_lan_peers_at(&f.host, at));
+    // No replacement may handshake on B while the file still identifies A.
+    assert!(
+        f.kernel
+            .device("orbit")
+            .unwrap()
+            .unwrap()
+            .peer(&raw)
+            .is_none()
+    );
+
+    f.kernel.set_endpoint_route(ip, route_a);
+    let returned = at + LAN_PROBE_DEADLINE;
     assert_eq!(
-        probe_lan_peers_at(&f.host, at).unwrap(),
+        probe_lan_peers_at(&f.host, returned).unwrap(),
         ProbeOutcome::NeedsSettle
     );
+    // Even a reported handshake from the time on B cannot qualify on A.
+    f.kernel
+        .set_traffic("orbit", &key, Some(at + Duration::from_secs(1)), 1, 2);
+    let settle = returned + LAN_PROBE_DEADLINE;
     assert_eq!(
-        settle_lan_peers_at(&f.host, at + LAN_PROBE_DEADLINE).unwrap(),
+        settle_lan_peers_at(&f.host, settle).unwrap(),
         SettleOutcome::Changed
     );
+    assert_eq!(f.live_peers(), vec![(HUB.into(), "10.6.0.0/24".into())]);
+
+    assert_eq!(
+        probe_lan_peers_at(&f.host, settle).unwrap(),
+        ProbeOutcome::NeedsSettle
+    );
+    f.kernel.set_traffic("orbit", &key, Some(settle), 3, 4);
+    assert_eq!(
+        settle_lan_peers_at(&f.host, settle + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Changed
+    );
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    assert_eq!(
+        device.peer(&raw).unwrap().allowed_ips,
+        vec!["10.6.0.6/32".parse().unwrap()]
+    );
+}
+
+#[test]
+fn linux_lan_failed_converge_pin_leaves_replacement_absent() {
+    let (f, start, _) = linux_lan_probe();
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    let (_, cfg) = read_saved(&f.host, &device).unwrap();
+    roam_lan_peer(&f);
+    // Converge restores directory permissions during key setup. Deny writes
+    // again when it resolves the LAN endpoint, before it applies the plan.
+    let mut host = f.host.clone();
+    let dir = host.wireguard.clone();
+    let resolve = host.resolver.clone();
+    host.resolver = std::sync::Arc::new(move |endpoint| {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))?;
+        resolve(endpoint)
+    });
+    assert_route_save_fails(&f, || {
+        converge_at(&host, &cfg, "roam".into(), start + LAN_PROBE_DEADLINE)
+    });
+    assert_eq!(f.live_peers(), vec![(HUB.into(), "10.6.0.0/24".into())]);
 }
 
 #[test]
 fn linux_lan_failed_promotion_save_preserves_route_baseline() {
     let (f, start, key) = linux_lan_probe();
     let at = start + LAN_PROBE_DEADLINE;
-    assert_route_save_fails(&f, at);
+    assert_route_save_fails(&f, || settle_lan_peers_at(&f.host, at));
     let raw = keys::decode_public(&key).unwrap();
     let device = f.kernel.device("orbit").unwrap().unwrap();
     assert_eq!(
