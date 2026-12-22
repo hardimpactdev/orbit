@@ -4,7 +4,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
 use toml_edit::{DocumentMut, Item};
 
-/// Scoped model forwarding environment for a development Instance's Conn Server.
+/// Orbit services and optional model forwarding for a development Instance's Conn Server.
 /// Lives in the root-owned systemd drop-in directory so `agent` cannot replace it with a symlink;
 /// systemd reads `EnvironmentFile=` as root before dropping privileges to `User=agent`.
 pub const MODEL_ENV: &str = "/etc/systemd/system/conn-server.service.d/model.env";
@@ -376,7 +376,9 @@ pub fn model_files(config: Option<(Ipv4Addr, &str)>) -> [(&'static str, Option<S
     [
         (
             MODEL_ENV,
-            config.map(|(gateway, token)| format!("{}{}", crate::container_environment(gateway, token), services_url(gateway))),
+            config.map(|(gateway, token)| {
+                crate::http::model_environment(gateway, token, &services_url(gateway))
+            }),
         ),
         (
             MODEL_DROP_IN,
@@ -486,6 +488,48 @@ mod tests {
         assert_eq!(
             without_obsolete_codex_provider("[model_providers.orbit\n"),
             None
+        );
+    }
+
+    #[test]
+    fn services_route_model_env_has_services_url() {
+        let gateway = Ipv4Addr::new(10, 253, 7, 1);
+        let [(_, env), _, _] = model_files(Some((gateway, "fixture")));
+        let env = env.unwrap();
+        assert_eq!(
+            env.lines()
+                .filter(|line| line.starts_with("ORBIT_"))
+                .collect::<Vec<_>>(),
+            [
+                "ORBIT_MODEL_KEY=fixture",
+                "ORBIT_SERVICES_URL=http://10.253.7.1:8319"
+            ]
+        );
+        assert_eq!(
+            env.strip_suffix("ORBIT_SERVICES_URL=http://10.253.7.1:8319\n")
+                .unwrap(),
+            crate::container_environment(gateway, "fixture")
+        );
+    }
+
+    #[test]
+    fn services_route_services_lines_without_model_forwarding() {
+        assert_eq!(
+            super::annotation_files(Ipv4Addr::new(10, 253, 7, 1), "fixture"),
+            [
+                (
+                    MODEL_ENV,
+                    Some(
+                        "ORBIT_MODEL_KEY=fixture\nORBIT_SERVICES_URL=http://10.253.7.1:8319\n"
+                            .into()
+                    )
+                ),
+                (
+                    MODEL_DROP_IN,
+                    Some(format!("[Service]\nEnvironmentFile=-{MODEL_ENV}\n"))
+                ),
+                (CODEX_CONFIG, None),
+            ]
         );
     }
 
