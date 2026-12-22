@@ -425,6 +425,8 @@ mod tests {
             wireguard_address: None,
             serves_routes: false,
             roles: roles.iter().map(|role| (*role).into()).collect(),
+            vm_templates: Vec::new(),
+            task_priority: 0,
             task_vm_count: 0,
             max_concurrent_vms: 2,
             task_instances: None,

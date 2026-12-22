@@ -383,7 +383,7 @@ async fn tasks_runner_start_refuses_an_unavailable_node_without_reserving(app: A
 }
 
 #[laravel::test(app = one_port_app)]
-async fn tasks_runner_core_refusal_fails_provisioning_and_releases_the_reservation(
+async fn tasks_runner_port_exhaustion_waits_and_resumes_with_the_same_reservation(
     app: Application,
 ) {
     let (s, project) = ready(&app).await;
@@ -405,37 +405,33 @@ async fn tasks_runner_core_refusal_fails_provisioning_and_releases_the_reservati
     let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
     assert_eq!(
         done.status,
-        orbit_extension::OperationStatus::Failed,
+        orbit_extension::OperationStatus::Succeeded,
         "{done:?}"
     );
-    let record = db::get_operation(done.id).await.unwrap().unwrap();
-    assert_eq!(record.error_code.as_deref(), Some("conn.port_unavailable"));
-
-    // No retry, no wait and no orphan: the reservation, the request and any Instance are gone.
+    let name = reserved(&task["id"]).await.unwrap();
     assert_eq!(provisions().await, 1);
-    assert_eq!(reserved(&task["id"]).await, None);
     assert!(creates(&s).is_empty());
     let shown = show(&s, &task["id"]).await;
     assert_eq!(shown["status"], "todo");
     assert_eq!(shown["instance_id"], Value::Null);
-    assert_eq!(shown["start_waiting"], Value::Null);
+    assert_eq!(shown["start_waiting"]["position"], 1);
     assert_eq!(shown["needs_attention"], false);
     assert_eq!(
         count("SELECT COUNT(*) FROM instances WHERE name LIKE 'task-%'").await,
         0
     );
-    // The task can be reconfigured, and once the port frees, moving it to todo again starts it on a new reservation.
-    let (status, body) = update(&s, &task["id"], json!({"status": "backlog"})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
     db::sql("DELETE FROM conn_environments WHERE instance_id = ?1")
         .unwrap()
         .bind(other)
         .statement()
         .await
         .unwrap();
-    let (status, body) = update(&s, &task["id"], json!({"status": "todo"})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    orbit_gateway_core::extensions::vm_capacity_raised(MAC)
+        .await
+        .unwrap();
+    crate::extensions::settle_background().await;
     created(&s, 1).await;
+    assert_eq!(reserved(&task["id"]).await, Some(name));
 }
 
 #[laravel::test(app = mac_app)]
@@ -826,8 +822,7 @@ async fn an_offline_runner_nodes_start_retries_once_its_agent_returns(app: Appli
     assert!(matches!(left, None | Some((1, _))), "{left:?}");
 }
 
-/// A core refusal no wait fixes (the node has no room for the VM's ports) fails an automatic start with `start_failed` and
-/// records no automatic retry.
+/// Port exhaustion waits for Mac capacity without consuming the automatic retry budget.
 #[laravel::test(app = one_port_app)]
 async fn a_core_refusal_of_an_automatic_start_records_no_retry(app: Application) {
     let (s, project) = ready(&app).await;
@@ -850,10 +845,13 @@ async fn a_core_refusal_of_an_automatic_start_records_no_retry(app: Application)
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let task = body["data"].clone();
-    let failed = super::auto_start(&app).await;
-    assert_eq!(failed.status, crate::db::Status::Failed, "{failed:?}");
+    let waiting = super::auto_start(&app).await;
+    assert_eq!(waiting.status, crate::db::Status::Succeeded, "{waiting:?}");
     let shown = show(&s, &task["id"]).await;
-    assert_eq!(shown["attention"]["reason"], "start_failed", "{shown}");
+    assert_eq!(
+        shown["start_waiting"]["code"], "instance.vm_limit_reached",
+        "{shown}"
+    );
     assert_eq!(start_retry(&task).await, None);
     assert_eq!(count("SELECT COUNT(*) FROM task_retries").await, 0);
 }

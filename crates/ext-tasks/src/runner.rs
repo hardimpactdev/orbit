@@ -1,13 +1,7 @@
-//! A macOS runner target: the macOS node and the `VMPal` template a task's Instance is cloned from, instead of a clone of
-//! the Project's Linux `default` on an `app-dev` node.
-//!
-//! A Project names one runner (`task_runner`, with `project:update`), and a task can name its own (`runner`, with
-//! `task:create` and `task:update`). Both are `{ "node": "<macOS node>", "vm_template": "<template>" }`, or null. The
-//! Project's optional `task_execution` constrains both settings before a task obtains its Instance.
-//! The configuration is checked when it is set (`422 validation.failed`), and again when the task starts, because a node
-//! can go offline or change after it was configured.
+//! A macOS runner requires a `VMPal` template. An optional node hint also admits legacy Macs.
+//! Tasks can override their Project runner subject to the Project's execution policy.
 
-use orbit_extension::{Host, HostResult, MacRunner, Refusal};
+use orbit_extension::{Host, HostResult, MacRunner, NodeFacts, Refusal};
 use orbit_proto::instance::VmTemplate;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -22,22 +16,23 @@ const NODE_MAX: usize = 63;
 /// The macOS node and `VMPal` template of a runner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Runner {
-    pub node: String,
+    #[serde(rename = "node")]
+    pub hint_node: Option<String>,
     pub vm_template: String,
 }
 
 impl Runner {
     pub(crate) fn from_columns(node: Option<String>, template: Option<String>) -> Option<Self> {
         Some(Self {
-            node: node?,
+            hint_node: node,
             vm_template: template?,
         })
     }
 
     /// The runner as the Gateway core takes it.
-    pub(crate) fn target(&self) -> MacRunner {
+    pub(crate) fn target(&self, node: String) -> MacRunner {
         MacRunner {
-            node: self.node.clone(),
+            node,
             vm_template: VmTemplate {
                 name: self.vm_template.clone(),
             },
@@ -66,7 +61,7 @@ fn refusal(message: impl Into<String>) -> Refusal {
     Refusal::new(422, "validation.failed", message)
 }
 
-/// Reads a runner value: null, or exactly `node` and `vm_template`. Checks the template's shape but not the node, which
+/// Reads a runner value: null, or `vm_template` and optional `node`. Checks the template's shape but not the node, which
 /// [`check_node`] looks up.
 pub(crate) fn parse(field: &str, value: &Value) -> Result<Change, Refusal> {
     if value.is_null() {
@@ -74,7 +69,7 @@ pub(crate) fn parse(field: &str, value: &Value) -> Result<Change, Refusal> {
     }
     let Some(map) = value.as_object() else {
         return Err(refusal(format!(
-            "{field}: must be an object with node and vm_template, or null"
+            "{field}: must be an object with vm_template and optional node, or null"
         )));
     };
     if let Some(unknown) = map
@@ -88,8 +83,13 @@ pub(crate) fn parse(field: &str, value: &Value) -> Result<Change, Refusal> {
             .and_then(Value::as_str)
             .ok_or_else(|| refusal(format!("{field}.{key}: is required and must be a string")))
     };
-    let node = text("node")?;
-    if node.is_empty() || node.len() > NODE_MAX || node.chars().any(char::is_control) {
+    let node = match map.get("node") {
+        None | Some(Value::Null) => None,
+        _ => Some(text("node")?),
+    };
+    if node.is_some_and(|node| {
+        node.is_empty() || node.len() > NODE_MAX || node.chars().any(char::is_control)
+    }) {
         return Err(refusal(format!(
             "{field}.node: must name a macOS node of 1 to {NODE_MAX} characters"
         )));
@@ -102,16 +102,19 @@ pub(crate) fn parse(field: &str, value: &Value) -> Result<Change, Refusal> {
         )));
     }
     Ok(Change::Set(Runner {
-        node: node.to_owned(),
+        hint_node: node.map(str::to_owned),
         vm_template: template.to_owned(),
     }))
 }
 
 /// A runner's node exists (`422 validation.failed`) and runs macOS (`422 validation.failed`, `details.node`).
 pub(crate) async fn check_node(host: &dyn Host, field: &str, runner: &Runner) -> HostResult<()> {
-    let node = host.node(&runner.node).await?.ok_or_else(|| {
-        refusal(format!("{field}.node: node {} does not exist", runner.node))
-            .with_details(json!({"node": runner.node}))
+    let Some(name) = &runner.hint_node else {
+        return Ok(());
+    };
+    let node = host.node(name).await?.ok_or_else(|| {
+        refusal(format!("{field}.node: node {name} does not exist"))
+            .with_details(json!({"node": name}))
     })?;
     require_macos(field, &node)
 }
@@ -139,15 +142,37 @@ pub(crate) async fn check_set(field: &str, runner: &Runner) -> HostResult<()> {
 /// [`admit`]'s refusal for an offline runner node.
 pub(crate) const NODE_UNAVAILABLE: &str = "node.unavailable";
 
-/// What a start checks before it admits the task: the node exists and runs macOS (`422 validation.failed`), the
-/// Project names the `default_branch` the VM's checkout branches from (`422 validation.failed`), and, last, the node is
-/// online (`503 node.unavailable`). Returns the validated node's VM limit for slot admission.
-pub(crate) async fn admit(host: &dyn Host, runner: &Runner, project: i64) -> HostResult<u8> {
-    let node = host.node(&runner.node).await?.ok_or_else(|| {
-        refusal(format!("runner.node: node {} does not exist", runner.node))
-            .with_details(json!({"node": runner.node}))
-    })?;
-    require_macos("runner", &node)?;
+impl Runner {
+    pub(crate) fn accepts(&self, node: &NodeFacts) -> bool {
+        let advertised = node.vm_templates.contains(&self.vm_template);
+        node.online
+            && node.platform == "macos"
+            && node.max_concurrent_vms > 0
+            && ((node.task_instances == Some(true) && advertised)
+                || (self.hint_node.as_ref() == Some(&node.name)
+                    && (advertised || node.vm_templates.is_empty())))
+    }
+}
+
+/// Keep legacy validation when no pool member can serve the template.
+pub(crate) async fn admit(
+    host: &dyn Host,
+    runner: &Runner,
+    project: i64,
+) -> HostResult<Vec<NodeFacts>> {
+    let nodes = host.mac_task_nodes().await?;
+    let legacy = if let Some(name) = &runner.hint_node
+        && !nodes.iter().any(|node| runner.accepts(node))
+    {
+        let node = host.node(name).await?.ok_or_else(|| {
+            refusal(format!("runner.node: node {name} does not exist"))
+                .with_details(json!({"node":name}))
+        })?;
+        require_macos("runner", &node)?;
+        Some(node)
+    } else {
+        None
+    };
     let branch = host
         .project_by_id(project)
         .await?
@@ -160,7 +185,10 @@ pub(crate) async fn admit(host: &dyn Host, runner: &Runner, project: i64) -> Hos
         .with_details(json!({"project": project})));
     }
     // Last: the only refusal here that a wait can fix.
-    if !node.online {
+    if let Some(node) = legacy
+        && !node.online
+        && node.task_instances != Some(true)
+    {
         return Err(Refusal::new(
             503,
             NODE_UNAVAILABLE,
@@ -168,7 +196,7 @@ pub(crate) async fn admit(host: &dyn Host, runner: &Runner, project: i64) -> Hos
         )
         .with_details(json!({"node": node.name})));
     }
-    Ok(node.max_concurrent_vms)
+    Ok(nodes)
 }
 
 #[derive(Debug)]
@@ -287,7 +315,7 @@ pub(crate) async fn set_project(id: i64, changes: &Map<String, Value>) -> HostRe
                     ON CONFLICT (project_id) DO UPDATE SET node = excluded.node, vm_template = excluded.vm_template",
             )?
             .bind(id)
-            .bind(runner.node)
+            .bind(runner.hint_node)
             .bind(runner.vm_template)
             .statement()
             .await
@@ -320,7 +348,7 @@ mod tests {
     #[test]
     fn execution_constrains_inheritance_and_task_overrides() {
         let mac = Runner {
-            node: "nick".into(),
+            hint_node: Some("nick".into()),
             vm_template: "base".into(),
         };
         let mut project = Project {
@@ -351,7 +379,7 @@ mod tests {
         assert_eq!(
             set,
             Change::Set(Runner {
-                node: "nick".into(),
+                hint_node: Some("nick".into()),
                 vm_template: "mac-base".into(),
             })
         );

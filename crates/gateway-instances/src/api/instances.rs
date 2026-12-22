@@ -1194,7 +1194,23 @@ async fn create_instance(
         }
         let recorded = recorded_placement(&p, &c, files.is_some()).await?;
         let linux_restricted = files.is_some() && c.runner.is_none();
-        let existing = idb::by_name(p.id, &name).await?;
+        let mut existing = idb::by_name(p.id, &name).await?;
+        // A refused VM leaves a failed Instance after rollback. Only a completed capacity
+        // refusal proves that this restricted clone can relinquish its name and ports for
+        // another Mac. A failed rollback or an active VM must keep its immutable placement.
+        if let (Some(copy), Some(runner), Some(_)) = (&existing, &c.runner, &files)
+            && copy.node != runner.node && copy.status == status::FAILED
+            && idb::restricted_guest(copy.id).await?
+            && idb::vm_template(copy.id).await?.as_ref() == Some(&runner.vm_template.name)
+            && let Some(op) = db::latest_instance_operation(copy.id, ops::CREATE).await?
+            && op.status == db::Status::Failed
+            && op.error_code.as_deref() == Some(orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED)
+            && !crate::operations::instances::busy(copy.id, &ops::holding_kinds()).await
+        {
+            assert_retry(copy, &p, &copy.node, &c)?;
+            idb::delete(copy.id).await?;
+            existing = None;
+        }
         if linux_restricted
             && recorded.is_none()
             && let Some(existing) = &existing

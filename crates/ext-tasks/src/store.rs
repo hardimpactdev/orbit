@@ -1,9 +1,11 @@
 //! The extension's SQL on the Gateway's default connection. Every function joins the caller's transaction when there
 //! is one.
 
+use crate::runner::Runner;
 use chrono::{DateTime, Utc};
 use laravel::db::{Query, Row as SqlRow};
-use orbit_extension::Refusal;
+use orbit_extension::{NodeFacts, Refusal};
+use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 
 use crate::deliverable::Deliverable;
 use crate::model::{AgentScope, AttentionReason, TaskMode, TaskOrchestration};
@@ -261,7 +263,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     .bind(new.issue)
     .bind(new.ready_at.map(ts))
     .bind(ts(now))
-    .bind(new.runner.map(|r| r.node.as_str()))
+    .bind(new.runner.and_then(|r| r.hint_node.as_deref()))
     .bind(new.runner.map(|r| r.vm_template.as_str()))
     .bind(new.mode.and_then(stored_mode))
     .insert_returning_id()
@@ -283,7 +285,7 @@ pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     .bind(deliverables_text(r.deliverables.as_deref()))
     .bind(r.ready_at.map(ts))
     .bind(ts(now))
-    .bind(r.runner.as_ref().map(|r| r.node.as_str()))
+    .bind(r.runner.as_ref().and_then(|r| r.hint_node.as_deref()))
     .bind(r.runner.as_ref().map(|r| r.vm_template.as_str()))
     .bind(stored_mode(r.mode))
     .update()
@@ -468,6 +470,7 @@ pub(crate) async fn clear(task: i64, now: DateTime<Utc>) -> Result<bool> {
 }
 
 /// The reserved clone name survives an interrupted create. The ID is set only once the clone is ready.
+#[derive(Clone)]
 pub(crate) struct TaskInstance {
     pub name: String,
     pub instance_id: Option<i64>,
@@ -479,7 +482,7 @@ pub(crate) struct TaskInstance {
     pub waiting: Option<Waiting>,
     /// The start policy of the waiting start, as its validated request body.
     pub start_policy: Option<String>,
-    /// The macOS node whose VM slots the start was admitted or queued against.
+    /// The Mac selected at admission. Queued starts have no host.
     pub host: Option<String>,
     /// Whether the task's Instance holds one of the host's slots.
     pub slot_held: bool,
@@ -906,7 +909,7 @@ pub(crate) enum StartPolicy {
     Clear,
 }
 
-/// Ends a start's request and any wait, and its place in a host's queue. Returns whether it was waiting. A held slot
+/// Ends a start's request and any wait, and its place in the Mac FIFO. Returns whether it was waiting. A held slot
 /// stays: [`give_back_slot`] returns it once no VM can exist.
 pub(crate) async fn end_request(task: i64, policy: StartPolicy) -> Result<bool> {
     Ok(sql("UPDATE task_instances
@@ -949,7 +952,7 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     sql("SELECT b.task_id FROM task_instances b JOIN tasks t ON t.id = b.task_id
          WHERE b.start_requested_at IS NOT NULL AND t.status = 'todo' AND (?1 IS NULL OR t.project_id = ?1)
             AND (
-                (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code NOT IN (?2, ?3)))
+                (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code NOT IN (?2, ?3, ?4)))
                 OR b.slot_taken_at IS NOT NULL
             )
             AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
@@ -958,6 +961,7 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     .bind(project)
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
     .bind(crate::dependencies::BLOCKED)
+    .bind(INSTANCE_VM_LIMIT_REACHED)
     .select()
     .await?
     .iter()
@@ -1149,7 +1153,7 @@ pub(crate) async fn conn_instances() -> Result<Vec<i64>> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Admission {
     /// The start holds a slot and may ask for its copy.
-    Slot,
+    Slot(String),
     /// No slot is free, or starts are queued ahead; the start waits at this 1-based place.
     Queued { position: i64 },
 }
@@ -1165,106 +1169,137 @@ async fn slots_held(host: &str) -> Result<i64> {
     )
 }
 
-/// The queued starts of `host` that sort before (`queued_at`, task) in the queue.
-async fn queued_ahead(host: &str, queued_at: &str, task: i64) -> Result<i64> {
-    Ok(sql(
-        "SELECT COUNT(*) FROM task_instances b JOIN tasks t ON t.id = b.task_id
-         WHERE b.host = ?1 AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
-            AND b.start_requested_at IS NOT NULL AND t.status = 'todo'
-            AND (b.queued_at < ?2 OR (b.queued_at = ?2 AND b.task_id < ?3))",
-    )?
-    .bind(host)
-    .bind(queued_at)
-    .bind(task)
-    .scalar::<i64>()
-    .await?
-    .unwrap_or(0))
+/// Rank only free, compatible hosts. The caller holds the same transaction through the slot write.
+async fn select_mac_task_placement<'a>(
+    runner: &Runner,
+    nodes: &'a [NodeFacts],
+    excluded: &[String],
+) -> Result<Option<&'a str>> {
+    let mut best = None;
+    for node in nodes {
+        if excluded.contains(&node.name) || !runner.accepts(node) {
+            continue;
+        }
+        let held = slots_held(&node.name).await?;
+        if held < i64::from(node.max_concurrent_vms) {
+            let rank = (
+                node.task_priority,
+                held,
+                node.max_concurrent_vms,
+                std::cmp::Reverse(node.name.as_str()),
+            );
+            best = Some(best.map_or(rank, |previous| std::cmp::max(previous, rank)));
+        }
+    }
+    Ok(best.map(|(_, _, _, std::cmp::Reverse(name))| name))
 }
 
-/// Takes a slot of `host` for the start, or queues it. One transaction counts the held slots and the starts queued
-/// ahead, so two starts cannot take the last slot together. A start that queued before keeps its original `queued_at`.
-/// A slot the start already holds is kept.
-pub(crate) async fn admit(task: i64, host: &str, cap: u8, now: DateTime<Utc>) -> Result<Admission> {
-    let row =
-        sql("SELECT queued_at, slot_taken_at IS NOT NULL FROM task_instances WHERE task_id = ?1")?
-            .bind(task)
-            .select_one()
-            .await?;
-    let (queued_at, held) = match row {
-        Some(row) => (
-            row.try_get::<Option<String>>(0)?,
-            row.try_get::<i64>(1)? != 0,
-        ),
-        None => (None, false),
+async fn take_slot(task: i64, host: &str, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE task_instances SET host = ?2, queued_at = COALESCE(queued_at, ?3), slot_taken_at = ?3
+         WHERE task_id = ?1")?.bind(task).bind(host).bind(ts(now)).statement().await?;
+    Ok(())
+}
+
+/// Move an uncreated VM to another free Mac under the same attempt fence.
+pub(crate) async fn spillover(
+    task: i64,
+    runner: &Runner,
+    nodes: &[NodeFacts],
+    excluded: &[String],
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let Some(node) = select_mac_task_placement(runner, nodes, excluded).await? else {
+        return Ok(None);
     };
-    if held {
-        return Ok(Admission::Slot);
+    take_slot(task, node, now).await?;
+    Ok(Some(node.to_owned()))
+}
+
+/// Resolve the current task override or Project default. An override without a hint never inherits
+/// the Project hint. A changed execution policy must go back through lifecycle validation.
+async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
+    sql("SELECT b.task_id, b.queued_at,
+            CASE WHEN t.runner_template IS NULL THEN r.node ELSE t.runner_node END,
+            CASE WHEN e.execution = 'web_lab' OR (e.execution = 'mac_runner' AND r.vm_template IS NULL)
+                 THEN NULL ELSE COALESCE(t.runner_template, r.vm_template) END
+         FROM task_instances b JOIN tasks t ON t.id = b.task_id
+         LEFT JOIN task_project_runners r ON r.project_id = t.project_id
+         LEFT JOIN task_project_execution e ON e.project_id = t.project_id
+         WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
+            AND b.waiting_code = ?1 AND b.start_requested_at IS NOT NULL AND b.instance_id IS NULL AND t.status = 'todo'
+            AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
+                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
+         ORDER BY b.queued_at, b.task_id")?
+        .bind(INSTANCE_VM_LIMIT_REACHED).select().await?.iter()
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, Runner::from_columns(r.try_get(2)?,r.try_get(3)?))))
+        .collect()
+}
+
+/// Preserve a preclaimed slot. Older starts have first claim on any Mac they can use.
+pub(crate) async fn admit(
+    task: i64,
+    runner: &Runner,
+    nodes: &[NodeFacts],
+    now: DateTime<Utc>,
+) -> Result<Admission> {
+    if let Some(host) =
+        sql("SELECT host FROM task_instances WHERE task_id = ?1 AND slot_taken_at IS NOT NULL")?
+            .bind(task)
+            .scalar::<String>()
+            .await?
+    {
+        return Ok(Admission::Slot(host));
     }
-    let queued_at = queued_at.unwrap_or_else(|| ts(now));
-    let ahead = queued_ahead(host, &queued_at, task).await?;
-    if ahead == 0 && slots_held(host).await? < i64::from(cap) {
-        sql(
-            "UPDATE task_instances SET host = ?2, queued_at = ?3, slot_taken_at = ?4,
-                waiting_code = NULL, waiting_message = NULL, waiting_since = NULL
-             WHERE task_id = ?1",
-        )?
-        .bind(task)
-        .bind(host)
-        .bind(&queued_at)
-        .bind(ts(now))
-        .statement()
-        .await?;
-        return Ok(Admission::Slot);
+    let at =
+        sql("SELECT queued_at FROM task_instances WHERE task_id = ?1 AND queued_at IS NOT NULL")?
+            .bind(task)
+            .scalar::<String>()
+            .await?
+            .unwrap_or_else(|| ts(now));
+    let waiters = mac_waiters().await?;
+    let ahead = waiters
+        .iter()
+        .take_while(|(id, queued, _)| (queued, *id) < (&at, task))
+        .collect::<Vec<_>>();
+    let reserved = nodes
+        .iter()
+        .filter(|node| {
+            ahead
+                .iter()
+                .any(|(_, _, older)| older.as_ref().is_some_and(|r| r.accepts(node)))
+        })
+        .map(|node| node.name.clone())
+        .collect::<Vec<_>>();
+    if let Some(host) = select_mac_task_placement(runner, nodes, &reserved).await? {
+        take_slot(task, host, now).await?;
+        return Ok(Admission::Slot(host.to_owned()));
     }
-    sql("UPDATE task_instances SET host = ?2, queued_at = ?3 WHERE task_id = ?1")?
-        .bind(task)
-        .bind(host)
-        .bind(&queued_at)
-        .statement()
-        .await?;
+    sql("UPDATE task_instances SET host = NULL, queued_at = ?2, waiting_code = ?3 WHERE task_id = ?1")?
+        .bind(task).bind(&at).bind(INSTANCE_VM_LIMIT_REACHED).statement().await?;
     Ok(Admission::Queued {
-        position: ahead + 1,
+        position: queued_ahead(INSTANCE_VM_LIMIT_REACHED, &at, task).await? + 1,
     })
 }
 
-/// Takes the oldest queued start of `host` that is not in `tried`, and a slot for it, if a slot is free: FIFO by
-/// `queued_at`, then task. The slot is taken in the same transaction that ends the entry's queue wait. `tried` holds the
-/// starts one drain already began, so a start requeued by `instance.vm_limit_reached` waits for the next wake.
+/// Claim the oldest compatible start, skipping templates with no free host.
 pub(crate) async fn take_next(
-    host: &str,
-    cap: u8,
+    nodes: &[NodeFacts],
     tried: &[i64],
     now: DateTime<Utc>,
 ) -> Result<Option<i64>> {
-    if slots_held(host).await? >= i64::from(cap) {
-        return Ok(None);
+    for (task, _, runner) in mac_waiters().await? {
+        if tried.contains(&task) {
+            continue;
+        }
+        if let Some(runner) = runner {
+            let Some(host) = select_mac_task_placement(&runner, nodes, &[]).await? else {
+                continue;
+            };
+            take_slot(task, host, now).await?;
+        }
+        return Ok(Some(task));
     }
-    let next = sql(
-        "SELECT b.task_id FROM task_instances b JOIN tasks t ON t.id = b.task_id
-         WHERE b.host = ?1 AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
-            AND b.start_requested_at IS NOT NULL AND t.status = 'todo'
-            AND b.task_id NOT IN (SELECT value FROM json_each(?2))
-            AND NOT EXISTS (SELECT 1 FROM task_dependencies d LEFT JOIN tasks x ON x.id = d.blocker_id
-                WHERE d.task_id = t.id AND (x.id IS NULL OR x.status != 'completed'))
-         ORDER BY b.queued_at, b.task_id LIMIT 1",
-    )?
-    .bind(host)
-    .bind(serde_json::to_string(tried).unwrap_or_else(|_| "[]".into()))
-    .scalar::<i64>()
-    .await?;
-    let Some(task) = next else {
-        return Ok(None);
-    };
-    sql(
-        "UPDATE task_instances SET slot_taken_at = ?2, waiting_code = NULL, waiting_message = NULL,
-            waiting_since = NULL
-         WHERE task_id = ?1",
-    )?
-    .bind(task)
-    .bind(ts(now))
-    .statement()
-    .await?;
-    Ok(Some(task))
+    Ok(None)
 }
 
 /// Gives a held slot back and keeps the start queued at its original place, with its wait recorded.
@@ -1275,18 +1310,18 @@ pub(crate) async fn requeue(
     start_policy: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    sql("UPDATE task_instances SET slot_taken_at = NULL WHERE task_id = ?1")?
+    sql("UPDATE task_instances SET host = NULL, slot_taken_at = NULL WHERE task_id = ?1")?
         .bind(task)
         .statement()
         .await?;
     wait(task, code, message, start_policy, now).await
 }
 
-/// Leaves the host's queue and gives a held slot back, as a failure that waiting cannot fix does: the start's request
+/// Leaves the Mac FIFO and gives a held slot back, as a failure that waiting cannot fix does: the start's request
 /// ends next. Returns whether a slot was held. A task that already has its Instance keeps its slot: its VM exists.
 pub(crate) async fn drop_slot(task: i64) -> Result<bool> {
     Ok(sql(
-        "UPDATE task_instances SET slot_taken_at = NULL, queued_at = NULL
+        "UPDATE task_instances SET host = NULL, slot_taken_at = NULL, queued_at = NULL
             WHERE task_id = ?1 AND instance_id IS NULL
                 AND (slot_taken_at IS NOT NULL OR queued_at IS NOT NULL)",
     )?
@@ -1298,7 +1333,7 @@ pub(crate) async fn drop_slot(task: i64) -> Result<bool> {
 
 /// Gives a slot taken for a start that did not begin back, and keeps the start queued at its original place.
 pub(crate) async fn give_back_slot(task: i64) -> Result<bool> {
-    Ok(sql("UPDATE task_instances SET slot_taken_at = NULL WHERE task_id = ?1 AND slot_taken_at IS NOT NULL")?
+    Ok(sql("UPDATE task_instances SET host = NULL, slot_taken_at = NULL WHERE task_id = ?1 AND slot_taken_at IS NOT NULL AND instance_id IS NULL")?
         .bind(task)
         .update()
         .await?
@@ -1320,10 +1355,10 @@ pub(crate) async fn release_destroyed_slot(project: i64, name: &str, node: &str)
         > 0)
 }
 
-/// A queued start's 1-based place in its macOS host queue or the Linux capacity FIFO queue, or
+/// A queued start's 1-based place in the shared Mac FIFO or the Linux capacity FIFO queue, or
 /// none when it is not queued.
 pub(crate) async fn position(task: i64) -> Result<Option<i64>> {
-    let Some(row) = sql("SELECT host, queued_at, waiting_code FROM task_instances
+    let Some(row) = sql("SELECT queued_at, waiting_code FROM task_instances
          WHERE task_id = ?1 AND slot_taken_at IS NULL AND queued_at IS NOT NULL
            AND start_requested_at IS NOT NULL AND instance_id IS NULL")?
     .bind(task)
@@ -1332,20 +1367,19 @@ pub(crate) async fn position(task: i64) -> Result<Option<i64>> {
     else {
         return Ok(None);
     };
-    let host: Option<String> = row.try_get(0)?;
-    let queued_at: String = row.try_get(1)?;
-    let waiting_code: Option<String> = row.try_get(2)?;
-    if let Some(host) = host {
-        return Ok(Some(queued_ahead(&host, &queued_at, task).await? + 1));
-    }
-    if waiting_code.as_deref() == Some(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED) {
-        return Ok(Some(linux_queued_ahead(&queued_at, task).await? + 1));
+    let queued_at: String = row.try_get(0)?;
+    let waiting_code: Option<String> = row.try_get(1)?;
+    if let Some(
+        code @ (INSTANCE_VM_LIMIT_REACHED | orbit_extension::INSTANCE_TASK_CAPACITY_REACHED),
+    ) = waiting_code.as_deref()
+    {
+        return Ok(Some(queued_ahead(code, &queued_at, task).await? + 1));
     }
     Ok(None)
 }
 
-/// Waiting Linux capacity-queued starts that sort before (`queued_at`, `task`).
-async fn linux_queued_ahead(queued_at: &str, task: i64) -> Result<i64> {
+/// Waiting capacity-queued starts that sort before (`queued_at`, `task`).
+async fn queued_ahead(code: &str, queued_at: &str, task: i64) -> Result<i64> {
     Ok(sql(
         "SELECT COUNT(*) FROM task_instances b JOIN tasks t ON t.id = b.task_id
          WHERE b.host IS NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
@@ -1353,7 +1387,7 @@ async fn linux_queued_ahead(queued_at: &str, task: i64) -> Result<i64> {
            AND b.instance_id IS NULL AND t.status = 'todo'
            AND (b.queued_at < ?2 OR (b.queued_at = ?2 AND b.task_id < ?3))",
     )?
-    .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    .bind(code)
     .bind(queued_at)
     .bind(task)
     .scalar::<i64>()
@@ -1411,19 +1445,9 @@ pub(crate) async fn has_other_linux_queued_starts(task: i64) -> Result<bool> {
     .is_some())
 }
 
-/// The hosts that have a start queued for a slot.
-pub(crate) async fn queued_hosts() -> Result<Vec<String>> {
-    sql(
-        "SELECT DISTINCT b.host FROM task_instances b JOIN tasks t ON t.id = b.task_id
-         WHERE b.host IS NOT NULL AND b.slot_taken_at IS NULL AND b.queued_at IS NOT NULL
-            AND b.start_requested_at IS NOT NULL AND t.status = 'todo'
-         ORDER BY b.host",
-    )?
-    .select()
-    .await?
-    .iter()
-    .map(|r| r.try_get(0).map_err(Error::from))
-    .collect()
+/// Whether a startup drain has Mac work.
+pub(crate) async fn has_mac_queued_starts() -> Result<bool> {
+    Ok(!mac_waiters().await?.is_empty())
 }
 
 /// Check every persisted link without loading agent usage or returning conversations on task reads.

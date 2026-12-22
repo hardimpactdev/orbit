@@ -1538,12 +1538,13 @@ pub struct TaskRoleSelection {
     ///The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID.
     pub provider_instance_id: ::std::string::String,
 }
-///A macOS runner target: the macOS node and VMPal template a task's Instance runs on, instead of a clone of the Project's Linux `default` on an app-dev node.
+///The VMPal template required by a macOS task. Online Macs with task_instances enabled and the exact template fill by descending task_priority, held slots and VM limit, then ascending node name.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRunner {
-    ///A macOS node, by name. It needs no app-dev role; it must exist and run macOS (`422 validation.failed` with `details.node` otherwise), and be online when a task starts (`503 node.unavailable`).
-    pub node: ::std::string::String,
+    ///Optional macOS node hint. The named Mac can also serve the template without pool opt-in or while template reports are empty. A nonempty report must include the exact name.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub node: ::std::option::Option<::std::string::String>,
     pub vm_template: TaskRunnerVmTemplate,
 }
 ///`TaskRunnerVmTemplate`

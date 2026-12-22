@@ -636,14 +636,31 @@ cases:
       - "A runner-less task moved back to backlog offers move_to_todo, then start and cancel after the update"
       - "a refused runner changes nothing: project:show keeps task_runner null, the task keeps runner null and no Instance, and PATCH /tasks/{task} runner null is accepted"
     summary: >-
-      A fleet with Linux nodes only cannot host a macOS runner, so every runner target is refused at configuration time
-      (422) and the Project and its tasks keep their Linux behavior.
+      A Linux-only fleet accepts a template without a node hint and refuses invalid
+      templates and hints. Clearing the runner restores Linux placement.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
       - project_fixture: {as: proj, slug: proof-tasks-runner-proj}
       - task_fixture: {as: plain, project_id: "${proj.id}", title: Proof runner-less task}
     stages:
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: {vm_template: mac-base}}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_runner.vm_template, equals: mac-base}
+                  - {path: data.task_runner.node, is_null: true}
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: null}
+              expect: {status: 200, request: none}
+        expect: []
       - act:
           - api:
               method: PATCH

@@ -57,12 +57,16 @@ pub struct NodeFacts {
     pub serves_routes: bool,
     /// Its active core roles.
     pub roles: Vec<String>,
+    /// Exact VM template names from the last accepted report.
+    pub vm_templates: Vec<String>,
+    /// Higher priorities fill first in the Mac pool.
+    pub task_priority: i32,
     /// Number of active or creating non-production `VMPal` clones on this Mac.
     pub task_vm_count: usize,
     /// The most task VMs it runs at once, from its `max_concurrent_vms` setting (default `2`). Only a macOS node's cap
     /// is read.
     pub max_concurrent_vms: u8,
-    /// Whether this Linux `app-dev` node is opted into running Orbit task Instances (`true` = eligible, `false` =
+    /// Whether this macOS or Linux `app-dev` node is opted into running Orbit task Instances (`true` = eligible, `false` =
     /// disabled, `None` = unset).
     pub task_instances: Option<bool>,
     /// Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting
@@ -270,7 +274,7 @@ pub struct LinuxTaskNode {
     pub name: String,
     /// Whether its presence is current.
     pub online: bool,
-    /// Whether this Linux `app-dev` node is opted into running Orbit task Instances.
+    /// Whether this macOS or Linux `app-dev` node is opted into running Orbit task Instances.
     pub task_instances: Option<bool>,
     /// Maximum number of awake or waking task Instances on this node (`None` = uncapped).
     pub task_slots: Option<u16>,
@@ -689,6 +693,9 @@ pub trait Host: Transactions {
     fn domain_suffix(&self) -> &str;
     /// A node by name.
     fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>>;
+
+    /// Mac candidates including legacy nodes without an explicit opt-in.
+    fn mac_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<NodeFacts>>>;
 
     /// Looks up a registered Conn environment and checks the consumer's access to its serving node.
     /// With no consumer, only the environment's existence is checked.

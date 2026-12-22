@@ -1504,6 +1504,14 @@ pub async fn destroy(state: AppState, id: i64) -> JobResult {
             // The Instance's leases and database ownership go with it, in the same transaction.
             crate::db::transaction(async |_| {
                 ddb::forget_instance(id, Utc::now()).await?;
+                // Even a non-task Instance can release the last Conn port needed by a VM.
+                if let Some(copy) = idb::get(id).await?
+                    && crate::db::get_node(&copy.node)
+                        .await?
+                        .is_some_and(|node| node.platform == "macos")
+                {
+                    crate::extensions::vm_capacity_raised(&copy.node).await?;
+                }
                 idb::delete(id).await
             })
             .await

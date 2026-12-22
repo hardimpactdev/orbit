@@ -1,4 +1,4 @@
-//! The per-host VM queue of macOS task starts: `max_concurrent_vms` slots per node, a FIFO queue when none is free, and the
+//! The shared VM queue of macOS task starts: `max_concurrent_vms` slots per node, a FIFO queue when none is free, and the
 //! event-driven wakes (a cancel, a failed clone, a raised cap, a Gateway start) that start the oldest queued start. No
 //! timer retries a start, so each test sends the event and waits for the queue to settle.
 
@@ -27,9 +27,12 @@ use crate::db;
 /// The macOS node answers each template as its name says: `mac-base` clones, `mac-fail` fails the clone and
 /// `mac-limit` answers the host's own VM limit.
 fn answering(state: &mut crate::AppState) {
-    let agent = Agent::new(|kind, params| match kind {
+    let agent = Agent::new_with_node(|node, kind, params| match kind {
         action::INSTANCE_CREATE => match params["vm_template"]["name"].as_str() {
             Some("mac-fail") => Err(ActionError::coded("instance.clone_failed", "clone failed")),
+            Some("spill") if node == "studio" => {
+                Err(ActionError::coded(INSTANCE_VM_LIMIT_REACHED, "full"))
+            }
             Some("mac-limit") => Err(ActionError::coded(
                 INSTANCE_VM_LIMIT_REACHED,
                 "the host is at its virtual machine limit",
@@ -200,7 +203,7 @@ fn ordered(s: &TestState, n: usize) -> String {
 }
 
 #[laravel::test(app = mac_app)]
-async fn tasks_queue_fifo_per_host_and_each_release_wakes_the_oldest(app: Application) {
+async fn tasks_queue_fifo_and_each_release_wakes_the_oldest(app: Application) {
     let (s, project) = fixture(&app).await;
     let [t1, t2, t3, t4, t5] = [
         todo(&s, project, json!({})).await,
@@ -507,4 +510,116 @@ async fn tasks_a_standalone_destroy_of_a_leaked_vm_releases_its_slot_and_wakes_t
     .unwrap()
     .unwrap();
     assert_eq!(held, 1);
+}
+
+async fn report(s: &TestState, node: &str, templates: &[&str]) {
+    let now = chrono::Utc::now();
+    let state = serde_json::from_value(json!({
+        "node": node, "observed_at": now, "roles": {}, "tools": {}, "settings": "s",
+        "vm_templates": templates
+    }))
+    .unwrap();
+    crate::presence::test_report(s, state, now).await.unwrap();
+    crate::extensions::settle_background().await;
+}
+
+async fn pool(app: &Application) -> (TestState, i64) {
+    let (s, project) = fixture(app).await;
+    node(&s, "studio", "macos", true).await;
+    for (name, priority) in [(MAC, 0), ("studio", 10)] {
+        let (status, body) = call(
+            &s,
+            Method::PATCH,
+            &format!("/api/v1/nodes/{name}/settings"),
+            Some(json!({"task_instances":true, "task_priority":priority})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        report(&s, name, &["base", "spill", "mac-limit"]).await;
+    }
+    let (status, body) = set_project_runner(&s, json!({"vm_template":"base"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (s, project)
+}
+
+#[laravel::test(app = mac_app)]
+async fn pooled_starts_fill_the_higher_priority_mac_before_spilling(app: Application) {
+    let (s, project) = pool(&app).await;
+    for (index, expected) in ["studio", "studio", MAC].into_iter().enumerate() {
+        let task = todo(&s, project, json!({})).await;
+        assert_eq!(start(&s, &task).await.0, StatusCode::ACCEPTED);
+        created(&s, index + 1).await;
+        assert_eq!(creates(&s)[index].node, expected);
+    }
+}
+
+#[laravel::test(app = mac_app)]
+async fn a_local_limit_retries_on_the_other_mac_and_stops_after_both_refuse(app: Application) {
+    let (s, project) = pool(&app).await;
+    let limited = todo(
+        &s,
+        project,
+        json!({"runner":{"node":null,"vm_template":"mac-limit"}}),
+    )
+    .await;
+    let done = begin(&app, &s, &limited).await;
+    assert_eq!(done.status, db::Status::Succeeded, "{done:?}");
+    queued_at(&s, &limited, 1).await;
+    assert_eq!(slots().await, 0);
+    assert_eq!(
+        creates(&s)
+            .iter()
+            .map(|run| run.node.as_str())
+            .collect::<Vec<_>>(),
+        ["studio", MAC]
+    );
+}
+
+#[laravel::test(app = mac_app)]
+async fn spillover_binds_the_accepting_mac_even_with_a_legacy_hint(app: Application) {
+    let (s, project) = pool(&app).await;
+    let task = todo(&s, project, json!({"runner":runner("studio","spill")})).await;
+    assert_eq!(start(&s, &task).await.0, StatusCode::ACCEPTED);
+    created(&s, 2).await;
+    assert_eq!(
+        creates(&s)
+            .iter()
+            .map(|run| run.node.as_str())
+            .collect::<Vec<_>>(),
+        ["studio", MAC]
+    );
+    assert_eq!(
+        count(
+            "SELECT COUNT(*) FROM task_instances WHERE host = 'nick' AND slot_taken_at IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(slots().await, 1);
+}
+
+#[laravel::test(app = mac_app)]
+async fn only_an_exact_report_or_reconnect_wakes_a_compatible_waiter(app: Application) {
+    let (s, project) = pool(&app).await;
+    let first = todo(&s, project, json!({"runner":runner("studio","missing")})).await;
+    begin(&app, &s, &first).await;
+    queued_at(&s, &first, 1).await;
+    report(&s, "studio", &["missing-v2"]).await;
+    assert!(creates(&s).is_empty());
+    s.presence.forget(MAC);
+    let second = todo(&s, project, json!({})).await;
+    begin(&app, &s, &second).await;
+    queued_at(&s, &second, 2).await;
+    assert!(
+        crate::presence::test_come_online(&s, MAC, chrono::Utc::now())
+            .await
+            .unwrap()
+    );
+    crate::extensions::settle_background().await;
+    created(&s, 1).await;
+    assert_eq!(creates(&s)[0].node, MAC);
+    queued_at(&s, &first, 1).await;
+    report(&s, "studio", &["missing"]).await;
+    created(&s, 2).await;
+    assert_eq!(creates(&s)[1].node, "studio");
 }

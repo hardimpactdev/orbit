@@ -889,13 +889,33 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
     assert_eq!(reply["data"]["settings"]["task_instances"], true);
     assert_eq!(reply["data"]["settings"].get("task_slots"), None);
 
-    // Non-Linux nodes reject non-null task_instances/task_slots on node:settings, node:update, and node:role:add.
+    for value in [json!(-1001), json!(1001), json!(0.5), json!("1")] {
+        assert_eq!(
+            patch_settings("nick-mac", json!({"task_priority":value}))
+                .await
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    for value in [json!(true), json!(false), Value::Null] {
+        let (st, reply) = patch_settings(
+            "nick-mac",
+            json!({"task_instances":value,"task_priority":-1000}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{reply}");
+        assert_eq!(reply["data"]["settings"]["task_instances"], value);
+        assert_eq!(reply["data"]["settings"]["task_priority"], -1000);
+    }
     for platform_node in ["nick-mac", "nick-ipad"] {
         for body in [
             json!({"task_instances": true}),
             json!({"task_instances": false}),
             json!({"task_slots": 4}),
         ] {
+            if platform_node == "nick-mac" && body.get("task_instances").is_some() {
+                continue;
+            }
             let (st, reply) = patch_settings(platform_node, body.clone()).await;
             assert_eq!(
                 st,
@@ -935,7 +955,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
     let (st, reply) = patch(
         &s,
         "unmanaged",
-        json!({"platform": "macos", "settings": {"task_instances": true}}),
+        json!({"platform": "macos", "settings": {"task_slots": 2}}),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
@@ -965,15 +985,16 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         assert_eq!(reply["data"]["settings"].get("task_slots"), None);
     }
 
-    // Direct apply_settings_patch enforces Linux-only guard even outside update_node (e.g. role_add path).
+    // Role patches follow the same platform rules as settings updates.
     let mac = db::get_node("nick-mac").await.unwrap().unwrap();
-    for bad in [
-        json!({"task_instances": true}),
-        json!({"task_instances": false}),
-        json!({"task_slots": 2}),
-    ] {
-        let err = super::apply_settings_patch(&mac, &mac.platform, &bad).unwrap_err();
-        assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+    let err =
+        super::apply_settings_patch(&mac, &mac.platform, &json!({"task_slots":2})).unwrap_err();
+    assert_eq!(err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    for enabled in [true, false] {
+        let next =
+            super::apply_settings_patch(&mac, &mac.platform, &json!({"task_instances":enabled}))
+                .unwrap();
+        assert_eq!(next.task_instances, Some(enabled));
     }
     let cleared = super::apply_settings_patch(
         &mac,
