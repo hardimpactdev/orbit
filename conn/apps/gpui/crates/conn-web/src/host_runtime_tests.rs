@@ -906,6 +906,7 @@ fn attaching_by_incarnation_never_hijacks_a_reused_page_id() {
 #[test]
 fn read_only_connect_never_spawns_replaces_or_shuts_down() {
     let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    assert!(runtime.is_idle(), "a fresh runtime is idle");
     // No compatible host: nothing happens and the runtime stays idle.
     assert_eq!(
         runtime
@@ -914,6 +915,10 @@ fn read_only_connect_never_spawns_replaces_or_shuts_down() {
         None
     );
     assert!(!runtime.is_running());
+    assert!(
+        runtime.is_idle(),
+        "a probe that found no host leaves the runtime idle"
+    );
     assert_eq!(runtime.state(), WebRuntimeState::NotInstalled);
 
     // The real connector against an empty socket directory: one probe, nothing launched, and
@@ -956,6 +961,7 @@ fn read_only_connect_never_spawns_replaces_or_shuts_down() {
         .expect("a session");
     assert_eq!(runtime.generation(), Some(generation));
     assert!(runtime.is_read_only());
+    assert!(!runtime.is_idle(), "a running session is never idle");
     assert!(matches!(
         runtime.try_connect_existing_read_only(Box::new(|| Ok(None))),
         Err(WebError::InvalidArgument(_))

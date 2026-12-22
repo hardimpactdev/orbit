@@ -41,6 +41,8 @@ pub(crate) enum RetireReason {
     Stale,
     /// This app is no longer the exclusive one.
     NotExclusive,
+    /// It observed no CEF host, and this app runs or starts one now: it could never observe it.
+    HostStarted,
 }
 
 impl RetireReason {
@@ -54,6 +56,7 @@ impl RetireReason {
             Self::Failed => "failed",
             Self::Stale => "stale",
             Self::NotExclusive => "not_exclusive",
+            Self::HostStarted => "host_started",
         }
     }
 }

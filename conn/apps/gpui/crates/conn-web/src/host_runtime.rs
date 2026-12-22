@@ -341,6 +341,14 @@ impl HostRuntime {
         matches!(lock(&self.state).phase, Phase::Running(_))
     }
 
+    /// Whether the runtime is idle: no session runs, none starts, and none ended in failure (a
+    /// failed session may leave a host process behind). A host-absence check needs exactly this;
+    /// a running session counts as present even when its host's incarnation is unknown.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        matches!(lock(&self.state).phase, Phase::Idle)
+    }
+
     /// Whether a start is under way.
     #[must_use]
     pub fn is_starting(&self) -> bool {

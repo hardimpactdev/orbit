@@ -88,6 +88,10 @@ const TESTS: &[(&str, fn())] = &[
         a_peer_mismatch_fails_and_is_reaped,
     ),
     (
+        "a_release_launch_requires_exactly_the_pinned_build",
+        a_release_launch_requires_exactly_the_pinned_build,
+    ),
+    (
         "a_live_socket_is_never_shared",
         a_live_socket_is_never_shared,
     ),
@@ -682,6 +686,32 @@ fn a_peer_mismatch_fails_and_is_reaped() {
             identifier: "com.nckrtl.conn.cef-host".into(),
         },
         AppChannel::Dev,
+    );
+    let err = fx.fail("ready", &[]);
+    assert!(runtime_message(&err).contains("handshake"), "{err}");
+    assert!(runtime_message(&err).contains("peer"), "{err}");
+    assert_reaped(&err);
+}
+
+/// A freshly launched Release host must be exactly Commander's verified build: the launch keeps
+/// the pinned requirement (Developer ID and the host's code directory hash), even though an
+/// attach to a running host does not pin it. This ad-hoc test binary is never that build, even
+/// when the pin names its own hash, and is reaped.
+fn a_release_launch_requires_exactly_the_pinned_build() {
+    let mut fx = fixture();
+    let exe = fx.command.exe().to_path_buf();
+    let own = conn_web::ipc::executable_cdhash(&exe).expect("the test binary is signed");
+    let own: String = own.iter().map(|byte| format!("{byte:02x}")).collect();
+    fx.command = HostCommand::new(
+        exe,
+        fx.command.hello().clone(),
+        PeerRequirement::developer_id_pinned(conn_web::ipc::CEF_HOST_SIGNING_ID, &own),
+        AppChannel::Release,
+    );
+    assert_eq!(
+        *fx.command.attach_requirement(),
+        PeerRequirement::developer_id(conn_web::ipc::CEF_HOST_SIGNING_ID),
+        "only an attach drops the pin"
     );
     let err = fx.fail("ready", &[]);
     assert!(runtime_message(&err).contains("handshake"), "{err}");

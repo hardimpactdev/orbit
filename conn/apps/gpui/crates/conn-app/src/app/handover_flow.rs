@@ -16,7 +16,7 @@ use super::ConnApp;
 use super::auto_reload::{self, AutoRestore, PreGo};
 use crate::handover::cutover::{
     self, ClientPages, CommitStep, CutoverResult, HostIncarnation, Offer, OutgoingEnd,
-    SharedSession,
+    OutgoingPages as _, SharedSession,
 };
 use crate::handover::prewarm::{self, RetireReason};
 use crate::handover::{self, Go, Pid, Started};
@@ -84,6 +84,9 @@ pub(super) struct HandoverSlot {
     observer_stopped: bool,
     /// Reads and paints the visible page's Observer frames.
     observer_task: Option<Task<()>>,
+    /// The new copy's valid offer named no CEF host: its READY says so
+    /// ([`handover::Ready::observer_no_host`]).
+    observer_no_host: bool,
     /// The new copy won `outcome.json`.
     won: bool,
     /// The background pre-warmed guest of an installed update (at most one), outgoing side.
@@ -126,6 +129,12 @@ pub(super) struct WarmGuest {
     /// What its READY said about this app's CEF host and its Observer frames (`None` from a
     /// guest too old to say, or before READY).
     pub(super) observer: Option<handover::ObserverReport>,
+    /// Whether its READY said the offer named no CEF host ([`handover::Ready::observer_no_host`];
+    /// `None` from a guest too old to say, or before READY).
+    pub(super) observer_no_host: Option<bool>,
+    /// Whether a CEF host was present when its offer was written: anything but
+    /// [`super::auto_reload::host_absent`]. A guest offered none can only take over while none runs.
+    pub(super) offered_cef_host: bool,
     /// The nonce `offer.json` names (its input queue's replay ids).
     pub(super) handover_nonce: u64,
     /// [`handover::OUTGOING_LOCK`], held while it waits.
@@ -171,6 +180,13 @@ pub(crate) fn observer_report(
         (false, true, true) => handover::ObserverReport::NoFrame,
         (false, false, _) => handover::ObserverReport::Unavailable,
     }
+}
+
+/// What the new copy's READY says in [`handover::Ready::observer_no_host`] for its `offer`
+/// (`None`: no valid offer): `true` only for a valid offer that named no CEF host. No offer, or
+/// a host this copy failed to observe, is `false`.
+pub(crate) fn observer_no_host(offer: Option<&Offer>) -> bool {
+    offer.is_some_and(|offer| offer.cef_host_incarnation.is_none())
 }
 
 #[cfg(test)]
@@ -602,6 +618,34 @@ impl ConnApp {
             started,
             ready,
             observer: None,
+            observer_no_host: None,
+            offered_cef_host: true,
+            handover_nonce: 7,
+            outgoing_lock: None,
+            task: None,
+        });
+    }
+
+    /// Gives this app a READY warm guest in `dir` whose offer had a CEF host or not, and whose
+    /// READY said `observer` and `observer_no_host` (tests).
+    #[cfg(test)]
+    pub(crate) fn set_reported_prewarm_for_test(
+        &mut self,
+        dir: PathBuf,
+        commit: &str,
+        offered_cef_host: bool,
+        observer: Option<handover::ObserverReport>,
+        observer_no_host: Option<bool>,
+    ) {
+        self.handover.prewarm = Some(WarmGuest {
+            dir,
+            commit: commit.to_owned(),
+            warmed_at: Instant::now(),
+            started: Some(cutover::own_identity()),
+            ready: true,
+            observer,
+            observer_no_host,
+            offered_cef_host,
             handover_nonce: 7,
             outgoing_lock: None,
             task: None,
@@ -700,6 +744,8 @@ impl ConnApp {
             commit,
             started,
             observer,
+            observer_no_host,
+            offered_cef_host,
             handover_nonce,
             outgoing_lock,
             warmed_at,
@@ -719,6 +765,8 @@ impl ConnApp {
             warmed_at,
             started,
             observer,
+            observer_no_host,
+            offered_cef_host,
         });
         self.handover.outgoing_lock = outgoing_lock;
         self.handover.channel = Some(dir.clone());
@@ -826,6 +874,9 @@ impl ConnApp {
         // The guest loads what is on disk now; GO carries what changes before the click.
         self.flush_all_state_now(Some(window), cx);
         let handover_nonce = cutover::new_handover_nonce();
+        // Read with the offer: only a host absent by every measure lets a guest that observes
+        // no host take over by itself later.
+        let offered_cef_host = !self.cef_host_absent(cx);
         let (offer, _) = self.current_offer(handover_nonce, cx);
         if let Err(err) = handover::write_message(&dir, cutover::OFFER, &offer) {
             log::warn!("handover: could not write the pre-warm offer: {err}");
@@ -842,9 +893,10 @@ impl ConnApp {
         };
         let args = handover::arguments(prior, &launch);
         handover::note(format_args!(
-            "prewarm_start commit={} pages={}",
+            "prewarm_start commit={} pages={} host={} offered_cef_host={offered_cef_host}",
             commit.get(..7).unwrap_or(&commit),
-            offer.pages.len()
+            offer.pages.len(),
+            offer.cef_host_incarnation.is_some()
         ));
         let warmed_at = Instant::now();
         let wait_dir = dir.clone();
@@ -859,7 +911,7 @@ impl ConnApp {
             // Counted in polls, so the deadline holds under a test clock too.
             let polls = prewarm::PREWARM_READY_TIMEOUT.as_millis() / PREWARM_POLL.as_millis();
             let mut started: Option<Started> = None;
-            let mut observer = None;
+            let mut report = None;
             let mut waited = 0;
             let ready = launched.is_ok()
                 && loop {
@@ -872,7 +924,7 @@ impl ConnApp {
                         let ready =
                             handover::read_message::<handover::Ready>(&wait_dir, handover::READY);
                         if let Some(ready) = ready.filter(|ready| ready.pid == started.pid) {
-                            observer = ready.observer;
+                            report = Some(ready);
                             break true;
                         }
                         if handover::lock_free(&wait_dir, handover::INCOMING_LOCK) {
@@ -885,7 +937,7 @@ impl ConnApp {
                 };
             let verified = ready && started.is_some_and(cutover::verified_alive);
             let _ = this.update(cx, |app, cx| {
-                app.prewarm_settled(&wait_dir, started, verified, observer, warmed_at, cx);
+                app.prewarm_settled(&wait_dir, started, verified, report, warmed_at, cx);
             });
         });
         self.handover.prewarm = Some(WarmGuest {
@@ -895,22 +947,26 @@ impl ConnApp {
             started: None,
             ready: false,
             observer: None,
+            observer_no_host: None,
+            offered_cef_host,
             handover_nonce,
             outgoing_lock: Some(lock),
             task: Some(task),
         });
     }
 
-    /// The pre-warm in `dir` said READY (and verified), or failed.
+    /// The pre-warm in `dir` said READY (`report`, and verified), or failed.
     pub(super) fn prewarm_settled(
         &mut self,
         dir: &Path,
         started: Option<Started>,
         ready: bool,
-        observer: Option<handover::ObserverReport>,
+        report: Option<handover::Ready>,
         warmed_at: Instant,
         cx: &mut Context<'_, Self>,
     ) {
+        let observer = report.and_then(|report| report.observer);
+        let observer_no_host = report.and_then(|report| report.observer_no_host);
         let Some(warm) = self
             .handover
             .prewarm
@@ -924,9 +980,10 @@ impl ConnApp {
             warm.started = started;
             warm.ready = true;
             warm.observer = observer;
+            warm.observer_no_host = observer_no_host;
             self.handover.planner.note_ready();
             handover::note(format_args!(
-                "prewarm_ready pid={} ms={} observer={observer:?}",
+                "prewarm_ready pid={} ms={} observer={observer:?} observer_no_host={observer_no_host:?}",
                 started.map_or(0, |started| started.pid),
                 warmed_at.elapsed().as_millis()
             ));
@@ -1018,6 +1075,7 @@ impl ConnApp {
         self.peek_device_cache();
         let offer = handover::read_message::<Offer>(&incoming.dir, cutover::OFFER)
             .filter(|offer| offer.outgoing.pid == incoming.from);
+        self.handover.observer_no_host = observer_no_host(offer.as_ref());
         if let Some(offer) = offer {
             self.handover.handover_nonce = offer.handover_nonce;
             self.start_observer(&offer, &incoming.dir, cx);
@@ -1106,9 +1164,13 @@ impl ConnApp {
             if shown.is_err() {
                 return;
             }
+            let Ok(no_host) = this.read_with(cx, |app, _| app.handover.observer_no_host) else {
+                return;
+            };
             let ready = handover::Ready {
                 pid: std::process::id(),
                 observer: Some(report),
+                observer_no_host: Some(no_host),
             };
             match handover::write_message(dir, handover::READY, &ready) {
                 Ok(()) => {
@@ -2076,6 +2138,13 @@ async fn hand_over_ready(
                         });
                         return;
                     }
+                    Ok(PreGo::Retire) => {
+                        let restore = restore.clone();
+                        let _ = this.update(cx, |app, cx| {
+                            app.retire_stale_auto_handover(restore, cx);
+                        });
+                        return;
+                    }
                     Err(_) => return,
                 }
             }
@@ -2096,19 +2165,18 @@ async fn hand_over_ready(
                 // the offered pages has been captured since `prepare_go`: a deferral now gives
                 // it back to this app's own pages and empties the queue, so nothing is lost
                 // and the warm guest's later GO replays nothing stale.
-                let blocker = if drained {
-                    let decision = this.update_in(cx, |app, window, cx| {
+                // The host-absence of a guest of no host is read again here too, after the drain.
+                let decision = if drained {
+                    match this.update_in(cx, |app, window, cx| {
                         auto_reload::pre_go(&app.pre_go_signals(restore, window, cx))
-                    });
-                    match decision {
-                        Ok(PreGo::Go) => None,
-                        Ok(PreGo::Defer(blocker)) => Some(blocker),
+                    }) {
+                        Ok(decision) => decision,
                         Err(_) => return,
                     }
                 } else {
-                    Some(auto_reload::AutoReloadBlocker::AgentCallInFlight)
+                    PreGo::Defer(auto_reload::AutoReloadBlocker::AgentCallInFlight)
                 };
-                if let Some(blocker) = blocker {
+                if decision != PreGo::Go {
                     let back = ClientPages(pages.0.clone());
                     let back_dir = dir.clone();
                     executor
@@ -2118,8 +2186,9 @@ async fn hand_over_ready(
                         })
                         .await;
                     let restore = restore.clone();
-                    let _ = this.update(cx, |app, cx| {
-                        app.defer_auto_handover(restore, blocker, cx);
+                    let _ = this.update(cx, |app, cx| match decision {
+                        PreGo::Defer(blocker) => app.defer_auto_handover(restore, blocker, cx),
+                        PreGo::Retire | PreGo::Go => app.retire_stale_auto_handover(restore, cx),
                     });
                     return;
                 }
@@ -2131,11 +2200,40 @@ async fn hand_over_ready(
                     .spawn(async move { sealing.freeze_and_seal() })
                     .await;
                 handover::note(format_args!("sealed pages={count}/{}", pages.0.len()));
-                sealed = Some(pages);
+                // The seal ran off the main thread, which could start a host meanwhile: a guest
+                // of no host is checked once more in the same main-thread turn as GO.
                 let sent = this.update_in(cx, |app, window, cx| {
-                    app.send_go(started.pid, &dir, go, window, cx)
+                    if auto
+                        .as_ref()
+                        .is_some_and(|restore| app.auto_guest_went_stale(restore, cx))
+                    {
+                        return None;
+                    }
+                    Some(app.send_go(started.pid, &dir, go, window, cx))
                 });
-                if let Ok(Some(active)) = sent {
+                if let (Ok(None), Some(restore)) = (&sent, auto.as_ref()) {
+                    // Nothing was sent: the sealed pages come back, with the input captured.
+                    let back = Arc::clone(&pages);
+                    let back_dir = dir.clone();
+                    executor
+                        .spawn(async move {
+                            handover_queue::stop_capture();
+                            back.reclaim();
+                            cutover::take_back_before_seal(
+                                &back_dir,
+                                back.as_ref(),
+                                handover_nonce,
+                            );
+                        })
+                        .await;
+                    let restore = restore.clone();
+                    let _ = this.update(cx, |app, cx| {
+                        app.retire_stale_auto_handover(restore, cx);
+                    });
+                    return;
+                }
+                sealed = Some(pages);
+                if let Ok(Some(Some(active))) = sent {
                     go_active = active;
                     go_sent = Some(Instant::now());
                     let after_dir = dir.clone();

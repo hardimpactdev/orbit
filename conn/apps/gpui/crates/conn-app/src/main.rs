@@ -203,6 +203,8 @@ fn main() {
     panic_log::install();
     // An update handover's new copy tells the outgoing app it started (`handover.rs`).
     handover::announce_start();
+    // Whether each attach kept, skipped or replaced the running CEF host, and why.
+    conn_web::host_client::attach::set_attach_observer(Some(|note| handover::note(note)));
     let guest = handover::incoming();
     if guest.is_some() {
         if let Some(ms) = ms_since_process_start() {

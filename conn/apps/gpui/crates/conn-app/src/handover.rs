@@ -163,6 +163,13 @@ pub(crate) struct Ready {
     pub(crate) pid: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) observer: Option<ObserverReport>,
+    /// Whether [`ObserverReport::Unavailable`] means the outgoing app offered no CEF host at all:
+    /// `Some(true)` only when a valid offer had no host, `Some(false)` on every other path (no
+    /// offer, a host it could not observe, or a host it did), `None` from a copy too old to say.
+    /// The report itself stays [`ObserverReport::Unavailable`], so older outgoing apps read the
+    /// same READY as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) observer_no_host: Option<bool>,
 }
 
 /// A process's OS-verified identity: its id and start time, which tell it apart from a later
