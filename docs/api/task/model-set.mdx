@@ -39,7 +39,13 @@ curl -s -X PUT "$GATEWAY/api/v1/tasks/1/models/implementer" \
 | `model` | Yes | A [family key](/concepts/ai-router#model-families-and-automatic-promotion) for the provider, such as `astra`, or an explicit ID such as `gpt-6.3-astra`. Orbit stores the string exactly as sent, including suffixes such as `[1m]`. Use 1 to 255 characters with no whitespace or control characters. |
 | `effort` | No | The effort level, such as `medium` or `high`. Use 1 to 64 characters from `A-Z a-z 0-9 _ . -`. Omit it or send `null` to use the model's own default. Orbit then sends no effort option. |
 
-Use the Conn provider instance ID even when the [catalog](/api/ai-router/model-list) uses a different provider key. For example, pair `claudeAgent` with `opus` (catalog provider `claude`). With Antigravity (`agy`), set `model` to `neon` and send `effort` separately. An effort suffix such as `-xhigh` does not identify a separate family.
+Use the exact Conn provider instance ID. For example, pair `claudeAgent` with `opus` even though the [catalog](/api/ai-router/model-list) calls the provider `claude`.
+
+For Neon, Orbit provisions the default Antigravity instance as `antigravity`. Its CLI is `agy`. Send the effort separately from the family key, as in this first override for a role.
+
+```json
+{ "expected_revision": 0, "provider_instance_id": "antigravity", "model": "neon", "effort": "high" }
+```
 
 ## Behavior
 

@@ -198,7 +198,13 @@ For each role, the Gateway takes the first selection it finds.
 3. The Hub default from [`task-models:update`](/api/task-models/update).
 4. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
 
-Project and task views report `source` as `project` for a Project choice or `default` for an inherited Hub or built-in choice. A task override has source `task`. Use [`task-models:show`](/api/task-models/show) to distinguish `hub` from the built-in `default`.
+The meaning of `source` depends on the response. `task:show` and `task:list` omit role selections and their sources.
+
+| Response | Role source |
+| --- | --- |
+| [`task:model-set`](/api/task/model-set) | `task` for the override you just saved. |
+| [`project:show`](/api/project/show) | Each role under `task_models` reports `project` for a Project choice or `default` for an inherited Hub or built-in choice. |
+| [`task-models:show`](/api/task-models/show) | `hub` for a stored Hub choice or `default` for the built-in choice. |
 
 ### When a family becomes a concrete model
 

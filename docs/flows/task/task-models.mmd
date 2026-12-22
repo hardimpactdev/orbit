@@ -38,9 +38,10 @@ sequenceDiagram
     else GET
       G->>D: Read both role defaults
       G-->>C: 200 OK · implementer and reviewer<br/>provider_instance_id · model · effort · source
+      %%> `task-models:show` returns `source` as `hub` for a stored Hub choice or `default` for the built-in choice.
+      %%> In `project:show`, each role under `task_models` has source `project` for a Project choice or `default` for either inherited choice.
+      %%> `task:model-set` returns source `task` for the saved override. `task:show` and `task:list` omit role selections and sources.
     end
-    %%> Each source is hub for a stored choice or default for the built-in Claude model.
-    %%> Project and task views report both Hub and built-in selections as default.
   end
   opt later task start or new turn
     Note over G: Select each role in order<br/>task override → Project → Hub → built-in
