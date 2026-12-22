@@ -191,6 +191,7 @@ pub type DeferredFinalizeGate =
 /// One configured ACP agent instance.
 #[derive(Clone, Debug)]
 pub struct AcpConfig {
+    pub model_manifest: conn_provider::LiveManifest,
     /// The executable: the user's setting, or the flavor's default name on `PATH`.
     pub binary: String,
     /// The instance's own environment entries, added to the inherited environment.
@@ -221,6 +222,7 @@ pub struct AcpConfig {
 impl Default for AcpConfig {
     fn default() -> Self {
         Self {
+            model_manifest: Default::default(),
             binary: String::new(),
             environment: Vec::new(),
             server_cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
@@ -458,7 +460,8 @@ impl Provider for AcpProvider {
     }
 
     fn server_provider_entry(&self, _checked_at: &str) -> Option<serde_json::Value> {
-        Some(lock(&self.status).entry.clone())
+        let entry = lock(&self.status).entry.clone();
+        Some(self.config.model_manifest.classify(entry))
     }
 
     fn refresh_status(&self, instance: Option<serde_json::Value>) -> BoxFuture<'_, ()> {

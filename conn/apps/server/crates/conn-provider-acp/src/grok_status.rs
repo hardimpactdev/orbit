@@ -966,6 +966,41 @@ pub(crate) async fn discover_skills(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_family_grok_needs_enabled_cli_without_a_manifest_section() {
+        use conn_provider::{Provider, manifest::resolve_family};
+        let live = conn_provider::LiveManifest::default();
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../../contracts/ai-router-models.json"
+        ))
+        .unwrap();
+        live.replace(
+            json!({"providers":{}}),
+            Some(serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap()),
+        );
+        let provider = crate::AcpProvider::new(
+            "grok".into(),
+            &crate::GROK,
+            crate::AcpConfig {
+                model_manifest: live,
+                ..Default::default()
+            },
+        );
+        let models = models_from_initialize(
+            &json!({"_meta":{"modelState":{"currentModelId":"grok-4.7",
+            "availableModels":[{"modelId":"grok-4.7","name":"Grok 4.7"},{"modelId":"grok-image","name":"Image"}]}}}),
+        );
+        for enabled in [false, true] {
+            crate::lock(&provider.status).entry = json!({"driver":"grok","installed":true,"enabled":enabled,"status":"ready","models":models});
+            let entry = provider.server_provider_entry("").unwrap();
+            assert_eq!(
+                resolve_family(&entry, "grok").ok(),
+                enabled.then_some("grok-4.7")
+            );
+            assert_eq!(entry["models"][1]["isLegacy"], true);
+        }
+    }
+
     use super::*;
 
     const LOGGED_IN: &str = "You are logged in with grok.com.\n\nDefault model: grok-4.6\n\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5\n";

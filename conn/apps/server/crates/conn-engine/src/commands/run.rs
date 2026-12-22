@@ -196,11 +196,15 @@ pub(crate) fn effective_selection(
             || (m["notification"]["source"]["kind"] == "monitor"
                 && !is_buffered_provider_notification(&m))
     });
-    Ok(if follows && thread["modelSelection"].is_object() {
-        thread["modelSelection"].clone()
-    } else {
-        run["modelSelection"].clone()
-    })
+    // A held start recovered after a restart already owns its attempt.
+    // Only never-started queue entries follow an intentional thread switch.
+    Ok(
+        if follows && run["activeAttemptId"].is_null() && thread["modelSelection"].is_object() {
+            thread["modelSelection"].clone()
+        } else {
+            run["modelSelection"].clone()
+        },
+    )
 }
 
 /// Starts the next queued run on its own, as after a run ends.

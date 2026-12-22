@@ -42,9 +42,11 @@ The default home is `~/.t3`, the T3 server's. To try the server next to a runnin
 always pass `--base-dir` or `--state-dir` with a folder of its own.
 
 At start it takes the home's ownership lock (exit 78 when another server holds it), prints the
-address, the environment id and the method coverage, and writes
-`server-runtime.json` and `model-manifest.json` (the bundled model manifest, which Orbit reads;
-the server fetches none). SIGTERM or SIGINT stops it cleanly. A turn that was running when the
+address, the environment id and the method coverage, and writes `server-runtime.json`.
+It restores `model-manifest.json` before provider discovery and initializes a missing or invalid
+cache from the bundle. The Orbit Agent delivers authenticated Hub catalog revisions to
+`POST /api/orbit/model-catalog`. The server saves each revision with the adapter manifest
+and publishes the models supported by each local CLI. SIGTERM or SIGINT stops it cleanly. A turn that was running when the
 server stopped continues on the next start in the same provider thread (at most 3 restarts in
 a row within 5 minutes).
 

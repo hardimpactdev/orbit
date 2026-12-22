@@ -1968,6 +1968,72 @@ pub async fn check(input: ProbeInput<'_>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_family_codex_cli_intersection_lag_pins_and_search_only() {
+        use conn_provider::{
+            Provider,
+            manifest::{resolve_family, valid_catalog},
+        };
+        let live = conn_provider::LiveManifest::default();
+        let provider = crate::CodexProvider::new(
+            "work".into(),
+            crate::CodexConfig {
+                home_path: Some(std::env::temp_dir().join(conn_support::uuid_v4())),
+                model_manifest: live.clone(),
+                ..Default::default()
+            },
+        );
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../../contracts/ai-router-models.json"
+        ))
+        .unwrap();
+        let load = |case: &str| {
+            let catalog =
+                serde_json::from_value(fixture[case]["answer"]["catalog"].clone()).unwrap();
+            assert!(valid_catalog(&catalog));
+            live.replace(json!({}), Some(catalog));
+        };
+        let cli = |slugs: &[&str]| {
+            let data:Vec<_> = slugs.iter().map(|slug|json!({"model":slug,"displayName":slug,
+                "defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"high","description":""}]})).collect();
+            let models = parse_models(&json!({"data":data}));
+            *crate::lock(&provider.status) = json!({"instanceId":"work","driver":"codex","enabled":true,"installed":true,"status":"ready","models":models});
+            provider.server_provider_entry("").unwrap()
+        };
+        load("list");
+        let lag = cli(&["gpt-image-1", "gpt-6.3-astra", "gpt-6.3-astra", "unmapped"]);
+        assert_eq!(lag["models"].as_array().unwrap().len(), 3);
+        assert_eq!(lag["models"][0]["isLegacy"], true);
+        assert_eq!(lag["models"][2]["isLegacy"], true);
+        let caps = &lag["models"][1]["capabilities"];
+        assert_eq!(
+            caps["family"],
+            json!({"key":"astra","label":"Astra","version":"6.3","newerVersion":"6.10"})
+        );
+        assert_eq!(caps["optionDescriptors"][0]["id"], "reasoningEffort");
+        assert!(resolve_family(&lag, "opus").is_err());
+        assert_eq!(resolve_family(&lag, "astra").unwrap(), "gpt-6.3-astra");
+        let both = cli(&["gpt-6.3-astra", "gpt-6.10-astra"]);
+        assert_eq!(resolve_family(&both, "astra").unwrap(), "gpt-6.10-astra");
+        assert_eq!(
+            resolve_family(&both, "gpt-6.3-astra").unwrap(),
+            "gpt-6.3-astra"
+        );
+        load("pin");
+        let pinned = provider.server_provider_entry("").unwrap();
+        assert_eq!(resolve_family(&pinned, "astra").unwrap(), "gpt-6.3-astra");
+        assert!(
+            pinned["models"][0]["capabilities"]["family"]
+                .get("newerVersion")
+                .is_none()
+        );
+        assert!(resolve_family(&cli(&["gpt-6.10-astra"]), "astra").is_err());
+        load("unavailable");
+        assert!(resolve_family(&cli(&["gpt-6.3-astra", "gpt-6.10-astra"]), "astra").is_err());
+        load("clear");
+        assert!(resolve_family(&cli(&[]), "astra").is_err());
+    }
+
     use super::*;
 
     #[test]

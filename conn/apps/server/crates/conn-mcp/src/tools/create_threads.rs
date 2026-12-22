@@ -50,12 +50,11 @@ pub(super) async fn create(cx: &Cx<'_>, args: &Args) -> ToolResult {
             .has_receipt(&command_id)
             .await
             .map_err(internal)?;
-        let mut target = request.get("target").cloned().unwrap_or_else(|| json!({}));
-        if accepted {
-            target["providerInstanceId"] =
-                cx.projection(&thread_id).await?["thread"]["modelSelection"]["instanceId"].clone();
-        }
-        let selection = resolve_target_rechecking(cx, &parent["thread"], &target, accepted).await?;
+        let selection = if accepted {
+            cx.projection(&thread_id).await?["thread"]["modelSelection"].clone()
+        } else {
+            resolve_target_rechecking(cx, &parent, &request["target"]).await?
+        };
         let runtime = runtime_mode_for(
             cx,
             &parent["thread"],
@@ -277,28 +276,27 @@ pub(super) async fn resolve_target_rechecking(
     cx: &Cx<'_>,
     parent: &Value,
     target: &Value,
-    accepted: bool,
 ) -> ToolResult {
-    match resolve_target(cx, parent, target, accepted) {
+    match resolve_target(cx, parent, target) {
         Err(super::ToolError::Failure {
             code: "provider_unavailable" | "model_unavailable",
             ..
         }) if let Some(refresh) = &cx.config().refresh_provider
             && let Some(id) = target["providerInstanceId"].as_str().or_else(|| {
                 (!target["driverKind"].is_string())
-                    .then(|| parent["modelSelection"]["instanceId"].as_str())
+                    .then(|| view::inherited_selection(parent)["instanceId"].as_str())
                     .flatten()
             }) =>
         {
             refresh(id.to_owned()).await;
-            resolve_target(cx, parent, target, accepted)
+            resolve_target(cx, parent, target)
         }
         result => result,
     }
 }
 
-fn resolve_target(cx: &Cx<'_>, parent: &Value, target: &Value, accepted: bool) -> ToolResult {
-    let inherited = &parent["modelSelection"];
+fn resolve_target(cx: &Cx<'_>, parent: &Value, target: &Value) -> ToolResult {
+    let inherited = view::inherited_selection(parent);
     let providers = (cx.config().providers)();
     let requested_driver = target["driverKind"].as_str();
     let inherited_id = inherited["instanceId"].as_str().unwrap_or_default();
@@ -320,11 +318,10 @@ fn resolve_target(cx: &Cx<'_>, parent: &Value, target: &Value, accepted: bool) -
             .iter()
             .copied()
             .filter(|p| {
-                accepted
-                    || cx.engine().provider_instance_enabled(
-                        parent["projectId"].as_str().unwrap_or_default(),
-                        p["instanceId"].as_str().unwrap_or_default(),
-                    )
+                cx.engine().provider_instance_enabled(
+                    parent["thread"]["projectId"].as_str().unwrap_or_default(),
+                    p["instanceId"].as_str().unwrap_or_default(),
+                )
             })
             .min_by_key(|p| usize::from(p["instanceId"] != inherited_id))
             .and_then(|p| p["instanceId"].as_str())
@@ -384,13 +381,21 @@ fn resolve_target(cx: &Cx<'_>, parent: &Value, target: &Value, accepted: bool) -
                 .then(|| inherited["model"].as_str())
                 .flatten()
         })
-        .or_else(|| models.first().and_then(|m| m["slug"].as_str()))
+        .or_else(|| {
+            models
+                .iter()
+                .filter(|m| m["isLegacy"] != true)
+                .min_by_key(|m| m["isDefault"] != true)
+                .and_then(|m| m["slug"].as_str())
+        })
         .ok_or_else(|| {
             fail(
                 "model_unavailable",
                 format!("Provider {instance} has no model available for inheritance."),
             )
         })?;
+    let model = conn_provider::manifest::resolve_family(provider, model)
+        .map_err(|why| fail("model_unavailable", why))?;
     let advertised = advertised_model(models, model);
     if target["model"].is_string() && !models.is_empty() && advertised.is_none() {
         return Err(fail(
