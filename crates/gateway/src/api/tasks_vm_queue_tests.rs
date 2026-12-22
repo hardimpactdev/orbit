@@ -542,6 +542,53 @@ async fn pool(app: &Application) -> (TestState, i64) {
     (s, project)
 }
 
+/// The first wake takes studio's last slot. The next wake is pinned there
+/// too, so the oldest queued start must be sent to nick.
+#[laravel::test(app = mac_app)]
+async fn mac_wakes_precede_starts_without_blocking_a_free_mac(app: Application) {
+    let (s, project) = pool(&app).await;
+    for name in [MAC, "studio"] {
+        let (status, body) = call(
+            &s,
+            Method::PATCH,
+            &format!("/api/v1/nodes/{name}/settings"),
+            Some(json!({"max_concurrent_vms":1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (first, _) = super::mac_binding(&s, project, "studio", "asleep").await;
+    let (second, _) = super::mac_binding(&s, project, "studio", "asleep").await;
+    let queued = todo(&s, project, json!({})).await;
+    crate::extensions::settle_background().await;
+    db::sql("UPDATE task_instances SET wake_requested_at = '2026-01-01T00:00:00Z' WHERE host = 'studio'")
+        .unwrap().statement().await.unwrap();
+    db::sql(
+        "INSERT INTO task_instances (task_id,name,queued_at,start_requested_at,waiting_code)
+        VALUES (?1,'task-queued',?2,?2,?3)",
+    )
+    .unwrap()
+    .bind(queued["id"].as_i64().unwrap())
+    .bind("2026-01-01T00:00:00Z")
+    .bind(INSTANCE_VM_LIMIT_REACHED)
+    .statement()
+    .await
+    .unwrap();
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(action::INSTANCE_WAKE);
+    orbit_gateway_core::extensions::vm_capacity_raised("studio")
+        .await
+        .unwrap();
+    crate::api::tests::admission_signals_settled(&app).await;
+    crate::extensions::settle_background().await;
+    created(&s, 1).await;
+    assert_eq!(creates(&s)[0].node, MAC);
+    assert!(super::mac_slot(&first).await);
+    assert!(!super::mac_slot(&second).await);
+    assert_eq!(slots().await, 2);
+    s.bus.release_held();
+}
+
 #[laravel::test(app = mac_app)]
 async fn pooled_starts_fill_the_higher_priority_mac_before_spilling(app: Application) {
     let (s, project) = pool(&app).await;

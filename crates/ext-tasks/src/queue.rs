@@ -147,7 +147,9 @@ pub(crate) async fn settled() {
 /// Wakes the Mac FIFO and the Linux FIFO queue if any start is queued: the Gateway just
 /// started, so a wake it lost still runs.
 pub(crate) async fn wake_queued(host: &Arc<dyn Host>) -> HostResult<()> {
-    if store::has_mac_queued_starts().await? {
+    if store::has_mac_queued_starts().await?
+        || store::requested_wakes().await?.iter().any(|&(_, mac)| mac)
+    {
         wake(host).await;
     }
     if store::has_linux_queued_starts().await? {
@@ -178,6 +180,7 @@ async fn drain(host: &Arc<dyn Host>) -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
     }
+    crate::wake::drain_mac(host).await?;
     let mut tried = Vec::new();
     loop {
         let next = tasks::transaction(async {

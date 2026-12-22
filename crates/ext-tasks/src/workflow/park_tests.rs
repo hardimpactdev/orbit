@@ -263,20 +263,58 @@ async fn a_merged_task_does_not_park(_app: Application) {
 }
 
 #[laravel::test(app = app)]
-async fn a_macos_task_vm_never_parks(_app: Application) {
+async fn a_macos_task_vm_parks_and_releases_only_its_slot(_app: Application) {
     let group = task_with_instance().await;
     published(&group).await;
-    tasks_store::sql(
-        "UPDATE task_instances SET host = 'mini', slot_taken_at = ?2 WHERE task_id = ?1",
-    )
-    .unwrap()
-    .bind(group.id)
-    .bind(tasks_store::ts(Utc::now()))
-    .statement()
-    .await
-    .unwrap();
     let fake = fake("awake").await;
-    stays_awake(&fake, group.id).await;
+    mac_vm(&fake, group.id).await;
+    assert!(!tasks_store::drop_slot(group.id).await.unwrap());
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .slot_held
+    );
+    assert!(consider(&fake, group.id).await);
+    assert_eq!(fake.power(), "asleep");
+    let binding = tasks_store::task_instance(group.id).await.unwrap().unwrap();
+    assert_eq!(binding.host.as_deref(), Some("mini"));
+    assert_eq!(binding.instance_id, Some(INSTANCE));
+    assert!(!binding.slot_held);
+}
+
+#[laravel::test(app = app)]
+async fn mac_attention_parks_but_an_uncertain_wake_keeps_the_slot(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    tasks_store::flag(group.id, AttentionReason::ReviewLimit, None, Utc::now())
+        .await
+        .unwrap();
+    let fake = fake("awake").await;
+    mac_vm(&fake, group.id).await;
+    assert!(consider(&fake, group.id).await);
+    assert!(
+        !tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .slot_held
+    );
+    *fake.wake_error.lock().unwrap() = Some("Guest readiness failed".into());
+    wake::retry(group.id).await.unwrap();
+    woken(&fake).await;
+    assert_eq!(
+        attention(&tasks::find(group.id).await.unwrap()),
+        Some(AttentionReason::WakeFailed)
+    );
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .slot_held
+    );
 }
 
 #[laravel::test(app = app)]

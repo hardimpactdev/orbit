@@ -774,14 +774,15 @@ fn safety_wake_end(end: &str) -> Result<SafetyWake> {
     }
 }
 
-/// The tasks whose steps wait for a wake, for the Gateway's start.
-pub(crate) async fn requested_wakes() -> Result<Vec<i64>> {
-    sql("SELECT task_id FROM task_instances WHERE wake_requested_at IS NOT NULL ORDER BY task_id")?
-        .select()
-        .await?
-        .iter()
-        .map(|r| r.try_get(0).map_err(Error::from))
-        .collect()
+/// Waiting wakes in request order. Mac VMs belong to the shared VM drain.
+pub(crate) async fn requested_wakes() -> Result<Vec<(i64, bool)>> {
+    sql("SELECT task_id, host IS NOT NULL FROM task_instances
+         WHERE wake_requested_at IS NOT NULL ORDER BY wake_requested_at, task_id")?
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
 }
 
 /// Records that a requested start waits, keeping the first time it began to wait.
@@ -1152,6 +1153,80 @@ pub(crate) enum Admission {
     Slot(String),
     /// No slot is free, or starts are queued ahead; the start waits at this 1-based place.
     Queued { position: i64 },
+}
+
+/// Claim a parked VM's original host in the transaction recording its wake. A wake
+/// waiting behind a sleep can already own this slot.
+pub(crate) async fn claim_vm_slot(task: i64, instance: i64, node: &NodeFacts) -> Result<bool> {
+    if !node.online || node.platform != "macos" {
+        return Ok(false);
+    }
+    let free = slots_held(&node.name).await? < i64::from(node.max_concurrent_vms);
+    Ok(sql(
+        "UPDATE task_instances SET slot_taken_at = COALESCE(slot_taken_at, ?4)
+            WHERE task_id = ?1 AND instance_id = ?2 AND host = ?3
+              AND (slot_taken_at IS NOT NULL OR ?5)",
+    )?
+    .bind(task)
+    .bind(instance)
+    .bind(&node.name)
+    .bind(ts(Utc::now()))
+    .bind(free)
+    .update()
+    .await?
+        > 0)
+}
+
+/// The node refused to start this VM. Keep its placement and any waiting step.
+pub(crate) async fn release_refused_slot(task: i64, instance: i64) -> Result<()> {
+    sql("UPDATE task_instances SET slot_taken_at = NULL
+         WHERE task_id = ?1 AND instance_id = ?2 AND host IS NOT NULL")?
+    .bind(task)
+    .bind(instance)
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// A stopped VM keeps its placement. Power alone cannot prove the VM stopped:
+/// a failed or interrupted wake can start it before Gateway records it awake.
+/// Test the binding, active claims and last power order in the release itself.
+pub(crate) async fn release_parked_slot(task: i64, instance: i64) -> Result<bool> {
+    Ok(sql(
+        "UPDATE task_instances SET slot_taken_at = NULL
+        WHERE task_id = ?1 AND instance_id = ?2 AND host IS NOT NULL AND slot_taken_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM instances i WHERE i.id = ?2 AND i.node = task_instances.host
+                        AND i.power = 'asleep')
+          AND (wake_operation_id IS NULL OR EXISTS (
+              SELECT 1 FROM operations WHERE id = task_instances.wake_operation_id
+                AND status IN ('succeeded', 'failed', 'cancelled')))
+          AND (SELECT kind = 'instance.sleep' AND status = 'succeeded' AND finished_at IS NOT NULL
+               FROM operations WHERE kind IN ('instance.sleep', 'instance.wake')
+                 AND json_extract(params, '$.instance_id') = ?2
+               ORDER BY rowid DESC LIMIT 1)
+          AND NOT EXISTS (SELECT 1 FROM operations WHERE kind = 'instance.wake'
+               AND status IN ('queued', 'running') AND json_extract(params, '$.instance_id') = ?2)",
+    )?
+    .bind(task)
+    .bind(instance)
+    .update()
+    .await?
+        > 0)
+}
+
+/// Recover a sleep that committed without a live park waiter, including one resumed at boot.
+pub(crate) async fn reconcile_parked_slots(node: Option<&str>) -> Result<()> {
+    let rows = sql("SELECT b.task_id, b.instance_id FROM task_instances b
+          JOIN instances i ON i.id = b.instance_id AND i.node = b.host
+          WHERE b.slot_taken_at IS NOT NULL AND i.power = 'asleep'
+            AND (?1 IS NULL OR b.host = ?1)")?
+    .bind(node)
+    .select()
+    .await?;
+    for row in rows {
+        release_parked_slot(row.try_get(0)?, row.try_get(1)?).await?;
+    }
+    Ok(())
 }
 
 /// Counts the slots held on `host`.

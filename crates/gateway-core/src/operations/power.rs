@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::{JobResult, db_err, load_step, record_step, require_online, send_action, send_step};
 use crate::{
     AppState,
+    api::{ApiError, ApiResult},
     db::{
         instances::{self as idb, Instance, power},
         projects as pdb,
@@ -23,6 +24,18 @@ pub use super::kinds::INSTANCE_WAKE as WAKE;
 
 /// How long a wake waits for the web to answer: Orbit holds a visit 30 s.
 pub const READY_SECONDS: u64 = 30;
+
+/// Only Tasks can reserve the pinned host's slot before starting a restricted Mac VM.
+/// Check even an apparently awake VM on an unconditional wake: the recorded power can lag the node.
+pub async fn guard_external_wake(id: i64) -> ApiResult<()> {
+    if idb::vm_template(id).await?.is_some() && idb::restricted_guest(id).await? {
+        return Err(ApiError::conflict(
+            "instance.lifecycle_conflict",
+            "Use task:wake to reserve a slot on this task VM's Mac before waking it.",
+        ));
+    }
+    Ok(())
+}
 
 async fn load(id: i64) -> Result<Instance, String> {
     idb::get(id)
@@ -400,6 +413,9 @@ pub async fn ensure_awake(
     if i.is_production() || i.power != power::ASLEEP {
         return Ok(false);
     }
+    guard_external_wake(i.id)
+        .await
+        .map_err(|error| super::JobError::coded(error.code, error.message))?;
     require_online(state, &i.node).await?;
     let mut params = json!({
         "instance_id": i.id,

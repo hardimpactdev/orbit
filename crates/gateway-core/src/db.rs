@@ -1280,6 +1280,14 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         Ok(())
     })
     .await?;
+    // Also fires when a freeze-only sleep resumes after restart, with no park waiter left.
+    if op.kind == crate::operations::power::SLEEP
+        && op.status == Status::Succeeded
+        && let Some(instance) = op.input["instance_id"].as_i64()
+        && instances::vm_template(instance).await?.is_some()
+    {
+        crate::extensions::vm_capacity_raised(&op.node).await?;
+    }
     if released_incoming_task_slot {
         crate::extensions::linux_task_capacity_changed().await?;
     }

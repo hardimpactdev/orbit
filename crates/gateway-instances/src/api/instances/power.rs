@@ -6,6 +6,7 @@ use std::time::Duration;
 use axum::{extract::Path, response::Response};
 use laravel::container::Inject;
 use orbit_gateway_operations::instance_wake;
+use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 use serde_json::json;
 
 use super::{active_unbusy, find};
@@ -27,6 +28,9 @@ async fn start(state: &AppState, id: &str, kind: &'static str) -> ApiResult<db::
     let op = crate::api::transaction(async || {
         let i = find(id).await?;
         active_unbusy(&i, "instance.lifecycle_conflict").await?;
+        if kind == power::WAKE {
+            power::guard_external_wake(i.id).await?;
+        }
         if i.is_production() && i.release_live.is_none() {
             return Err(ApiError::conflict(
                 "instance.release_unavailable",
@@ -77,11 +81,13 @@ pub(super) async fn wake_held(
         if crate::operations::instances::busy(i.id, &ops::busy_kinds()).await {
             return Err(busy());
         }
-        record_wake(i.id).await
+        record_wake(i.id, false).await
     })
     .await?;
     match op {
-        Some(op) => run_wake(state, op, false).await,
+        Some(op) => Ok(run_wake(state, op, false)
+            .await?
+            .map_err(|error| error.message)),
         None => Ok(Ok(())),
     }
 }
@@ -107,7 +113,7 @@ pub async fn wake_for_task(state: &AppState, id: i64) -> ApiResult<()> {
             if crate::operations::instances::busy(id, &ops::busy_kinds()).await {
                 return Ok(None);
             }
-            Ok(Some(record_wake(id).await?))
+            Ok(Some(record_wake(id, true).await?))
         })
         .await?;
         if let Some(op) = recorded {
@@ -117,15 +123,15 @@ pub async fn wake_for_task(state: &AppState, id: i64) -> ApiResult<()> {
     let Some(op) = op else {
         return Ok(());
     };
-    run_wake(state, op, true).await?.map_err(wake_failed)
+    run_wake(state, op, true).await?
 }
 
 /// Starts putting awake task Instance `id` to sleep for Tasks (`task/park-and-wake`), freeze only: an `instance.sleep`
-/// Operation that runs the agent's `instance.sleep_frozen`, so the container is frozen or keeps running, never stopped.
+/// Operation that freezes a Linux container without stopping it, or stops a macOS VM.
 /// Answers the running Operation at once; it holds the Instance until it ends, and fails with
 /// `instance.sleep_would_stop` when the memory does not fit in swap and `action.unknown` from a node agent without the
-/// freeze-only sleep. Refuses at once with `409 instance.lifecycle_busy` while another Operation holds the Instance and
-/// `node.unsupported_platform` for a macOS VM. An Instance that is not awake needs no sleep (`None`). A Gateway restart
+/// freeze-only sleep. Refuses at once with `409 instance.lifecycle_busy` while another Operation holds the Instance.
+/// An Instance that is not awake needs no sleep (`None`). A Gateway restart
 /// resumes the Operation ([`crate::operations::resumable`]), so the Instance stays held until the node's answer is
 /// recorded.
 pub async fn sleep_for_task(state: &AppState, id: i64) -> ApiResult<Option<db::Operation>> {
@@ -134,12 +140,6 @@ pub async fn sleep_for_task(state: &AppState, id: i64) -> ApiResult<Option<db::O
             .await?
             .ok_or_else(|| ApiError::not_found("No Instance matches this identifier."))?;
         active_unbusy(&i, "instance.lifecycle_conflict").await?;
-        if idb::vm_template(id).await?.is_some() {
-            return Err(ApiError::conflict(
-                "node.unsupported_platform",
-                "A macOS task VM cannot sleep.",
-            ));
-        }
         if i.is_production() || i.power != idb::power::AWAKE {
             return Ok(None);
         }
@@ -171,12 +171,15 @@ fn wake_failed(message: String) -> ApiError {
 
 /// Records an `instance.wake` of Instance `id` when it sleeps, inside the caller's admission transaction; `None` when
 /// it does not sleep.
-async fn record_wake(id: i64) -> ApiResult<Option<db::Operation>> {
+async fn record_wake(id: i64, for_task: bool) -> ApiResult<Option<db::Operation>> {
     let now = idb::get(id)
         .await?
         .ok_or_else(|| ApiError::not_found("No Instance matches this identifier."))?;
     if now.power != idb::power::ASLEEP {
         return Ok(None);
+    }
+    if !for_task {
+        power::guard_external_wake(id).await?;
     }
     Ok(Some(
         operations::record(&now.node, power::WAKE, json!({"instance_id": now.id})).await?,
@@ -189,7 +192,7 @@ async fn run_wake(
     state: &AppState,
     op: db::Operation,
     conn: bool,
-) -> ApiResult<Result<(), String>> {
+) -> ApiResult<Result<(), ApiError>> {
     let (op_id, instance) = (op.id, op.input["instance_id"].as_i64().unwrap_or_default());
     // The wake's end is a release of the lock map. A task step waits for the wake to end, however long the node takes
     // within its answer timeout; a request waits as long as a visit.
@@ -207,13 +210,20 @@ async fn run_wake(
         match op.status {
             db::Status::Succeeded => return Ok(Ok(())),
             db::Status::Failed | db::Status::Cancelled => {
-                return Ok(Err(op.error.unwrap_or_default()));
+                let message = op.error.unwrap_or_default();
+                return Ok(Err(
+                    if op.error_code.as_deref() == Some(INSTANCE_VM_LIMIT_REACHED) {
+                        ApiError::conflict(INSTANCE_VM_LIMIT_REACHED, message)
+                    } else {
+                        wake_failed(message)
+                    },
+                ));
             }
             db::Status::Queued | db::Status::Running => {
                 if !ended.next().await {
-                    return Ok(Err(format!(
+                    return Ok(Err(wake_failed(format!(
                         "the wake (Operation {op_id}) is still running"
-                    )));
+                    ))));
                 }
             }
         }
