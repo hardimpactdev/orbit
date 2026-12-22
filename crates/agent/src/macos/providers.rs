@@ -1,0 +1,200 @@
+//! Native host maintenance serialized with agent Tool writes. A VM's
+//! Station and DB Tools have separate owners and never enter this path.
+
+mod launchd;
+mod releases;
+
+use std::{
+    fs,
+    net::{Ipv4Addr, SocketAddrV4},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use orbit_agent::{
+    conn_guest::{
+        self,
+        host::{self, HostSystem},
+    },
+    provider_cli::{Pin, Target},
+};
+use orbit_atomic_file::Publish;
+
+use launchd::{Job, Manager};
+
+const BUSY: &str = "conn.host_station_busy";
+const UNAVAILABLE: &str = "conn.host_station_unavailable";
+const PENDING: &str = "conn.provider_refresh_pending";
+const INSTALL: &str = "conn.provider_install_failed";
+type Outcome<T> = Result<T, &'static str>;
+
+// Conn reads the login shell's PATH at startup and on refresh. A login
+// profile can prepend Vite+ even if launchd already has the right PATH.
+const LOGIN: &str = r#"#!/bin/sh
+SHELL=$ORBIT_CONN_SHELL
+export SHELL
+unset ORBIT_CONN_SHELL
+if [ "$#" = 2 ] && [ "$1" = -ilc ]; then
+    exec "$SHELL" -ilc "export PATH=\"${0%/*}/bin:\$PATH\"; $2"
+fi
+exec "$SHELL" "$@"
+"#;
+
+// Fleet updates Macs with tool.update. The new agent starts before the
+// swap has recorded Installed. Use the existing periodic state trigger,
+// independently of scans and network-change events, to reconcile drift
+// after confirmation and retry busy hosts without a full Tool order.
+pub(super) fn on_state_tick(ctx: &std::sync::Arc<super::nats::MacContext>) {
+    if ctx.awaiting_fixed_path || ctx.runtime_version.is_none() {
+        return;
+    }
+    let Ok(guard) = ctx.sync.mutation_lock().try_lock_owned() else {
+        return;
+    };
+    let ctx = std::sync::Arc::clone(ctx);
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let state = Path::new(&ctx.state_dir);
+        if let Err(problem) = converge_current(state, ctx.runtime_version.as_deref(), || {
+            converge(ctx.primary_user.as_deref(), state)
+        }) {
+            tracing::warn!(problem, "host provider convergence pending");
+        }
+    });
+}
+
+fn converge_current(
+    state: &Path,
+    running: Option<&str>,
+    reconcile: impl FnOnce() -> Outcome<()>,
+) -> Outcome<()> {
+    if super::install_record(state).is_some_and(|record| {
+        record.outcome == orbit_proto::InstallOutcome::Installed
+            && Some(record.version.as_str()) == running
+    }) {
+        reconcile()?;
+    }
+    Ok(())
+}
+
+pub(super) fn converge(primary_user: Option<&str>, state: &Path) -> Outcome<()> {
+    if Target::native() != Some(Target::DarwinArm64) {
+        return Err("node.unsupported_platform");
+    }
+    let host = host::LiveHost {
+        user: primary_user.map(str::to_owned),
+    };
+    reconcile(
+        &host,
+        &launchd::Launchd(Path::new("/bin/launchctl")),
+        Path::new("/opt/orbit-runtime"),
+        &state.join("provider-refresh.pending"),
+        Target::DarwinArm64.pins(),
+        releases::download,
+    )
+}
+
+fn reconcile(
+    host: &dyn HostSystem,
+    manager: &dyn Manager,
+    root: &Path,
+    pending: &Path,
+    pins: [Pin; 4],
+    fetch: fn(Pin, &Path) -> Outcome<()>,
+) -> Outcome<()> {
+    let Some(job) = Job::discover(host)? else {
+        return Ok(());
+    };
+    let restart = pending.with_file_name("provider-launchd.restart");
+    let before = job.current(manager, &restart)?;
+    let plan = job.plan(root, &before)?;
+    let login = root.join("conn-login");
+    let install = pins.iter().any(|pin| !releases::ready(root, *pin));
+    let login_changed =
+        fs::read(&login).ok().as_deref() != Some(LOGIN.as_bytes()) || !releases::executable(&login);
+    let retry = pending.try_exists().map_err(|_| PENDING)?;
+    if !install && !login_changed && !retry && !plan.changed() && plan.matches(&before) {
+        return Ok(());
+    }
+    releases::prepare(root)?;
+    // Persist the obligation before the first publish, including a partial
+    // install, an interrupted link pair, or a successful reload with no RPC.
+    orbit_atomic_file::publish_file_if_changed(pending, b"pending\n", 0o600)
+        .map_err(|_| PENDING)?;
+    let mut changed = false;
+    let mut failed = false;
+    for pin in pins {
+        if releases::activate(root, pin, fetch, &mut changed).is_err() {
+            failed = true;
+        }
+    }
+    if failed && !changed && !retry {
+        // Re-attempt the missing installs on the next converge, without
+        // forcing adoption or a refresh for a change that never happened.
+        fs::remove_file(pending).map_err(|_| PENDING)?;
+        return Err(INSTALL);
+    }
+    if login_changed {
+        Publish::new(0o755)
+            .write(&login, LOGIN.as_bytes())
+            .map_err(|_| INSTALL)?;
+    }
+    let station = &job.station;
+    let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, station.port);
+    let serving = || conn_guest::environment(at).is_ok_and(|env| env.id == station.environment_id);
+    let cli = |args: &[&str]| station.cli(args);
+    let current = manager.process(&job)?;
+    if current != before || !serving() || Job::discover(host)?.as_ref() != Some(&job) {
+        return Err(BUSY);
+    }
+    let process = if plan.changed() || !plan.matches(&current) {
+        manager.enabled(&job)?;
+        let idle = conn_guest::with_provider_session(at, &cli, |token| {
+            conn_guest::idle_for_adoption(at, token)
+        });
+        if idle != Ok(true) || manager.process(&job)? != current {
+            return Err(BUSY);
+        }
+        plan.adopt(manager, &job, &current, &restart)?;
+        // bootstrap returns before launchd has necessarily exec'd the new
+        // process or Station has bound its port. Never restart on timeout.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(next) = manager.process(&job)
+                && next.pid != current.pid
+                && plan.matches(&next)
+                && serving()
+            {
+                fs::remove_file(&restart).map_err(|_| PENDING)?;
+                break next;
+            }
+            if Instant::now() >= deadline {
+                return Err(PENDING);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    } else {
+        current
+    };
+    let drivers: Vec<_> = pins
+        .iter()
+        .filter(|pin| releases::ready(root, **pin))
+        .map(|pin| pin.cli.driver())
+        .collect();
+    conn_guest::with_provider_session(at, &cli, |token| {
+        conn_guest::refresh_providers_if_needed(at, token, &drivers, true)
+    })
+    .map_err(|_| PENDING)?;
+    if manager.process(&job)? != process {
+        return Err(PENDING);
+    }
+    fs::remove_file(pending).map_err(|_| PENDING)?;
+    if failed {
+        return Err(INSTALL);
+    }
+    releases::prune(root, &pins);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
