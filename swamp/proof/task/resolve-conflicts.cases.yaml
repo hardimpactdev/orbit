@@ -361,7 +361,7 @@ cases:
       Gateway's isolated tests in crates/gateway/src/api/extensions_tests/tasks_merge/ (webhook.rs and conflict.rs).
     covers:
       - "a signed default-branch push and a racing POST /api/v1/tasks/{task}/resolve-conflicts for the same confirmed conflict start exactly one tasks.resolve_conflicts round with auto_merge off; the loser replays the round's Operation"
-      - "the round sends one follow-up to the original implementer, a fresh reviewer approves the merge and the approved commit is published on the same pull request; no extra task Instance and no queue entry"
+      - "the round sends one follow-up to the original implementer, a fresh reviewer approves the merge and the approved commit publishes to the same pull request before hosted CI passes, even with a CI hold on the previous head. No extra task Instance, draft promotion, queue entry or direct merge"
       - "a repeat for the same task, pull request, head and base returns the saved round with replayed true"
       - "the request refuses 409 tasks.mergeability_unknown while GitHub has not computed mergeability and 409 tasks.no_conflict when it merges cleanly; neither starts work"
       - "the request refuses 409 tasks.publication_moved when the head or the base moved, and the push starts nothing"

@@ -1,4 +1,4 @@
-//! Receipt-gated publication. Every final approval publishes one ready pull request; the task lock holds the approval
+//! Receipt-gated publication. Every final approval publishes to one pull request; the task lock holds the approval
 //! steady across all three Operations, and a commit the pull request already carries is not published again.
 
 use std::{future::Future, sync::Arc, time::Duration};
