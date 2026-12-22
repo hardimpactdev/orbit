@@ -44,12 +44,12 @@ sequenceDiagram
       else every member is capable
         Note over GW: Record staging<br/>Router mode and DNS stay selected
         GW->>M: Stage a deny-all direct policy<br/>cluster.caddy_configure · Router still allowed
-        GW->>M: Probe each name from its owner<br/>port 443 · Fleet Root CA · expect denied
-        GW->>M: Stage the direct-client policy<br/>WireGuard network · member LANs · Router still allowed
+        GW->>M: Probe each name on its owner's WireGuard address<br/>port 443 · Fleet Root CA · expect denied
+        GW->>M: Stage the direct-client policy<br/>WireGuard network · Router still allowed
         GW->>R: Add the policy to the Router's own names<br/>proxies kept
-        GW->>M: Probe each name on every published address<br/>port 443 · Fleet Root CA · expect allowed
+        GW->>M: Probe each name on its owner's WireGuard address<br/>port 443 · Fleet Root CA · expect allowed
         %%> What it does:
-        %%> - every probe opens TLS to `<owner WireGuard>:443` and `<owner LAN>:443`, sends the name as SNI, trusts only the Fleet Root CA, and checks the HTTP access decision with a spoofed `X-Forwarded-For`
+        %%> - every probe opens TLS to `<owner WireGuard>:443`, sends the name as SNI, trusts only the Fleet Root CA, and checks the HTTP access decision with a spoofed `X-Forwarded-For`
         %%> - a wildcard Route probes a representative name under its one owner
         alt a probe fails
           M--xGW: route.probe_failed
@@ -58,7 +58,7 @@ sequenceDiagram
           %%> - restores member access to the Router alone and keeps the Router selection and DNS answers
         else every name is proved
           Note over GW: Record direct<br/>router_status: withdrawing · retiring: Router
-          GW->>V: Publish proved per-name answers<br/>name → owner WireGuard · LAN
+          GW->>V: Publish proved per-name answers<br/>name → owner WireGuard (10.44.x.x)
           alt the hub refuses or times out
             V--xGW: vpn.apply_failed
             Note over GW: Restore stored DNS and Router access<br/>Router mode kept · failed
@@ -82,13 +82,13 @@ sequenceDiagram
       Note over GW: Record staging<br/>direct mode and DNS stay selected
       GW->>M: Allow the Router beside direct clients<br/>cluster.caddy_configure · member_sources
       GW->>R: Load Cluster sites<br/>cluster.caddy_configure on admin.sock
-      GW->>R: cluster.router_probe<br/>listeners on 443 · member upstreams
+      GW->>R: cluster.router_probe<br/>WireGuard listener on 443 · member upstreams
       alt a probe fails
         R--xGW: route.probe_failed
         Note over GW: Restore direct-only access<br/>direct mode and DNS kept · failed
       else every probe passes
         Note over GW: Record Router<br/>router_status: activating
-        GW->>V: Publish the Router's answers<br/>Cluster names → Router WireGuard · LAN
+        GW->>V: Publish the Router's answers<br/>Cluster names → Router WireGuard (10.44.x.x)
         alt the hub refuses or times out
           V--xGW: vpn.apply_failed
           Note over GW: Restore stored DNS and direct access<br/>direct mode kept · failed

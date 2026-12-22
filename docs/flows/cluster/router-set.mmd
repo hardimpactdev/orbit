@@ -43,11 +43,11 @@ sequenceDiagram
       GW->>M: Renew member leaves and allow both Routers<br/>cluster.caddy_configure · member_sources
       GW->>R: Load Cluster sites<br/>cluster.caddy_configure on admin.sock
       %%> What it does:
-      %%> - proxies each member's private Route to `<member LAN or WireGuard>:<member caddy_https_port>`; member upstream port overrides stay as they are
+      %%> - proxies each member's private Route to `<member LAN or WireGuard>:<member caddy_https_port>`; uses LAN when both nodes have a LAN address and WireGuard otherwise
       %%> - the candidate serves Cluster names on its client-facing HTTPS port 443; a candidate whose Caddy listens only on an overridden port (for example 8444) or only on loopback is not ready
       GW->>R: cluster.router_probe<br/>SNI · Fleet Root CA trust
       %%> What it does:
-      %%> - for every Cluster name, the candidate opens TLS to its own client-facing addresses, `<WireGuard>:443` and `<LAN>:443` when it has a LAN address, sends the name as SNI, and trusts only the Fleet Root CA
+      %%> - for every Cluster name, the candidate opens TLS to `<WireGuard>:443` on its own WireGuard interface, sends the name as SNI, and trusts only the Fleet Root CA
       %%> - for every member upstream, the candidate opens TLS to `<member>:<member port>` from its recorded LAN or WireGuard source
       %%> - each probe retries within the action's bounded deadline while Caddy obtains a new name's certificate
       alt a probe fails
@@ -60,7 +60,7 @@ sequenceDiagram
         %%> - fix the candidate's port 443 listener, address or certificate, then run `cluster:router:set` again
       else every probe passes
         R-->>GW: probed
-        GW->>V: Publish private DNS answers<br/>Cluster names → candidate WireGuard · LAN
+        GW->>V: Publish private DNS answers<br/>Cluster names → candidate WireGuard (10.44.x.x)
         alt the hub refuses or times out
           V--xGW: vpn.apply_failed
           Note over GW: Restore members and candidate<br/>prior Router and DNS kept · failed
