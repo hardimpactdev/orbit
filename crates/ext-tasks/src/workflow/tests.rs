@@ -1381,6 +1381,56 @@ async fn accept_thread(agent: i64, thread: &str) {
     .unwrap();
 }
 
+#[laravel::test(app = wake_tests::app)]
+async fn task_family_existing_thread_replay_can_correct_a_refused_effort(_app: Application) {
+    let task = wake_tests::interactive_idle().await.id;
+    let Step::InteractiveIdle { agent_id, .. } = store::workflow(task).await.unwrap().unwrap().step
+    else {
+        panic!("expected an idle interactive thread");
+    };
+    accept_thread(agent_id, "existing").await;
+    let fake = wake_tests::fake("awake").await;
+    let host = fake.host();
+    let request = Uuid::new_v4();
+    for (code, state) in [
+        ("conn.unavailable", "pending"),
+        (rpc::TASK_EFFORT_REFUSED, "refused"),
+    ] {
+        *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(422, code, "Send failed."));
+        let error = interactive_turn(&host, task, wake_tests::edit(request))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code);
+        assert_eq!(
+            crate::roles::turns(agent_id).await.unwrap()[0]["state"],
+            state
+        );
+    }
+
+    set_role(task, Role::Implementer, json!({
+        "provider_instance_id":"claudeAgent", "model":"claude-opus-5-5", "effort":"low", "expected_revision":0
+    })).await;
+    *fake.turn_refusal.lock().unwrap() = None;
+    interactive_turn(&host, task, wake_tests::edit(request))
+        .await
+        .unwrap();
+    assert_eq!(*fake.request_ids.lock().unwrap(), [request; 3]);
+    let existing = TaskTurnTarget::Existing {
+        thread_id: "existing".into(),
+    };
+    assert_eq!(
+        *fake.targets.lock().unwrap(),
+        [
+            existing.clone(),
+            existing,
+            TaskTurnTarget::Configure {
+                thread_id: "existing".into(),
+                model: turn_model("claudeAgent", "claude-opus-5-5", Some("low")),
+            }
+        ]
+    );
+}
+
 /// Without a task override or Project default, a role runs the former fixed profile: the base behavior.
 #[laravel::test(app = app)]
 async fn a_role_without_a_choice_runs_the_builtin_default(_app: Application) {

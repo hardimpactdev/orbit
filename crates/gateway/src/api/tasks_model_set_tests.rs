@@ -1137,6 +1137,68 @@ async fn a_station_refusal_stays_visible_with_no_fallback_and_a_new_choice_is_us
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_family_refused_launch_replay_can_be_corrected_on_the_same_request() {
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let task = todo(&s, project, "Retry launch").await;
+        set(
+            &s,
+            &task,
+            "implementer",
+            body("codex-work", "gpt-x", Some("high"), 0),
+        )
+        .await;
+        conn.refuse.lock().unwrap().extend([
+            ("conn.unavailable", "Conn is unreachable."),
+            (rpc::TASK_MODEL_REFUSED, MODEL_TEXT),
+        ]);
+        started(&app, &s, project, &task).await;
+        let first = conn.received().pop().unwrap();
+        let request = first["request_id"].as_str().unwrap();
+        assert_eq!(first["target"]["type"], "new");
+        assert_eq!(
+            row(request).await.as_deref(),
+            Some("codex-work/gpt-x/high/pending")
+        );
+
+        // The launch never reached Conn. Its replay now positively refuses the frozen model.
+        let (status, reply) = begin(&app, &s, &task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(conn.received(), [first.clone(), first.clone()]);
+        assert!(conn.deliveries().is_empty());
+        assert_eq!(
+            row(request).await.as_deref(),
+            Some("codex-work/gpt-x/high/refused")
+        );
+
+        set(
+            &s,
+            &task,
+            "implementer",
+            body("codex-work", "gpt-5.5", Some("low"), 1),
+        )
+        .await;
+        crate::extensions::settle_background().await;
+        let (status, reply) = begin(&app, &s, &task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(conn.request_ids(), HashSet::from([request.to_owned()]));
+        assert_eq!(conn.deliveries().len(), 1);
+        assert_eq!(
+            conn.last()["target"]["model"],
+            sel("codex-work", "gpt-5.5", Some("low"))
+        );
+        assert_eq!(
+            row(request).await.as_deref(),
+            Some("codex-work/gpt-5.5/low/accepted")
+        );
+        assert_eq!(rows().await, 1);
+    })
+    .await;
+}
+
 /// Refusals change nothing: unauthorized, unknown task, subtask, ended task, unknown role, unknown or malformed fields,
 /// a missing or malformed `expected_revision`, and the switch. A task refused every time still starts with the default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

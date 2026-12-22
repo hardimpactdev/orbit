@@ -1855,20 +1855,29 @@ fn dispatch_inner<'a>(
             let frozen =
                 crate::roles::freeze(host, task, project, &agent, work.title.clone(), request_id)
                     .await;
-            let replay = frozen.as_ref().is_ok_and(|turn| turn.replay);
-            let accepted = match frozen {
+            let (accepted, refusal_conclusive) = match frozen {
                 Ok(turn) => {
                     // The handoff, guard and relay all belong to this frozen request.
                     let text = format!("{text}\n\n{}", receipt::handoff(request_id));
                     match crate::lifecycle::allow_dispatch(host, task, &turn.selection.model).await
                     {
-                        Ok(()) => relay::turn(host, task, request_id, turn.target, text).await,
-                        Err(refusal) => Err(refusal),
+                        Ok(()) => {
+                            // Launch and send deduplicate by request ID before refusing a
+                            // selection. Configure can refuse before send checks that ID.
+                            let configuring =
+                                matches!(turn.target, rpc::TaskTurnTarget::Configure { .. });
+                            let result =
+                                relay::turn(host, task, request_id, turn.target, text).await;
+                            (result, !turn.replay || !configuring)
+                        }
+                        // A replay stopped at the guard cannot establish the first send's outcome.
+                        Err(refusal) => (Err(refusal), !turn.replay),
                     }
                 }
-                Err(error) if error.code == "validation_failed" => {
-                    Err(Refusal::new(422, rpc::TASK_MODEL_REFUSED, error.message))
-                }
+                Err(error) if error.code == "validation_failed" => (
+                    Err(Refusal::new(422, rpc::TASK_MODEL_REFUSED, error.message)),
+                    false,
+                ),
                 Err(error) => return Err(error),
             };
             match accepted {
@@ -1898,10 +1907,7 @@ fn dispatch_inner<'a>(
                         .unwrap_or(generic);
                     tasks::transaction(async {
                         tracing::warn!(task, code = error.code, "Could not start task agent turn");
-                        // Only a refusal on the first attempt proves the request was never
-                        // admitted. A replay can fail at the guard or Configure before Conn
-                        // checks the original request ID, leaving the first send unresolved.
-                        if refused.is_some() && !replay {
+                        if refused.is_some() && refusal_conclusive {
                             crate::roles::settle(
                                 agent_id,
                                 request_id,
