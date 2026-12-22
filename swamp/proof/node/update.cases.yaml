@@ -162,7 +162,7 @@ cases:
     timeout: 1200
     summary: >-
       A Route owner of an active Router Cluster sets and clears its lan_ip (its clone host address) without deactivating the Cluster.
-      Each change converges the Router before the reply, and the private marker stays reachable through the Router.
+      Each change converges the Router before the reply without publishing DNS. The private marker stays reachable through the Router.
       A replacement lan_ip the Router cannot reach yet (a second address on app-prod that refuses the Router) is
       refused with route.probe_failed and saves nothing, and the marker keeps answering through the Router; once the
       address admits the Router, the same request converges on it.
@@ -255,6 +255,7 @@ cases:
             json:
               - {path: data.lan_ip, equals: '${prod_host}'}
               - {path: meta.cluster_refresh.router, equals: app-dev}
+              - {path: meta.cluster_refresh.dns, is_null: true}
       # A second address on app-prod that refuses the Router, as a member firewall that admits the Router only on the
       # first address does. The Router routes to it through app-prod's first address.
       - node_sh:
@@ -310,6 +311,7 @@ cases:
             json:
               - {path: data.lan_ip, equals: '192.168.254.41'}
               - {path: meta.cluster_refresh.router, equals: app-dev}
+              - {path: meta.cluster_refresh.dns, is_null: true}
               - {path: meta.cluster_refresh.removed_sources.0, equals: '${prod_host}'}
       - node_sh:
           on: app-prod
@@ -327,6 +329,7 @@ cases:
             json:
               - {path: data.lan_ip, is_null: true}
               - {path: meta.cluster_refresh.router, equals: app-dev}
+              - {path: meta.cluster_refresh.dns, is_null: true}
     expect:
       - api:
           method: GET

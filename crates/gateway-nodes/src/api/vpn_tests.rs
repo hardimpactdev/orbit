@@ -241,8 +241,6 @@ async fn cluster_dns_switch_waits_for_the_hub_and_withdraw_restores_the_zone(app
         tld: Some("test".into()),
         names: vec!["shop.example.com".into()],
         router_address: "10.44.0.6".parse().unwrap(),
-        router_lan: Some("192.168.1.1".parse().unwrap()),
-        lan_members: vec!["beast".into()],
     };
     vpn::cluster_dns_switch(&s, &answer).await.unwrap();
     let sent = agent.runs();
@@ -920,8 +918,6 @@ async fn cluster_dns_reaches_the_dns_holder_while_the_hub_takes_no_orders(app: A
         tld: Some("test".into()),
         names: vec!["shop.example.com".into()],
         router_address: "10.44.0.6".parse().unwrap(),
-        router_lan: Some("192.168.1.1".parse().unwrap()),
-        lan_members: vec!["beast".into()],
     };
     let before = agent.runs().len();
     let switched = vpn::cluster_dns_switch(&s, &answer).await;

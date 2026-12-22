@@ -862,7 +862,7 @@ async fn update_node(
             && router_refresh
         {
             // A WireGuard address is never an obsolete source: the Router admits the whole WireGuard network. A
-            // WireGuard-only change keeps the obsolete LAN sources and DNS work of an unfinished refresh.
+            // WireGuard-only change keeps the obsolete LAN sources and applied upstream of an unfinished refresh.
             let (previous, next) = match lan_ip {
                 Some(next) => (fresh.lan_ip.clone(), next.map(|ip| ip.to_string())),
                 None => (None, None),
