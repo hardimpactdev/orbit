@@ -327,16 +327,27 @@ impl Host<'_> {
             orbit_atomic_file::publish_file_if_changed(&self.pending, b"pending\n", 0o600)
                 .map_err(|_| PENDING)
         };
-        let service = discover(self.host);
-        if (service.is_err() && changed) || (requested && !matches!(service, Ok(Some(_)))) {
-            mark_pending()?;
-        }
-        let Some(service) = service? else {
-            return if requested || self.pending.exists() {
-                Err("conn.host_station_missing")
-            } else {
-                Ok(())
-            };
+        let service = match discover(self.host) {
+            Ok(Some(service)) => service,
+            Ok(None) => {
+                // The service was removed. Report a missed request once, but
+                // leave no work for the next observation of this host.
+                let pending = self.pending.try_exists().map_err(|_| PENDING)?;
+                if pending {
+                    fs::remove_file(&self.pending).map_err(|_| PENDING)?;
+                }
+                if requested || pending {
+                    return Err("conn.host_station_missing");
+                }
+                return Ok(());
+            }
+            Err(problem) => {
+                // An unreadable or ambiguous descriptor is not proof of removal.
+                if requested || changed {
+                    mark_pending()?;
+                }
+                return Err(problem);
+            }
         };
         let install = !self.installed();
         if !install && !changed && !self.pending.exists() && !self.drift(&service)? {

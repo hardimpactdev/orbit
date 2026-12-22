@@ -507,6 +507,35 @@ fn provider_cli_host_unrelated_node_has_no_work() {
 }
 
 #[test]
+fn provider_cli_host_removal_retires_pending_work_without_claiming_refresh() {
+    let f = Fixture::new(true);
+    let host = f.host();
+    assert_eq!(
+        f.converge(&[], &["env", "active", "logout"]).0["provider_cli_problem"],
+        BUSY
+    );
+    assert!(host.pending.is_file());
+    f.units.borrow_mut().clear();
+    assert_eq!(
+        f.converge(&[], &[]).0["provider_cli_problem"],
+        "conn.host_station_missing"
+    );
+    assert!(!host.pending.exists());
+    assert!(!host.needs_work());
+    assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
+    assert_eq!(f.restarts.get(), 0);
+    assert_eq!(f.reloads.get(), 1);
+    assert!(host.installed());
+
+    // A previously planned order arriving after removal cannot recreate the marker.
+    assert_eq!(
+        host.reconcile(&mut roles::Run::default(), true, false, false),
+        Err("conn.host_station_missing")
+    );
+    assert!(!host.needs_work());
+}
+
+#[test]
 fn provider_cli_host_repairs_service_path_and_retries_auth_or_stale_probes() {
     let f = Fixture::new(false);
     let host = f.host();
@@ -558,12 +587,16 @@ fn provider_cli_host_repairs_service_path_and_retries_auth_or_stale_probes() {
         "conn.host_station_ambiguous"
     );
     let unit = f.units.borrow_mut().pop().unwrap();
-    f.units.borrow_mut().clear();
+    // The descriptor is still present but no longer resolves. Keep the
+    // outstanding refresh until we can verify its service again.
+    f.units.borrow_mut()[0].program[0] = f.dir.path().join("missing").display().to_string();
     assert_eq!(
         f.converge(&[], &[]).0["provider_cli_problem"],
         "conn.host_station_missing"
     );
-    f.units.borrow_mut().push(unit);
+    assert!(host.pending.is_file());
+    assert!(host.needs_work());
+    f.units.borrow_mut()[0] = unit;
     assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
     assert!(!host.needs_work());
 }

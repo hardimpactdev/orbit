@@ -683,7 +683,6 @@ async fn apply(
     }
     let mut rebind = rebind;
     out["status"] = json!("converged");
-    let mut role_outcomes = None;
     if work.has_node_work() {
         let mut params = role_params(
             target,
@@ -714,15 +713,7 @@ async fn apply(
         {
             state.node_states.record_receipt(fresh, Utc::now());
         }
-        let failed = record_roles(target, &[], Some(&res["roles"]), ws_activation).await?;
-        out["roles"] = res["roles"].clone();
-        if let Some((role, error)) = failed {
-            return Err(error.map_message(|text| format!("role {role}: {text}")));
-        }
-        if let Some(problem) = res["provider_cli_problem"].as_str() {
-            return Err(format!("Conn provider maintenance pending: {problem}").into());
-        }
-        role_outcomes = Some(res["roles"].clone());
+        record_node_outcome(target, &res, &mut out, ws_activation).await?;
         // The roles may have made or removed the bridge: compare with the state the agent answered.
         rebind = Rebind::of(state, target).await?;
     }
@@ -734,7 +725,7 @@ async fn apply(
         )
         .await
         .map_err(|e| format!("websocket listener: {e}"))?;
-        record_websocket_active(target, &work.unchanged, role_outcomes.as_ref()).await?;
+        record_websocket_active(target, &work.unchanged, out.get("roles")).await?;
     }
     if !rebind.servers.is_empty() {
         let mut rebound = Vec::new();
@@ -754,6 +745,25 @@ async fn apply(
     out["vpn"] = crate::vpn::converge_node(state, &target.node, vpn_mode).await?;
     out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
     Ok(out)
+}
+
+/// Provider maintenance retries from the agent's next observation. Report it
+/// alongside the roles without holding the remaining work or the fleet rollout.
+async fn record_node_outcome(
+    target: &Target,
+    receipt: &Value,
+    out: &mut Value,
+    ws_activation: WebsocketActivation,
+) -> Result<(), JobError> {
+    let roles = &receipt["roles"];
+    if let Some((role, error)) = record_roles(target, &[], Some(roles), ws_activation).await? {
+        return Err(error.map_message(|text| format!("role {role}: {text}")));
+    }
+    out["roles"] = roles.clone();
+    if let Some(problem) = receipt["provider_cli_problem"].as_str() {
+        out["problems"] = json!([problem]);
+    }
+    Ok(())
 }
 
 /// Projects matching observations onto owned Tool records, including after a Gateway restart.
@@ -1192,8 +1202,8 @@ async fn record_roles(
 #[cfg(test)]
 mod tests {
     use super::{
-        HELD, JobError, JobResult, Plan, Prepared, Target, apply_ready, db, failed_outcome,
-        needs_runtime_converge,
+        HELD, JobError, JobResult, Plan, Prepared, Target, WebsocketActivation, apply_ready, db,
+        failed_outcome, needs_runtime_converge, record_node_outcome,
     };
     use orbit_gateway_core::converge::PlannedTool;
     use orbit_proto::state::NodeState;
@@ -1285,6 +1295,67 @@ mod tests {
             observed_at: None,
             agent_already_current: false,
         }
+    }
+
+    #[tokio::test]
+    async fn provider_cli_host_problems_allow_agent_rollout_and_serving_host() {
+        let problems = [
+            "conn.host_station_busy",
+            "conn.host_station_ambiguous",
+            "conn.host_station_missing",
+            "conn.host_station_unavailable",
+            "conn.provider_refresh_pending",
+            "conn.provider_install_failed",
+        ];
+        let targets = problems.map(|code| Target {
+            node: code.into(),
+            roles: vec![],
+            tools: true,
+        });
+        let ready = (0..targets.len())
+            .map(|i| (i, prepared(&[], true)))
+            .collect();
+        let results = apply_ready(&targets, problems.last().copied(), None, ready, |(i, _)| {
+            let target = &targets[i];
+            async move {
+                let receipt = json!({"roles":{}, "provider_cli_problem":problems[i]});
+                let mut out = json!({});
+                let result =
+                    record_node_outcome(target, &receipt, &mut out, WebsocketActivation::Immediate)
+                        .await
+                        .map(|()| out);
+                (i, result)
+            }
+        })
+        .await
+        .collect::<HashMap<_, _>>();
+        for (i, problem) in problems.iter().enumerate() {
+            let result = results[&i].as_ref().unwrap();
+            assert_eq!(result["problems"], json!([problem]));
+            assert_eq!(result["roles"], json!({}));
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_cli_host_problem_does_not_mask_role_failure() {
+        let target = Target {
+            node: "fixture".into(),
+            roles: vec![("app-dev".into(), "active".into())],
+            tools: true,
+        };
+        let receipt = json!({
+            "roles": {"app-dev":{"status":"failed","error":"install failed"}},
+            "provider_cli_problem":"conn.host_station_busy"
+        });
+        let error = record_node_outcome(
+            &target,
+            &receipt,
+            &mut json!({}),
+            WebsocketActivation::Immediate,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message(), "role app-dev: install failed");
     }
 
     /// Applies `ready` and returns each node's result with the order the nodes started and finished in.
