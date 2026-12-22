@@ -5,7 +5,6 @@ sequenceDiagram
   %% deviation: a task that enters `todo` (`task:create`, `task:update` from `backlog`, or a Factory maintenance round) queues its own start in the same transaction and resumes it once the transaction commits, and the Gateway's start queues any `todo` task left unqueued, oldest `ready_at` first; `task:start` stays for retries, `evidence` and the optional `allowed_models` / `max_requests`
   %% deviation: a publication retry runs inside the `tasks.provision` Operation and fails with the failed publication step's own error, not `tasks.publish_failed`
   %% not built yet: the three cases of the retry below (merged meanwhile, branch already has the commit, branch moved); they follow the publication-only retry of `task:resolve-conflicts` on task #119's branch, and both use one check of the live branch and pull request
-  %% not built yet: stage 3 builds the macOS runner code; `docs/flows/instance/create.mmd` (typed `vm_template`, the retryable `instance.vm_limit_reached`), `docs/flows/instance/destroy.mmd` (VMPal delete) and `docs/flows/node/update.mmd` (`max_concurrent_vms` validation and the wake signal) now define the core and agent contracts it implements
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -36,7 +35,7 @@ sequenceDiagram
   %%> - a `running` task flagged `check_failed` whose last failure was the unchanged candidate refusal resumes with one new implementer turn carrying the refusal and the last findings, not a second check of the same commit
   %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`)
   %%> - a `todo` task's current brief version carries an approval as its latest verdict (`409 tasks.brief_review_required`, `details.version`; see `task/brief-review`); a `running`, `reviewing` or `waiting_for_review` task's recovery needs none. A queued start (a task entering `todo`, the Gateway's start, a VM or Linux queue slot, an automatic retry) runs the same check in its attempt's first transaction, and the Gateway's start leaves a `todo` task whose version is not approved unqueued
-  %%> - a task whose Project or own configuration names a macOS runner node: the node exists (`422 validation.failed`) and is a macOS node (`422 validation.failed`, `details.node`); the runner holds a `vm_template` (`422 validation.failed`) and the Project holds a `default_branch` (`422 validation.failed`, `project`), the base the VM's checkout branches from; checked last, the node is online (`503 node.unavailable`)
+  %%> - a macOS runner requires a `vm_template` and the Project's `default_branch` for the checkout. The optional `runner.node` hint must name a Mac when set (`422 validation.failed`). If no Mac qualifies, an offline hint outside the pool returns `503 node.unavailable`. A pooled start can wait for a matching Mac to come online
   %%> - an interactive task (`mode: interactive`) with a macOS runner (its own or its Project's) always starts on it and never falls back to a Linux Instance; without one, it starts on Linux only when its Project is web-serving (any type but `laravel-package` and `node-package`), else `422 tasks.macos_runner_required`
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
@@ -107,50 +106,49 @@ sequenceDiagram
       %%> - blockers, before admission and under the task lock on every start path (`task:start`, entering `todo`, a resumed, queued or retried start, Gateway start): a `todo` task whose `blocked_by` names a task that is not `completed` does not ask for a slot or a copy; its start stays requested on its reservation with `waiting_code: tasks.blocked` and no host, slot or `queued_at`, the Operation succeeds with `result.waiting`, and nothing records `start_failed`. A blocker that ended `cancelled` or `failed`, or is gone with its Project, also flags `needs_attention` `blocker_ended`. The requested-start resume, the Gateway's unqueued `todo` queue and both FIFO queues never select a blocked start. A same-Project blocker without a recorded merge commit refuses `409 tasks.blocker_unverified` (a resumed start is flagged `start_failed`). The blocker's end (`task/complete`, `task/publish-and-merge`) starts the task once its final status committed
       %%> - a `running` or `reviewing` task whose task instance sleeps (it parked, an operator put it to sleep, or a wake for the step failed) gets a wake request instead of a resent turn: the start answers at once, and the wake's end starts the check or resends the turn; a wake that fails flags `needs_attention` `wake_failed` (see `task/park-and-wake`)
       alt macOS runner
-        G->>D: Admit against the host's VM slots<br/>max_concurrent_vms · held slots · FIFO queue
+        G->>D: Find a free Mac for the runner's vm_template<br/>shared Mac FIFO · fill higher task_priority first
         %%> What it does:
-        %%> - the Project's task runner is a macOS node (`runner_node`); the copy is a VMPal copy-on-write clone of the Project's `vm_template` on that node, not a seed clone of the Project's default, so `instance.default_seed_in_flight` never applies
-        %%> - the cap is the Gateway's per-host `max_concurrent_vms` setting, default `2` (the Apple Virtualization.framework limit on concurrent VMs); a slot is held by each task Instance from admission until its VM is gone (see `task/slot-release`)
-        %%> - one transaction counts the slots held on the host and the tasks already queued for it, so two starts cannot take the last slot together; a start is admitted only when a slot is free and nothing is queued ahead of it
-        alt no free slot, or tasks queued ahead
+        %%> - use the task's runner or the Project's runner. A pooled Mac must be online with `task_instances: true` and report the exact `vm_template` name in `vm_templates`
+        %%> - `runner.node` is an optional hint. The named online Mac can also qualify without opting in or with an empty template list. A nonempty list must include the exact name. Other matching Macs remain eligible
+        %%> - older starts have first claim on Macs they can use. Among the remaining Macs below `max_concurrent_vms` (default `2`), fill the highest `task_priority` first (default `0`). Break ties by more held slots, then higher VM limit, then ascending node name
+        %%> - the Gateway selects the Mac and claims its slot in one transaction. A running VM keeps its slot until it parks or is destroyed (see `task/slot-release`)
+        alt no matching slot available to this start
           G->>D: Queue the start in FIFO order<br/>waiting code · message · since · start policy · queued_at
           %%> What it does:
           %%> - stores the wait with code `instance.vm_limit_reached`, the requested `allowed_models`/`max_requests` and `queued_at` on the reservation; `task:show` and `task:list` show `start_waiting` with the queue position, and a `task.updated` live event goes out
           %%> - the task stays `todo`; `task:update` refuses `409 tasks.provisioning` while the reservation exists
           G-->>C: Operation succeeded<br/>result.waiting · code · message
           %%> Result:
-          %%> - `tasks.provision` ends and the task lock goes; the queued start holds no slot and no VM
-          %%> - nothing polls: the next slot release or a higher `max_concurrent_vms` wakes the queue, oldest first (see `task/slot-release`); `task:cancel` removes the entry
+          %%> - `tasks.provision` ends and the task lock goes; the queued start holds no host, slot or VM
+          %%> - a Mac reconnect, a change to `vm_templates`, `task_instances` or `task_priority`, a higher `max_concurrent_vms`, a park or a destroy wakes the shared queue. The oldest compatible start runs first (see `task/slot-release`). `task:cancel` removes the entry
         else slot free
-          G->>D: Take a slot<br/>host · task Instance · taken_at · queued_at
+          G->>D: Claim the selected Mac's slot<br/>host · task Instance · slot_taken_at · queued_at
           %%> What it does:
           %%> - records `queued_at` as the admission time, so a start that is requeued later by `instance.vm_limit_reached` still sorts ahead of every start that queued after it
           G->>I: Create the copy<br/>instance.create · typed vm_template · reserved name
           %%> What it does:
-          %%> - sends core's `instance.create` for the reserved `task-{id}-{uuid}` name on the runner node with the typed `vm_template` (`{ name }`, the Project's VMPal template), never a free-form command or path
-          %%> - core refuses before an Operation exists: an unknown node `422`, a node that is not macOS or is offline `409 instance.host_unavailable` (a macOS node needs no `app-dev` role, as in `instance/create`), no free Conn port `409 conn.port_unavailable`, a missing or invalid `vm_template` `422 validation.failed`
-          %%> - the Gateway's own pre-check above answers `422 validation.failed` for a non-macOS runner node, while core's refusal is `409 instance.host_unavailable`: the first guards the task's configuration, the second the node's eligibility to host the Instance
-          alt core refuses at once
-            I--xG: 409 · 422
-            G->>D: Give the slot back, clear the request and any wait
+          %%> - the selected Mac clones the named VMPal template for the reserved `task-{id}-{uuid}` name. The request carries a typed `vm_template` (`{ name }`). The Project's default seed is not involved
+          loop local capacity refusal and another matching Mac has room
+            I--xG: conn.port_unavailable · instance.vm_limit_reached<br/>no VM created
+            G->>D: Move the slot to an untried Mac<br/>same start · same queued_at
+            G->>I: Retry instance.create there<br/>try each Mac at most once per attempt
+          end
+          alt local capacity refusals exhaust the matching Macs
+            G->>D: Release the claim and requeue without a host<br/>original queued_at · no needs_attention
+            G-->>C: Operation succeeded<br/>result.waiting · instance.vm_limit_reached
             %%> What it does:
-            %%> - no Operation and no VM exist, so the slot returns at once and a start queued on this host can use it
-            G-)G: Wake the host's queue<br/>typed signal · see task/slot-release
+            %%> - other compatible starts can proceed. A capacity change during this attempt triggers another pass once the wait is recorded
+          else core refuses for another reason
+            I--xG: 409 · 422
+            G->>D: Give the unused slot back and clear the request
+            G-)G: Wake the shared Mac FIFO<br/>see task/slot-release
             G--xC: Operation failed<br/>refusal code and message
             %%> Errors:
-            %%> - core refusals fail `tasks.provision` at once and are not retried: `409 instance.host_unavailable` (a node that is not macOS or is offline), `409 conn.port_unavailable` (no free Conn port) and `422 validation.failed` (unknown node, missing or invalid `vm_template`)
+            %%> - core refuses an offline or non-macOS host (`409 instance.host_unavailable`), an unknown node or an invalid template (`422 validation.failed`)
           else core admits the copy
             I-->>G: Instance ID · instance.create Operation
             I->>H: Clone the template<br/>VMPal copy-on-write clone · boot · Conn Server
-            alt host is at its own VM limit
-              H--xI: instance.vm_limit_reached<br/>retryable · no VM created
-              I--xG: Operation failed<br/>instance.vm_limit_reached
-              G->>D: Give the slot back and requeue<br/>original queued_at · wait recorded
-              %%> What it does:
-              %%> - the host counted VMs the Gateway does not (see accepted limits in `task/slot-release`); nothing was created, so there is nothing to destroy
-              %%> - the start keeps its original `queued_at`, so it returns to its own FIFO position, and is not flagged `needs_attention`; no retry timer runs, the next release or cap increase wakes it
-              G-->>C: Operation succeeded<br/>result.waiting · instance.vm_limit_reached
-            else clone fails
+            alt clone fails
               H--xI: Clone, boot or guest setup failed
               I->>H: Rollback instance.destroy<br/>stop · delete the clone · checkpointed
               %%> What it does:
@@ -159,7 +157,7 @@ sequenceDiagram
                 H-->>I: VM and clone removed
                 I--xG: Operation failed
                 G->>D: Give the slot back, clear the request and any wait<br/>reservation kept for a retried start or cancel
-                G-)G: Wake the host's queue<br/>typed signal · see task/slot-release
+                G-)G: Wake the shared Mac FIFO<br/>typed signal · see task/slot-release
                 G--xC: Operation failed<br/>tasks.instance_operation_failed
               else node offline or rollback destroy fails
                 H--xI: VM may still run
@@ -250,7 +248,7 @@ sequenceDiagram
             G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy
             %%> What it does:
             %%> - a refusal of `instance.default_seed_in_flight` or `instance.task_capacity_reached` records the wait again; any other refusal or failure clears the request and flags `needs_attention` with reason `start_failed`
-            %%> - automatic retry: a failure a wait may fix (the macOS runner node is offline, or a `5xx` refusal) keeps `start_failed` and records a `start` row in `task_retries` naming the runner node, retried up to 5 times at 1, 3, 10, 15 and 15 minutes; the node's agent coming back runs it at once; a `4xx` configuration or validation refusal records none and waits for `task:start`, which clears every retry of the task
+            %%> - automatic retry: a failure a wait may fix (an offline Mac hint outside the pool returns `503 node.unavailable`, or a `5xx` refusal) keeps `start_failed` and records a `start` row in `task_retries` naming the runner node, retried up to 5 times at 1, 3, 10, 15 and 15 minutes; the node's agent coming back runs it at once; a `4xx` configuration or validation refusal records none and waits for `task:start`, which clears every retry of the task
             %%> - the resumed `tasks.provision` records the same result as a requested start: `waiting` when it parks again, `task_id` and `instance_id` once the copy is ready
             %%> - when the copy is ready but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed`, not `start_failed`; a model or effort refusal from the Conn Server shows its code and text there as in a requested start
           end
