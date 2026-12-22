@@ -618,7 +618,7 @@ pub struct ReviewedPullRequest {
     pub pull_request: Option<u64>,
 }
 
-/// A ready GitHub pull request for a task branch.
+/// A GitHub pull request for a task branch.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TaskPullRequest {
     /// The pull request number in the Project's repository.
@@ -632,7 +632,7 @@ pub struct TaskPullRequest {
 /// A pull request the Gateway opened or updated for a task, with the repository GitHub reported it in.
 #[derive(Debug, Clone)]
 pub struct PublishedPullRequest {
-    /// The ready pull request Tasks records.
+    /// The pull request Tasks records.
     pub pull_request: TaskPullRequest,
     /// GitHub's ID for the pull request's base repository, when GitHub named it.
     pub repository_id: Option<i64>,
@@ -873,7 +873,7 @@ pub trait Host: Transactions {
         commit: orbit_proto::instance_check::Commit,
         bundle: Vec<u8>,
     ) -> BoxFuture<'_, HostResult<()>>;
-    /// Opens or updates the ready pull request for the pushed commit.
+    /// Opens a ready pull request or updates its text without changing draft status.
     fn ready_task_pull_request(
         &self,
         instance: i64,

@@ -290,12 +290,41 @@ async fn an_observer_failure_leaves_the_publication_successful(_app: Application
 }
 
 #[laravel::test(app = hooked)]
+async fn an_approved_workflow_without_an_independent_receipt_cannot_publish(_app: Application) {
+    let group = task_with_instance().await;
+    approve(&group, HEAD, "run-1").await;
+    tasks_store::sql("UPDATE task_agents SET role = 'implementer' WHERE task_id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .statement()
+        .await
+        .unwrap();
+    let fake = fake("awake").await;
+    let refused = publish::release(&fake.host(), group.id).await.unwrap_err();
+    assert_eq!(refused.code, "tasks.approval_unavailable");
+    assert!(fake.calls().is_empty());
+    assert!(publish::pull_request(group.id).await.unwrap().is_none());
+}
+
+#[laravel::test(app = hooked)]
 async fn a_republication_with_a_newer_head_requests_the_new_head(_app: Application) {
     let group = task_with_instance().await;
     approve(&group, HEAD, "run-1").await;
     let fake = fake("awake").await;
     publish::release(&fake.host(), group.id).await.unwrap();
 
+    // The old head is still held by a CI eviction. A reviewed fix must reach GitHub before
+    // hosted checks can report anything for its head.
+    tasks_store::sql(
+        "INSERT INTO task_pull_state (project_id, pull_request, dequeued_sha, dequeued_reason)
+         VALUES (?1, 7, ?2, 'CI_FAILURE')",
+    )
+    .unwrap()
+    .bind(group.project_id)
+    .bind(HEAD)
+    .statement()
+    .await
+    .unwrap();
     approve(&group, NEWER, "run-2").await;
     publish::release(&fake.host(), group.id).await.unwrap();
 

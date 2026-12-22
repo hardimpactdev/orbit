@@ -3000,7 +3000,7 @@ impl Workflow {
             .is_some_and(|recoveries| recoveries.handoff == handoff)
     }
 
-    /// Every final approval publishes its ready pull request; nothing holds it back.
+    /// Each final approval can publish before hosted CI runs.
     fn publication_candidate(&self) -> Option<&Commit> {
         match &self.step {
             Step::Approved(commit) => Some(commit),
@@ -3009,7 +3009,7 @@ impl Workflow {
     }
 }
 
-/// Whether the task's approval still needs its ready pull request: every final approval publishes once, and an approval
+/// Whether the task's approval still needs publication: every final approval publishes once, and an approval
 /// its pull request already carries is not published again.
 pub(crate) async fn should_publish(task: i64) -> HostResult<bool> {
     let Some(workflow) = store::workflow(task).await? else {
@@ -3043,19 +3043,8 @@ pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPull
     else {
         return Ok(None);
     };
-    let review = store::review(task, work, &commit).await?;
-    match review {
-        Review::Approved {
-            commit: reviewed,
-            title,
-            body,
-            ..
-        } if reviewed == commit => Ok(Some(ReviewedPullRequest {
-            commit,
-            title,
-            body,
-            pull_request: None,
-        })),
+    match crate::merge::approval(task, &commit).await? {
+        Some((reviewed_work, review)) if reviewed_work == work => Ok(Some(review)),
         _ => Err(Refusal::conflict(
             "tasks.approval_unavailable",
             "The checked commit has no approved review receipt.",

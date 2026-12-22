@@ -157,6 +157,10 @@ async fn without_a_queue_dependency_merge_squashes_only_the_first_ready_pull_req
             }
         }
         assert!(advance(&app, tasks[1]).await.is_none());
+        github.lock().unwrap().actions = vec![(REQUIRED, "completed", Some("skipped"))];
+        assert!(advance(&app, tasks[0]).await.is_none());
+        no_writes(&github);
+        github.lock().unwrap().actions.clear();
         let op = advance(&app, tasks[0]).await.unwrap();
         assert_eq!(op.status, db::Status::Succeeded);
         assert_eq!(merges(&github), [(61, HEAD.to_owned())]);
@@ -252,6 +256,10 @@ async fn a_standalone_pull_request_is_left_alone_until_github_enables_the_merge_
         assert!(merges(&github).is_empty());
 
         github.lock().unwrap().no_merge_queue = false;
+        github.lock().unwrap().actions = vec![(REQUIRED, "completed", Some("neutral"))];
+        accepted(&s, "pull_request", &opened, "ignored").await;
+        no_writes(&github);
+        github.lock().unwrap().actions = vec![PASS];
         accepted(&s, "pull_request", &opened, "scheduled").await;
         assert_eq!(github.lock().unwrap().queued, [70]);
     })
@@ -289,6 +297,283 @@ async fn a_manual_405_holds_the_head_on_the_next_manual_attempt() {
             github.lock().unwrap().merge_status = StatusCode::OK;
             assert_eq!(merges(&github), [(61, HEAD.to_owned())]);
         }
+    })
+    .await;
+}
+
+fn no_writes(github: &MockGitHub) {
+    let calls = github.lock().unwrap();
+    assert!(calls.enqueues.is_empty(), "{:?}", calls.enqueues);
+    assert!(calls.merges.is_empty(), "{:?}", calls.merges);
+    assert_eq!(calls.ready_calls, 0);
+}
+
+/// Exercise both callers on the same live PR. An incomplete read fails the automatic pass
+/// without recording a decision, while the explicit Operation reports the GitHub error.
+async fn denied(app: &Application, github: &MockGitHub, task: i64, code: &str) {
+    let queue = app.resolve::<dyn TaskMergeQueue>().await;
+    let before = operations("tasks.pr_merge").await.len();
+    let result = queue.task_published(task).await;
+    if code == "tasks.pr_merge.github" {
+        assert_eq!(result.unwrap_err().code, code);
+    } else {
+        result.unwrap();
+        assert_eq!(admission_refusal(&state(app).await, task).await, code);
+    }
+    assert_eq!(operations("tasks.pr_merge").await.len(), before);
+    let op = run(app, &*queue, task, 61).await;
+    assert_eq!(op.error_code.as_deref(), Some(code));
+    no_writes(github);
+}
+
+async fn orbit_repository(github: &MockGitHub) {
+    db::sql("UPDATE projects SET repository_identity = 'github.com/hardimpactdev/orbit' WHERE slug = 'probe-project'")
+        .unwrap().statement().await.unwrap();
+    for pull in github.lock().unwrap().pulls.values_mut() {
+        for branch in ["base", "head"] {
+            pull[branch]["repo"]["full_name"] = json!("HardImpactDev/Orbit");
+        }
+    }
+}
+
+const REQUIRED: &str = "Required checks";
+const PASS: ActionsRun = (REQUIRED, "completed", Some("success"));
+const CI: &str = "tasks.pr_merge.ci_not_green";
+
+#[tokio::test]
+async fn orbit_waits_for_its_actions_aggregate_on_both_merge_paths() {
+    for direct in [false, true] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = published(&s, &github).await;
+            orbit_repository(&github).await;
+            github.lock().unwrap().no_merge_queue = direct;
+
+            // Both the auxiliary build and a commit status already succeeded.
+            for aggregate in [
+                None,
+                Some((REQUIRED, "in_progress", None)),
+                Some((REQUIRED, "completed", Some("neutral"))),
+                Some((REQUIRED, "completed", Some("skipped"))),
+                Some((REQUIRED, "completed", Some("failure"))),
+            ] {
+                github.lock().unwrap().actions = aggregate.into_iter().collect();
+                denied(&app, &github, task, CI).await;
+            }
+            {
+                let mut gh = github.lock().unwrap();
+                gh.actions.clear();
+                gh.check_page = Some(json!({"total_count": 1, "check_runs": [{
+                    "head_sha": HEAD, "name": REQUIRED, "status": "completed", "conclusion": "success",
+                    "app": {"id": 42, "slug": "github-actions"}
+                }]}));
+            }
+            denied(&app, &github, task, CI).await;
+            {
+                let mut gh = github.lock().unwrap();
+                gh.check_page = None;
+                gh.status_page = Some(json!({"sha": HEAD, "total_count": 1, "statuses": [
+                    {"context": REQUIRED, "state": "success"}
+                ]}));
+            }
+            denied(&app, &github, task, CI).await;
+            {
+                let mut gh = github.lock().unwrap();
+                gh.status_page = None;
+                gh.actions = vec![PASS, ("test", "in_progress", None)];
+            }
+            denied(&app, &github, task, CI).await;
+            github.lock().unwrap().actions = vec![PASS];
+            let reads = github.lock().unwrap().ci_reads;
+            assert_eq!(tick_operation(&app, task).await.status, db::Status::Succeeded);
+            // The admission read reused exactly this pass's runs and statuses.
+            assert_eq!(github.lock().unwrap().ci_reads, reads + 2);
+            if direct {
+                assert_eq!(merges(&github), [(61, HEAD.to_owned())]);
+                assert!(enqueues(&github).is_empty());
+            } else {
+                tick().await;
+                assert_eq!(enqueues(&github), [61]);
+                assert!(merges(&github).is_empty());
+            }
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn admission_discards_cached_green_after_a_push_and_refuses_incomplete_reads() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = published(&s, &github).await;
+        for head in [MOVED, PENDING] {
+            {
+                let mut gh = github.lock().unwrap();
+                gh.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(HEAD);
+                gh.push_after_checks = Some(head);
+                gh.ci_reads = 0;
+            }
+            tick().await;
+            // MOVED has no review. PENDING has a review and needs its own CI read.
+            let (code, reads) = if head == MOVED {
+                ("tasks.pr_merge.review_required", 2)
+            } else {
+                (CI, 4)
+            };
+            assert_eq!(admission_refusal(&s, task).await, code);
+            assert_eq!(github.lock().unwrap().ci_reads, reads);
+            no_writes(&github);
+        }
+        // The first pass of HEAD is already stored. No current evidence can be inferred from it.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(HEAD);
+        let error = "tasks.pr_merge.github";
+        github.lock().unwrap().check_page = Some(json!({"total_count": 1, "check_runs": []}));
+        denied(&app, &github, task, error).await;
+        github.lock().unwrap().check_page = None;
+        for page in [
+            json!({"sha": HEAD, "total_count": 1, "statuses": []}),
+            json!({"sha": MOVED, "total_count": 0, "statuses": []}),
+        ] {
+            github.lock().unwrap().status_page = Some(page);
+            denied(&app, &github, task, error).await;
+        }
+        github.lock().unwrap().status_page = None;
+        for reply in [
+            json!({"errors": [{"message": "queue unavailable"}]}),
+            json!({"data": {"node": {"headRefOid": HEAD, "mergeQueueEntry": null}}}),
+            json!({"data": {"node": {"headRefOid": MOVED, "mergeQueue": null, "mergeQueueEntry": null}}}),
+            json!({"data": {"node": {"headRefOid": MOVED, "mergeQueue": {"id": "Q"}, "mergeQueueEntry": null}}}),
+        ] {
+            github.lock().unwrap().queue_reply = Some(reply);
+            denied(&app, &github, task, error).await;
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn only_the_latest_independent_approval_counts_and_pending_feedback_blocks_it() {
+    for direct in [false, true] {
+        let github = MockGitHub::default();
+        let app = merge_app(Arc::clone(&github));
+        app.scope(async || {
+            let s = state(&app).await;
+            let task = published(&s, &github).await;
+            let review = "tasks.pr_merge.review_required";
+            {
+                let mut gh = github.lock().unwrap();
+                gh.no_merge_queue = direct;
+                gh.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+            }
+            denied(&app, &github, task, "tasks.pr_merge.not_ready").await;
+            github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(false);
+            db::sql("UPDATE task_agents SET role = 'implementer' WHERE task_id = ?1")
+                .unwrap().bind(task).statement().await.unwrap();
+            denied(&app, &github, task, review).await;
+            db::sql("UPDATE task_agents SET role = 'reviewer' WHERE task_id = ?1")
+                .unwrap().bind(task).statement().await.unwrap();
+            db::sql("INSERT INTO task_feedback_fixups (task_id, source) VALUES (?1, 'review:17')")
+                .unwrap().bind(task).statement().await.unwrap();
+            denied(&app, &github, task, review).await;
+            db::sql("UPDATE task_feedback_fixups SET completed_at = ?2 WHERE task_id = ?1")
+                .unwrap().bind(task).bind(db::ts(Utc::now())).statement().await.unwrap();
+            db::sql("INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+                 VALUES (?1, ?1, ?1, 'later', 'review', ?2, ?3, ?4)")
+                .unwrap().bind(task).bind(HEAD).bind(json!({
+                    "verdict": "changes_requested", "commit": HEAD,
+                    "blocking_findings": [{"category": "regression", "description": "Fix the build"}]
+                }).to_string()).bind(db::ts(Utc::now())).statement().await.unwrap();
+            denied(&app, &github, task, review).await;
+        }).await;
+    }
+}
+
+#[tokio::test]
+async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_promotes_a_draft() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let project = auto_merge_project(&s).await;
+        let (task, instance) = task(project, BRANCH, SERVING_NODE).await;
+        instances::set_container(instance, "task", "10.44.0.42", BRANCH, BASE, Utc::now())
+            .await
+            .unwrap();
+        publication(task, 61, HEAD).await;
+        let mut pull = pull_json(61, BRANCH);
+        pull["mergeable"] = json!(true);
+        pull["html_url"] = json!("https://github.com/acme/probe-project/pull/61");
+        github.lock().unwrap().pulls.insert(61, pull);
+        accepted(
+            &s,
+            "pull_request",
+            &json!({
+                "action": "dequeued", "reason": "CI_FAILURE",
+                "pull_request": {"number": 61, "head": {"sha": HEAD}}
+            }),
+            "ignored",
+        )
+        .await;
+        denied(&app, &github, task, "tasks.pr_merge.failed_check").await;
+        github.lock().unwrap().no_merge_queue = true;
+        denied(&app, &github, task, "tasks.pr_merge.failed_check").await;
+
+        approve(task, MOVED).await;
+        // The push has landed. Exercise the Gateway's publication step for both draft and ready PRs.
+        let host = app.resolve::<dyn Host>().await;
+        for draft in [true, false] {
+            let reads = {
+                let mut gh = github.lock().unwrap();
+                let pull = gh.pulls.get_mut(&61).unwrap();
+                pull["head"]["sha"] = json!(MOVED);
+                pull["draft"] = json!(draft);
+                gh.ci_reads
+            };
+            let updated = host
+                .ready_task_pull_request(
+                    instance,
+                    orbit_extension::ReviewedPullRequest {
+                        commit: orbit_proto::instance_check::Commit::parse(MOVED).unwrap(),
+                        title: "Ready".into(),
+                        body: "Reviewed".into(),
+                        pull_request: Some(61),
+                    },
+                )
+                .await
+                .unwrap()
+                .pull_request;
+            assert_eq!(updated.number, 61);
+            assert_eq!(updated.commit.as_str(), MOVED);
+            assert_eq!(github.lock().unwrap().ci_reads, reads);
+            publication(task, updated.number, updated.commit.as_str()).await;
+            denied(
+                &app,
+                &github,
+                task,
+                if draft {
+                    "tasks.pr_merge.not_ready"
+                } else {
+                    CI
+                },
+            )
+            .await;
+        }
+        assert_eq!(
+            requests(&github)
+                .iter()
+                .filter(|line| line.starts_with("PATCH "))
+                .count(),
+            2
+        );
+        github.lock().unwrap().moved_green = true;
+        assert_eq!(
+            tick_operation(&app, task).await.status,
+            db::Status::Succeeded
+        );
+        assert_eq!(merges(&github), [(61, MOVED.to_owned())]);
+        assert!(enqueues(&github).is_empty());
     })
     .await;
 }

@@ -2,7 +2,7 @@ use futures::future::BoxFuture;
 use std::sync::Arc;
 
 use orbit_extension::{
-    Host, HostResult,
+    Host, HostResult, ReviewedPullRequest,
     task_merge::{
         ConflictCheck, FeedbackAdmission, GitHubFeedback, TaskBranch, TaskMergeTarget,
         TaskPublicationMatch, TaskReviews,
@@ -11,6 +11,49 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use crate::{conflict, database_error, publish, receipt, store, workflow};
+
+/// The latest task reviewer receipt for this commit. Publication also checks the piece of work.
+/// Only admission needs the repair and CI checks, since a fix must publish before its CI can run.
+pub(crate) async fn approval(
+    task: i64,
+    commit: &Commit,
+) -> HostResult<Option<(i64, ReviewedPullRequest)>> {
+    let Some(row) = store::sql(
+        "SELECT h.work_id, h.receipt FROM task_handoffs h
+         JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id
+         WHERE h.task_id = ?1 AND h.kind = 'review' AND h.commit_sha = ?2
+           AND a.role = 'reviewer'
+         ORDER BY h.id DESC LIMIT 1",
+    )?
+    .bind(task)
+    .bind(commit.as_str())
+    .select_one()
+    .await
+    .map_err(database_error)?
+    else {
+        return Ok(None);
+    };
+    let json: String = row.try_get(1).map_err(database_error)?;
+    let review: receipt::Review = serde_json::from_str(&json)
+        .map_err(|error| database_error(laravel::Error::msg(error.to_string())))?;
+    match review {
+        receipt::Review::Approved {
+            commit: reviewed,
+            title,
+            body,
+            ..
+        } if reviewed == *commit => Ok(Some((
+            row.try_get(0).map_err(database_error)?,
+            ReviewedPullRequest {
+                commit: reviewed,
+                title,
+                body,
+                pull_request: None,
+            },
+        ))),
+        _ => Ok(None),
+    }
+}
 
 pub(super) struct Reviews;
 
@@ -52,26 +95,7 @@ impl TaskReviews for Reviews {
             if !workflow::repair_allows_merge(task, commit).await? {
                 return Ok(false);
             }
-            let json = store::sql(
-                "SELECT h.receipt FROM task_handoffs h
-                 JOIN task_agents a ON a.id = h.agent_id AND a.task_id = h.task_id
-                 WHERE h.task_id = ?1 AND h.kind = 'review' AND h.commit_sha = ?2
-                   AND a.role = 'reviewer'
-                 ORDER BY h.id DESC LIMIT 1",
-            )?
-            .bind(task)
-            .bind(commit.as_str())
-            .scalar::<String>()
-            .await
-            .map_err(database_error)?;
-            let Some(json) = json else {
-                return Ok(false);
-            };
-            let review: receipt::Review = serde_json::from_str(&json)
-                .map_err(|error| database_error(laravel::Error::msg(error.to_string())))?;
-            Ok(
-                matches!(review, receipt::Review::Approved { commit: reviewed, .. } if reviewed == *commit),
-            )
+            Ok(approval(task, commit).await?.is_some())
         })
     }
 

@@ -688,7 +688,7 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
         let writes = github.writes.lock().unwrap();
         assert_eq!(
             writes.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
-            ["open", "edit", "ready"]
+            ["open", "edit"]
         );
         assert_eq!(writes[0].1["title"], "Reviewed title");
         assert_eq!(writes[0].1["body"], "Reviewed body\n\n- Evidence");
