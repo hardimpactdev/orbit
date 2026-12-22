@@ -103,6 +103,20 @@ class RemoteControlTests(unittest.TestCase):
         self.enterContext(mock.patch.object(rs, "_orbit", return_value=orbit))
         self.enterContext(mock.patch.object(rs, "_conn"))
 
+    def test_feature_gates_use_the_standalone_darwin_resolution(self):
+        paths = ["crates/proto/src/egress.rs", "crates/proto/src/egress/worker.rs"]
+        for enabled in ([], ["egress"]):
+            metadata = {
+                "packages": [{"id": "proto", "manifest_path": str(ROOT / "crates/proto/Cargo.toml")}],
+                "resolve": {"nodes": [{"id": "proto", "features": enabled}]},
+            }
+            with self.subTest(enabled=enabled), mock.patch.object(rs, "run", return_value=json.dumps(metadata)) as run:
+                result = select(*paths)
+                run.assert_called_once_with("cargo", "metadata", "--locked", "--format-version", "1",
+                                            "--filter-platform", "aarch64-apple-darwin", cwd=ROOT / "apps/remote-control")
+                self.assertEqual(rs.REMOTE_CONTROL in result["artifacts"], bool(enabled))
+                self.assertEqual(rs.REMOTE_CONTROL in result["manifest_simulation"]["artifacts"], bool(enabled))
+
     def test_remote_control_release_tracks_its_own_workspace_and_shared_inputs(self):
         for path in ("apps/remote-control/src/main.rs", "apps/remote-control/macos/Package.swift",
                      "apps/remote-control/tools/build-app.sh", "apps/remote-control/Cargo.lock",
@@ -599,6 +613,7 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("crates/broker-handoff/src/lib.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
 
     def test_shared_runtime_selects_its_real_dependents(self):
+        self.assertSelects(select("crates/proto/src/egress.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
         self.assertSelects(select("crates/proto/src/lib.rs"), HUB_AND_TECHNICIANS | {rs.REMOTE_CONTROL}, HUB_AND_TECHNICIANS)
         # The wire types both products build: the Hub, the agent (through orbit-proto), Station and both
         # Commanders.

@@ -810,6 +810,39 @@ def remote_control_workspace_changed(root, base):
     return False
 
 
+def remote_control_features(root):
+    """Features of local packages in the standalone app's locked Darwin graph."""
+    data = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1",
+                          "--filter-platform", _DARWIN[0], cwd=root / surfaces.REMOTE_CONTROL))
+    features = {node["id"]: set(node["features"]) for node in data["resolve"]["nodes"]}
+    return {Path(package["manifest_path"]).parent: features[package["id"]]
+            for package in data["packages"] if package.get("source") is None}
+
+
+def _remote_control(root, paths, result, base):
+    features = None
+    for path in paths:
+        if not surfaces.remote_control_input(path):
+            continue
+        if path == "Cargo.toml" and not remote_control_workspace_changed(root, base):
+            continue
+        folder = next((f for f in surfaces.REMOTE_CONTROL_INPUTS if path.startswith(f)), None)
+        if folder:
+            if "/src/bin/" in path or plan.test_path(path):
+                continue
+            # The root and Conn workspaces can enable different features on the
+            # same library. Resolve the app once, only for a gated module.
+            feature = gated_module(root, folder + "src/lib.rs", path)
+            if feature is not None:
+                if features is None:
+                    features = remote_control_features(root)
+                if feature not in features.get(root / folder, set()):
+                    continue
+            elif path in result.excluded:
+                continue
+        result.add((REMOTE_CONTROL,), f"{path}: Remote Control bundle or dependency", path)
+
+
 def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
            base: str | None = None) -> dict:
     """The dry-run release selection for `paths` (repository-relative, as `git diff --name-only`).
@@ -845,18 +878,7 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
     finally:
         if older is not None:
             older.close()
-    # Checks cover the full dependency folders. The app links their libraries,
-    # excluding separate binaries (such as the Core YAML updaters) and tests.
-    for path in paths:
-        if not surfaces.remote_control_input(path):
-            continue
-        if path == "Cargo.toml" and not remote_control_workspace_changed(root, base):
-            continue
-        if path.startswith(surfaces.REMOTE_CONTROL_INPUTS) and (
-            "/src/bin/" in path or path in result.excluded or plan.test_path(path)
-        ):
-            continue
-        result.add((REMOTE_CONTROL,), f"{path}: Remote Control bundle or dependency", path)
+    _remote_control(root, paths, result, base)
     station = _station_verdict(result, before, selection)
     if station["selected"] and publishing.enabled("builds-main"):
         current_releases.append(STATION_LINUX)

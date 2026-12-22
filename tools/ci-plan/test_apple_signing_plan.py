@@ -342,6 +342,23 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(asp.verified_artifact_name(rs.REMOTE_CONTROL, 12345, 2),
                          "apple-signing-verified-remote-control-darwin-arm64-12345-2")
 
+    def test_egress_only_keeps_technician_signing_without_remote_control(self):
+        def orbit(root, paths, result, current, base, unknown):
+            result.add((rs.TECHNICIAN_DARWIN,), "agent uses orbit-proto", paths[0])
+            return {"releases": {"orbit-agent"}, "gated": set(), "attributed": {}}
+
+        with (
+            mock.patch.object(rs, "orbit_current", return_value=plan.Plan([], [], ["orbit-agent"], False, False)),
+            mock.patch.object(rs, "_orbit", orbit),
+            mock.patch.object(rs, "_conn"),
+            mock.patch.object(rs, "remote_control_features", return_value={ROOT / "crates/proto": set()}),
+        ):
+            egress = "crates/proto/src/egress.rs"
+            selected, _ = asp.select_targets(ROOT, [egress])
+            self.assertEqual(selected, asp.empty_outputs() | {"apple_sign_technician": True})
+            mixed, _ = asp.select_targets(ROOT, [egress, "crates/proto/src/lib.rs"])
+            self.assertEqual(mixed, selected | {"apple_sign_remote_control": True})
+
     def test_empty_paths_returns_all_false_without_calling_selector(self):
         with mock.patch.object(rs, "select", side_effect=AssertionError("must not call select")):
             selected, uncertainties = asp.select_targets(ROOT, [])
@@ -573,6 +590,8 @@ class SelectionTests(unittest.TestCase):
         import surfaces
 
         for path, expected in (
+            ("crates/proto/src/egress.rs", False),
+            ("crates/proto/src/lib.rs", True),
             ("crates/core-yaml/src/bin/nightly/main.rs", False),
             ("crates/core-yaml/src/bin/provider-releases/main.rs", False),
             (rs.CORE_YAML, True),
