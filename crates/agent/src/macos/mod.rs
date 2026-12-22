@@ -1052,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatches_macos_orders_and_refuses_linux_only_actions() {
+    fn dispatches_macos_orders_and_validates_power_actions() {
         let wg = wireguard::WireGuardManager::new("/tmp/orbit-mac-unused");
         let lan_peers_trigger = wg.tunnel_up_notify();
         let ctx = nats::MacContext {
@@ -1113,19 +1113,18 @@ mod tests {
         assert!(remove.ok);
         assert_eq!(remove.output["stopping"], true);
 
-        let linux_only = nats::dispatch_order(
-            &ctx,
+        for kind in [
             orbit_proto::action::INSTANCE_SLEEP,
-            &serde_json::json!({}),
-        );
-        assert!(!linux_only.ok);
-        assert!(
-            linux_only
-                .error
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with("node.unsupported_platform:")
-        );
+            orbit_proto::action::INSTANCE_SLEEP_FROZEN,
+            orbit_proto::action::INSTANCE_WAKE,
+        ] {
+            let result = nats::dispatch_order(&ctx, kind, &serde_json::json!({}));
+            assert_eq!(
+                result.error_code.as_deref(),
+                Some("validation.failed"),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! `instance.create`, `instance.destroy` and orphan reconciliation for macOS VMPal clones. Reconciliation is tested but
+//! Creation, power operations, destruction and orphan reconciliation for macOS VMPal clones. Reconciliation is tested but
 //! not yet run at startup; see the module note in `mod.rs`.
 //!
 //! `instance.create` runs its phases in this order, and a failure in any of them deletes the clone:
@@ -546,6 +546,38 @@ fn isolate(host: &dyn Host, name: &str) -> Result<(), String> {
     }
 }
 
+fn start_vm(host: &dyn Host, name: &str, retry_ms: &[u64]) -> Result<(), ActionError> {
+    let start = VmpalCommand::Start {
+        name: name.to_owned(),
+    };
+    let mut delays = retry_ms.iter();
+    loop {
+        let output = host
+            .run(&start)
+            .map_err(|e| failed("start", format!("vmpal start did not run: {e}")))?;
+        if output.success {
+            return Ok(());
+        }
+        if is_vm_limit_error(&output.stdout, &output.stderr) {
+            return Err(ActionError::coded(
+                INSTANCE_VM_LIMIT_REACHED,
+                "the host is at its virtual machine limit",
+            )
+            .with_step("start"));
+        }
+        if (output.stdout.contains("didn't start") || output.stderr.contains("didn't start"))
+            && let Some(&delay) = delays.next()
+        {
+            std::thread::sleep(Duration::from_millis(delay));
+            continue;
+        }
+        return Err(failed(
+            "start",
+            format!("vmpal start failed: {}", describe(&output)),
+        ));
+    }
+}
+
 /// Boot and configure the guest while the host prepares the optional Git bundle.
 fn start_guest(
     host: &dyn Host,
@@ -555,27 +587,7 @@ fn start_guest(
     phases: &mut Value,
 ) -> Result<(Option<String>, Duration), ActionError> {
     let started = Instant::now();
-    let start = VmpalCommand::Start {
-        name: name.to_owned(),
-    };
-    match host.run(&start) {
-        Ok(output) if output.success => {}
-        Ok(output) if is_vm_limit_error(&output.stdout, &output.stderr) => {
-            return Err(ActionError::coded(
-                INSTANCE_VM_LIMIT_REACHED,
-                "the host is at its virtual machine limit",
-            )
-            .with_step("start"));
-        }
-        Ok(output) => {
-            return Err(failed(
-                "start",
-                format!("vmpal start failed: {}", describe(&output)),
-            ));
-        }
-        Err(e) => return Err(failed("start", format!("vmpal start did not run: {e}"))),
-    }
-
+    start_vm(host, name, &[])?;
     let status = match checked(
         host,
         &VmpalCommand::Status {
@@ -867,6 +879,107 @@ pub(crate) fn guest_environment(
     )
     .map_err(|e| format!("conn.unready: {e}"))?;
     conn_guest::parse_environment(200, output.stdout.trim())
+}
+
+fn power_instance(params: &Value) -> Result<u64, ActionError> {
+    params["instance_id"]
+        .as_u64()
+        .ok_or_else(|| invalid("missing or invalid instance_id"))
+}
+
+fn stop_vm(host: &dyn Host, name: &str) -> Result<(), String> {
+    let stop = VmpalCommand::Stop {
+        name: name.to_owned(),
+        force: false,
+    };
+    if let Err(error) = checked(host, &stop) {
+        // A stopped VM has no status JSON. Confirm it in inventory before accepting a failed stop.
+        if !list(host)?
+            .iter()
+            .any(|vm| vm.name == name && vm.is_stopped())
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn sleep(
+    host: &dyn Host,
+    routes: &super::Routes,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    let instance = power_instance(params)?;
+    let name = clone_name(instance);
+    // Stop accepting connections before VMPal can release the loopback forwards.
+    routes.close(instance);
+    stop_vm(host, &name).map_err(|e| failed("stop", e))?;
+    Ok(json!({"platform": "macos", "clone": name, "stopped": true}))
+}
+
+pub(super) fn wake(
+    host: &dyn Host,
+    ports: &super::Ports,
+    routes: &super::Routes,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    let instance = power_instance(params)?;
+    let name = clone_name(instance);
+    let reservation = ports
+        .reservation(instance)
+        .filter(|_| !ports.tearing_down(instance))
+        .ok_or_else(|| {
+            ActionError::coded("conn.unready", "no live Conn reservation for this instance")
+        })?;
+
+    // Immediately after a graceful stop, VMPal can still be releasing the VM.
+    start_vm(host, &name, &[250, 500, 1000])?;
+    let ready = wake_environment(host, &name).and_then(|inside| {
+        if inside.id != reservation.environment {
+            return Err("the guest names a different Conn environment".into());
+        }
+        super::open_private_routes(routes, instance, &reservation)
+    });
+    if let Err(error) = ready {
+        // Gateway still accounts this instance as asleep. Release the slot even on partial publication.
+        routes.close(instance);
+        if let Err(stop_error) = stop_vm(host, &name) {
+            tracing::warn!(instance, %stop_error, "could not stop VM after failed wake");
+        }
+        return Err(ActionError::coded(
+            "conn.unready",
+            error.trim_start_matches("conn.unready: "),
+        ));
+    }
+    Ok(json!({"platform": "macos", "clone": name, "running": true}))
+}
+
+fn wake_environment(host: &dyn Host, name: &str) -> Result<conn_guest::Environment, String> {
+    let status = checked(
+        host,
+        &VmpalCommand::Status {
+            name: name.to_owned(),
+        },
+    )?;
+    if !parse_status(&status.stdout)?.running {
+        return Err("the VM is not running after vmpal start".into());
+    }
+    guest_environment(host, name, 5).or_else(|_| {
+        // Unlike create, wake must preserve Conn's state and signing keys. Without -k a running job is left alone.
+        let kickstart = guest_command(
+            name,
+            Duration::from_secs(10),
+            &[
+                "/bin/sh",
+                "-c",
+                r#"exec /bin/launchctl kickstart "gui/$(/usr/bin/id -u)/$1""#,
+                "orbit-guest",
+                GUEST_CONN_LAUNCH_AGENT,
+            ],
+        );
+        let _ = host.run(&kickstart);
+        guest_environment(host, name, CONN_READY_SECS)
+    })
 }
 
 /// `instance.destroy`: turns the VM off and deletes it, then deletes the Instance's host mirror. A VM already gone is
