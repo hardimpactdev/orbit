@@ -4,7 +4,7 @@
 //!
 //! The protocol: a Mac's desktop as H.264 or HEVC video plus input and clipboard messages.
 //!
-//! Three parties speak it. The helper (`Remote Control Helper.app`, executable `ConnScreen`)
+//! Three parties speak it. The helper (`Orbit Remote Control Helper.app`, executable `orbit-remote-control-helper`)
 //! captures and encodes the desktop and injects input. The `remote-control` service relays
 //! between that helper and one viewer on `GET /screen/ws`. Commander decodes the video and
 //! sends input.

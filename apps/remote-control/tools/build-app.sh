@@ -1,16 +1,8 @@
 #!/bin/bash
-# Builds Remote Control.app, ad-hoc signed:
-#
-#   Remote Control.app/Contents/
-#   ├── Info.plist         com.nckrtl.remote-control, LSUIElement (no Dock icon)
-#   ├── MacOS/remote-control                 the Rust service (src/)
-#   ├── Resources/com.nckrtl.remote-control.plist   its LaunchAgent template
-#   └── Helpers/Remote Control Helper.app     the capture and input helper (macos/), bundle id
-#       com.nckrtl.conn-screen, so the Screen Recording and Accessibility grants it holds stay valid
-#
-# Usage: apps/remote-control/tools/build-app.sh --adhoc [--test-frame] [--out <dir>]
-#   --adhoc       sign ad hoc (codesign -s -). Release signing is "Remote Control 8"; until then
-#                 this is the only mode.
+# Builds Orbit Remote Control.app with its nested Orbit Remote Control Helper.app.
+# Usage: apps/remote-control/tools/build-app.sh (--adhoc | --unsigned) [--test-frame] [--out <dir>]
+#   --adhoc       sign and verify both bundles locally.
+#   --unsigned    strip linker signatures for later Developer ID signing.
 #   --test-frame  after the build, run the offline frame check (examples/frame_check.rs) against
 #                 the bundled service: a fake helper sends one frame and a viewer holding a token
 #                 must receive it.
@@ -20,23 +12,31 @@
 # Prints the bundle path last.
 set -euo pipefail
 
-NAME="Remote Control"
-BUNDLE_ID="com.nckrtl.remote-control"
-HELPER_NAME="Remote Control Helper"
-HELPER_BUNDLE_ID="com.nckrtl.conn-screen"
+NAME="Orbit Remote Control"
+BUNDLE_ID="dev.hardimpact.orbit.remote-control"
+HELPER_NAME="$NAME Helper"
+HELPER_BUNDLE_ID="$BUNDLE_ID.helper"
+SERVICE_EXE="orbit-remote-control"
+HELPER_EXE="$SERVICE_EXE-helper"
 here="$(cd "$(dirname "$0")/.." && pwd)"
 
 fail() { echo "build-app: $*" >&2; exit 1; }
-adhoc=0 test_frame=0 out="$here/target/bundle"
+mode="" test_frame=0 out="$here/target/bundle"
 while (($#)); do
   case "$1" in
-    --adhoc) adhoc=1; shift ;;
+    --adhoc|--unsigned)
+      [[ -z "$mode" ]] || fail "choose exactly one of --adhoc or --unsigned"
+      mode="$1"; shift ;;
     --test-frame) test_frame=1; shift ;;
-    --out) out="${2:?}"; shift 2 ;;
+    --out)
+      [[ -n "${2:-}" && "$2" != --* ]] || fail "--out needs a directory"
+      out="$2"; shift 2 ;;
     *) fail "unknown argument $1" ;;
   esac
 done
-((adhoc)) || fail "only --adhoc signing is supported yet (release signing is Remote Control 8)"
+[[ -n "$mode" ]] || fail "choose --adhoc or --unsigned"
+[[ "$mode" == --adhoc || "$test_frame" == 0 ]] || fail "--test-frame requires --adhoc"
+export MACOSX_DEPLOYMENT_TARGET=27.0
 [[ "$(uname -s)" == Darwin ]] || fail "builds on macOS only"
 command -v swift >/dev/null || fail "needs swift (Xcode or the Command Line Tools)"
 command -v cargo >/dev/null || fail "needs cargo"
@@ -65,9 +65,9 @@ helper_bin="$("${helper_build[@]}" --show-bin-path)/ConnScreen"
 app="$work/$NAME.app"
 helper="$app/Contents/Helpers/$HELPER_NAME.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$helper/Contents/MacOS" "$helper/Contents/Resources"
-ditto "$service_bin" "$app/Contents/MacOS/remote-control"
+ditto "$service_bin" "$app/Contents/MacOS/$SERVICE_EXE"
 ditto "$here/resources/$BUNDLE_ID.plist" "$app/Contents/Resources/$BUNDLE_ID.plist"
-ditto "$helper_bin" "$helper/Contents/MacOS/ConnScreen"
+ditto "$helper_bin" "$helper/Contents/MacOS/$HELPER_EXE"
 ditto "$here/macos/Resources/$HELPER_BUNDLE_ID.plist" "$helper/Contents/Resources/$HELPER_BUNDLE_ID.plist"
 sed -e "s|__VERSION__|$version|g" -e "s|__BUILD__|$version|g" \
   "$here/macos/Resources/Info.plist" > "$helper/Contents/Info.plist"
@@ -78,44 +78,61 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleDisplayName</key><string>$NAME</string>
-  <key>CFBundleExecutable</key><string>remote-control</string>
+  <key>CFBundleExecutable</key><string>$SERVICE_EXE</string>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>$NAME</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
-  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
   <key>LSUIElement</key><true/>
 </dict>
 </plist>
 PLIST
-for plist in "$app/Contents/Info.plist" "$helper/Contents/Info.plist" \
-  "$app/Contents/Resources/$BUNDLE_ID.plist" "$helper/Contents/Resources/$HELPER_BUNDLE_ID.plist"; do
-  plutil -lint "$plist" >/dev/null || fail "invalid plist $plist"
-done
-[[ "$(plutil -extract CFBundleIdentifier raw "$helper/Contents/Info.plist")" == "$HELPER_BUNDLE_ID" ]] \
-  || fail "the helper's bundle id is not $HELPER_BUNDLE_ID"
+prepare_bundle() {
+  local bundle="$1" id="$2" exe="$3"
+  local info="$bundle/Contents/Info.plist" agent="$bundle/Contents/Resources/$id.plist"
+  local bin="$bundle/Contents/MacOS/$exe"
+  plutil -lint "$info" "$agent" >/dev/null || fail "invalid plist in $bundle"
+  [[ "$(plutil -extract CFBundleIdentifier raw "$info")" == "$id" &&
+     "$(plutil -extract Label raw "$agent")" == "$id" &&
+     "$(plutil -extract AssociatedBundleIdentifiers.0 raw "$agent")" == "$id" ]] \
+    || fail "expected bundle and LaunchAgent identity $id"
+  [[ "$(plutil -extract CFBundleExecutable raw "$info")" == "$exe" && -x "$bin" ]] \
+    || fail "expected executable $bin"
+  if [[ "$mode" == --adhoc ]]; then
+    codesign --force --sign - "$bundle"
+    codesign --verify --deep --strict "$bundle"
+    codesign -dv "$bundle" 2>&1 | grep -Fx "Identifier=$id" >&2 \
+      || fail "wrong signed identifier for $bundle"
+  else
+    # Apple Silicon linkers can ad-hoc sign even a release build.
+    if codesign -d "$bin" 2>/dev/null; then
+      codesign --remove-signature "$bin"
+    fi
+    if codesign -d "$bin" 2>/dev/null; then
+      fail "signature remains on $bin"
+    fi
+  fi
+}
 
-# Inside out: the nested helper first, so the outer signature seals its signed bundle.
-codesign --force --sign - "$helper"
-codesign --force --sign - "$app"
-codesign --verify --deep --strict "$app" || fail "the signature does not verify"
-for pair in "$helper:$HELPER_BUNDLE_ID" "$app:$BUNDLE_ID"; do
-  id="$(codesign -dv "${pair%:*}" 2>&1 | sed -n 's/^Identifier=//p')"
-  [[ "$id" == "${pair##*:}" ]] || fail "signed identifier of ${pair%:*} is $id, not ${pair##*:}"
-done
+# Sign inside out so the outer signature seals the signed helper.
+prepare_bundle "$helper" "$HELPER_BUNDLE_ID" "$HELPER_EXE"
+prepare_bundle "$app" "$BUNDLE_ID" "$SERVICE_EXE"
 
 mkdir -p "$out"
 rm -rf "${out:?}/$NAME.app"
 ditto "$app" "$out/$NAME.app"
 bundle="$out/$NAME.app"
-"$bundle/Contents/MacOS/remote-control" --version >&2
+if [[ "$mode" == --adhoc ]]; then
+  "$bundle/Contents/MacOS/$SERVICE_EXE" --version >&2
+fi
 
 if ((test_frame)); then
   echo "build-app: frame check against the bundle" >&2
   cargo build --release --locked --manifest-path "$manifest" --example frame_check >&2
-  "$target/release/examples/frame_check" "$bundle/Contents/MacOS/remote-control" >&2 \
+  "$target/release/examples/frame_check" "$bundle/Contents/MacOS/$SERVICE_EXE" >&2 \
     || fail "the frame check failed"
 fi
 echo "$bundle"

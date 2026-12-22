@@ -2,7 +2,7 @@
 //! temporary home, connects as a viewer holding a Hub token, and checks that one frame arrives.
 //!
 //! ```sh
-//! cargo run --example frame_check -- "Remote Control.app/Contents/MacOS/remote-control"
+//! cargo run --example frame_check -- "Orbit Remote Control.app/Contents/MacOS/orbit-remote-control"
 //! ```
 //!
 //! `tools/build-app.sh --test-frame` runs it against the bundle it built. It needs no network:
@@ -135,7 +135,7 @@ async fn check(binary: &Path, live: Option<&Path>) -> Result<String, String> {
         let mut addr_tx = Some(addr_tx);
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             eprintln!("  | {line}");
-            if let Some(addr) = line.strip_prefix("remote-control: listening on ")
+            if let Some(addr) = line.strip_prefix("orbit-remote-control: listening on ")
                 && let Some(tx) = addr_tx.take()
             {
                 let _ = tx.send(addr.to_owned());

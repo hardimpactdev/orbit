@@ -1,11 +1,11 @@
 // Remote Control helper: the macOS screen helper inside
-// Remote Control.app/Contents/Helpers/Remote Control Helper.app (see ../../README.md).
+// Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app (see ../../README.md).
 import AppKit
 import Darwin
 import Foundation
 
 let usage = """
-Usage: Remote Control [--socket <path>] | --request-permissions | --self-test | --help
+Usage: orbit-remote-control-helper [--socket <path>] | --request-permissions | --self-test | --help
 
 Serves the Mac's display as H.264 (its own, or a virtual one sized to the viewer) and injects
 input for Remote Control, over a Unix socket.

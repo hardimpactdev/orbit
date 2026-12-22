@@ -13,18 +13,18 @@ single-use signed token ([Remote Control tokens](../../docs/concepts/remote-cont
 ## The bundle
 
 ```text
-Remote Control.app/Contents/
-├── Info.plist                                   com.nckrtl.remote-control
-├── MacOS/remote-control                         the Rust service (src/)
-├── Resources/com.nckrtl.remote-control.plist    the service's LaunchAgent template
-└── Helpers/Remote Control Helper.app            the capture and input helper (macos/)
-    ├── Contents/MacOS/ConnScreen                bundle id com.nckrtl.conn-screen
-    └── Contents/Resources/com.nckrtl.conn-screen.plist
+Orbit Remote Control.app/Contents/
+├── Info.plist
+├── MacOS/orbit-remote-control
+├── Resources/dev.hardimpact.orbit.remote-control.plist
+└── Helpers/Orbit Remote Control Helper.app/Contents/
+    ├── Info.plist
+    ├── MacOS/orbit-remote-control-helper
+    └── Resources/dev.hardimpact.orbit.remote-control.helper.plist
 ```
 
-The helper is a copy of `conn/apps/server/macos/ConnScreen` with the HEVC negotiation and the 60 fps stream settings.
-It keeps the bundle id `com.nckrtl.conn-screen`, so macOS's Screen Recording and Accessibility grants stay keyed to
-the same id. Its socket protocol (`[u32 len][tag][payload]`) is unchanged. Only its user-visible name changed.
+On each Mac or VM template, approve Screen Recording and Accessibility for Orbit Remote Control Helper
+after installing the release. Grants for Factory’s helper do not carry over.
 
 ## Contract
 
@@ -86,11 +86,8 @@ one viewer always controls, so `claim_control` changes nothing.
 
 ## Coexisting with Factory
 
-Both helper LaunchAgents use the label `com.nckrtl.conn-screen` and the socket `~/.conn/run/screen.sock`, so
-installing Remote Control replaces the agent Factory installed. The helper still serves one connection and the newest
-replaces the older one. While both Factory and Remote Control have viewers, the most recent dialer owns the helper,
-and the other side's viewers get a clean close (`1011`). This window lasts until Commander switches over in
-"Remote Control 7".
+The helpers share `~/.conn/run/screen.sock`. The installer boots out `com.nckrtl.remote-control` and
+`com.nckrtl.conn-screen` and removes both plists from `~/Library/LaunchAgents` so they stay unloaded at login.
 
 ## Build
 
@@ -100,7 +97,9 @@ apps/remote-control/tools/build-app.sh --adhoc --test-frame   # prints the bundl
 
 It builds the service (`cargo build --release --locked`, offline) and the helper (`swift build -c release`),
 assembles the bundle in `apps/remote-control/target/bundle/`, signs it ad hoc from the inside out, and checks both
-identifiers. Release signing is "Remote Control 8". `--test-frame` then runs `examples/frame_check.rs`: it starts the
+identifiers. Use `--unsigned` alone for a release bundle ready for Developer ID signing.
+
+With `--adhoc`, `--test-frame` runs `examples/frame_check.rs`. It starts the
 bundled service in a temporary home with a fake helper and a test key, and checks that a viewer holding a token
 receives one frame.
 
@@ -109,7 +108,7 @@ For a live check in a Mac VM, run the frame check against a real helper socket:
 ```sh
 cargo build --release --locked --manifest-path apps/remote-control/Cargo.toml --example frame_check
 apps/remote-control/target/release/examples/frame_check \
-  "apps/remote-control/target/bundle/Remote Control.app/Contents/MacOS/remote-control" \
+  "apps/remote-control/target/bundle/Orbit Remote Control.app/Contents/MacOS/orbit-remote-control" \
   --helper-socket ~/.conn/run/screen.sock
 ```
 
@@ -118,14 +117,14 @@ apps/remote-control/target/release/examples/frame_check \
 Run this as the user who logs in to the VM's desktop:
 
 ```sh
-"/Applications/Remote Control.app/Contents/MacOS/remote-control" install
+"/Applications/Orbit Remote Control.app/Contents/MacOS/orbit-remote-control" install
 ```
 
 It writes and loads two LaunchAgents in `gui/<uid>`, booting out older copies first:
 
-- `com.nckrtl.remote-control`: the service, `remote-control serve`, with `RunAtLoad` and `KeepAlive`. It logs to
+- `dev.hardimpact.orbit.remote-control`: the service, `orbit-remote-control serve`, with `RunAtLoad` and `KeepAlive`. It logs to
   `~/Library/Logs/remote-control.log`.
-- `com.nckrtl.conn-screen`: the helper, socket-activated on `~/.conn/run/screen.sock` (mode 0600, in a 0700 folder),
+- `dev.hardimpact.orbit.remote-control.helper`: the helper, socket-activated on `~/.conn/run/screen.sock` (mode 0600, in a 0700 folder),
   with no `KeepAlive`. It logs to `~/Library/Logs/remote-control-helper.log`.
 
 It creates `~/.orbit/remote-control` with mode 0700 and leaves `screen.json` alone.
