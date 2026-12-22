@@ -7,6 +7,7 @@ export type World = {
   id: string;
   build_sha: string;
   candidates: Record<string, string>;
+  release?: import("./candidates").Release;
   ips: Record<Guest, string>;
   WORLD_API_URL: string;
   attestation_digest?: string;

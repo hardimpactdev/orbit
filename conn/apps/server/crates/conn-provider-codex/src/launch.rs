@@ -466,6 +466,30 @@ pub fn thread_params(
         config["model_reasoning_effort"] = json!(effort);
     }
     let mut params = json!({ "config": config });
+    if app_thread_id.is_some_and(conn_provider::task_review) {
+        params["sandbox"] = json!("read-only");
+        params["approvalPolicy"] = json!("never");
+        for feature in [
+            "shell_tool",
+            "unified_exec",
+            "multi_agent",
+            "js_repl",
+            "apps",
+            "apply_patch_freeform",
+        ] {
+            params["config"][format!("features.{feature}")] = json!(false);
+        }
+        params["config"]["tools.shell"] = json!(false);
+        let config = &mut params["config"];
+        if let Some(conn) = config["mcp_servers.conn"].as_object_mut() {
+            conn.remove("disabled_tools");
+            conn.insert("enabled_tools".into(), json!(conn_provider::REVIEW_TOOLS));
+        }
+        if let Some(config) = config.as_object_mut() {
+            config
+                .retain(|name, _| !name.starts_with("mcp_servers.") || name == "mcp_servers.conn");
+        }
+    }
     if let Some(cwd) = cwd {
         params["cwd"] = json!(cwd);
     }
@@ -1353,6 +1377,58 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
             &[],
         );
         assert!(params.get("additionalContext").is_none());
+    }
+
+    #[test]
+    fn task_review_boundary_codex_load_and_turn() {
+        let id = "mcp:review:round";
+        let load = thread_params(
+            Some(id),
+            Some("/w"),
+            &ThreadModel::default(),
+            &[McpServer {
+                desktop: Default::default(),
+                device_tools: false,
+                name: "conn".into(),
+                url: "http://localhost/mcp".into(),
+                headers: vec![],
+            }],
+        );
+        assert!(load["config"].get("mcp_servers.conn-direct").is_none());
+        assert_eq!(
+            load["config"]["mcp_servers.conn"]["enabled_tools"],
+            json!(["orbit_review_receipt", "orbit_review_read"])
+        );
+        assert!(
+            load["config"]["mcp_servers.conn"]
+                .get("disabled_tools")
+                .is_none()
+        );
+        assert_eq!(load["sandbox"], "read-only");
+        assert_eq!(load["approvalPolicy"], "never");
+        for feature in ["shell_tool", "unified_exec", "multi_agent", "apps"] {
+            assert_eq!(load["config"][format!("features.{feature}")], false);
+        }
+        let mut policy: RuntimePolicy =
+            from_json(json!({"runtimeMode":"full-access","interactionMode":"default"})).unwrap();
+        policy.bind_task_review(id);
+        let selection = from_json(json!({"instanceId":"codex","model":"gpt-6-luna"})).unwrap();
+        let turn = turn_start_params(
+            "native",
+            json!([]),
+            &policy,
+            &selection,
+            &Value::Null,
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(
+            turn["sandboxPolicy"],
+            json!({"type":"readOnly","networkAccess":false})
+        );
+        assert_eq!(turn["approvalPolicy"], "never");
+        assert_eq!(load_permissions(&policy)["sandbox"], "read-only");
     }
 
     #[test]

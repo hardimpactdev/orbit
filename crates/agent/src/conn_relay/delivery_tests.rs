@@ -240,3 +240,118 @@ async fn annotation_deliver_token_never_in_errors() {
         assert!(!error.contains(TOKEN));
     }
 }
+
+fn catalog_call(instance_id: Option<u64>) -> orbit_proto::rpc::ModelCatalogDeliver {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../contracts/ai-router-models.json")).unwrap();
+    orbit_proto::rpc::ModelCatalogDeliver {
+        instance_id,
+        environment_id: "env-1".into(),
+        catalog: serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap(),
+    }
+}
+
+async fn catalog_server(status: StatusCode, body: Value) -> Station {
+    let posts = Arc::new(AtomicUsize::new(0));
+    let count = posts.clone();
+    let router = Router::new()
+        .route(
+            "/.well-known/t3/environment",
+            get(|headers: HeaderMap| async move {
+                assert!(!headers.contains_key("authorization"));
+                Json(json!({"environmentId":"env-1"}))
+            }),
+        )
+        .route(
+            "/api/orbit/model-catalog",
+            post(
+                move |headers: HeaderMap, Json(request): Json<Value>| async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    assert!(headers["authorization"] == format!("Bearer {TOKEN}"));
+                    let catalog = catalog_call(None).catalog;
+                    assert_eq!(
+                        request,
+                        json!({"environmentId":"env-1","revision":7,"catalog":catalog})
+                    );
+                    (status, Json(body))
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Station { origin, posts }
+}
+
+#[tokio::test]
+async fn model_family_relay_scoped_host_and_guest_verify_before_post_and_accept_replay() {
+    let host = catalog_server(StatusCode::OK, json!({"revision":7,"applied":true})).await;
+    let guest = catalog_server(StatusCode::OK, json!({"revision":7,"applied":false})).await;
+    let posts = guest.posts.clone();
+    let relay = Relay::new(guest, "/srv/workspace").unwrap();
+    let ack = relay
+        .model_catalog_deliver(catalog_call(None), move |environment| {
+            assert_eq!(environment, "env-1");
+            host.prompt()
+        })
+        .await
+        .unwrap();
+    assert!(ack.applied);
+    let mut wrong = catalog_call(Some(7));
+    wrong.environment_id = "foreign".into();
+    assert_eq!(
+        relay
+            .model_catalog_deliver(wrong, no_host)
+            .await
+            .unwrap_err(),
+        super::ENVIRONMENT_MISMATCH
+    );
+    assert_eq!(posts.load(Ordering::SeqCst), 0);
+    let ack = relay
+        .model_catalog_deliver(catalog_call(Some(7)), no_host)
+        .await
+        .unwrap();
+    assert!(!ack.applied);
+    assert_eq!(ack.revision, 7);
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn model_family_relay_rejects_stale_denied_and_unsafe_replies_without_echoing_them() {
+    for (status, body) in [
+        (StatusCode::FORBIDDEN, json!({"error":TOKEN})),
+        (StatusCode::NOT_FOUND, json!({"revision":7,"applied":true})),
+        (
+            StatusCode::CONFLICT,
+            json!({"reason":"stale","detail":TOKEN}),
+        ),
+        (StatusCode::OK, json!({"revision":6,"applied":true})),
+        (
+            StatusCode::OK,
+            json!({"revision":7,"applied":false,"token":TOKEN}),
+        ),
+        (StatusCode::OK, json!([7, true])),
+        (
+            StatusCode::OK,
+            json!({"revision":7,"applied":TOKEN.repeat(1024)}),
+        ),
+    ] {
+        let server = catalog_server(status, body).await;
+        let posts = server.posts.clone();
+        let relay = Relay::new(server, "/srv/workspace").unwrap();
+        let error = relay
+            .model_catalog_deliver(catalog_call(Some(7)), no_host)
+            .await
+            .unwrap_err();
+        assert_eq!(error, super::CATALOG_UNAVAILABLE);
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+    }
+    let relay = Relay::new(Absent, "/srv/workspace").unwrap();
+    assert_eq!(
+        relay
+            .model_catalog_deliver(catalog_call(Some(7)), no_host)
+            .await
+            .unwrap_err(),
+        super::CATALOG_UNAVAILABLE
+    );
+}

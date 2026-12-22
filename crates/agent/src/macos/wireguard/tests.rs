@@ -1023,12 +1023,10 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
     let hub_addr = hub_udp.local_addr().unwrap();
     let lan_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let lan_addr = lan_udp.local_addr().unwrap();
-    let fixed_port = {
-        let probe_sock = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
-            .or_else(|_| std::net::UdpSocket::bind("127.0.0.1:0"))
-            .unwrap();
-        probe_sock.local_addr().unwrap().port()
-    };
+    // Keep the port reserved until the engine takes the socket on the first rebind.
+    let fixed_socket = bind_udp(None).unwrap();
+    let fixed_port = fixed_socket.local_addr().unwrap().port();
+    let fixed_socket = Mutex::new(Some(fixed_socket));
 
     let hub_cfg = format!(
         "[Interface]\nPrivateKey = {KEY_B}\nAddress = 10.44.0.1/32\n\
@@ -1052,6 +1050,9 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
         bind_socket: Arc::new(move |port| {
             if fail_rebind_c.load(AtomicOrdering::SeqCst) {
                 return Err("injected bind failure".into());
+            }
+            if port == Some(fixed_port) {
+                return Ok(fixed_socket.lock().unwrap().take().unwrap());
             }
             bind_udp(port)
         }),
@@ -1084,7 +1085,8 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
             allowed_ips: "10.44.0.10/32".into(),
         }],
     };
-    wg.apply_lan_peers_order(&order).unwrap();
+    let reply = wg.apply_lan_peers_order(&order).unwrap();
+    assert_eq!(reply["listen_port"], fixed_port);
     let lan_pub = public_of(KEY_C);
     let mut handshook = false;
     for _ in 0..400 {

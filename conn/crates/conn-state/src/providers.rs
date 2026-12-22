@@ -6,7 +6,7 @@
 
 use crate::model_preferences::{ModelPreferences, sort_models_for_instance};
 use conn_contract::{
-    ServerConfig, ServerConfigStreamEvent, ServerProviderAuthStatus,
+    ProviderModelFamily, ServerConfig, ServerConfigStreamEvent, ServerProviderAuthStatus,
     ServerProviderCompatibilityStatus, ServerProviderState, ServerProvidersItemItem,
     ServerProvidersItemItemAvailability, ServerProvidersItemItemModelsItem,
     ServerProvidersItemItemModelsItemCapabilitiesOptionDescriptorsItem as OptionDescriptor,
@@ -305,6 +305,8 @@ pub struct ModelOption {
     pub driver: String,
     pub provider_display_name: String,
     pub slug: String,
+    /// Server classification for this concrete release, including historical releases.
+    pub family: Option<ProviderModelFamily>,
     pub name: String,
     pub short_name: Option<String>,
     /// Advertised model aliases (e.g. `antigravity-default`).
@@ -320,7 +322,81 @@ pub struct ModelOption {
     pub descriptors: Vec<ModelOptionDescriptor>,
 }
 
+/// Text shared by the picker and composer. Render the optional version in a muted color.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelPresentation {
+    pub label: String,
+    pub version: Option<String>,
+    pub update_hint: Option<String>,
+}
+
+impl ModelPresentation {
+    /// A single label for accessibility and plain-text surfaces.
+    #[must_use]
+    pub fn full_label(&self) -> String {
+        match &self.version {
+            Some(version) => format!("{} {version}", self.label),
+            None => self.label.clone(),
+        }
+    }
+}
+
 impl ModelOption {
+    /// Browsing picks a family. Search always pins the concrete result, even for today's default.
+    #[must_use]
+    pub fn picker_selection(&self, query: &str) -> &str {
+        if query.trim().is_empty()
+            && !self.is_legacy
+            && !self.is_custom
+            && let Some(family) = &self.family
+        {
+            return &family.key;
+        }
+        &self.slug
+    }
+
+    /// A concrete id always addresses its own row. Only the eligible release also
+    /// answers to the family key.
+    #[must_use]
+    pub fn matches_selection(&self, selection: &str) -> bool {
+        self.slug == selection || self.picker_selection("") == selection
+    }
+
+    /// Keep a missing version absent, even when the CLI name looks versioned.
+    #[must_use]
+    pub fn presentation(&self) -> ModelPresentation {
+        if let Some(family) = &self.family {
+            return ModelPresentation {
+                label: family.label.clone(),
+                version: family.version.clone(),
+                update_hint: family
+                    .newer_version
+                    .as_ref()
+                    .map(|v| format!("{v} available — update CLI")),
+            };
+        }
+        ModelPresentation {
+            label: self.display_label(),
+            version: None,
+            update_hint: None,
+        }
+    }
+
+    /// Match a lowercased search term against family metadata and native names and ids.
+    #[must_use]
+    pub fn matches_query(&self, needle: &str) -> bool {
+        let contains = |s: &str| s.to_lowercase().contains(needle);
+        contains(&self.name)
+            || contains(&self.slug)
+            || contains(&self.provider_display_name)
+            || self.sub_provider.as_deref().is_some_and(contains)
+            || self.family.as_ref().is_some_and(|family| {
+                contains(&family.key)
+                    || contains(&family.label)
+                    || family.version.as_deref().is_some_and(contains)
+            })
+    }
+
     /// `describeModelCapabilities`: `Fast mode`, and `No reasoning` when `flag_missing_reasoning`
     /// (other models of the provider reason) and this discovered model has no reasoning control.
     /// Alias slugs (`default`, Cursor's `auto`) defer to the provider, so reasoning is unknown.
@@ -362,6 +438,18 @@ impl ModelOption {
     /// `"Claude Sonnet 4.6"` -> `"Sonnet 4.6"`, `"GPT-5.4"` stays.
     #[must_use]
     pub fn trigger_label(&self) -> String {
+        if self.family.is_some() {
+            return self.presentation().full_label();
+        }
+        self.trigger_title()
+    }
+
+    /// Compact name for a control that renders the version separately.
+    #[must_use]
+    pub fn trigger_title(&self) -> String {
+        if let Some(family) = &self.family {
+            return family.label.clone();
+        }
         let short = self
             .short_name
             .as_deref()
@@ -1093,10 +1181,14 @@ impl ModelCatalog {
                 item.availability,
                 Some(ServerProvidersItemItemAvailability::Unavailable)
             );
+            let classified = item
+                .models
+                .iter()
+                .any(|m| m.capabilities.as_ref().is_some_and(|c| c.family.is_some()));
             let models: Vec<ModelOption> = item
                 .models
                 .iter()
-                .map(|m| model_option_from_contract(item, &display_name, m))
+                .map(|m| model_option_from_contract(item, &display_name, m, classified))
                 .collect();
             let usable_sub_providers: Vec<&str> = item
                 .sub_providers
@@ -1241,7 +1333,9 @@ impl ModelCatalog {
                 .find(|p| p.instance_id == id)
                 .is_none_or(|p| p.ready)
         });
-        let has_pickable_favorite = self.pickable_models().any(|m| self.is_favorite(m));
+        let has_pickable_favorite = self
+            .pickable_models()
+            .any(|m| !m.is_legacy && self.is_favorite(m));
         if active_ready && has_pickable_favorite {
             Some(FAVORITES_TAB.to_owned())
         } else {
@@ -1254,47 +1348,46 @@ impl ModelCatalog {
         self.providers.iter().filter(|p| p.enabled)
     }
 
-    /// Returns the preferred default model across available providers, hidden models aside:
-    /// first ready provider's `is_default` model, else first model of a ready provider,
-    /// else any `is_default` model, else the very first model in the catalog.
+    /// Never auto-select a search-only release.
     #[must_use]
     pub fn default_model(&self) -> Option<&ModelOption> {
-        self.providers
+        self.pickable_models()
+            .filter(|m| !m.is_legacy)
+            .min_by_key(|m| !m.is_default)
+    }
+
+    /// Resolve a stored selection only on its own instance. A removed release must not
+    /// match another node, a similar name, or a newer member by substring.
+    #[must_use]
+    pub fn selection_model(&self, instance_id: &str, selection: &str) -> Option<&ModelOption> {
+        let group = self
+            .providers
             .iter()
-            .filter(|p| p.ready)
-            .flat_map(|p| p.models.iter())
-            .filter(|m| !self.is_hidden(m))
-            .find(|m| m.is_default)
+            .find(|p| p.instance_id == instance_id)?;
+        group
+            .models
+            .iter()
+            .find(|m| m.matches_selection(selection))
             .or_else(|| {
-                self.providers
+                group
+                    .models
                     .iter()
-                    .filter(|p| p.ready)
-                    .flat_map(|p| p.models.iter())
-                    .find(|m| !self.is_hidden(m))
+                    .find(|m| m.aliases.iter().any(|a| a == selection))
             })
-            .or_else(|| {
-                self.providers
-                    .iter()
-                    .flat_map(|p| p.models.iter())
-                    .find(|m| m.is_default)
-            })
-            .or_else(|| self.providers.iter().flat_map(|p| p.models.iter()).next())
     }
 
     /// Looks up a model by `(instance_id, slug)`, advertised alias, or short alias alone.
     #[must_use]
     pub fn find_model(&self, instance_id: Option<&str>, model_slug: &str) -> Option<&ModelOption> {
-        let exact = |m: &&ModelOption| m.slug == model_slug || m.name == model_slug;
-        if let Some(id) = instance_id
-            && let Some(group) = self.providers.iter().find(|p| p.instance_id == id)
-            && let Some(found) = group.models.iter().find(exact)
-        {
-            return Some(found);
-        }
+        let exact = |m: &&ModelOption| m.matches_selection(model_slug) || m.name == model_slug;
         let advertised_alias = |m: &&ModelOption| m.aliases.iter().any(|a| a == model_slug);
         if let Some(id) = instance_id
             && let Some(group) = self.providers.iter().find(|p| p.instance_id == id)
-            && let Some(found) = group.models.iter().find(advertised_alias)
+            && let Some(found) = group
+                .models
+                .iter()
+                .find(exact)
+                .or_else(|| group.models.iter().find(advertised_alias))
         {
             return Some(found);
         }
@@ -1373,39 +1466,23 @@ impl ModelCatalog {
     ) -> Vec<&ModelOption> {
         let trimmed = query.trim();
         if !trimmed.is_empty() {
-            let needle = trimmed.to_ascii_lowercase();
+            let needle = trimmed.to_lowercase();
             return self
                 .pickable_models()
-                .filter(|m| {
-                    m.name.to_ascii_lowercase().contains(&needle)
-                        || m.slug.to_ascii_lowercase().contains(&needle)
-                        || m.provider_display_name
-                            .to_ascii_lowercase()
-                            .contains(&needle)
-                        || m.sub_provider
-                            .as_deref()
-                            .is_some_and(|sp| sp.to_ascii_lowercase().contains(&needle))
-                })
+                .filter(|m| m.matches_query(&needle))
                 .collect();
         }
 
+        let visible = self.pickable_models().filter(|m| !m.is_legacy);
         if selected_provider == Some(FAVORITES_TAB) {
-            return self
-                .pickable_models()
-                .filter(|m| self.is_favorite(m))
-                .collect();
+            return visible.filter(|m| self.is_favorite(m)).collect();
         }
-
         if let Some(id) = selected_provider
-            && let Some(group) = self.providers.iter().find(|p| p.instance_id == id)
+            && self.providers.iter().any(|p| p.instance_id == id)
         {
-            return self
-                .pickable_models()
-                .filter(|m| m.instance_id == group.instance_id)
-                .collect();
+            return visible.filter(|m| m.instance_id == id).collect();
         }
-
-        self.pickable_models().collect()
+        visible.collect()
     }
 }
 
@@ -1413,7 +1490,12 @@ fn model_option_from_contract(
     provider: &ServerProvidersItemItem,
     display_name: &str,
     model: &ServerProvidersItemItemModelsItem,
+    classified: bool,
 ) -> ModelOption {
+    let family = model
+        .capabilities
+        .as_ref()
+        .and_then(|caps| caps.family.clone());
     let descriptors = model
         .capabilities
         .as_ref()
@@ -1458,7 +1540,10 @@ fn model_option_from_contract(
         aliases: model.aliases.clone().unwrap_or_default(),
         sub_provider: model.sub_provider.clone(),
         is_default: model.is_default.unwrap_or(false),
-        is_legacy: model.is_legacy.unwrap_or(false),
+        // Older peers have no family metadata. Preserve their native non-legacy rows.
+        is_legacy: model.is_legacy == Some(true)
+            || (classified && (family.is_none() || model.is_custom)),
+        family,
         is_new: model.badge.is_some(),
         is_custom: model.is_custom,
         has_capabilities: model.capabilities.is_some(),
@@ -3020,6 +3105,7 @@ mod tests {
             driver: driver.to_owned(),
             provider_display_name: "P".to_owned(),
             slug: name.to_ascii_lowercase(),
+            family: None,
             name: name.to_owned(),
             short_name: None,
             aliases: Vec::new(),

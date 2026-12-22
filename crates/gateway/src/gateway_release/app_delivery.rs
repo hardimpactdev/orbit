@@ -790,6 +790,7 @@ async fn promoted_station(
 
 #[derive(Debug, Clone)]
 struct AppReleaseMeta {
+    bundle_id: String,
     release_version: String,
     expected_cef_runtime: Option<SignedCefRuntimeBinding>,
 }
@@ -867,7 +868,15 @@ fn extract_meta_from_json(app: ApprovedMacApp, value: &Value) -> Option<AppRelea
         }
         _ => None,
     };
+    // Older publication manifests omitted the ID and used the primary identity.
+    let bundle_id = match value.get("bundle_id") {
+        None => app.bundle_id(),
+        Some(value) => value
+            .as_str()
+            .filter(|id| app.bundle().accepts_bundle_id(id))?,
+    };
     Some(AppReleaseMeta {
+        bundle_id: bundle_id.to_owned(),
         release_version,
         expected_cef_runtime,
     })
@@ -1204,7 +1213,7 @@ async fn reconcile_node(
         allowed_download_hosts: vec![allowed_host.to_owned()],
         expected_archive_sha256: latest.archive_sha256.clone(),
         expected_archive_bytes: latest.archive_bytes,
-        expected_bundle_id: app.bundle_id().to_owned(),
+        expected_bundle_id: meta.bundle_id.clone(),
         expected_team_id: app.team_id().to_owned(),
         expected_cef_runtime: meta.expected_cef_runtime.clone(),
         install_scope: app.default_install_scope(),

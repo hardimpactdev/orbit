@@ -4,6 +4,10 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## Devices and Remote Control, 22 December 2026
+
+Commander lists running Mac VMs whose Hub inventory reports Remote Control ready. Fleet events and manual refresh replace the list. Every screen connection gets a fresh Hub token and verifies the VM descriptor before upgrading to `/screen/ws`. An access denial, a mismatched instance or another viewer taking over stops automatic reconnects. The headless Devices test uses a fake Hub and a loopback Remote Control server.
+
 ## Full-duplex panel-service link, poisoned cut frames and `panel-service.log` (Panel Service 1a), 22 December 2026
 
 Mission Control and the other bridge panels reset to their start URL during normal use while every process stayed up. The link thread polled `recv_limited` with a 20 ms deadline (`LINK_POLL`) and ignored `TimedOut`; a deadline that fell inside a frame (2 KiB `SO_SNDLOWAT` writes, Darwin `poll` slack) cut it, the stream lost its framing, and the next read failed the link, so `RuntimeEvent::Lost` reset all seven panels. Nothing recorded it: link loss went to `stderr`, which is `/dev/null` in a Release GUI.

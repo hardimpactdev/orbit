@@ -255,6 +255,8 @@ pub struct ClientCaller {
     /// (`orbit-held-session`). Like a peer link it acts for that environment's agents, but it
     /// is not fenced: Orbit's node access grants it.
     pub orbit_held: bool,
+    /// A native orbit-agent prompt session. Never inferred from the client label.
+    pub task_relay: bool,
 }
 
 impl ClientCaller {

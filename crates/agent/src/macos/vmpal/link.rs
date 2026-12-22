@@ -156,6 +156,12 @@ impl Links {
 
     /// Closes the listener of Instance `instance`, its links and its socket, and forgets its observation.
     pub(crate) fn close(&self, instance: u64) {
+        if let Err(error) = self.try_close(instance) {
+            tracing::warn!(instance, %error, "cannot remove the VM link socket");
+        }
+    }
+
+    pub(super) fn try_close(&self, instance: u64) -> io::Result<()> {
         let forgot = {
             let mut state = self.shared.lock();
             if let Some(listener) = state.listeners.remove(&instance) {
@@ -166,12 +172,11 @@ impl Links {
             }
             state.observations.remove(&instance).is_some()
         };
-        if let Err(error) = remove(&self.socket(instance)) {
-            tracing::warn!(instance, %error, "cannot remove the VM link socket");
-        }
+        let result = remove(&self.socket(instance));
         if forgot {
             self.shared.changed.notify_one();
         }
+        result
     }
 
     /// Listens for every Instance of `instances` that has no listener yet, and removes the sockets of every other

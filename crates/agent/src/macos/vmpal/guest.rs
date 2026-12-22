@@ -835,6 +835,77 @@ mod tests {
         assert!(host.runs.borrow().is_empty());
     }
 
+    #[tokio::test]
+    async fn model_family_relay_uses_only_the_running_clones_loopback_forward() {
+        use axum::{
+            Json, Router,
+            http::HeaderMap,
+            routing::{get, post},
+        };
+        use orbit_agent::{conn_guest::GuestInstances, conn_relay::Relay};
+        use orbit_proto::rpc::ModelCatalogDeliver;
+        use serde_json::json;
+
+        struct Source(&'static str);
+        impl HostSource for Source {
+            fn host(&self) -> Result<Box<dyn Host>, String> {
+                let host = FakeHost::default();
+                host.answer(
+                    "list",
+                    ok(&json!({"vms":[{"name":"orbit-task-7","state":self.0}]}).to_string()),
+                );
+                host.answer("exec", ok(r#"{"sessionId":"0b6f1f0e-3c2a-4b8e-9d4f-2a1b3c4d5e6f","token":"fake-prompt"}"#));
+                Ok(Box::new(host))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ports = Ports::new(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        ports
+            .reserve(
+                7,
+                &super::super::Reservation {
+                    port: listener.local_addr().unwrap().port(),
+                    listen: Ipv4Addr::new(10, 44, 0, 6),
+                    environment: "env-7".into(),
+                    remote_control: None,
+                },
+            )
+            .unwrap();
+        let router = Router::new()
+            .route(
+                "/.well-known/t3/environment",
+                get(|| async { Json(json!({"environmentId":"env-7"})) }),
+            )
+            .route(
+                "/api/orbit/model-catalog",
+                post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert!(headers["authorization"] == "Bearer fake-prompt");
+                    assert_eq!(body["environmentId"], "env-7");
+                    Json(json!({"revision":body["revision"],"applied":true}))
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let call = ModelCatalogDeliver {
+            instance_id: Some(7),
+            environment_id: "env-7".into(),
+            catalog: serde_json::from_value(
+                json!({"schema_version":1,"revision":7,"families":[],"models":[]}),
+            )
+            .unwrap(),
+        };
+        let send = async |state| {
+            let guest = GuestInstances::new(VmGuest::new(Source(state), ports.clone()));
+            Relay::new(guest, "/srv/workspace")
+                .unwrap()
+                .model_catalog_deliver(call.clone(), |_| unreachable!())
+                .await
+        };
+        assert!(send("stopped").await.is_err());
+        assert_eq!(send("running").await.unwrap().revision, 7);
+    }
+
     #[test]
     fn the_guest_is_reached_at_its_reserved_loopback_port_and_nowhere_else() {
         let dir = tempfile::tempdir().unwrap();

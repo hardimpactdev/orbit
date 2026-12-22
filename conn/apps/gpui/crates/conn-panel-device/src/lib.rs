@@ -18,7 +18,7 @@ mod vm_screen;
 mod vm_stream;
 mod workspace;
 
-pub use self::vm_stream::{ScreenCandidate, ScreenCandidateKind};
+pub use self::vm_stream::ScreenCandidate;
 
 use conn_ui::a11y::ConnA11yExt as _;
 use gpui_kit::TestSupportExt as _;
@@ -198,6 +198,12 @@ fn stream_live(device: Option<bool>, vm: Option<bool>) -> bool {
 }
 
 impl EventEmitter<AnnotationAction> for DevicePanel {}
+
+/// The viewer requested a new Hub inventory snapshot.
+#[derive(Debug)]
+pub struct RefreshVirtualMachines;
+
+impl EventEmitter<RefreshVirtualMachines> for DevicePanel {}
 
 impl std::fmt::Debug for DevicePanel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -277,6 +277,7 @@ sequenceDiagram
             I--xG: Operation failed
             G->>D: Clear the request and any wait<br/>reservation kept for a retried start or cancel
             %%> What it does:
+            %%> - After the agent removes a fresh replica copy that failed its initial fleet check, a retried start keeps the Instance ID, node and source default. It checks capacity again and uses the current verified generation. An existing copy from another generation still fails with `instance.replica_conflict`.
             %%> - a preview Route the node refused fails the create too; core's rollback withdraws the copy's `pending` Route with the copy, so no preview outlives a failed create
             G--xC: Operation failed<br/>tasks.instance_operation_failed
           else copy succeeds

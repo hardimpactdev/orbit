@@ -1117,372 +1117,196 @@ fn a_task_agent_page_holds_its_machine_without_listing_it_and_lets_go_on_close(
 }
 
 #[gpui_kit::test]
-fn device_panel_demands_awake_macos_instances_while_open_and_releases_on_close(
+#[expect(
+    clippy::result_large_err,
+    reason = "tungstenite fixes the handshake callback error"
+)]
+fn device_panel_follows_hub_updates_and_connects_directly_to_remote_control(
     cx: &mut TestAppContext,
 ) {
-    use conn_desktop::orbit::tasks::PowerState;
-    use conn_desktop::orbit::{OrbitFleet, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
-    use conn_panel_device::ScreenCandidateKind;
-    use conn_state::RightPanelTab;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
-    let node = |id: &str, name: &str| OrbitServerTarget {
-        server_id: id.to_owned(),
-        label: name.to_owned(),
-        url: format!("http://10.44.0.18:3773/{name}"),
-        server_version: None,
-        registered_by: Some(name.to_owned()),
-        status: OrbitTargetStatus::Registered,
-        cleanup_pending: false,
-        kind: OrbitTargetKind::Node {
-            node_name: name.to_owned(),
-            roles: Vec::new(),
-            is_primary_agent: false,
-        },
+    use crate::live::RT;
+    use conn_desktop::orbit::gateway::BoxFuture;
+    use conn_desktop::orbit::{
+        GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitFleetClient,
+        orbit_realtime_event,
     };
-    let inst = |id: &str, instance_id: i64, node_name: &str, power: PowerState| OrbitServerTarget {
-        server_id: id.to_owned(),
-        label: format!("task-{instance_id}"),
-        url: format!("http://10.44.0.18:38{instance_id}"),
-        server_version: None,
-        registered_by: Some(node_name.to_owned()),
-        status: OrbitTargetStatus::Registered,
-        cleanup_pending: false,
-        kind: OrbitTargetKind::Instance {
-            instance_id,
-            instance_name: format!("task-{instance_id}"),
-            project_id: Some(1),
-            project_name: Some("orbit".to_owned()),
-            project_slug: Some("orbit".to_owned()),
-            node_name: Some(node_name.to_owned()),
-            instance_url: None,
-            power_state: Some(power),
-        },
-    };
-
-    let mut fleet = OrbitFleet::from_targets(
-        vec![
-            node("env-studio", "studio"),
-            node("env-beast", "beast"),
-            inst("env-mac-awake", 538, "studio", PowerState::Running),
-            inst("env-mac-asleep", 539, "studio", PowerState::Stopped),
-            inst("env-linux-awake", 540, "beast", PowerState::Running),
-            inst("env-ungranted-mac", 541, "other-mac", PowerState::Running),
-        ],
-        None,
-    );
-    fleet.registry_nodes = serde_json::from_value(serde_json::json!([
-        {"name": "studio", "host": "10.44.0.18", "wireguard_ip": "10.44.0.18", "online": true, "platform": "macos"},
-        {"name": "beast", "host": "10.44.0.7", "wireguard_ip": "10.44.0.7", "online": true, "platform": "linux"},
-        {"name": "other-mac", "host": "10.44.0.19", "wireguard_ip": "10.44.0.19", "online": true, "platform": "macos"}
-    ]))
-    .expect("registry nodes");
-
-    let (_, app) = mount_app(cx);
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.set_shell(kitchen_sink_shell(), cx);
-            app.select_thread("thread-selected", cx);
-            app.set_fleet_for_test(fleet);
-        });
-    });
-
-    // Closed: no Instance is demanded or planned.
-    cx.read(|cx| {
-        let app = app.read(cx);
-        assert!(!app.linked_demand_for_test().contains("env-mac-awake"));
-        assert!(
-            !app.planned_pairings_for_test()
-                .iter()
-                .any(|id| id == "env-mac-awake")
-        );
-    });
-
-    // Open Devices panel: awake Instance on granted macOS node enters demand and the linked plan.
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.select_right_panel_tab(RightPanelTab::Device, cx);
-        });
-    });
-    cx.read(|cx| {
-        let app = app.read(cx);
-        let demand = app.linked_demand_for_test();
-        let planned = app.planned_pairings_for_test();
-        assert!(demand.contains("env-mac-awake"), "demand: {demand:?}");
-        assert!(
-            planned.iter().any(|id| id == "env-mac-awake"),
-            "awake macOS instance in plan: {planned:?}"
-        );
-        for excluded in ["env-mac-asleep", "env-linux-awake", "env-ungranted-mac"] {
-            assert!(
-                !demand.contains(excluded),
-                "{excluded} must not be demanded: {demand:?}"
-            );
-            assert!(
-                !planned.iter().any(|id| id == excluded),
-                "{excluded} must not be in plan: {planned:?}"
-            );
-        }
-        assert!(
-            app.linked_instance_settings_for_test().is_empty(),
-            "discovery never flips Settings opt-in"
-        );
-        let candidates = app.screen_candidates_for_test();
-        let mac_vm = candidates
-            .iter()
-            .find(|c| c.key == "env-mac-awake")
-            .expect("demanded macOS instance appears as connecting candidate");
-        assert!(mac_vm.connection.is_none(), "not connected yet");
-        assert_eq!(mac_vm.kind, ScreenCandidateKind::Instance);
-        assert!(
-            !candidates.iter().any(|c| c.key == "env-mac-asleep"),
-            "asleep instance never becomes a candidate"
-        );
-    });
-
-    // Closing the right panel drops discovery demand and removes the Instance from the plan.
-    cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
-    cx.read(|cx| {
-        let app = app.read(cx);
-        assert!(!app.linked_demand_for_test().contains("env-mac-awake"));
-        assert!(
-            !app.planned_pairings_for_test()
-                .iter()
-                .any(|id| id == "env-mac-awake")
-        );
-        assert!(
-            !app.screen_candidates_for_test()
-                .iter()
-                .any(|c| c.key == "env-mac-awake")
-        );
-    });
-
-    // Reopening the Devices tab restores demand; switching to Files releases it again.
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.select_right_panel_tab(RightPanelTab::Device, cx);
-        });
-    });
-    cx.read(|cx| {
-        assert!(
-            app.read(cx)
-                .planned_pairings_for_test()
-                .iter()
-                .any(|id| id == "env-mac-awake")
-        );
-    });
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.select_right_panel_tab(RightPanelTab::Files, cx);
-        });
-    });
-    cx.read(|cx| {
-        let app = app.read(cx);
-        assert!(!app.linked_demand_for_test().contains("env-mac-awake"));
-        assert!(
-            !app.planned_pairings_for_test()
-                .iter()
-                .any(|id| id == "env-mac-awake")
-        );
-    });
-}
-
-#[gpui_kit::test]
-fn device_discovery_pending_reasons_and_recovery_to_connected_probe(cx: &mut TestAppContext) {
-    use conn_client::{ConnectionStatus, Credential, ServerConfig};
-    use conn_desktop::orbit::tasks::PowerState;
-    use conn_desktop::orbit::{OrbitFleet, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
     use conn_state::RightPanelTab;
+    use futures::SinkExt as _;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    cx.executor().allow_parking();
-    let mut fleet = OrbitFleet::from_targets(
-        vec![
-            OrbitServerTarget {
-                server_id: "env-studio".to_owned(),
-                label: "studio".to_owned(),
-                url: "http://10.44.0.18:3773".to_owned(),
-                server_version: None,
-                registered_by: Some("studio".to_owned()),
-                status: OrbitTargetStatus::Registered,
-                cleanup_pending: false,
-                kind: OrbitTargetKind::Node {
-                    node_name: "studio".to_owned(),
-                    roles: Vec::new(),
-                    is_primary_agent: false,
-                },
-            },
-            OrbitServerTarget {
-                server_id: "env-mac-581".to_owned(),
-                label: "task-581".to_owned(),
-                url: "http://10.44.0.18:3800".to_owned(),
-                server_version: None,
-                registered_by: Some("studio".to_owned()),
-                status: OrbitTargetStatus::Registered,
-                cleanup_pending: false,
-                kind: OrbitTargetKind::Instance {
-                    instance_id: 581,
-                    instance_name: "task-581".to_owned(),
-                    project_id: Some(1),
-                    project_name: Some("orbit".to_owned()),
-                    project_slug: Some("orbit".to_owned()),
-                    node_name: Some("studio".to_owned()),
-                    instance_url: None,
-                    power_state: Some(PowerState::Running),
-                },
-            },
-        ],
-        None,
-    );
-    fleet.registry_nodes = serde_json::from_value(serde_json::json!([
-        {"name": "studio", "host": "10.44.0.18", "wireguard_ip": "10.44.0.18", "online": true, "platform": "macos"}
-    ]))
-    .expect("registry nodes");
-
-    let (_, app) = mount_app(cx);
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.set_shell(kitchen_sink_shell(), cx);
-            app.select_thread("thread-selected", cx);
-            app.set_fleet_for_test(fleet);
-            app.select_right_panel_tab(RightPanelTab::Device, cx);
-        });
-    });
-
-    let pending_reason = |cx: &mut TestAppContext| {
-        cx.read(|cx| {
-            app.read(cx)
-                .screen_candidates_for_test()
-                .into_iter()
-                .find(|c| c.key == "env-mac-581")
-                .map(|c| (c.connection.is_some(), c.pending))
-        })
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::{
+        Message,
+        handshake::server::{Request, Response},
+        protocol::CloseFrame,
     };
 
-    // Initial discovery row: Connecting… (no connection, no pending error).
-    assert_eq!(pending_reason(cx), Some((false, None)));
+    struct Hub {
+        url: String,
+        snapshots: AtomicUsize,
+        tokens: AtomicUsize,
+    }
 
-    // 1. Pairing failure surfaces its error immediately.
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.pairing_failed_for_test("env-mac-581", "Orbit refused session", cx);
-        });
-    });
-    assert_eq!(
-        pending_reason(cx),
-        Some((false, Some("Orbit refused session".to_owned())))
-    );
-
-    // 2. Repeated reconnect (attempts 1..2 stay Connecting, attempt >= 3 reports "Can't connect").
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            // Clear the earlier pairing failure by simulating a Connected then Reconnecting edge.
-            app.set_linked_status_for_test("env-mac-581", ConnectionStatus::Connected, cx);
-            app.set_linked_status_for_test(
-                "env-mac-581",
-                ConnectionStatus::Reconnecting { attempt: 2 },
-                cx,
-            );
-        });
-    });
-    assert_eq!(
-        pending_reason(cx),
-        Some((false, None)),
-        "attempt 2 stays Connecting…"
-    );
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.set_linked_status_for_test(
-                "env-mac-581",
-                ConnectionStatus::Reconnecting { attempt: 3 },
-                cx,
-            );
-        });
-    });
-    assert_eq!(
-        pending_reason(cx),
-        Some((false, Some("Can't connect".to_owned())))
-    );
-
-    // 3. A held connection whose QUIC pin fails surfaces "Certificate mismatch".
-    let trust_reject_url = crate::live::RT.block_on(async {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let body = serde_json::json!({
-            "environmentId": "env-mac-581",
-            "binaryProtocolVersion": 3,
-            "quic": {
-                "port": addr.port(),
-                "certSha256": "invalid-pin-must-reject",
-                "alpn": "conn-v3"
-            }
-        })
-        .to_string();
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let body = body.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    let _ = stream.read(&mut buf).await;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
+    impl GatewayTransport for Hub {
+        fn send(
+            &self,
+            request: GatewayRequest,
+        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            let data = match request.path.as_str() {
+                "/nodes" => {
+                    json!([{"name":"studio","platform":"macos","host":"studio","wireguard_ip":"10.44.0.18","online":true}])
+                }
+                "/projects" => json!([]),
+                "/instances" => {
+                    let awake = self.snapshots.fetch_add(1, Ordering::SeqCst) == 0;
+                    json!([{"id":581,"name":"task-581","node":"studio","status":"active",
+                        "power":if awake {"awake"} else {"asleep"}, "remote_control":"ready",
+                        "conn":{"environment_id":"factory-581","url":"http://127.0.0.1:9"}}])
+                }
+                "/instances/581/remote-control/token" => {
+                    assert_eq!(
+                        request,
+                        GatewayRequest::post("/instances/581/remote-control/token").at_root()
                     );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                });
-            }
-        });
-        url::Url::parse(&format!("http://{addr}")).expect("url")
-    });
-
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.connect_linked_for_test(
-                "env-mac-581",
-                ServerConfig {
-                    http_base_url: trust_reject_url,
-                    credential: Credential::Bearer("tok".to_owned()),
-                },
-                cx,
-            );
-        });
-    });
-
-    let quic_disabled = std::env::var("CONN_QUIC").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    });
-    if !quic_disabled {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            cx.run_until_parked();
-            if pending_reason(cx) == Some((false, Some("Certificate mismatch".to_owned()))) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "held connection with QUIC trust_rejected must surface Certificate mismatch, got {:?}",
-                pending_reason(cx)
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
+                    let number = self.tokens.fetch_add(1, Ordering::SeqCst) + 1;
+                    if number == 4 {
+                        return Box::pin(async {
+                            Ok(GatewayResponse {
+                                status: 403,
+                                body: json!({"error":{"code":"node_access.required","message":"revoked"}}).to_string(),
+                            })
+                        });
+                    }
+                    json!({"url":self.url, "token":format!("grant-{number}"), "expires_at":2_000_000_000})
+                }
+                path => panic!("unexpected discovery or Factory request {path}"),
+            };
+            Box::pin(async move {
+                Ok(GatewayResponse {
+                    status: 200,
+                    body: json!({"data":data}).to_string(),
+                })
+            })
         }
     }
 
-    // 4. A later Connected edge moves the candidate to a live connection with pending: None.
+    cx.executor().allow_parking();
+    let listener = RT.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let hub = Arc::new(Hub {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        snapshots: AtomicUsize::new(0),
+        tokens: AtomicUsize::new(0),
+    });
+    let remote = RT.spawn({
+        let hub = hub.clone();
+        async move {
+            for number in 1..=3 {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                assert_eq!(
+                    hub.tokens.load(Ordering::SeqCst),
+                    number,
+                    "grant before descriptor"
+                );
+                let mut buf = [0; 4096];
+                let n = tcp.read(&mut buf).await.unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(head.starts_with("get /.well-known/remote-control "));
+                assert!(!head.contains("authorization:"));
+                let body = r#"{"instance_id":581,"version":1}"#;
+                tcp.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+                drop(tcp);
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws =
+                    tokio_tungstenite::accept_hdr_async(tcp, |req: &Request, res: Response| {
+                        assert_eq!(req.uri().path(), "/screen/ws");
+                        assert_eq!(
+                            req.headers()["authorization"].to_str().unwrap(),
+                            format!("Bearer grant-{number}")
+                        );
+                        Ok(res)
+                    })
+                    .await
+                    .unwrap();
+                // Lose the first and third sockets without a reason. The second is taken over.
+                if number == 2 {
+                    ws.send(Message::Close(Some(CloseFrame {
+                        code: 4409.into(),
+                        reason: "replaced by a newer viewer".into(),
+                    })))
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+    });
+
+    let (window, app) = mount_app(cx);
+    let (events, rx) = tokio::sync::broadcast::channel(4);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.set_linked_status_for_test("env-mac-581", ConnectionStatus::Connected, cx);
-        });
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.follow_fleet_for_test(OrbitFleetClient::new(hub.clone()), rx, cx);
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+        })
     });
-    assert_eq!(
-        pending_reason(cx),
-        Some((true, None)),
-        "Connected moves candidate onto its live connection for normal probing"
-    );
+    let wait = |cx: &mut TestAppContext, label: &str| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            cx.run_until_parked();
+            if super::labelled(cx, window, label) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing {label}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let update = orbit_realtime_event("instance.updated").unwrap();
+    events.send(update).unwrap();
+    wait(cx, "Open task-581 screen");
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert!(!app.linked_demand_for_test().contains("factory-581"));
+        assert!(
+            !app.planned_pairings_for_test()
+                .iter()
+                .any(|id| id == "factory-581")
+        );
+    });
+    assert_eq!(hub.tokens.load(Ordering::SeqCst), 0);
+    super::click_row(cx, window, "Open task-581 screen", MouseButton::Left);
+    wait(cx, "taken over by another viewer");
+    assert_eq!(hub.tokens.load(Ordering::SeqCst), 2);
+    // Only an explicit reconnect may take the screen back. Losing that socket
+    // triggers one authorization recheck and the denial is final.
+    super::click_row(cx, window, "Reconnect", MouseButton::Left);
+    wait(cx, "access removed");
+    RT.block_on(remote).unwrap();
+    assert_eq!(hub.tokens.load(Ordering::SeqCst), 4);
+    assert_eq!(hub.snapshots.load(Ordering::SeqCst), 1);
+
+    events.send(update).unwrap();
+    drop(events);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while super::labelled(cx, window, "access removed") {
+        cx.run_until_parked();
+        assert!(Instant::now() < deadline, "stopped VM stayed open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(hub.snapshots.load(Ordering::SeqCst), 2);
+    assert!(!super::labelled(cx, window, "Open task-581 screen"));
+    assert_eq!(hub.tokens.load(Ordering::SeqCst), 4);
 }
 
 // --- 2B-3: the Tasks panel's agent page on an empty device cache -----------------------------

@@ -1,5 +1,4 @@
-//! Creation, power operations, destruction and orphan reconciliation for macOS VMPal clones. Reconciliation is tested but
-//! not yet run at startup; see the module note in `mod.rs`.
+//! Creation, power operations, destruction and startup reconciliation for macOS VMPal clones.
 //!
 //! `instance.create` runs its phases in this order, and a failure in any of them deletes the clone:
 //!
@@ -22,7 +21,7 @@
 //! All decisions live here against the [`Host`] trait, so Linux CI runs them with a fake host. VMPal addresses VMs by
 //! name, so the template and the clone are names here, never bundle paths.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::orbit_instance::OrbitInstance;
@@ -34,14 +33,15 @@ use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::cli::{DisplayPreset, GUEST_CONN_PORT, VmpalCommand};
-use super::done;
 use super::git::{FirstCheckout, Origin, apply_guest_bundle, prepare_host_bundle};
 use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GuestFile, GuestVm};
 use super::names::{clone_name, is_converge_clone, orbit_clone_instance, validate_template_name};
 use super::parse::{
-    VmEntry, is_vm_limit_error, orphans, parse_info, parse_list, parse_status, templates,
+    VmEntry, is_vm_limit_error, orphans, parse_info, parse_list, parse_status, stopped_identity,
+    templates,
 };
 use super::ports::MIN_PORT;
+use super::{TaskSweep, done};
 
 /// What one `vmpal` run answered.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -638,12 +638,21 @@ fn guest_command(name: &str, timeout: Duration, command: &[&str]) -> VmpalComman
     }
 }
 
+/// Only these public settings are exported to shells and the GUI session.
+fn proxy_environment() -> String {
+    let origin = format!("http://{}", super::INTERNET);
+    let bypass = orbit_proxy::no_proxy(&super::BRIDGE.to_string());
+    format!(
+        "HTTP_PROXY={origin}\nHTTPS_PROXY={origin}\nhttp_proxy={origin}\nhttps_proxy={origin}\nNO_PROXY={bypass}\nno_proxy={bypass}\n"
+    )
+}
+
 /// Only host-validated paths, modes and byte counts enter argv. Read the concatenated bytes from
 /// the unlinked file, replacing each destination without writing through a symlink or hard link.
 /// Exit 70 identifies a home file failure, 71 a model file failure.
 ///
-/// `$2` names the file that gets `ORBIT_INSTANCE_FILE=<home>/$3` appended after its bytes, where `<home>` is the
-/// installer's working directory (the guest account's home) resolved with `pwd -P`; an empty `$2` appends nothing.
+/// The .zshenv payload contains just the public proxy variables. Reuse those for launchd and
+/// append them to model.env ($2), then add the absolute Instance file path when $3 is present.
 const INSTALL_FILES: &str = r#"set -eu
 PATH=/usr/bin:/bin
 umask 077
@@ -677,7 +686,30 @@ while [ "$#" -gt 0 ]; do
     dd bs="$3" count=1 <&3 > "$tmp" 2>/dev/null
     [ "$(wc -c < "$tmp")" -eq "$3" ]
   fi
-  if [ -n "$env_file" ] && [ "$1" = "$env_file" ]; then
+  if [ "$1" = .zshenv ]; then
+    proxy=$(cat "$tmp")
+    if [ -f "$1" ]; then
+      awk '
+        /^# >>> Orbit proxy >>>$/ { if (managed) exit 1; managed=1; next }
+        /^# <<< Orbit proxy <<<$/ { if (!managed) exit 1; managed=0; next }
+        !managed
+        END { if (managed) exit 1 }
+      ' "$1" > "$tmp"
+    else
+      : > "$tmp"
+    fi
+    echo '# >>> Orbit proxy >>>' >> "$tmp"
+    while IFS='=' read -r key value; do
+      printf 'export %s=%s\n' "$key" "$value" >> "$tmp"
+      /bin/launchctl setenv "$key" "$value" </dev/null
+    done <<EOF
+$proxy
+EOF
+    echo '# <<< Orbit proxy <<<' >> "$tmp"
+  elif [ "$1" = "$env_file" ]; then
+    printf '%s\n' "$proxy" >> "$tmp"
+  fi
+  if [ "$1" = "$env_file" ] && [ -n "$instance_file" ]; then
     home=$(pwd -P)
     case "$home" in /*) ;; *) false ;; esac
     case "$home" in *"$nl"*) false ;; esac
@@ -703,11 +735,12 @@ fn install_guest_files(
     let file = GuestFile::new("install");
     let instance_file = params.conn.orbit_instance_file();
     let has_model = !model.env.is_empty() || !model.codex_config.is_empty();
-    let (env_file, instance_path) = if has_model && instance_file.is_some() {
-        (GUEST_MODEL_ENV, GUEST_INSTANCE_FILE)
+    let instance_path = if instance_file.is_some() {
+        GUEST_INSTANCE_FILE
     } else {
-        ("", "")
+        ""
     };
+    let proxy = proxy_environment();
     let mut command = Vec::from(
         [
             "/bin/sh",
@@ -715,7 +748,7 @@ fn install_guest_files(
             INSTALL_FILES,
             "orbit-guest",
             file.name(),
-            env_file,
+            GUEST_MODEL_ENV,
             instance_path,
         ]
         .map(String::from),
@@ -730,6 +763,7 @@ fn install_guest_files(
         .sum::<usize>();
     let mut payload = Zeroizing::new(Vec::with_capacity(
         bytes
+            + proxy.len()
             + model.env.len()
             + model.codex_config.len()
             + instance_file.as_ref().map_or(0, String::len),
@@ -751,6 +785,7 @@ fn install_guest_files(
         if let Some(content) = &instance_file {
             append(GUEST_INSTANCE_FILE, "0644", content);
         }
+        append(".zshenv", "0600", &proxy);
         append(GUEST_MODEL_ENV, "0600", &model.env);
         append(".codex/config.toml", "0644", &model.codex_config);
     } else if !has_home {
@@ -1014,27 +1049,115 @@ pub(crate) fn destroy(
     }))
 }
 
-/// Deletes the Orbit clones missing from `inventory` (the Instance IDs the Gateway knows).
-///
-/// Returns the clones removed. One clone that cannot be removed does not stop the rest; the first failure is returned
-/// after the sweep.
-///
-/// # Errors
-/// The list could not be read, or a clone could not be removed.
-// Unwired until the Gateway serves a node-scoped inventory of non-destroyed Instances; tests exercise it.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn reconcile_orphans(
-    host: &dyn Host,
-    inventory: &HashSet<u64>,
-) -> Result<Vec<String>, String> {
-    let listed = list(host)?;
+impl TaskSweep<'_> {
+    fn check(&self) -> Result<(), String> {
+        if self.cancel.is_cancelled() || Instant::now() >= self.deadline {
+            return Err("task VM reconciliation cancelled or expired".into());
+        }
+        Ok(())
+    }
+
+    fn list(&self) -> Result<Vec<VmEntry>, String> {
+        self.check()?;
+        let output = self.host.run_until(&VmpalCommand::List, self.deadline)?;
+        if !output.success {
+            return Err("cannot list task VMs".into());
+        }
+        parse_list(&output.stdout)
+    }
+
+    fn finish(&self, ports: &super::Ports, instance: u64) -> Result<(), String> {
+        self.routes.close(instance);
+        self.links
+            .try_close(instance)
+            .map_err(|e| format!("cannot remove state link: {e}"))?;
+        super::git::MirrorOrigin::new(self.state_dir)
+            .remove_mirror(instance)
+            .map_err(|e| format!("cannot remove task mirror: {e}"))?;
+        ports
+            .release(instance)
+            .map_err(|e| format!("cannot release task reservation: {e}"))
+    }
+
+    fn remove(
+        &self,
+        ports: &super::Ports,
+        instance: u64,
+        id: uuid::Uuid,
+        reservation: &super::Reservation,
+    ) -> Result<(), String> {
+        let name = clone_name(instance);
+        let current = self.list()?;
+        if stopped_identity(&current, &name) != Some(id)
+            || ports.reservation(instance).as_ref() != Some(reservation)
+        {
+            return Err("task VM identity, power or reservation changed".into());
+        }
+        self.check()?;
+        let deleted = self
+            .host
+            .run_until(&VmpalCommand::DeleteStopped { name }, self.deadline)?;
+        if !deleted.success {
+            return Err("VMPal refused to delete the stopped task VM".into());
+        }
+        if let Err(error) = ports.orphan_deleted(instance) {
+            tracing::warn!(instance, %error, "cannot record the task VM deletion for retry");
+        }
+        self.finish(ports, instance)
+    }
+}
+
+/// Keep discovery, the fresh Gateway read and all removals under the same lifecycle guard.
+/// Rechecks can disqualify an original candidate, never introduce one.
+pub(super) fn reconcile_orphans(
+    sweep: &TaskSweep<'_>,
+    inventory: impl FnOnce() -> Result<HashSet<u64>, String>,
+) -> Result<Vec<u64>, String> {
+    let listed = sweep.list()?;
+    let ports = super::Ports::new(sweep.state_dir);
+    let pending = ports
+        .deleted_orphans()
+        .map_err(|e| format!("cannot read task teardown records: {e}"))?;
+    // Only the reservation written after create verified the guest and its forward proves ownership.
+    let mut reservations = HashMap::new();
+    for vm in &listed {
+        sweep.check()?;
+        if let Some(instance) = orbit_clone_instance(&vm.name)
+            && let Some(reservation) = ports.reservation(instance)
+        {
+            reservations.insert(instance, reservation);
+        }
+    }
+    sweep.check()?;
+    let inventory = inventory()?;
+    sweep.check()?;
     let mut removed = Vec::new();
     let mut first_error = None;
-    for name in orphans(&listed, inventory) {
-        match remove_clone(host, &name) {
-            Ok(()) => removed.push(name),
-            Err(e) => {
-                first_error.get_or_insert(format!("{name}: {e}"));
+    for instance in pending {
+        sweep.check()?;
+        let name = clone_name(instance);
+        if !inventory.contains(&instance)
+            && !listed.iter().any(|vm| vm.name.eq_ignore_ascii_case(&name))
+            && ports
+                .orphan_cleanup_pending(instance)
+                .map_err(|e| format!("cannot confirm task teardown: {e}"))?
+            && let Err(error) = sweep.finish(&ports, instance)
+        {
+            tracing::warn!(instance, %error, "could not finish task VM cleanup");
+            first_error.get_or_insert(error);
+        }
+    }
+    for (instance, id) in orphans(&listed, &inventory) {
+        sweep.check()?;
+        let Some(reservation) = reservations.get(&instance) else {
+            tracing::warn!(instance, "keeping task VM without a trusted reservation");
+            continue;
+        };
+        match sweep.remove(&ports, instance, id, reservation) {
+            Ok(()) => removed.push(instance),
+            Err(error) => {
+                tracing::warn!(instance, %error, "could not reconcile orphaned task VM");
+                first_error.get_or_insert(error);
             }
         }
     }
@@ -1309,7 +1432,10 @@ pub(crate) mod fake {
     pub(crate) fn list_of(names: &[&str]) -> String {
         let vms: Vec<Value> = names
             .iter()
-            .map(|name| json!({"name": name, "state": "stopped"}))
+            .map(|name| {
+                let id = orbit_clone_instance(name).map(|id| uuid::Uuid::from_u128(id.into()));
+                json!({"name": name, "state": "stopped", "id": id})
+            })
             .collect();
         json!({ "vms": vms }).to_string()
     }
@@ -1397,6 +1523,12 @@ pub(crate) mod fake {
                 } = command
                 && (command.get(2).is_some_and(|s| s == INSTALL_FILES) || command[0] == "/bin/rm")
             {
+                let mut command = command.clone();
+                if command[0] == "/bin/sh" {
+                    // Record GUI environment writes without touching the host's launchd session.
+                    command[2] =
+                        command[2].replace("/bin/launchctl setenv", "echo >> launchctl.env");
+                }
                 let out = std::process::Command::new(&command[0])
                     .args(&command[1..])
                     .current_dir(home)
@@ -1415,7 +1547,7 @@ pub(crate) mod fake {
                     self.vms.borrow_mut().insert(clone.clone());
                     ok("")
                 }
-                VmpalCommand::Delete { name } => {
+                VmpalCommand::Delete { name } | VmpalCommand::DeleteStopped { name } => {
                     if *self.delete_fails.borrow()
                         || (cloned_before && *self.delete_fails_after_clone.borrow())
                     {
@@ -1869,7 +2001,7 @@ mod tests {
             (".orbit/notes", content, 0o600),
             (
                 ".config/orbit/model.env",
-                "ROUTER_TOKEN=placeholder-7\n",
+                &format!("ROUTER_TOKEN=placeholder-7\n{}", proxy_environment()),
                 0o600,
             ),
             (".codex/config.toml", "model_provider = \"orbit\"\n", 0o644),
@@ -1904,6 +2036,7 @@ mod tests {
             (".config", "model"),
             (".config/orbit", "model"),
             (".config/orbit/model.env", "model"),
+            (".zshenv", "model"),
             (".codex/config.toml", "model"),
         ] {
             let home = tempfile::tempdir().unwrap();
@@ -2005,6 +2138,75 @@ mod tests {
     }
 
     #[test]
+    fn mac_internet_door_guest_gets_proxy_variables_in_all_three_places() {
+        let home = tempfile::tempdir().unwrap();
+        let mut host = FakeHost::with_template("mac-base");
+        host.guest_home = Some(home.path().into());
+        std::fs::write(home.path().join(".zshenv"),
+            "export FIRST=1\n# >>> Orbit proxy >>>\nexport HTTP_PROXY=stale\n# <<< Orbit proxy <<<\nexport LAST=2\n"
+        ).unwrap();
+        run(&host, &task_order()).unwrap();
+        assert_eq!(host.copies.borrow().len(), 1);
+        assert_eq!(
+            guest_commands(&host)
+                .iter()
+                .filter(|cmd| cmd[2] == INSTALL_FILES)
+                .count(),
+            1
+        );
+        assert_clean(&host);
+        let model = read(&home, GUEST_MODEL_ENV);
+        let mut shell = String::from("export FIRST=1\nexport LAST=2\n# >>> Orbit proxy >>>\n");
+        let mut gui = String::new();
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
+            let value = if key.eq_ignore_ascii_case("NO_PROXY") {
+                "localhost,127.0.0.1,::1,192.168.64.1,.orbit,.test,.prod"
+            } else {
+                "http://192.168.64.1:3128"
+            };
+            assert!(
+                model.lines().any(|line| line == format!("{key}={value}")),
+                "{key}"
+            );
+            shell.push_str(&format!("export {key}={value}\n"));
+            gui.push_str(&format!("{key} {value}\n"));
+        }
+        shell.push_str("# <<< Orbit proxy <<<\n");
+        assert_eq!(read(&home, ".zshenv"), shell);
+        assert_eq!(read(&home, "launchctl.env"), gui);
+        #[cfg(target_os = "macos")]
+        {
+            let zsh = std::process::Command::new("/bin/zsh")
+                .env_clear()
+                .env("HOME", home.path())
+                .args(["-c", "/usr/bin/env"])
+                .output()
+                .unwrap();
+            assert!(zsh.status.success());
+            let exported = String::from_utf8(zsh.stdout).unwrap();
+            for entry in proxy_environment().lines() {
+                assert!(exported.lines().any(|line| line == entry), "{entry}");
+            }
+        }
+    }
+
+    #[test]
+    fn mac_internet_door_no_proxy_lists_bridge_and_private_tlds() {
+        let env = proxy_environment();
+        let bypass = "localhost,127.0.0.1,::1,192.168.64.1,.orbit,.test,.prod";
+        for key in ["NO_PROXY", "no_proxy"] {
+            assert!(env.lines().any(|line| line == format!("{key}={bypass}")));
+        }
+    }
+
+    #[test]
     fn guest_orbit_facts_written_in_the_one_transfer() {
         use std::os::unix::fs::MetadataExt;
         let (home, host, out) = run_in_home(&facts_order(json!({})));
@@ -2039,7 +2241,8 @@ mod tests {
         assert_eq!(
             read(&home, ".config/orbit/model.env"),
             format!(
-                "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}ORBIT_INSTANCE_FILE={}/.config/orbit/instance\n",
+                "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{}ORBIT_INSTANCE_FILE={}/.config/orbit/instance\n",
+                proxy_environment(),
                 canonical.display()
             )
         );
@@ -2100,14 +2303,17 @@ mod tests {
             let env = read(&home, ".config/orbit/model.env");
             assert_eq!(
                 env,
-                format!("ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}"),
+                format!(
+                    "ROUTER_TOKEN=placeholder-7\n{SERVICES_LINE}{}",
+                    proxy_environment()
+                ),
                 "{conn}"
             );
             let install = guest_commands(&host)
                 .into_iter()
                 .find(|c| c.get(2).is_some_and(|s| s == INSTALL_FILES))
                 .unwrap();
-            assert_eq!(install[5..7], ["", ""], "{conn}");
+            assert_eq!(install[5..7], [GUEST_MODEL_ENV, ""], "{conn}");
         }
     }
 
@@ -2745,38 +2951,6 @@ fi"#,
     }
 
     #[test]
-    fn reconciliation_removes_only_orbit_clones_the_gateway_does_not_know() {
-        let host = FakeHost::default();
-        host.answer(
-            "list",
-            ok(&list_of(&[
-                "mac-base",
-                "mac-vm",
-                "orbit-task-1",
-                "orbit-task-2",
-            ])),
-        );
-        for name in ["orbit-task-1", "orbit-task-2", "mac-base", "mac-vm"] {
-            host.vms.borrow_mut().insert(name.into());
-        }
-        let removed = reconcile_orphans(&host, &HashSet::from([1])).unwrap();
-        assert_eq!(removed, ["orbit-task-2"]);
-        let deleted: Vec<String> = host
-            .runs
-            .borrow()
-            .iter()
-            .filter_map(|c| match c {
-                VmpalCommand::Delete { name } => Some(name.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(deleted, ["orbit-task-2"]);
-        for kept in ["orbit-task-1", "mac-base", "mac-vm"] {
-            assert!(host.has_vm(kept), "{kept}");
-        }
-    }
-
-    #[test]
     fn the_sweep_removes_only_converge_clones_and_stops_running_ones_first() {
         let host = FakeHost::default();
         let listed = [
@@ -2870,13 +3044,5 @@ fi"#,
         assert_eq!(clone_instances(&host).unwrap(), [2, 9]);
         host.answer("list", ok("garbage"));
         assert!(clone_instances(&host).is_err());
-    }
-
-    #[test]
-    fn reconciliation_reads_nothing_it_cannot_parse() {
-        let host = FakeHost::default();
-        host.answer("list", ok("garbage"));
-        assert!(reconcile_orphans(&host, &HashSet::new()).is_err());
-        assert_eq!(host.words(), ["list"]);
     }
 }

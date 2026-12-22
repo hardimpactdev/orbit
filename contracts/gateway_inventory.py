@@ -455,7 +455,10 @@ def build(root: Path, document: Path, catalogue: Path | None, require_callers: b
     # The historical list stays its own regression fixture: it is joined, never counted as coverage.
     retire = data.get("retirement", {})
     hist_ids = {h["id"] for h in history}
-    for op_id in sorted(set(listed) ^ hist_ids):
+    # New generated consumers can postdate the fixture. They must name a served operation.
+    added = {op_id for op_id in listed.keys() - hist_ids
+             if listed[op_id]["kind"] == "generated" and op_id in doc_ids}
+    for op_id in sorted((set(listed) - added) ^ hist_ids):
         problems.append(f"operations.txt and {HISTORICAL} differ on {op_id}")
     hist = []
     for h in history:

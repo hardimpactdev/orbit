@@ -112,6 +112,8 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
             gate: Gate::new(started_ms),
             snapshot,
         });
+        #[cfg(target_os = "macos")]
+        tokio::spawn(remote_control::link::start(service.clone()));
         tokio::select! {
             served = server::serve(listener, filter, service) => served,
             () = terminated() => {

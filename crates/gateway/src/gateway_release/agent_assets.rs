@@ -75,7 +75,12 @@ pub(crate) async fn ensure_bootstrap_agent(
         .claim([Key::new(ResourceKind::BootstrapAgent, &commit)], None)
         .await
         .expect("an untimed bootstrap agent claim waits until free");
-    let dir = service.settings.root.join("artifacts/agent").join(&commit);
+    let dir = service
+        .settings
+        .layout
+        .root
+        .join("artifacts/agent")
+        .join(&commit);
     let cached = tokio::task::spawn_blocking({
         let (dir, commit) = (dir.clone(), commit.clone());
         move || cached_agent(&dir, &commit)

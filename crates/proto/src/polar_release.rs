@@ -49,6 +49,9 @@ pub const APPROVED_REPOSITORY: &str = "hardimpactdev/orbit";
 /// The public GitHub repository approved for Operator (`Operator.app`) Polar release builds.
 pub const OPERATOR_REPOSITORY: &str = "hardimpactdev/operator";
 
+/// The public GitHub repository approved for Vault (`Vault.app`) Polar release builds.
+pub const VAULT_REPOSITORY: &str = "hardimpactdev/vault";
+
 /// The sole Git ref recorded and accepted for Polar release builds.
 pub const APPROVED_REF: &str = "refs/heads/main";
 
@@ -82,6 +85,17 @@ pub struct ApprovedPolarExtension {
     pub xcent_filename: &'static str,
     /// Exact required `com.apple.security.application-groups` entries (empty when unused).
     pub required_app_groups: &'static [&'static str],
+    /// Exact required `keychain-access-groups` entries.
+    pub required_keychain_access_groups: &'static [&'static str],
+    /// Whether `com.apple.developer.authentication-services.autofill-credential-provider = true`
+    /// is required and allowed on this extension target.
+    pub requires_autofill_credential_provider: bool,
+    /// Exact direct-child `.bundle` resource directories permitted inside this `.appex`
+    /// (still enforcing zero Mach-Os, executables, symlinks, `_CodeSignature`, or nested bundles).
+    pub allowed_resource_bundles: &'static [&'static str],
+    /// Exact top-level `.js` resource filenames permitted directly inside this `.appex`
+    /// (e.g. Safari Web Extension scripts; `.js` remains forbidden everywhere else).
+    pub allowed_top_level_js: &'static [&'static str],
 }
 
 /// Nested custom keyboard extension shipped inside iOS `Operator.app`.
@@ -94,6 +108,10 @@ pub const OPERATOR_KEYBOARD_EXT: ApprovedPolarExtension = ApprovedPolarExtension
     profile_filename: "operator-keyboard.mobileprovision",
     xcent_filename: "OperatorKeyboard-Release.xcent",
     required_app_groups: &["group.com.nckrtl.operator"],
+    required_keychain_access_groups: &["9SVJ4SYB9B.com.nckrtl.operator.ios.keyboard"],
+    requires_autofill_credential_provider: false,
+    allowed_resource_bundles: &[],
+    allowed_top_level_js: &[],
 };
 
 /// Nested Live Activity WidgetKit extension shipped inside iOS `Operator.app`.
@@ -106,10 +124,54 @@ pub const OPERATOR_RECORDING_EXT: ApprovedPolarExtension = ApprovedPolarExtensio
     profile_filename: "operator-recording.mobileprovision",
     xcent_filename: "OperatorRecording-Release.xcent",
     required_app_groups: &[],
+    required_keychain_access_groups: &["9SVJ4SYB9B.com.nckrtl.operator.ios.recording"],
+    requires_autofill_credential_provider: false,
+    allowed_resource_bundles: &[],
+    allowed_top_level_js: &[],
 };
 
 const OPERATOR_EXTENSIONS: &[ApprovedPolarExtension] =
     &[OPERATOR_KEYBOARD_EXT, OPERATOR_RECORDING_EXT];
+
+/// Nested AutoFill Credential Provider extension shipped inside iOS `Vault.app`.
+pub const VAULT_AUTOFILL_EXT: ApprovedPolarExtension = ApprovedPolarExtension {
+    bundle_name: "VaultAutoFill.appex",
+    bundle_rel_path: "PlugIns/VaultAutoFill.appex",
+    bundle_id: "com.nckrtl.vault.autofill",
+    executable_name: "VaultAutoFill",
+    extension_point_id: "com.apple.authentication-services-credential-provider-ui",
+    profile_filename: "vault-autofill.mobileprovision",
+    xcent_filename: "VaultAutoFill-Release.xcent",
+    required_app_groups: &["group.com.nckrtl.vault"],
+    required_keychain_access_groups: &["9SVJ4SYB9B.com.nckrtl.vault.shared"],
+    requires_autofill_credential_provider: true,
+    allowed_resource_bundles: &["DesignKit_DesignKit.bundle"],
+    allowed_top_level_js: &[],
+};
+
+/// Nested Safari Web Extension shipped inside iOS `Vault.app`.
+pub const VAULT_SAFARI_EXT: ApprovedPolarExtension = ApprovedPolarExtension {
+    bundle_name: "VaultSafari.appex",
+    bundle_rel_path: "PlugIns/VaultSafari.appex",
+    bundle_id: "com.nckrtl.vault.safari",
+    executable_name: "VaultSafari",
+    extension_point_id: "com.apple.Safari.web-extension",
+    profile_filename: "vault-safari.mobileprovision",
+    xcent_filename: "VaultSafari-Release.xcent",
+    required_app_groups: &["group.com.nckrtl.vault"],
+    required_keychain_access_groups: &["9SVJ4SYB9B.com.nckrtl.vault.shared"],
+    requires_autofill_credential_provider: false,
+    allowed_resource_bundles: &["DesignKit_DesignKit.bundle"],
+    allowed_top_level_js: &[
+        "background.js",
+        "content.js",
+        "inline.js",
+        "picker.js",
+        "setup.js",
+    ],
+};
+
+const VAULT_EXTENSIONS: &[ApprovedPolarExtension] = &[VAULT_AUTOFILL_EXT, VAULT_SAFARI_EXT];
 
 /// Closed declarative allowlist of iOS applications approved for automated Polar delivery on
 /// `nick`.
@@ -127,11 +189,14 @@ pub enum ApprovedPolarApp {
     /// Operator iOS (`Operator.app`, `com.nckrtl.operator.ios` + `.appex` extensions) from
     /// `hardimpactdev/operator`.
     Operator,
+    /// Vault iOS (`Vault.app`, `com.nckrtl.vault` + `VaultAutoFill.appex` + `VaultSafari.appex`)
+    /// from `hardimpactdev/vault`.
+    Vault,
 }
 
 impl ApprovedPolarApp {
     /// All approved Polar apps in deterministic order.
-    pub const ALL: [Self; 2] = [Self::Commander, Self::Operator];
+    pub const ALL: [Self; 3] = [Self::Commander, Self::Operator, Self::Vault];
 
     /// Returns `true` when `self` is the default [`Self::Commander`] app (used for backwards-
     /// compatible wire serialization on [`PolarOrder`]).
@@ -147,12 +212,13 @@ impl ApprovedPolarApp {
         !matches!(self, Self::Commander)
     }
 
-    /// Stable machine-readable snake_case app slug (`"commander"`, `"operator"`).
+    /// Stable machine-readable snake_case app slug (`"commander"`, `"operator"`, `"vault"`).
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Commander => "commander",
             Self::Operator => "operator",
+            Self::Vault => "vault",
         }
     }
 
@@ -162,6 +228,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => APPROVED_REPOSITORY,
             Self::Operator => OPERATOR_REPOSITORY,
+            Self::Vault => VAULT_REPOSITORY,
         }
     }
 
@@ -171,6 +238,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => "Conn.app",
             Self::Operator => "Operator.app",
+            Self::Vault => "Vault.app",
         }
     }
 
@@ -180,6 +248,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => POLAR_BUNDLE_ID,
             Self::Operator => "com.nckrtl.operator.ios",
+            Self::Vault => "com.nckrtl.vault",
         }
     }
 
@@ -189,6 +258,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => "Conn",
             Self::Operator => "Operator",
+            Self::Vault => "Vault",
         }
     }
 
@@ -198,6 +268,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => "Commander",
             Self::Operator => "Operator",
+            Self::Vault => "Vault",
         }
     }
 
@@ -207,6 +278,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => "OrbitAppCommit",
             Self::Operator => "OperatorCommit",
+            Self::Vault => "VaultCommit",
         }
     }
 
@@ -216,6 +288,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => "Conn",
             Self::Operator => "Operator",
+            Self::Vault => "Vault",
         }
     }
 
@@ -225,6 +298,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => "conn/apps/ios/Conn.xcodeproj",
             Self::Operator => "ios/Operator.xcodeproj",
+            Self::Vault => "Vault.xcodeproj",
         }
     }
 
@@ -234,6 +308,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => POLAR_BASELINE_BUILD_NUMBER,
             Self::Operator => 45,
+            Self::Vault => 139,
         }
     }
 
@@ -243,6 +318,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => "conn-ios-signing",
             Self::Operator => "operator-ios-signing",
+            Self::Vault => "vault-ios-signing",
         }
     }
 
@@ -252,6 +328,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => "conn.mobileprovision",
             Self::Operator => "operator.mobileprovision",
+            Self::Vault => "vault.mobileprovision",
         }
     }
 
@@ -261,6 +338,7 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => "Conn-Release.xcent",
             Self::Operator => "Operator-Release.xcent",
+            Self::Vault => "Vault-Release.xcent",
         }
     }
 
@@ -270,6 +348,34 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => &[],
             Self::Operator => &["group.com.nckrtl.operator"],
+            Self::Vault => &["group.com.nckrtl.vault"],
+        }
+    }
+
+    /// Exact required `keychain-access-groups` entries for the outer `.app`.
+    #[must_use]
+    pub const fn required_keychain_access_groups(self) -> &'static [&'static str] {
+        match self {
+            Self::Commander => &["9SVJ4SYB9B.com.nckrtl.conn.ios"],
+            Self::Operator => &["9SVJ4SYB9B.com.nckrtl.operator.ios"],
+            Self::Vault => &["9SVJ4SYB9B.com.nckrtl.vault.shared"],
+        }
+    }
+
+    /// Whether `com.apple.developer.authentication-services.autofill-credential-provider = true`
+    /// is required and allowed on the outer `.app`.
+    #[must_use]
+    pub const fn requires_autofill_credential_provider(self) -> bool {
+        matches!(self, Self::Vault)
+    }
+
+    /// Exact required `VaultKeychainGroup` string inside outer and nested `.appex` `Info.plist`s
+    /// when applicable (`Some("9SVJ4SYB9B.com.nckrtl.vault.shared")` for `Vault`).
+    #[must_use]
+    pub const fn required_vault_keychain_group_plist(self) -> Option<&'static str> {
+        match self {
+            Self::Commander | Self::Operator => None,
+            Self::Vault => Some("9SVJ4SYB9B.com.nckrtl.vault.shared"),
         }
     }
 
@@ -280,12 +386,14 @@ impl ApprovedPolarApp {
         match self {
             Self::Commander => &[],
             Self::Operator => OPERATOR_EXTENSIONS,
+            Self::Vault => VAULT_EXTENSIONS,
         }
     }
 
     /// Builds the canonical `release_id` for a validated 40-char lowercase Git SHA:
     /// - `Self::Commander`: `"polar-<40hex>"` (exact backwards compatibility)
     /// - `Self::Operator`: `"polar-operator-<40hex>"`
+    /// - `Self::Vault`: `"polar-vault-<40hex>"`
     #[must_use]
     pub fn release_id_for_commit(self, source_commit: &str) -> Option<String> {
         if !is_valid_source_commit(source_commit) {
@@ -294,6 +402,7 @@ impl ApprovedPolarApp {
         Some(match self {
             Self::Commander => format!("polar-{source_commit}"),
             Self::Operator => format!("polar-operator-{source_commit}"),
+            Self::Vault => format!("polar-vault-{source_commit}"),
         })
     }
 
@@ -303,6 +412,7 @@ impl ApprovedPolarApp {
         let prefix = match self {
             Self::Commander => "polar-",
             Self::Operator => "polar-operator-",
+            Self::Vault => "polar-vault-",
         };
         release_id
             .strip_prefix(prefix)
@@ -901,6 +1011,9 @@ pub mod plist_validation {
         check_str("CFBundlePackageType", "APPL")?;
         check_str("DTPlatformName", "iphoneos")?;
         check_str(app.commit_plist_key(), expected_source_commit)?;
+        if let Some(expected_keychain_group) = app.required_vault_keychain_group_plist() {
+            check_str("VaultKeychainGroup", expected_keychain_group)?;
+        }
 
         let supported_platforms = dict
             .get("CFBundleSupportedPlatforms")
@@ -945,6 +1058,7 @@ pub mod plist_validation {
     /// marketing version parity, or stamped build number parity fail.
     pub fn validate_extension_ios_info_plist(
         dict: &plist::Dictionary,
+        app: ApprovedPolarApp,
         ext: &ApprovedPolarExtension,
         expected_marketing_version: &str,
         expected_build_number: Option<u64>,
@@ -965,6 +1079,9 @@ pub mod plist_validation {
         if let Some(build_number) = expected_build_number {
             let want_build = build_number.to_string();
             check_str("CFBundleVersion", &want_build)?;
+        }
+        if let Some(expected_keychain_group) = app.required_vault_keychain_group_plist() {
+            check_str("VaultKeychainGroup", expected_keychain_group)?;
         }
         let ext_point = dict
             .get("NSExtension")
@@ -1186,14 +1303,135 @@ mod tests {
             "PlugIns/OperatorRecording.appex"
         );
         assert!(op.extensions()[1].required_app_groups.is_empty());
+        assert_eq!(
+            cmd.required_keychain_access_groups(),
+            &["9SVJ4SYB9B.com.nckrtl.conn.ios"]
+        );
+        assert!(!cmd.requires_autofill_credential_provider());
+        assert_eq!(cmd.required_vault_keychain_group_plist(), None);
+        assert_eq!(
+            op.required_keychain_access_groups(),
+            &["9SVJ4SYB9B.com.nckrtl.operator.ios"]
+        );
+        assert!(!op.requires_autofill_credential_provider());
+        assert_eq!(op.required_vault_keychain_group_plist(), None);
+
+        let vault = ApprovedPolarApp::Vault;
+        assert_eq!(vault.slug(), "vault");
+        assert_eq!(vault.repository(), "hardimpactdev/vault");
+        assert_eq!(vault.bundle_name(), "Vault.app");
+        assert_eq!(vault.bundle_id(), "com.nckrtl.vault");
+        assert_eq!(vault.executable_name(), "Vault");
+        assert_eq!(vault.display_name(), "Vault");
+        assert_eq!(vault.commit_plist_key(), "VaultCommit");
+        assert_eq!(vault.scheme(), "Vault");
+        assert_eq!(vault.project_path(), "Vault.xcodeproj");
+        assert_eq!(vault.baseline_build_number(), 139);
+        assert_eq!(vault.signing_config_dir(), "vault-ios-signing");
+        assert_eq!(vault.outer_profile_filename(), "vault.mobileprovision");
+        assert_eq!(vault.outer_xcent_filename(), "Vault-Release.xcent");
+        assert_eq!(vault.required_app_groups(), &["group.com.nckrtl.vault"]);
+        assert_eq!(
+            vault.required_keychain_access_groups(),
+            &["9SVJ4SYB9B.com.nckrtl.vault.shared"]
+        );
+        assert!(vault.requires_autofill_credential_provider());
+        assert_eq!(
+            vault.required_vault_keychain_group_plist(),
+            Some("9SVJ4SYB9B.com.nckrtl.vault.shared")
+        );
+        assert!(vault.requires_multi_app_capability());
+        assert_eq!(
+            vault.release_id_for_commit(SAMPLE_COMMIT).as_deref(),
+            Some(format!("polar-vault-{SAMPLE_COMMIT}").as_str())
+        );
+        assert_eq!(vault.extensions().len(), 2);
+        assert_eq!(vault.extensions()[0], VAULT_AUTOFILL_EXT);
+        assert_eq!(vault.extensions()[1], VAULT_SAFARI_EXT);
+        assert_eq!(
+            vault.extensions()[0].bundle_rel_path,
+            "PlugIns/VaultAutoFill.appex"
+        );
+        assert_eq!(
+            vault.extensions()[0].extension_point_id,
+            "com.apple.authentication-services-credential-provider-ui"
+        );
+        assert!(vault.extensions()[0].requires_autofill_credential_provider);
+        assert_eq!(
+            vault.extensions()[0].allowed_resource_bundles,
+            &["DesignKit_DesignKit.bundle"]
+        );
+        assert!(vault.extensions()[0].allowed_top_level_js.is_empty());
+        assert_eq!(
+            vault.extensions()[1].bundle_rel_path,
+            "PlugIns/VaultSafari.appex"
+        );
+        assert_eq!(
+            vault.extensions()[1].extension_point_id,
+            "com.apple.Safari.web-extension"
+        );
+        assert!(!vault.extensions()[1].requires_autofill_credential_provider);
+        assert_eq!(
+            vault.extensions()[1].allowed_resource_bundles,
+            &["DesignKit_DesignKit.bundle"]
+        );
+        assert_eq!(
+            vault.extensions()[1].allowed_top_level_js,
+            &[
+                "background.js",
+                "content.js",
+                "inline.js",
+                "picker.js",
+                "setup.js",
+            ]
+        );
 
         // Cross-app release_id validation fails closed.
         let cmd_id = cmd.release_id_for_commit(SAMPLE_COMMIT).unwrap();
         let op_id = op.release_id_for_commit(SAMPLE_COMMIT).unwrap();
+        let vault_id = vault.release_id_for_commit(SAMPLE_COMMIT).unwrap();
         assert!(cmd.is_valid_release_id(&cmd_id));
         assert!(!cmd.is_valid_release_id(&op_id));
+        assert!(!cmd.is_valid_release_id(&vault_id));
         assert!(op.is_valid_release_id(&op_id));
         assert!(!op.is_valid_release_id(&cmd_id));
+        assert!(!op.is_valid_release_id(&vault_id));
+        assert!(vault.is_valid_release_id(&vault_id));
+        assert!(!vault.is_valid_release_id(&cmd_id));
+        assert!(!vault.is_valid_release_id(&op_id));
+
+        // Vault order round-trip and baseline 139 enforcement (140 allowed, 139 refused).
+        let vault_prep = PolarOrder::Prepare {
+            app: ApprovedPolarApp::Vault,
+            release_id: vault_id.clone(),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 555_100,
+            ci_run_attempt: 1,
+            ci_artifact_id: 999_100,
+            input: sample_input(),
+        };
+        vault_prep.validate().expect("vault prepare valid");
+        let vault_prep_wire = serde_json::to_value(&vault_prep).expect("serialize vault prepare");
+        assert_eq!(vault_prep_wire["app"], json!("vault"));
+        assert_eq!(
+            serde_json::from_value::<PolarOrder>(vault_prep_wire).expect("round trip"),
+            vault_prep
+        );
+        let mk_vault_deliver = |build: &str| PolarOrder::Deliver {
+            app: ApprovedPolarApp::Vault,
+            release_id: vault_id.clone(),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 555_100,
+            ci_run_attempt: 1,
+            build_number: build.into(),
+            unsigned_sha256: Sha256Hex::parse(SAMPLE_SHA_A).expect("sha"),
+            evidence_sha256: Sha256Hex::parse(SAMPLE_SHA_B).expect("sha"),
+        };
+        mk_vault_deliver("140")
+            .validate()
+            .expect("vault build 140 valid (> 139)");
+        assert!(mk_vault_deliver("139").validate().is_err());
+        assert!(mk_vault_deliver("138").validate().is_err());
     }
 
     #[test]

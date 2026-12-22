@@ -347,6 +347,8 @@ pub const MACOS_MANAGERS: &[&str] = &[
 
 /// Refreshes observed fields (`installed_version`, `display_name`, `available_version`,
 /// `needs_quit`, `updates_checked_at`) on already-adopted macOS Tools from a node's latest state.
+/// After a failed update, only a successful manager check refreshes `available_version` and
+/// `updates_checked_at`. All other fields retain their values from the failed operation.
 ///
 /// Unadopted packages are never inserted and existing rows are never deleted; adoption and removal
 /// remain explicit operations. Emits `tool.updated` (without echoing `managed.changed` back to the
@@ -373,9 +375,15 @@ pub async fn refresh_macos_observed(
         let existing = list(node).await?;
         let mut changed = false;
 
-        for t in existing.iter().filter(|t| {
-            t.status == "installed" && t.owned && MACOS_MANAGERS.contains(&t.manager.as_str())
-        }) {
+        for t in existing
+            .iter()
+            .filter(|t| t.owned && MACOS_MANAGERS.contains(&t.manager.as_str()))
+        {
+            let failed_update = match (t.status.as_str(), t.failed_operation.as_deref()) {
+                ("installed", _) => false,
+                ("failed", Some("update")) => true,
+                _ => continue,
+            };
             let Some(version) = observed_tools
                 .get(&t.manager)
                 .and_then(|pkgs| pkgs.get(&t.package))
@@ -399,6 +407,8 @@ pub async fn refresh_macos_observed(
                         pending.is_some_and(|u| u.needs_quit),
                         updates_checked_at.or(t.updates_checked_at),
                     )
+                } else if failed_update {
+                    continue;
                 } else if t.available_version.as_deref() == Some(version.as_str()) {
                     (None, false, t.updates_checked_at)
                 } else {
@@ -415,17 +425,22 @@ pub async fn refresh_macos_observed(
             let needs_quit_changed = t.needs_quit != needs_quit;
             let first_check = t.updates_checked_at.is_none() && next_checked_at.is_some();
             let checked_at_changed = t.updates_checked_at != next_checked_at;
-            let visible_changed = version_changed
-                || name_changed
-                || available_changed
-                || needs_quit_changed
-                || first_check;
+            let visible_changed = available_changed
+                || first_check
+                || (!failed_update && (version_changed || name_changed || needs_quit_changed));
 
             if !visible_changed && !checked_at_changed {
                 continue;
             }
 
-            if version_changed {
+            if failed_update {
+                sql("UPDATE tools SET available_version = ?2, updates_checked_at = ?3 WHERE id = ?1")?
+                    .bind(t.id)
+                    .bind(available_version)
+                    .bind(next_checked_at.map(ts))
+                    .update()
+                    .await?;
+            } else if version_changed {
                 let confirmed = Intent {
                     desired_version: t.desired_version.clone(),
                     version_constraint: t.version_constraint.clone(),

@@ -234,6 +234,9 @@ impl StationPin {
 /// session token or an error message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationObservation {
+    /// Local provider work still needs a node order, even on a host without roles.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_cli_pending: bool,
     /// The state of the host install under `<runtime_root>/conn-server`.
     pub install: StationInstall,
     /// The release ID `<runtime_root>/conn-server/current` names when that release is complete: the archive SHA-256

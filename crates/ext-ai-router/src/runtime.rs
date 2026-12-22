@@ -118,7 +118,12 @@ impl Worker {
             stopping,
         );
         laravel::task::background(async move {
-            task.await;
+            let relay = orbit_gateway_core::conn_relay::catalog::follow(BUCKET, CATALOG_KEY);
+            tokio::pin!(task);
+            tokio::select! {
+                () = &mut task => (),
+                () = relay => task.await,
+            }
             let _ = done.send(());
             Ok(())
         })

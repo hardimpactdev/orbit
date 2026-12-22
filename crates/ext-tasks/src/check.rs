@@ -184,7 +184,7 @@ fn timed_output(mut summary: Value, elapsed: Duration) -> HostResult<OperationOu
     OperationOutput::new(summary)
 }
 
-/// Keep the settlement verdict and timing only. Diagnostics belong to the live review.
+/// Keep the settlement verdict and timing without command output.
 fn summary(
     task: i64,
     commit: &Commit,
@@ -247,10 +247,6 @@ pub(crate) async fn refusal(task: i64, pending: &PendingCheck) -> HostResult<Opt
     {
         Some(
             "The conflict round must deliver a new merge commit of the published head and the base.",
-        )
-    } else if pending.correction_base.as_ref() == Some(commit) {
-        Some(
-            "The correction must deliver a new commit. The submitted commit is the prior approved candidate.",
         )
     } else {
         None

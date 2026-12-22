@@ -630,9 +630,7 @@ async fn brief_review_restart_sweep_skips_an_unapproved_todo_task(_app: Applicat
 }
 
 #[laravel::test(app = app)]
-async fn a_saved_and_started_backlog_task_stays_in_backlog_across_a_gateway_restart(
-    _app: Application,
-) {
+async fn task_review_boundary_save_and_start_recovered_once(_app: Application) {
     let fake = fake("awake").await;
     let host = fake.host();
     tasks_store::sql(
@@ -652,7 +650,7 @@ async fn a_saved_and_started_backlog_task_stays_in_backlog_across_a_gateway_rest
         &json!({
             "project_id": 1,
             "title": "Work",
-            "brief": "Fix checkout",
+            "brief": "## Problem\n- Broken checkout.\n## Expected outcome\n- Works.\n## Guardrails\n- Preserve cart.\n## Proof\n- Inspect cart.",
             "deliverables": [{"id": "look", "type": "review", "description": "Reads well."}],
             "submission_id": "0193f6d2-7a41-7c3e-9a55-3f1c2b7d8e91",
             "start": true,
@@ -664,8 +662,7 @@ async fn a_saved_and_started_backlog_task_stays_in_backlog_across_a_gateway_rest
     assert_eq!(created["status"], "backlog");
     assert_eq!(created["ready_at"], serde_json::Value::Null);
     assert!(created["start_requested_at"].is_string(), "{created}");
-    // Even an approved brief does not let a restart dispatch it: only the move to todo queues its start.
-    crate::brief_review::approve_for_test(id).await;
+    crate::brief_review::recover_requested().await.unwrap();
 
     // The Gateway's start: flag stranded tasks, queue unqueued todo tasks, resume requested starts, reconcile turns.
     crate::lifecycle::flag_stranded(&*host).await.unwrap();
@@ -685,6 +682,38 @@ async fn a_saved_and_started_backlog_task_stays_in_backlog_across_a_gateway_rest
     assert!(
         fake.operation_inputs().is_empty(),
         "no tasks.provision Operation started"
+    );
+    // Crash after the exact manual verdict commits, before the promotion callback.
+    assert!(
+        crate::brief_review::insert(
+            id,
+            1,
+            crate::brief_review::BriefVerdict::Approved,
+            "operator",
+            None,
+            Utc::now()
+        )
+        .await
+        .unwrap()
+    );
+    for _ in 0..2 {
+        crate::brief_review::recover_requested().await.unwrap();
+        crate::lifecycle::resume_waiting(&host, None, crate::lifecycle::Claim::Try)
+            .await
+            .unwrap();
+        crate::lifecycle::starts_settled().await;
+    }
+    assert_eq!(
+        tasks_store::task_instance(id).await.unwrap().unwrap().name,
+        binding.name
+    );
+    assert_eq!(tasks::find(id).await.unwrap().status, "todo");
+    assert_eq!(
+        fake.operation_inputs()
+            .iter()
+            .filter(|(_, name, _)| name == "tasks.provision")
+            .count(),
+        1
     );
 }
 

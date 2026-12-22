@@ -288,28 +288,7 @@ fn unpack_node(archive: &Path, version: &str, into: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// How many more times a just-unpacked executable is started while the kernel refuses it as busy.
-const BUSY_RETRIES: u32 = 5;
-
-/// Runs the command `build` makes, again (up to [`BUSY_RETRIES`] more times, 10 ms apart and doubling) while the kernel
-/// refuses its just-unpacked program as busy (`ETXTBSY`). A process another thread of the agent forks while the file
-/// is still open for writing holds that handle until it runs its own program, so the refusal ends within milliseconds.
-pub(super) fn run_unpacked(
-    build: impl Fn() -> BoundedCommand,
-) -> Result<orbit_command::Output, orbit_command::Error> {
-    let mut attempt = 0;
-    loop {
-        match build().run() {
-            Err(orbit_command::Error::Spawn(error))
-                if error.raw_os_error() == Some(libc::ETXTBSY) && attempt < BUSY_RETRIES =>
-            {
-                std::thread::sleep(Duration::from_millis(10 << attempt));
-                attempt += 1;
-            }
-            other => return other,
-        }
-    }
-}
+pub(super) use super::stage::run_unpacked;
 
 /// Runs `node --version` with an empty environment and a scratch home.
 fn run_node(node: &Path, version: &str) -> Result<String, String> {

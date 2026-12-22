@@ -10,22 +10,34 @@ sequenceDiagram
   alt Manual deploy or rollback
     C->>G: Request a full commit or retained release ID
     alt Access denied
+      %% outcome: unknown-peer | G | 403 | peer.identity_unknown | The Gateway cannot identify the peer.
+      %% outcome: forbidden-origin | G | 403 | peer.origin_forbidden | The browser origin is forbidden.
+      %% outcome: missing-access | G | 403 | node_access.required | The peer lacks Node access.
       G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
     else Invalid request
+      %% outcome: invalid-commit | G | 422 | gateway.release_commit_invalid | Deploy requires a full lowercase commit.
+      %% outcome: invalid-release | G | 422 | gateway.release_id_invalid | Rollback requires a retained release ID.
+      %% outcome: invalid-request | G | 422 | validation.failed | The request fails validation.
       G--xC: 422 gateway.release_commit_invalid · gateway.release_id_invalid · validation.failed
     else Accepted request already recorded for this key
       G-->>C: 202 Existing release record
     end
     G->>D: Check for an active release and the serving Node
     alt Release active, unmanaged Gateway or current target
+      %% outcome: release-active | G | 409 | gateway.release_in_progress | Another release is active.
+      %% outcome: unmanaged | G | 409 | gateway.release_not_adopted | The Gateway lacks a managed release.
+      %% outcome: already-current | G | 409 | gateway.release_already_current | The requested commit is serving.
       G--xC: 409 gateway.release_in_progress · gateway.release_not_adopted · gateway.release_already_current
     else Rollback lacks the previous release or requested backup
+      %% outcome: not-prepared | G | 409 | gateway.release_not_prepared | The previous release or backup is unavailable.
       G--xC: 409 gateway.release_not_prepared
     else Deploy without a staged pair or retained version
       G->>H: Look up both uploads for this SHA on builds-main
       alt Binary or checksum missing
+        %% outcome: not-ready | G | 409 | gateway.release_not_ready | A published artifact is missing.
         G--xC: 409 gateway.release_not_ready
       else Cannot establish publication
+        %% outcome: source-unavailable | G | 503 | gateway.release_source_unavailable | Publication cannot be checked.
         G--xC: 503 gateway.release_source_unavailable
       end
       Note over G,D: Either refusal leaves Operations, releases and pauses unchanged
@@ -117,13 +129,21 @@ sequenceDiagram
   opt Admitted Gateway release
     G->>G: Verify SHA-256 and back up SQLite
     alt Preparation or journal failure
+      %% outcome: prepare-failed | G | failed | gateway.release_prepare_failed | Preparation failed before switching.
+      %% outcome: invalid-journal | G | failed | gateway.release_journal_invalid | The release journal is invalid.
       G->>D: Fail and pause · gateway.release_prepare_failed · gateway.release_journal_invalid
     else Prepared
       G->>U: Switch atomically, restart and probe health
       alt Healthy
+        %% outcome: manual-deploy | U | succeeded | verified | The requested commit serves after restart.
+        %% outcome: explicit-rollback | U | succeeded | verified | The retained Gateway serves after rollback.
+        %% outcome: automatic-deploy | U | succeeded | verified | The automatically selected Gateway serves after restart.
         U-->>G: Verified
         G->>D: Settle and keep the previous version
       else Unhealthy or switch failed
+        %% outcome: unhealthy-switch-back | U | failed | gateway.release_switched_back | The previous Gateway serves again after the candidate fails health checks.
+        %% outcome: swap-failed | U | failed | gateway.release_swap_failed | The updater cannot complete the switch.
+        %% outcome: rollback-failed | U | failed | gateway.release_rollback_failed | The updater cannot recover the previous Gateway.
         U-->>G: Report switch back or failure
         G->>D: Fail and pause · gateway.release_switched_back · gateway.release_swap_failed · gateway.release_rollback_failed
       end

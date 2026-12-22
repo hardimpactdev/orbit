@@ -91,7 +91,7 @@ impl ModelCatalog {
             .iter()
             .filter(|group| group.instance_id == instance_id && group.offers_models())
             .flat_map(|group| group.models.iter())
-            .any(|model| model.slug == slug && !self.is_hidden(model))
+            .any(|model| model.matches_selection(slug) && !self.is_hidden(model))
     }
 }
 
@@ -383,6 +383,144 @@ mod tests {
         let mut state = ServerConfigState::new();
         state.apply(serde_json::from_value(snapshot).expect("snapshot decodes"));
         state
+    }
+
+    #[test]
+    fn model_family_statuses_preserve_explicit_choices_across_refresh() {
+        let mut state = state_with(vec![], json!({}));
+        let mut opus = json!({
+            "name": "Claude Opus 5.5", "slug": "claude-opus-5-5", "isCustom": false,
+            "capabilities": {"family": {"key": "opus", "label": "Opus", "version": "5.5", "newerVersion": "5.6"}},
+        });
+        let apply =
+            |state: &mut ServerConfigState, models| {
+                let provider =
+                    provider_json("claude-work", "claudeAgent", json!({"models":models}));
+                state.apply(serde_json::from_value(json!({
+                "version": 1, "type": "providerStatuses", "payload": {"providers": [provider]}
+            })).expect("provider statuses"));
+            };
+        apply(&mut state, json!([opus]));
+        let catalog = state.thread_catalog(&ThreadModelScope::default());
+        let local = catalog.default_model().expect("eligible default");
+        assert_eq!(local.picker_selection("  "), "opus");
+        assert_eq!(local.picker_selection("5.5"), "claude-opus-5-5");
+        assert_eq!(local.presentation().full_label(), "Opus 5.5");
+        assert_eq!(
+            local.presentation().update_hint.as_deref(),
+            Some("5.6 available — update CLI")
+        );
+        assert!(catalog.offers("claude-work", "opus"));
+        assert!(!catalog.offers("claudeAgent", "opus"));
+        assert!(catalog.selection_model("claudeAgent", "opus").is_none());
+
+        opus["isLegacy"] = json!(true);
+        opus["capabilities"]["family"]["newerVersion"] = Value::Null;
+        apply(
+            &mut state,
+            json!([
+                opus,
+                {"name":"Independent", "slug":"independent", "isCustom":false, "isLegacy":true},
+                {"name":"Native", "slug":"release-b", "isCustom":false, "isLegacy":false,
+                 "capabilities":{"family":{"key":"opus", "label":"Opus", "version":"5.6"}}}
+            ]),
+        );
+        let catalog = state.catalog();
+        let rows = catalog.filtered_models(Some("claude-work"), "");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].presentation().full_label(), "Opus 5.6");
+        assert_eq!(rows[0].presentation().update_hint, None);
+        assert_eq!(
+            catalog.selection_model("claude-work", "opus"),
+            Some(rows[0])
+        );
+        assert_eq!(
+            catalog.filtered_models(None, "5.6")[0].picker_selection("5.6"),
+            "release-b"
+        );
+        assert_eq!(catalog.filtered_models(None, "opus").len(), 2);
+        let old = catalog.filtered_models(None, "5.5")[0];
+        assert_eq!(old.picker_selection("5.5"), "claude-opus-5-5");
+        assert_eq!(
+            catalog.selection_model("claude-work", "claude-opus-5-5"),
+            Some(old)
+        );
+        assert!(catalog.offers("claude-work", "claude-opus-5-5"));
+        assert_eq!(catalog.filtered_models(None, "independent").len(), 1);
+        apply(&mut state, json!([opus]));
+        assert!(state.catalog().default_model().is_none());
+        assert!(!state.catalog().offers("claude-work", "opus"));
+    }
+
+    #[test]
+    fn model_family_missing_version_and_older_peer_keep_server_identity() {
+        let state = state_with(
+            vec![
+                provider_json(
+                    "codex",
+                    "codex",
+                    json!({"models":[{
+                        "name":"GPT 6.3 Astra", "slug":"gpt-6.3-astra", "isCustom":false,
+                        "capabilities":{"family":{"key":"astra", "label":"Astra"}}
+                    }]}),
+                ),
+                provider_json("old", "codex", json!({})),
+            ],
+            json!({}),
+        );
+        let catalog = state.catalog();
+        let astra = catalog.filtered_models(Some("codex"), "")[0];
+        assert_eq!(astra.picker_selection(""), "astra");
+        assert_eq!(astra.presentation().version, None);
+        assert_eq!(astra.trigger_label(), "Astra");
+        let old = catalog.filtered_models(Some("old"), "")[0];
+        assert_eq!(old.picker_selection(""), "model-a");
+        assert_eq!(old.presentation().full_label(), "Model A");
+        assert_eq!(old.presentation().update_hint, None);
+        assert!(catalog.selection_model("old", "astra").is_none());
+    }
+
+    #[test]
+    fn model_family_active_execution_requires_the_latest_turn_of_this_attempt() {
+        let mut thread = crate::ThreadState::new("thread");
+        let event = |sequence: i64, kind: &str, payload: Value| {
+            serde_json::from_value(json!({
+                "kind":"event", "sequence":sequence,
+                "event":{"id":"ev", "threadId":"thread", "occurredAt":"2026-12-01T12:00:00Z",
+                    "type":kind, "payload":payload}
+            }))
+            .expect("thread event")
+        };
+        let run = json!({"id":"run","threadId":"thread","ordinal":1,"status":"running",
+            "providerInstanceId":"claude-work","modelSelection":{"instanceId":"claude-work","model":"opus"},
+            "userMessageId":"message", "activeAttemptId":"current", "requestedAt":"2026-12-01T12:00:00Z"});
+        thread.apply(event(1, "run.created", run));
+        let turn = |ordinal, attempt, model: Option<&str>| {
+            json!({
+                "id":format!("turn-{ordinal}"), "ordinal":ordinal, "status":"running",
+                "nodeId":"node", "providerThreadId":"pt", "runAttemptId":attempt, "model":model
+            })
+        };
+        thread.apply(event(
+            2,
+            "provider-turn.updated",
+            turn(9, "previous", Some("stale")),
+        ));
+        assert_eq!(thread.active_executed_model(), None);
+        thread.apply(event(
+            3,
+            "provider-turn.updated",
+            turn(1, "current", Some("claude-opus-5-5")),
+        ));
+        assert_eq!(thread.active_executed_model(), Some("claude-opus-5-5"));
+        thread.apply(event(4, "provider-turn.updated", turn(2, "current", None)));
+        assert_eq!(thread.active_executed_model(), None);
+        thread.apply(event(
+            5,
+            "provider-turn.updated",
+            turn(2, "current", Some("actual")),
+        ));
+        assert_eq!(thread.active_executed_model(), Some("actual"));
     }
 
     fn offered(catalog: &ModelCatalog) -> Vec<&str> {

@@ -40,9 +40,20 @@ export function get(w: World, path: string) {
 const terminal = (status: string) => ["succeeded", "failed"].includes(status);
 
 // NATS records may span WebSocket frames, and a frame can contain several records.
+export type Update = {
+  subject: string;
+  id: string;
+  operation: string;
+  node: string;
+  kind: string;
+  status: string;
+};
+
 export class Events {
   buffer = Buffer.alloc(0);
   finished = new Map<string, number>();
+  updates = new Map<string, Update>();
+  pong = false;
   feed(bytes: Buffer, send: (line: string) => void, ready: () => void) {
     this.buffer = Buffer.concat([this.buffer, bytes]);
     for (;;) {
@@ -55,12 +66,24 @@ export class Events {
         if (!Number.isSafeInteger(size) || size < 0) throw Error("bad frame");
         if (this.buffer.length < next + size + 2) return;
         const event = JSON.parse(this.buffer.toString("utf8", next, next + size));
-        if (event.type === "operation.updated" && terminal(event.data.status))
+        if (event.type === "operation.updated" && terminal(event.data.status)) {
           this.finished.set(event.id, performance.now());
+          const { id, node, kind, status } = event.data;
+          this.updates.set(event.id, {
+            subject: line.split(" ")[1],
+            id: event.id,
+            operation: id,
+            node,
+            kind,
+            status,
+          });
+        }
         next += size + 2;
       } else if (line === "PING") send("PONG\r\n");
-      else if (line === "PONG") ready();
-      else if (line.startsWith("-ERR")) throw Error("subscription refused");
+      else if (line === "PONG") {
+        this.pong = true;
+        ready();
+      } else if (line.startsWith("-ERR")) throw Error("subscription refused");
       this.buffer = this.buffer.subarray(next);
     }
   }
@@ -118,7 +141,7 @@ export async function subscribe(w: World) {
       }
     };
   });
-  return { events, close: () => ws.close() };
+  return { events, pong: events.pong, close: () => ws.close() };
 }
 
 export async function observe(

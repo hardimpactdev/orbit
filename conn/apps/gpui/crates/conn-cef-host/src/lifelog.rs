@@ -224,20 +224,22 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = HostLog::open(&dir.path().join("cef-host.log")).expect("open");
         let fd = log.raw_fd().expect("fd");
-        let writes = |fd: i32| {
-            std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(format!(": >&{fd}"))
-                .stderr(std::process::Stdio::null())
+        // macOS sh can reuse fd 10 for its own redirections after exec.
+        // Probe the child's descriptor table directly, without a shell.
+        let probe = |fd: i32| {
+            std::process::Command::new("/bin/test")
+                .arg("-e")
+                .arg(format!("/dev/fd/{fd}"))
                 .status()
-                .expect("sh")
-                .success()
+                .expect("run /bin/test")
+                .code()
         };
-        assert!(
-            writes(1),
-            "an inherited descriptor is writable in the child"
+        assert_eq!(
+            probe(libc::STDOUT_FILENO),
+            Some(0),
+            "the child sees its inherited stdout"
         );
-        assert!(!writes(fd), "the log's descriptor {fd} is not inherited");
+        assert_eq!(probe(fd), Some(1), "the child must not inherit log fd {fd}");
     }
 
     #[test]

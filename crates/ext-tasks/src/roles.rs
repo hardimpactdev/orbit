@@ -351,10 +351,6 @@ pub(crate) async fn set(
         let (value, _, changed) = save(task, role, input).await?;
         if changed {
             tasks::publish(tasks::UPDATED, task).await?;
-            if role == Role::Reviewer {
-                // A requested Backlog start held on an unsupported reviewer selection is checked again.
-                crate::brief_review::auto::trigger_after_commit(task).await?;
-            }
         }
         Ok(value)
     })
@@ -492,12 +488,11 @@ fn role_changes(
     Ok(changes)
 }
 
-/// Apply a validated patch in the caller's transaction and report a stored reviewer change.
-pub(crate) async fn set_hub(value: &Value) -> HostResult<bool> {
+/// Apply a validated patch in the caller's transaction.
+pub(crate) async fn set_hub(value: &Value) -> HostResult<()> {
     let map = value
         .as_object()
         .ok_or_else(|| crate::validation("Send an object keyed by task role."))?;
-    let mut reviewer_changed = false;
     let now = ts(Utc::now());
     for (role, selection) in role_changes(map, "")? {
         if hub_default(role).await? == selection {
@@ -523,9 +518,8 @@ pub(crate) async fn set_hub(value: &Value) -> HostResult<bool> {
                 .await
                 .map_err(crate::database_error)?;
         }
-        reviewer_changed |= role == Role::Reviewer;
     }
-    Ok(reviewer_changed)
+    Ok(())
 }
 
 /// Clearing one or both Project overrides restores inheritance from the Hub.
@@ -679,7 +673,11 @@ async fn target(
     selection: &Selection,
     state: Option<TurnState>,
 ) -> HostResult<TaskTurnTarget> {
-    let Some(thread_id) = agent.conversation_id.clone() else {
+    let Some(thread_id) = agent
+        .conversation_id
+        .clone()
+        .filter(|_| agent.unrestricted_review().is_none())
+    else {
         crate::workflow::store::relaunch_selection(agent.id, selection).await?;
         return Ok(TaskTurnTarget::New {
             title: format!("{} · {title}", agent.role().label()),

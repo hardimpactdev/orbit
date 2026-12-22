@@ -245,6 +245,7 @@ pub(crate) fn mission_control_task_call(
 #[derive(Clone, Debug)]
 pub(crate) enum RightPanelEvent {
     DisplayedFileChanged,
+    RefreshVirtualMachines,
     /// The Files tree asked to open a file as its own tab.
     OpenFile(String),
     /// An Orbit document's picture should open in the image viewer.
@@ -714,7 +715,7 @@ pub struct RightPanel {
     #[cfg(test)]
     pull_request_review_for_test: Option<diff::PullRequestReviewClient>,
     device: Option<Entity<DevicePanel>>,
-    /// Environments the Device panel probes for Mac VM screens, handed over when it mounts.
+    /// The Hub's ready Mac VMs, handed over when the panel mounts.
     screen_candidates: Vec<device::ScreenCandidate>,
     /// The latest server config, handed to the Device panel when it mounts.
     server_config: Option<std::sync::Arc<conn_state::providers::ServerConfigState>>,
@@ -2601,6 +2602,10 @@ impl RightPanel {
         let tokens = self.tokens.clone();
         let connection = self.connection.clone();
         let device = cx.new(|cx| DevicePanel::new(tokens, connection, window, cx));
+        cx.subscribe(&device, |_, _, _: &device::RefreshVirtualMachines, cx| {
+            cx.emit(RightPanelEvent::RefreshVirtualMachines);
+        })
+        .detach();
         cx.subscribe(
             &device,
             |_, _, action: &annotations::AnnotationAction, cx| {
@@ -2941,8 +2946,7 @@ impl RightPanel {
         cx.notify();
     }
 
-    /// The environments the Device panel's Virtual Machines list probes: the open thread's
-    /// and every connected linked Orbit environment.
+    /// Replace the Device panel's Virtual Machines list from the Hub inventory.
     pub fn set_screen_candidates(
         &mut self,
         candidates: Vec<device::ScreenCandidate>,

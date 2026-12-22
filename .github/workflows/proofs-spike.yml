@@ -1,10 +1,12 @@
-name: Firewall proof spike
+name: Firewall and Gateway proof spikes
 on:
   workflow_dispatch:
   pull_request:
     paths:
       - proofs/**
       - docs/flows/firewall-rule/create.mmd
+      - docs/flows/gateway/release-deploy.mmd
+      - docs/flows/check.py
       - .github/workflows/proofs-spike.yml
 
 permissions:
@@ -13,7 +15,7 @@ permissions:
 jobs:
   traffic:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 100
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -75,4 +77,38 @@ jobs:
         with:
           name: firewall-receipt
           path: ${{ env.WORLD_RECEIPT }}
+          if-no-files-found: error
+
+      - name: Select a separate managed Gateway world
+        run: |
+          {
+            echo "WORLD_STATE=/tmp/release-world.json"
+            echo "WORLD_RECEIPT=/tmp/release-receipt.json"
+            echo "WORLD_RELEASE=1"
+          } >> "$GITHUB_ENV"
+      - name: Provision release world
+        id: release_world
+        timeout-minutes: 25
+        env:
+          WORLD_RUNNER_FORWARDING: "1"
+        run: time sg incus-admin -c 'bun proofs/world.ts up'
+      - run: time sg incus-admin -c 'bun proofs/world.ts attest'
+      - name: Exercise Gateway deploy and recovery
+        id: release
+        timeout-minutes: 14
+        run: time sg incus-admin -c 'bun test ./proofs/gateway/release-deploy.test.ts --timeout 720000'
+      - name: Compare release receipt to chart
+        if: always() && steps.release.outcome != 'skipped'
+        run: time bun proofs/diff.ts
+      - name: Tear down release world including partial setup
+        if: always()
+        run: |
+          if test -f /tmp/release-world.json; then
+            time sg incus-admin -c 'bun proofs/world.ts down --state /tmp/release-world.json'
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.release_world.outcome != 'skipped'
+        with:
+          name: release-receipt
+          path: /tmp/release-receipt.json
           if-no-files-found: error

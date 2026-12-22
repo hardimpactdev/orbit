@@ -238,14 +238,21 @@ fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), Str
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RuntimeChange {
+    // A provider was published but the rest of app-dev was not applied.
+    ProvidersOnly,
+    AppDev { cli_changed: bool },
+}
+
 /// After publishing the runtime, sync model files and Station units without waking
 /// frozen or stopped nested guests. Restart idle outdated Stations and refresh
 /// providers on other running guests. Busy Stations wait for the background sweep.
 /// Return whether to prune after releasing the role lock, plus deferred maintenance.
-pub(crate) fn reconcile_conn_after_runtime(
+pub(super) fn reconcile_conn_after_runtime(
     ctx: &Context,
     s: &Settings,
-    runtime_cli_changed: bool,
+    change: RuntimeChange,
     station_changed: bool,
 ) -> Result<(bool, Vec<String>), String> {
     let available = super::roles::runtime::installed_agent_drivers(s);
@@ -256,17 +263,22 @@ pub(crate) fn reconcile_conn_after_runtime(
             Ok(names) => names,
             Err(error) => {
                 tracing::warn!(%project, %error, "post-runtime Conn reconciliation failed");
+                let dir = super::roles::deferred_maintenance(&s.address_problems())
+                    .join("conn")
+                    .join(&project);
+                let problem = format!("{project}: conn.discovery_pending");
+                orbit_atomic_file::publish_file_if_changed(
+                    &dir.join("discovery"),
+                    problem.as_bytes(),
+                    0o600,
+                )
+                .map_err(|e| e.to_string())?;
+                problems.push(problem);
                 continue;
             }
         };
-        let (restarted, busy) = reconcile_project_after_runtime(
-            ctx,
-            s,
-            &project,
-            &names,
-            &available,
-            runtime_cli_changed,
-        )?;
+        let (restarted, busy) =
+            reconcile_project_after_runtime(ctx, s, &project, &names, &available, change)?;
         prune |= restarted;
         problems.extend(busy);
     }
@@ -279,7 +291,7 @@ pub(super) fn reconcile_project_after_runtime(
     project: &str,
     names: &[String],
     available: &[&str],
-    runtime_cli_changed: bool,
+    change: RuntimeChange,
 ) -> Result<(bool, Vec<String>), String> {
     // Host and Conn work complete independently. Don't revisit a guest deferred
     // earlier in this run, even if its lifecycle order has since finished.
@@ -302,9 +314,21 @@ pub(super) fn reconcile_project_after_runtime(
         nested,
         |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
         |id, name, state| match state {
+            "Running" if change == RuntimeChange::ProvidersOnly => {
+                conn::refresh_providers_if_needed(s, project, name, id, available, true).map(|_| ())
+            }
+            "Stopped" if change == RuntimeChange::ProvidersOnly => Ok(()),
             "Running" => {
                 let unit_migrated = conn::migrate_running_exec_start(s, project, name)?;
-                let model_restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
+                // A model environment reload must not bypass the idle check
+                // for a unit still running with the old process environment.
+                let adopt_path = unit_migrated || conn::requires_path_adoption(s, project, name)?;
+                let model_restarted = if adopt_path {
+                    rebind::sync_model_env(ctx, project, name)?;
+                    false
+                } else {
+                    rebind::sync_running_model_env_changed(ctx, project, name)?
+                };
                 let station_outcome = conn::reconcile_running_station(
                     s,
                     project,
@@ -319,21 +343,19 @@ pub(super) fn reconcile_project_after_runtime(
                     station_outcome.as_ref().map_err(String::as_str),
                     conn::container_run(project, name),
                 );
-                let station_restarted = matches!(
-                    station_outcome?,
-                    conn::StationReconcileOutcome::Restarted { .. }
-                );
+                let outcome = station_outcome?;
+                let station_restarted =
+                    matches!(outcome, conn::StationReconcileOutcome::Restarted { .. });
                 any_station_restarted |= station_restarted;
-                let restarted = model_restarted || station_restarted;
-                if !restarted && !available.is_empty() {
-                    conn::refresh_providers_if_needed(
-                        s,
-                        project,
-                        name,
-                        id,
-                        available,
-                        runtime_cli_changed || pending.contains_key(name),
-                    )?;
+                let force = change == RuntimeChange::AppDev { cli_changed: true }
+                    || unit_migrated
+                    || (adopt_path && station_restarted)
+                    || pending.contains_key("discovery")
+                    || pending.contains_key(name);
+                if !matches!(outcome, conn::StationReconcileOutcome::NotRunning)
+                    && (force || !(model_restarted || station_restarted))
+                {
+                    conn::refresh_providers_if_needed(s, project, name, id, available, force)?;
                 }
                 Ok(())
             }
@@ -349,6 +371,12 @@ pub(super) fn reconcile_project_after_runtime(
     );
     for name in maintenance.busy.keys() {
         ctx.deferred_stations.insert(project, name);
+    }
+    for name in &maintenance.skipped {
+        maintenance.busy.insert(
+            name.clone(),
+            format!("{project}/{name}: conn.provider_refresh_pending"),
+        );
     }
     maintenance.record(&conn_root, project)?;
     Ok((
@@ -658,7 +686,8 @@ fn copy_seed(
     name: &str,
     from: &CopyFrom<'_>,
     inner: Option<(&str, String)>,
-) -> Result<(), String> {
+    task: bool,
+) -> Result<Option<nested::FreshTask>, String> {
     if target == from.project && name == from.instance {
         return Err(format!(
             "instance.default_seed_missing: {target}/{name} cannot be its own source"
@@ -677,15 +706,18 @@ fn copy_seed(
         ));
     }
     attach::own_acl(s, instance_id, &BTreeSet::new())?;
-    orbit_incus::instance_ensure(&copy_order(s, target, instance_id, name, from, inner))
-        .map_err(incus::incus_error)?;
+    let order = copy_order(s, target, instance_id, name, from, inner);
+    if task {
+        return nested::FreshTask::copy(&order).map(Some);
+    }
+    orbit_incus::instance_ensure(&order).map_err(incus::incus_error)?;
     // The copy is where the Instance's project says, never beside its source in another one.
     if !incus::exists(target, name)? {
         return Err(format!(
             "instance.container_seed_failed: the copy {target}/{name} is missing after its create"
         ));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The snapshot a container is copied from: its default's seed, or a staged nested default's source pair in another
@@ -1565,47 +1597,72 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
             inner.detach(&name)?;
         }
     }
-    if existed {
-        orbit_incus::instance_ensure(&InstanceRequest {
+    let removal = if existed {
+        Some(InstanceRequest {
             force: true,
             ..InstanceRequest::new(&project, &name, 300, InstanceState::Absent)
                 .map_err(incus::incus_error)?
         })
-        .map_err(incus::incus_error)?;
-    }
-    // The servers the Instance attached go with its container: its own ACL is no longer in use.
-    orbit_incus::acl_ensure(&orbit_incus::AclRequest {
-        project: "default".into(),
-        name: access::instance_acl(s, p.instance_id),
-        state: State::Absent,
-        timeout_ms: 60_000,
-        ..orbit_incus::AclRequest::default()
-    })
-    .map_err(incus::incus_error)?;
-    let inner_removed = match &inner {
-        Some(inner) => Some(inner.remove()?),
-        None => None,
+    } else {
+        None
     };
-    let mirror = mirror(s, p.instance_id);
-    match std::fs::remove_dir_all(&mirror) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("remove mirror: {e}").into()),
-    }
-    let _ = std::fs::remove_file(machine::checkout_lock_path(s, p.instance_id));
-    // A slept Instance's plan, limits record, asleep marker and access logs go with its container, and so does its mail
-    // record.
-    power_forget(ctx, p.instance_id)?;
-    mail::forget(&s.state, p.instance_id).map_err(|e| format!("remove mail state: {e}"))?;
-    transfer::forget_import_state(&s.state, p.instance_id);
-    // The Instance no longer runs a Conn Server to report or sweep.
-    ctx.deferred_stations.forget(&project, &name);
+    let inner_removed = remove_development(s, p.instance_id, removal, inner.as_ref(), None)?;
+    forget_development(ctx, p.instance_id, &project, &name)?;
     Ok(json!({
         "container": name,
         "removed": existed,
         "inner_removed": inner_removed,
         "teardown": torn_down,
     }))
+}
+
+// Called under the original lifecycle lock, after any inner volume has been safely detached.
+fn remove_development(
+    s: &Settings,
+    id: u64,
+    removal: Option<InstanceRequest>,
+    inner: Option<&nested::Inner>,
+    socket: Option<&str>,
+) -> Result<Option<bool>, ActionError> {
+    if let Some(mut order) = removal {
+        order.socket = socket.into();
+        orbit_incus::instance_ensure(&order).map_err(incus::incus_error)?;
+    }
+    // The servers the Instance attached go with its container: its own ACL is no longer in use.
+    orbit_incus::acl_ensure(&orbit_incus::AclRequest {
+        socket: socket.map(str::to_owned),
+        project: "default".into(),
+        name: access::instance_acl(s, id),
+        state: State::Absent,
+        timeout_ms: 60_000,
+        ..orbit_incus::AclRequest::default()
+    })
+    .map_err(incus::incus_error)?;
+    inner.map(|i| i.remove_at(socket)).transpose()
+}
+
+fn forget_development(
+    ctx: &Context,
+    id: u64,
+    project: &str,
+    name: &str,
+) -> Result<(), ActionError> {
+    let s = &ctx.roles;
+    let mirror = mirror(s, id);
+    match std::fs::remove_dir_all(&mirror) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("remove mirror: {e}").into()),
+    }
+    let _ = std::fs::remove_file(machine::checkout_lock_path(s, id));
+    // A slept Instance's plan, limits record, asleep marker and access logs go with its container, and so does its mail
+    // record.
+    power_forget(ctx, id)?;
+    mail::forget(&s.state, id).map_err(|e| format!("remove mail state: {e}"))?;
+    transfer::forget_import_state(&s.state, id);
+    // The Instance no longer runs a Conn Server to report or sweep.
+    ctx.deferred_stations.forget(project, name);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2253,7 +2310,8 @@ mod tests {
     }
 
     #[test]
-    fn deferred_maintenance_in_conn_clears_on_ineligibility_but_not_reconcile_failure() {
+    fn provider_cli_host_deferred_maintenance_in_conn_clears_on_ineligibility_but_not_reconcile_failure()
+     {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("conn");
         let name = container_name(901_505);

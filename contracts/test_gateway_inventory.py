@@ -228,6 +228,14 @@ class Inventory(unittest.TestCase):
         inventory, _ = self.tree.build(catalogue=False)
         self.assertNotIn("fake-route", json.dumps(inventory))
 
+    def test_generated_operation_after_release_is_not_historical(self):
+        self.tree.operations_txt += "node-list\n"
+        inventory, problems = self.tree.build()
+        self.assertEqual(problems, [])
+        self.assertNotIn("node-list", {h["id"] for h in inventory["historical"]})
+        self.tree.operations_txt += "missing-route\n"
+        self.assertTrue(any("missing-route" in p for p in self.problems()))
+
     def test_data_and_history_refusals(self):
         cases = {
             "non-API route not listed: gateway-health": lambda t: t.data.update(non_api={}),
@@ -522,8 +530,8 @@ class RealTree(unittest.TestCase):
                 expected |= {"conn-orbit", "conn-orbit allowlist"}
             self.assertEqual({c["client"] for c in ops[served]["callers"]}, expected, served)
         # 6A-4: project:update gained its first in-tree client, conn-orbit's Project icon edit; 4E-2: task:archive,
-        # the Desktop tasks panel's Archive task. 5B: task:brief-review has no in-tree client until the brief-review agent
-        # (5B-1b) calls it. 5A-5b: task:create gained its first in-tree client, conn-orbit's Backlog draft Save and
+        # the Desktop tasks panel's Archive task. 5B: task:brief-review is a manual operation with no
+        # in-tree client. 5A-5b: task:create gained its first in-tree client, conn-orbit's Backlog draft Save and
         # Save and start. The Desktop tasks panel's removal (Mission Control, outside this tree, holds the Tasks board
         # now) leaves its seven task actions without an in-tree client: task:update, task:start, task:complete,
         # task:cancel, task:wake, task:request-changes and task:archive.

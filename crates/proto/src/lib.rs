@@ -35,6 +35,7 @@ pub mod health_check;
 pub mod hub_switch;
 pub mod instance;
 pub mod instance_check;
+pub mod instance_inventory;
 pub mod instance_publish;
 pub mod jetstream;
 pub mod kv;

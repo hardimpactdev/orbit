@@ -19,8 +19,10 @@ use orbit_gateway_core::macos_signing::{
 use orbit_proto::macos_signing::{
     AppSignReceipt, ApprovedBundle, ApprovedChromium, BinarySignReceipt, CEF_ASSET_NAME,
     CEF_FRAMEWORK_IDENTIFIER, CEF_FRAMEWORK_NAME, CEF_PACKAGE_ROOT_NAME, CEF_PLATFORM,
-    CEF_RELEASE_TAG, CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA256, CEF_VERSION, ChromiumSignReceipt,
-    OutputObjectRef, SIGNING_HOST, Sha256Hex, SignOrder, TRUSTED_TEAM_ID,
+    CEF_RELEASE_TAG, CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA256, CEF_VERSION,
+    COMMANDER_FLAT_CEF_HELPERS, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+    COMMANDER_NESTED_CEF_HOST_HELPERS, COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+    ChromiumSignReceipt, OutputObjectRef, SIGNING_HOST, Sha256Hex, SignOrder, TRUSTED_TEAM_ID,
 };
 use orbit_proto::{action, object};
 use serde_json::json;
@@ -184,6 +186,69 @@ fn make_station_outer_zip(
         (&zip_name, zip_bytes, Some(0o100_644)),
         (&manifest_name, &manifest, Some(0o100_644)),
     ])
+}
+
+#[test]
+fn station_manifest_binds_exact_layout_and_rejects_partial_or_unknown_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let bind = |manifest: &Value| {
+        let json = serde_json::to_vec(manifest).unwrap();
+        let outer = make_outer_zip(&[
+            (
+                "conn-server-0.8.0-macos-arm64-unsigned.zip",
+                UNSIGNED_STATION_ZIP,
+                Some(0o100_644),
+            ),
+            (
+                "conn-server-0.8.0-macos-arm64-unsigned.json",
+                &json,
+                Some(0o100_644),
+            ),
+        ]);
+        let candidate = verified_candidate(
+            SigningProduct::AgentStation,
+            COMMIT_1,
+            1001,
+            1,
+            9410,
+            &outer,
+        );
+        let file = write_downloaded_zip(dir.path(), &outer);
+        extract_and_bind_artifact_zip(&candidate, file.file.path(), None)
+    };
+    let original: Value = serde_json::from_slice(&make_station_manifest(
+        "0.8.0",
+        COMMIT_1,
+        1001,
+        1,
+        UNSIGNED_STATION_ZIP,
+    ))
+    .unwrap();
+    for id in ["com.nckrtl.conn-server", "dev.hardimpact.conn.server"] {
+        let mut manifest = original.clone();
+        manifest["bundle"]["identifier"] = json!(id);
+        for &layout in ApprovedBundle::Station.helper_layouts() {
+            if layout.is_empty() {
+                manifest["entries"].as_array_mut().unwrap().pop();
+            }
+            let ApprovedArtifact::App(release) = bind(&manifest).unwrap().artifact else {
+                panic!("expected Station release")
+            };
+            assert_eq!(release.helpers(), layout);
+            assert_eq!(release.bundle_id(), id);
+        }
+    }
+    for path in [
+        "Factory Portal.app/Contents/Info.plist",
+        "Other.app/Contents/MacOS/other",
+    ] {
+        let mut manifest = original.clone();
+        manifest["entries"][2]["path"] = json!(format!("Conn Server.app/Contents/Helpers/{path}"));
+        assert!(bind(&manifest).is_err());
+    }
+    let mut empty = original;
+    empty["entries"][2]["size"] = json!(0);
+    assert!(bind(&empty).is_err());
 }
 
 fn make_orbit_agent_inner_zip(
@@ -619,6 +684,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault_ios: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
             let downloads_cb = Arc::clone(&downloads);
@@ -641,9 +707,10 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                         SigningProduct::CommanderIos
                         | SigningProduct::Annotator
                         | SigningProduct::Operator
-                        | SigningProduct::OperatorIos => {
+                        | SigningProduct::OperatorIos
+                        | SigningProduct::VaultIos => {
                             unreachable!(
-                                "no CommanderIos/Annotator/Operator/OperatorIos in this test"
+                                "no CommanderIos/Annotator/Operator/OperatorIos/VaultIos in this test"
                             )
                         }
                     };
@@ -782,6 +849,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault_ios: ProductDiscovery::None,
             };
             reconcile(
                 &gateway,
@@ -867,6 +935,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         reconcile(
             &gateway,
@@ -886,8 +955,11 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                     SigningProduct::CommanderIos
                     | SigningProduct::Annotator
                     | SigningProduct::Operator
-                    | SigningProduct::OperatorIos => {
-                        unreachable!("no CommanderIos/Annotator/Operator/OperatorIos in this test")
+                    | SigningProduct::OperatorIos
+                    | SigningProduct::VaultIos => {
+                        unreachable!(
+                            "no CommanderIos/Annotator/Operator/OperatorIos/VaultIos in this test"
+                        )
                     }
                 };
                 let dir = dir.to_path_buf();
@@ -925,6 +997,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         reconcile(
             &gateway,
@@ -1045,6 +1118,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     let outcome = reconcile(
@@ -1109,6 +1183,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile(
         &gateway,
@@ -1450,6 +1525,7 @@ async fn automation_gating_blocks_when_disabled_paused_unadopted_or_during_self_
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let gateway_ref = gateway.clone();
     let db_path_ref = db_path.clone();
@@ -1819,6 +1895,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
@@ -1924,6 +2001,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -2003,6 +2081,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     reconcile_with_policy(
         &gateway,
@@ -2119,6 +2198,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -2161,6 +2241,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -2208,6 +2289,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let outcome_0 = reconcile_with_policy(
         &gateway,
@@ -2309,6 +2391,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
@@ -2554,6 +2637,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let post_outcome = reconcile_with_policy(
         &gateway,
@@ -2611,6 +2695,8 @@ struct CommanderBundleOpts {
     icon_plist_override: Option<String>,
     omit_icon_file: bool,
     empty_icon_file: bool,
+    harmonized: bool,
+    legacy_host_path: bool,
     /// Replaces the `.app` root directory name (default `Commander.app`).
     bundle_name_override: Option<&'static str>,
     /// Replaces the `CFBundleName` value (default `Commander`).
@@ -2647,15 +2733,20 @@ fn make_commander_inner_zip(
     cef_pin: Option<(&str, &str, u64)>,
     opts: CommanderBundleOpts,
 ) -> Vec<u8> {
+    let (name, id, exe) = if opts.harmonized {
+        ("Conn", "dev.hardimpact.conn", "conn")
+    } else {
+        ("Commander", "com.nckrtl.conn", "conn-app")
+    };
     let mut plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>com.nckrtl.conn</string>
+    <string>{id}</string>
     <key>CFBundleExecutable</key>
-    <string>conn-app</string>
+    <string>{exe}</string>
     <key>CFBundleName</key>
     <string>{cf_bundle_name}</string>
     <key>CFBundleDisplayName</key>
@@ -2669,10 +2760,14 @@ fn make_commander_inner_zip(
     <key>OrbitSourceCommit</key>
     <string>{commit}</string>
 "#,
-        cf_bundle_name = opts.cf_bundle_name_override.unwrap_or("Commander"),
-        cf_bundle_display_name = opts.cf_bundle_display_name_override.unwrap_or("Commander"),
+        cf_bundle_name = opts.cf_bundle_name_override.unwrap_or(name),
+        cf_bundle_display_name = opts.cf_bundle_display_name_override.unwrap_or(name),
     );
-    let app = opts.bundle_name_override.unwrap_or("Commander.app");
+    let app = opts.bundle_name_override.unwrap_or(if opts.harmonized {
+        "Conn.app"
+    } else {
+        "Commander.app"
+    });
     if !opts.omit_icon_plist_key {
         let icon_value = opts.icon_plist_override.as_deref().unwrap_or("Conn");
         plist.push_str(&format!(
@@ -2702,7 +2797,12 @@ fn make_commander_inner_zip(
         helper_bin.clone()
     };
 
-    let host = format!("{app}/Contents/Helpers/Commander CEF Host.app");
+    let host_name = if opts.legacy_host_path {
+        "Commander"
+    } else {
+        name
+    };
+    let host = format!("{app}/Contents/Helpers/{host_name} CEF Host.app");
     let cef_dir = if opts.nested_cef_host {
         format!("{host}/Contents/MacOS")
     } else {
@@ -2715,7 +2815,7 @@ fn make_commander_inner_zip(
             Some(0o100_644),
         ),
         (
-            format!("{app}/Contents/MacOS/conn-app"),
+            format!("{app}/Contents/MacOS/{exe}"),
             b"\xcf\xfa\xed\xfe-conn-app-macho".to_vec(),
             Some(0o100_755),
         ),
@@ -2756,7 +2856,11 @@ fn make_commander_inner_zip(
 </plist>
 "#,
             opts.cef_host_identifier_override
-                .unwrap_or("com.nckrtl.conn.cef-host")
+                .unwrap_or(if opts.harmonized {
+                    "dev.hardimpact.conn.cef-host"
+                } else {
+                    "com.nckrtl.conn.cef-host"
+                })
         );
         entries.push((
             format!("{host}/Contents/Info.plist"),
@@ -3114,6 +3218,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault_ios: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
             let downloads_cb = Arc::clone(&downloads);
@@ -3211,6 +3316,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 annotator: ProductDiscovery::None,
                 operator: ProductDiscovery::None,
                 operator_ios: ProductDiscovery::None,
+                vault_ios: ProductDiscovery::None,
             };
             reconcile_products(
                 &gateway,
@@ -3270,6 +3376,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         reconcile_products(
             &gateway,
@@ -3318,6 +3425,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         reconcile_products(
             &gateway,
@@ -3452,6 +3560,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 1. No published Chromium record yet:
@@ -3479,7 +3588,8 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
                 | SigningProduct::CommanderIos
                 | SigningProduct::Annotator
                 | SigningProduct::Operator
-                | SigningProduct::OperatorIos => unreachable!(),
+                | SigningProduct::OperatorIos
+                | SigningProduct::VaultIos => unreachable!(),
             };
             let dir = dir.to_path_buf();
             async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -3557,6 +3667,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         let res = reconcile_products(
             &gateway,
@@ -3700,7 +3811,8 @@ fn commander_rejects_unpinned_bootstrap_mismatched_cef_pin_non_identical_helpers
         assert_eq!(release.signed_cef_runtime(), Some(&expected_cef));
         assert_eq!(
             verify_commander_unsigned_zip(&inner, "0.9.0", COMMIT_1, &expected_cef)
-                .expect("direct ZIP validation"),
+                .expect("direct ZIP validation")
+                .1,
             expected_layout
         );
     }
@@ -4142,6 +4254,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     const ZERO_SCHEDULE: &[Duration] = &[Duration::from_secs(0)];
@@ -4366,6 +4479,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     let outcome = reconcile_products(
@@ -4428,6 +4542,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let hub = hub_caller(&gateway).await.unwrap();
     let proof_old_key = idempotency_key(SigningProduct::Commander, PROOF_OLD);
@@ -4701,6 +4816,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
@@ -4847,6 +4963,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 2a. Loose permissions (0644) -> terminal OUTPUT_MISMATCH:
@@ -5181,6 +5298,7 @@ async fn commander_cef_resolver_verifies_real_228_persisted_sqlite_record_and_li
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
     let out = reconcile_products(
         &gateway,
@@ -5272,6 +5390,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 1. Arbitrary legacy/unsigned commit on mini (not 13e0444d and no retained signed record) -> REFUSED.
@@ -5472,6 +5591,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 4. After migration, re-admitting old 13e0444d baseline is PERMANENTLY REFUSED!
@@ -5681,6 +5801,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 1. While tool.status is "updating" or "installing", signing MUST still be blocked.
@@ -5817,6 +5938,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 3. After migration, rolled-back 13e0444d baseline is PERMANENTLY BARRED even with intact confirmed_intent.
@@ -6114,24 +6236,67 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_commander_and_station() {
         );
     }
 
-    // Hub emits only `Commander.app`: the legacy `Conn GPUI.app` root (accepted by Technicians
-    // during the rename transition) and the dev bundle root are refused here.
-    for root in ["Conn GPUI.app", "Commander Dev.app"] {
+    for opts in [
+        CommanderBundleOpts {
+            bundle_name_override: Some("Commander Dev.app"),
+            ..Default::default()
+        },
+        CommanderBundleOpts {
+            bundle_name_override: Some("Conn.app"),
+            ..Default::default()
+        },
+        CommanderBundleOpts {
+            harmonized: true,
+            nested_cef_host: true,
+            legacy_host_path: true,
+            ..Default::default()
+        },
+        CommanderBundleOpts {
+            harmonized: true,
+            nested_cef_host: true,
+            cef_host_identifier_override: Some("com.nckrtl.conn.cef-host"),
+            ..Default::default()
+        },
+        CommanderBundleOpts {
+            harmonized: true,
+            nested_cef_host: true,
+            different_cef_renderer: true,
+            ..Default::default()
+        },
+    ] {
+        let zip = make_commander_inner_zip("0.8.0", COMMIT_1, pin, opts);
+        assert!(verify_commander_unsigned_zip(&zip, "0.8.0", COMMIT_1, &expected_cef).is_err());
+    }
+    let legacy = make_commander_inner_zip(
+        "0.8.0",
+        COMMIT_1,
+        pin,
+        CommanderBundleOpts {
+            bundle_name_override: Some("Conn GPUI.app"),
+            cf_bundle_name_override: Some("Conn GPUI"),
+            cf_bundle_display_name_override: Some("Conn GPUI"),
+            ..Default::default()
+        },
+    );
+    let (identity, _) =
+        verify_commander_unsigned_zip(&legacy, "0.8.0", COMMIT_1, &expected_cef).unwrap();
+    assert_eq!(identity.bundle_id(), "com.nckrtl.conn");
+    for &layout in ApprovedBundle::ConnGpui.helper_layouts() {
         let zip = make_commander_inner_zip(
             "0.8.0",
             COMMIT_1,
             pin,
             CommanderBundleOpts {
-                bundle_name_override: Some(root),
-                ..CommanderBundleOpts::default()
+                harmonized: true,
+                nested_cef_host: layout.contains(&ApprovedHelper::ConnCefHost),
+                panel_service: layout.contains(&ApprovedHelper::ConnPanelService),
+                ..Default::default()
             },
         );
-        let err =
-            verify_commander_unsigned_zip(&zip, "0.8.0", COMMIT_1, &expected_cef).expect_err(root);
-        assert!(
-            matches!(err, SignError::ArchiveInvalid(_)),
-            "{root}: expected ArchiveInvalid, got {err:?}"
-        );
+        let (identity, helpers) =
+            verify_commander_unsigned_zip(&zip, "0.8.0", COMMIT_1, &expected_cef).unwrap();
+        assert_eq!(identity.bundle_id(), "dev.hardimpact.conn");
+        assert_eq!(helpers, layout);
     }
 
     // Station outer ZIP refuses manifest lacking non-empty `Contents/Resources/AppIcon.icns`.
@@ -6253,6 +6418,29 @@ fn make_orbit_inner_zip(
         .map(|(p, d, m)| (p.as_str(), d.as_slice(), *m))
         .collect();
     make_outer_zip(&refs)
+}
+
+#[test]
+fn helper_free_plist_must_match_the_only_executable_in_the_archive() {
+    for (bundle, id, exe) in [
+        (ApprovedBundle::Orbit, "dev.hardimpact.orbit", "Orbit"),
+        (
+            ApprovedBundle::OrbitAgent,
+            "dev.hardimpact.orbit.agent",
+            "orbit-agent",
+        ),
+    ] {
+        let plist = parse_top_level_plist_values(&format!(
+            "<plist><dict><key>CFBundleIdentifier</key><string>{id}</string><key>CFBundleExecutable</key><string>{exe}</string></dict></plist>"
+        )).unwrap();
+        let identity =
+            verify_helper_free_identity(bundle, &plist, &BTreeSet::from([exe.into()])).unwrap();
+        assert_eq!(identity.bundle_id(), id);
+        assert!(
+            verify_helper_free_identity(bundle, &plist, &BTreeSet::from(["OrbitApp".into()]))
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -6537,6 +6725,7 @@ async fn station_fleet_readiness_requires_technician_at_or_descending_from_targe
         annotator: ProductDiscovery::None,
         operator: ProductDiscovery::None,
         operator_ios: ProductDiscovery::None,
+        vault_ios: ProductDiscovery::None,
     };
 
     // 1. Mini behind `target_agent_sha` (`COMMIT_1` vs `COMMIT_2`) -> WaitForPresence.
@@ -6771,6 +6960,7 @@ async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
             annotator: ProductDiscovery::None,
             operator: ProductDiscovery::None,
             operator_ios: ProductDiscovery::None,
+            vault_ios: ProductDiscovery::None,
         };
         for _ in 0..2 {
             reconcile(

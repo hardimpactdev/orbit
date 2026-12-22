@@ -43,9 +43,7 @@ use orbit_gateway_core::macos_signing::{
 };
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
-    ANNOTATOR_NATIVE_BUNDLE_PATH, ApprovedHelper, COMMANDER_CEF_HOST_BUNDLE_PATH,
-    COMMANDER_FLAT_CEF_HELPERS, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
-    COMMANDER_NESTED_CEF_HOST_HELPERS, COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+    ANNOTATOR_NATIVE_BUNDLE_PATH, ApprovedBundle, ApprovedHelper, BundleIdentity, HelperIdentity,
     MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_EXTRACTED_BYTES,
     OPERATOR_NATIVE_BUNDLE_PATH, OPERATOR_STT_BUNDLE_PATH, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
     ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY, RemoteControlLaunchAgent,
@@ -114,32 +112,9 @@ const MAX_STATION_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum `Commander.app/Contents/Info.plist` size inside a verified Commander ZIP (256 KiB).
 const MAX_COMMANDER_INFO_PLIST_BYTES: u64 = 256 * 1024;
 
-/// Exact `CFBundleName` and `CFBundleDisplayName` required on the unsigned `Commander.app`.
-const COMMANDER_DISPLAY_NAME: &str = "Commander";
-
-/// Exact set of executable files required under `Commander.app/Contents/MacOS/` in the legacy
-/// (rollback-compatible) flat-CEF layout.
-const COMMANDER_MACOS_ENTRIES: &[&str] = &[
-    "conn-app",
-    "conn-browser-panel",
-    "conn-cef-helper",
-    "conn-cef-renderer",
-    "conn-database-helper",
-];
-
-/// Exact set of executable files required under `Commander.app/Contents/MacOS/` in the nested
-/// CEF host layout.
-const COMMANDER_NESTED_MACOS_ENTRIES: &[&str] =
-    &["conn-app", "conn-browser-panel", "conn-database-helper"];
-
 /// Optional outer `Commander.app/Contents/MacOS/` executable for the lazily started panel service
 /// daemon. Accepted in both the flat and nested layouts, never inside the nested CEF host.
 const COMMANDER_PANEL_SERVICE_ENTRY: &str = "conn-panel-service";
-
-/// Exact set of executable files required under
-/// `Commander.app/Contents/Helpers/Commander CEF Host.app/Contents/MacOS/`.
-const COMMANDER_CEF_HOST_MACOS_ENTRIES: &[&str] =
-    &["conn-cef-helper", "conn-cef-host", "conn-cef-renderer"];
 
 /// Maximum nested `Commander CEF Host.app/Contents/Info.plist` size (64 KiB).
 const MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES: u64 = 64 * 1024;
@@ -332,6 +307,10 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
         orbit_proto::polar_release::ApprovedPolarApp::Operator,
     )
     .await?;
+    let vault_ios = crate::gateway_release::polar::settled_watermark_for(
+        orbit_proto::polar_release::ApprovedPolarApp::Vault,
+    )
+    .await?;
     Ok(SigningSettledWatermarks {
         agent_station: latest_settled_watermark(
             caller_scope.as_deref(),
@@ -358,6 +337,7 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
         operator: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::Operator)
             .await?,
         operator_ios,
+        vault_ios,
     })
 }
 
@@ -773,7 +753,6 @@ struct StationManifestEntry {
     path: String,
     #[serde(rename = "type")]
     kind: String,
-    #[expect(dead_code, reason = "validated as present in Station manifest schema")]
     mode: u32,
     size: u64,
     #[expect(dead_code, reason = "validated as present in Station manifest schema")]
@@ -790,9 +769,8 @@ struct StationManifestEntry {
 /// - Complete Station JSON manifest consistency (`schema`, `kind`, `version`, `tag == null`,
 ///   `commit`, `repository`, `run.id`, `run.attempt`, `zip.{name,sha256,bytes}`, `bundle.*`) and
 ///   refusal of the prior `0.7.7` one-time proof commit/digest.
-/// - Strict Darwin Technician `tar.gz` validation: conventional `ustar`, mode `0755`, single
-///   non-empty regular `orbit-agent` entry within `MAX_BINARY_EXTRACTED_BYTES`.
-/// - Strict Commander Desktop `.app` ZIP validation: exact 5 `Contents/MacOS/*` executables with
+/// - The Darwin Technician app contains only its approved executable in `Contents/MacOS`.
+/// - The desktop ZIP matches one complete identity and helper layout with
 ///   byte-identical pre-sign `conn-cef-helper`/`conn-cef-renderer`, refusal of `unpinned-bootstrap`
 ///   bundles, and exact `Info.plist` `OrbitCef*` binding against `expected_cef`.
 pub(crate) fn extract_and_bind_artifact_zip(
@@ -840,7 +818,7 @@ pub(crate) fn extract_and_bind_artifact_zip(
         }
         SigningProduct::Annotator => extract_annotator_outer_zip(candidate, &mut archive),
         SigningProduct::Operator => extract_operator_outer_zip(candidate, &mut archive),
-        SigningProduct::CommanderIos | SigningProduct::OperatorIos => {
+        SigningProduct::CommanderIos | SigningProduct::OperatorIos | SigningProduct::VaultIos => {
             Err(SignError::PolicyViolation(format!(
                 "{} signing inputs are orchestrated by Polar release, not mini signing",
                 candidate.product.id()
@@ -938,6 +916,65 @@ fn validate_flat_entry_name(name: &str) -> Result<(), SignError> {
     Ok(())
 }
 
+/// A partially present Portal must never be treated as a helper-free Station.
+fn station_manifest_helpers(
+    entries: &[StationManifestEntry],
+) -> Result<&'static [ApprovedHelper], SignError> {
+    let bundle = ReleaseTarget::AgentStation.policy().bundle;
+    let portal = ApprovedHelper::FactoryPortal;
+    let root = format!("{}/", bundle.bundle_name());
+    let app = portal
+        .nested_bundle_path()
+        .expect("Factory Portal is a nested app");
+    let prefix = format!("{app}/");
+    let mut present = false;
+    let mut executable = false;
+    for entry in entries {
+        if entry.path == bundle.bundle_name() && entry.kind == "dir" {
+            continue;
+        }
+        let Some(path) = entry.path.strip_prefix(&root) else {
+            return Err(SignError::PolicyViolation(
+                "unexpected Station bundle root".into(),
+            ));
+        };
+        if !path.starts_with("Contents/Helpers/") {
+            if path != bundle.main_executable_path()
+                && (path.starts_with("Contents/MacOS/")
+                    || (entry.kind == "file" && entry.mode & 0o111 != 0))
+            {
+                return Err(SignError::PolicyViolation(
+                    "unexpected Station executable".into(),
+                ));
+            }
+            continue;
+        }
+        present = true;
+        if path == portal.relative_path() {
+            if executable || entry.kind != "file" || entry.size == 0 || entry.mode & 0o111 == 0 {
+                return Err(SignError::PolicyViolation(
+                    "invalid Station helper executable".into(),
+                ));
+            }
+            executable = true;
+        } else if !(path == app && entry.kind == "dir" || path.starts_with(&prefix))
+            || path.contains("/Contents/MacOS/")
+            || (entry.kind == "file" && entry.mode & 0o111 != 0)
+        {
+            return Err(SignError::PolicyViolation(
+                "unexpected Station helper entry".into(),
+            ));
+        }
+    }
+    match (present, executable) {
+        (false, _) => Ok(&[]),
+        (true, true) => Ok(&[ApprovedHelper::FactoryPortal]),
+        (true, false) => Err(SignError::PolicyViolation(
+            "Station manifest is missing the helper executable".into(),
+        )),
+    }
+}
+
 fn extract_station_outer_zip(
     candidate: &VerifiedCiSigningInput,
     archive: &mut zip::ZipArchive<File>,
@@ -1030,7 +1067,9 @@ fn extract_station_outer_zip(
     }
 
     let station_policy = ReleaseTarget::AgentStation.policy();
-    if manifest.bundle.identifier != station_policy.bundle_id()
+    if !station_policy
+        .bundle
+        .accepts_bundle_id(&manifest.bundle.identifier)
         || manifest.bundle.short_version != manifest.version
         || manifest.bundle.commit != candidate.source_commit
         || manifest.bundle.build.trim().is_empty()
@@ -1063,22 +1102,7 @@ fn extract_station_outer_zip(
             "Station manifest is missing non-empty app icon entry {expected_station_icon:?}"
         )));
     }
-    for helper in station_policy.helper_layouts.iter().copied().flatten() {
-        let expected_helper = format!(
-            "{}/{}",
-            station_policy.bundle_name(),
-            helper.relative_path()
-        );
-        if !manifest
-            .entries
-            .iter()
-            .any(|entry| entry.path == expected_helper && entry.kind == "file" && entry.size > 0)
-        {
-            return Err(SignError::PolicyViolation(format!(
-                "Station manifest is missing non-empty helper entry {expected_helper:?}"
-            )));
-        }
-    }
+    let helpers = station_manifest_helpers(&manifest.entries)?;
 
     if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
         return Err(SignError::ArchiveInvalid(
@@ -1113,13 +1137,14 @@ fn extract_station_outer_zip(
         ));
     }
 
-    let release = ApprovedRelease::new(
-        ReleaseTarget::AgentStation,
+    let release = ApprovedRelease::new_station(
         APPROVED_REPOSITORY,
         manifest.version,
         candidate.source_commit.clone(),
         actual_sha.clone(),
-    )?;
+        helpers,
+    )?
+    .with_bundle_id(&manifest.bundle.identifier)?;
 
     Ok(BoundSigningInput {
         artifact: ApprovedArtifact::App(release),
@@ -1155,7 +1180,7 @@ fn extract_technician_outer_zip(
         ));
     }
 
-    let version = verify_technician_unsigned_zip(&zip_bytes, &candidate.source_commit)?;
+    let (version, identity) = verify_technician_unsigned_zip(&zip_bytes, &candidate.source_commit)?;
 
     let actual_bytes = zip_bytes.len() as u64;
     let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&zip_bytes));
@@ -1168,7 +1193,8 @@ fn extract_technician_outer_zip(
         version,
         candidate.source_commit.clone(),
         actual_sha.clone(),
-    )?;
+    )?
+    .with_bundle_id(identity.bundle_id())?;
 
     Ok(BoundSigningInput {
         artifact: ApprovedArtifact::App(release),
@@ -1178,10 +1204,32 @@ fn extract_technician_outer_zip(
     })
 }
 
+fn verify_helper_free_identity(
+    bundle: ApprovedBundle,
+    plist: &TopLevelPlistValues,
+    macos_entries: &BTreeSet<String>,
+) -> Result<&'static BundleIdentity, SignError> {
+    let value = |key: &str| plist.strings.get(key).map_or("", String::as_str);
+    let identity = bundle
+        .identity(
+            bundle.bundle_name(),
+            value("CFBundleIdentifier"),
+            value("CFBundleExecutable"),
+            &[],
+        )
+        .ok_or_else(|| SignError::PolicyViolation("unapproved app bundle identity".into()))?;
+    if macos_entries.len() != 1 || !macos_entries.contains(identity.executable_name()) {
+        return Err(SignError::PolicyViolation(
+            "Contents/MacOS does not match approved app executable".into(),
+        ));
+    }
+    Ok(identity)
+}
+
 fn verify_technician_unsigned_zip(
     zip_bytes: &[u8],
     expected_commit: &str,
-) -> Result<String, SignError> {
+) -> Result<(String, &'static BundleIdentity), SignError> {
     let mut inner = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|err| {
         SignError::ArchiveInvalid(format!(
             "Darwin Technician inner archive is not a valid ZIP: {err}"
@@ -1197,6 +1245,7 @@ fn verify_technician_unsigned_zip(
     let policy = ReleaseTarget::OrbitAgent.policy();
     let app_prefix = format!("{}/", policy.bundle_name());
     let macos_prefix = format!("{app_prefix}Contents/MacOS/");
+    let helpers_prefix = format!("{app_prefix}Contents/Helpers/");
     let info_plist_path = format!("{app_prefix}Contents/Info.plist");
     let icon_path = format!("{app_prefix}{}", policy.bundle.icon_relative_path());
 
@@ -1268,6 +1317,11 @@ fn verify_technician_unsigned_zip(
                 "unexpected top-level entry {name:?} outside {app_prefix:?} in Darwin Technician unsigned ZIP"
             )));
         }
+        if name.starts_with(&helpers_prefix) && name != helpers_prefix {
+            return Err(SignError::PolicyViolation(
+                "unexpected nested helper in helper-free app".into(),
+            ));
+        }
         if entry.is_dir() {
             continue;
         }
@@ -1334,13 +1388,6 @@ fn verify_technician_unsigned_zip(
         )));
     }
 
-    let expected_macos: BTreeSet<String> = [policy.bundle.executable_name().to_owned()].into();
-    if macos_entries != expected_macos {
-        return Err(SignError::PolicyViolation(format!(
-            "Darwin Technician Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
-        )));
-    }
-
     let Some(plist_raw) = info_plist_bytes else {
         return Err(SignError::ArchiveInvalid(format!(
             "Darwin Technician unsigned ZIP is missing {info_plist_path}"
@@ -1362,10 +1409,9 @@ fn verify_technician_unsigned_zip(
             ))),
         }
     };
-    require_str("CFBundleIdentifier", policy.bundle_id())?;
+    let identity = verify_helper_free_identity(policy.bundle, &plist, &macos_entries)?;
     require_str("CFBundleName", "Orbit Agent")?;
     require_str("CFBundleDisplayName", "Orbit Agent")?;
-    require_str("CFBundleExecutable", policy.bundle.executable_name())?;
     require_str("CFBundlePackageType", "APPL")?;
     require_str(policy.bundle.source_commit_plist_key(), expected_commit)?;
     match plist.strings.get("CFBundleIconFile").map(String::as_str) {
@@ -1414,7 +1460,7 @@ fn verify_technician_unsigned_zip(
         }
     }
 
-    Ok(version.to_owned())
+    Ok((version.to_owned(), identity))
 }
 
 fn extract_commander_outer_zip(
@@ -1463,7 +1509,7 @@ fn extract_commander_outer_zip(
         ));
     }
 
-    let helpers = verify_commander_unsigned_zip(
+    let (identity, helpers) = verify_commander_unsigned_zip(
         &zip_bytes,
         &version,
         &candidate.source_commit,
@@ -1481,7 +1527,8 @@ fn extract_commander_outer_zip(
         actual_sha.clone(),
         expected_cef.clone(),
         helpers,
-    )?;
+    )?
+    .with_bundle_id(identity.bundle_id())?;
 
     Ok(BoundSigningInput {
         artifact: ApprovedArtifact::App(release),
@@ -1547,18 +1594,13 @@ fn require_identical_cef_helpers(
     }
 }
 
-/// Verifies the unsigned Commander ZIP and returns the exact helper layout it carries: the legacy
-/// flat-CEF layout ([`COMMANDER_FLAT_CEF_HELPERS`]) or the nested CEF host layout
-/// ([`COMMANDER_NESTED_CEF_HOST_HELPERS`]), each optionally with a non-empty outer
-/// `Contents/MacOS/conn-panel-service` ([`COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS`],
-/// [`COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS`]). Mixed layouts, an empty panel
-/// service, and a panel service inside the nested CEF host are refused.
+/// Verifies one complete desktop identity and returns its inside-out helper order.
 fn verify_commander_unsigned_zip(
     zip_bytes: &[u8],
     expected_version: &str,
     expected_commit: &str,
     expected_cef: &SignedCefRuntimeBinding,
-) -> Result<&'static [ApprovedHelper], SignError> {
+) -> Result<(&'static BundleIdentity, &'static [ApprovedHelper]), SignError> {
     let mut inner = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|err| {
         SignError::ArchiveInvalid(format!("Commander inner archive is not a valid ZIP: {err}"))
     })?;
@@ -1570,27 +1612,47 @@ fn verify_commander_unsigned_zip(
     }
 
     let policy = ReleaseTarget::Commander.policy();
-    let app_prefix = format!("{}/", policy.bundle_name());
+    // Every entry below must share this root. It selects the helper paths and
+    // identifiers before we read either plist.
+    let first = inner
+        .file_names()
+        .next()
+        .and_then(Result::ok)
+        .map(std::borrow::Cow::into_owned)
+        .ok_or_else(|| SignError::ArchiveInvalid("missing desktop archive root".into()))?;
+    let root = first.split('/').next().unwrap_or_default();
+    let identity = policy
+        .bundle
+        .identities()
+        .iter()
+        .find(|identity| identity.names().contains(&root))
+        .ok_or_else(|| SignError::ArchiveInvalid("unexpected desktop archive root".into()))?;
+    let display = root.trim_end_matches(".app");
+    let app_prefix = format!("{root}/");
+    let host = identity
+        .helper(ApprovedHelper::ConnCefHost)
+        .ok_or_else(|| SignError::PolicyViolation("missing CEF host policy".into()))?;
     let macos_prefix = format!("{app_prefix}Contents/MacOS/");
     let info_plist_path = format!("{app_prefix}Contents/Info.plist");
     let icon_path = format!("{app_prefix}{}", policy.bundle.icon_relative_path());
     let helpers_prefix = format!("{app_prefix}Contents/Helpers/");
-    let host_prefix = format!("{app_prefix}{COMMANDER_CEF_HOST_BUNDLE_PATH}/");
+    let host_prefix = format!(
+        "{app_prefix}{}/",
+        host.nested_bundle_path.expect("CEF host is a nested app")
+    );
     let host_macos_prefix = format!("{host_prefix}Contents/MacOS/");
     let host_info_plist_path = format!("{host_prefix}Contents/Info.plist");
 
     let mut seen_names = HashSet::with_capacity(inner.len());
-    let mut macos_entries = BTreeSet::new();
+    let mut executables = BTreeSet::new();
     let mut info_plist_bytes: Option<Vec<u8>> = None;
     let mut icon_present = false;
     let mut cef_helper_digest: Option<(u64, [u8; 32])> = None;
     let mut cef_renderer_digest: Option<(u64, [u8; 32])> = None;
     let mut host_present = false;
-    let mut host_macos_entries = BTreeSet::new();
     let mut host_info_plist_bytes: Option<Vec<u8>> = None;
     let mut host_cef_helper_digest: Option<(u64, [u8; 32])> = None;
     let mut host_cef_renderer_digest: Option<(u64, [u8; 32])> = None;
-    let mut panel_service_present = false;
 
     for index in 0..inner.len() {
         let mut entry = inner.by_index(index).map_err(|err| {
@@ -1647,7 +1709,7 @@ fn verify_commander_unsigned_zip(
                 "AppleDouble entry {name:?} refused in Commander unsigned ZIP"
             )));
         }
-        if name != policy.bundle_name() && !name.starts_with(&app_prefix) {
+        if name != root && !name.starts_with(&app_prefix) {
             return Err(SignError::ArchiveInvalid(format!(
                 "unexpected top-level entry {name:?} outside {app_prefix:?} in Commander unsigned ZIP"
             )));
@@ -1682,7 +1744,7 @@ fn verify_commander_unsigned_zip(
                     "unexpected nested path {name:?} under Contents/MacOS/"
                 )));
             }
-            macos_entries.insert(rel.to_owned());
+            executables.insert(name[app_prefix.len()..].to_owned());
             match rel {
                 "conn-cef-helper" => {
                     cef_helper_digest = Some(digest_commander_helper(&mut entry, rel)?);
@@ -1693,7 +1755,6 @@ fn verify_commander_unsigned_zip(
                 COMMANDER_PANEL_SERVICE_ENTRY => {
                     // Bounded read proves the optional daemon is non-empty and matches its header.
                     digest_commander_helper(&mut entry, rel)?;
-                    panel_service_present = true;
                 }
                 _ => {}
             }
@@ -1708,7 +1769,7 @@ fn verify_commander_unsigned_zip(
                     "{COMMANDER_PANEL_SERVICE_ENTRY} is only permitted in the outer Commander.app Contents/MacOS/, not inside the nested Commander CEF Host.app ({name:?})"
                 )));
             }
-            host_macos_entries.insert(rel.to_owned());
+            executables.insert(name[app_prefix.len()..].to_owned());
             match rel {
                 "conn-cef-helper" => {
                     host_cef_helper_digest = Some(digest_commander_helper(&mut entry, rel)?);
@@ -1787,60 +1848,39 @@ fn verify_commander_unsigned_zip(
         )));
     }
 
-    let as_set =
-        |names: &[&str]| -> BTreeSet<String> { names.iter().map(|s| (*s).to_owned()).collect() };
-    // The optional panel service joins the outer `Contents/MacOS/` set of either layout.
-    let outer_set = |names: &[&str]| -> BTreeSet<String> {
-        let mut set = as_set(names);
-        if panel_service_present {
-            set.insert(COMMANDER_PANEL_SERVICE_ENTRY.to_owned());
-        }
-        set
-    };
-    let helpers = if host_present {
-        if macos_entries.contains("conn-cef-helper") || macos_entries.contains("conn-cef-renderer")
-        {
-            return Err(SignError::PolicyViolation(
-                "Commander unsigned ZIP mixes flat Contents/MacOS CEF helpers with the nested Commander CEF Host.app".into(),
-            ));
-        }
-        let expected_macos = outer_set(COMMANDER_NESTED_MACOS_ENTRIES);
-        if macos_entries != expected_macos {
-            return Err(SignError::PolicyViolation(format!(
-                "Commander Contents/MacOS entries {macos_entries:?} did not match exact approved nested CEF host layout set {expected_macos:?}"
-            )));
-        }
-        let expected_host = as_set(COMMANDER_CEF_HOST_MACOS_ENTRIES);
-        if host_macos_entries != expected_host {
-            return Err(SignError::PolicyViolation(format!(
-                "Commander CEF Host.app Contents/MacOS entries {host_macos_entries:?} did not match exact approved set {expected_host:?}"
-            )));
-        }
+    if !executables.remove(identity.main_executable_path()) {
+        return Err(SignError::PolicyViolation(
+            "missing approved desktop executable".into(),
+        ));
+    }
+    let helpers = identity
+        .helper_layouts()
+        .iter()
+        .copied()
+        .find(|layout| {
+            layout.contains(&ApprovedHelper::ConnCefHost) == host_present
+                && layout.len() == executables.len()
+                && layout.iter().all(|&role| {
+                    identity
+                        .helper(role)
+                        .is_some_and(|helper| executables.contains(helper.relative_path))
+                })
+        })
+        .ok_or_else(|| {
+            SignError::PolicyViolation(
+                "desktop executables do not match one approved CEF layout".into(),
+            )
+        })?;
+    if host_present {
         require_identical_cef_helpers(
             host_cef_helper_digest,
             host_cef_renderer_digest,
             "CEF Host.app",
         )?;
-        verify_commander_cef_host_info_plist(host_info_plist_bytes.as_deref())?;
-        if panel_service_present {
-            COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS
-        } else {
-            COMMANDER_NESTED_CEF_HOST_HELPERS
-        }
+        verify_commander_cef_host_info_plist(host_info_plist_bytes.as_deref(), host)?;
     } else {
-        let expected_macos = outer_set(COMMANDER_MACOS_ENTRIES);
-        if macos_entries != expected_macos {
-            return Err(SignError::PolicyViolation(format!(
-                "Commander Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
-            )));
-        }
         require_identical_cef_helpers(cef_helper_digest, cef_renderer_digest, "flat")?;
-        if panel_service_present {
-            COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS
-        } else {
-            COMMANDER_FLAT_CEF_HELPERS
-        }
-    };
+    }
 
     let Some(plist_raw) = info_plist_bytes else {
         return Err(SignError::ArchiveInvalid(format!(
@@ -1863,10 +1903,10 @@ fn verify_commander_unsigned_zip(
             ))),
         }
     };
-    require_str("CFBundleIdentifier", policy.bundle_id())?;
-    require_str("CFBundleExecutable", policy.bundle.executable_name())?;
-    require_str("CFBundleName", COMMANDER_DISPLAY_NAME)?;
-    require_str("CFBundleDisplayName", COMMANDER_DISPLAY_NAME)?;
+    require_str("CFBundleIdentifier", identity.bundle_id())?;
+    require_str("CFBundleExecutable", identity.executable_name())?;
+    require_str("CFBundleName", display)?;
+    require_str("CFBundleDisplayName", display)?;
     require_str("CFBundlePackageType", "APPL")?;
     require_str("CFBundleShortVersionString", expected_version)?;
     require_str(policy.bundle.source_commit_plist_key(), expected_commit)?;
@@ -1942,12 +1982,14 @@ fn verify_commander_unsigned_zip(
             expected_cef.archive_bytes
         )));
     }
-    Ok(helpers)
+    Ok((identity, helpers))
 }
 
-/// Verifies the nested `Commander CEF Host.app/Contents/Info.plist` names the approved host
-/// identity (`com.nckrtl.conn.cef-host`, executable `conn-cef-host`, package type `APPL`).
-fn verify_commander_cef_host_info_plist(raw: Option<&[u8]>) -> Result<(), SignError> {
+/// The nested CEF host must belong to the same identity as its enclosing desktop app.
+fn verify_commander_cef_host_info_plist(
+    raw: Option<&[u8]>,
+    host: HelperIdentity,
+) -> Result<(), SignError> {
     let Some(raw) = raw else {
         return Err(SignError::PolicyViolation(
             "Commander CEF Host.app is missing Contents/Info.plist".into(),
@@ -1959,10 +2001,9 @@ fn verify_commander_cef_host_info_plist(raw: Option<&[u8]>) -> Result<(), SignEr
         )
     })?;
     let plist = parse_top_level_plist_values(xml)?;
-    let host = ApprovedHelper::ConnCefHost;
-    let executable = host.relative_path().rsplit('/').next().unwrap_or_default();
+    let executable = host.relative_path.rsplit('/').next().unwrap_or_default();
     for (key, want) in [
-        ("CFBundleIdentifier", host.identifier()),
+        ("CFBundleIdentifier", host.identifier),
         ("CFBundleExecutable", executable),
         ("CFBundlePackageType", "APPL"),
     ] {
@@ -2191,6 +2232,7 @@ fn verify_orbit_unsigned_zip(
     let policy = ReleaseTarget::OrbitApp.policy();
     let app_prefix = format!("{}/", policy.bundle_name());
     let macos_prefix = format!("{app_prefix}Contents/MacOS/");
+    let helpers_prefix = format!("{app_prefix}Contents/Helpers/");
     let info_plist_path = format!("{app_prefix}Contents/Info.plist");
     let icon_path = format!("{app_prefix}{}", policy.bundle.icon_relative_path());
 
@@ -2260,6 +2302,11 @@ fn verify_orbit_unsigned_zip(
                 "unexpected top-level entry {name:?} outside {app_prefix:?} in Orbit unsigned ZIP"
             )));
         }
+        if name.starts_with(&helpers_prefix) && name != helpers_prefix {
+            return Err(SignError::PolicyViolation(
+                "unexpected nested helper in helper-free app".into(),
+            ));
+        }
         if entry.is_dir() {
             continue;
         }
@@ -2317,13 +2364,6 @@ fn verify_orbit_unsigned_zip(
         )));
     }
 
-    let expected_macos: BTreeSet<String> = [policy.bundle.executable_name().to_owned()].into();
-    if macos_entries != expected_macos {
-        return Err(SignError::PolicyViolation(format!(
-            "Orbit Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
-        )));
-    }
-
     let Some(plist_raw) = info_plist_bytes else {
         return Err(SignError::ArchiveInvalid(format!(
             "Orbit unsigned ZIP is missing {info_plist_path}"
@@ -2345,8 +2385,7 @@ fn verify_orbit_unsigned_zip(
             ))),
         }
     };
-    require_str("CFBundleIdentifier", policy.bundle_id())?;
-    require_str("CFBundleExecutable", policy.bundle.executable_name())?;
+    verify_helper_free_identity(policy.bundle, &plist, &macos_entries)?;
     require_str("CFBundlePackageType", "APPL")?;
     require_str("CFBundleShortVersionString", expected_version)?;
     require_str(policy.bundle.source_commit_plist_key(), expected_commit)?;
@@ -3710,7 +3749,7 @@ pub(crate) async fn check_signing_fleet_ready(
                 });
             }
         }
-        SigningProduct::CommanderIos | SigningProduct::OperatorIos => {
+        SigningProduct::CommanderIos | SigningProduct::OperatorIos | SigningProduct::VaultIos => {
             return Ok(SigningFleetReadiness::NotConfigured {
                 code: error_code::POLICY_VIOLATION,
                 message: format!(

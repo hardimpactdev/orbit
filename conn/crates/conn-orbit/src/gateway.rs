@@ -700,7 +700,8 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         | (Post, Some(["github", "oauth", "start"]))
         | (Delete, Some(["github", "oauth"]))
         | (Put | Delete, Some(["github", "personal-auth"])) => true,
-        (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"])) => is_orbit_id(id),
+        (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"]))
+        | (Post, Some(["instances", id, "remote-control", "token"])) => is_orbit_id(id),
         // Hub's passive task-agent reads, `task:agent:list` and `task:history`, for the Hub-first
         // agent link resolver in `agent_links.rs`. Neither wakes an Instance or opens a Station.
         (Get, Some(["tasks", id, "agents" | "history"])) => is_orbit_id(id),
@@ -998,6 +999,7 @@ mod tests {
                 .at_root()
                 .with_body(r#"{"project_id":7,"title":"T","brief":"B"}"#),
             GatewayRequest::post("/instances/42/wake").at_root(),
+            GatewayRequest::post("/instances/42/remote-control/token").at_root(),
             GatewayRequest::get("/projects").at_root(),
             GatewayRequest::get("/project-sync").at_root(),
             GatewayRequest::patch("/projects/orbit").at_root(),
@@ -1384,6 +1386,9 @@ mod tests {
             GatewayRequest::post("/instances/27/dependencies").at_root(),
             GatewayRequest::post("/instances/27/logs").at_root(),
             GatewayRequest::get("/instances/27/wake").at_root(),
+            GatewayRequest::get("/instances/27/remote-control/token").at_root(),
+            GatewayRequest::post("/instances/0/remote-control/token").at_root(),
+            GatewayRequest::post("/instances/27/remote-control/token"),
             GatewayRequest::get("/instances/27").at_root(),
             GatewayRequest::get("/instances/27/sleep").at_root(),
             GatewayRequest::post("/instances/27/sleep").at_root(),

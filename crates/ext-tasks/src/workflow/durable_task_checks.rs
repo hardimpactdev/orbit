@@ -221,6 +221,11 @@ async fn durable_task_checks_keep_no_raw_output(_app: Application) {
     )
     .await;
     assert_eq!(settled.unwrap().unwrap().code, "tasks.check_failed");
+    let saved = store::workflow(group.id).await.unwrap().unwrap();
+    let state = serde_json::to_string(&saved).unwrap();
+    assert!(state.contains("assertion failed") && state.contains("[REDACTED]"));
+    assert!(!state.contains("hunter2"));
+    assert_eq!(state.matches("Project policy v1").count(), 1);
     let rows = kept(group.id).await;
     assert_eq!(
         rows,
@@ -232,6 +237,60 @@ async fn durable_task_checks_keep_no_raw_output(_app: Application) {
             "The Project check exited with code 2.".to_owned(),
         )]
     );
+}
+
+#[laravel::test(app = app)]
+async fn dispatch_policy_failed_check_keeps_named_steps_and_redacted_tail(_app: Application) {
+    let group = group_task().await;
+    check::set_command(group.project_id, &json!("echo private-command"))
+        .await
+        .unwrap();
+    deliver(group.id, "deliver-1", &sha(1)).await;
+    let (_, _, settled) = settle(
+        group.id, Some(Uuid::new_v4()), task_checks::Kind::Command, |_| {
+            Ok(Checked {
+                exit_code: 1,
+                output: "TOKEN=synthetic-private-value\nassertion failed in cart.rs:19".into(),
+                report: Some(serde_json::from_value(json!({
+                    "status": "check_failure", "exit_code": 1,
+                    "failures": {"check": 1, "setup": 0},
+                    "steps": [
+                        {"group": "orbit", "step": "fmt", "result": "passed"},
+                        {"group": "orbit", "step": "cart tests", "result": "failed", "failure": "check"}
+                    ]
+                })).unwrap()),
+            })
+        }
+    ).await;
+    let error = settled.unwrap().unwrap();
+    assert_eq!(error.code, "tasks.check_failed");
+    assert!(!error.message.contains("synthetic-private-value"));
+    let saved = store::workflow(group.id).await.unwrap().unwrap();
+    let state = serde_json::to_string(&saved).unwrap();
+    assert!(!state.contains("synthetic-private-value") && !state.contains("private-command"));
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt: Some(prompt),
+            ..
+        },
+        ..
+    }) = saved.step
+    else {
+        panic!("expected a queued repair");
+    };
+    let (evidence, policy) = prompt.split_once("\nProject policy v1").unwrap();
+    for expected in [
+        sha(1).as_str(),
+        "orbit / fmt: passed",
+        "orbit / cart tests: failed (check)",
+        "| assertion failed in cart.rs:19",
+        "[REDACTED]",
+    ] {
+        assert!(evidence.contains(expected));
+        assert!(!policy.contains(expected));
+    }
+    assert!(policy.contains("Do not run the full Project task_check yourself"));
+    assert!(policy.contains("Write a delivery receipt"));
 }
 
 /// The queued reviewer prompt.

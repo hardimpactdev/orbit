@@ -12,13 +12,9 @@
 //!
 //! The forwarder binds `192.168.64.1:8319`, the host side of VMPal's `shared` NAT network (`vmnet`), which the clone
 //! lifecycle pins. The `192.168.64.0/24` subnet is VMPal's default `vmnet` shared network; a host that moves it must
-//! change [`BRIDGE`] and [`SHARED_NETWORK`] with it. That address exists only while a shared-NAT VM runs, so the bind
-//! happens when a clone is registered (and again when it has stopped answering), never at agent start. Only peers in
-//! `192.168.64.0/24` other than the host itself are served; the listener is not on any other interface.
-//!
-//! The LaunchDaemon can start before VMPal brings the bridge up, and a reboot or a wake can rebuild it. No timer
-//! covers that gap. [`wake`] runs the bind check again, and the agent calls it on every event that may follow a
-//! bridge change: a NATS (re)connect, a state sync, and a clone registration.
+//! change [`BRIDGE`] with it. The standalone job watches macOS network changes.
+//! The agent publishes ownership before admitting a guest and keeps both in-process listeners available
+//! until a PID-specific probe confirms handover. Only shared-network guests can use the services.
 //!
 //! The Gateway's model guards are followed only while a clone exists. A wake only checks the listener; the guard
 //! follower restarts on a reconnect or a clone registration, never on the state sync's wake. A guard follower that
@@ -26,39 +22,34 @@
 //!
 //! macOS needs no `pf` rule for this: `pf` is disabled by default and Orbit installs no anchor, so the clone's
 //! connection to the bridge address reaches the listener out of the box. A host that enables `pf` with a default
-//! `block in` must add `pass in on bridge100 proto tcp to 192.168.64.1 port 8319`.
+//! `block in` must add `pass in on bridge100 proto tcp to 192.168.64.1 port { 8319, 3128 }`.
 
 // On Linux this module builds only for its tests, which leaves the macOS-only entry points unused.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
 
 use anyhow::Context as _;
 use orbit_ai_forwarder::codex_config as codex_config_for;
 use orbit_ai_forwarder::{
     CredentialClient, CredentialDecision, CredentialVerifier, Forwarder, InstanceCredential, PORT,
-    PeerIdentity, Pending, PermissionRefresh, TaskGuardClient, connection_options,
-    container_environment, follow, is_placeholder_for, node_proof, placeholder,
+    PeerIdentity, Pending, TaskGuardClient, container_environment, is_placeholder_for, placeholder,
 };
-use orbit_proto::{ActionError, action, subject};
+#[cfg(target_os = "macos")]
+use orbit_ai_forwarder::{PermissionRefresh, connection_options, follow, node_proof};
+#[cfg(target_os = "macos")]
+use orbit_proto::subject;
+use orbit_proto::{ActionError, action};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::net::{TcpListener, TcpStream};
+
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-use super::vmpal;
-
-/// The host side of VMPal's `shared` NAT network: the address clones reach the host on.
-pub(crate) const BRIDGE: Ipv4Addr = Ipv4Addr::new(192, 168, 64, 1);
-/// The first three octets of the `shared` network, a `/24`.
-const SHARED_NETWORK: [u8; 3] = [192, 168, 64];
-/// How long a probe of our own listener may take before the listener counts as dead.
-const PROBE_LIMIT: Duration = Duration::from_secs(2);
+use super::vmpal::{self, BRIDGE};
 
 /// The identity the Gateway knows an Instance by.
 pub(crate) fn identity(instance_id: u64) -> String {
@@ -66,8 +57,8 @@ pub(crate) fn identity(instance_id: u64) -> String {
 }
 
 /// Whether `ip` is a clone: on the `shared` network and not the host's own bridge address.
-fn clone_peer(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V4(v4) if v4 != BRIDGE && v4.octets()[..3] == SHARED_NETWORK)
+pub(super) fn clone_peer(ip: IpAddr) -> bool {
+    ip != BRIDGE && orbit_proxy::Ipv4Cidr::slash_24(BRIDGE).contains(ip)
 }
 
 // TODO: Remove this snapshot and the placeholder verifier once pre-upgrade clones are gone.
@@ -91,16 +82,86 @@ type Address = Arc<OnceLock<IpAddr>>;
 #[derive(Debug)]
 pub(crate) struct Clones {
     live: Mutex<BTreeMap<u64, Address>>,
+    owners: Mutex<Option<Owners>>,
     legacy: Mutex<Option<PlaceholderCandidates>>,
     resolving: tokio::sync::Mutex<()>,
     registrations: watch::Sender<u64>,
     wakes: watch::Sender<u64>,
 }
 
+/// Only the agent holds the current revision lock. Dropping it invalidates stale
+/// claims even if a disk error prevents publication of a revocation.
+#[derive(Debug)]
+struct Owners {
+    dir: PathBuf,
+    file: orbit_atomic_file::Publish,
+    marker: Option<std::fs::File>,
+}
+
+impl Owners {
+    fn publish(&mut self, live: &BTreeMap<u64, Address>) -> anyhow::Result<()> {
+        self.marker = None;
+        let marker = self.dir.join("owners.revision");
+        let revision = match std::fs::read_to_string(&marker) {
+            Ok(value) => value
+                .parse::<u64>()?
+                .checked_add(1)
+                .context("owner revision exhausted")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1,
+            Err(e) => return Err(e.into()),
+        };
+        let claims = live.iter().filter_map(|(&id, slot)| match slot.get()? {
+            IpAddr::V4(ip) => Some((*ip, Some(id))),
+            IpAddr::V6(_) => None,
+        });
+        let owners = orbit_proxy::identity::OwnerList::from_claims(revision, claims);
+        self.file.write(&marker, revision.to_string().as_bytes())?;
+        self.file
+            .write(&self.dir.join("owners.json"), &serde_json::to_vec(&owners)?)?;
+        let file = std::fs::File::open(marker)?;
+        file.try_lock()?;
+        self.marker = Some(file);
+        Ok(())
+    }
+}
+
 impl Clones {
-    fn new() -> Self {
+    pub(super) fn publish_to(
+        &self,
+        dir: &Path,
+        file: orbit_atomic_file::Publish,
+    ) -> anyhow::Result<()> {
+        *self.owners.lock().expect("owner publisher poisoned") = Some(Owners {
+            dir: dir.into(),
+            file,
+            marker: None,
+        });
+        self.publish()
+    }
+
+    fn publish(&self) -> anyhow::Result<()> {
+        let mut owners = self.owners.lock().expect("owner publisher poisoned");
+        if let Some(owners) = owners.as_mut() {
+            owners.publish(&self.live())?;
+        }
+        Ok(())
+    }
+
+    fn changed(&self) {
+        if let Err(error) = self.publish() {
+            tracing::error!(%error, "could not publish proxy owners");
+        }
+    }
+
+    fn retire(&self, id: u64) {
+        self.live().remove(&id);
+        self.changed();
+    }
+
+    pub(super) fn new() -> Self {
         Self {
             live: Mutex::new(BTreeMap::new()),
+            owners: Mutex::new(None),
             legacy: Mutex::new(None),
             resolving: tokio::sync::Mutex::new(()),
             registrations: watch::channel(0).0,
@@ -186,18 +247,18 @@ impl Clones {
         Ok(())
     }
 
-    fn register(&self, instance_id: u64, address: Option<IpAddr>) {
+    pub(super) fn register(&self, instance_id: u64, address: Option<IpAddr>) {
         let slot = Arc::new(OnceLock::new());
         if let Some(ip) = address.filter(|ip| clone_peer(*ip)) {
             let _ = slot.set(ip);
         }
         self.live().insert(instance_id, slot);
+        self.changed();
         self.registrations.send_modify(|count| *count += 1);
         self.wake();
     }
 
-    /// Wakes the forwarder to check its listener, and to bind when it has none and a clone exists. It leaves the guard
-    /// follower alone.
+    /// Recheck the services listener without restarting the guard follower.
     pub(crate) fn wake(&self) {
         self.wakes.send_modify(|count| *count += 1);
     }
@@ -209,7 +270,7 @@ impl Clones {
 
     /// Retire the address even if a concurrent status lookup is still in flight.
     pub(crate) fn revoke(&self, instance_id: u64) {
-        self.live().remove(&instance_id);
+        self.retire(instance_id);
         if let Err(error) = self.forget_legacy(instance_id) {
             tracing::error!(%error, "could not retire legacy model identity");
         }
@@ -222,14 +283,7 @@ impl Clones {
             .is_some_and(|s| s.digests.get(&id) == Some(&digest))
     }
 
-    async fn peer(
-        &self,
-        ip: IpAddr,
-        read: impl Fn(u64) -> Option<IpAddr> + Send + 'static,
-    ) -> PeerIdentity {
-        if !clone_peer(ip) {
-            return PeerIdentity::Unknown;
-        }
+    async fn resolve_missing(&self, read: impl Fn(u64) -> Option<IpAddr> + Send + 'static) -> bool {
         // Coalesce concurrent misses. A late read only fills the original registration's slot.
         if self.live().values().any(|slot| slot.get().is_none()) {
             let _guard = self.resolving.lock().await;
@@ -239,19 +293,44 @@ impl Clones {
                 .filter(|(_, slot)| slot.get().is_none())
                 .map(|(&id, slot)| (id, Arc::clone(slot)))
                 .collect();
-            if !missing.is_empty()
-                && tokio::task::spawn_blocking(move || {
-                    for (id, slot) in missing {
-                        if let Some(address) = read(id).filter(|ip| clone_peer(*ip)) {
-                            let _ = slot.set(address);
-                        }
-                    }
-                })
-                .await
-                .is_err()
-            {
-                return PeerIdentity::Unavailable;
+            if missing.is_empty() {
+                return true;
             }
+            // The checks socket has a deadline. A cancelled lookup must not
+            // fill a slot without publishing the corresponding address.
+            let Ok(resolved) = tokio::task::spawn_blocking(move || {
+                missing
+                    .into_iter()
+                    .filter_map(|(id, slot)| {
+                        let ip = read(id).filter(|ip| clone_peer(*ip))?;
+                        Some((slot, ip))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            else {
+                return false;
+            };
+            if !resolved.is_empty() {
+                for (slot, ip) in resolved {
+                    let _ = slot.set(ip);
+                }
+                self.changed();
+            }
+        }
+        true
+    }
+
+    async fn peer(
+        &self,
+        ip: IpAddr,
+        read: impl Fn(u64) -> Option<IpAddr> + Send + 'static,
+    ) -> PeerIdentity {
+        if !clone_peer(ip) {
+            return PeerIdentity::Unknown;
+        }
+        if !self.resolve_missing(read).await {
+            return PeerIdentity::Unavailable;
         }
         let live = self.live();
         let mut owners = live.iter().filter(|(_, slot)| slot.get() == Some(&ip));
@@ -270,7 +349,7 @@ impl Clones {
         self.registrations.subscribe()
     }
 
-    fn wakes(&self) -> watch::Receiver<u64> {
+    pub(super) fn wakes(&self) -> watch::Receiver<u64> {
         self.wakes.subscribe()
     }
 }
@@ -299,7 +378,7 @@ impl WarnOnce {
 
 static CLONES: LazyLock<Arc<Clones>> = LazyLock::new(|| Arc::new(Clones::new()));
 
-/// Makes the forwarder check its listener now. Cheap and idempotent: with a live listener or no clone it does nothing.
+/// Recheck the services listener after a network or agent state change.
 pub(crate) fn wake() {
     CLONES.wake();
 }
@@ -391,11 +470,11 @@ pub(crate) fn settle(
         }
         (action::INSTANCE_SLEEP | action::INSTANCE_SLEEP_FROZEN, Ok(output)) => {
             // VMPal released the address, but the guest and its credential survive.
-            clones.live().remove(&id);
+            clones.retire(id);
             Ok(output)
         }
         (action::INSTANCE_WAKE, Err(error)) => {
-            clones.live().remove(&id);
+            clones.retire(id);
             Err(error)
         }
         (action::INSTANCE_CREATE | action::INSTANCE_DESTROY, outcome) => {
@@ -473,6 +552,8 @@ fn peer_resolver(
 
 /// What the forwarder needs to reach the Gateway.
 pub(crate) struct Settings {
+    #[cfg(target_os = "macos")]
+    pub(crate) state: PathBuf,
     pub(crate) address: ReadAddress,
     pub(crate) seed: Zeroizing<String>,
     pub(crate) node: String,
@@ -482,14 +563,16 @@ pub(crate) struct Settings {
 
 /// Follows the Gateway's guards and serves the bridge for as long as the agent runs.
 ///
-/// Its own NATS connection carries the guards and the task guard checks, as the Linux forwarder process does.
+/// Only the agent holds the NATS credentials used to follow guards and verify requests.
+#[cfg(target_os = "macos")]
 pub(crate) async fn run(settings: Settings) {
-    if let Err(error) = supervise(&settings, &CLONES).await {
+    if let Err(error) = supervise(settings, &CLONES).await {
         tracing::error!(%error, "model forwarder stopped");
     }
 }
 
-async fn supervise(settings: &Settings, clones: &'static Arc<Clones>) -> anyhow::Result<()> {
+#[cfg(target_os = "macos")]
+async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::Result<()> {
     let seed = settings.seed.as_str();
     let proof = node_proof(
         &nkeys::KeyPair::from_seed(seed)?,
@@ -508,8 +591,17 @@ async fn supervise(settings: &Settings, clones: &'static Arc<Clones>) -> anyhow:
         .context("connect the model forwarder to NATS")?;
     refresh.attach(&client);
     let (current, snapshot) = watch::channel(None);
-    let mut wakes = clones.wakes();
 
+    let policy_connection = connection.clone();
+    let policy = |directory| {
+        crate::egress_policy::follow(
+            client.clone(),
+            settings.subject_prefix.clone(),
+            settings.node.clone(),
+            policy_connection,
+            directory,
+        )
+    };
     let guards = {
         let (client, prefix, node) = (
             client.clone(),
@@ -544,83 +636,40 @@ async fn supervise(settings: &Settings, clones: &'static Arc<Clones>) -> anyhow:
             }
         }
     };
-    tokio::pin!(guards);
-
-    let mut serving: Option<tokio::task::JoinHandle<()>> = None;
-    // Clones restored at startup are already running, so their bridge exists before any new registration.
-    let mut restored = !clones.live().is_empty();
-    let outcome = loop {
-        if !std::mem::take(&mut restored) {
-            tokio::select! {
-                () = &mut guards => break Err(anyhow::anyhow!("the model guard follower ended")),
-                changed = wakes.changed() => {
-                    if changed.is_err() {
-                        break Ok(());
-                    }
-                }
-            }
-        }
-        if serving.as_ref().is_some_and(|task| !task.is_finished()) && reachable().await {
-            continue;
-        }
-        if let Some(task) = serving.take() {
-            // The listener is dropped only when the aborted task has finished; binding first would hit `EADDRINUSE`.
-            task.abort();
-            let _ = task.await;
-        }
-        if clones.live().is_empty() {
-            // No clone runs, so no bridge exists to bind; the next registration wakes this loop.
-            continue;
-        }
-        let listener = match TcpListener::bind((BRIDGE, PORT)).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                tracing::warn!(%error, "bind the model forwarder to {BRIDGE}:{PORT}; retrying at the next wake");
-                continue;
-            }
-        };
-        let task_guards =
-            TaskGuardClient::new(client.clone(), &settings.subject_prefix, &settings.node);
-        let credentials =
-            CredentialClient::new(client.clone(), &settings.subject_prefix, &settings.node);
-        let credentials = MacCredentials {
-            hub: credentials,
-            clones: Arc::clone(clones),
-        };
-        let forwarder = match Forwarder::issued(credentials, &proof, snapshot.clone(), task_guards)
-        {
-            Ok(forwarder) => forwarder.with_peer_identity(peer_resolver(
-                Arc::clone(clones),
-                Arc::clone(&settings.address),
-            )),
-            Err(error) => break Err(error),
-        };
-        serving = Some(tokio::spawn(async move {
-            if let Err(error) = forwarder.serve(listener, clone_peer).await {
-                tracing::error!(%error, "model forwarder listener stopped");
-            }
-        }));
-        tracing::info!(address = %SocketAddr::from((BRIDGE, PORT)), "model forwarder listening");
+    let credentials = || MacCredentials {
+        hub: CredentialClient::new(client.clone(), &settings.subject_prefix, &settings.node),
+        clones: Arc::clone(clones),
     };
-    if let Some(task) = serving {
-        task.abort();
-        let _ = task.await;
+    let tasks = || TaskGuardClient::new(client.clone(), &settings.subject_prefix, &settings.node);
+    let fallback = || {
+        Ok(
+            Forwarder::issued(credentials(), &proof, snapshot.clone(), tasks())?
+                .with_peer_identity(peer_resolver(
+                    Arc::clone(clones),
+                    Arc::clone(&settings.address),
+                )),
+        )
+    };
+    let read = Arc::clone(&settings.address);
+    let checks = crate::proxy_checks::Checks {
+        credentials: credentials(),
+        tasks: tasks(),
+        guards: snapshot.clone(),
+        active: move || {
+            let address = Arc::clone(&read);
+            async move { clones.resolve_missing(move |id| address(id)).await }
+        },
+    };
+    tokio::select! {
+        () = guards => anyhow::bail!("the model guard follower ended"),
+        result = super::proxy_job::manage(&settings.state, clones, &proof, |listener| checks.serve(listener), policy, fallback) => result,
     }
-    outcome
-}
-
-/// Whether something still answers on the bridge address. A listener bound to a `vmnet` bridge that was torn down
-/// and rebuilt answers nothing, and must be bound again.
-async fn reachable() -> bool {
-    matches!(
-        tokio::time::timeout(PROBE_LIMIT, TcpStream::connect((BRIDGE, PORT))).await,
-        Ok(Ok(_))
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
     use vmpal::fake::{FakeHost, FakeOrigin, ok, services};
@@ -640,7 +689,7 @@ mod tests {
         }
     }
 
-    const IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 64, 9));
+    const IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 64, 9));
     const STATUS: &str = r#"{"state":"running","vm":{"internetAddress":"192.168.64.9"}}"#;
 
     fn create(

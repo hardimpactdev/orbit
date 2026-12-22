@@ -25,7 +25,7 @@ pub(crate) fn host_directory(prefix: &str) -> String {
 const GUEST_DIRECTORY: &str = "/opt/orbit-github-credentials";
 pub(crate) const SOCKET_NAME: &str = "credentials.sock";
 const DEVICE_NAME: &str = "orbit-github";
-const RESTRICTED: &str = "user.orbit.restricted_guest";
+pub(super) const RESTRICTED: &str = "user.orbit.restricted_guest";
 
 fn socket_request(socket: &str, operation: &str) -> String {
     format!(

@@ -18,12 +18,26 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 pub use policy::{
-    ConfigError, DEFAULT_PRIVATE_TLDS, DenyReason, DomainPolicy, Ipv4Cidr, PolicyMap,
+    ConfigError, DEFAULT_PRIVATE_TLDS, DenyReason, DomainMode, DomainPolicy, Ipv4Cidr, PolicyMap,
     UpstreamProxy, empty_policy_map, is_global_ipv4, is_private_tld, normalize_host,
 };
 pub use server::{
     Config, DEFAULT_CONNECT_TIMEOUT, DEFAULT_MAX_CONNECTIONS, Dialer, SystemDialer, serve_listener,
 };
+
+/// The TCP port `orbit-proxy` listens on at the Instance bridge's gateway address.
+pub const PORT: u16 = 3128;
+
+/// The static `NO_PROXY` / `no_proxy` bypass list baked into every container: loopback, the
+/// bridge gateway address, and Orbit's private routing TLDs.
+pub fn no_proxy(gateway: &str) -> String {
+    let mut list = format!("localhost,127.0.0.1,::1,{gateway}");
+    for domain in DEFAULT_PRIVATE_TLDS {
+        list.push_str(",.");
+        list.push_str(domain);
+    }
+    list
+}
 
 /// Binds `config.listen` and serves egress proxy requests until `SIGINT` or `SIGTERM`.
 ///

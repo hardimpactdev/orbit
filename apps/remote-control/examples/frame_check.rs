@@ -26,7 +26,10 @@ use remote_control::protocol::{
     SCREEN_PROTOCOL_VERSION, ScreenServerMessage, ScreenTag, ScreenTccStatus, encode_uds_frame,
     encode_uds_json,
 };
-use tokio::{io::AsyncWriteExt as _, net::UnixListener};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::UnixListener,
+};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
 
 const INSTANCE: u64 = 263;
@@ -112,7 +115,6 @@ async fn check(binary: &Path, live: Option<&Path>) -> Result<String, String> {
         tokio::spawn(fake_helper(helper));
     }
 
-    let spawned_ms = now_ms();
     let mut child = Command::new(binary)
         .args([
             "serve",
@@ -147,7 +149,7 @@ async fn check(binary: &Path, live: Option<&Path>) -> Result<String, String> {
         .map_err(|_| "the service exited before it listened".to_owned())?;
 
     // A token issued after the service started: its whole-second `iat` must be past the start.
-    let wait = 1000 - spawned_ms.rem_euclid(1000) + 50;
+    let wait = 1000 - now_ms().rem_euclid(1000) + 50;
     tokio::time::sleep(Duration::from_millis(u64::try_from(wait).unwrap_or(1050))).await;
     let iat = now_ms() / 1000;
     let claims = Claims {
@@ -208,8 +210,14 @@ async fn check(binary: &Path, live: Option<&Path>) -> Result<String, String> {
 
 /// Hello, config, a decoder record and one keyframe to whoever connects.
 async fn fake_helper(helper: UnixListener) {
-    let Ok((mut stream, _)) = helper.accept().await else {
-        return;
+    // A readiness check connects and hangs up. A viewer always sends release_all.
+    let mut stream = loop {
+        let Ok((mut stream, _)) = helper.accept().await else {
+            return;
+        };
+        if stream.read_u8().await.is_ok() {
+            break stream;
+        }
     };
     let hello = ScreenServerMessage::Hello {
         protocol_version: SCREEN_PROTOCOL_VERSION,

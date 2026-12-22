@@ -1,36 +1,72 @@
 import SwiftUI
 import UIKit
 
+extension FfiModelPickerRow {
+    var details: [String] {
+        [subtitle.isEmpty ? nil : subtitle, updateHint].compactMap { $0 }
+    }
+
+    var accessibilityLabel: String {
+        let name = [label, version].compactMap { $0 }.joined(separator: " ")
+        return ([name] + details).joined(separator: ", ")
+    }
+}
+
+struct ModelPickerDraft {
+    var query = ""
+    private(set) var pending: (instanceId: String, model: String)?
+    private(set) var optionChanges: [String: String] = [:]
+
+    mutating func choose(_ row: FfiModelPickerRow) {
+        query = ""
+        // Keep a checked release pinned even if the family advances before Save.
+        guard !row.selected else { return }
+        optionChanges = [:]
+        pending = (row.instanceId, row.model)
+    }
+
+    mutating func set(_ control: FfiModelControl, to value: String, for row: FfiModelPickerRow) {
+        pending = (row.instanceId, row.model)
+        optionChanges[control.id] = value == control.current ? nil : value
+    }
+}
+
 struct ModelPickerSheet: View {
     @Bindable var store: CoreStore
     let threadId: String
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.connTheme) private var theme
-    private enum Page: Hashable { case providers, models(String) }
+    private enum Page: Hashable { case providers, models(String, String) }
     @State private var pages: [Page] = []
-    @State private var query = ""
+    @State private var draft = ModelPickerDraft()
     @State private var toggled: [String] = []
-    @State private var pending: (instanceId: String, model: String)?
     @State private var picker: FfiModelPicker?
-    @State private var optionChanges: [String: String] = [:]
     @State private var steer = false
     @State private var saving = false
     @State private var showingUnavailable = false
+    @State private var loadedKey: Int?
 
-    private var reloadKey: String {
-        let pick = pending.map { "\($0.instanceId):\($0.model)" } ?? ""
-        let model = store.openThread?.modelLabel ?? ""
-        return "\(store.providersRevision)|\(toggled.joined(separator: ","))|\(pick)|\(model)"
+    private var snapshot: FfiThreadSnapshot? {
+        store.openThread?.threadId == threadId ? store.openThread : nil
+    }
+
+    private var reloadKey: Int {
+        feedSignature(threadId, store.identityEpoch, store.providersRevision, toggled, draft.query,
+                      draft.pending?.instanceId, draft.pending?.model, snapshot?.modelInstanceId, snapshot?.modelLabel)
     }
 
     var body: some View {
         NavigationStack(path: $pages) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
+                    if let detail = ComposerModel.runningDetail(snapshot?.activeExecutedModel) {
+                        Text(detail).font(.subheadline).textSelection(.enabled)
+                            .accessibilityIdentifier("modelPicker.running")
+                    }
                     if let picker, picker.loaded {
-                        let section = picker.sections.first { $0.models.contains(where: \.selected) }
-                        let row = section?.models.first(where: \.selected)
+                        let row = picker.editingRow
+                        let section = picker.sections.first { $0.instanceId == row?.instanceId }
                         if picker.sections.isEmpty {
                             Text("No models available.").foregroundStyle(.secondary)
                         } else {
@@ -38,20 +74,24 @@ struct ModelPickerSheet: View {
                                 Button { pages.append(.providers) } label: {
                                     PhoneOptionRow(title: "Provider", value: section?.label ?? "Select", provider: section?.driver)
                                 }
-                                if let section {
+                                if let section, let row {
                                     Button { browse(section) } label: {
-                                        PhoneOptionRow(title: "Model", value: row.map { displayName($0.label, provider: section.label) } ?? "Select")
+                                        HStack {
+                                            Text("Model")
+                                            Spacer()
+                                            ModelRowLabel(row: row, alignment: .trailing)
+                                            ThreadGlyph(name: "chevron-right", size: 14)
+                                                .foregroundStyle(theme.mutedForeground)
+                                        }.font(.system(size: 16)).contentShape(Rectangle())
                                     }
-                                }
-                                if let row {
+                                    .accessibilityLabel("Model, " + row.accessibilityLabel)
                                     ForEach(row.controls, id: \.id) { control in
-                                        let current = optionChanges[control.id] ?? control.current
+                                        let current = draft.optionChanges[control.id] ?? control.current
                                         let label = control.toggle || control.id == "serviceTier" ? "Speed" : "Effort"
                                         Menu {
                                             ForEach(Array(zip(control.values, control.labels)), id: \.0) { value, name in
                                                 Button {
-                                                    pending = (row.instanceId, row.model)
-                                                    optionChanges[control.id] = value == control.current ? nil : value
+                                                    draft.set(control, to: value, for: row)
                                                 } label: {
                                                     if current == value { Label(name, systemImage: "checkmark") } else { Text(name) }
                                                 }
@@ -64,6 +104,7 @@ struct ModelPickerSheet: View {
                                     }
                                 }
                             }
+                            .disabled(loadedKey != reloadKey)
                         }
                     } else { ProgressView("Loading models…") }
                     VStack(alignment: .leading, spacing: 8) {
@@ -88,30 +129,14 @@ struct ModelPickerSheet: View {
                         ModelListGroup {
                             ForEach(picker?.sections ?? [], id: \.instanceId) { section in
                                 Button { browse(section) } label: {
-                                    ModelListRow(driver: section.driver, title: section.label, trailing: "chevron-right", trailingSize: 14)
+                                    ModelListRow(driver: section.driver, trailing: "chevron-right", trailingSize: 14) {
+                                        Text(section.label).foregroundStyle(theme.foreground)
+                                    }
                                 }.accessibilityIdentifier("modelPicker.provider." + section.instanceId)
                             }
                         }
-                    case .models(let instance):
-                        if let section = picker?.sections.first(where: { $0.instanceId == instance }) {
-                            let matches = section.models.filter { query.isEmpty || $0.label.localizedCaseInsensitiveContains(query) }
-                            if matches.isEmpty {
-                                Text("No models match your search.").foregroundStyle(theme.mutedForeground).padding(.top, 10)
-                            } else {
-                                ModelListGroup {
-                                    ForEach(matches, id: \.model) { row in
-                                        Button {
-                                            if !row.selected { optionChanges = [:] }
-                                            pending = (row.instanceId, row.model)
-                                            pages = []
-                                        } label: {
-                                            ModelListRow(driver: section.driver, title: displayName(row.label, provider: section.label),
-                                                         trailing: row.selected ? "check" : nil, trailingSize: 16)
-                                        }.accessibilityIdentifier("modelPicker.model." + row.model)
-                                    }
-                                }
-                            }
-                        }
+                    case .models(let instance, _):
+                        modelRows(instance)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -119,7 +144,10 @@ struct ModelPickerSheet: View {
                 .navigationBarBackButtonHidden()
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        SheetGlassButton(glyph: "chevron-left", label: "Back") { pages.removeLast() }
+                        SheetGlassButton(glyph: "chevron-left", label: "Back") {
+                            draft.query = ""
+                            pages.removeLast()
+                        }
                     }
                     .sharedBackgroundVisibility(.hidden)
                 }
@@ -127,7 +155,7 @@ struct ModelPickerSheet: View {
                         if case .models = page {
                             HStack(spacing: 6) {
                                 ThreadGlyph(name: "search", size: 16).foregroundStyle(theme.mutedForeground)
-                                TextField("Find a model", text: $query)
+                                TextField("Find a model", text: $draft.query)
                                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                                     .accessibilityIdentifier("modelPicker.search")
                             }.padding(.horizontal, 12).frame(height: 44)
@@ -145,9 +173,9 @@ struct ModelPickerSheet: View {
                 }
                 .sharedBackgroundVisibility(.hidden)
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(picker?.hasPending == true || !optionChanges.isEmpty || steer != store.followUpSteers(threadId) ? "Save" : "Done") { commitAndClose() }
+                    Button(picker?.hasPending == true || !draft.optionChanges.isEmpty || steer != store.followUpSteers(threadId) ? "Save" : "Done") { commitAndClose() }
                         .fontWeight(.semibold).foregroundStyle(theme.primary)
-                        .disabled(saving)
+                        .disabled(saving || (draft.pending != nil && loadedKey != reloadKey))
                         .accessibilityIdentifier("modelPicker.confirm")
                 }.sharedBackgroundVisibility(.hidden)
             }
@@ -170,20 +198,24 @@ struct ModelPickerSheet: View {
             }
         }
         .task(id: reloadKey) {
+            let key = reloadKey
             let result = await store.modelPicker(
                 threadId: threadId,
-                query: "",
+                query: draft.query,
                 toggled: toggled,
-                pending: pending
+                pending: draft.pending
             )
-            if !Task.isCancelled { picker = result }
+            if !Task.isCancelled {
+                picker = result
+                loadedKey = key
+            }
         }
     }
 
     /// `commitPendingModel`: the core sends the pick only while the catalog still offers it;
     /// otherwise the sheet stays open with mobile's "Model unavailable" alert.
     private func commitAndClose() {
-        guard let pending, picker?.hasPending == true || !optionChanges.isEmpty else {
+        guard let pending = draft.pending, picker?.hasPending == true || !draft.optionChanges.isEmpty else {
             store.setFollowUpSteers(steer, threadId: threadId)
             dismiss()
             return
@@ -193,7 +225,7 @@ struct ModelPickerSheet: View {
             let result = await store.saveThreadModel(
                 threadId: threadId,
                 instanceId: pending.instanceId,
-                model: pending.model, changes: optionChanges
+                model: pending.model, changes: draft.optionChanges
             )
             saving = false
             switch result {
@@ -210,21 +242,44 @@ struct ModelPickerSheet: View {
     private func pageTitle(_ page: Page) -> String {
         switch page {
         case .providers: "Provider"
-        case .models(let instance): picker?.sections.first { $0.instanceId == instance }?.label ?? "Models"
+        case .models(_, let label): label
         }
     }
 
-    private func displayName(_ model: String, provider: String) -> String {
-        model.hasPrefix(provider + " ") ? String(model.dropFirst(provider.count + 1)) : model
+    @ViewBuilder
+    private func modelRows(_ instance: String) -> some View {
+        // Never let a tap on stale browse rows send a family while search is in flight.
+        if loadedKey != reloadKey {
+            ProgressView()
+        } else if let section = picker?.sections.first(where: { $0.instanceId == instance }),
+                  !section.models.isEmpty {
+            ModelListGroup {
+                ForEach(section.models, id: \.model) { row in
+                    Button {
+                        draft.choose(row)
+                        pages = []
+                    } label: {
+                        ModelListRow(driver: section.driver, trailing: row.selected ? "check" : nil, trailingSize: 16) {
+                            ModelRowLabel(row: row)
+                        }
+                    }
+                    .accessibilityLabel(row.accessibilityLabel)
+                    .accessibilityAddTraits(row.selected ? .isSelected : [])
+                    .accessibilityIdentifier("modelPicker.model." + row.model)
+                }
+            }
+        } else {
+            Text("No models match your search.").foregroundStyle(theme.mutedForeground).padding(.top, 10)
+        }
     }
 
     private func browse(_ section: FfiModelPickerSection) {
-        query = ""
+        draft.query = ""
         if section.collapsed {
             if toggled.contains(section.instanceId) { toggled.removeAll { $0 == section.instanceId } }
             else { toggled.append(section.instanceId) }
         }
-        pages.append(.models(section.instanceId))
+        pages.append(.models(section.instanceId, section.label))
     }
 }
 
@@ -266,18 +321,33 @@ private struct ModelListGroup<Content: View>: View {
     }
 }
 
-/// A provider or model row: icon, title at 16/500 and an optional trailing glyph, 10 apart, 44 high.
-private struct ModelListRow: View {
+private struct ModelRowLabel: View {
+    let row: FfiModelPickerRow
+    var alignment: HorizontalAlignment = .leading
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: alignment, spacing: 2) {
+            ModelName(title: row.label, version: row.version)
+            ForEach(row.details, id: \.self) { detail in
+                Text(detail).font(.footnote).foregroundStyle(theme.mutedForeground)
+            }
+        }.padding(.vertical, 6)
+    }
+}
+
+/// A provider or model row with an optional trailing glyph.
+private struct ModelListRow<Content: View>: View {
     let driver: String?
-    let title: String
     let trailing: String?
     let trailingSize: CGFloat
+    @ViewBuilder let content: Content
     @Environment(\.connTheme) private var theme
 
     var body: some View {
         HStack(spacing: 10) {
             ProviderIcon(driver: driver)
-            Text(title).font(.system(size: 16, weight: .medium)).foregroundStyle(theme.foreground)
+            content.font(.system(size: 16, weight: .medium))
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let trailing {
                 ThreadGlyph(name: trailing, size: trailingSize)

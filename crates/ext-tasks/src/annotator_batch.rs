@@ -12,8 +12,7 @@
 //! Every check that asks the Host runs before [`annotation::arrive`], whose transactions refuse Host calls. Both entries
 //! then go through [`annotation::arrive`]: the Project's annotator reservation, `batch_id` idempotency and the late
 //! batch routing by the reserved task's stage. A batch that finds the Project free creates an interactive task in
-//! `backlog` with its start requested, in the reservation's transaction, so the automatic brief review
-//! ([`crate::brief_review::auto`]) takes it on once that commits: an approval moves it to `todo`, findings hold it in
+//! `backlog` with its start requested. Manual approval moves it to `todo`, findings hold it in
 //! `backlog`. A late batch for a task still in `backlog` or `todo` stays held and never joins the brief: it goes as the
 //! task's first follow-up turn once the task edits ([`annotation::drain`]).
 
@@ -352,6 +351,9 @@ pub(crate) async fn create(
         )
     })
     .await?;
+    if arrival.replayed && arrival.route == Route::Created {
+        crate::brief_review::promote(arrival.task).await;
+    }
     let status = tasks::find(arrival.task).await?.status;
     let created = arrival.route == Route::Created && !arrival.replayed;
     Ok((

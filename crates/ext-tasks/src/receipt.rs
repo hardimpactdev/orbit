@@ -215,7 +215,7 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
     format!("{}…", &line[..end])
 }
 
-/// The receipt instruction every task prompt ends with: the handoff ID Orbit generated for this dispatch (its
+/// The receipt instruction every implementer prompt ends with: the handoff ID Orbit generated for this dispatch (its
 /// Conn `clientRequestId`) and the exact command that writes the receipt under it.
 pub(crate) fn handoff(id: uuid::Uuid) -> String {
     // A here-document, so no receipt file is left in the checkout for the check to refuse.

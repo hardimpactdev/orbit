@@ -913,12 +913,8 @@ async fn a_restart_keeps_the_backoff_of_a_check_start_retry(_app: Application) {
         commit: commit(HEAD),
         operation: None,
     };
-    workflow.correction = Some(CorrectionRound {
-        round: 1,
-        request_id: Uuid::new_v4(),
-        prior_candidate: commit(BASE),
-        reviewer_started: false,
-    });
+    workflow.feedback_base = Some(commit(BASE));
+    workflow.feedback_source = Some("correction:1".into());
     store::save(group.id, &workflow).await.unwrap();
     retries::record(group.id, RetryKind::CheckStart, "x", None)
         .await

@@ -327,11 +327,10 @@ pub(crate) struct Project {
     pub name: String,
     pub code: String,
     pub source_access: String,
-    pub instructions: Option<String>,
 }
 
 pub(crate) async fn project(id: i64) -> Result<Option<Project>> {
-    sql("SELECT id, slug, name, code, source_access, instructions FROM projects WHERE id = ?1")?
+    sql("SELECT id, slug, name, code, source_access FROM projects WHERE id = ?1")?
         .bind(id)
         .select_one()
         .await?
@@ -342,7 +341,6 @@ pub(crate) async fn project(id: i64) -> Result<Option<Project>> {
                 name: r.try_get(2)?,
                 code: r.try_get(3)?,
                 source_access: r.try_get(4)?,
-                instructions: r.try_get(5)?,
             })
         })
         .transpose()
@@ -969,9 +967,7 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     .collect()
 }
 
-/// The top-level `backlog` tasks with a requested start (Save and start) and no Instance, oldest request first: the
-/// starts the automatic brief review moves to `todo` ([`crate::brief_review::auto`]). No resume or queue of a start
-/// reads this.
+/// Requested backlog starts without an Instance, oldest first.
 pub(crate) async fn requested_backlog() -> Result<Vec<i64>> {
     sql(
         "SELECT t.id FROM tasks t JOIN task_instances b ON b.task_id = t.id

@@ -1456,6 +1456,11 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
                 .collect::<Vec<_>>()
         };
         let initial = turns().pop().unwrap();
+        let prompt = initial.params["prompt"].as_str().unwrap();
+        assert_eq!(prompt.matches("Project policy v1").count(), 1);
+        assert_eq!(prompt.matches("Receipt handoff ID: ").count(), 1);
+        assert!(prompt.contains("Write a delivery receipt"));
+        assert!(!prompt.contains(command));
         let delivery = Observation {
             instance_id: instance,
             event_id: format!("delivery-{instance}"),
@@ -1553,16 +1558,21 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
             "composer check" => {
                 assert_eq!(shown["status"], "reviewing");
                 assert_eq!(turns.len(), 2);
-                assert_eq!(turns[1].params["target"]["type"], "new");
+                assert_eq!(turns[1].params["target"]["type"], "review");
                 let (_, agents) = call(s, Method::GET, &format!("{T}/{task}/agents"), None).await;
                 assert!(agents["data"].as_array().unwrap().iter().any(|agent| {
                     agent["role"] == "reviewer"
-                        && agent["conn"]["thread_id"] == format!("reviewer-{instance}")
+                        && agent["conn"]["thread_id"] == format!("mcp:review:reviewer-{instance}")
                 }));
                 let prompt = turns[1].params["prompt"].as_str().unwrap();
                 assert!(
                     prompt.contains(&format!("Independently review checked commit {CANDIDATE}"))
                 );
+                assert!(prompt.contains("Status: passed, exit code 0"));
+                assert!(prompt.contains("Write a review receipt"));
+                assert_eq!(prompt.matches("Project policy v1").count(), 1);
+                assert_eq!(prompt.matches("Receipt handoff ID: ").count(), 1);
+                assert!(!prompt.contains(command));
             }
             "exit 7" => {
                 assert_eq!(shown["status"], "running");
@@ -1571,8 +1581,17 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
                 assert_eq!(turns[1].params["target"]["thread_id"], delivery.thread_id);
                 let prompt = turns[1].params["prompt"].as_str().unwrap();
                 assert!(
-                    prompt.contains("exited with code 7") && prompt.contains("assertion failed")
+                    prompt.contains(&format!("Project check on {CANDIDATE} exited with code 7"))
                 );
+                assert!(prompt.contains("Fix the failure and deliver a new commit"));
+                assert!(prompt.contains("Write a delivery receipt"));
+                assert_eq!(prompt.matches("Project policy v1").count(), 1);
+                assert_eq!(prompt.matches("Receipt handoff ID: ").count(), 1);
+                assert!(prompt.contains("| assertion failed"));
+                assert!(
+                    prompt.contains("[REDACTED]") && !prompt.contains("synthetic-private-value")
+                );
+                assert!(!prompt.contains(command));
             }
             "missing candidate" => {
                 assert_eq!(turns.len(), 1);
@@ -2344,6 +2363,11 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 CHECK_CANCELLED.notify_one();
                 return Ok(json!(rpc::CancelOrderReply::Signaled));
             }
+            if kind == rpc::TaskReviewReady::KIND {
+                // The Agent advertises support for the node before it sees a task prompt.
+                assert!(params.as_object().is_some_and(serde_json::Map::is_empty));
+                return Ok(json!(true));
+            }
             let id = params["instance_id"].as_i64().unwrap();
             Ok(match kind {
                 rpc::kind::TASK_RECEIPT => crate::api::tests::receipt_answer(params),
@@ -2354,8 +2378,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     ));
                 }
                 rpc::kind::TASK_TURN => json!({
-                    "thread_id": if params["target"]["title"].as_str().is_some_and(|title| title.starts_with("Reviewer agent")) {
-                        format!("reviewer-{id}")
+                    "thread_id": if params["target"]["type"]=="review" {
+                        format!("mcp:review:reviewer-{id}")
                     } else {
                         format!("agent-{id}")
                     },
@@ -2380,7 +2404,9 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     "phases": {},
                 }),
                 action::INSTANCE_CHECK => match params["command"].as_str() {
-                    Some("exit 7") => json!({"exit_code": 7, "output": "assertion failed"}),
+                    Some("exit 7") => {
+                        json!({"exit_code": 7, "output": "TOKEN=synthetic-private-value\nassertion failed"})
+                    }
                     Some("missing candidate") => {
                         return Err(orbit_proto::ActionError::coded(
                             "instance.check_candidate_unavailable",
@@ -2825,14 +2851,18 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert_eq!(listed["data"][0]["line_diff"]["additions"], finished_at * 3);
             assert_eq!(show(&s, task).await["needs_attention"], false);
 
-            let review = agent.runs().into_iter().find(|r| {
-                r.kind == rpc::kind::TASK_TURN
-                    && r.params["instance_id"] == instance
-                    && r.params["target"]["title"].as_str().is_some_and(|title| title.starts_with("Reviewer agent"))
-            }).unwrap();
+            let mut calls = agent.runs().into_iter().rev().filter(|r| {
+                matches!(r.kind.as_str(), rpc::kind::TASK_REVIEW_READY | rpc::kind::TASK_TURN)
+            });
+            let review = calls.next().unwrap();
+            assert_eq!(review.kind, rpc::kind::TASK_TURN);
+            assert_eq!(review.params["instance_id"], instance);
+            assert_eq!(review.params["target"]["type"], "review");
+            assert_eq!(review.params["target"]["commit"], COMMIT);
+            assert_eq!(calls.next().unwrap().kind, rpc::kind::TASK_REVIEW_READY);
             let review_run = review.params["request_id"].as_str().unwrap();
             let mut approval = observation("review", Event::TurnFinished { run_id: review_run.into() });
-            approval.thread_id = format!("reviewer-{instance}");
+            approval.thread_id = format!("mcp:review:reviewer-{instance}");
             let before_review = PULLS.load(Ordering::SeqCst);
             if ending == "complete" {
                 // Every approval publishes; this fixture records the approved commit's pull request first, so the
@@ -6103,6 +6133,7 @@ async fn interrupted_start_replays_after_default_promotion() {
             let id = params["instance_id"].as_i64().unwrap_or_default();
             Ok(match kind {
                 rpc::kind::TASK_RECEIPT => crate::api::tests::receipt_answer(params),
+                rpc::kind::TASK_REVIEW_READY => json!(true),
                 rpc::kind::TASK_TURN => {
                     json!({"thread_id": format!("agent-{id}"), "run_id": params["request_id"]})
                 }

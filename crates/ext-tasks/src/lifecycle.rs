@@ -411,7 +411,7 @@ pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
     admit_start(&*host, task, StartAdmission::Todo).await?;
     // Only an approved brief version enters the start queue; a later edit makes a version the start does not run.
     brief_review::require(task.id).await?;
-    queue_start(task.id).await?;
+    record_start_request(task.id).await?;
     // A task with a blocker that has not completed waits for it; its blockers' end starts it.
     if let dependencies::Gate::Waiting { ids, ended } =
         dependencies::gate(task.id, task.project_id).await?
@@ -460,11 +460,6 @@ pub(crate) async fn admit_start(
         }
     }
     Ok(())
-}
-
-/// Reserves the task's Instance name, unless it has one, and records its requested start.
-async fn queue_start(id: i64) -> HostResult<()> {
-    record_start_request(id).await
 }
 
 /// Reserves the task's Instance name, unless it has one, and records `start_requested_at`, keeping the first request's
@@ -516,7 +511,7 @@ pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
                 continue;
             }
             match admit_start(host, &row, StartAdmission::Recovery).await {
-                Ok(()) => queue_start(task).await?,
+                Ok(()) => record_start_request(task).await?,
                 Err(refusal) if refusal.status < 500 => {
                     if let Some(binding) = store::task_instance(task).await? {
                         release_refused(host, task, row.project_id, &binding.name, None).await?;
@@ -1101,7 +1096,7 @@ async fn start_retry(
 pub(crate) async fn retry_start(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
     let policy = crate::retries::start_policy(id).await?;
     tasks::transaction(async {
-        queue_start(id).await?;
+        record_start_request(id).await?;
         if let Some(policy) = &policy {
             store::restore_start_policy(id, policy).await?;
         }

@@ -21,8 +21,6 @@ use serde_json::{Value, json};
 
 use crate::store::{self, sql, ts};
 
-pub(crate) mod auto;
-
 /// The reviewer of the approval `TaskGroups::create_ready` records with the group it creates.
 pub(crate) const CREATE_READY: &str = "system:create_ready";
 /// The reviewer of the approval recorded with a fix-up subtask from trusted GitHub feedback.
@@ -92,8 +90,6 @@ pub(crate) async fn record(task: i64, now: DateTime<Utc>) -> Result<i64, Refusal
     .statement()
     .await
     .map_err(store::Error::from)?;
-    // A requested Backlog start is reviewed again once its brief changes ([`auto`]).
-    auto::trigger_after_commit(task).await?;
     current(task).await?.ok_or_else(|| {
         crate::database_error(laravel::Error::msg(format!(
             "task {task} has no brief version: it is not a top-level task"
@@ -170,10 +166,7 @@ pub(crate) const REQUIRED: &str = "tasks.brief_review_required";
 
 /// The refusal for a task whose current brief version carries no approval.
 pub(crate) fn required(task: i64, state: &State) -> Refusal {
-    let status = match &state.verdict {
-        None => "pending",
-        Some(v) => v.verdict.as_str(),
-    };
+    let status = state.status();
     let message = match state.version {
         Some(version) => format!(
             "Brief version {version} of task {task} is {status}: approve it with task:brief-review before its first turn."
@@ -205,7 +198,7 @@ pub struct VerdictSubmission {
     pub version: i64,
     /// The reviewer's verdict on that version.
     pub verdict: BriefVerdict,
-    /// Who reviewed it, such as the brief-review agent's role and run.
+    /// Who reviewed this version.
     pub reviewer: String,
     /// What the reviewer found, required with `changes_requested`.
     pub findings: Option<String>,
@@ -325,12 +318,7 @@ impl VerdictSubmission {
 /// verdict on a brief edited after the reviewer read it is never stored; with `not_found` (404) for a missing task,
 /// `tasks.not_a_task` (409) for a subtask, and `validation_failed` (422) for an invalid submission.
 pub async fn submit(task: i64, submission: VerdictSubmission) -> HostResult<Value> {
-    let VerdictSubmission {
-        version,
-        verdict,
-        reviewer,
-        findings,
-    } = submission.normalized()?;
+    let submission = submission.normalized()?;
     crate::tasks::transaction(async {
         let row = crate::tasks::find(task).await?;
         if row.parent_id.is_some() {
@@ -341,26 +329,68 @@ pub async fn submit(task: i64, submission: VerdictSubmission) -> HostResult<Valu
         }
         if !insert(
             task,
-            version,
-            verdict,
-            &reviewer,
-            findings.as_deref(),
+            submission.version,
+            submission.verdict,
+            &submission.reviewer,
+            submission.findings.as_deref(),
             Utc::now(),
         )
         .await?
         {
-            return Err(stale(task, version, current(task).await?));
+            return Err(stale(task, submission.version, current(task).await?));
         }
         crate::tasks::publish(crate::tasks::UPDATED, task).await?;
-        // A requested Backlog start this approves moves to todo ([`auto`]).
-        auto::trigger_after_commit(task).await?;
+        if submission.verdict == BriefVerdict::Approved {
+            promote_after_commit(task).await?;
+        }
         Ok(view(&state(task).await?))
     })
     .await
 }
 
+/// A refusal of the move must not undo the verdict or the reservation.
+pub(crate) async fn promote_after_commit(task: i64) -> HostResult<()> {
+    laravel::db::after_commit(move || async move {
+        promote(task).await;
+        Ok(())
+    })
+    .await
+    .map_err(crate::database_error)
+}
+
+pub(crate) async fn recover_requested() -> HostResult<()> {
+    for task in store::requested_backlog().await? {
+        promote(task).await;
+    }
+    Ok(())
+}
+
+pub(crate) async fn promote(task: i64) {
+    if let Err(error) = crate::tasks::transaction(async {
+        if let Some(row) = store::get(task).await?
+            && row.parent_id.is_none()
+            && row.status == "backlog"
+            && store::task_instance(task)
+                .await?
+                .is_some_and(|b| b.requested && b.instance_id.is_none())
+            && state(task).await?.approved()
+        {
+            crate::tasks::promote_requested(row).await?;
+        }
+        Ok(())
+    })
+    .await
+    {
+        tracing::warn!(
+            task,
+            code = error.code,
+            "Requested start remains in backlog"
+        );
+    }
+}
+
 /// One stored verdict.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Review {
     pub version: i64,
     pub verdict: BriefVerdict,
@@ -370,7 +400,7 @@ pub(crate) struct Review {
 }
 
 /// A task's current brief version and the latest verdict on it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct State {
     /// None only for a task that has no recorded version.
     pub version: Option<i64>,
@@ -379,6 +409,12 @@ pub(crate) struct State {
 }
 
 impl State {
+    fn status(&self) -> &'static str {
+        self.verdict
+            .as_ref()
+            .map_or("pending", |v| v.verdict.as_str())
+    }
+
     /// Whether the current brief version is approved.
     pub(crate) fn approved(&self) -> bool {
         self.verdict
@@ -389,12 +425,8 @@ impl State {
 
 /// The task's review state.
 pub(crate) async fn state(task: i64) -> store::Result<State> {
-    let version = current(task).await?;
-    let Some(version) = version else {
-        return Ok(State {
-            version: None,
-            verdict: None,
-        });
+    let Some(version) = current(task).await? else {
+        return Ok(State::default());
     };
     let verdict = sql(
         "SELECT verdict, reviewer, findings, created_at FROM task_brief_reviews
@@ -425,20 +457,11 @@ pub(crate) async fn state(task: i64) -> store::Result<State> {
 
 /// `brief_review` on a task: its current version, `pending`, `approved` or `changes_requested`, and the verdict.
 pub(crate) fn view(state: &State) -> Value {
-    let status = match &state.verdict {
-        None => "pending",
-        Some(v) => v.verdict.as_str(),
-    };
+    let status = state.status();
     json!({
         "version": state.version,
         "state": status,
-        "verdict": state.verdict.as_ref().map(|v| json!({
-            "version": v.version,
-            "verdict": v.verdict,
-            "reviewer": v.reviewer,
-            "findings": v.findings,
-            "created_at": v.created_at,
-        })),
+        "verdict": state.verdict,
     })
 }
 

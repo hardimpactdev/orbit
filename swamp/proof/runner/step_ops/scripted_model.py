@@ -23,8 +23,8 @@ def rule_problems(rules):
     problems = []
     seen = set()
     for index, rule in enumerate(rules):
-        if not isinstance(rule, dict) or set(rule) not in ({'id', 'when', 'run'}, {'id', 'when', 'ask'}):
-            problems.append(f'rule {index} must have exactly id, when and run, or id, when and ask')
+        if not isinstance(rule, dict) or set(rule) not in ({'id', 'when', 'run'}, {'id', 'when', 'ask'}, {'id', 'when', 'review'}):
+            problems.append(f'rule {index} must have id, when and exactly one of run, ask or review')
             continue
         if not isinstance(rule['id'], str) or not rule['id'] or rule['id'] in seen:
             problems.append(f'rule {index}: id must be a unique nonempty string')
@@ -35,6 +35,10 @@ def rule_problems(rules):
             problems.append(f"rule {rule['id']}: when is not a regular expression ({error})")
         if 'ask' in rule:
             problems.extend(f"rule {rule['id']}: {problem}" for problem in ask_problems(rule['ask']))
+        elif 'review' in rule:
+            markers = rule['review']
+            if not isinstance(markers, list) or not markers or not all(isinstance(m, str) and m.strip() for m in markers):
+                problems.append(f"rule {rule['id']}: review must list nonblank markers")
         elif not isinstance(rule['run'], str) or not rule['run'].strip():
             problems.append(f"rule {rule['id']}: run must be a nonblank shell script")
     return problems

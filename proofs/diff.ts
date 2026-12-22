@@ -1,3 +1,6 @@
+import { chartName, outcomeRows, paths, type Cycle } from "./gateway/release";
+import { readWorld } from "./lib/incus";
+import { bin, verifiedBuild } from "./lib/candidates";
 import { isIPv4 } from "node:net";
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -14,13 +17,8 @@ const requirements = new Map([
   ["refused-conflict", { kind: "refusal", action: "deny", ports: ["19410"], restricted: true }],
 ]);
 type Outcome = { id: string; status: string; code: string; operation?: string };
-export function chart(): Outcome[] {
-  const result = Bun.spawnSync([
-    "python3",
-    "docs/flows/check.py",
-    "--outcomes",
-    "firewall-rule/create",
-  ]);
+export function chart(name = "firewall-rule/create"): Outcome[] {
+  const result = Bun.spawnSync(["python3", "docs/flows/check.py", "--outcomes", name]);
   if (!result.success) throw Error("chart export failed");
   return JSON.parse(result.stdout.toString());
 }
@@ -124,10 +122,68 @@ export function compare(receipt: Receipt) {
   return result;
 }
 
+type ReleaseReceipt = Cycle & { passed: boolean; outcomes: Outcome[] };
+
+export function compareRelease(receipt: ReleaseReceipt, exported = chart(chartName)) {
+  const errors: string[] = [];
+  const covered: string[] = [];
+  let witnessed: Outcome[] = [];
+  try {
+    witnessed = outcomeRows(receipt);
+  } catch {
+    errors.push("invalid release evidence");
+  }
+  if (receipt.passed !== true || !Array.isArray(receipt.outcomes)) errors.push("incomplete proof");
+  else
+    for (const row of receipt.outcomes) {
+      const expected = exported.find((o) => o.id === row?.id);
+      const fact = witnessed.find((o) => o.id === row?.id);
+      if (!expected || !paths.includes(row.id)) errors.push("unknown release outcome");
+      else if (
+        !fact ||
+        !Bun.deepEquals(fact, row, true) ||
+        covered.includes(row.id) ||
+        expected.status !== row.status ||
+        expected.code !== row.code
+      )
+        errors.push("mismatched or unwitnessed " + expected.id);
+      else covered.push(row.id);
+    }
+  for (const id of paths) if (!covered.includes(id)) errors.push("missing " + id);
+  return {
+    covered,
+    unexercised: exported.map((o) => o.id).filter((id) => !covered.includes(id)),
+    errors,
+  };
+}
+
+// Do not trust a self-consistent receipt from another run or revision.
+function compareLocalRelease(receipt: ReleaseReceipt) {
+  const result = compareRelease(receipt);
+  if (!result.errors.length) {
+    const w = readWorld();
+    const build = verifiedBuild(bin, true);
+    if (
+      receipt.identity.digest !== w.attestation_digest ||
+      receipt.allowed !== w.ips.allowed ||
+      receipt.build_sha !== build.build_sha ||
+      !Bun.deepEquals(receipt.candidates, build.candidates) ||
+      !Bun.deepEquals(receipt.release, build.release) ||
+      !Bun.deepEquals(receipt.release, w.release)
+    )
+      throw Error("release receipt does not match the attested world and locked builds");
+  }
+  return result;
+}
+
 if (import.meta.main) {
   const path = process.env.WORLD_RECEIPT || "receipt.json";
   const receipt = JSON.parse(readFileSync(path, "utf8"));
-  receipt.coverage = compare(receipt);
+  if (receipt.chart !== undefined && receipt.chart !== chartName) throw Error("unknown chart");
+  receipt.coverage =
+    receipt.chart === chartName || process.env.WORLD_RELEASE === "1"
+      ? compareLocalRelease(receipt)
+      : compare(receipt);
   writeFileSync(path, JSON.stringify(receipt, null, 2));
   console.log(JSON.stringify(receipt.coverage));
   if (!receipt.passed || receipt.coverage.errors.length) process.exitCode = 1;

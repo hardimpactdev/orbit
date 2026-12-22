@@ -1,5 +1,7 @@
 //! The Gateway owns the Conn relay inventory. Extensions opt in by Instance ID.
 
+pub mod catalog;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     future::Future,
@@ -117,17 +119,46 @@ pub(crate) async fn annotation_deliver(
         .await)
 }
 
+fn review_support(answer: Result<rpc::Answer<bool>, rpc::CallError>) -> HostResult<()> {
+    match answer {
+        Ok(rpc::Answer::Ok(true)) => return Ok(()),
+        Ok(rpc::Answer::Ok(false)) => {}
+        Ok(rpc::Answer::Error(message)) if message.starts_with("rpc.unknown:") => {}
+        _ => {
+            return Err(Refusal::new(
+                502,
+                "conn.prompt_failed",
+                "Could not confirm read-only review support.",
+            ));
+        }
+    }
+    Err(Refusal::new(
+        502,
+        rpc::REVIEW_UNAVAILABLE,
+        "Update orbit-agent to support read-only task review, then retry with task:start.",
+    ))
+}
+
 pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskTurn> {
     let target = target(call.instance_id).await?;
+    let retry = crate::operations::call_retry_window(state, &target.node);
+    if matches!(call.target, rpc::TaskTurnTarget::Review { .. }) {
+        review_support(
+            state
+                .bus
+                .call_answer_retrying(
+                    &target.node,
+                    &target.seal,
+                    &rpc::TaskReviewReady {},
+                    PROMPT_TIMEOUT,
+                    retry,
+                )
+                .await,
+        )?;
+    }
     let reply = state
         .bus
-        .call_retrying(
-            &target.node,
-            &target.seal,
-            call,
-            PROMPT_TIMEOUT,
-            crate::operations::call_retry_window(state, &target.node),
-        )
+        .call_retrying(&target.node, &target.seal, call, PROMPT_TIMEOUT, retry)
         .await
         .map_err(|message| {
             task_refusal(&message)
@@ -143,17 +174,18 @@ pub async fn turn(state: &AppState, call: &TaskTurn) -> HostResult<AcceptedTaskT
 /// The longest Conn Server refusal text relayed, in UTF-8 bytes, counted before the code is added.
 const MAX_TASK_REFUSAL: usize = 512;
 
-/// The Conn Server's model or effort refusal, as `orbit-agent` relays it: exactly
-/// [`rpc::TASK_MODEL_REFUSED`] or [`rpc::TASK_EFFORT_REFUSED`], `: ` and the Conn Server's safe text.
-/// The refusal keeps that code and the text unchanged. `None` for any other error, or when the text
-/// is not one nonblank printable line of at most [`MAX_TASK_REFUSAL`] bytes; it is never shortened.
+/// Preserve model, effort and review capability refusals only with short, safe text.
 fn task_refusal(message: &str) -> Option<Refusal> {
-    [rpc::TASK_MODEL_REFUSED, rpc::TASK_EFFORT_REFUSED]
-        .into_iter()
-        .find_map(|code| {
-            let text = message.strip_prefix(code)?.strip_prefix(": ")?;
-            safe_refusal(text).then(|| Refusal::new(502, code, text))
-        })
+    [
+        rpc::TASK_MODEL_REFUSED,
+        rpc::TASK_EFFORT_REFUSED,
+        rpc::REVIEW_UNAVAILABLE,
+    ]
+    .into_iter()
+    .find_map(|code| {
+        let text = message.strip_prefix(code)?.strip_prefix(": ")?;
+        safe_refusal(text).then(|| Refusal::new(502, code, text))
+    })
 }
 
 /// Whether `text` is one nonblank line of printable characters of at most [`MAX_TASK_REFUSAL`]
@@ -714,6 +746,31 @@ mod tests {
     use orbit_proto::jetstream::testing::{Recorder, Sent};
 
     use super::*;
+
+    #[test]
+    fn task_review_boundary_only_explicit_incompatibility_refuses_selection() {
+        use rpc::{Answer, CallError};
+        review_support(Ok(Answer::Ok(true))).unwrap();
+        for answer in [
+            Answer::Ok(false),
+            Answer::Error("rpc.unknown: no call task.review.ready".into()),
+        ] {
+            assert_eq!(
+                review_support(Ok(answer)).unwrap_err().code,
+                rpc::REVIEW_UNAVAILABLE
+            );
+        }
+        for answer in [
+            Err(CallError::NoResponders),
+            Err(CallError::TimedOut),
+            Err(CallError::Failed("rpc.unknown: synthetic-secret".into())),
+            Ok(Answer::Error("agent.busy: synthetic-secret".into())),
+        ] {
+            let error = review_support(answer).unwrap_err();
+            assert_eq!(error.code, "conn.prompt_failed");
+            assert!(!error.message.contains("synthetic-secret"));
+        }
+    }
 
     struct Hook {
         slug: &'static str,

@@ -1,8 +1,7 @@
 sequenceDiagram
   %% command: task:brief-review
-  %% scope: a reviewer's verdict on one exact brief version of a top-level task. The verdict gates the task's move to `todo`, its queued and requested starts and its first turn (see `task/update` and `task/start`); it starts nothing itself
+  %% scope: a reviewer's verdict on one exact brief version of a top-level task. The verdict gates the task's move to `todo`, its queued and requested starts and its first turn (see `task/update` and `task/start`)
   %% internal: brief versions are recorded by the writes that change a brief (`task:create`, `task:update`, subtask create and delete, a GitHub feedback fix-up), never by this command; Gateway-written briefs carry the Gateway's own approval (`system:create_ready` for task groups created ready, `system:github_feedback` for a fix-up of an approved brief, `migrated_legacy_todo` for tasks already in `todo` when brief review was introduced)
-  %% not built yet: the automatic read-only brief-review agent that calls this command (5B-1b)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -43,7 +42,9 @@ sequenceDiagram
       G-->>C: 200 OK<br/>task · brief_review
       %%> Result:
       %%> - the task as `task:show` returns it, with its new `brief_review`; a `backlog` task's `todo_readiness` drops `tasks.brief_review_required` once approved
-      %%> - an approval lets the task move to `todo` with `task:update`, which queues its start; a `todo` task whose start failed `tasks.brief_review_required` starts again with `task:start`. `changes_requested` keeps both refused
-      %%> - any later edit of the task or a subtask records the next version, which this verdict does not cover
+      opt approved with a requested backlog start
+        G->>D: Recheck current approval and todo contract<br/>promote once with the requested name
+        %%> Save and start and annotator intake keep their request through restart. Recovery repeats this check. A missing approval or changes_requested leaves the request in backlog.
+      end
     end
   end

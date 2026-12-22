@@ -803,6 +803,13 @@ fn create(state: &mut State, target: &str, body: &Value) -> FakeReply {
         return FakeReply::sync(409, json!({"error": "already exists"}), None);
     }
     let mut stored = body.clone();
+    if collection == "/1.0/instances" && body["source"]["type"] == "copy" {
+        stored["status"] = json!("Stopped");
+        stored["config"]["volatile.uuid"] = json!(format!(
+            "00000000-0000-4000-8000-{:012x}",
+            state.calls.len()
+        ));
+    }
     if collection == "/1.0/instances" && body["source"]["type"] == "image" {
         stored["status"] = json!("Stopped");
         if let Some(fingerprint) = body["source"]["fingerprint"].as_str() {

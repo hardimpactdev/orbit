@@ -119,6 +119,10 @@ pub trait Machine {
     fn container_exists(&mut self) -> Result<bool, ActionError>;
     /// Makes the container; answers where it came from (`image` or `seed`).
     fn make_container(&mut self) -> Result<String, ActionError>;
+    /// Release only a task copy owned by this create. A resume never calls this.
+    fn rollback_fresh_task(&mut self) -> Result<(), ActionError> {
+        Ok(())
+    }
     /// Starts the container; a repeat changes nothing.
     fn start_container(&mut self) -> Result<(), ActionError>;
     fn address(&mut self) -> Result<String, ActionError>;
@@ -299,11 +303,11 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
     let from = phases.run("container", || {
         if m.container_exists()? {
             m.start_container()?;
-            Ok(Outcome::Skipped(Value::Null))
+            Ok(Outcome::Skipped(None))
         } else {
             let from = m.make_container()?;
             m.start_container()?;
-            Ok(Outcome::Done(json!(from)))
+            Ok(Outcome::Done(Some(from)))
         }
     })?;
     // Before anything runs in it: a copy must not reach the servers its default attached.
@@ -352,7 +356,18 @@ pub fn create(m: &mut impl Machine, plan: &CreatePlan<'_>) -> Result<Value, Acti
     let started = phases.run("start", || m.start_units().map(Outcome::Done))?;
     let conn = phases.run("conn", || m.start_conn().map(Outcome::Done))?;
     // A copy boots its inner fleet as well: the create checks it, as the default's did before its seed.
-    let fleet = fleet(m, &mut phases, &commit)?;
+    let fleet = fleet(m, &mut phases, &commit).map_err(|error| {
+        if from.is_some()
+            && error.code() == super::fleet::UNHEALTHY
+            && let Err(cleanup) = m.rollback_fresh_task()
+        {
+            // Incus and guest diagnostics can contain secrets. Keep the fleet error and report only a typed code.
+            return error.map_message(|message| {
+                format!("{message}. Task copy cleanup failed ({})", cleanup.code())
+            });
+        }
+        error
+    })?;
     let seed = if plan.seed {
         let indexed = php_index(m, &mut phases, plan.instance_id, plan.php_index)?;
         Some(phases.run("seed", || {
@@ -875,6 +890,7 @@ mod tests {
         calls: Vec<String>,
         /// A nested-fleet Instance: the `fleet` phase gates its seed.
         nested: bool,
+        replica: Option<Box<fleet_failure::ReplicaCopy>>,
     }
 
     impl Fake {
@@ -890,15 +906,31 @@ mod tests {
 
     impl Machine for Fake {
         fn container_exists(&mut self) -> Result<bool, ActionError> {
+            if let Some(copy) = &self.replica {
+                return copy.exists();
+            }
             Ok(self.exists)
         }
         fn make_container(&mut self) -> Result<String, ActionError> {
             self.call("make_container")?;
+            if let Some(copy) = &mut self.replica {
+                copy.make()?;
+                return Ok("seed".into());
+            }
             self.exists = true;
             Ok("image".into())
         }
+        fn rollback_fresh_task(&mut self) -> Result<(), ActionError> {
+            if let Some(copy) = &mut self.replica {
+                copy.rollback()?;
+            }
+            Ok(())
+        }
         fn start_container(&mut self) -> Result<(), ActionError> {
             self.call("start_container")?;
+            if let Some(copy) = &self.replica {
+                copy.start()?;
+            }
             self.running = true;
             Ok(())
         }
@@ -1091,7 +1123,8 @@ mod tests {
             self.nested
         }
         fn check_fleet(&mut self, _commit: &str) -> Result<Value, ActionError> {
-            self.call("check_fleet")?;
+            self.call("check_fleet")
+                .map_err(|e| e.with_code("instance.nested_fleet_unhealthy"))?;
             Ok(json!({"guests": ["gateway"]}))
         }
     }
@@ -1143,6 +1176,8 @@ mod tests {
             attachments: false,
         }
     }
+
+    mod fleet_failure;
 
     fn attaching(steps: &[Step]) -> CreatePlan<'_> {
         CreatePlan {

@@ -361,6 +361,27 @@ impl std::fmt::Debug for Connection {
 }
 
 impl Connection {
+    /// The environment this connection only sends its bearer to, if one was set.
+    #[must_use]
+    pub fn expected_environment(&self) -> Option<String> {
+        self.expected_environment
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    /// The server's HTTP base URL.
+    #[must_use]
+    pub fn http_base_url(&self) -> &url::Url {
+        &self.http_base_url
+    }
+
+    /// Whether `other` is a handle to this same connection, not just one to the same URL.
+    #[must_use]
+    pub fn is_same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bearer, &other.bearer)
+    }
+
     /// Spawns the connection task on `rt` and returns a cloneable [`Connection`] handle plus a
     /// bounded receiver of [`ClientEvent`]s.
     #[must_use]

@@ -4,12 +4,15 @@ The proof step `model_stub` copies this file to an inner guest and runs it as th
 (`cliproxy_url`), so a task copy's Claude agent reaches it through the Router's forwarder. No real provider, key or
 model is involved.
 
-Each rule is `{"id", "when", "run"}`. A request whose latest user prompt matches the regular expression `when` (the
+An edit rule is `{"id", "when", "run"}`. A request whose latest user prompt matches the regular expression `when` (the
 first matching rule wins) is answered with one call of the agent's shell tool running `run` in its own strict Bash
 process (`bash -eu -o pipefail -c`), so a failed guard stops the script even though the agent's shell tool runs the
 call inside an AND-list, where `set -e` has no effect; the tool's result is answered with a short closing text and
 `end_turn`. Every other request, such as a title or a receipt nudge, gets a
 short text and `end_turn`, so a turn without a matching rule ends without a receipt and the proof sees it.
+
+A review rule names the required markers in `review`. Read the committed proof page with the reviewer tool,
+then approve through the receipt tool only if that read returned every marker. Count one hit per review prompt.
 
 A rule may instead be `{"id", "when", "ask"}`, `ask` being `{"question", "options", "approve"}`: the answer is one
 assistant message with two calls the agent runs side by side, the `AskUserQuestion` tool asking `question` with the
@@ -17,9 +20,8 @@ option labels `options` (two to four), then the shell tool running the plain com
 `ask` rule for that exact command makes the agent ask for an approval while the question is open, so a proof sees a
 question and an approval pending at once. A request that offers no `AskUserQuestion` tool gets a text answer.
 
-`run` may use `{{RUN_ID}}`, the Conn run ID of the prompt (`run:{thread}:{ordinal}`: Conn numbers runs per thread and
-the Orbit relay names the thread in every prompt it sends), and `{{name}}` for a named group of `when`. A value outside
-`SAFE_VALUE` gets a text answer instead of a call.
+`run` may use `{{HANDOFF_ID}}`, the receipt UUID of this prompt, and `{{name}}` for a named group of `when`. A missing
+or ambiguous handoff or a group outside `SAFE_VALUE` gets a text answer instead of a call.
 
 Contextual messages are not conversational turns: a `system` message and a user message whose every text block is a
 `<system-reminder>`, as the agent sends beside a first prompt, a reviewer prompt or a follow-up. A reminder block inside
@@ -46,9 +48,12 @@ import sys
 import threading
 import uuid
 
-THREAD_LINE = re.compile(r'conn_thread_read on thread (\S+?)\.(?:\s|$)')
+HANDOFF_LINE = re.compile(r'^Receipt handoff ID: (\S+)$', re.MULTILINE)
 TOOL_PREFIX = 'toolu_proof_'
 SHELL_TOOLS = ('Bash', 'bash', 'shell', 'shell_command')
+REVIEW_READ = 'mcp__conn__orbit_review_read'
+REVIEW_RECEIPT = 'mcp__conn__orbit_review_receipt'
+PAGE = {'view': 'file', 'path': 'public/orbit-proof.html'}
 QUESTION_TOOL = 'AskUserQuestion'
 CONTEXT_BLOCK = re.compile(r'\s*<system-reminder>.*</system-reminder>\s*', re.S)
 SAFE_VALUE = re.compile(r'[A-Za-z0-9:._/-]*')
@@ -161,25 +166,6 @@ def _is_prompt(message):
     return message.get('role') == 'user' and bool(_texts(message)) and not _tool_results(message)
 
 
-def _prompts(messages):
-    """The user prompts of the conversation in order: user messages with text and no tool result."""
-    return ['\n'.join(_texts(m)) for m in _conversation(messages) if _is_prompt(m)]
-
-
-def run_id(messages):
-    """The Conn run ID of the latest prompt, or None when the relay named no thread in it."""
-    prompts = _prompts(messages)
-    if not prompts:
-        return None
-    found = THREAD_LINE.search(prompts[-1])
-    if not found:
-        return None
-    thread = found.group(1)
-    line = f'conn_thread_read on thread {thread}.'
-    ordinal = sum(1 for prompt in prompts if line in prompt)
-    return f'run:{thread}:{ordinal}'
-
-
 def tool_names(body):
     return [tool.get('name') for tool in body.get('tools') or [] if isinstance(tool, dict)]
 
@@ -190,36 +176,54 @@ def shell_tool(body):
 
 
 def decide(body, rules):
-    """What to answer: `('text', text, None)`, `('tool', tool name, {'command': ..., 'rule': id})`, or for an `ask` rule
-    `('ask', shell tool name, {'ask': {...}, 'rule': id})`."""
+    """Answer an edit, ask or read-only review, continuing only a matching proof page read."""
     messages = _conversation(body.get('messages') or [])
     last = messages[-1] if messages else {}
-    if last.get('role') == 'user' and any(str(r.get('tool_use_id', '')).startswith(TOOL_PREFIX)
-                                          for r in _tool_results(last)):
-        failed = any(r.get('is_error') for r in _tool_results(last))
-        return 'text', 'The proof edit failed.' if failed else 'Done.', None
-    tool = shell_tool(body)
-    prompts = _prompts(messages)
-    # Only a prompt that is the newest message starts a scripted call, so a resumed conversation never replays one.
-    if tool is None or not prompts or not _is_prompt(last):
+    results = _tool_results(last)
+    if last.get('role') == 'user' and any(str(r.get('tool_use_id', '')).startswith(TOOL_PREFIX) for r in results):
+        if any(r.get('is_error') for r in results):
+            return 'text', 'The proof edit failed.', None
+        if (len(results) != 1 or len(messages) < 3 or messages[-2].get('role') != 'assistant'
+                or not any(isinstance(block, dict) and block.get('type') == 'tool_use'
+                           and block.get('name') == REVIEW_READ and block.get('input') == PAGE
+                           and block.get('id') == results[0]['tool_use_id'] for block in messages[-2]['content'])):
+            return 'text', 'Done.', None
+        last = messages[-3]
+    if not _is_prompt(last):
         return 'text', 'OK.', None
-    prompt = prompts[-1]
+    prompt = '\n'.join(_texts(last))
     for rule in rules:
         found = re.search(rule['when'], prompt)
         if not found:
             continue
+        script = rule.get('run', '')
+        if 'review' in rule or '{{HANDOFF_ID}}' in script:
+            ids = HANDOFF_LINE.findall(prompt)
+            if len(ids) != 1 or not re.fullmatch(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', ids[0]):
+                return 'text', 'Expected one receipt handoff UUID.', None
+            script = script.replace('{{HANDOFF_ID}}', ids[0])
+        if 'review' in rule:
+            commit = found.groupdict().get('commit', '')
+            if not re.fullmatch('[0-9a-f]{40}', commit) or not {REVIEW_READ, REVIEW_RECEIPT} <= set(tool_names(body)):
+                return 'text', 'Missing candidate or review tools.', None
+            if not results:
+                return 'tool', REVIEW_READ, {'input': PAGE, 'rule': rule['id']}
+            try:
+                page = json.loads(''.join(_texts(results[0])))['text']
+            except (ValueError, KeyError, TypeError):
+                return 'text', 'No proof page.', None
+            if not isinstance(page, str) or not all(marker in page for marker in rule['review']):
+                return 'text', 'Missing proof markers.', None
+            approval = {'handoff_id': ids[0], 'commit': commit, 'verdict': 'approved', 'blocking_findings': [],
+                        'title': 'Add the proof markers', 'body': 'Synthetic proof edit.'}
+            return 'tool', REVIEW_RECEIPT, {'input': approval, 'rule': rule['id']}
+        tool = shell_tool(body)
+        if results or tool is None:
+            return 'text', 'OK.', None
         if 'ask' in rule:
             if QUESTION_TOOL not in tool_names(body):
                 return 'text', 'No question tool offered.', None
             return 'ask', tool, {'ask': rule['ask'], 'rule': rule['id']}
-        script = rule['run']
-        turn = run_id(messages)
-        if '{{RUN_ID}}' in script:
-            if turn is None:
-                return 'text', 'No Conn thread named in the prompt.', None
-            if not SAFE_VALUE.fullmatch(turn):
-                return 'text', 'The Conn run ID is not a plain value.', None
-            script = script.replace('{{RUN_ID}}', turn)
         for name, value in found.groupdict().items():
             if not SAFE_VALUE.fullmatch(value or ''):
                 return 'text', f'The value of {name} is not a plain value.', None
@@ -237,7 +241,7 @@ def message(body, kind, value, call):
     """The non-streaming Messages API reply."""
     if kind == 'tool':
         content = [{'type': 'tool_use', 'id': TOOL_PREFIX + uuid.uuid4().hex, 'name': value,
-                    'input': {'command': call['command'], 'description': f"Proof edit {call['rule']}"}}]
+                    'input': call.get('input') or {'command': call['command'], 'description': f"Proof edit {call['rule']}"}}]
         stop = 'tool_use'
     elif kind == 'ask':
         ask = call['ask']
@@ -365,7 +369,7 @@ def handler(state):
             kind, value, call = decide(body, state.rules)
             with state.lock:
                 state.requests += 1
-                if call:
+                if call and value != REVIEW_RECEIPT:
                     state.hits[call['rule']] += 1
                     if len(state.calls) < MAX_CALLS:
                         state.calls.append({'rule': call['rule'], 'model': body.get('model'),

@@ -290,12 +290,15 @@ impl conn_vcs::setup::SetupRunner for TerminalSetup {
 
 impl Host {
     fn credential_request(&self, session: AgentSession) -> ThreadCredentialRequest {
+        let review = conn_provider::task_review(&session.thread_id);
         ThreadCredentialRequest {
-            preview: crate::settings::agent_browser_access(
-                &self.environment.settings.raw(),
-                session.project_id.as_deref(),
-            ),
-            device: !session.subagent
+            preview: !review
+                && crate::settings::agent_browser_access(
+                    &self.environment.settings.raw(),
+                    session.project_id.as_deref(),
+                ),
+            device: !review
+                && !session.subagent
                 && conn_devices::agent_device_access(
                     &self.environment.settings.raw(),
                     session.project_id.as_deref(),
@@ -368,7 +371,7 @@ impl EngineHost for Host {
     fn agent_tools(&self, session: AgentSession) -> Option<AgentTools> {
         let request = self.credential_request(session);
         // A child's preview grant still covers server-side tools such as save_test_login.
-        let desktop = if request.subagent {
+        let desktop = if request.subagent || conn_provider::task_review(&request.thread_id) {
             DesktopAccess::Unavailable
         } else if request.preview {
             DesktopAccess::WithBrowser
