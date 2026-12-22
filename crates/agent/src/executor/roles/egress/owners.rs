@@ -38,16 +38,33 @@ struct Publisher {
 #[derive(Default)]
 struct Session {
     token: Arc<()>,
-    marker: Option<fs::File>,
+    current: Option<(Snapshot, fs::File)>,
 }
 
 struct Subscription<'a>(&'a Publisher);
 
 impl Subscription<'_> {
-    fn changed(&self) {
-        // Revoke immediately. An inventory already in progress may have sampled
-        // Incus before this event, so it must not reactivate the old mapping.
-        *self.0.session() = Some(Session::default());
+    fn changed(&self, instance: Option<u64>) -> anyhow::Result<()> {
+        let mut guard = self.0.session();
+        let session = guard.as_mut().expect("live owner subscription");
+        // Even a start with no previous address invalidates an in-flight read.
+        session.token = Arc::new(());
+        let Some(id) = instance else {
+            session.current = None;
+            return Ok(());
+        };
+        if let Some((snapshot, marker)) = &mut session.current {
+            snapshot.list.owners.retain(|_, owner| *owner != id);
+            match snapshot.commit() {
+                Ok(next) => *marker = next,
+                Err(error) => {
+                    session.current = None;
+                    self.0.retry.notify_one();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -79,29 +96,35 @@ impl Publisher {
         Subscription(self)
     }
 
-    fn publish(&self, write: impl FnOnce() -> anyhow::Result<Snapshot>) -> anyhow::Result<()> {
+    fn publish(&self, read: impl FnOnce() -> anyhow::Result<Snapshot>) -> anyhow::Result<()> {
         let _writer = self
             .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let token = self.session().as_mut().map(|session| {
-            session.marker.take();
-            Arc::clone(&session.token)
-        });
-        let result = write().and_then(|snapshot| {
-            // A blocking read can outlive its subscription or an address change.
-            if let Some(session) = self.session().as_mut()
+        let token = self
+            .session()
+            .as_ref()
+            .map(|session| Arc::clone(&session.token));
+        let inventory = read();
+        // Serialize only the commit with event handling. The inventory can
+        // outlive a lifecycle event, a disconnect or the whole subscription.
+        let mut guard = self.session();
+        let result = inventory.and_then(|mut snapshot| {
+            if let Some(session) = guard.as_mut()
                 && token.is_some_and(|token| Arc::ptr_eq(&session.token, &token))
             {
-                snapshot.marker.try_lock()?;
-                session.marker = Some(snapshot.marker);
-            }
-            if snapshot.awaiting_address {
-                self.retry.notify_one();
+                let marker = snapshot.commit()?;
+                if snapshot.awaiting_address {
+                    self.retry.notify_one();
+                }
+                session.current = Some((snapshot, marker));
             }
             Ok(())
         });
         if result.is_err() {
+            if let Some(session) = guard.as_mut() {
+                session.current = None;
+            }
             self.retry.notify_one();
         }
         result
@@ -116,8 +139,58 @@ impl Publisher {
 }
 
 struct Snapshot {
-    marker: fs::File,
+    dir: PathBuf,
+    file: Publish,
+    list: OwnerList,
     awaiting_address: bool,
+}
+
+impl Snapshot {
+    /// Keep the previous lock until the replacement marker is locked. A
+    /// reader that straddles the two renames will see a revision mismatch.
+    fn commit(&mut self) -> anyhow::Result<fs::File> {
+        self.list.revision = self
+            .list
+            .revision
+            .checked_add(1)
+            .context("owner revision exhausted")?;
+        self.file.write(
+            &self.dir.join("owners.json"),
+            &serde_json::to_vec(&self.list)?,
+        )?;
+        let path = self.dir.join("owners.revision");
+        self.file
+            .write(&path, self.list.revision.to_string().as_bytes())?;
+        let marker = fs::File::open(path)?;
+        marker.try_lock()?;
+        Ok(marker)
+    }
+}
+
+fn event_instance(event: &Value, projects: &[String]) -> Option<u64> {
+    let metadata = &event["metadata"];
+    if metadata["action"] == "instance-renamed" {
+        return None;
+    }
+    let source = metadata["source"]
+        .as_str()?
+        .strip_prefix("/1.0/instances/")?;
+    let (name, query) = source.split_once('?').unwrap_or((source, ""));
+    let mut project = event["project"].as_str();
+    for value in query
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("project="))
+    {
+        if project.is_some_and(|p| p != value) {
+            return None;
+        }
+        project = Some(value);
+    }
+    let project = project?;
+    if name.contains('/') || !projects.iter().any(|p| p == project) {
+        return None;
+    }
+    instances::container_instance(name)
 }
 
 /// Subscribe before taking the first snapshot, including after an Incus restart.
@@ -153,8 +226,11 @@ async fn subscription(settings: &Arc<Settings>) -> anyhow::Result<()> {
                             | "instance-restored"
                     )
                 ) {
-                    subscription.changed();
-                    changed.notify_one();
+                    let cfg = Config::from_settings(settings);
+                    match subscription.changed(event_instance(&event, &cfg.projects)) {
+                        Ok(()) => changed.notify_one(),
+                        Err(error) => tracing::warn!(%error, "prune proxy owners"),
+                    }
                 }
             }
         }
@@ -196,11 +272,14 @@ pub(crate) fn refresh(settings: &Settings) {
     }
 }
 
-fn try_refresh(settings: &Settings) -> anyhow::Result<()> {
-    if !Path::new("/etc/systemd/system")
+pub(crate) fn installed(settings: &Settings) -> bool {
+    Path::new("/etc/systemd/system")
         .join(super::unit(settings))
         .exists()
-    {
+}
+
+fn try_refresh(settings: &Settings) -> anyhow::Result<()> {
+    if !installed(settings) {
         return Ok(());
     }
     let cfg = Config::from_settings(settings);
@@ -228,13 +307,13 @@ fn publish(cfg: &Config, read: impl FnOnce() -> anyhow::Result<Owners>) -> anyho
         fs::create_dir_all(&policy)?;
         chown(&policy, Some(0), Some(gid))?;
         fs::set_permissions(&policy, fs::Permissions::from_mode(0o750))?;
-        let snapshot = replace(&dir, (0, gid), read)?;
+        let snapshot = prepare_snapshot(&dir, (0, gid), read)?;
         crate::ai_forwarder::prepare(&dir, gid)?;
         Ok(snapshot)
     })
 }
 
-fn replace(
+fn prepare_snapshot(
     dir: &Path,
     (uid, gid): (u32, u32),
     read: impl FnOnce() -> anyhow::Result<Owners>,
@@ -245,31 +324,23 @@ fn replace(
     let file = Publish::new(0o640).owner(uid, gid);
     let path = dir.join("owners.json");
     let marker = dir.join("owners.revision");
-    let previous = match fs::read_to_string(&marker) {
+    let owners = read()?;
+    // A previous write may have stopped between the two renames. Never
+    // reuse a revision that a reader could already have sampled.
+    let marked = match fs::read_to_string(marker) {
         Ok(value) => value.parse::<u64>()?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<OwnerList>(&bytes)?.revision,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(e.into()),
-        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e.into()),
     };
-    let revision = previous
-        .checked_add(1)
-        .context("owner revision exhausted")?;
-    // Invalidate before inventory so an interrupted read cannot authorize a stale owner.
-    if let Err(error) = file.write(&marker, revision.to_string().as_bytes()) {
-        // Even when /run is full we can unlink a snapshot that is no longer safe.
-        if path.exists() {
-            fs::remove_file(&path)?;
-        }
-        return Err(error.into());
-    }
-    let owners = read()?;
-    let list = OwnerList::from_claims(revision, owners.claims);
-    file.write(&path, &serde_json::to_vec(&list)?)?;
+    let written = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<OwnerList>(&bytes)?.revision,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
     Ok(Snapshot {
-        marker: fs::File::open(marker)?,
+        dir: dir.to_owned(),
+        file,
+        list: OwnerList::from_claims(marked.max(written), owners.claims),
         awaiting_address: owners.awaiting_address,
     })
 }
@@ -381,6 +452,193 @@ mod tests {
         )
     }
 
+    fn publish_entries(publisher: &Publisher, dir: &Path, entries: &[(&str, &[&str])]) {
+        publisher
+            .publish(|| prepare_snapshot(dir, test_owner(), || Ok(inventory(entries))))
+            .unwrap();
+    }
+
+    fn lifecycle(action: &str, project: &str, name: &str) -> Option<u64> {
+        let event = json!({
+            "project": project,
+            "metadata": {
+                "action": action,
+                "source": format!("/1.0/instances/{name}?project={project}"),
+            }
+        });
+        event_instance(&event, &["orbit-instances".into()])
+    }
+
+    const BOTH: &[(&str, &[&str])] = &[
+        ("instance-7", &["10.1.0.4"]),
+        ("instance-8", &["10.1.0.5", "10.1.0.6"]),
+    ];
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_identity_wake_of_one_instance_keeps_others_resolving() {
+        let dir = tempfile::tempdir().unwrap();
+        let publisher = Publisher::new();
+        let session = publisher.subscribe();
+        let peer = "10.1.0.4".parse().unwrap();
+        publish_entries(&publisher, dir.path(), &BOTH[..1]);
+        for action in ["instance-started", "instance-stopped"] {
+            let start = tokio::time::Instant::now();
+            session
+                .changed(lifecycle(action, "orbit-instances", "instance-8"))
+                .unwrap();
+            assert_eq!(resolve(dir.path(), peer).await, Identity::Instance(7));
+            for ip in ["10.1.0.5", "10.1.0.6"] {
+                assert_eq!(
+                    resolve(dir.path(), ip.parse().unwrap()).await,
+                    Identity::Unknown
+                );
+            }
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            if action == "instance-started" {
+                publish_entries(&publisher, dir.path(), BOTH);
+                assert_eq!(
+                    resolve(dir.path(), "10.1.0.5".parse().unwrap()).await,
+                    Identity::Instance(8)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_identity_slow_inventory_keeps_valid_instances() {
+        let dir = tempfile::tempdir().unwrap();
+        let publisher = Arc::new(Publisher::new());
+        let _session = publisher.subscribe();
+        publish_entries(&publisher, dir.path(), BOTH);
+        let marker = dir.path().join("owners.revision");
+        let before = fs::read(&marker).unwrap();
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let writer = Arc::clone(&publisher);
+        let path = dir.path().to_owned();
+        let refresh = tokio::task::spawn_blocking(move || {
+            writer.publish(|| {
+                prepare_snapshot(&path, test_owner(), || {
+                    started.send(()).unwrap();
+                    blocked.recv()?;
+                    Ok(inventory(BOTH))
+                })
+            })
+        });
+        reading.await.unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), before);
+        assert_eq!(
+            resolve(dir.path(), "10.1.0.4".parse().unwrap()).await,
+            Identity::Instance(7)
+        );
+        resume.send(()).unwrap();
+        refresh.await.unwrap().unwrap();
+        assert_ne!(fs::read(marker).unwrap(), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_identity_stale_inventory_after_event_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let publisher = Publisher::new();
+        let session = publisher.subscribe();
+        publish_entries(&publisher, dir.path(), BOTH);
+        let path = dir.path().join("owners.json");
+        let mut pruned = Vec::new();
+        publisher
+            .publish(|| {
+                prepare_snapshot(dir.path(), test_owner(), || {
+                    let sampled = inventory(BOTH);
+                    session.changed(lifecycle(
+                        "instance-deleted",
+                        "orbit-instances",
+                        "instance-8",
+                    ))?;
+                    pruned = fs::read(&path)?;
+                    Ok(sampled)
+                })
+            })
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), pruned);
+        assert_eq!(
+            resolve(dir.path(), "10.1.0.5".parse().unwrap()).await,
+            Identity::Unknown
+        );
+        assert_eq!(
+            resolve(dir.path(), "10.1.0.4".parse().unwrap()).await,
+            Identity::Instance(7)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_identity_restart_restores_lookups() {
+        let dir = tempfile::tempdir().unwrap();
+        let publisher = Publisher::new();
+        let peer = "10.1.0.4".parse().unwrap();
+        let session = publisher.subscribe();
+        publish_entries(&publisher, dir.path(), BOTH);
+        assert_eq!(resolve(dir.path(), peer).await, Identity::Instance(7));
+        drop(session);
+
+        let start = tokio::time::Instant::now();
+        let (identity, _session) = tokio::join!(resolve(dir.path(), peer), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let session = publisher.subscribe();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            publish_entries(&publisher, dir.path(), &[("instance-8", &["10.1.0.4"])]);
+            session
+        });
+        assert_eq!(identity, Identity::Instance(8));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_identity_unattributed_event_revokes_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let publisher = Publisher::new();
+        let session = publisher.subscribe();
+        let peer = "10.1.0.4".parse().unwrap();
+        for event in [
+            lifecycle("instance-renamed", "orbit-instances", "instance-8"),
+            lifecycle("instance-stopped", "foreign", "instance-8"),
+            lifecycle("instance-restored", "orbit-instances", "other"),
+        ] {
+            publish_entries(&publisher, dir.path(), BOTH);
+            session.changed(event).unwrap();
+            assert_eq!(resolve(dir.path(), peer).await, Identity::Unavailable);
+        }
+        publish_entries(&publisher, dir.path(), BOTH);
+        assert!(publisher.publish(|| anyhow::bail!("Incus down")).is_err());
+        assert_eq!(resolve(dir.path(), peer).await, Identity::Unavailable);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_identity_failed_prune_revokes_and_skips_interrupted_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let publisher = Publisher::new();
+        let session = publisher.subscribe();
+        publish_entries(&publisher, dir.path(), BOTH);
+        let marker = dir.path().join("owners.revision");
+        let previous = dir.path().join("previous");
+        fs::rename(&marker, &previous).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert!(session.changed(Some(8)).is_err());
+        fs::remove_dir(&marker).unwrap();
+        fs::rename(previous, &marker).unwrap();
+        fs::File::open(&marker).unwrap().try_lock_shared().unwrap();
+        let interrupted: OwnerList =
+            serde_json::from_slice(&fs::read(dir.path().join("owners.json")).unwrap()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), publisher.retry_due())
+            .await
+            .unwrap();
+        publish_entries(&publisher, dir.path(), BOTH);
+        let revision: u64 = fs::read_to_string(marker).unwrap().parse().unwrap();
+        assert!(revision > interrupted.revision);
+        assert_eq!(
+            resolve(dir.path(), "10.1.0.5".parse().unwrap()).await,
+            Identity::Instance(8)
+        );
+    }
+
     #[test]
     fn proxy_identity_queries_non_stopped_instances_and_keeps_frozen_owners() {
         let fake = orbit_incus::fake::Fake::new();
@@ -423,12 +681,11 @@ mod tests {
     fn proxy_identity_owner_list_written_atomically_with_mode_0640() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("owners.json");
-        replace(dir.path(), test_owner(), || Ok(Owners::default())).unwrap();
+        let publisher = Publisher::new();
+        let _session = publisher.subscribe();
+        publish_entries(&publisher, dir.path(), &[]);
         let first = fs::File::open(&path).unwrap();
-        replace(dir.path(), test_owner(), || {
-            Ok(inventory(&[("instance-7", &["10.1.0.4"])]))
-        })
-        .unwrap();
+        publish_entries(&publisher, dir.path(), &BOTH[..1]);
         let meta = fs::metadata(&path).unwrap();
         assert_eq!(meta.mode() & 0o777, 0o640);
         assert_eq!((meta.uid(), meta.gid()), test_owner());
@@ -446,11 +703,8 @@ mod tests {
         let peer = "10.1.0.4".parse().unwrap();
         let publisher = Publisher::new();
         let _subscription = publisher.subscribe();
-        let publish = |entries: &[(&str, &[&str])]| {
-            publisher
-                .publish(|| replace(dir.path(), test_owner(), || Ok(inventory(entries))))
-                .unwrap()
-        };
+        let publish =
+            |entries: &[(&str, &[&str])]| publish_entries(&publisher, dir.path(), entries);
         publish(&[("instance-7", &["10.1.0.4", "10.1.0.1", "127.0.0.1"])]);
         assert_eq!(resolve(dir.path(), peer).await, Identity::Instance(7));
         for ip in ["10.1.0.1", "127.0.0.1"] {
@@ -469,20 +723,12 @@ mod tests {
         assert_eq!(resolve(dir.path(), peer).await, Identity::Unknown);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn proxy_identity_reconnect_requires_a_fresh_inventory() {
         let dir = tempfile::tempdir().unwrap();
         let peer = "10.1.0.4".parse().unwrap();
         let publisher = Publisher::new();
-        let publish = |name| {
-            publisher
-                .publish(|| {
-                    replace(dir.path(), test_owner(), || {
-                        Ok(inventory(&[(name, &["10.1.0.4"])]))
-                    })
-                })
-                .unwrap();
-        };
+        let publish = |name| publish_entries(&publisher, dir.path(), &[(name, &["10.1.0.4"])]);
         let session = publisher.subscribe();
         publish("instance-7");
         assert_eq!(resolve(dir.path(), peer).await, Identity::Instance(7));
@@ -498,7 +744,7 @@ mod tests {
         let mut session = Some(publisher.subscribe());
         publisher
             .publish(|| {
-                replace(dir.path(), test_owner(), || {
+                prepare_snapshot(dir.path(), test_owner(), || {
                     drop(session.take());
                     session = Some(publisher.subscribe());
                     Ok(inventory(&[("instance-7", &["10.1.0.4"])]))
@@ -526,13 +772,13 @@ mod tests {
                 3 => inventory(&[("instance-7", &["10.1.0.4"])]),
                 _ => panic!("a complete inventory should stay idle"),
             };
-            publisher.publish(|| replace(dir.path(), test_owner(), || Ok(owners)))
+            publisher.publish(|| prepare_snapshot(dir.path(), test_owner(), || Ok(owners)))
         });
         tokio::pin!(updates);
         assert!(futures::poll!(&mut updates).is_pending());
-        session.changed();
+        session.changed(Some(7)).unwrap();
         changed.notify_one();
-        assert_eq!(resolve(dir.path(), peer).await, Identity::Unavailable);
+        assert_eq!(resolve(dir.path(), peer).await, Identity::Unknown);
         assert!(futures::poll!(&mut updates).is_pending());
         assert_eq!(resolve(dir.path(), peer).await, Identity::Unknown);
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -551,7 +797,7 @@ mod tests {
         let changed = tokio::sync::Notify::new();
         let updates = publisher.updates(&changed, || async {
             publisher.publish(|| {
-                replace(dir.path(), test_owner(), || {
+                prepare_snapshot(dir.path(), test_owner(), || {
                     Ok(inventory(&[("instance-7", &["10.1.0.4"])]))
                 })
             })
@@ -561,7 +807,9 @@ mod tests {
         assert_eq!(resolve(dir.path(), peer).await, Identity::Instance(7));
         assert!(
             publisher
-                .publish(|| replace(dir.path(), test_owner(), || anyhow::bail!("Incus down")))
+                .publish(
+                    || prepare_snapshot(dir.path(), test_owner(), || anyhow::bail!("Incus down"))
+                )
                 .is_err()
         );
         assert_eq!(resolve(dir.path(), peer).await, Identity::Unavailable);

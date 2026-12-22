@@ -33,6 +33,7 @@ struct RealProxyHost {
     listen: SocketAddr,
     services: SocketAddr,
     proxy_child: Option<Child>,
+    _owner_marker: fs::File,
     notify: UnixDatagram,
     successor: Option<u32>,
     previous_proxy: Option<ProxyHandover>,
@@ -49,6 +50,16 @@ struct RealProxyHost {
 
 impl RealProxyHost {
     fn new(plan: Plan, listen: SocketAddr, agent_good: &[&str]) -> Self {
+        // The simulated agent keeps a current inventory across proxy handovers.
+        fs::write(
+            plan.state.join("owners.json"),
+            r#"{"revision":1,"owners":{"127.0.0.1":7}}"#,
+        )
+        .unwrap();
+        let marker = plan.state.join("owners.revision");
+        fs::write(&marker, "1").unwrap();
+        let owner_marker = fs::File::open(marker).unwrap();
+        owner_marker.try_lock().unwrap();
         let notify = UnixDatagram::bind(plan.state.join("notify")).unwrap();
         notify
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -66,6 +77,7 @@ impl RealProxyHost {
             listen,
             services: free_loopback_addr(),
             proxy_child: None,
+            _owner_marker: owner_marker,
             agent_pid: 1000,
             agent_good: agent_good.iter().map(|v| (*v).to_owned()).collect(),
             start: Instant::now(),
@@ -111,6 +123,7 @@ impl RealProxyHost {
                 "127.0.0.0/8",
             ])
             .env("NOTIFY_SOCKET", self.plan.state.join("notify"))
+            .env("ORBIT_PROXY_OWNER_DIR", &self.plan.state)
             .env(
                 "UPSTREAM_PROXY",
                 format!("http://{}", self.parent.local_addr().unwrap()),

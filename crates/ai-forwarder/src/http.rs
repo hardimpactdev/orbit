@@ -326,16 +326,15 @@ pub type PeerLookup = Pin<Box<dyn Future<Output = PeerIdentity> + Send>>;
 type PeerResolver = Arc<dyn Fn(IpAddr) -> PeerLookup + Send + Sync>;
 
 /// Refuses a request whose placeholder names a container other than the one that sent it.
-fn bind_peer(container: &str, peer: &PeerIdentity) -> Option<Response<Body>> {
-    match peer {
-        PeerIdentity::Container(owner) if owner == container => None,
-        PeerIdentity::Container(_) => Some(refusal(StatusCode::FORBIDDEN, "model_key_mismatch")),
-        PeerIdentity::Unknown => Some(refusal(StatusCode::FORBIDDEN, "model_peer_unknown")),
-        PeerIdentity::Unavailable => Some(refusal(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "model_peer_unavailable",
-        )),
-    }
+fn bind_peer(container: &str, address: IpAddr, peer: &PeerIdentity) -> Option<Response<Body>> {
+    let (status, reason) = match peer {
+        PeerIdentity::Container(owner) if owner == container => return None,
+        PeerIdentity::Container(_) => (StatusCode::FORBIDDEN, "model_key_mismatch"),
+        PeerIdentity::Unknown => (StatusCode::FORBIDDEN, "model_peer_unknown"),
+        PeerIdentity::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "model_peer_unavailable"),
+    };
+    tracing::warn!(peer = %address, claimed_instance = container, reason, "model peer refused");
+    Some(refusal(status, reason))
 }
 
 impl std::fmt::Debug for Forwarder {
@@ -539,7 +538,7 @@ impl Forwarder {
             }
         };
         if let Some(resolve) = &self.peers
-            && let Some(refused) = bind_peer(&container, &resolve(peer).await)
+            && let Some(refused) = bind_peer(&container, peer, &resolve(peer).await)
         {
             return Err(refused);
         }
@@ -909,7 +908,9 @@ mod tests {
     #[test]
     fn a_placeholder_is_bound_to_the_container_that_holds_the_peer_address() {
         use super::{PeerIdentity, bind_peer};
-        let status = |peer: &PeerIdentity| bind_peer("instance-7", peer).map(|r| r.status());
+        let address = "10.1.0.4".parse().unwrap();
+        let status =
+            |peer: &PeerIdentity| bind_peer("instance-7", address, peer).map(|r| r.status());
         assert_eq!(status(&PeerIdentity::Container("instance-7".into())), None);
         assert_eq!(
             status(&PeerIdentity::Container("instance-8".into())),

@@ -423,3 +423,53 @@ async fn a_guarded_container_without_its_policy_is_refused_and_an_unrestricted_o
 
 #[path = "annotation_door_tests.rs"]
 mod annotation_door;
+
+#[tokio::test]
+async fn proxy_identity_refusal_logs_peer_claim_and_reason_without_credential() {
+    use std::io::Read as _;
+
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(Mutex::new(writer))
+        .finish();
+    let cases = [
+        (PeerIdentity::Unavailable, 503, "model_peer_unavailable"),
+        (PeerIdentity::Unknown, 403, "model_peer_unknown"),
+        (
+            PeerIdentity::Container("instance-8".into()),
+            403,
+            "model_key_mismatch",
+        ),
+    ];
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        "Bearer instance-7.synthetic-secret".parse().unwrap(),
+    );
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for (identity, status, _) in &cases {
+            let identity = identity.clone();
+            let forwarder =
+                Forwarder::bridge(Hub::default(), Hub::default(), || Box::pin(async { None }))
+                    .unwrap()
+                    .with_peer_identity(move |_| Box::pin(std::future::ready(identity.clone())));
+            let refused = forwarder
+                .authenticate(&headers, "10.1.0.4".parse().unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(refused.status(), *status);
+        }
+    }
+    let mut log = String::new();
+    reader.read_to_string(&mut log).unwrap();
+    assert_eq!(log.lines().count(), cases.len());
+    for (line, (_, _, reason)) in log.lines().zip(cases) {
+        assert!(line.contains("10.1.0.4"));
+        assert!(line.contains("instance-7"));
+        assert!(line.contains(reason));
+    }
+    assert!(!log.contains("synthetic-secret"));
+}
