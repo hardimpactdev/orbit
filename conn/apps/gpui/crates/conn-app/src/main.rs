@@ -30,6 +30,7 @@ pub(crate) use conn_panel_browser::preview_host;
 #[cfg(any(test, feature = "badge-bench"))]
 mod render_stats;
 pub(crate) use conn_panel_browser::runtime_warmup;
+mod reload_prefs;
 mod session_state;
 pub(crate) use conn_settings_ui as settings;
 mod shell;

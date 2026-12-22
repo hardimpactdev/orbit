@@ -1,0 +1,1106 @@
+//! Idle-gated live auto-reload: when this device opted in, an installed update whose pre-warmed
+//! guest is READY swaps in by itself once the app has been idle, through the same GO as the
+//! update button ([`super::handover_flow`]).
+//!
+//! The gate fails closed. [`evaluate`] allows a reload only when every signal in
+//! [`AutoReloadSignals`] is known and proves the app idle; a signal that is missing or unknown
+//! (`None`) blocks it, and a blocked reload is only deferred, never forced. The gate runs twice:
+//! at each poll ([`AUTO_RELOAD_POLL`]), and again right before the pages are sealed and GO is
+//! sent ([`pre_go`]). A signal that turned busy or unknown between the two defers the reload
+//! without disturbing this app or retiring the warm guest. The update button works whatever the
+//! opt-in says.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use conn_panel_browser::handover_queue;
+use gpui_kit::{App, Context, Window};
+
+use super::ConnApp;
+use crate::handover::prewarm;
+use crate::handover::{self, ObserverReport, Started, cutover};
+use crate::update_check::WarmCheck;
+
+/// How long the app must have had no user input before it reloads by itself.
+pub(crate) const AUTO_RELOAD_IDLE: Duration = Duration::from_secs(10);
+
+/// How often an opted-in app checks the gate while an update is installed.
+pub(crate) const AUTO_RELOAD_POLL: Duration = Duration::from_secs(2);
+
+/// The pre-warmed guest of the installed update, as the outgoing app sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WarmGuestState {
+    /// READY, verified alive (pid and start time, its lock held, no outcome), still the
+    /// installed commit, within its time to live.
+    Ready,
+    /// No warm guest runs.
+    Missing,
+    /// It runs but has not said READY (or no longer verifies, or the installed commit moved).
+    Unready,
+    /// It outlived its time to live.
+    Expired,
+}
+
+/// Every signal the gate reads. `None` means the signal could not be read: it blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AutoReloadSignals {
+    /// This device's opt-in (`reload_prefs.json`).
+    pub(crate) opted_in: Option<bool>,
+    /// The warm guest.
+    pub(crate) warm_guest: Option<WarmGuestState>,
+    /// What the warm guest's READY said about the CEF host and its Observer frames.
+    pub(crate) observer: Option<ObserverReport>,
+    /// The window is a plain, shown one ([`crate::handover::can_hand_over`]) with a window
+    /// number.
+    pub(crate) can_hand_over: Option<bool>,
+    /// Whether this window's Space and the frontmost app could be read now. When this app is
+    /// not frontmost or its window is on another Space, the swap still happens, without
+    /// activating anything; when they cannot be read at all, nothing happens.
+    pub(crate) space_verified: Option<bool>,
+    /// How long since the last user input in this app.
+    pub(crate) idle_for: Option<Duration>,
+    /// Every composer's dictation is idle (not starting, recording or transcribing).
+    pub(crate) dictation_idle: Option<bool>,
+    /// A keystroke sequence is pending (a chord half typed).
+    pub(crate) typing: Option<bool>,
+    /// The key view has marked text (an IME composition).
+    pub(crate) ime_composing: Option<bool>,
+    /// A mouse button is down.
+    pub(crate) pointer_down: Option<bool>,
+    /// A drag is under way (text selection, a sidebar row, a seam).
+    pub(crate) dragging: Option<bool>,
+    /// A modal, dialog, popover, menu or sheet is open.
+    pub(crate) modal_open: Option<bool>,
+    /// A native open or save panel is open.
+    pub(crate) file_picker_open: Option<bool>,
+    /// A Vault request that may prompt (an unlock, a passkey) is in flight.
+    pub(crate) vault_ceremony: Option<bool>,
+    /// A local (non-server) terminal shell runs.
+    pub(crate) live_local_pty: Option<bool>,
+    /// The Database panel has a query running, unsaved SQL, a failed save or a waiting query.
+    pub(crate) database_busy: Option<bool>,
+    /// A device or Mac screen stream is live.
+    pub(crate) device_stream: Option<bool>,
+    /// Agent panel calls in flight.
+    pub(crate) agent_calls: Option<usize>,
+}
+
+/// A signal of [`AutoReloadSignals`], named when it could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Signal {
+    OptedIn,
+    WarmGuest,
+    Observer,
+    CanHandOver,
+    Space,
+    Idle,
+    Dictation,
+    Typing,
+    Ime,
+    PointerDown,
+    Dragging,
+    Modal,
+    FilePicker,
+    VaultCeremony,
+    LocalPty,
+    Database,
+    DeviceStream,
+    AgentCalls,
+}
+
+/// Why the gate holds a reload back (`handover.log`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoReloadBlocker {
+    /// A signal could not be read.
+    Unknown(Signal),
+    OptedOut,
+    NoWarmGuest,
+    WarmGuestUnready,
+    WarmGuestExpired,
+    /// The guest could not observe this app's CEF host (another or no host, another version).
+    IncompatibleHost,
+    /// The guest observed the host but never painted a rendered frame of the visible page.
+    NoRenderedFrame,
+    CannotHandOver,
+    SpaceUnverified,
+    NotIdleLongEnough,
+    Dictating,
+    Typing,
+    ImeComposing,
+    PointerDown,
+    Dragging,
+    ModalOpen,
+    FilePickerOpen,
+    VaultCeremony,
+    LiveLocalPty,
+    DatabaseBusy,
+    DeviceStream,
+    AgentCallInFlight,
+}
+
+impl AutoReloadBlocker {
+    /// The `handover.log` name.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown(_) => "unknown_signal",
+            Self::OptedOut => "opted_out",
+            Self::NoWarmGuest => "no_warm_guest",
+            Self::WarmGuestUnready => "warm_guest_unready",
+            Self::WarmGuestExpired => "warm_guest_expired",
+            Self::IncompatibleHost => "incompatible_host",
+            Self::NoRenderedFrame => "no_rendered_frame",
+            Self::CannotHandOver => "cannot_hand_over",
+            Self::SpaceUnverified => "space_unverified",
+            Self::NotIdleLongEnough => "not_idle",
+            Self::Dictating => "dictating",
+            Self::Typing => "typing",
+            Self::ImeComposing => "ime_composing",
+            Self::PointerDown => "pointer_down",
+            Self::Dragging => "dragging",
+            Self::ModalOpen => "modal_open",
+            Self::FilePickerOpen => "file_picker_open",
+            Self::VaultCeremony => "vault_ceremony",
+            Self::LiveLocalPty => "live_local_pty",
+            Self::DatabaseBusy => "database_busy",
+            Self::DeviceStream => "device_stream",
+            Self::AgentCallInFlight => "agent_call_in_flight",
+        }
+    }
+}
+
+/// The value of `signal`, or [`AutoReloadBlocker::Unknown`].
+fn known<T>(value: Option<T>, signal: Signal) -> Result<T, AutoReloadBlocker> {
+    value.ok_or(AutoReloadBlocker::Unknown(signal))
+}
+
+/// Blocks with `blocker` when the known flag `busy` is set.
+fn clear(
+    busy: Option<bool>,
+    signal: Signal,
+    blocker: AutoReloadBlocker,
+) -> Result<(), AutoReloadBlocker> {
+    if known(busy, signal)? {
+        Err(blocker)
+    } else {
+        Ok(())
+    }
+}
+
+/// `Ok(())` only when every signal is known and proves a reload safe now; otherwise the first
+/// blocker, in the order the fields are listed.
+pub(crate) fn evaluate(signals: &AutoReloadSignals) -> Result<(), AutoReloadBlocker> {
+    use AutoReloadBlocker as B;
+    if !known(signals.opted_in, Signal::OptedIn)? {
+        return Err(B::OptedOut);
+    }
+    match known(signals.warm_guest, Signal::WarmGuest)? {
+        WarmGuestState::Ready => {}
+        WarmGuestState::Missing => return Err(B::NoWarmGuest),
+        WarmGuestState::Unready => return Err(B::WarmGuestUnready),
+        WarmGuestState::Expired => return Err(B::WarmGuestExpired),
+    }
+    match known(signals.observer, Signal::Observer)? {
+        ObserverReport::Painted | ObserverReport::NoVisiblePage => {}
+        ObserverReport::NoFrame => return Err(B::NoRenderedFrame),
+        ObserverReport::Unavailable => return Err(B::IncompatibleHost),
+    }
+    if !known(signals.can_hand_over, Signal::CanHandOver)? {
+        return Err(B::CannotHandOver);
+    }
+    if !known(signals.space_verified, Signal::Space)? {
+        return Err(B::SpaceUnverified);
+    }
+    if known(signals.idle_for, Signal::Idle)? < AUTO_RELOAD_IDLE {
+        return Err(B::NotIdleLongEnough);
+    }
+    if !known(signals.dictation_idle, Signal::Dictation)? {
+        return Err(B::Dictating);
+    }
+    clear(signals.typing, Signal::Typing, B::Typing)?;
+    clear(signals.ime_composing, Signal::Ime, B::ImeComposing)?;
+    clear(signals.pointer_down, Signal::PointerDown, B::PointerDown)?;
+    clear(signals.dragging, Signal::Dragging, B::Dragging)?;
+    clear(signals.modal_open, Signal::Modal, B::ModalOpen)?;
+    clear(
+        signals.file_picker_open,
+        Signal::FilePicker,
+        B::FilePickerOpen,
+    )?;
+    clear(
+        signals.vault_ceremony,
+        Signal::VaultCeremony,
+        B::VaultCeremony,
+    )?;
+    clear(signals.live_local_pty, Signal::LocalPty, B::LiveLocalPty)?;
+    clear(signals.database_busy, Signal::Database, B::DatabaseBusy)?;
+    clear(signals.device_stream, Signal::DeviceStream, B::DeviceStream)?;
+    if known(signals.agent_calls, Signal::AgentCalls)? > 0 {
+        return Err(B::AgentCallInFlight);
+    }
+    Ok(())
+}
+
+/// What an automatic handover does right before it seals the pages and sends GO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreGo {
+    /// Every signal still proves the app idle: seal and send GO.
+    Go,
+    /// A signal turned busy or unknown since the poll: give the warm guest back, untouched,
+    /// and try again at a later poll.
+    Defer(AutoReloadBlocker),
+}
+
+/// The second check of an automatic handover, on signals read again right before GO.
+pub(crate) fn pre_go(now: &AutoReloadSignals) -> PreGo {
+    match evaluate(now) {
+        Ok(()) => PreGo::Go,
+        Err(blocker) => PreGo::Defer(blocker),
+    }
+}
+
+/// The warm guest of an automatic handover, kept so a deferral right before GO can give it back
+/// to [`super::handover_flow::HandoverSlot::prewarm`] as it was.
+#[derive(Clone, Debug)]
+pub(crate) struct AutoRestore {
+    pub(crate) dir: PathBuf,
+    pub(crate) commit: String,
+    pub(crate) warmed_at: Instant,
+    pub(crate) started: Option<Started>,
+    pub(crate) observer: Option<ObserverReport>,
+}
+
+/// The warm guest's state from what the outgoing app knows of it, read live: READY and verified
+/// alive (its identity, its lock held, no outcome yet), within its time to live, and still the
+/// installed commit (`current`).
+pub(crate) fn warm_guest_state(
+    ready: bool,
+    started: Option<Started>,
+    dir: &Path,
+    warmed_at: Instant,
+    current: bool,
+) -> WarmGuestState {
+    if warmed_at.elapsed() >= prewarm::PREWARM_TTL {
+        return WarmGuestState::Expired;
+    }
+    let alive = ready
+        && started.is_some_and(cutover::verified_alive)
+        && !handover::lock_free(dir, handover::INCOMING_LOCK)
+        && !cutover::outcome_exists(dir);
+    if alive && current {
+        WarmGuestState::Ready
+    } else {
+        WarmGuestState::Unready
+    }
+}
+
+impl ConnApp {
+    /// Saves this device's idle auto-reload opt-in (Settings → General).
+    pub(super) fn set_auto_reload_when_idle(&mut self, enabled: bool) {
+        self.reload_prefs.auto_reload_when_idle = enabled;
+        self.reload_prefs.save();
+        self.last_auto_reload_blocker = None;
+        handover::note(format_args!("auto_reload opt_in={enabled}"));
+    }
+
+    /// Starts checking the gate every [`AUTO_RELOAD_POLL`] (a bundled app only).
+    pub(super) fn start_auto_reload_poll(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        let task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AUTO_RELOAD_POLL).await;
+                let alive = this.update_in(cx, |app, window, cx| app.poll_auto_reload(window, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        self._auto_reload_task = Some(task);
+    }
+
+    /// One poll: reads every signal and, when the gate allows it, hands over to the warm guest.
+    pub(super) fn poll_auto_reload(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        // Cheap early outs: the probes below run only while a reload could follow.
+        if !self.reload_prefs.auto_reload_when_idle
+            || self.available_update.is_none()
+            || self.handover.prewarm.is_none()
+            || !self.may_start_auto_handover()
+        {
+            return;
+        }
+        let warm = self.handover.prewarm.as_ref().map(|warm| {
+            let current = self
+                .running_bundle
+                .as_ref()
+                .is_some_and(|bundle| bundle.revalidate_warm(&warm.commit) == WarmCheck::Current);
+            (
+                warm_guest_state(warm.ready, warm.started, &warm.dir, warm.warmed_at, current),
+                warm.observer,
+            )
+        });
+        let signals = self.auto_reload_signals(warm, window, cx);
+        match evaluate(&signals) {
+            Ok(()) => {
+                self.last_auto_reload_blocker = None;
+                handover::note("auto_reload gate=open");
+                self.start_auto_handover(window, cx);
+            }
+            Err(blocker) => {
+                if self.last_auto_reload_blocker != Some(blocker) {
+                    handover::note(format_args!(
+                        "auto_reload deferred reason={}",
+                        blocker.as_str()
+                    ));
+                    self.last_auto_reload_blocker = Some(blocker);
+                }
+            }
+        }
+    }
+
+    /// Whether this app may start a handover by itself now: it alone owns the app, it is not
+    /// quitting, and no handover is under way.
+    fn may_start_auto_handover(&self) -> bool {
+        handover::exclusive()
+            && !self.session_saves.quitting
+            && self.handover.channel.is_none()
+            && matches!(
+                self.handover.state,
+                super::HandoverUiState::Idle | super::HandoverUiState::Failed
+            )
+    }
+
+    /// Every signal of the gate, read now. `warm` is the warm guest's state and READY report
+    /// (`None` when no guest runs).
+    pub(crate) fn auto_reload_signals(
+        &self,
+        warm: Option<(WarmGuestState, Option<ObserverReport>)>,
+        window: &Window,
+        cx: &App,
+    ) -> AutoReloadSignals {
+        let native = handover::native_busy();
+        let foreground = handover::foreground(window);
+        let busy = self.right_panel.read(cx).busy_subsystems(cx);
+        let dictation_idle = self.chat.read(cx).dictation_idle(cx)
+            && self
+                .task_agent
+                .as_ref()
+                .is_none_or(|agent| agent.chat.read(cx).dictation_idle(cx));
+        let app_modal = self.command_palette.is_some()
+            || self.settings_modal.is_some()
+            || self.thread_menu.is_some()
+            || self.image_viewer.is_some()
+            || self.diagram_viewer.is_some()
+            || self.right_panel_add_menu_open
+            || self.sidebar_filter_menu_open
+            || self.panel_route_menu_open
+            || self.project_icon_editor.is_some()
+            || self.renaming_thread_id.is_some();
+        let app_drag = self.seam_drag.is_some()
+            || self.pointer_captured()
+            || self.chat.read(cx).selection_drag_active();
+        AutoReloadSignals {
+            opted_in: Some(self.reload_prefs.auto_reload_when_idle),
+            warm_guest: Some(warm.map_or(WarmGuestState::Missing, |(state, _)| state)),
+            observer: warm.and_then(|(_, observer)| observer),
+            can_hand_over: Some(handover::outgoing_spot(window).is_some()),
+            // Frontmost app and Space both readable; whether they make GO activating is
+            // decided at GO ([`handover::may_activate`]).
+            space_verified: Some(
+                foreground.frontmost_pid.is_some() && foreground.on_active_space.is_some(),
+            ),
+            idle_for: conn_ui::activity::idle_for(Instant::now()),
+            dictation_idle: Some(dictation_idle),
+            typing: Some(window.has_pending_keystrokes()),
+            ime_composing: native.ime_composing,
+            pointer_down: native.pointer_down,
+            dragging: Some(app_drag),
+            modal_open: native.modal_open.map(|native| native || app_modal),
+            file_picker_open: native.file_picker_open,
+            vault_ceremony: Some(conn_desktop::vault::interactive_in_flight() > 0),
+            live_local_pty: Some(busy.live_local_pty),
+            database_busy: Some(busy.database_busy),
+            device_stream: Some(busy.device_stream),
+            agent_calls: Some(handover::in_flight_agent_calls()),
+        }
+    }
+
+    /// The gate's signals right before GO of an automatic handover, with the warm guest
+    /// `restore` describes (it is out of the slot while GO is prepared).
+    pub(super) fn pre_go_signals(
+        &self,
+        restore: &AutoRestore,
+        window: &Window,
+        cx: &App,
+    ) -> AutoReloadSignals {
+        let current = self
+            .running_bundle
+            .as_ref()
+            .is_some_and(|bundle| bundle.revalidate_warm(&restore.commit) == WarmCheck::Current);
+        let state = warm_guest_state(
+            true,
+            restore.started,
+            &restore.dir,
+            restore.warmed_at,
+            current,
+        );
+        self.auto_reload_signals(Some((state, restore.observer)), window, cx)
+    }
+
+    /// An automatic handover found a signal busy or unknown right before GO: this app takes
+    /// input and writes again as before, and the warm guest goes back to the slot untouched, to
+    /// be used at a later poll or by a click.
+    pub(super) fn defer_auto_handover(
+        &mut self,
+        restore: AutoRestore,
+        blocker: AutoReloadBlocker,
+        cx: &mut Context<'_, Self>,
+    ) {
+        handover::note(format_args!(
+            "auto_reload deferred_before_go reason={}",
+            blocker.as_str()
+        ));
+        handover_queue::stop_capture();
+        handover::set_handed_over(false);
+        handover::admit_agent_calls();
+        self.flush_all_state_now(None, cx);
+        let outgoing_lock = self.handover.outgoing_lock.take();
+        self.handover.channel = None;
+        self.handover.state = super::HandoverUiState::Idle;
+        self.last_auto_reload_blocker = Some(blocker);
+        self.handover.prewarm = Some(super::handover_flow::WarmGuest {
+            dir: restore.dir,
+            commit: restore.commit,
+            warmed_at: restore.warmed_at,
+            started: restore.started,
+            ready: true,
+            observer: restore.observer,
+            handover_nonce: self.handover.handover_nonce,
+            outgoing_lock,
+            task: None,
+        });
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every signal known and idle.
+    fn idle() -> AutoReloadSignals {
+        AutoReloadSignals {
+            opted_in: Some(true),
+            warm_guest: Some(WarmGuestState::Ready),
+            observer: Some(ObserverReport::Painted),
+            can_hand_over: Some(true),
+            space_verified: Some(true),
+            idle_for: Some(AUTO_RELOAD_IDLE),
+            dictation_idle: Some(true),
+            typing: Some(false),
+            ime_composing: Some(false),
+            pointer_down: Some(false),
+            dragging: Some(false),
+            modal_open: Some(false),
+            file_picker_open: Some(false),
+            vault_ceremony: Some(false),
+            live_local_pty: Some(false),
+            database_busy: Some(false),
+            device_stream: Some(false),
+            agent_calls: Some(0),
+        }
+    }
+
+    fn blocked(change: impl FnOnce(&mut AutoReloadSignals)) -> Result<(), AutoReloadBlocker> {
+        let mut signals = idle();
+        change(&mut signals);
+        evaluate(&signals)
+    }
+
+    #[test]
+    fn auto_reload_allows_only_a_fully_idle_app() {
+        assert_eq!(evaluate(&idle()), Ok(()));
+        // No visible page: nothing to render, and the host connection still proved compatible.
+        assert_eq!(
+            blocked(|s| s.observer = Some(ObserverReport::NoVisiblePage)),
+            Ok(())
+        );
+        assert_eq!(
+            blocked(|s| s.idle_for = Some(Duration::from_secs(3600))),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn auto_reload_is_off_unless_opted_in() {
+        assert!(evaluate(&AutoReloadSignals::default()).is_err());
+        assert_eq!(
+            blocked(|s| s.opted_in = Some(false)),
+            Err(AutoReloadBlocker::OptedOut)
+        );
+    }
+
+    #[test]
+    fn auto_reload_needs_a_ready_unexpired_warm_guest_on_a_compatible_host() {
+        use AutoReloadBlocker as B;
+        assert_eq!(
+            blocked(|s| s.warm_guest = Some(WarmGuestState::Missing)),
+            Err(B::NoWarmGuest)
+        );
+        assert_eq!(
+            blocked(|s| s.warm_guest = Some(WarmGuestState::Unready)),
+            Err(B::WarmGuestUnready)
+        );
+        assert_eq!(
+            blocked(|s| s.warm_guest = Some(WarmGuestState::Expired)),
+            Err(B::WarmGuestExpired)
+        );
+        assert_eq!(
+            blocked(|s| s.observer = Some(ObserverReport::Unavailable)),
+            Err(B::IncompatibleHost)
+        );
+        assert_eq!(
+            blocked(|s| s.observer = Some(ObserverReport::NoFrame)),
+            Err(B::NoRenderedFrame)
+        );
+    }
+
+    #[test]
+    fn auto_reload_needs_a_window_that_can_hand_over_on_a_verified_space() {
+        assert_eq!(
+            blocked(|s| s.can_hand_over = Some(false)),
+            Err(AutoReloadBlocker::CannotHandOver)
+        );
+        assert_eq!(
+            blocked(|s| s.space_verified = Some(false)),
+            Err(AutoReloadBlocker::SpaceUnverified)
+        );
+    }
+
+    #[test]
+    fn auto_reload_waits_for_sustained_idle() {
+        assert_eq!(
+            blocked(|s| s.idle_for = Some(AUTO_RELOAD_IDLE - Duration::from_millis(1))),
+            Err(AutoReloadBlocker::NotIdleLongEnough)
+        );
+        assert_eq!(
+            blocked(|s| s.idle_for = Some(Duration::ZERO)),
+            Err(AutoReloadBlocker::NotIdleLongEnough)
+        );
+    }
+
+    #[test]
+    fn auto_reload_never_interrupts_dictation() {
+        // Recording and transcribing both read as "not idle", however long the keyboard rested.
+        assert_eq!(
+            blocked(|s| {
+                s.dictation_idle = Some(false);
+                s.idle_for = Some(Duration::from_secs(600));
+            }),
+            Err(AutoReloadBlocker::Dictating)
+        );
+    }
+
+    #[test]
+    fn auto_reload_never_interrupts_input_in_progress() {
+        use AutoReloadBlocker as B;
+        assert_eq!(blocked(|s| s.typing = Some(true)), Err(B::Typing));
+        assert_eq!(
+            blocked(|s| s.ime_composing = Some(true)),
+            Err(B::ImeComposing)
+        );
+        assert_eq!(
+            blocked(|s| s.pointer_down = Some(true)),
+            Err(B::PointerDown)
+        );
+        assert_eq!(blocked(|s| s.dragging = Some(true)), Err(B::Dragging));
+        assert_eq!(blocked(|s| s.modal_open = Some(true)), Err(B::ModalOpen));
+        assert_eq!(
+            blocked(|s| s.file_picker_open = Some(true)),
+            Err(B::FilePickerOpen)
+        );
+        assert_eq!(
+            blocked(|s| s.vault_ceremony = Some(true)),
+            Err(B::VaultCeremony)
+        );
+    }
+
+    #[test]
+    fn auto_reload_never_interrupts_busy_subsystems() {
+        use AutoReloadBlocker as B;
+        assert_eq!(
+            blocked(|s| s.live_local_pty = Some(true)),
+            Err(B::LiveLocalPty)
+        );
+        assert_eq!(
+            blocked(|s| s.database_busy = Some(true)),
+            Err(B::DatabaseBusy)
+        );
+        assert_eq!(
+            blocked(|s| s.device_stream = Some(true)),
+            Err(B::DeviceStream)
+        );
+        assert_eq!(
+            blocked(|s| s.agent_calls = Some(1)),
+            Err(B::AgentCallInFlight)
+        );
+        assert_eq!(
+            blocked(|s| s.agent_calls = Some(7)),
+            Err(B::AgentCallInFlight)
+        );
+    }
+
+    #[test]
+    fn auto_reload_fails_closed_on_every_unknown_signal() {
+        use Signal as S;
+        let cases: [(fn(&mut AutoReloadSignals), Signal); 18] = [
+            (|s| s.opted_in = None, S::OptedIn),
+            (|s| s.warm_guest = None, S::WarmGuest),
+            (|s| s.observer = None, S::Observer),
+            (|s| s.can_hand_over = None, S::CanHandOver),
+            (|s| s.space_verified = None, S::Space),
+            (|s| s.idle_for = None, S::Idle),
+            (|s| s.dictation_idle = None, S::Dictation),
+            (|s| s.typing = None, S::Typing),
+            (|s| s.ime_composing = None, S::Ime),
+            (|s| s.pointer_down = None, S::PointerDown),
+            (|s| s.dragging = None, S::Dragging),
+            (|s| s.modal_open = None, S::Modal),
+            (|s| s.file_picker_open = None, S::FilePicker),
+            (|s| s.vault_ceremony = None, S::VaultCeremony),
+            (|s| s.live_local_pty = None, S::LocalPty),
+            (|s| s.database_busy = None, S::Database),
+            (|s| s.device_stream = None, S::DeviceStream),
+            (|s| s.agent_calls = None, S::AgentCalls),
+        ];
+        for (unset, signal) in cases {
+            assert_eq!(
+                blocked(unset),
+                Err(AutoReloadBlocker::Unknown(signal)),
+                "{signal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_reload_rechecks_right_before_go() {
+        // The poll allowed it.
+        let first = idle();
+        assert_eq!(evaluate(&first), Ok(()));
+        // Dictation started between the poll and GO: the reload defers.
+        let mut now = first;
+        now.dictation_idle = Some(false);
+        assert_eq!(pre_go(&now), PreGo::Defer(AutoReloadBlocker::Dictating));
+        // A key went down: the idle clock restarted.
+        let mut now = first;
+        now.idle_for = Some(Duration::from_millis(20));
+        assert_eq!(
+            pre_go(&now),
+            PreGo::Defer(AutoReloadBlocker::NotIdleLongEnough)
+        );
+        // A signal became unreadable.
+        let mut now = first;
+        now.space_verified = None;
+        assert_eq!(
+            pre_go(&now),
+            PreGo::Defer(AutoReloadBlocker::Unknown(Signal::Space))
+        );
+        assert_eq!(pre_go(&first), PreGo::Go);
+    }
+
+    // ---- Post-GO activation: the rule both sides share ------------------------------------
+
+    use crate::handover::{
+        ACTIVATION_WAIT, ActivationStep, Foreground, HandoverPair, activation_step,
+        final_activation, may_activate,
+    };
+
+    const PAIR: HandoverPair = HandoverPair {
+        outgoing: 100,
+        incoming: 200,
+    };
+
+    fn front(pid: u32, on_active_space: bool) -> Foreground {
+        Foreground {
+            frontmost_pid: Some(pid),
+            on_active_space: Some(on_active_space),
+        }
+    }
+
+    #[test]
+    fn auto_reload_activation_follows_live_foreground_and_space_on_both_sides() {
+        // Either handover process frontmost on the active Space: activation may go on.
+        assert!(may_activate(true, PAIR, front(100, true)));
+        assert!(may_activate(true, PAIR, front(200, true)));
+        // GO said inactive (a background or other-Space auto-reload): never.
+        assert!(!may_activate(false, PAIR, front(100, true)));
+        // The user switched apps, or Spaces, after GO.
+        assert!(!may_activate(true, PAIR, front(300, true)));
+        assert!(!may_activate(true, PAIR, front(100, false)));
+        // Unknown never activates.
+        assert!(!may_activate(true, PAIR, Foreground::default()));
+        assert!(!may_activate(
+            true,
+            PAIR,
+            Foreground {
+                frontmost_pid: Some(100),
+                on_active_space: None,
+            }
+        ));
+    }
+
+    #[test]
+    fn auto_reload_app_switch_after_go_cancels_the_incoming_retries() {
+        let half = ACTIVATION_WAIT / 2;
+        // Still in front: the new copy waits, then retries once.
+        assert_eq!(
+            activation_step(
+                true,
+                false,
+                Duration::ZERO,
+                false,
+                false,
+                PAIR,
+                front(100, true)
+            ),
+            ActivationStep::Wait
+        );
+        assert_eq!(
+            activation_step(true, false, half, false, false, PAIR, front(100, true)),
+            ActivationStep::Retry
+        );
+        // The user switched to another app after GO: no retry, at any point.
+        assert_eq!(
+            activation_step(
+                true,
+                false,
+                Duration::ZERO,
+                false,
+                false,
+                PAIR,
+                front(300, true)
+            ),
+            ActivationStep::Cancel
+        );
+        assert_eq!(
+            activation_step(true, false, half, false, false, PAIR, front(300, true)),
+            ActivationStep::Cancel
+        );
+        // Or to another Space.
+        assert_eq!(
+            activation_step(true, false, half, false, false, PAIR, front(200, false)),
+            ActivationStep::Cancel
+        );
+        // Or the state cannot be read.
+        assert_eq!(
+            activation_step(true, false, half, false, false, PAIR, Foreground::default()),
+            ActivationStep::Cancel
+        );
+        // Already active, out of time, finished, or GO said inactive: done.
+        assert_eq!(
+            activation_step(true, true, half, false, false, PAIR, front(300, true)),
+            ActivationStep::Done
+        );
+        assert_eq!(
+            activation_step(
+                true,
+                false,
+                ACTIVATION_WAIT,
+                false,
+                false,
+                PAIR,
+                front(100, true)
+            ),
+            ActivationStep::Done
+        );
+        assert_eq!(
+            activation_step(true, false, half, false, true, PAIR, front(100, true)),
+            ActivationStep::Done
+        );
+        assert_eq!(
+            activation_step(false, false, half, false, false, PAIR, front(100, true)),
+            ActivationStep::Done
+        );
+    }
+
+    #[test]
+    fn auto_reload_app_or_space_switch_after_go_suppresses_the_outgoing_final_retry() {
+        assert!(final_activation(true, true, PAIR, front(100, true)));
+        assert!(
+            !final_activation(true, true, PAIR, front(300, true)),
+            "the user switched apps after GO"
+        );
+        assert!(
+            !final_activation(true, true, PAIR, front(100, false)),
+            "the user switched Spaces after GO"
+        );
+        assert!(
+            !final_activation(true, false, PAIR, front(100, true)),
+            "no longer active"
+        );
+        assert!(
+            !final_activation(false, true, PAIR, front(100, true)),
+            "GO said inactive"
+        );
+        assert!(!final_activation(true, true, PAIR, Foreground::default()));
+    }
+
+    #[test]
+    fn auto_reload_ready_report_names_what_the_observer_reached() {
+        use super::super::handover_flow::observer_report;
+        assert_eq!(observer_report(true, true, true), ObserverReport::Painted);
+        assert_eq!(
+            observer_report(false, true, false),
+            ObserverReport::NoVisiblePage
+        );
+        assert_eq!(observer_report(false, true, true), ObserverReport::NoFrame);
+        assert_eq!(
+            observer_report(false, false, true),
+            ObserverReport::Unavailable
+        );
+        assert_eq!(
+            observer_report(false, false, false),
+            ObserverReport::Unavailable
+        );
+        // An older outgoing app reads READY as a bare pid; a newer one reads an older READY with
+        // no report, which the gate treats as unknown.
+        let ready = crate::handover::Ready {
+            pid: 7,
+            observer: Some(ObserverReport::Painted),
+        };
+        let json = serde_json::to_string(&ready).expect("json");
+        let pid: crate::handover::Pid = serde_json::from_str(&json).expect("a pid");
+        assert_eq!(pid.pid, 7);
+        let old: crate::handover::Ready = serde_json::from_str("{\"pid\":7}").expect("ready");
+        assert_eq!(old.observer, None);
+    }
+}
+
+/// The gate on a mounted app: what it reads, and how a deferral right before GO leaves things.
+#[cfg(test)]
+mod app_tests {
+    use std::path::Path;
+    use std::time::Instant;
+
+    use conn_theme::Tokens;
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds,
+        WindowOptions, px, size,
+    };
+
+    use super::*;
+    use crate::handover::{
+        Foreground, NativeBusy, TEST_FOREGROUND, TEST_NATIVE_BUSY, TestHandover,
+    };
+    use crate::session_state::SessionState;
+    use crate::theme::apply_kit_theme;
+
+    fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let theme = crate::live::default_theme();
+            let tokens = Tokens::derive(&theme);
+            apply_kit_theme(&tokens, cx);
+            crate::app::register_keybindings(cx);
+            let bounds = Bounds::new(Point::default(), size(px(1280.0), px(800.0)));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            };
+            let Ok(opened) = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| {
+                    ConnApp::new_with_session_state_for_test(
+                        theme.id,
+                        tokens,
+                        SessionState::default(),
+                        None,
+                        None,
+                        window,
+                        cx,
+                    )
+                })
+            }) else {
+                panic!("failed to open headless test window");
+            };
+            opened
+        })
+    }
+
+    /// AppKit reads as quiet, the app frontmost on the active Space.
+    struct QuietSystem;
+
+    impl QuietSystem {
+        fn on() -> Self {
+            TEST_FOREGROUND.with(|now| {
+                now.set(Some(Foreground {
+                    frontmost_pid: Some(std::process::id()),
+                    on_active_space: Some(true),
+                }))
+            });
+            TEST_NATIVE_BUSY.with(|busy| {
+                busy.set(Some(NativeBusy {
+                    pointer_down: Some(false),
+                    ime_composing: Some(false),
+                    modal_open: Some(false),
+                    file_picker_open: Some(false),
+                }))
+            });
+            Self
+        }
+    }
+
+    impl Drop for QuietSystem {
+        fn drop(&mut self) {
+            TEST_FOREGROUND.with(|now| now.set(None));
+            TEST_NATIVE_BUSY.with(|busy| busy.set(None));
+        }
+    }
+
+    fn signals(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        app: &Entity<ConnApp>,
+        restore: &AutoRestore,
+    ) -> AutoReloadSignals {
+        cx.update_window(window, |_, window, cx| {
+            app.read(cx).pre_go_signals(restore, window, cx)
+        })
+        .expect("window")
+    }
+
+    fn restore(dir: &Path) -> AutoRestore {
+        AutoRestore {
+            dir: dir.to_owned(),
+            commit: "b".repeat(40),
+            warmed_at: Instant::now(),
+            started: Some(cutover::own_identity()),
+            observer: Some(ObserverReport::Painted),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn auto_reload_is_off_by_default_and_an_opted_out_poll_does_nothing(cx: &mut TestAppContext) {
+        let _state = TestHandover::outgoing();
+        let (window, app) = mount(cx);
+        assert!(!cx.read(|cx| app.read(cx).reload_prefs.auto_reload_when_idle));
+        let temp = tempfile::tempdir().expect("tempdir");
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                app.set_prewarm_for_test(
+                    temp.path().to_owned(),
+                    "b",
+                    Some(cutover::own_identity()),
+                    true,
+                )
+            })
+        });
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| app.poll_auto_reload(window, cx));
+        })
+        .expect("window");
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.handover.prewarm_consumed, 0);
+            assert!(app.handover.prewarm.is_some(), "the warm guest stays");
+            assert_eq!(app.handover.state, super::super::HandoverUiState::Idle);
+        });
+        cx.update(|cx| app.update(cx, |app, _| app.retire_prewarm_on_quit()));
+    }
+
+    #[gpui_kit::test]
+    fn auto_reload_reads_dictation_starting_between_checks_and_defers_before_go(
+        cx: &mut TestAppContext,
+    ) {
+        let _state = TestHandover::outgoing();
+        let _system = QuietSystem::on();
+        let (window, app) = mount(cx);
+        cx.update(|cx| app.update(cx, |app, _| app.reload_prefs.auto_reload_when_idle = true));
+        let temp = tempfile::tempdir().expect("tempdir");
+        let restore = restore(temp.path());
+
+        let first = signals(cx, window, &app, &restore);
+        assert_eq!(first.opted_in, Some(true));
+        assert_eq!(first.dictation_idle, Some(true));
+        assert_eq!(first.live_local_pty, Some(false));
+        assert_eq!(first.database_busy, Some(false));
+        assert_eq!(first.device_stream, Some(false));
+        assert_eq!(first.agent_calls, Some(0));
+        assert_eq!(first.space_verified, Some(true));
+        assert_eq!(first.modal_open, Some(false));
+
+        // Recording starts between the poll and GO.
+        let composer = cx.read(|cx| app.read(cx).chat_for_test().read(cx).composer_for_test());
+        cx.update(|cx| composer.update(cx, |composer, _| composer.start_recording_for_test()));
+        let now = signals(cx, window, &app, &restore);
+        assert_eq!(now.dictation_idle, Some(false));
+        assert!(matches!(pre_go(&now), PreGo::Defer(_)));
+        let mut idle_otherwise = now;
+        idle_otherwise.idle_for = Some(AUTO_RELOAD_IDLE);
+        idle_otherwise.warm_guest = Some(WarmGuestState::Ready);
+        idle_otherwise.can_hand_over = Some(true);
+        assert_eq!(
+            pre_go(&idle_otherwise),
+            PreGo::Defer(AutoReloadBlocker::Dictating)
+        );
+
+        // Transcribing blocks as well.
+        cx.update(|cx| composer.update(cx, |composer, _| composer.start_transcribing_for_test()));
+        assert_eq!(
+            signals(cx, window, &app, &restore).dictation_idle,
+            Some(false)
+        );
+
+        // A modal opening reads as busy too.
+        TEST_NATIVE_BUSY.with(|busy| {
+            busy.set(Some(NativeBusy {
+                modal_open: Some(true),
+                ..busy.get().unwrap_or_default()
+            }))
+        });
+        assert_eq!(signals(cx, window, &app, &restore).modal_open, Some(true));
+        // And AppKit state that cannot be read is unknown.
+        TEST_NATIVE_BUSY.with(|busy| busy.set(Some(NativeBusy::default())));
+        let unknown = signals(cx, window, &app, &restore);
+        assert_eq!(unknown.pointer_down, None);
+        assert!(evaluate(&unknown).is_err(), "unknown never opens the gate");
+    }
+
+    #[gpui_kit::test]
+    fn auto_reload_deferred_before_go_gives_the_warm_guest_back_untouched(cx: &mut TestAppContext) {
+        let _state = TestHandover::outgoing();
+        let (_window, app) = mount(cx);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let restore = restore(temp.path());
+        // As `prepare_go` and the drain leave things.
+        crate::handover::set_handed_over(true);
+        crate::handover::drain_agent_calls();
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.handover.channel = Some(temp.path().to_owned());
+                app.handover.state = super::super::HandoverUiState::Preparing;
+                app.handover.handover_nonce = 42;
+                app.defer_auto_handover(restore.clone(), AutoReloadBlocker::Dictating, cx);
+            })
+        });
+        cx.read(|cx| {
+            let app = app.read(cx);
+            let warm = app.handover.prewarm.as_ref().expect("the guest is back");
+            assert_eq!(warm.dir, restore.dir);
+            assert_eq!(warm.commit, restore.commit);
+            assert!(warm.ready);
+            assert_eq!(warm.started, restore.started);
+            assert_eq!(warm.observer, Some(ObserverReport::Painted));
+            assert_eq!(warm.handover_nonce, 42);
+            assert!(app.handover.retired.is_empty(), "nothing retired");
+            assert_eq!(app.handover.state, super::super::HandoverUiState::Idle);
+            assert!(app.handover.channel.is_none());
+            assert_eq!(
+                app.last_auto_reload_blocker,
+                Some(AutoReloadBlocker::Dictating)
+            );
+        });
+        assert!(!crate::handover::handed_over(), "this app writes again");
+        assert!(
+            crate::handover::try_admit_agent_call().is_some(),
+            "agents may call again"
+        );
+        cx.update(|cx| app.update(cx, |app, _| app.retire_prewarm_on_quit()));
+    }
+}

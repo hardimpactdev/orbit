@@ -378,6 +378,28 @@ impl fmt::Debug for Composer {
 impl EventEmitter<ComposerEvent> for Composer {}
 
 impl Composer {
+    /// Whether Operator dictation is idle: not starting, recording or transcribing. A recording
+    /// can outlast any keyboard idle time, so idle auto-reload reads this directly.
+    pub(crate) fn dictation_idle(&self) -> bool {
+        self.dictation == DictationState::Idle
+    }
+
+    /// Test helper: dictation is recording.
+    #[cfg(test)]
+    pub(crate) fn start_recording_for_test(&mut self) {
+        self.dictation = DictationState::Recording {
+            session_id: "test-session".to_owned(),
+        };
+    }
+
+    /// Test helper: dictation is transcribing.
+    #[cfg(test)]
+    pub(crate) fn start_transcribing_for_test(&mut self) {
+        self.dictation = DictationState::Transcribing {
+            session_id: "test-session".to_owned(),
+        };
+    }
+
     /// What the composer holds now, for the automation hook.
     #[cfg(feature = "automation")]
     pub(crate) fn text_for_automation(&self, cx: &gpui_kit::App) -> String {

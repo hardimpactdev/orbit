@@ -971,3 +971,10 @@ async fn off_macos_the_default_client_reports_vault_unavailable() {
     let response = VaultClient::new().login_status().await;
     assert_eq!(response.status, VaultLoginsStatus::Unavailable);
 }
+
+#[test]
+fn an_interactive_request_counts_as_a_ceremony_until_it_ends() {
+    let guard = super::InteractiveGuard::begin();
+    assert!(super::interactive_in_flight() >= 1);
+    drop(guard);
+}

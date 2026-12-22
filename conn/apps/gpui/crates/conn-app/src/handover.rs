@@ -140,6 +140,31 @@ pub(crate) struct Pid {
     pub(crate) pid: u32,
 }
 
+/// What the new copy's Observer of the outgoing app's CEF host came to before READY.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ObserverReport {
+    /// It connected to the host and painted a rendered frame of the visible page.
+    Painted,
+    /// It connected to the host (same host, same CEF version), and no page was visible.
+    NoVisiblePage,
+    /// It connected but no rendered frame came in time.
+    NoFrame,
+    /// It could not observe: no host, another host or another CEF version, or no offer.
+    Unavailable,
+}
+
+/// `ready.json`: the new copy's process id and, from copies that know it, its Observer report.
+/// An older outgoing app reads it as a [`Pid`]; a newer one reads an older copy's READY with no
+/// report, which idle auto-reload treats as unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Ready {
+    pub(crate) pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) observer: Option<ObserverReport>,
+}
+
 /// A process's OS-verified identity: its id and start time, which tell it apart from a later
 /// process that reuses the id. `started.json` is the new copy's, written by it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -666,6 +691,143 @@ pub(crate) fn hand_activation_to(
     activate: &mut dyn FnMut(u32) -> bool,
 ) -> Option<bool> {
     (go_active && live_active).then(|| activate(incoming))
+}
+
+/// The two processes of a handover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HandoverPair {
+    pub(crate) outgoing: u32,
+    pub(crate) incoming: u32,
+}
+
+/// Foreground and Space, read live from the system right before an activation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Foreground {
+    /// The frontmost app's process id, when it could be read.
+    pub(crate) frontmost_pid: Option<u32>,
+    /// Whether this process's window is on the active Space, when it could be read.
+    pub(crate) on_active_space: Option<bool>,
+}
+
+/// The one rule both sides of a handover apply before every `activate` (the outgoing app's
+/// `activate_app` of the new copy, its final retry after the cutover, and the new copy's own
+/// activation and its retries): GO said the outgoing app was active, and right now the frontmost
+/// app is still one of the two handover processes and this window is on the active Space. A user
+/// who switched apps or Spaces after GO keeps what they switched to; unknown state never
+/// activates.
+pub(crate) fn may_activate(go_active: bool, pair: HandoverPair, now: Foreground) -> bool {
+    go_active
+        && now
+            .frontmost_pid
+            .is_some_and(|pid| pid == pair.outgoing || pid == pair.incoming)
+        && now.on_active_space == Some(true)
+}
+
+/// What the new copy's activation wait does next, after GO revealed its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationStep {
+    /// This copy is the active app, the wait is over, or the cutover ended it.
+    Done,
+    /// The user switched apps or Spaces since GO (or it cannot be read): no more activation.
+    Cancel,
+    /// Ask for activation once more.
+    Retry,
+    /// Wait for the system to activate this copy.
+    Wait,
+}
+
+/// One turn of the new copy's activation wait.
+pub(crate) fn activation_step(
+    go_active: bool,
+    app_active: bool,
+    waited: Duration,
+    retried: bool,
+    finished: bool,
+    pair: HandoverPair,
+    now: Foreground,
+) -> ActivationStep {
+    if !go_active || app_active || waited >= ACTIVATION_WAIT || finished {
+        return ActivationStep::Done;
+    }
+    if !may_activate(go_active, pair, now) {
+        return ActivationStep::Cancel;
+    }
+    if !retried && waited >= ACTIVATION_WAIT / 2 {
+        ActivationStep::Retry
+    } else {
+        ActivationStep::Wait
+    }
+}
+
+/// Whether the outgoing app asks once more for the new copy's activation after the cutover: GO
+/// said active, this app is still the active one, and [`may_activate`] holds right now.
+pub(crate) fn final_activation(
+    go_active: bool,
+    live_active: bool,
+    pair: HandoverPair,
+    now: Foreground,
+) -> bool {
+    live_active && may_activate(go_active, pair, now)
+}
+
+/// Reads [`Foreground`] now for `window` (on macOS: `NSWorkspace.frontmostApplication` and
+/// `-[NSWindow isOnActiveSpace]`). Unknown elsewhere.
+pub(crate) fn foreground(window: &gpui_kit::Window) -> Foreground {
+    #[cfg(test)]
+    if let Some(now) = TEST_FOREGROUND.with(std::cell::Cell::get) {
+        return now;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Foreground {
+            frontmost_pid: mac::frontmost_pid(),
+            on_active_space: mac::on_active_space(window),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Foreground::default()
+    }
+}
+
+/// Live AppKit busy probes for idle auto-reload; `None` where they cannot be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NativeBusy {
+    /// A mouse button is down (`+[NSEvent pressedMouseButtons]`).
+    pub(crate) pointer_down: Option<bool>,
+    /// The key window's first responder has marked text (an IME composition).
+    pub(crate) ime_composing: Option<bool>,
+    /// A modal window runs or a sheet is attached to one of this app's windows.
+    pub(crate) modal_open: Option<bool>,
+    /// An open or save panel of this app is visible.
+    pub(crate) file_picker_open: Option<bool>,
+}
+
+/// Reads [`NativeBusy`] now.
+pub(crate) fn native_busy() -> NativeBusy {
+    #[cfg(test)]
+    if let Some(busy) = TEST_NATIVE_BUSY.with(std::cell::Cell::get) {
+        return busy;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac::native_busy()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        NativeBusy::default()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`foreground`] reads in this test, instead of the system.
+    pub(crate) static TEST_FOREGROUND: std::cell::Cell<Option<Foreground>> =
+        const { std::cell::Cell::new(None) };
+    /// What [`native_busy`] reads in this test, instead of AppKit.
+    pub(crate) static TEST_NATIVE_BUSY: std::cell::Cell<Option<NativeBusy>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether this process may write its state files (session, drafts, sidebar, panels, shells).
@@ -1280,6 +1442,104 @@ mod mac {
         unsafe {
             libc::kill(pid, signal);
         }
+    }
+
+    /// `NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier`.
+    pub(super) fn frontmost_pid() -> Option<u32> {
+        let class = AnyClass::get(c"NSWorkspace")?;
+        // SAFETY: `+[NSWorkspace sharedWorkspace]` returns the shared workspace;
+        // `frontmostApplication` returns an `NSRunningApplication` or nil, whose
+        // `processIdentifier` returns a `pid_t`.
+        let pid: i32 = unsafe {
+            let workspace: Option<Retained<AnyObject>> = objc2::msg_send![class, sharedWorkspace];
+            let app: Option<Retained<AnyObject>> =
+                objc2::msg_send![&*workspace?, frontmostApplication];
+            objc2::msg_send![&*app?, processIdentifier]
+        };
+        u32::try_from(pid).ok().filter(|pid| *pid > 0)
+    }
+
+    /// `-[NSWindow isOnActiveSpace]` of the GPUI window.
+    pub(super) fn on_active_space(window: &gpui_kit::Window) -> Option<bool> {
+        let ns_window = ns_window(window)?;
+        // SAFETY: `isOnActiveSpace` returns a `BOOL`, on a live window on the main thread.
+        Some(unsafe { objc2::msg_send![&*ns_window, isOnActiveSpace] })
+    }
+
+    pub(super) fn native_busy() -> super::NativeBusy {
+        super::NativeBusy {
+            pointer_down: pointer_down(),
+            ime_composing: ime_composing(),
+            modal_open: modal_open(),
+            file_picker_open: file_picker_open(),
+        }
+    }
+
+    fn pointer_down() -> Option<bool> {
+        let class = AnyClass::get(c"NSEvent")?;
+        // SAFETY: `+[NSEvent pressedMouseButtons]` returns an `NSUInteger` bit mask.
+        let buttons: usize = unsafe { objc2::msg_send![class, pressedMouseButtons] };
+        Some(buttons != 0)
+    }
+
+    fn ime_composing() -> Option<bool> {
+        let app = ns_app()?;
+        // SAFETY: `keyWindow` returns an `NSWindow` or nil and `firstResponder` an
+        // `NSResponder` or nil, on the main thread. `hasMarkedText` (`NSTextInputClient`)
+        // returns a `BOOL` and is sent only when the responder responds to it.
+        unsafe {
+            let key: Option<Retained<AnyObject>> = objc2::msg_send![&*app, keyWindow];
+            let Some(key) = key else {
+                // No key window: nothing composes in this app.
+                return Some(false);
+            };
+            let responder: Option<Retained<AnyObject>> = objc2::msg_send![&*key, firstResponder];
+            let Some(responder) = responder else {
+                return Some(false);
+            };
+            let answers: bool =
+                objc2::msg_send![&*responder, respondsToSelector: objc2::sel!(hasMarkedText)];
+            if !answers {
+                return Some(false);
+            }
+            Some(objc2::msg_send![&*responder, hasMarkedText])
+        }
+    }
+
+    fn modal_open() -> Option<bool> {
+        let app = ns_app()?;
+        // SAFETY: `-[NSApplication modalWindow]` returns an `NSWindow` or nil, and
+        // `-[NSWindow attachedSheet]` returns an `NSWindow` or nil, on the main thread.
+        unsafe {
+            let modal: Option<Retained<AnyObject>> = objc2::msg_send![&*app, modalWindow];
+            if modal.is_some() {
+                return Some(true);
+            }
+            for ns_window in app_windows() {
+                let sheet: Option<Retained<AnyObject>> =
+                    objc2::msg_send![&*ns_window, attachedSheet];
+                if sheet.is_some() {
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    fn file_picker_open() -> Option<bool> {
+        let panel = AnyClass::get(c"NSSavePanel")?;
+        for ns_window in app_windows() {
+            // SAFETY: `isKindOfClass:` takes a class and `isVisible` returns a `BOOL`, on a live
+            // window on the main thread. `NSOpenPanel` is a kind of `NSSavePanel`.
+            let open: bool = unsafe {
+                let kind: bool = objc2::msg_send![&*ns_window, isKindOfClass: panel];
+                kind && objc2::msg_send![&*ns_window, isVisible]
+            };
+            if open {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     pub(super) fn uid() -> u32 {

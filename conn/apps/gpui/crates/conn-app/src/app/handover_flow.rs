@@ -13,6 +13,7 @@ use conn_panel_browser::handover_queue;
 use gpui_kit::{AsyncWindowContext, Context, Task, WeakEntity, Window};
 
 use super::ConnApp;
+use super::auto_reload::{self, AutoRestore, PreGo};
 use crate::handover::cutover::{
     self, ClientPages, CommitStep, CutoverResult, HostIncarnation, Offer, OutgoingEnd,
     SharedSession,
@@ -59,7 +60,7 @@ pub(super) struct HandoverSlot {
     deferred_control: Option<DeferredControl>,
     /// [`handover::OUTGOING_LOCK`]: the outgoing app's own, or the one the new copy took once
     /// the old process exited.
-    outgoing_lock: Option<std::fs::File>,
+    pub(super) outgoing_lock: Option<std::fs::File>,
     /// The outgoing app's channel while it prepares, so a quit can cancel.
     pub(super) channel: Option<PathBuf>,
     /// GO's view for a thread this copy does not list yet; it applies once that thread opens.
@@ -122,6 +123,9 @@ pub(super) struct WarmGuest {
     pub(super) started: Option<Started>,
     /// It said READY and verified.
     pub(super) ready: bool,
+    /// What its READY said about this app's CEF host and its Observer frames (`None` from a
+    /// guest too old to say, or before READY).
+    pub(super) observer: Option<handover::ObserverReport>,
     /// The nonce `offer.json` names (its input queue's replay ids).
     pub(super) handover_nonce: u64,
     /// [`handover::OUTGOING_LOCK`], held while it waits.
@@ -152,6 +156,21 @@ pub(crate) fn done_timings(
         click_to_done.as_millis(),
         go_to_done.map_or_else(|| "none".to_owned(), |took| took.as_millis().to_string()),
     )
+}
+
+/// The READY report of a guest whose Observer `painted` a rendered frame of the visible page, or
+/// `connected` to the host; `visible` says the offer had a visible page to paint.
+pub(crate) fn observer_report(
+    painted: bool,
+    connected: bool,
+    visible: bool,
+) -> handover::ObserverReport {
+    match (painted, connected, visible) {
+        (true, _, _) => handover::ObserverReport::Painted,
+        (false, true, false) => handover::ObserverReport::NoVisiblePage,
+        (false, true, true) => handover::ObserverReport::NoFrame,
+        (false, false, _) => handover::ObserverReport::Unavailable,
+    }
 }
 
 #[cfg(test)]
@@ -217,6 +236,24 @@ impl ConnApp {
         }
     }
 
+    /// The idle gate opened ([`super::auto_reload`]): hands over to the warm guest exactly as a
+    /// click would, once it revalidates. Without a usable warm guest nothing happens (an
+    /// automatic reload never restarts cold).
+    pub(super) fn start_auto_handover(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.session_saves.quitting || !handover::exclusive() {
+            return;
+        }
+        let started = Instant::now();
+        match self.take_usable_prewarm(cx) {
+            WarmUse::Use(warm) => self.consume_prewarm(warm, started, true, window, cx),
+            WarmUse::Cold => handover::note("auto_reload skipped reason=no_usable_guest"),
+            WarmUse::RolledBack => {
+                self.available_update = None;
+                cx.notify();
+            }
+        }
+    }
+
     /// Hands over to the new version when this window can, else restarts as before.
     fn start_handover(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.session_saves.quitting || !handover::exclusive() {
@@ -230,7 +267,7 @@ impl ConnApp {
         self.handover.state = HandoverUiState::Idle;
         match self.take_usable_prewarm(cx) {
             WarmUse::Use(warm) => {
-                self.consume_prewarm(warm, clicked, window, cx);
+                self.consume_prewarm(warm, clicked, false, window, cx);
                 return;
             }
             WarmUse::Cold => {}
@@ -357,6 +394,7 @@ impl ConnApp {
                 handover_nonce,
                 clicked,
                 false,
+                None,
             )
             .await;
         }));
@@ -398,7 +436,11 @@ impl ConnApp {
     }
 
     /// Writes session state (with the live focus), drafts, sidebar and panels now.
-    fn flush_all_state_now(&mut self, window: Option<&Window>, cx: &mut Context<'_, Self>) {
+    pub(super) fn flush_all_state_now(
+        &mut self,
+        window: Option<&Window>,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.flush_session_state_now(window, cx);
         self.flush_drafts_sync(cx);
         self.sidebar.save();
@@ -468,13 +510,20 @@ impl ConnApp {
         incoming: u32,
         dir: &Path,
         mut go: Go,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<'_, Self>,
     ) -> Option<bool> {
-        // Revalidated now: GO's `active` holds only while this app still is the active one (its
-        // window on the Space in front); otherwise the windows swap in place, unactivated.
+        // Revalidated now: GO's `active` holds only while this app still is the active one, it
+        // is frontmost and its window is on the active Space ([`handover::may_activate`], the
+        // rule the new copy applies too); otherwise the windows swap in place, unactivated.
         let live_active = handover::app_active();
-        let active = go.active && live_active;
+        let pair = handover::HandoverPair {
+            outgoing: std::process::id(),
+            incoming,
+        };
+        let active = go.active
+            && live_active
+            && handover::may_activate(go.active, pair, handover::foreground(window));
         go.active = active;
         go.preview_tabs = self.detach_preview_for_handover();
         handover::stop_taking_clicks();
@@ -552,6 +601,7 @@ impl ConnApp {
             warmed_at: Instant::now(),
             started,
             ready,
+            observer: None,
             handover_nonce: 7,
             outgoing_lock: None,
             task: None,
@@ -634,6 +684,7 @@ impl ConnApp {
         &mut self,
         mut warm: WarmGuest,
         clicked: Instant,
+        auto: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -646,24 +697,47 @@ impl ConnApp {
         }
         let WarmGuest {
             dir,
+            commit,
             started,
+            observer,
             handover_nonce,
             outgoing_lock,
             warmed_at,
             ..
         } = warm;
         handover::note(format_args!(
-            "click prewarm_used=true pid={} warm_ms={}",
+            "{} prewarm_used=true pid={} warm_ms={}",
+            if auto { "auto_reload" } else { "click" },
             started.map_or(0, |started| started.pid),
             warmed_at.elapsed().as_millis()
         ));
+        // An automatic handover checks the gate again right before GO, and gives the guest
+        // back as it was when a signal turned busy meanwhile.
+        let restore = auto.then(|| AutoRestore {
+            dir: dir.clone(),
+            commit,
+            warmed_at,
+            started,
+            observer,
+        });
         self.handover.outgoing_lock = outgoing_lock;
         self.handover.channel = Some(dir.clone());
         self.handover.handover_nonce = handover_nonce;
         self.handover.state = HandoverUiState::Preparing;
         cx.notify();
         self.handover.task = Some(cx.spawn_in(window, async move |this, cx| {
-            hand_over_ready(this, cx, dir, started, true, handover_nonce, clicked, true).await;
+            hand_over_ready(
+                this,
+                cx,
+                dir,
+                started,
+                true,
+                handover_nonce,
+                clicked,
+                true,
+                restore,
+            )
+            .await;
         }));
     }
 
@@ -785,6 +859,7 @@ impl ConnApp {
             // Counted in polls, so the deadline holds under a test clock too.
             let polls = prewarm::PREWARM_READY_TIMEOUT.as_millis() / PREWARM_POLL.as_millis();
             let mut started: Option<Started> = None;
+            let mut observer = None;
             let mut waited = 0;
             let ready = launched.is_ok()
                 && loop {
@@ -794,8 +869,10 @@ impl ConnApp {
                         started = handover::read_message(&wait_dir, handover::STARTED);
                     }
                     if let Some(started) = started {
-                        let ready = handover::read_message::<Pid>(&wait_dir, handover::READY);
-                        if ready.is_some_and(|ready| ready.pid == started.pid) {
+                        let ready =
+                            handover::read_message::<handover::Ready>(&wait_dir, handover::READY);
+                        if let Some(ready) = ready.filter(|ready| ready.pid == started.pid) {
+                            observer = ready.observer;
                             break true;
                         }
                         if handover::lock_free(&wait_dir, handover::INCOMING_LOCK) {
@@ -808,7 +885,7 @@ impl ConnApp {
                 };
             let verified = ready && started.is_some_and(cutover::verified_alive);
             let _ = this.update(cx, |app, cx| {
-                app.prewarm_settled(&wait_dir, started, verified, warmed_at, cx);
+                app.prewarm_settled(&wait_dir, started, verified, observer, warmed_at, cx);
             });
         });
         self.handover.prewarm = Some(WarmGuest {
@@ -817,6 +894,7 @@ impl ConnApp {
             warmed_at,
             started: None,
             ready: false,
+            observer: None,
             handover_nonce,
             outgoing_lock: Some(lock),
             task: Some(task),
@@ -829,6 +907,7 @@ impl ConnApp {
         dir: &Path,
         started: Option<Started>,
         ready: bool,
+        observer: Option<handover::ObserverReport>,
         warmed_at: Instant,
         cx: &mut Context<'_, Self>,
     ) {
@@ -844,9 +923,10 @@ impl ConnApp {
         if ready {
             warm.started = started;
             warm.ready = true;
+            warm.observer = observer;
             self.handover.planner.note_ready();
             handover::note(format_args!(
-                "prewarm_ready pid={} ms={}",
+                "prewarm_ready pid={} ms={} observer={observer:?}",
                 started.map_or(0, |started| started.pid),
                 warmed_at.elapsed().as_millis()
             ));
@@ -985,15 +1065,20 @@ impl ConnApp {
             // READY needs an Observer frame that was read, is non-empty and was painted in the
             // web surface's place (never a ring generation), or it goes without one.
             let since = Instant::now();
-            loop {
+            let report = loop {
                 let state = this.read_with(cx, |app, cx| {
                     (
                         app.handover.observer_pending,
                         app.handover.observer_page.is_some(),
                         app.right_panel.read(cx).observer_painted(),
+                        app.handover.observer.is_some(),
+                        app.handover
+                            .offer
+                            .as_ref()
+                            .is_some_and(|offer| offer.pages.iter().any(|binding| binding.visible)),
                     )
                 });
-                let Ok((pending, observing, painted)) = state else {
+                let Ok((pending, observing, painted, connected, visible)) = state else {
                     return;
                 };
                 if painted || (!pending && !observing) {
@@ -1001,15 +1086,15 @@ impl ConnApp {
                         "observer painted={painted} ms={}",
                         since.elapsed().as_millis()
                     ));
-                    break;
+                    break observer_report(painted, connected, visible);
                 }
                 if since.elapsed() >= OBSERVER_FRAME_WAIT {
                     handover::note("observer fallback=none reason=no_rendered_frame");
                     let _ = this.update(cx, |app, cx| app.stop_observer_paint(cx));
-                    break;
+                    break handover::ObserverReport::NoFrame;
                 }
                 cx.background_executor().timer(handover::POLL).await;
-            }
+            };
             // No pause before showing: under the old window GPUI does not draw, and the reveal
             // draws a fresh frame ([`Self::reveal`]). A pre-warmed copy may wait many minutes,
             // while the old window moves: it stays invisible until GO places it.
@@ -1021,8 +1106,9 @@ impl ConnApp {
             if shown.is_err() {
                 return;
             }
-            let ready = Pid {
+            let ready = handover::Ready {
                 pid: std::process::id(),
+                observer: Some(report),
             };
             match handover::write_message(dir, handover::READY, &ready) {
                 Ok(()) => {
@@ -1056,21 +1142,43 @@ impl ConnApp {
             // copy is the active app, so no other app comes forward in between.
             let revealed = Instant::now();
             let mut retried = false;
-            while go.active
-                && !handover::app_active()
-                && revealed.elapsed() < handover::ACTIVATION_WAIT
-                && !cutover::outcome_exists(dir)
-            {
-                cx.background_executor().timer(handover::POLL).await;
-                if !retried && revealed.elapsed() >= handover::ACTIVATION_WAIT / 2 {
-                    retried = true;
-                    let _ = this.update_in(cx, |_, window, _| handover::activate(window));
+            let mut cancelled = false;
+            let pair = handover::HandoverPair {
+                outgoing: incoming.from,
+                incoming: std::process::id(),
+            };
+            loop {
+                // Read live before every retry: a switch of app or Space since GO ends them.
+                let step = this.update_in(cx, |_, window, _| {
+                    handover::activation_step(
+                        go.active,
+                        handover::app_active(),
+                        revealed.elapsed(),
+                        retried,
+                        cutover::outcome_exists(dir),
+                        pair,
+                        handover::foreground(window),
+                    )
+                });
+                match step {
+                    Ok(handover::ActivationStep::Done) | Err(_) => break,
+                    Ok(handover::ActivationStep::Cancel) => {
+                        cancelled = true;
+                        break;
+                    }
+                    Ok(handover::ActivationStep::Retry) => {
+                        retried = true;
+                        let _ = this.update_in(cx, |_, window, _| handover::activate(window));
+                    }
+                    Ok(handover::ActivationStep::Wait) => {}
                 }
+                cx.background_executor().timer(handover::POLL).await;
             }
             let waited = revealed.elapsed();
             let _ = this.update_in(cx, |app, window, cx| {
                 handover::note(format_args!(
-                    "take_over active={} waited_ms={} retried={retried} {}",
+                    "take_over active={} waited_ms={} retried={retried} \
+                     activation_cancelled={cancelled} {}",
                     go.active,
                     waited.as_millis(),
                     handover::window_state(window),
@@ -1556,7 +1664,23 @@ impl ConnApp {
     /// when the old app was active, and draws a fresh frame: GPUI stopped drawing it while the old
     /// window covered it.
     fn reveal(&mut self, go: Option<&Go>, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let (frame, active) = go.map_or((None, false), |go| (go.frame, go.active));
+        let (frame, go_active) = go.map_or((None, false), |go| (go.frame, go.active));
+        // Never from GO's captured `active` alone: the user may have switched apps or Spaces
+        // since the outgoing app sent it.
+        let active = go_active
+            && handover::incoming().is_some_and(|incoming| {
+                handover::may_activate(
+                    go_active,
+                    handover::HandoverPair {
+                        outgoing: incoming.from,
+                        incoming: std::process::id(),
+                    },
+                    handover::foreground(window),
+                )
+            });
+        if go_active && !active {
+            handover::note("activation suppressed reason=foreground_or_space_changed");
+        }
         self.promote_prewarmed(frame, active, window, cx);
         handover::take_over(window, frame, active);
         window.refresh();
@@ -1920,6 +2044,7 @@ async fn hand_over_ready(
     handover_nonce: u64,
     clicked: Instant,
     prewarm_used: bool,
+    auto: Option<AutoRestore>,
 ) {
     let executor = cx.background_executor().clone();
     let mut go_active = false;
@@ -1944,6 +2069,25 @@ async fn hand_over_ready(
                 _ => false,
             };
             if let (Ok(Some((go, pages))), true) = (prepared, drained) {
+                // An automatic handover reads every signal again, right before the pages are
+                // frozen and GO goes: anything busy or unknown now defers it, and the warm guest
+                // goes back untouched.
+                if let Some(restore) = auto {
+                    let decision = this.update_in(cx, |app, window, cx| {
+                        auto_reload::pre_go(&app.pre_go_signals(&restore, window, cx))
+                    });
+                    let blocker = match decision {
+                        Ok(PreGo::Go) => None,
+                        Ok(PreGo::Defer(blocker)) => Some(blocker),
+                        Err(_) => return,
+                    };
+                    if let Some(blocker) = blocker {
+                        let _ = this.update(cx, |app, cx| {
+                            app.defer_auto_handover(restore, blocker, cx);
+                        });
+                        return;
+                    }
+                }
                 let pages = Arc::new(pages);
                 let sealing = Arc::clone(&pages);
                 let count = executor
@@ -1998,14 +2142,25 @@ async fn hand_over_ready(
                 go_sent.map(|sent| sent.elapsed()),
             );
             handover::note(format_args!("outcome cutover_complete {timings}"));
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 #[cfg(test)]
                 {
                     app.handover.last_timings = Some(timings.clone());
                 }
                 // Still active: the system refused the new copy's own request, so hand
-                // it over once more from here. Behind another app nothing is asked.
-                let still_active = go_active && handover::app_active();
+                // it over once more from here. Behind another app, or once the user switched
+                // apps or Spaces after GO, nothing is asked.
+                let still_active = started.is_some_and(|started| {
+                    handover::final_activation(
+                        go_active,
+                        handover::app_active(),
+                        handover::HandoverPair {
+                            outgoing: std::process::id(),
+                            incoming: started.pid,
+                        },
+                        handover::foreground(window),
+                    )
+                });
                 if let (true, Some(started)) = (still_active, started) {
                     handover::activate_app(started.pid);
                 }

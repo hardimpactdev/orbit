@@ -150,6 +150,13 @@ pub struct DatabasePanel {
     picked: Option<PickedTable>,
     query: Option<QueryState>,
     run_id: u64,
+    /// Queries started (by the user or an agent) whose runner has not answered yet, superseded
+    /// ones included: each still holds a connection.
+    queries_in_flight: usize,
+    /// The editor holds SQL the store has not taken (no project or connection to file it under).
+    sql_dirty: bool,
+    /// The last write of the store failed: SQL on screen lives only in this process.
+    persist_failed: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -201,16 +208,20 @@ impl DatabasePanel {
             if matches!(event, InputEvent::Change) {
                 let next_sql = input.read(cx).value().to_string();
                 let Some(project_key) = this.project_key.clone() else {
+                    this.sql_dirty = !next_sql.trim().is_empty();
                     return;
                 };
                 let Some(connection_id) = this.selected_connection().map(|c| c.id) else {
+                    this.sql_dirty = !next_sql.trim().is_empty();
                     return;
                 };
                 if this.store.sql(&project_key, &connection_id) == next_sql {
+                    this.sql_dirty = false;
                     return;
                 }
                 this.store.set_sql(&project_key, &connection_id, next_sql);
-                save_store(&this.store);
+                this.sql_dirty = false;
+                this.persist_store();
                 cx.notify();
             }
         });
@@ -254,6 +265,9 @@ impl DatabasePanel {
             picked: None,
             query: None,
             run_id: 0,
+            queries_in_flight: 0,
+            sql_dirty: false,
+            persist_failed: false,
             _subscriptions: vec![filter_sub, menu_sub, sql_sub],
         }
     }
@@ -314,6 +328,43 @@ impl DatabasePanel {
         self.pending.queue(owner, sql).map_err(str::to_owned)?;
         self.deliver_pending(cx);
         Ok(())
+    }
+
+    /// Whether this panel has work an app restart would lose or cut off: a query still running,
+    /// SQL in the editor the store has not taken, a store whose last write failed, or an
+    /// accepted query still waiting for its thread. Commander's idle-gated auto-reload waits
+    /// while this holds.
+    #[must_use]
+    pub fn has_active_or_unsaved_query(&self) -> bool {
+        self.queries_in_flight > 0
+            || self.sql_dirty
+            || self.persist_failed
+            || !self.pending.is_empty()
+    }
+
+    /// Writes the store and remembers whether that worked.
+    fn persist_store(&mut self) {
+        self.note_persisted(save_store(&self.store));
+    }
+
+    fn note_persisted(&mut self, saved: bool) {
+        self.persist_failed = !saved;
+    }
+
+    /// Test helper: the next write of the store fails (`false`) or succeeds.
+    #[doc(hidden)]
+    pub fn note_persisted_for_test(&mut self, saved: bool) {
+        self.note_persisted(saved);
+    }
+
+    /// A query was handed to the runner.
+    fn begin_query(&mut self) {
+        self.queries_in_flight += 1;
+    }
+
+    /// The runner answered a query (current or superseded).
+    fn end_query(&mut self) {
+        self.queries_in_flight = self.queries_in_flight.saturating_sub(1);
     }
 
     /// Drops a deleted thread's waiting query.
@@ -668,7 +719,7 @@ impl DatabasePanel {
             (self.project_key.clone(), self.selected_connection())
         {
             self.store.set_sql(&project_key, &connection.id, sql);
-            save_store(&self.store);
+            self.persist_store();
             self.synced_sql = None;
             self.tab = "rows";
             cx.notify();
@@ -728,7 +779,7 @@ impl DatabasePanel {
             self.store.set_connection(&project_key, &connection.id);
             self.store
                 .set_sql(&project_key, &connection.id, sql.clone());
-            save_store(&self.store);
+            self.persist_store();
         }
         self.synced_sql = None;
         self.tab = "rows";
@@ -752,6 +803,7 @@ impl DatabasePanel {
         let options = self.take_call_options();
         let runner = self.runner.clone();
         let db_conn = connection.connection.clone();
+        self.begin_query();
         let task = conn_ui::RT
             .spawn(async move { run_read_only_query(&runner, &db_conn, &sql, options).await });
         cx.spawn(async move |this, cx| {
@@ -775,6 +827,7 @@ impl DatabasePanel {
                 Err(join_error) => Err(join_error.to_string()),
             };
             let _ = this.update(cx, |panel, cx| {
+                panel.end_query();
                 if panel.run_id == run_id {
                     panel.query = Some(match outcome {
                         Ok(Ok(result)) => QueryState {
@@ -832,13 +885,16 @@ impl DatabasePanel {
         let options = self.take_call_options();
         let runner = self.runner.clone();
         let db_conn = connection.connection;
+        self.begin_query();
         let task = conn_ui::RT.spawn(async move {
             run_read_only_query(&runner, &db_conn, &statement, options).await
         });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |panel, cx| {
+                panel.end_query();
                 if panel.run_id != run_id {
+                    cx.notify();
                     return;
                 }
                 match outcome {
@@ -894,7 +950,7 @@ impl DatabasePanel {
         if let Some(project_key) = self.project_key.clone() {
             self.store
                 .set_sql(&project_key, &connection.id, statement.clone());
-            save_store(&self.store);
+            self.persist_store();
             self.synced_sql = Some((project_key, connection.id.clone()));
         }
         self.sql_input.update(cx, |state, cx| {
@@ -965,7 +1021,7 @@ impl DatabasePanel {
     pub(crate) fn select_connection(&mut self, id: &str, cx: &mut Context<'_, Self>) {
         if let Some(project_key) = self.project_key.clone() {
             self.store.set_connection(&project_key, id);
-            save_store(&self.store);
+            self.persist_store();
         }
         self.menu_open = false;
         self.allow_unlock_next = id.starts_with("vault:");
@@ -980,7 +1036,7 @@ impl DatabasePanel {
     pub(crate) fn disconnect(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(project_key) = self.project_key.clone() {
             self.store.set_connection(&project_key, DISCONNECTED);
-            save_store(&self.store);
+            self.persist_store();
         }
         self.menu_open = false;
         self.editing = None;
@@ -1049,7 +1105,7 @@ impl DatabasePanel {
             return;
         }
         self.store.remove_connection(&project_key, &selected.id);
-        save_store(&self.store);
+        self.persist_store();
         self.menu_open = false;
         self.synced_sql = None;
         self.ensure_tables_loaded(cx);
@@ -1072,7 +1128,7 @@ impl DatabasePanel {
         let saved = finalize_draft(form.draft);
         if let Some(project_key) = self.project_key.clone() {
             self.store.save_connection(&project_key, saved);
-            save_store(&self.store);
+            self.persist_store();
         }
         self.synced_sql = None;
         self.deliver_pending(cx);

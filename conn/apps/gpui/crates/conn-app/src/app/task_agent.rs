@@ -47,7 +47,7 @@ pub(super) struct TaskAgentView {
     /// The task the task panel opened it from, when it named one.
     task_id: Option<i64>,
     /// The page's read-only chat.
-    chat: Entity<ChatView>,
+    pub(super) chat: Entity<ChatView>,
     phase: TaskAgentPhase,
     /// The Hub lookup in flight. Owned here, never detached: closing or replacing the page drops
     /// it, which cancels the read.

@@ -24,6 +24,7 @@ mod annotations;
 mod appearance;
 #[cfg(test)]
 mod auth_rejection_tests;
+mod auto_reload;
 #[cfg(feature = "automation")]
 mod automation_hooks;
 mod branches;
@@ -387,6 +388,12 @@ pub(crate) struct ConnApp {
     _update_check_task: Option<gpui_kit::Task<()>>,
     /// An update handover: the "Update ready" click here, or this copy's quiet guest.
     handover: handover_flow::HandoverSlot,
+    /// This device's reload preferences (`reload_prefs.json`): idle auto-reload, off by default.
+    reload_prefs: crate::reload_prefs::ReloadPrefs,
+    /// Checks the idle auto-reload gate every [`auto_reload::AUTO_RELOAD_POLL`].
+    _auto_reload_task: Option<gpui_kit::Task<()>>,
+    /// Why the gate last held a reload back (logged only when it changes).
+    last_auto_reload_blocker: Option<auto_reload::AutoReloadBlocker>,
     /// The interceptor used the keystroke being dispatched; the root's key handler skips it.
     keystroke_consumed: bool,
     /// Where drafts are kept across restarts; `None` keeps them in memory only.
@@ -1200,6 +1207,13 @@ impl ConnApp {
             available_update: None,
             _update_check_task: None,
             handover: handover_flow::HandoverSlot::default(),
+            reload_prefs: {
+                // Launch counts as activity: the idle clock starts now, not "never".
+                conn_ui::activity::note_user_input();
+                crate::reload_prefs::ReloadPrefs::load()
+            },
+            _auto_reload_task: None,
+            last_auto_reload_blocker: None,
             keystroke_consumed: false,
             drafts_path: crate::drafts::drafts_file_path(),
             saved_drafts_json: None,

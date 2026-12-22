@@ -146,6 +146,11 @@ impl StreamSessionHandle {
         }
     }
 
+    /// Whether [`Self::stop`] ran.
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
     /// Queues an input command to the active input WebSocket without blocking the UI thread.
     pub(super) fn send_input(&self, command: DeviceInputCommand) {
         let _ = self.input_tx.try_send(command);

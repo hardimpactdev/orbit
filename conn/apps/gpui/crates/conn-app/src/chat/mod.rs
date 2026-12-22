@@ -688,6 +688,16 @@ impl fmt::Debug for ChatView {
 impl EventEmitter<ChatEvent> for ChatView {}
 
 impl ChatView {
+    /// Whether this chat's composer has no dictation under way.
+    pub(crate) fn dictation_idle(&self, cx: &App) -> bool {
+        self.composer.read(cx).dictation_idle()
+    }
+
+    /// Whether a text selection drag is under way in the timeline.
+    pub(crate) fn selection_drag_active(&self) -> bool {
+        self.selection_drag_active
+    }
+
     /// Creates a new [`ChatView`] styled with `tokens`.
     pub(crate) fn new(
         tokens: Tokens,

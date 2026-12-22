@@ -470,6 +470,11 @@ impl VmStreamHandle {
         }
     }
 
+    /// Whether [`Self::stop`] ran.
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
     /// Skips the rest of the reconnect wait.
     pub(super) fn reconnect_now(&self) {
         self.wake.notify_one();

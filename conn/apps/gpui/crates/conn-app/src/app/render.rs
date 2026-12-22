@@ -739,6 +739,7 @@ impl Render for ConnApp {
             .track_focus(&self.focus_handle)
             .capture_key_down(
                 cx.listener(|app, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    conn_ui::activity::note_user_input();
                     if std::mem::take(&mut app.keystroke_consumed) {
                         return;
                     }
@@ -901,6 +902,38 @@ impl Render for ConnApp {
             }
             root = root.child(self.render_right_panel_column(viewport_w, cx));
         }
+
+        // Every pointer press, release, move and scroll anywhere in the window is user activity
+        // (the idle auto-reload clock, `conn_ui::activity`); the listeners only stamp the clock.
+        root = root.child(
+            gpui_kit::canvas(
+                |_, _, _| {},
+                |_, (), window, _| {
+                    window.on_mouse_event(|_: &gpui_kit::MouseDownEvent, phase, _, _| {
+                        if phase == gpui_kit::DispatchPhase::Capture {
+                            conn_ui::activity::note_user_input();
+                        }
+                    });
+                    window.on_mouse_event(|_: &gpui_kit::MouseUpEvent, phase, _, _| {
+                        if phase == gpui_kit::DispatchPhase::Capture {
+                            conn_ui::activity::note_user_input();
+                        }
+                    });
+                    window.on_mouse_event(|_: &gpui_kit::MouseMoveEvent, phase, _, _| {
+                        if phase == gpui_kit::DispatchPhase::Capture {
+                            conn_ui::activity::note_user_input();
+                        }
+                    });
+                    window.on_mouse_event(|_: &gpui_kit::ScrollEvent, phase, _, _| {
+                        if phase == gpui_kit::DispatchPhase::Capture {
+                            conn_ui::activity::note_user_input();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_full(),
+        );
 
         // A row held or swept (`SidebarPointerSensor`): window-level capture listeners follow the
         // pointer over any surface, end the gesture on release, and `Escape` cancels it.

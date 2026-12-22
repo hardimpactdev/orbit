@@ -138,6 +138,7 @@ impl ConnApp {
         let live_connection = self.connection.clone();
         let projects = self.scheduled_task_projects();
         let default_model = self.default_scheduled_task_model();
+        let auto_reload_when_idle = self.reload_prefs.auto_reload_when_idle;
         let modal = cx.new(|cx| {
             let mut m = SettingsModal::new(
                 theme_id,
@@ -153,6 +154,7 @@ impl ConnApp {
                 window,
                 cx,
             );
+            m.set_auto_reload_when_idle(auto_reload_when_idle, cx);
             if let Some(target_page) = page {
                 m.select_page(target_page, cx);
             }
@@ -228,6 +230,9 @@ impl ConnApp {
                     if *enabled {
                         app.sync_orbit_profile(false, ProfileTrigger::Settings, cx);
                     }
+                }
+                SettingsEvent::AutoReloadWhenIdle(enabled) => {
+                    app.set_auto_reload_when_idle(*enabled);
                 }
                 SettingsEvent::Close => {
                     app.settings_modal = None;

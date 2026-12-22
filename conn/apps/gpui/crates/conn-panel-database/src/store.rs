@@ -108,16 +108,29 @@ pub(crate) fn load_store() -> DatabaseStore {
         .unwrap_or_default()
 }
 
-/// Writes `store` to disk, creating parent directories if needed.
-pub(crate) fn save_store(store: &DatabaseStore) {
-    let (Some(path), Ok(json)) = (store_path(), store.to_persisted_json()) else {
-        return;
+/// Writes `store` to disk, creating parent directories if needed. Returns whether the store is
+/// saved: `false` when it could not be serialized or written (there is then SQL on screen that
+/// only this process holds). Without a store path (tests) nothing is written and it is `true`.
+pub(crate) fn save_store(store: &DatabaseStore) -> bool {
+    let Some(path) = store_path() else {
+        return true;
+    };
+    let json = match store.to_persisted_json() {
+        Ok(json) => json,
+        Err(error) => {
+            eprintln!("database panel: could not serialize state: {error}");
+            return false;
+        }
     };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Err(error) = std::fs::write(&path, json) {
-        eprintln!("database panel: could not save state: {error}");
+    match std::fs::write(&path, json) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("database panel: could not save state: {error}");
+            false
+        }
     }
 }
 
