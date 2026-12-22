@@ -13,7 +13,7 @@
 //! The forwarder binds `192.168.64.1:8319`, the host side of VMPal's `shared` NAT network (`vmnet`), which the clone
 //! lifecycle pins. The `192.168.64.0/24` subnet is VMPal's default `vmnet` shared network; a host that moves it must
 //! change [`BRIDGE`] with it. The standalone job watches macOS network changes.
-//! The agent publishes ownership before admitting a guest and keeps the in-process listener available
+//! The agent publishes ownership before admitting a guest and keeps both in-process listeners available
 //! until a PID-specific probe confirms handover. Only shared-network guests can use the services.
 //!
 //! The Gateway's model guards are followed only while a clone exists. A wake only checks the listener; the guard
@@ -592,14 +592,16 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
     refresh.attach(&client);
     let (current, snapshot) = watch::channel(None);
 
-    // Start the policy writer only after the agent has prepared the job's read-only directory.
-    let policy = crate::egress_policy::follow(
-        client.clone(),
-        settings.subject_prefix.clone(),
-        settings.node.clone(),
-        connection.clone(),
-        settings.state.join("proxy"),
-    );
+    let policy_connection = connection.clone();
+    let policy = |directory| {
+        crate::egress_policy::follow(
+            client.clone(),
+            settings.subject_prefix.clone(),
+            settings.node.clone(),
+            policy_connection,
+            directory,
+        )
+    };
     let guards = {
         let (client, prefix, node) = (
             client.clone(),
@@ -658,15 +660,9 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
             async move { clones.resolve_missing(move |id| address(id)).await }
         },
     };
-    let serve_checks = |listener| async move {
-        tokio::select! {
-            result = policy => result,
-            result = checks.serve(listener) => result,
-        }
-    };
     tokio::select! {
         () = guards => anyhow::bail!("the model guard follower ended"),
-        result = super::proxy_job::manage(&settings.state, clones, &proof, serve_checks, fallback) => result,
+        result = super::proxy_job::manage(&settings.state, clones, &proof, |listener| checks.serve(listener), policy, fallback) => result,
     }
 }
 

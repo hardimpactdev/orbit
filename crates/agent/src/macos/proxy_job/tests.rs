@@ -21,6 +21,10 @@ const GUEST: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 64, 9));
 const KEY: &str = "instance-7.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const PROOF_VALUE: &str = "fake-node-proof";
 
+fn prepare(state: &Path, clones: &Clones, proof: &str) -> anyhow::Result<UnixListener> {
+    ProxyState::prepare(state, clones)?.checks(proof)
+}
+
 struct Hub;
 impl CredentialVerifier for Hub {
     fn verify<'a>(&'a self, key: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
@@ -83,6 +87,8 @@ async fn proxy_job_child() {
         task.await.unwrap().unwrap();
     } else if role == "bridge" {
         check_bridge_rebind().await;
+    } else if role == "restart" {
+        check_restart().await;
     } else {
         let listener = bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
         let door = services(dir)
@@ -180,8 +186,13 @@ async fn proxy_job_registration_reaches_running_job() {
     assert_eq!(status(addr).await, 403);
 }
 
-#[tokio::test]
-async fn proxy_job_restart_rebuilds_clones_from_owner_list() {
+#[test]
+fn proxy_job_restart_rebuilds_clones_from_owner_list() {
+    // Another test forking with the revision descriptor would keep its lock alive.
+    isolated("restart");
+}
+
+async fn check_restart() {
     let dir = tempfile::tempdir().unwrap();
     let clones = Clones::new();
     clones.register(7, Some(GUEST));
@@ -270,10 +281,14 @@ async fn proxy_job_stream_survives_agent_restart() {
 fn proxy_job_waits_for_bridge_and_rebinds() {
     // A concurrent fork in another test can keep the listening socket open
     // until exec. Give the bridge sole ownership of its descriptors.
-    let output = child_command("bridge").output().unwrap();
+    isolated("bridge");
+}
+
+fn isolated(role: &str) {
+    let output = child_command(role).output().unwrap();
     assert!(
         output.status.success(),
-        "bridge child exited with {}: {}",
+        "{role} child exited with {}: {}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
@@ -286,13 +301,10 @@ async fn check_bridge_rebind() {
     Publish::new(0o600)
         .write(&dir.join(PROOF), PROOF_VALUE.as_bytes())
         .unwrap();
-    let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let addr = service.local_addr().unwrap();
-    let public = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let SocketAddr::V4(internet_addr) = public.local_addr().unwrap() else {
-        unreachable!()
-    };
-    drop((service, public));
+    let (doors, listeners) = loopback_doors();
+    let addr = doors.services;
+    let internet_addr = doors.internet;
+    drop(listeners);
     let (tx, network) = mpsc::channel(1);
     let present = Arc::new(AtomicBool::new(false));
     let up = present.clone();
@@ -300,8 +312,7 @@ async fn check_bridge_rebind() {
     let task = tokio::spawn(async move {
         bridge(
             &dir,
-            addr,
-            internet_addr,
+            doors,
             None,
             network,
             || {
@@ -353,7 +364,7 @@ async fn check_bridge_rebind() {
     task.abort();
 }
 
-fn listener() -> (Option<AbortOnDrop>, SocketAddr) {
+fn listener() -> (Local, SocketAddr) {
     let listener = bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -361,7 +372,13 @@ fn listener() -> (Option<AbortOnDrop>, SocketAddr) {
             stream.write_all(b"old").await.unwrap();
         }
     });
-    (Some(AbortOnDrop(task)), addr)
+    (
+        Local {
+            services: Some(AbortOnDrop(task)),
+            internet: None,
+        },
+        addr,
+    )
 }
 
 #[tokio::test]
@@ -397,7 +414,7 @@ async fn proxy_job_handover_waits_for_ready() {
     )
     .await
     .unwrap();
-    assert!(serving.is_none());
+    assert!(serving.services.is_none() && serving.internet.is_none());
     assert_eq!(probes, 2);
     job.unwrap().abort();
 }
@@ -415,7 +432,7 @@ async fn proxy_job_drain_preserves_listener_and_readiness_budget() {
                 ProxyInstall::Installed
             }))
         },
-        || assert!(!serving.as_ref().unwrap().0.is_finished()),
+        || assert!(!serving.services.as_ref().unwrap().0.is_finished()),
     )
     .await
     .unwrap();
@@ -433,7 +450,7 @@ async fn proxy_job_drain_preserves_listener_and_readiness_budget() {
     )
     .await
     .unwrap();
-    assert!(serving.is_none());
+    assert!(serving.services.is_none() && serving.internet.is_none());
     assert_eq!(bootstrapped.elapsed(), Duration::from_secs(29));
 }
 
@@ -493,4 +510,173 @@ fn mac_internet_door_job_uses_bridge_owners_and_local_policy() {
     assert_eq!(config.owner_dir, dir);
     assert_eq!(config.policy_dir, dir);
     assert!(config.upstream_proxy.is_none());
+}
+
+// Keep the real CONNECT protocol, validation and drain. Only the validated
+// public address is redirected to an isolated loopback origin.
+struct Origin(SocketAddr);
+
+impl orbit_proxy::Dialer for Origin {
+    fn resolve(
+        &self,
+        _: String,
+        _: u16,
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + '_>> {
+        panic!("literal IP must not require DNS")
+    }
+
+    fn connect(
+        &self,
+        addr: SocketAddr,
+    ) -> std::pin::Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + '_>> {
+        assert_eq!(addr.to_string(), "93.184.216.34:443");
+        Box::pin(TcpStream::connect(self.0))
+    }
+}
+
+async fn tunnel(addr: SocketAddr, origin: &TcpListener) -> (TcpStream, TcpStream) {
+    let mut guest = TcpStream::connect(addr).await.unwrap();
+    guest
+        .write_all(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n")
+        .await
+        .unwrap();
+    let reply = read_through(&mut guest, "\r\n\r\n").await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    (guest, origin.accept().await.unwrap().0)
+}
+
+fn loopback_doors() -> (Doors, Listeners) {
+    let listeners = Doors {
+        services: (Ipv4Addr::LOCALHOST, 0).into(),
+        internet: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+    }
+    .bind()
+    .unwrap();
+    let SocketAddr::V4(internet) = listeners.internet.local_addr().unwrap() else {
+        unreachable!()
+    };
+    (
+        Doors {
+            services: listeners.services.local_addr().unwrap(),
+            internet,
+        },
+        listeners,
+    )
+}
+
+#[tokio::test]
+async fn mac_internet_door_covers_open_connect_during_job_replacement() {
+    tokio::time::timeout(Duration::from_secs(30), check_internet_handover())
+        .await
+        .expect("proxy handover stalled");
+}
+
+async fn check_internet_handover() {
+    let dir = tempfile::tempdir().unwrap();
+    Publish::new(0o600)
+        .write(&dir.path().join(PROOF), PROOF_VALUE.as_bytes())
+        .unwrap();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dialer = Arc::new(Origin(origin.local_addr().unwrap()));
+    let (doors, old) = loopback_doors();
+    let addr = doors.internet.into();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let draining = orbit_proxy::serve_listener(
+        old.internet,
+        internet(dir.path(), doors.internet),
+        dialer.clone(),
+        stop.cancelled(),
+    );
+    tokio::pin!(draining);
+    let (mut guest, mut upstream) = tokio::select! {
+        pair = tunnel(addr, &origin) => pair,
+        result = &mut draining => panic!("old proxy exited: {result:?}"),
+    };
+    let mut local = Local::default();
+    let fallback = || services(dir.path());
+    local.start(doors, dir.path(), &fallback, dialer);
+    assert!(local.services.is_some() && local.internet.is_some());
+    drop(old.services);
+    stop.cancel();
+    // Drive the old accept loop into drain before issuing a second CONNECT.
+    assert!(futures::poll!(&mut draining).is_pending());
+    let (mut second, mut second_upstream) = tunnel(addr, &origin).await;
+    guest.write_all(b"first").await.unwrap();
+    assert_eq!(read_through(&mut upstream, "first").await, "first");
+    drop((guest, upstream));
+    draining.await.unwrap();
+
+    let next = doors.bind().unwrap();
+    let (_events, network) = mpsc::channel(1);
+    let path = dir.path().to_owned();
+    let replacement = tokio::spawn(async move {
+        bridge(
+            &path,
+            doors,
+            Some(next),
+            network,
+            || true,
+            std::future::pending(),
+        )
+        .await
+    });
+    handover(
+        &mut local,
+        || true,
+        || async {
+            tokio::task::spawn_blocking(move || {
+                swap::services_ready(doors.services, std::process::id())
+            })
+            .await
+            .unwrap()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(local.services.is_none() && local.internet.is_none());
+    second.write_all(b"second").await.unwrap();
+    assert_eq!(read_through(&mut second_upstream, "second").await, "second");
+    let reply = response(send(addr, "GET http://hub.orbit/", "", 0).await).await;
+    assert!(reply.ends_with("forbidden"), "{reply}");
+    replacement.abort();
+}
+
+#[tokio::test]
+async fn mac_internet_door_fallback_without_a_proxy_job_tracks_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let clones = Clones::new();
+    clones.register(7, Some(GUEST));
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("proxy")).unwrap();
+    let storage = ProxyState::prepare(dir.path(), &clones).unwrap();
+    assert!(storage.checks(PROOF_VALUE).is_err());
+    assert_eq!(storage.dir().metadata().unwrap().mode() & 0o077, 0);
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    assert_eq!(
+        identity::resolve(storage.dir(), GUEST).await,
+        Identity::Instance(7)
+    );
+    assert!(!storage.dir().join(PROOF).exists());
+    let (doors, listeners) = loopback_doors();
+    drop(listeners);
+    let mut local = Local::default();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    local.start(
+        doors,
+        storage.dir(),
+        &|| anyhow::bail!("services unavailable"),
+        Arc::new(Origin(origin.local_addr().unwrap())),
+    );
+    let addr = doors.internet.into();
+    drop(tunnel(addr, &origin).await);
+    let reply = response(send(addr, "GET http://192.168.64.1/", "", 0).await).await;
+    assert!(reply.ends_with("forbidden"), "{reply}");
+    fs::write(
+        storage.dir().join("egress.json"),
+        br#"{"revision":1,"origin":null,"instances":{"7":{"allow":["listed.example"]}}}"#,
+    )
+    .unwrap();
+    // Loopback has no owner and must be denied under the updated restriction.
+    let reply = response(send(addr, "GET http://example.org/", "", 0).await).await;
+    assert!(reply.ends_with("egress.identity_unavailable"), "{reply}");
 }
