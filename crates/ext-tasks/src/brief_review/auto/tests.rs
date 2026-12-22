@@ -489,3 +489,56 @@ fn brief_review_auto_verdict_follows_the_submission_rules() {
         assert!(verdict(text, 1, &request).is_err(), "{text}");
     }
 }
+
+#[laravel::test(app = app)]
+async fn hub_task_models_retry_unsupported_only_after_reviewer_commit(_app: Application) {
+    let (fake, reviewer) = setup().await;
+    let initial = json!({"reviewer":{"provider_instance_id":"codex","model":"old"}});
+    tasks::transaction(crate::update_hub_models(&initial))
+        .await
+        .unwrap();
+    reviewer.answer(Err(BriefReviewFailure::Unsupported("no route".into())));
+    reviewer.answer(Ok(CHANGES));
+    let task = save_and_start(&fake, FIRST).await;
+    settled().await;
+    assert_eq!(reviewer.calls(), 1);
+    assert_eq!(status(task).await, "backlog");
+
+    for patch in [
+        initial,
+        json!({"implementer":{"provider_instance_id":"codex","model":"other"}}),
+    ] {
+        tasks::transaction(crate::update_hub_models(&patch))
+            .await
+            .unwrap();
+    }
+    let invalid = json!({"reviewer":null,"unknown":null});
+    assert!(
+        tasks::transaction(crate::update_hub_models(&invalid))
+            .await
+            .is_err()
+    );
+    let clear = json!({"reviewer":null});
+    let rollback: Result<(), _> = tasks::transaction(async {
+        crate::update_hub_models(&clear).await?;
+        Err(crate::validation("abort transaction"))
+    })
+    .await;
+    assert!(rollback.is_err());
+    settled().await;
+    assert_eq!(reviewer.calls(), 1);
+    assert_eq!(
+        crate::roles::hub_view().await.unwrap()["reviewer"]["model"],
+        "old"
+    );
+
+    tasks::transaction(crate::update_hub_models(&clear))
+        .await
+        .unwrap();
+    settled().await;
+    assert_eq!(reviewer.calls(), 2);
+    assert_eq!(
+        reviewer.requests.lock().unwrap()[1].model,
+        "claude-opus-5-5"
+    );
+}

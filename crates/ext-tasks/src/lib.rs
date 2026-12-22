@@ -202,6 +202,8 @@ impl Extension for Tasks {
             "/tasks/{task}/models/{role}",
             model_set_route,
         );
+        route.get("task-models:show", "/task-models", task_models_show);
+        route.patch("task-models:update", "/task-models", task_models_update);
         route.get("model-price:list", "/model-prices", pricing::list);
         route.post("model-price:create", "/model-prices", pricing::create);
     }
@@ -855,6 +857,24 @@ async fn request_changes_route(
     correction::authorize(&*host, &caller).await?;
     let task = tasks::task_id(&json!(task))?;
     correction::request(host.into(), task, correction::Input::parse(&body)?).await
+}
+
+async fn task_models_show() -> HostResult<Json<Value>> {
+    Ok(data(tasks::transaction(roles::hub_view()).await?))
+}
+
+async fn task_models_update(body: Result<Json<Value>, JsonRejection>) -> HostResult<Json<Value>> {
+    let Json(body) = body.map_err(|e| validation(e.body_text()))?;
+    Ok(data(tasks::transaction(update_hub_models(&body)).await?))
+}
+
+async fn update_hub_models(body: &Value) -> HostResult<Value> {
+    if roles::set_hub(body).await? {
+        for task in store::requested_backlog().await? {
+            brief_review::auto::trigger_after_commit(task).await?;
+        }
+    }
+    roles::hub_view().await
 }
 
 async fn model_set_route(

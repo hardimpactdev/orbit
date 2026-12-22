@@ -1,0 +1,43 @@
+sequenceDiagram
+  %% command: task-models:show
+  %% kind: tasks.defaults
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>Hub defaults
+  C->>G: task-models:show or task-models:update<br/>GET or PATCH /api/v1/task-models
+  %%> MCP tools: task-models-show and task-models-update
+  alt peer identity or Gateway access denied
+    G--xC: 403 Forbidden
+  else tasks disabled
+    G--xC: 409 extension.disabled
+  else admitted
+    alt PATCH
+      Note over G: Validate the whole object<br/>implementer and reviewer only
+      %%> Omit a role to keep it. Send null to clear it or supply provider_instance_id, model and optional effort under the Project task_models rules. Reject unknown fields and a null body.
+      alt invalid body or selection
+        G--xC: 422 validation_failed · no changes
+      else valid
+        G->>D: Save or clear changed roles and read both defaults in one transaction
+        alt transaction fails
+          D--xG: Roll back · no review scheduled
+          G--xC: 500 internal
+        else reviewer changed and committed
+          Note over G: Recheck requested Backlog starts<br/>retry unsupported automatic brief reviews
+          G-->>C: 200 OK · updated selections
+        else unchanged reviewer
+          Note over G: No review scheduled
+          G-->>C: 200 OK · current selections
+        end
+      end
+    else GET
+      G->>D: Read both role defaults
+      G-->>C: 200 OK · implementer and reviewer<br/>provider_instance_id · model · effort · source
+    end
+    %%> Each source is hub for a stored choice or default for the built-in Claude model.
+    %%> Future turns use the task override, then Project, then Hub, then built-in. Project and task views report both fallbacks as default. Frozen turns keep their selection.
+    %%> At dispatch only a default guard may expand. A requested or unknown guard refuses an unlisted model with tasks.model_not_allowed. Conn Server checks model availability.
+  end

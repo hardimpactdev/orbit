@@ -2037,3 +2037,141 @@ async fn live_nats_a_requested_allowlist_without_the_frozen_model_fails_the_turn
 async fn live_nats_an_unknown_origin_allowlist_without_the_frozen_model_fails_the_turn_visibly() {
     a_guard_without_the_frozen_model_fails_the_turn_visibly(Origin::Unknown).await;
 }
+
+const HUB_MODELS: &str = "/api/v1/task-models";
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn hub_task_models_patch_is_atomic_and_requires_tasks(app: Application) {
+    let (s, _) = ready(&app).await;
+    for method in [Method::GET, Method::PATCH] {
+        let response = s
+            .app
+            .request(method, HUB_MODELS)
+            .with_ip(std::net::Ipv4Addr::new(10, 44, 0, 250))
+            .json(json!({}))
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let (status, initial) = call(&s, Method::GET, HUB_MODELS, None).await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    for (role, effort) in [("implementer", "medium"), ("reviewer", "high")] {
+        assert_eq!(
+            initial["data"][role],
+            json!({
+                "provider_instance_id":"claudeAgent","model":"claude-opus-5-5","effort":effort,"source":"default"
+            })
+        );
+    }
+    let choice = json!({"provider_instance_id":"codex","model":"gpt-6.3-astra"});
+    let (status, saved) = call(
+        &s,
+        Method::PATCH,
+        HUB_MODELS,
+        Some(json!({"implementer":choice})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved["data"]["implementer"],
+        json!({
+            "provider_instance_id":"codex","model":"gpt-6.3-astra","effort":null,"source":"hub"
+        })
+    );
+    assert_eq!(saved["data"]["reviewer"], initial["data"]["reviewer"]);
+    for invalid in [
+        Value::Null,
+        json!([]),
+        json!(false),
+        json!("invalid"),
+        json!({"implementer":null,"other":choice}),
+        json!({"implementer":null,"reviewer":{"provider_instance_id":"codex","model":"m","extra":1}}),
+        json!({"implementer":null,"reviewer":{"provider_instance_id":"codex","model":"bad model"}}),
+        json!({"implementer":null,"reviewer":42}),
+        json!({"implementer":null,"reviewer":{}}),
+    ] {
+        let (status, reply) = call(&s, Method::PATCH, HUB_MODELS, Some(invalid)).await;
+        assert_eq!(
+            (status, code(&reply)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+            "{reply}"
+        );
+        assert_eq!(call(&s, Method::GET, HUB_MODELS, None).await.1, saved);
+    }
+    let (status, cleared) = call(
+        &s,
+        Method::PATCH,
+        HUB_MODELS,
+        Some(json!({"implementer":null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cleared, initial);
+    let (updated, error) =
+        super::tool(&s, "task-models-update", json!({"implementer": choice})).await;
+    assert!(!error, "{updated}");
+    assert_eq!(updated, saved);
+    let (shown, error) = super::tool(&s, "task-models-show", json!({})).await;
+    assert!(!error, "{shown}");
+    assert_eq!(shown, saved);
+
+    db::extensions::set("tasks", false).await.unwrap();
+    for (method, body) in [(Method::GET, None), (Method::PATCH, Some(json!({})))] {
+        let (status, reply) = call(&s, method, HUB_MODELS, body).await;
+        assert_eq!(
+            (status, code(&reply)),
+            (StatusCode::CONFLICT, "extension.disabled"),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hub_task_models_project_null_restores_inheritance() {
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let path = "/api/v1/projects/shop";
+        let hub = json!({"provider_instance_id":"codex","model":"gpt-6.3-astra","effort":"high"});
+        let (status, reply) = call(
+            &s,
+            Method::PATCH,
+            HUB_MODELS,
+            Some(json!({"implementer":hub,"reviewer":hub})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let local = json!({"provider_instance_id":"custom","model":"local","effort":null});
+        for (patch, implementer, reviewer) in [
+            (
+                json!({"implementer":local,"reviewer":local}),
+                "project",
+                "project",
+            ),
+            (json!({"implementer":null}), "default", "project"),
+            (Value::Null, "default", "default"),
+        ] {
+            let (status, reply) =
+                call(&s, Method::PATCH, path, Some(json!({"task_models":patch}))).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            let (status, reply) = call(&s, Method::GET, path, None).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            for (role, source) in [("implementer", implementer), ("reviewer", reviewer)] {
+                let mut expected = if source == "project" {
+                    local.clone()
+                } else {
+                    hub.clone()
+                };
+                expected["source"] = json!(source);
+                assert_eq!(reply["data"]["task_models"][role], expected);
+            }
+        }
+        let task = todo(&s, project, "Inherited").await;
+        started(&app, &s, project, &task).await;
+        assert_eq!(
+            conn.last()["target"]["model"],
+            sel("codex", "gpt-6.3-astra", Some("high"))
+        );
+    })
+    .await;
+}

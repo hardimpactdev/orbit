@@ -1,0 +1,83 @@
+command: task-models:show
+commands: [task-models:update]
+chart: task/task-models
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: hub-task-models-set-omit-refuse-and-clear
+    batch: fresh-fleet
+    exclusive: true
+    covers:
+      - "GET /api/v1/task-models shows each role's built-in or Hub selection"
+      - "PATCH /api/v1/task-models sets, preserves omitted roles and clears overrides"
+      - "PATCH /api/v1/task-models rejects invalid selections atomically"
+    summary: Set the implementer, change only the reviewer, refuse a malformed edit and restore both defaults.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+    stages:
+      - act:
+          - api:
+              method: GET
+              path: task-models
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.implementer.source, equals: default}
+                  - {path: data.reviewer.source, equals: default}
+          - api:
+              method: PATCH
+              path: task-models
+              body:
+                implementer: {provider_instance_id: codex, model: gpt-6.3-astra, effort: medium}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.implementer.source, equals: hub}
+                  - {path: data.reviewer.source, equals: default}
+          - api:
+              method: PATCH
+              path: task-models
+              body:
+                reviewer: {provider_instance_id: codex, model: gpt-6.3-astra}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.implementer.model, equals: gpt-6.3-astra}
+                  - {path: data.reviewer.source, equals: hub}
+          - api:
+              method: PATCH
+              path: task-models
+              body:
+                implementer: null
+                reviewer: {provider_instance_id: codex, model: "bad model"}
+              expect: {status: 422, code: validation_failed, request: none}
+        expect:
+          - api:
+              method: GET
+              path: task-models
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.implementer.provider_instance_id, equals: codex}
+                  - {path: data.implementer.effort, equals: medium}
+                  - {path: data.reviewer.model, equals: gpt-6.3-astra}
+      - act:
+          - api:
+              method: PATCH
+              path: task-models
+              body: {implementer: null, reviewer: null}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.implementer.source, equals: default}
+                  - {path: data.reviewer.source, equals: default}
+        expect: []

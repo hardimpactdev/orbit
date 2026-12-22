@@ -2419,3 +2419,56 @@ async fn sibling_attention_survives_peer_finish(_app: Application) {
         Value::Null
     );
 }
+
+#[laravel::test(app = app)]
+async fn hub_task_models_precedence_and_frozen_turns(_app: Application) {
+    use crate::roles;
+    project().await;
+    let id = running_task("Hub inheritance").await;
+    let agent = store::agent_for(id, id, Role::Implementer, AgentScope::PerTaskGroup)
+        .await
+        .unwrap();
+    let first = Uuid::new_v4();
+    let frozen = freeze(id, agent, first).await;
+    assert_eq!(
+        roles::required_models(id, 1).await.unwrap(),
+        ["claude-opus-5-5"]
+    );
+    roles::set_hub(&json!({"implementer":{"provider_instance_id":"codex","model":"hub"}}))
+        .await
+        .unwrap();
+    assert_eq!(freeze(id, agent, first).await, frozen);
+    assert_eq!(
+        roles::required_models(id, 1).await.unwrap(),
+        ["hub", "claude-opus-5-5"]
+    );
+    assert_eq!(
+        roles::effective(id, 1, Role::Implementer).await.unwrap().1,
+        roles::Source::Default
+    );
+    for model in ["hub", "project", "task"] {
+        let choice = json!({"provider_instance_id":"codex","model":model});
+        match model {
+            "project" => roles::set_project(1, &json!({"implementer":choice}))
+                .await
+                .unwrap(),
+            "task" => {
+                let mut input = choice;
+                input["expected_revision"] = json!(0);
+                set_role(id, Role::Implementer, input).await;
+            }
+            _ => {}
+        }
+        assert_eq!(
+            roles::required_models(id, 1).await.unwrap(),
+            [model, "claude-opus-5-5"]
+        );
+        assert_eq!(
+            freeze(id, agent, Uuid::new_v4()).await,
+            TaskTurnTarget::New {
+                title: "Implementer agent · Fix checkout".into(),
+                model: turn_model("codex", model, None),
+            }
+        );
+    }
+}

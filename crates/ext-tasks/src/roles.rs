@@ -3,7 +3,7 @@
 //! - `task:model-set` (`PUT /tasks/{task}/models/{role}`, MCP `task-model-set`) stores a task's override for one role.
 //! - The `task_models` Project setting stores a Project's role defaults on the existing Project settings contract.
 //! - Hub resolves a role's selection when it builds the next relay request: the task override, else the Project
-//!   default, else the built-in default. That request freezes it in `task_agent_turns`; an earlier turn is never
+//!   default, else the Hub default, else the built-in default. That request freezes it in `task_agent_turns`; an earlier turn is never
 //!   rewritten.
 //!
 //! Hub stores and forwards the selection unchanged. It neither checks nor translates provider options: the Station
@@ -57,7 +57,7 @@ impl Source {
 }
 
 impl Selection {
-    /// The built-in role default, used when neither the task nor its Project names one.
+    /// The built-in role default, used when no selection is stored.
     pub(crate) fn builtin(role: Role) -> Self {
         let effort = match role {
             Role::Implementer => "medium",
@@ -191,7 +191,30 @@ async fn project_default(project: i64, role: Role) -> HostResult<Option<Selectio
         .transpose()
 }
 
-/// A role's effective selection for a top-level task: its override, else its Project's default, else the built-in.
+async fn hub_default(role: Role) -> HostResult<Option<Selection>> {
+    sql("SELECT provider, model, effort FROM task_default_role_models WHERE role = ?1")?
+        .bind(role.as_str())
+        .select_one()
+        .await
+        .map_err(crate::database_error)?
+        .map(|row| Selection::from_row(&row, 0))
+        .transpose()
+}
+
+// Project and task views deliberately report both inherited defaults as "default".
+async fn project_selection(project: i64, role: Role) -> HostResult<(Selection, Source)> {
+    if let Some(s) = project_default(project, role).await? {
+        return Ok((s, Source::Project));
+    }
+    Ok((
+        hub_default(role)
+            .await?
+            .unwrap_or_else(|| Selection::builtin(role)),
+        Source::Default,
+    ))
+}
+
+/// Resolve the task override, then Project, Hub and built-in defaults in order.
 pub(crate) async fn effective(
     task: i64,
     project: i64,
@@ -200,10 +223,7 @@ pub(crate) async fn effective(
     if let Some(o) = task_override(task, role).await? {
         return Ok((o.selection, Source::Task));
     }
-    if let Some(s) = project_default(project, role).await? {
-        return Ok((s, Source::Project));
-    }
-    Ok((Selection::builtin(role), Source::Default))
+    project_selection(project, role).await
 }
 
 /// The models a task's roles run, without repeats, for its start policy.
@@ -370,70 +390,114 @@ fn view(task: i64, role: Role, o: &Override) -> Value {
     value
 }
 
-// ---- Project defaults (`task_models`) ----
+// ---- Hub and Project defaults ----
 
-/// The Project's effective role selections, each with its `source` (`project` or `default`).
 pub(crate) async fn project_view(project: i64) -> HostResult<Value> {
     let mut out = Map::new();
     for role in Role::ALL {
-        let (selection, source) = match project_default(project, role).await? {
-            Some(s) => (s, Source::Project),
-            None => (Selection::builtin(role), Source::Default),
-        };
+        let (selection, source) = project_selection(project, role).await?;
         let mut value = selection.view();
-        value
-            .as_object_mut()
-            .expect("selection view is an object")
-            .insert("source".into(), json!(source.as_str()));
+        value["source"] = json!(source.as_str());
         out.insert(role.as_str().into(), value);
     }
     Ok(Value::Object(out))
 }
 
-/// Applies a `project:update` value: an object changes the roles it names (`null` clears one back to the built-in
-/// default); `null` clears both.
-pub(crate) async fn set_project(project: i64, value: &Value) -> HostResult<()> {
-    let at = PROJECT_SETTING;
-    let changes: Vec<(Role, Option<Selection>)> = match value {
-        Value::Null => Role::ALL.iter().map(|r| (*r, None)).collect(),
-        Value::Object(map) => {
-            let mut errors = Errors::default();
-            let mut changes = Vec::new();
-            for (key, v) in map {
-                let Ok(role) = Role::parse(key) else {
-                    errors.add(
-                        format!("{at}.{key}"),
-                        "is not a task role: use implementer or reviewer",
-                    );
-                    continue;
-                };
-                match v {
-                    Value::Null => changes.push((role, None)),
-                    Value::Object(fields) => {
-                        let path = format!("{at}.{key}");
-                        for field in fields.keys() {
-                            if !matches!(field.as_str(), "provider_instance_id" | "model" | "effort") {
-                                errors.add(format!("{path}.{field}"), "is not a role model field");
-                            }
-                        }
-                        if let Some(s) = Selection::read(fields, &path, &mut errors) {
-                            changes.push((role, Some(s)));
-                        }
+pub(crate) async fn hub_view() -> HostResult<Value> {
+    let mut out = Map::new();
+    for role in Role::ALL {
+        let (selection, source) = match hub_default(role).await? {
+            Some(s) => (s, "hub"),
+            None => (Selection::builtin(role), "default"),
+        };
+        let mut value = selection.view();
+        value["source"] = json!(source);
+        out.insert(role.as_str().into(), value);
+    }
+    Ok(Value::Object(out))
+}
+
+fn role_changes(
+    map: &Map<String, Value>,
+    prefix: &str,
+) -> HostResult<Vec<(Role, Option<Selection>)>> {
+    let mut errors = Errors::default();
+    let mut changes = Vec::new();
+    for (key, v) in map {
+        let path = format!("{prefix}{key}");
+        let Ok(role) = Role::parse(key) else {
+            errors.add(path, "is not a task role: use implementer or reviewer");
+            continue;
+        };
+        match v {
+            Value::Null => changes.push((role, None)),
+            Value::Object(fields) => {
+                for field in fields.keys() {
+                    if !matches!(field.as_str(), "provider_instance_id" | "model" | "effort") {
+                        errors.add(format!("{path}.{field}"), "is not a role model field");
                     }
-                    _ => errors.add(
-                        format!("{at}.{key}"),
-                        "must be an object with provider_instance_id, model and an optional effort, or null",
-                    ),
+                }
+                if let Some(s) = Selection::read(fields, &path, &mut errors) {
+                    changes.push((role, Some(s)));
                 }
             }
-            if !errors.is_empty() {
-                return Err(errors.refusal());
-            }
-            changes
+            _ => errors.add(
+                path,
+                "must be an object with provider_instance_id, model and an optional effort, or null",
+            ),
         }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors.refusal());
+    }
+    Ok(changes)
+}
+
+/// Apply a validated patch in the caller's transaction and report a stored reviewer change.
+pub(crate) async fn set_hub(value: &Value) -> HostResult<bool> {
+    let map = value
+        .as_object()
+        .ok_or_else(|| crate::validation("Send an object keyed by task role."))?;
+    let mut reviewer_changed = false;
+    let now = ts(Utc::now());
+    for (role, selection) in role_changes(map, "")? {
+        if hub_default(role).await? == selection {
+            continue;
+        }
+        if let Some(s) = selection {
+            sql("INSERT INTO task_default_role_models (role, provider, model, effort, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (role) DO UPDATE SET provider = excluded.provider,
+                    model = excluded.model, effort = excluded.effort, updated_at = excluded.updated_at")?
+                .bind(role.as_str())
+                .bind(&s.provider)
+                .bind(&s.model)
+                .bind(s.effort.as_deref())
+                .bind(&now)
+                .statement()
+                .await
+                .map_err(crate::database_error)?;
+        } else {
+            sql("DELETE FROM task_default_role_models WHERE role = ?1")?
+                .bind(role.as_str())
+                .statement()
+                .await
+                .map_err(crate::database_error)?;
+        }
+        reviewer_changed |= role == Role::Reviewer;
+    }
+    Ok(reviewer_changed)
+}
+
+/// Clearing one or both Project overrides restores inheritance from the Hub.
+pub(crate) async fn set_project(project: i64, value: &Value) -> HostResult<()> {
+    let changes = match value {
+        Value::Null => Role::ALL.iter().map(|r| (*r, None)).collect(),
+        Value::Object(map) => role_changes(map, &format!("{PROJECT_SETTING}."))?,
         _ => {
             let mut errors = Errors::default();
-            errors.add(at, "must be an object keyed by role, or null");
+            errors.add(PROJECT_SETTING, "must be an object keyed by role, or null");
             return Err(errors.refusal());
         }
     };

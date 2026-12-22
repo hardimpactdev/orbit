@@ -4259,7 +4259,7 @@
                       }
                     },
                     "additionalProperties": false,
-                    "description": "Requires the Tasks extension. The Project's role defaults: omitted roles keep their value, null clears a role back to the built-in default, and null clears both. A task's own selection comes first."
+                    "description": "Requires the Tasks extension. The Project's role defaults: omitted roles keep their value, null for one role restores inheritance from the Hub, and null for task_models clears both overrides. A task's own selection comes first."
                   },
                   "task_execution": {
                     "type": [
@@ -24503,6 +24503,189 @@
         }
       }
     },
+    "/api/v1/task-models": {
+      "get": {
+        "operationId": "task-models-show",
+        "summary": "Show Hub task model defaults",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Each future turn uses the task override, then the Project default, then the Hub default, then the built-in selection. Frozen turns keep their models.",
+        "responses": {
+          "200": {
+            "description": "Both Hub role selections and their sources.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/HubTaskModels"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Tasks extension is disabled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "task-models-update",
+        "summary": "Update Hub task model defaults",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Each future turn uses the task override, then the Project default, then the Hub default, then the built-in selection. Frozen turns keep their models. Changes apply atomically. A reviewer change rechecks requested Backlog starts after commit. Conn Server checks model availability at dispatch.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "implementer": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "provider_instance_id",
+                          "model"
+                        ],
+                        "properties": {
+                          "provider_instance_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 64,
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+                            "description": "The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID."
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 255,
+                            "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+                            "description": "The model ID, stored exactly as sent. Tiered IDs are not normalized."
+                          },
+                          "effort": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "minLength": 1,
+                            "maxLength": 64,
+                            "pattern": "^[A-Za-z0-9_.-]+$",
+                            "description": "The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default."
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "reviewer": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "provider_instance_id",
+                          "model"
+                        ],
+                        "properties": {
+                          "provider_instance_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 64,
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+                            "description": "The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID."
+                          },
+                          "model": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 255,
+                            "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$",
+                            "description": "The model ID, stored exactly as sent. Tiered IDs are not normalized."
+                          },
+                          "effort": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "minLength": 1,
+                            "maxLength": 64,
+                            "pattern": "^[A-Za-z0-9_.-]+$",
+                            "description": "The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default."
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "description": "Omit a role to keep it. Send null for a role to restore its built-in default."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Both Hub role selections and their sources.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/HubTaskModels"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "The Tasks extension is disabled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/model-prices": {
       "get": {
         "operationId": "model-price-list",
@@ -39551,6 +39734,44 @@
         },
         "description": "A task's selection for one role. Hub applies it to the role's next relay request; earlier turns keep the selection they ran."
       },
+      "HubTaskModels": {
+        "type": "object",
+        "required": [
+          "implementer",
+          "reviewer"
+        ],
+        "properties": {
+          "implementer": {
+            "$ref": "#/components/schemas/HubTaskRole"
+          },
+          "reviewer": {
+            "$ref": "#/components/schemas/HubTaskRole"
+          }
+        }
+      },
+      "HubTaskRole": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/TaskRoleSelection"
+          },
+          {
+            "type": "object",
+            "required": [
+              "source"
+            ],
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": [
+                  "hub",
+                  "default"
+                ],
+                "description": "Hub selection or built-in default."
+              }
+            }
+          }
+        ]
+      },
       "TaskModels": {
         "type": "object",
         "required": [
@@ -39575,7 +39796,7 @@
                       "project",
                       "default"
                     ],
-                    "description": "`project` for the Project's default, `default` for the built-in default."
+                    "description": "`project` for the Project's default, `default` for the Hub or built-in default."
                   }
                 }
               }
@@ -39598,7 +39819,7 @@
                       "project",
                       "default"
                     ],
-                    "description": "`project` for the Project's default, `default` for the built-in default."
+                    "description": "`project` for the Project's default, `default` for the Hub or built-in default."
                   }
                 }
               }
