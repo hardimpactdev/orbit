@@ -576,6 +576,27 @@ pub(crate) async fn reconcile_with_options<G, GF>(
     target_agent_sha: Option<&str>,
     inspection: &SigningInspection,
     options: &PolarReconcileOptions<'_>,
+    gate_open: G,
+) -> db::Result<PolarReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+{
+    Box::pin(reconcile_with_options_inner(
+        gateway,
+        target_agent_sha,
+        inspection,
+        options,
+        gate_open,
+    ))
+    .await
+}
+
+async fn reconcile_with_options_inner<G, GF>(
+    gateway: &AppState,
+    target_agent_sha: Option<&str>,
+    inspection: &SigningInspection,
+    options: &PolarReconcileOptions<'_>,
     mut gate_open: G,
 ) -> db::Result<PolarReconcileOutcome>
 where
@@ -787,7 +808,7 @@ where
             let op = *op;
             let op_id = op.id;
             operations::run(gateway, op, move |state| {
-                run_polar_operation_live(state, op_id, input)
+                Box::pin(run_polar_operation_live(state, op_id, input))
             });
             Ok(PolarReconcileOutcome::Started(op_id))
         }
@@ -875,7 +896,7 @@ async fn run_polar_operation_live(
         move |commit, run_id, run_attempt, artifact_id| {
             let source = source.clone();
             let api = api.clone();
-            async move {
+            Box::pin(async move {
                 tokio::time::timeout(
                     crate::github::release::CHECK_TIMEOUT,
                     source.revalidate_commander_ios(
@@ -888,14 +909,14 @@ async fn run_polar_operation_live(
                 )
                 .await
                 .unwrap_or(Err(GitHubError::Unavailable))
-            }
+            })
         },
         move |candidate: &VerifiedCiSigningInput| {
             let source = source_for_download.clone();
             let api = api_for_download.clone();
             let db_path = db_path.clone();
             let candidate = candidate.clone();
-            async move {
+            Box::pin(async move {
                 let staging_root = macos_auto::staging_storage_root(&db_path).map_err(|err| {
                     ArtifactDownloadError::Unavailable(format!(
                         "polar staging root unavailable: {err}"
@@ -909,7 +930,7 @@ async fn run_polar_operation_live(
                 source
                     .download_signing_artifact_zip(&api, &candidate, &staging_root)
                     .await
-            }
+            })
         },
     )
     .await
@@ -1009,12 +1030,12 @@ where
                 format!("corrupt stored prepared step: {err}"),
             )
         })?,
-        None => run_prepare_phase(&mut ctx).await?,
+        None => Box::pin(run_prepare_phase(&mut ctx)).await?,
     };
 
     // Phase 2: Deliver (always revalidates GitHub eligibility, non-supersession, automation gate,
     // and nick readiness before every dispatch).
-    let delivered = run_deliver_phase(&mut ctx, &prepared).await?;
+    let delivered = Box::pin(run_deliver_phase(&mut ctx, &prepared)).await?;
 
     let result_value = serde_json::to_value(&delivered)
         .map_err(|err| JobError::coded(ERROR_BAD_RECEIPT, format!("encode Polar result: {err}")))?;

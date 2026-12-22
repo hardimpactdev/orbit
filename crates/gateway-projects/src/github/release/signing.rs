@@ -792,19 +792,22 @@ impl Settings {
         api: &str,
         watermarks: &SigningSettledWatermarks,
     ) -> Result<SigningInspection> {
-        if !self.matches_repository(APPROVED_REPOSITORY) {
-            return Err(GitHubError::Invalid("signing repository"));
-        }
-        let contents_checks_token =
-            Zeroizing::new(token(self, api, &["contents", "checks"]).await?);
-        let actions_token = Zeroizing::new(token(self, api, &["actions"]).await?);
-        let source = SigningSource {
-            settings: self,
-            api,
-            contents_checks_token: &contents_checks_token,
-            actions_token: &actions_token,
-        };
-        source.inspect(watermarks, Utc::now()).await
+        Box::pin(async move {
+            if !self.matches_repository(APPROVED_REPOSITORY) {
+                return Err(GitHubError::Invalid("signing repository"));
+            }
+            let contents_checks_token =
+                Zeroizing::new(token(self, api, &["contents", "checks"]).await?);
+            let actions_token = Zeroizing::new(token(self, api, &["actions"]).await?);
+            let source = SigningSource {
+                settings: self,
+                api,
+                contents_checks_token: &contents_checks_token,
+                actions_token: &actions_token,
+            };
+            source.inspect(watermarks, Utc::now()).await
+        })
+        .await
     }
 
     /// Inspects current protected `refs/heads/main` first-parent history for one allowlisted
@@ -819,26 +822,30 @@ impl Settings {
         repository: &str,
         watermarks: &SigningSettledWatermarks,
     ) -> Result<SigningInspection> {
-        let Some(canonical_repo) = SigningProduct::approved_repository(repository) else {
-            return Err(GitHubError::Invalid("signing repository"));
-        };
-        if canonical_repo.eq_ignore_ascii_case(APPROVED_REPOSITORY) {
-            return self.inspect_signing_inputs_since(api, watermarks).await;
-        }
-        let repo_settings = Settings::new(canonical_repo, REQUIRED_CHECKS_JOB_NAME.to_owned())?;
-        let contents_checks_token = Zeroizing::new(
-            token_for_repository(&repo_settings.repository, api, &["contents", "checks"]).await?,
-        );
-        let actions_token = Zeroizing::new(
-            token_for_repository(&repo_settings.repository, api, &["actions"]).await?,
-        );
-        let source = SigningSource {
-            settings: &repo_settings,
-            api,
-            contents_checks_token: &contents_checks_token,
-            actions_token: &actions_token,
-        };
-        source.inspect(watermarks, Utc::now()).await
+        Box::pin(async move {
+            let Some(canonical_repo) = SigningProduct::approved_repository(repository) else {
+                return Err(GitHubError::Invalid("signing repository"));
+            };
+            if canonical_repo.eq_ignore_ascii_case(APPROVED_REPOSITORY) {
+                return self.inspect_signing_inputs_since(api, watermarks).await;
+            }
+            let repo_settings = Settings::new(canonical_repo, REQUIRED_CHECKS_JOB_NAME.to_owned())?;
+            let contents_checks_token = Zeroizing::new(
+                token_for_repository(&repo_settings.repository, api, &["contents", "checks"])
+                    .await?,
+            );
+            let actions_token = Zeroizing::new(
+                token_for_repository(&repo_settings.repository, api, &["actions"]).await?,
+            );
+            let source = SigningSource {
+                settings: &repo_settings,
+                api,
+                contents_checks_token: &contents_checks_token,
+                actions_token: &actions_token,
+            };
+            source.inspect(watermarks, Utc::now()).await
+        })
+        .await
     }
 
     /// Revalidates that `(source_commit, ci_run_id, ci_run_attempt, ci_artifact_id)` is still the
@@ -852,14 +859,17 @@ impl Settings {
         ci_run_attempt: u32,
         ci_artifact_id: u64,
     ) -> Result<PolarRevalidation> {
-        let inspection = self.inspect_signing_inputs(api).await?;
-        Ok(evaluate_commander_ios_revalidation(
-            inspection,
-            source_commit,
-            ci_run_id,
-            ci_run_attempt,
-            ci_artifact_id,
-        ))
+        Box::pin(async move {
+            let inspection = self.inspect_signing_inputs(api).await?;
+            Ok(evaluate_commander_ios_revalidation(
+                inspection,
+                source_commit,
+                ci_run_id,
+                ci_run_attempt,
+                ci_artifact_id,
+            ))
+        })
+        .await
     }
 
     /// Downloads one verified GitHub Actions artifact ZIP into a private temporary file in
@@ -872,60 +882,63 @@ impl Settings {
         candidate: &VerifiedCiSigningInput,
         directory: &Path,
     ) -> std::result::Result<DownloadedArtifactZip, ArtifactDownloadError> {
-        let product_repo = candidate.product.repository();
-        let is_orbit_product = product_repo.eq_ignore_ascii_case(APPROVED_REPOSITORY);
-        if (is_orbit_product && !self.matches_repository(APPROVED_REPOSITORY))
-            || !candidate.repository.eq_ignore_ascii_case(product_repo)
-        {
-            return Err(ArtifactDownloadError::Integrity {
-                code: "macos_signing.policy_violation",
-                message: "refusing signing artifact download for unapproved repository".into(),
-            });
-        }
-        let expected_name = candidate
-            .product
-            .contract()
-            .verified_artifact_name(candidate.run_id, candidate.run_attempt);
-        if candidate.artifact_name != expected_name {
-            return Err(ArtifactDownloadError::Integrity {
-                code: "macos_signing.ci_artifact_provenance_mismatch",
-                message: format!(
-                    "signing artifact name {:?} does not match expected verified artifact {expected_name:?}",
-                    candidate.artifact_name
-                ),
-            });
-        }
-        if candidate.artifact_id <= 0
-            || candidate.artifact_size_bytes == 0
-            || candidate.artifact_size_bytes > candidate.product.contract().max_outer_zip_bytes
-        {
-            return Err(ArtifactDownloadError::Integrity {
-                code: "macos_signing.archive_invalid",
-                message: "signing artifact ID or declared byte size is out of bounds".into(),
-            });
-        }
+        Box::pin(async move {
+            let product_repo = candidate.product.repository();
+            let is_orbit_product = product_repo.eq_ignore_ascii_case(APPROVED_REPOSITORY);
+            if (is_orbit_product && !self.matches_repository(APPROVED_REPOSITORY))
+                || !candidate.repository.eq_ignore_ascii_case(product_repo)
+            {
+                return Err(ArtifactDownloadError::Integrity {
+                    code: "macos_signing.policy_violation",
+                    message: "refusing signing artifact download for unapproved repository".into(),
+                });
+            }
+            let expected_name = candidate
+                .product
+                .contract()
+                .verified_artifact_name(candidate.run_id, candidate.run_attempt);
+            if candidate.artifact_name != expected_name {
+                return Err(ArtifactDownloadError::Integrity {
+                    code: "macos_signing.ci_artifact_provenance_mismatch",
+                    message: format!(
+                        "signing artifact name {:?} does not match expected verified artifact {expected_name:?}",
+                        candidate.artifact_name
+                    ),
+                });
+            }
+            if candidate.artifact_id <= 0
+                || candidate.artifact_size_bytes == 0
+                || candidate.artifact_size_bytes > candidate.product.contract().max_outer_zip_bytes
+            {
+                return Err(ArtifactDownloadError::Integrity {
+                    code: "macos_signing.archive_invalid",
+                    message: "signing artifact ID or declared byte size is out of bounds".into(),
+                });
+            }
 
-        let target_repo =
-            Repository::parse(product_repo).map_err(|_| ArtifactDownloadError::Integrity {
-                code: "macos_signing.policy_violation",
-                message: "signing product repository is invalid".into(),
-            })?;
-        let actions_token = Zeroizing::new(
-            token_for_repository(&target_repo, api, &["actions"])
-                .await
-                .map_err(|err| {
-                    ArtifactDownloadError::Unavailable(format!(
-                        "mint actions:read token for artifact download: {err}"
-                    ))
-                })?,
-        );
-        download_artifact_zip_with_token(
-            api,
-            &target_repo.path(),
-            actions_token.as_str(),
-            candidate,
-            directory,
-        )
+            let target_repo =
+                Repository::parse(product_repo).map_err(|_| ArtifactDownloadError::Integrity {
+                    code: "macos_signing.policy_violation",
+                    message: "signing product repository is invalid".into(),
+                })?;
+            let actions_token = Zeroizing::new(
+                token_for_repository(&target_repo, api, &["actions"])
+                    .await
+                    .map_err(|err| {
+                        ArtifactDownloadError::Unavailable(format!(
+                            "mint actions:read token for artifact download: {err}"
+                        ))
+                    })?,
+            );
+            download_artifact_zip_with_token(
+                api,
+                &target_repo.path(),
+                actions_token.as_str(),
+                candidate,
+                directory,
+            )
+            .await
+        })
         .await
     }
 }
@@ -5815,5 +5828,41 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn signing_inspection_futures_stay_compact_on_stack() {
+        let settings =
+            Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.to_owned()).unwrap();
+        let watermarks = SigningSettledWatermarks::default();
+
+        let inspect_since =
+            settings.inspect_signing_inputs_since("https://api.example", &watermarks);
+        let inspect_repo = settings.inspect_signing_inputs_for_repo(
+            "https://api.example",
+            ANNOTATOR_REPOSITORY,
+            &watermarks,
+        );
+        let revalidate =
+            settings.revalidate_commander_ios("https://api.example", COMMIT_A, 1, 1, 1);
+
+        // Keep top-level signing inspection futures compact so multi-step async callers and
+        // 2 MiB Linux test threads never accumulate multi-kilobyte `SigningSource::inspect`
+        // state machines on the stack.
+        assert!(
+            std::mem::size_of_val(&inspect_since) < 1024,
+            "inspect_signing_inputs_since future too large: {} bytes",
+            std::mem::size_of_val(&inspect_since)
+        );
+        assert!(
+            std::mem::size_of_val(&inspect_repo) < 1024,
+            "inspect_signing_inputs_for_repo future too large: {} bytes",
+            std::mem::size_of_val(&inspect_repo)
+        );
+        assert!(
+            std::mem::size_of_val(&revalidate) < 1024,
+            "revalidate_commander_ios future too large: {} bytes",
+            std::mem::size_of_val(&revalidate)
+        );
     }
 }

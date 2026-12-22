@@ -3619,7 +3619,7 @@ where
     D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
     F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
-    reconcile_products_with_policy(
+    Box::pin(reconcile_products_with_policy(
         gateway,
         database_path,
         target_agent_sha,
@@ -3629,7 +3629,7 @@ where
         RecoveryPolicy::default(),
         gate_open,
         download_zip,
-    )
+    ))
     .await
 }
 
@@ -3654,7 +3654,7 @@ where
     D: FnMut(&VerifiedCiSigningInput, &Path) -> F + Send,
     F: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
-    reconcile_products_with_policy(
+    Box::pin(reconcile_products_with_policy(
         gateway,
         database_path,
         target_agent_sha,
@@ -3664,7 +3664,7 @@ where
         recovery,
         gate_open,
         download_zip,
-    )
+    ))
     .await
 }
 
