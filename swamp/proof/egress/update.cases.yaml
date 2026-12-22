@@ -1,0 +1,51 @@
+command: egress:update
+commands: [egress:show]
+chart: egress/update
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: hub-allow-list
+    batch: fresh-fleet
+    covers: [validation, update, show, clear]
+    summary: The Hub retains first occurrences and a refused update leaves the list unchanged.
+    act:
+      - api:
+          method: GET
+          path: egress
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.egress_allow_domains, equals: []}
+      - api:
+          method: PATCH
+          path: egress
+          body: {egress_allow_domains: [api.github.com, "*.githubusercontent.com", api.github.com]}
+          expect: {status: 200, request: none}
+      - api:
+          method: PATCH
+          path: egress
+          body: {egress_allow_domains: ["127.0.0.1"]}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: egress
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.egress_allow_domains, equals: [api.github.com, "*.githubusercontent.com"]}
+      - api:
+          method: PATCH
+          path: egress
+          body: {egress_allow_domains: []}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.egress_allow_domains, equals: []}
+    expect:
+      - unchanged: {since: act, what: [operations]}

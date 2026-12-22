@@ -10,6 +10,7 @@ mod destination;
 mod destination_tests;
 pub mod detect;
 mod dev_deploy_steps;
+mod egress;
 pub mod processes;
 pub mod rules;
 mod schedules;
@@ -61,6 +62,8 @@ pub fn routes(route: &mut super::Api<'_>) {
     );
     // Outside `/projects/{project}` too: `/projects/sync` would be a Project slug.
     route.get("project:sync", "/project-sync", sync::sync);
+    route.get("egress:show", "/egress", egress::show);
+    route.patch("egress:update", "/egress", egress::update);
     route.get("project:list", "/projects", list);
     route.post("project:create", "/projects", create);
     route.get("project:show", "/projects/{project}", show);
@@ -567,6 +570,8 @@ struct UpdateBody {
     #[serde(default, deserialize_with = "present")]
     expected_icon_revision: Option<Value>,
     #[serde(default, deserialize_with = "present")]
+    egress_allow_domains: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
     external_domains: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     app_bundle_ids: Option<Value>,
@@ -605,6 +610,7 @@ impl UpdateBody {
             && self.bun_version.is_none()
             && self.icon.is_none()
             && self.expected_icon_revision.is_none()
+            && self.egress_allow_domains.is_none()
             && self.external_domains.is_none()
             && self.app_bundle_ids.is_none()
     }
@@ -829,6 +835,7 @@ fn check_conversion_members(e: &mut Errors, b: &UpdateBody) {
         ("bun_version", &b.bun_version),
         ("icon", &b.icon),
         ("expected_icon_revision", &b.expected_icon_revision),
+        ("egress_allow_domains", &b.egress_allow_domains),
         ("external_domains", &b.external_domains),
         ("app_bundle_ids", &b.app_bundle_ids),
     ] {
@@ -972,6 +979,11 @@ async fn update_core_fields(p: &Project, body: &UpdateBody) -> ApiResult<Project
         icon,
         targets,
     } = validate_update(p, body)?;
+    let egress = body
+        .egress_allow_domains
+        .as_ref()
+        .map(rules::egress_allow_domains)
+        .transpose()?;
     if let Some(icon) = &icon {
         write_icon(p, icon).await?;
     }
@@ -1009,6 +1021,9 @@ async fn update_core_fields(p: &Project, body: &UpdateBody) -> ApiResult<Project
     }
     check_instances(p, &f, body).await?;
     targets.write(p.id).await?;
+    if let Some(domains) = egress {
+        db::egress::replace(db::egress::Scope::Project(p.id), &domains).await?;
+    }
     Ok(pdb::update_project(p.id, &f, Utc::now()).await?)
 }
 

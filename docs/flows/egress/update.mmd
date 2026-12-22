@@ -1,0 +1,25 @@
+sequenceDiagram
+  %% command: egress:update
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=amber
+  participant C as API caller
+  participant G as Gateway
+  participant D as Database
+  C->>G: PATCH /api/v1/egress
+  Note over G: Authenticate and require Project update authority
+  alt admitted
+    Note over G: Require egress_allow_domains, up to 256 lowercase hosts of at most 253 characters<br/>Allow a leading *. and keep first occurrences in order
+    alt invalid body
+      G--xC: 422 validation.failed
+    else valid
+      G->>D: Replace the Hub list in a transaction
+      D-->>G: Committed list
+      Note over G: Notify the change hook only on change and record the write in Activity
+      G-->>C: 200 data.egress_allow_domains
+    end
+  else refused or storage error
+    G--xC: 403 peer.identity_unknown, peer.origin_forbidden or node_access.required · 500 internal
+  end
+  Note over G: Each Instance uses the union of Hub and Project lists even with AI Router disabled<br/>An empty union allows all public IPv4

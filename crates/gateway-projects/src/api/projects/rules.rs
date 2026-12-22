@@ -317,6 +317,35 @@ pub fn check_targets(
     ok.then_some(values)
 }
 
+/// Validate before deduplication so repeated entries still count towards the input limit.
+pub(super) fn egress_allow_domains(
+    value: &serde_json::Value,
+) -> crate::api::ApiResult<Vec<String>> {
+    use crate::api::ApiError;
+    const FIELD: &str = "egress_allow_domains";
+    let items = value
+        .as_array()
+        .filter(|items| items.len() <= 256)
+        .ok_or_else(|| ApiError::validation(FIELD, "must be an array of at most 256 hostnames"))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut domains = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let Some(entry) = item.as_str().filter(|entry| {
+            let host = entry.strip_prefix("*.").unwrap_or(entry);
+            entry.len() <= 253 && canonical_external_domain(host).is_ok_and(|name| name == host)
+        }) else {
+            return Err(ApiError::validation(
+                &format!("{FIELD}.{i}"),
+                "must be a lowercase hostname optionally prefixed with *. and at most 253 characters in total",
+            ));
+        };
+        if seen.insert(entry) {
+            domains.push(entry.to_owned());
+        }
+    }
+    Ok(domains)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,6 +12,7 @@ use crate::{bootstrap::testing::FakeBootstrap, db};
 
 // The real router's catalogue for the Gateway inventory (`contracts/gateway_inventory.py`): registered
 // here, inside this test-only module, so it changes no release input of the Gateway.
+mod egress;
 mod route_inventory_tests;
 
 /// The receipt files the fake nodes hold, by Instance and handoff ID. [`settle_run`] writes them; a fake agent answers

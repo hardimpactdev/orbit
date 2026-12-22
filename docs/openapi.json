@@ -3704,6 +3704,110 @@
         }
       }
     },
+    "/api/v1/egress": {
+      "get": {
+        "operationId": "egress-show",
+        "summary": "Show the Hub egress allow list",
+        "tags": [
+          "Egress"
+        ],
+        "description": "An Instance uses the union of the Hub and Project allow lists. An empty union allows all public IPv4. This works even when AI Router is disabled.",
+        "responses": {
+          "200": {
+            "description": "The Hub list alone.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "egress_allow_domains"
+                      ],
+                      "properties": {
+                        "egress_allow_domains": {
+                          "$ref": "#/components/schemas/EgressAllowDomains"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "egress-update",
+        "summary": "Replace the Hub egress allow list",
+        "tags": [
+          "Egress"
+        ],
+        "description": "An Instance uses the union of the Hub and Project allow lists. An empty union allows all public IPv4. This works even when AI Router is disabled.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "egress_allow_domains"
+                ],
+                "properties": {
+                  "egress_allow_domains": {
+                    "$ref": "#/components/schemas/EgressAllowDomains"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The Hub list alone.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "egress_allow_domains"
+                      ],
+                      "properties": {
+                        "egress_allow_domains": {
+                          "$ref": "#/components/schemas/EgressAllowDomains"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/projects": {
       "get": {
         "operationId": "project-list",
@@ -3992,7 +4096,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Updates one or more fields on a Project. Accepts Project settings owned by enabled extensions. Setting or clearing `icon` names the `expected_icon_revision` it replaces.",
+        "description": "Updates one or more fields on a Project. Accepts Project settings owned by enabled extensions. Setting or clearing `icon` names the `expected_icon_revision` it replaces. Send `egress_allow_domains` to replace the Project list. An Instance uses the union of the Hub and Project allow lists. An empty union allows all public IPv4. This works even when AI Router is disabled.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -4218,6 +4322,9 @@
                     "type": "integer",
                     "minimum": 0,
                     "description": "Required with `icon`, and refused without it: the `icon_revision` the client last read. A stale revision is `409 project.icon_revision_conflict`, even when the icon sent matches the stored one; the error's `details.icon_revision` is the current revision. The icon and the update's other fields change together or not at all."
+                  },
+                  "egress_allow_domains": {
+                    "$ref": "#/components/schemas/EgressAllowDomains"
                   },
                   "external_domains": {
                     "type": "array",
@@ -32089,6 +32196,20 @@
         ],
         "description": "How Orbit authenticates to private GitHub repositories."
       },
+      "EgressAllowDomains": {
+        "type": "array",
+        "maxItems": 256,
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253
+        },
+        "description": "Lowercase ASCII hostnames of at least two DNS labels, exact or with a leading *. wildcard. No IP addresses, ports, schemes or paths. The first occurrence of each entry is kept in order. Starts empty. Send [] to clear.",
+        "example": [
+          "api.github.com",
+          "*.githubusercontent.com"
+        ]
+      },
       "Project": {
         "type": "object",
         "required": [
@@ -32106,6 +32227,7 @@
           "mail",
           "icon",
           "icon_revision",
+          "egress_allow_domains",
           "external_domains",
           "app_bundle_ids",
           "created_at",
@@ -32243,6 +32365,9 @@
             "type": "integer",
             "minimum": 0,
             "description": "How many icon changes the Project has accepted, clears included; 0 for a Project that never had one. Send it as `expected_icon_revision` with an icon change."
+          },
+          "egress_allow_domains": {
+            "$ref": "#/components/schemas/EgressAllowDomains"
           },
           "external_domains": {
             "type": "array",

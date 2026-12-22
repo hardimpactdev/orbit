@@ -27,6 +27,7 @@ sequenceDiagram
     D-->>G: Project row
     G-->>C: 200 Project<br/>data
     %%> Result:
+    %%> - Project records include their own ordered `egress_allow_domains` list, initially empty
     %%> - the Project record in `data`
     %%> - with the Tasks extension enabled, `data` also carries its Project settings: `task_orchestration`, `task_check` and `task_runner`
   else refused
