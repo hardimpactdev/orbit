@@ -46,7 +46,7 @@ const RUN_PAGES: usize = PAGES;
 /// Pages of an attempt's jobs read before the read reports itself incomplete.
 const JOB_PAGES: usize = PAGES;
 
-/// The most of a job log read before the read stops: the tail of what was read is kept.
+/// The most of a job log searched for the last Actions error.
 const LOG_DOWNLOAD_LIMIT: usize = 8 * 1024 * 1024;
 
 /// The longest log tail [`ActionsClient::job_log_tail`] returns.
@@ -358,9 +358,10 @@ impl ActionsClient {
         Ok(jobs)
     }
 
-    /// The redacted end of one job's log (`GET /repositories/{id}/actions/jobs/{job_id}/logs`): at most `max_bytes`,
-    /// itself at most [`MAX_LOG_TAIL`], starting on a whole line when the log is longer. GitHub answers with a redirect
-    /// to its log storage, which drops the token on the way; the download stops after 8 MiB.
+    /// A redacted excerpt of one job's log ending at the last `##[error]` line or, without one, the end of the download.
+    /// The excerpt is at most `max_bytes`, itself at most [`MAX_LOG_TAIL`]. GitHub redirects
+    /// `GET /repositories/{id}/actions/jobs/{job_id}/logs` to its log storage, dropping the token on the way.
+    /// The download stops after 8 MiB.
     ///
     /// # Errors
     ///
@@ -409,22 +410,16 @@ impl ActionsClient {
             }
             return Err(refusal);
         }
-        let max = max_bytes.clamp(1, MAX_LOG_TAIL);
+        let mut tail = JobLogTail::new(max_bytes);
         let mut chunks = answer.chunks();
-        let (mut kept, mut read) = (Vec::with_capacity(2 * max), 0_usize);
         while let Some(chunk) = chunks.next().await {
             let chunk = chunk.map_err(|_| ReadError::Unavailable)?;
-            let take = chunk.len().min(LOG_DOWNLOAD_LIMIT - read);
-            kept.extend_from_slice(&chunk[..take]);
-            read += take;
-            if kept.len() > 2 * max {
-                kept.drain(..kept.len() - max);
-            }
-            if read == LOG_DOWNLOAD_LIMIT {
+            tail.push(&chunk);
+            if tail.read == LOG_DOWNLOAD_LIMIT {
                 break;
             }
         }
-        Ok(log_tail(&kept, max, read))
+        Ok(tail.finish())
     }
 
     async fn runs(&self, filter: Vec<(&'static str, String)>) -> Result<Vec<Run>> {
@@ -518,6 +513,183 @@ impl ActionsClient {
     }
 }
 
+/// Keep a rolling tail and one snapshot so post-job cleanup cannot displace the failure.
+struct JobLogTail {
+    max: usize,
+    read: usize,
+    kept: Vec<u8>,
+    last_error: Option<ErrorExcerpt>,
+}
+
+impl JobLogTail {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max: max_bytes.min(MAX_LOG_TAIL),
+            read: 0,
+            kept: Vec::new(),
+            last_error: None,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        const ERROR: &[u8] = b"##[error]";
+        let take = chunk.len().min(LOG_DOWNLOAD_LIMIT - self.read);
+        self.read += take;
+        let window = (2 * self.max + 1).max(ERROR.len());
+        for block in chunk[..take].chunks(window) {
+            let previous = self.kept.len();
+            self.kept.extend_from_slice(block);
+            // Include just enough of the previous block to find a marker split across reads.
+            let from = previous.saturating_sub(ERROR.len() - 1);
+            let marker = self.kept[from..]
+                .windows(ERROR.len())
+                .rposition(|bytes| bytes == ERROR);
+            if let Some(offset) = marker {
+                let end = from + offset + ERROR.len();
+                let start = whole_line_start(&self.kept[..end], 2 * self.max);
+                let error = self.last_error.get_or_insert_default();
+                error.reset(&self.kept[start..end]);
+                error.extend(&block[end - previous..], self.max);
+            } else if let Some(error) = &mut self.last_error {
+                error.extend(block, self.max);
+            }
+            if self.kept.len() > 2 * window {
+                self.kept.drain(..self.kept.len() - window);
+            }
+        }
+    }
+
+    fn finish(self) -> String {
+        let Some(error) = self.last_error else {
+            return log_tail(&self.kept, self.max, self.read);
+        };
+        let text = redact_error(&error.bytes);
+        text[whole_line_start(text.as_bytes(), self.max)..].to_owned()
+    }
+}
+
+/// Context through the marker followed by the rest of its line. An empty
+/// excerpt means the line could not fit, so cleanup must still be excluded.
+#[derive(Default)]
+struct ErrorExcerpt {
+    bytes: Vec<u8>,
+    alphanumeric_run: usize,
+}
+
+impl ErrorExcerpt {
+    fn reset(&mut self, context: &[u8]) {
+        self.bytes.clear();
+        self.bytes.extend_from_slice(context);
+        self.alphanumeric_run = 0;
+    }
+
+    fn extend(&mut self, block: &[u8], max: usize) {
+        if self.bytes.is_empty() || self.bytes.ends_with(b"\n") {
+            return;
+        }
+        // Only shorten uninterrupted ASCII words. Preserve every punctuation
+        // boundary, including JWT dots, URL userinfo and adjacent assignments.
+        // Leave the word too long to fit unredacted or become a 64-digit digest.
+        let keep = (max + 1).max(65);
+        for &byte in block {
+            if byte.is_ascii_alphanumeric() {
+                if self.alphanumeric_run == keep {
+                    continue;
+                }
+                self.alphanumeric_run += 1;
+            } else {
+                self.alphanumeric_run = 0;
+            }
+            // Two windows of context, one of diagnostics and two for a long value.
+            if self.bytes.len() >= 5 * keep && !self.compact_assignment(keep) {
+                // An ambiguous cut could unmask a credential. Omit the line.
+                self.bytes.clear();
+                break;
+            }
+            self.bytes.push(byte);
+            if byte == b'\n' {
+                break;
+            }
+        }
+    }
+
+    /// A long assigned value can itself contain punctuation or quoted spaces.
+    /// Only fold its interior if the shared redactor masks the entire value.
+    fn compact_assignment(&mut self, keep: usize) -> bool {
+        let Some(equal) = self.bytes[..self.bytes.len() - 2 * keep]
+            .iter()
+            .rposition(|&b| b == b'=')
+        else {
+            return false;
+        };
+        let value = &self.bytes[equal + 1..];
+        let length = match value[0] {
+            quote @ (b'\'' | b'"') => value[1..]
+                .iter()
+                .position(|&b| b == quote)
+                .map(|index| index + 1),
+            _ => value
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || b"&#".contains(b)),
+        };
+        let length = length.unwrap_or(value.len());
+        if length < 2 * keep {
+            return false;
+        }
+        // Check the assignment itself. A bare credential in an unrelated
+        // field can also end in a redaction marker and needs its own syntax.
+        let mut probe = String::from_utf8_lossy(&self.bytes[..=equal]).into_owned();
+        probe.push('x');
+        let masked = orbit_redact::redact_credentials(&probe);
+        let end = equal + 1 + length;
+        if !masked.ends_with("=[REDACTED]") || masked != redact_error(&self.bytes[..end]) {
+            return false;
+        }
+        self.bytes.drain(equal + 1 + keep / 2..end - keep);
+        true
+    }
+}
+
+/// A quoted credential may close on a later line or beyond the download limit.
+/// Supply both possible closing quotes across the cut so the redactor masks the
+/// whole value without needing to keep any of the post-job output.
+fn redact_error(bytes: &[u8]) -> String {
+    let mut raw = String::from_utf8_lossy(bytes).into_owned();
+    let newline = if raw.ends_with("\r\n") {
+        "\r\n"
+    } else if raw.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    raw.truncate(raw.len() - newline.len());
+    raw.push_str("\n\"\n'");
+    let mut text = orbit_redact::redact_credentials(&raw);
+    for suffix in ["\n'", "\n\""] {
+        if text.ends_with(suffix) {
+            text.truncate(text.len() - suffix.len());
+        }
+    }
+    text.push_str(newline);
+    text
+}
+
+/// Include a line that fits exactly. If even the error line is too long, omit it instead of exposing a fragment.
+fn whole_line_start(bytes: &[u8], max: usize) -> usize {
+    if bytes.len() <= max {
+        return 0;
+    }
+    let before = bytes.len() - max - 1;
+    bytes[before..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(bytes.len(), |offset| before + offset + 1)
+}
+
+fn redact_log(bytes: &[u8]) -> String {
+    orbit_redact::redact_credentials(&String::from_utf8_lossy(bytes))
+}
+
 /// The notice that opens a tail of a log the read stopped at [`LOG_DOWNLOAD_LIMIT`].
 const LOG_LIMIT_NOTICE: &str = "[The log passed 8 MiB: this is the end of its first 8 MiB.]\n";
 
@@ -532,7 +704,7 @@ fn log_tail(kept: &[u8], max: usize, read: usize) -> String {
         tail = &tail[newline + 1..];
     }
     // Redaction and lossy decoding can lengthen the text, so the bound applies to what is returned.
-    let text = orbit_redact::redact_credentials(&String::from_utf8_lossy(tail));
+    let text = redact_log(tail);
     let notice = if read >= LOG_DOWNLOAD_LIMIT && LOG_LIMIT_NOTICE.len() <= max {
         LOG_LIMIT_NOTICE
     } else {
@@ -556,7 +728,7 @@ fn text_end(text: &str, max: usize) -> &str {
     }
 }
 
-/// The redacted end of job `job_id`'s log on `repository`, whose GitHub repository ID is `repository_id`, read with an
+/// The redacted excerpt of job `job_id`'s log on `repository`, whose GitHub repository ID is `repository_id`, read with an
 /// `actions: read` token of the App's installation on it. The ID must name that repository.
 ///
 /// # Errors
