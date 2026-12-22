@@ -134,11 +134,21 @@ impl Start {
         &mut self,
         host: &dyn Host,
         task: i64,
-        instance: i64,
+        binding: &store::TaskInstance,
     ) -> HostResult<()> {
         if self.allowed_models.is_some() {
             return Ok(());
         }
+        let Some(instance) = binding.instance_id else {
+            // Merge before validation and before any queue can store the new quota.
+            // An ended request's policy belongs only to its automatic retry.
+            if binding.requested
+                && let Some(policy) = &binding.start_policy
+            {
+                self.allowed_models = Self::stored(policy)?.allowed_models;
+            }
+            return Ok(());
+        };
         self.allowed_models = match origin(task).await? {
             Origin::Default => None,
             Origin::Requested(mut models) => {
@@ -563,12 +573,13 @@ pub(crate) async fn start(
     {
         return Err(evidence_not_applicable());
     }
-    let instance = store::task_instance(id).await?.and_then(|i| i.instance_id);
+    let binding = store::task_instance(id).await?;
+    let instance = binding.as_ref().and_then(|i| i.instance_id);
     check_start(&task, instance).await?;
     // A requested policy must allow the role models the task runs now, before any Operation starts.
     if start.requested() {
-        if let Some(instance) = instance {
-            start.keep_fixed_guard(&*host, id, instance).await?;
+        if let Some(binding) = &binding {
+            start.keep_fixed_guard(&*host, id, binding).await?;
         }
         start.policy(&crate::roles::required_models(&*host, id, task.project_id).await?)?;
     }

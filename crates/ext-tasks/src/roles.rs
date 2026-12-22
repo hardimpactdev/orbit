@@ -256,11 +256,11 @@ pub(crate) async fn required_models(
     task: i64,
     project: i64,
 ) -> HostResult<Vec<String>> {
-    let pending = crate::workflow::pending_request(task).await?;
+    let active = crate::workflow::active_request(task).await?;
     let mut models = Vec::with_capacity(2);
     for role in Role::ALL {
-        let model = if let Some((pending_role, agent, request)) = pending
-            && role == pending_role
+        let model = if let Some((active_role, agent, request)) = active
+            && role == active_role
             && let Some((selection, TurnState::Pending | TurnState::Accepted)) =
                 turn(agent, request).await?
         {

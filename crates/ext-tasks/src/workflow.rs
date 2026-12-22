@@ -1898,13 +1898,10 @@ fn dispatch_inner<'a>(
                         .unwrap_or(generic);
                     tasks::transaction(async {
                         tracing::warn!(task, code = error.code, "Could not start task agent turn");
-                        // Only a positive refusal of the selection may be corrected by a new choice; any other
-                        // failure leaves the request pending, frozen for its replay, which an automatic retry sends
-                        // for a saved prompt outside a conflict round.
-                        // A guard denial on replay says nothing about whether Conn
-                        // admitted the original send before its acknowledgement was lost.
-                        if refused.is_some() && !(replay && error.code == "tasks.model_not_allowed")
-                        {
+                        // Only a refusal on the first attempt proves the request was never
+                        // admitted. A replay can fail at the guard or Configure before Conn
+                        // checks the original request ID, leaving the first send unresolved.
+                        if refused.is_some() && !replay {
                             crate::roles::settle(
                                 agent_id,
                                 request_id,
@@ -3242,13 +3239,23 @@ pub(crate) async fn record_publish(task: i64, operation: Option<Uuid>) -> HostRe
 /// The `publish_failed` message of a conflict round: only `task:resolve-conflicts` retries its publication.
 pub(crate) const PUBLISH_CONFLICT_RETRY: &str = "The conflict round's approved commit was not published. Use task:resolve-conflicts to retry the publication.";
 
-/// A policy supplied on resume must cover the request being replayed.
-pub(crate) async fn pending_request(task: i64) -> HostResult<Option<(Role, i64, Uuid)>> {
+/// A policy supplied on resume must cover a replay or a turn still making model calls.
+pub(crate) async fn active_request(task: i64) -> HostResult<Option<(Role, i64, Uuid)>> {
     let Some(Step::Agent(active)) = store::workflow(task).await?.map(|w| w.step) else {
         return Ok(None);
     };
-    let Turn::Pending { request_id, .. } = active.turn else {
-        return Ok(None);
+    let request_id = match active.turn {
+        Turn::Pending { request_id, .. } => request_id,
+        Turn::Accepted {
+            terminal: false, ..
+        } => {
+            // Acceptance records the client request ID as the newest receipt handoff.
+            let Some(id) = active.handoffs.last() else {
+                return Ok(None);
+            };
+            Uuid::try_parse(id).map_err(|_| store::invalid_record("invalid task turn handoff"))?
+        }
+        Turn::Accepted { terminal: true, .. } => return Ok(None),
     };
     Ok(Some((
         store::agent(active.id).await?.role(),

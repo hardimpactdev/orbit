@@ -2295,19 +2295,49 @@ async fn task_family_live_nats_guard_matches_implementer_reviewer_and_promotion(
         let launch = sel("codex", initial[0], Some("high"));
         assert_eq!(conn.last()["target"]["model"], launch);
         put_guard(&kv, instance, &guard_entry(&initial, Some(6), 2)).await;
+
+        // The accepted implementer is still calling 6.3. Changing the quota
+        // after promotion must keep that release and the consumed requests.
+        publish("gpt-6.10-astra").await;
+        let (status, reply) = begin(&app, &s, &task, Some(json!({"max_requests":9}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(conn.received().len(), 1);
+        assert_eq!(read_guard(&kv, instance).await.0, guard_entry(&initial, Some(9), 2));
         assert_eq!(deliver(&app, &conn, instance, C1).await.status, db::Status::Succeeded);
         assert_eq!(conn.last()["target"]["model"], sel("claudeAgent", initial[1], None));
 
-        publish("gpt-6.10-astra").await;
+        // Conn accepted Configure and the send, but the reply never reached Hub.
+        conn.lose.store(1, Ordering::SeqCst);
         conn.finish(instance, &conn.last(), rejection(C1)).await;
         let next = conn.last();
         assert_eq!(next["target"]["type"], "configure");
         assert_eq!(next["target"]["model"], sel("codex", "gpt-6.10-astra", Some("high")));
         let promoted = next["target"]["model"]["model"].as_str().unwrap();
-        assert_eq!(
-            read_guard(&kv, instance).await.0,
-            guard_entry(&[initial[0], initial[1], promoted], Some(6), 2)
-        );
+        let guard = read_guard(&kv, instance).await;
+        assert_eq!(guard.0, guard_entry(&[initial[0], initial[1], promoted], Some(9), 2));
+        let request = next["request_id"].as_str().unwrap();
+        let pending = "codex/gpt-6.10-astra/high/pending";
+        assert_eq!(row(request).await.as_deref(), Some(pending));
+
+        // A changed listing can refuse Configure before the send checks the
+        // request ID. Neither refusal establishes what happened on the first send.
+        publish("gpt-6.11-astra").await;
+        for refusal in [rpc::TASK_MODEL_REFUSED, rpc::TASK_EFFORT_REFUSED] {
+            let before = conn.received().len();
+            conn.refuse.lock().unwrap().push_back((refusal, "No longer listed."));
+            let (status, reply) = begin(&app, &s, &task, None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            assert_eq!(conn.received().len(), before + 1);
+            assert_eq!(conn.received().last(), Some(&next));
+            assert_eq!(row(request).await.as_deref(), Some(pending));
+            assert_eq!(read_guard(&kv, instance).await, guard);
+        }
+        let (status, reply) = begin(&app, &s, &task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(conn.received().last(), Some(&next));
+        assert_eq!(conn.deliveries().len(), 3);
+        assert_eq!(row(request).await.as_deref(), Some("codex/gpt-6.10-astra/high/accepted"));
+        assert_eq!(read_guard(&kv, instance).await, guard);
         assert_eq!(
             history(&agent(&s, &task, "implementer").await),
             [launch, next["target"]["model"].clone()]
