@@ -104,6 +104,13 @@ void conn_cef_start_message_loop(void) {
   CFRunLoopWakeUp(CFRunLoopGetMain());
 }
 
+// The standalone host has no [NSApp run] to service native callbacks as views close.
+void conn_cef_run_loop_slice(double seconds) {
+  @autoreleasepool {
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, false);
+  }
+}
+
 const char *conn_main_bundle_identifier(void) {
   NSString *identifier = [[NSBundle mainBundle] bundleIdentifier];
   return identifier ? identifier.UTF8String : NULL;

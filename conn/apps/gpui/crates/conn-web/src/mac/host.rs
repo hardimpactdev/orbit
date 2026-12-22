@@ -19,6 +19,7 @@ unsafe extern "C" {
     fn conn_smoke_init_app();
     fn conn_cef_install_app_hooks();
     fn conn_cef_start_message_loop();
+    fn conn_cef_run_loop_slice(seconds: f64);
     fn conn_main_bundle_identifier() -> *const c_char;
 }
 
@@ -408,20 +409,36 @@ pub(crate) fn pump() {
     }
 }
 
-/// Shuts down CEF started with [`start_pumped`]; every view must be closed and pumped out
-/// first. Then releases the browser profile, also when the start failed after taking it, so the
-/// caller may hand the profile on as soon as this returns. Idempotent.
+/// Drains closing views on the main thread, shuts down CEF started with [`start_pumped`]
+/// and releases the profile, including when startup failed after taking it. Idempotent.
 pub(crate) fn shutdown_pumped() {
-    if INITIALIZED.load(Ordering::Acquire) && !SHUT_DOWN.swap(true, Ordering::AcqRel) {
+    if INITIALIZED.load(Ordering::Acquire) {
+        // A reentrant call from the run loop must not release the profile early.
+        if SHUT_DOWN.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if state() == WebRuntimeState::Running {
+            // CEF's external pump only runs Chromium tasks. As in CEF's
+            // main_message_loop_external_pump_mac.mm, service default-mode observers
+            // before each pass so native work can finish before blocking in cef_shutdown.
+            const CLOSE_GRACE: Duration = Duration::from_millis(1500);
+            const SLICE: Duration = Duration::from_millis(5);
+            let deadline = Instant::now() + CLOSE_GRACE;
+            while Instant::now() < deadline {
+                // SAFETY: The pumped host owns the main thread and has no AppKit loop.
+                unsafe { conn_cef_run_loop_slice(SLICE.as_secs_f64()) };
+                do_message_loop_work();
+            }
+        }
         super::profile::forget_panel_contexts();
         // Writes every profile's cookies and storage to disk.
         cef::shutdown();
         set_state(WebRuntimeState::Failed("Chromium was shut down".into()));
+    } else if !INITIALIZE_CALLED.load(Ordering::Acquire) {
+        return;
     }
-    if INITIALIZED.load(Ordering::Acquire) || INITIALIZE_CALLED.load(Ordering::Acquire) {
-        // CEF is done with the profile (or never got to use it) and cannot start again here.
-        release_profile_lock();
-    }
+    // CEF is done with the profile (or never got to use it) and cannot start again here.
+    release_profile_lock();
 }
 
 /// Lets go of the browser profile ([`PROFILE_LOCK`]). Idempotent.
