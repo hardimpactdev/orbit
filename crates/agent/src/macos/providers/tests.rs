@@ -1,7 +1,7 @@
 use super::*;
 use host::{Account, Descriptor};
 use orbit_agent::provider_cli::{self, AgentCli};
-use orbit_agent_tools::agent_install::runtime::sha256_file;
+use orbit_agent_tools::agent_install::{self, launchd::Service, runtime::sha256_file};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -113,7 +113,9 @@ struct Fixture {
     restarts: Cell<usize>,
     ambiguous: Cell<bool>,
     enabled: Cell<bool>,
-    fail_bootstrap: Cell<bool>,
+    fail_bootstrap: Cell<usize>,
+    fail_bootout: Cell<bool>,
+    drain: Cell<usize>,
 }
 
 impl Fixture {
@@ -173,7 +175,9 @@ impl Fixture {
             restarts: Cell::new(0),
             ambiguous: Cell::new(false),
             enabled: Cell::new(true),
-            fail_bootstrap: Cell::new(false),
+            fail_bootstrap: Cell::new(0),
+            fail_bootout: Cell::new(false),
+            drain: Cell::new(0),
         };
         f.start();
         f
@@ -270,9 +274,20 @@ impl HostSystem for Fixture {
     }
 }
 impl Manager for Fixture {
-    fn process(&self, job: &Job) -> Outcome<launchd::Process> {
-        let pid = self.process.borrow().as_ref().ok_or(BUSY)?.id();
-        launchd::inspect(pid as i32, &job.station.binary, self.account.uid)
+    fn registration(&self, _: &Job) -> Outcome<Option<Service>> {
+        if let Some(child) = self.process.borrow().as_ref() {
+            return Ok(Some(Service {
+                state: Some("running".into()),
+                pid: Some(child.id()),
+            }));
+        }
+        Ok((self.drain.get() > 0).then(|| Service {
+            state: Some("SIGTERMed".into()),
+            pid: None,
+        }))
+    }
+    fn wait_for_drain(&self) {
+        self.drain.set(self.drain.get() - 1);
     }
     fn enabled(&self, _: &Job) -> Outcome<()> {
         self.enabled.get().then_some(()).ok_or(BUSY)
@@ -285,12 +300,18 @@ impl Manager for Fixture {
         };
         assert_eq!(target, expected);
         self.stop();
+        if self.fail_bootout.get() {
+            return Err(UNAVAILABLE);
+        }
         Ok(())
     }
     fn bootstrap(&self, domain: &str, path: &Path) -> Outcome<()> {
         assert_eq!(domain.starts_with("gui/"), self.user);
         assert_eq!(path, self.source);
-        if self.fail_bootstrap.replace(false) {
+        assert_eq!(self.drain.get(), 0);
+        assert!(self.process.borrow().is_none());
+        if self.fail_bootstrap.get() > 0 {
+            self.fail_bootstrap.set(self.fail_bootstrap.get() - 1);
             return Err(UNAVAILABLE);
         }
         self.start();
@@ -594,7 +615,7 @@ fn mac_provider_host_disabled_and_failed_bootstrap_preserve_definition() {
     assert_eq!(f.run(&["env"]), Err(BUSY));
     assert_eq!(f.restarts.get(), 0);
     f.enabled.set(true);
-    f.fail_bootstrap.set(true);
+    f.fail_bootstrap.set(1);
     assert_eq!(f.run(&ADOPT[..5]), Err(UNAVAILABLE));
     assert_eq!(fs::read(&f.source).unwrap(), original);
     assert!(
@@ -608,4 +629,154 @@ fn mac_provider_host_disabled_and_failed_bootstrap_preserve_definition() {
     );
     assert_eq!(f.run(ADOPT), Ok(()));
     assert_eq!(f.run(&[]), Ok(()));
+}
+
+#[test]
+fn mac_provider_host_non_full_after_swap_retries_busy_until_current() {
+    let f = Fixture::new(true);
+    let state = &f.account.home;
+    let record = |outcome| {
+        agent_install::write_json(
+            &agent_install::record_path(state),
+            &orbit_proto::InstallRecord {
+                id: uuid::Uuid::nil(),
+                version: "new".into(),
+                previous: "old".into(),
+                outcome,
+                error: None,
+                error_code: None,
+                busy_reason: None,
+                at: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+    };
+    let tick = |running, steps: &[&str]| converge_current(state, Some(running), || f.run(steps));
+    record(orbit_proto::InstallOutcome::Swapping);
+    assert_eq!(tick("new", &[]), Ok(()));
+    record(orbit_proto::InstallOutcome::Installed);
+    assert_eq!(tick("old", &[]), Ok(()));
+    assert!(!f.root().exists());
+    assert_eq!(tick("new", &["env", "active", "logout"]), Err(BUSY));
+    assert!(state.join("pending").exists());
+    assert_eq!(tick("new", ADOPT), Ok(()));
+    assert!(!state.join("pending").exists());
+    assert_eq!(tick("new", &[]), Ok(()));
+    assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn mac_provider_host_failed_bootout_can_still_drain_and_unload() {
+    let f = Fixture::new(false);
+    f.fail_bootout.set(true);
+    f.drain.set(18);
+    assert_eq!(f.run(ADOPT), Ok(()));
+    assert_eq!(f.run(&[]), Ok(()));
+    assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn mac_provider_host_late_unload_recovers_only_our_job() {
+    let f = Fixture::new(true);
+    f.drain.set(26);
+    assert_eq!(f.run(&ADOPT[..5]), Err(BUSY));
+    assert_eq!(f.run(&[]), Err(BUSY));
+    f.drain.set(0);
+    f.enabled.set(false);
+    assert_eq!(f.run(&[]), Err(BUSY));
+    f.enabled.set(true);
+    let edited = fs::read(&f.source).unwrap();
+    let mut other = edited.clone();
+    other.push(b'\n');
+    fs::write(&f.source, other).unwrap();
+    assert_eq!(f.run(&[]), Err(BUSY));
+    assert_eq!(f.restarts.get(), 0);
+    fs::write(&f.source, edited).unwrap();
+    assert_eq!(f.run(REFRESH), Ok(()));
+    assert_eq!(f.restarts.get(), 1);
+    f.stop();
+    assert_eq!(f.run(&[]), Err(BUSY));
+    assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn mac_provider_host_double_bootstrap_failure_recovers_original_then_checks_idle() {
+    let f = Fixture::new(false);
+    let original = fs::read(&f.source).unwrap();
+    f.fail_bootstrap.set(2);
+    assert_eq!(f.run(&ADOPT[..5]), Err(UNAVAILABLE));
+    assert_eq!(fs::read(&f.source).unwrap(), original);
+    assert!(f.process.borrow().is_none());
+    assert_eq!(f.run(&["env", "active", "logout"]), Err(BUSY));
+    assert_eq!(f.restarts.get(), 1);
+    assert_eq!(f.run(ADOPT), Ok(()));
+    assert_eq!(f.run(&[]), Ok(()));
+    assert_eq!(f.restarts.get(), 2);
+}
+
+#[test]
+fn mac_provider_host_launchctl_distinguishes_missing_draining_and_unreadable() {
+    // Exercise the production command runner and parsers without using
+    // either of the host's actual service labels in a live domain.
+    let f = Fixture::new(false);
+    let job = Job::discover(&f).unwrap().unwrap();
+    let ctl = f.account.home.join("launchctl");
+    let state = f.account.home.join("state");
+    let pid = f.process.borrow().as_ref().unwrap().id();
+    let label = host::LAUNCHD_LABELS[1];
+    fs::write(
+        &ctl,
+        format!(
+            r#"#!/bin/sh
+set -eu
+cd "${{0%/*}}"
+state=$(cat state)
+case "$1" in
+    print)
+        test "$2" = 'system/{label}'
+        case "$state" in
+            missing) echo 'Could not find service "{label}" in domain for system' >&2; exit 113 ;;
+            unreadable) echo 'synthetic-private' >&2; exit 113 ;;
+        esac
+        printf '\tpath = %s\n\tstate = %s\n\tpid = {pid}\n' '{source}' "$state"
+        ;;
+    print-disabled)
+        test "$2" = system
+        printf 'disabled services = {{\n\t"{label}" => %s\n}}\n' "$state"
+        ;;
+    bootout)
+        test "$2" = 'system/{label}'
+        echo SIGTERMed > state
+        exit 36
+        ;;
+    bootstrap)
+        test "$2" = system && test "$3" = '{source}' || exit 1
+        echo running > state
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+            source = f.source.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let manager = launchd::Launchd(&ctl);
+    fs::write(&state, "disabled").unwrap();
+    assert_eq!(manager.enabled(&job), Err(BUSY));
+    fs::write(&state, "enabled").unwrap();
+    assert_eq!(manager.enabled(&job), Ok(()));
+    fs::write(&state, "unreadable").unwrap();
+    assert_eq!(manager.registration(&job), Err(BUSY));
+    fs::write(&state, "missing").unwrap();
+    assert_eq!(manager.registration(&job), Ok(None));
+    manager.bootstrap("system", &f.source).unwrap();
+    assert_eq!(manager.process(&job).unwrap().pid as u32, pid);
+    assert_eq!(
+        manager.bootout(&format!("system/{label}")),
+        Err(UNAVAILABLE)
+    );
+    let service = manager.registration(&job).unwrap().unwrap();
+    assert_eq!(service.state.as_deref(), Some("SIGTERMed"));
+    assert!(matches!(manager.process(&job), Err(BUSY)));
 }

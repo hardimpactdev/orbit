@@ -1080,10 +1080,9 @@ fn dispatch_order_with(
     }
 }
 
-/// Only Linux receives node role orders. The Mac's core agent Tool goes
-/// last in tool.converge. Package-only writes, failures and swaps must not
-/// publish provider pins from the wrong revision. A pending refresh is a
-/// separate outcome and never changes the signed agent's install result.
+/// An explicit tool.converge can also confirm the running agent. Leave
+/// swaps to the new agent's regular state cycle. Package-only orders
+/// never own provider maintenance or report its outcome.
 fn converge_receipt(
     results: Vec<Value>,
     providers: impl FnOnce() -> Result<(), &'static str>,

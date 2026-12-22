@@ -1,4 +1,4 @@
-//! Native host maintenance in the serialized agent Tool converge. A VM's
+//! Native host maintenance serialized with agent Tool writes. A VM's
 //! Station and DB Tools have separate owners and never enter this path.
 
 mod launchd;
@@ -40,6 +40,43 @@ fi
 exec "$SHELL" "$@"
 "#;
 
+// Fleet updates Macs with tool.update. The new agent starts before the
+// swap has recorded Installed. Use the existing periodic state trigger,
+// independently of scans and network-change events, to reconcile drift
+// after confirmation and retry busy hosts without a full Tool order.
+pub(super) fn on_state_tick(ctx: &std::sync::Arc<super::nats::MacContext>) {
+    if ctx.awaiting_fixed_path || ctx.runtime_version.is_none() {
+        return;
+    }
+    let Ok(guard) = ctx.sync.mutation_lock().try_lock_owned() else {
+        return;
+    };
+    let ctx = std::sync::Arc::clone(ctx);
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let state = Path::new(&ctx.state_dir);
+        if let Err(problem) = converge_current(state, ctx.runtime_version.as_deref(), || {
+            converge(ctx.primary_user.as_deref(), state)
+        }) {
+            tracing::warn!(problem, "host provider convergence pending");
+        }
+    });
+}
+
+fn converge_current(
+    state: &Path,
+    running: Option<&str>,
+    reconcile: impl FnOnce() -> Outcome<()>,
+) -> Outcome<()> {
+    if super::install_record(state).is_some_and(|record| {
+        record.outcome == orbit_proto::InstallOutcome::Installed
+            && Some(record.version.as_str()) == running
+    }) {
+        reconcile()?;
+    }
+    Ok(())
+}
+
 pub(super) fn converge(primary_user: Option<&str>, state: &Path) -> Outcome<()> {
     if Target::native() != Some(Target::DarwinArm64) {
         return Err("node.unsupported_platform");
@@ -49,7 +86,7 @@ pub(super) fn converge(primary_user: Option<&str>, state: &Path) -> Outcome<()> 
     };
     reconcile(
         &host,
-        &launchd::Launchd,
+        &launchd::Launchd(Path::new("/bin/launchctl")),
         Path::new("/opt/orbit-runtime"),
         &state.join("provider-refresh.pending"),
         Target::DarwinArm64.pins(),
@@ -68,7 +105,8 @@ fn reconcile(
     let Some(job) = Job::discover(host)? else {
         return Ok(());
     };
-    let before = manager.process(&job)?;
+    let restart = pending.with_file_name("provider-launchd.restart");
+    let before = job.current(manager, &restart)?;
     let plan = job.plan(root, &before)?;
     let login = root.join("conn-login");
     let install = pins.iter().any(|pin| !releases::ready(root, *pin));
@@ -117,7 +155,7 @@ fn reconcile(
         if idle != Ok(true) || manager.process(&job)? != current {
             return Err(BUSY);
         }
-        plan.adopt(manager, &job, &current)?;
+        plan.adopt(manager, &job, &current, &restart)?;
         // bootstrap returns before launchd has necessarily exec'd the new
         // process or Station has bound its port. Never restart on timeout.
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -127,6 +165,7 @@ fn reconcile(
                 && plan.matches(&next)
                 && serving()
             {
+                fs::remove_file(&restart).map_err(|_| PENDING)?;
                 break next;
             }
             if Instant::now() >= deadline {

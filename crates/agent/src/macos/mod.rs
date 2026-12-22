@@ -697,6 +697,7 @@ async fn serve(
     let boot_id = uuid::Uuid::new_v4();
     let (full_state_tx, full_state_rx) = mpsc::channel::<()>(1);
     let _full_state_triggers = AbortOnDrop(tokio::spawn({
+        let provider_ctx = Arc::clone(&ctx);
         let changed = Arc::clone(&changed);
         let mut connection = connection.clone();
         let shutdown = shutdown.clone();
@@ -707,7 +708,7 @@ async fn serve(
             loop {
                 tokio::select! {
                     () = shutdown.cancelled() => return,
-                    _ = tick.tick() => {}
+                    _ = tick.tick() => providers::on_state_tick(&provider_ctx),
                     _ = changed.notified() => {}
                     () = orbit_agent::conn_relay::wait_for_connect(&mut connection) => {}
                 }
