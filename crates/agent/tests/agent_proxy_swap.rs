@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use orbit_agent_tools::agent_install::{
-    Health, runtime,
+    Health, ProxyHandover, runtime,
     swap::{self, Host, ManagedProxy, Plan},
 };
 use orbit_proto::InstallOutcome;
@@ -35,6 +35,10 @@ struct RealProxyHost {
     proxy_child: Option<Child>,
     notify: UnixDatagram,
     successor: Option<u32>,
+    previous_proxy: Option<ProxyHandover>,
+    stall_after_promotion: bool,
+    stalled_pid: Option<u32>,
+    restored_probes: usize,
     parent: TcpListener,
     agent_pid: u32,
     agent_running: Option<String>,
@@ -52,6 +56,10 @@ impl RealProxyHost {
         Self {
             notify,
             successor: None,
+            previous_proxy: None,
+            stall_after_promotion: false,
+            stalled_pid: None,
+            restored_probes: 0,
             parent: TcpListener::bind("127.0.0.1:0").unwrap(),
             agent_running: Some(plan.previous.clone()),
             plan,
@@ -164,7 +172,9 @@ impl Host for RealProxyHost {
 
     fn replace_proxy(&mut self, unit: &str) -> bool {
         assert_eq!(unit, PROXY_UNIT);
+        assert!(self.stalled_pid.is_none(), "rollback cannot rely on HUP");
         let old = self.proxy_alive_pid().unwrap();
+        self.previous_proxy = Some(ProxyHandover::open(old).unwrap());
         kill_process(Pid::from_raw(old as i32).unwrap(), Signal::HUP).unwrap();
         // Simulate systemd's notify socket, including acknowledgement of its
         // barrier (recv drops the accompanying file descriptor).
@@ -176,6 +186,23 @@ impl Host for RealProxyHost {
         let count = self.notify.recv(&mut bytes).unwrap();
         assert_eq!(&bytes[..count], b"BARRIER=1");
         self.successor.is_some()
+    }
+
+    fn commit_proxy(&mut self, unit: &str) {
+        assert_eq!(unit, PROXY_UNIT);
+        self.previous_proxy.take().unwrap().commit().unwrap();
+    }
+
+    fn resume_proxy(&mut self, unit: &str) -> Option<u32> {
+        assert_eq!(unit, PROXY_UNIT);
+        let old = self.proxy_child.as_ref().unwrap().id();
+        self.previous_proxy.take().unwrap().resume().unwrap();
+        assert_eq!(self.receive_pid(), Some(old));
+        let mut bytes = [0; 512];
+        let count = self.notify.recv(&mut bytes).unwrap();
+        assert_eq!(&bytes[..count], b"BARRIER=1");
+        self.successor = None;
+        Some(old)
     }
 
     fn main_pid(&mut self, unit: &str) -> Option<u32> {
@@ -243,7 +270,19 @@ impl Host for RealProxyHost {
 
     fn services_ready(&mut self, addr: SocketAddr, pid: u32) -> bool {
         assert_eq!(addr, swap::services_addr(self.listen));
-        swap::services_ready(self.services, pid)
+        let ready = swap::services_ready(self.services, pid);
+        if ready && self.stall_after_promotion && self.successor == Some(pid) {
+            // The PID has changed and the external services probe succeeded.
+            // Simulate a stall during the updater's stability window.
+            self.stall_after_promotion = false;
+            self.stalled_pid = Some(pid);
+            kill_process(Pid::from_raw(pid as i32).unwrap(), Signal::STOP).unwrap();
+        }
+        if ready && self.stalled_pid.is_some() && self.successor.is_none() {
+            assert_eq!(self.proxy_child.as_ref().unwrap().id(), pid);
+            self.restored_probes += 1;
+        }
+        ready
     }
 
     fn now(&self) -> Instant {
@@ -378,6 +417,36 @@ fn running_proxy() -> (tempfile::TempDir, RealProxyHost, Plan) {
     assert!(host.spawn_proxy(), "start initial v1 proxy");
     host.wait_initial_proxy_ready();
     (dir, host, plan)
+}
+
+#[test]
+#[ignore = "pauses the promoted proxy during the health window"]
+fn proxy_merge_stalled_main_rolls_back_without_dropping_the_original_download() {
+    let (_dir, mut host, plan) = running_proxy();
+    let original = host.proxy_alive_pid().unwrap();
+    let (mut download, mut upstream) = begin_download(&host);
+    host.stall_after_promotion = true;
+    let record = swap::run(&plan, &mut host).unwrap();
+    assert_eq!(record.outcome, InstallOutcome::RolledBack, "{record:?}");
+    let stalled = host
+        .stalled_pid
+        .expect("candidate reached external readiness");
+    assert_ne!(stalled, original);
+    assert_eq!(host.proxy_alive_pid(), Some(original));
+    assert_eq!(host.exe(original), Some(runtime::agent(&plan.root, "v1")));
+    assert_eq!(runtime::current(&plan.root).unwrap().as_deref(), Some("v1"));
+    assert!(host.restored_probes > 1, "verify rollback stability");
+    assert_proxy_serves_http(host.listen);
+    assert!(swap::services_ready(host.services, original));
+    upstream.write_all(b"last").unwrap();
+    let mut remainder = String::new();
+    download.read_to_string(&mut remainder).unwrap();
+    assert_eq!(remainder, "last");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Path::new(&format!("/proc/{stalled}/exe")).exists() {
+        assert!(Instant::now() < deadline, "rejected main still running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

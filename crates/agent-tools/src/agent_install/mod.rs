@@ -40,7 +40,7 @@ use systemd as platform;
 #[cfg(target_os = "macos")]
 pub use launchd::start;
 #[cfg(target_os = "linux")]
-pub use systemd::{start, under_systemd};
+pub use systemd::{ProxyHandover, start, under_systemd};
 
 use std::cell::RefCell;
 use std::collections::HashMap;

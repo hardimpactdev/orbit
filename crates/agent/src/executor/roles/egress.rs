@@ -13,6 +13,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use orbit_agent_tools::agent_install::ProxyHandover;
 use orbit_host::{FileEnsure, UnitEnsure, UnitState};
 use orbit_proxy::UpstreamProxy;
 
@@ -360,19 +361,27 @@ enum Handover {
     Probe,
     RemoveForwarder,
     StopCandidate,
+    ResumePrevious,
     RestoreUnits,
     StartForwarder,
     StartProxy,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Transition {
+    Cutover,
+    Reload,
+    Start,
+}
+
 /// The legacy process has exclusive ownership of 8319. Keep its file and
 /// enablement intact until the new main PID answers on that address.
 fn handover(
-    legacy: bool,
+    transition: Transition,
     mut run: impl FnMut(Handover) -> Result<(), String>,
 ) -> Result<(), String> {
     use Handover::*;
-    if legacy {
+    if transition == Transition::Cutover {
         tracing::warn!(
             "stopping the old model forwarder for proxy cutover; active streams may close"
         );
@@ -381,17 +390,19 @@ fn handover(
     if let Err(error) = run(ApplyProxy).and_then(|()| run(Probe)) {
         tracing::warn!(%error, "rolling back proxy handover");
         let mut detail = format!("instance.host_unavailable: {error}");
-        for step in [StopCandidate, RestoreUnits, StartForwarder, StartProxy] {
-            if step == StartForwarder && !legacy {
-                continue;
-            }
+        let rollback: &[Handover] = match transition {
+            Transition::Reload => &[ResumePrevious, RestoreUnits],
+            Transition::Start => &[StopCandidate, RestoreUnits, StartProxy],
+            Transition::Cutover => &[StopCandidate, RestoreUnits, StartForwarder, StartProxy],
+        };
+        for &step in rollback {
             if let Err(failure) = run(step) {
                 detail.push_str(&format!("; rollback {step:?}: {failure}"));
             }
         }
         return Err(detail);
     }
-    if legacy {
+    if transition == Transition::Cutover {
         run(RemoveForwarder)?;
     }
     Ok(())
@@ -538,16 +549,25 @@ pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String>
     let mut files_changed = false;
     let mut restart_previous = false;
     let mut replacing = None;
-    handover(forwarder.is_some(), |step| match step {
+    let mut previous_process = None;
+    let desired = render_proxy_unit(cfg, gateway, cidr);
+    let sockets = render_socket_unit(cfg, gateway);
+    let rebind = socket.as_ref().is_some_and(|old| old.contents != sockets);
+    let reloadable = old_pid.is_some()
+        && !rebind
+        && proxy
+            .as_ref()
+            .is_some_and(|old| old.can_reload(&desired, &cfg.binary));
+    let transition = if forwarder.is_some() {
+        Transition::Cutover
+    } else if reloadable {
+        Transition::Reload
+    } else {
+        Transition::Start
+    };
+    handover(transition, |step| match step {
         StopForwarder => systemctl("stop", &old_unit),
         ApplyProxy => {
-            let desired = render_proxy_unit(cfg, gateway, cidr);
-            let sockets = render_socket_unit(cfg, gateway);
-            let rebind = socket.as_ref().is_some_and(|old| old.contents != sockets);
-            let reloadable = !rebind
-                && proxy
-                    .as_ref()
-                    .is_some_and(|old| old.can_reload(&desired, &cfg.binary));
             // An exclusive pre-merge listener must vacate 3128 before systemd
             // can bind it. A live, reloadable process hands down its own queues
             // until the first cold start under the new socket unit.
@@ -579,6 +599,13 @@ pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String>
                     .map_err(|f| format!("{}: {}", f.code, f.detail))
                 },
                 restart_unit: |unit: &str| {
+                    if reloadable && let Some(pid) = old_pid {
+                        let previous = ProxyHandover::open(pid).map_err(|e| e.to_string())?;
+                        if check::read_unit(unit).and_then(|u| u.main_pid) != Some(pid) {
+                            return Err("proxy main process changed before reload".into());
+                        }
+                        previous_process = Some(previous);
+                    }
                     replacing = old_pid;
                     systemctl(action, unit)
                 },
@@ -594,11 +621,41 @@ pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String>
             )?;
             Ok(())
         }
-        Probe => wait_listener(cfg, gateway, replacing),
+        Probe => {
+            let expected = std::fs::canonicalize(&cfg.binary).map_err(|e| e.to_string())?;
+            wait_listener(cfg, gateway, &expected, |pid| Some(pid) != replacing)?;
+            if let Some(previous) = previous_process.take()
+                && let Err(error) = previous.commit()
+            {
+                tracing::warn!(%error, "previous proxy will retire at its handover deadline");
+            }
+            Ok(())
+        }
         RemoveForwarder => runner::run(&[Step::RemoveUnit {
             unit: old_unit.clone(),
         }])
         .map(drop),
+        ResumePrevious => {
+            // A live reload shares the queues and cgroup with every earlier
+            // drain. Never stop either unit to roll it back. The previous PID
+            // can reclaim MAINPID even when the candidate cannot process HUP.
+            let Some(previous) = previous_process.take() else {
+                // Failed before dispatching a reload.
+                return Ok(());
+            };
+            let pid = check::read_unit_with_timeout(&cfg.unit, Duration::from_secs(2))
+                .and_then(|u| u.main_pid);
+            if pid != old_pid {
+                previous
+                    .resume()
+                    .map_err(|e| format!("resume previous proxy: {e}"))?;
+            }
+            let exe = proxy
+                .as_ref()
+                .and_then(|old| old.executable.as_deref())
+                .ok_or("missing previous proxy executable")?;
+            wait_listener(cfg, gateway, exe, |pid| Some(pid) == old_pid)
+        }
         StopCandidate => {
             let pid = check::read_unit(&cfg.unit).and_then(|u| u.main_pid);
             // A failed reload leaves the original process accepting. Do not
@@ -644,13 +701,17 @@ pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String>
     Ok(changed)
 }
 
-fn wait_listener(cfg: &Config, gateway: &str, replacing: Option<u32>) -> Result<(), String> {
+fn wait_listener(
+    cfg: &Config,
+    gateway: &str,
+    expected: &Path,
+    matches_pid: impl Fn(u32) -> bool,
+) -> Result<(), String> {
     use orbit_agent_tools::agent_install::swap;
     let ip: Ipv4Addr = gateway
         .parse()
         .map_err(|_| format!("invalid bridge gateway IPv4 address: {gateway}"))?;
     let addr = SocketAddr::new(IpAddr::V4(ip), cfg.port);
-    let expected = std::fs::canonicalize(&cfg.binary).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + swap::PROXY_HEALTH_WAIT;
     while Instant::now() < deadline {
         if let Some(pid) = check::read_unit_with_timeout(
@@ -659,8 +720,11 @@ fn wait_listener(cfg: &Config, gateway: &str, replacing: Option<u32>) -> Result<
         )
         .filter(|unit| unit.running)
         .and_then(|unit| unit.main_pid)
-            && Some(pid) != replacing
-            && std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_ref() == Some(&expected)
+            && matches_pid(pid)
+            && std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .as_deref()
+                == Some(expected)
             && TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
             && swap::services_ready(swap::services_addr(addr), pid)
         {
@@ -787,7 +851,7 @@ mod tests {
     fn proxy_merge_handover_removes_old_unit_after_ready() {
         use Handover::*;
         let mut log = vec![];
-        handover(true, |op| {
+        handover(Transition::Cutover, |op| {
             log.push(op);
             Ok(())
         })
@@ -799,7 +863,7 @@ mod tests {
     fn proxy_merge_failed_readiness_keeps_old_unit() {
         use Handover::*;
         let mut removed = false;
-        let result = handover(true, |op| {
+        let result = handover(Transition::Cutover, |op| {
             removed |= op == RemoveForwarder;
             if op == Probe {
                 Err("probe refused".into())
@@ -812,10 +876,25 @@ mod tests {
     }
 
     #[test]
+    fn proxy_merge_converge_reclaims_previous_pid_without_stopping_either_unit() {
+        use Handover::*;
+        let mut log = vec![];
+        let result = handover(Transition::Reload, |step| {
+            log.push(step);
+            if step == Probe {
+                return Err("promoted PID stopped responding".into());
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("promoted PID"));
+        assert_eq!(log, [ApplyProxy, Probe, ResumePrevious, RestoreUnits]);
+    }
+
+    #[test]
     fn proxy_merge_cutover_rolls_back_when_not_ready() {
         use Handover::*;
         let mut log = vec![];
-        let result = handover(true, |op| {
+        let result = handover(Transition::Cutover, |op| {
             log.push(op);
             if op == Probe {
                 Err("timeout".into())

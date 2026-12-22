@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt as _;
+use std::process::Child;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,7 @@ pub(crate) async fn serve(args: &[OsString]) -> anyhow::Result<()> {
     let mut reload = signal(SignalKind::hangup())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut drain = signal(SignalKind::user_defined1())?;
+    let mut resume = signal(SignalKind::user_defined2())?;
     let (retire, shutdown) = watch::channel(());
     let fds = inherited()?;
     let internet = listener(fds.first().copied(), address)?;
@@ -121,31 +123,61 @@ pub(crate) async fn serve(args: &[OsString]) -> anyhow::Result<()> {
         }
     };
     tokio::pin!(servers);
-    let replacement = async {
-        while reload.recv().await.is_some() {
+    let retired_at = loop {
+        let replacement = async {
+            reload.recv().await;
             let fds = Arc::clone(&listeners);
-            match tokio::task::spawn_blocking(move || replace(address, services, fds)).await {
-                Ok(Ok(())) => break,
+            tokio::task::spawn_blocking(move || replace(address, services, fds)).await
+        };
+        let child = tokio::select! {
+            result = &mut servers => return result,
+            _ = terminate.recv() => return Ok(()),
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = drain.recv() => break tokio::time::Instant::now(),
+            result = replacement => match result {
+                Ok(Ok(child)) => child,
                 Ok(Err(error)) => {
-                    tracing::warn!(%error, "proxy replacement failed, keeping current listeners")
+                    tracing::warn!(%error, "proxy replacement failed, keeping current listeners");
+                    continue;
                 }
-                Err(error) => tracing::warn!(%error, "proxy replacement task failed"),
+                Err(error) => {
+                    tracing::warn!(%error, "proxy replacement task failed");
+                    continue;
+                }
+            }
+        };
+
+        // MAINPID has changed, but the installer or converge still has to
+        // verify the new process. Pause polling both accept loops, retaining
+        // their exact state. Already spawned connections continue independently.
+        // A manual reload or a lost installer must not leave a standby forever.
+        let paused = tokio::time::Instant::now();
+        tokio::select! {
+            _ = terminate.recv() => return Ok(()),
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = drain.recv() => break paused,
+            _ = tokio::time::sleep(swap::PROXY_HEALTH_WAIT * 2) => break paused,
+            _ = resume.recv() => {
+                // Reclaim MAINPID before asking the rejected child to drain:
+                // otherwise systemd could tear down the whole service on exit.
+                if tokio::task::spawn_blocking(|| notify_main(std::process::id())).await? {
+                    retire_child(child);
+                    tracing::warn!("resuming previous proxy after failed external readiness");
+                } else {
+                    tracing::error!("failed to restore the previous proxy as main process");
+                }
             }
         }
     };
-    tokio::select! {
-        result = &mut servers => { result?; return Ok(()); }
-        // An explicit stop (including a failed cutover) must release both
-        // addresses promptly. Both a replaced main process and a rejected
-        // successor drain the requests they have already accepted.
-        _ = terminate.recv() => return Ok(()),
-        _ = tokio::signal::ctrl_c() => return Ok(()),
-        _ = drain.recv() => {}
-        () = replacement => {}
-    }
     drop(listeners);
     retire.send_replace(());
-    servers.await?;
+    // Charge time spent waiting for the external decision to the drain limit.
+    if tokio::time::timeout_at(retired_at + Duration::from_mins(15), servers)
+        .await
+        .is_err()
+    {
+        tracing::warn!("proxy drain limit reached");
+    }
     Ok(())
 }
 
@@ -215,7 +247,7 @@ fn replace(
     internet: SocketAddr,
     services: SocketAddr,
     listeners: Arc<[OwnedFd]>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Child> {
     let mut args = std::env::args_os();
     let binary = args.next().context("missing stable agent path")?;
     let mut candidate = std::process::Command::new(binary);
@@ -250,7 +282,7 @@ fn replace(
             && std::net::TcpStream::connect_timeout(&internet, Duration::from_millis(500)).is_ok()
         {
             if notify_main(child.id()) {
-                return Ok(());
+                return Ok(child);
             }
             // The manager may have received MAINPID before its barrier timed out.
             if !notify_main(std::process::id()) {
@@ -260,13 +292,19 @@ fn replace(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    // The failed candidate can already own open streams. Retire only its
-    // accept loops and reap it independently so another reload need not wait.
+    retire_child(child);
+    bail!("candidate did not take over both listeners")
+}
+
+// A rejected candidate can already own open streams. Request a bounded
+// drain even if it is stopped, then reap it outside the accepting process's
+// event loop. Neither restoring MAINPID nor resuming accepts needs its help.
+fn retire_child(mut child: Child) {
     if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::USR1);
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::CONT);
     }
     std::thread::spawn(move || child.wait());
-    bail!("candidate did not take over both listeners")
 }
 
 /// Parses the arguments after `orbit-agent proxy` into an [`orbit_proxy::Config`].

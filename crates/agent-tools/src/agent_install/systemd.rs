@@ -3,9 +3,12 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 
 use super::swap::{self, Host, ManagedProxy, Plan, output, quiet};
 use super::{Health, Node, SWAP_ARG, plan_path, runtime, start_with};
@@ -88,6 +91,7 @@ pub(super) fn swap_host(plan: &Plan) -> System {
     System {
         state: plan.state.clone(),
         proxy_unit: proxy_unit_for(&plan.unit),
+        previous_proxy: None,
     }
 }
 
@@ -197,10 +201,42 @@ fn proc_exes(proc_root: &Path) -> std::io::Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// A handle to the accepting process before HUP. The PID may change in
+/// systemd before the external probes finish. A pidfd cannot be redirected
+/// to an unrelated process if the original exits and its PID is recycled.
+pub struct ProxyHandover {
+    pid: u32,
+    fd: OwnedFd,
+}
+
+impl ProxyHandover {
+    /// Capture the previous process before dispatching the reload.
+    pub fn open(pid: u32) -> io::Result<Self> {
+        let process =
+            Pid::from_raw(pid as i32).ok_or_else(|| io::Error::other("missing proxy PID"))?;
+        let fd = pidfd_open(process, PidfdFlags::empty())?;
+        Ok(Self { pid, fd })
+    }
+
+    /// The new main process passed both external checks. Release the old
+    /// accept loops, leaving its connection tasks to drain.
+    pub fn commit(self) -> io::Result<()> {
+        pidfd_send_signal(self.fd, Signal::USR1)?;
+        Ok(())
+    }
+
+    /// Resume the original main process directly, even if its child is stuck.
+    pub fn resume(self) -> io::Result<()> {
+        pidfd_send_signal(self.fd, Signal::USR2)?;
+        Ok(())
+    }
+}
+
 /// The real node: systemd and `/proc`.
 pub(super) struct System {
     state: PathBuf,
     proxy_unit: Option<String>,
+    previous_proxy: Option<ProxyHandover>,
 }
 
 impl Host for System {
@@ -211,13 +247,35 @@ impl Host for System {
     }
 
     fn replace_proxy(&mut self, unit: &str) -> bool {
-        // ExecReload signals the current main process. It keeps both listeners
-        // until its successor has bound and answered its own readiness probe.
-        if self.active(unit) {
-            quiet("systemctl", &["reload", unit])
-        } else {
-            self.restart(unit)
+        let Some(pid) = self.main_pid(unit) else {
+            return false;
+        };
+        let Ok(previous) = ProxyHandover::open(pid) else {
+            return false;
+        };
+        if self.main_pid(unit) != Some(pid) {
+            return false;
         }
+        self.previous_proxy = Some(previous);
+        quiet("systemctl", &["reload", unit])
+    }
+
+    fn commit_proxy(&mut self, unit: &str) {
+        if let Some(previous) = self.previous_proxy.take()
+            && self.main_pid(unit).is_some_and(|pid| pid != previous.pid)
+            && let Err(error) = previous.commit()
+        {
+            tracing::warn!(%error, "previous proxy will retire at its handover deadline");
+        }
+    }
+
+    fn resume_proxy(&mut self, unit: &str) -> Option<u32> {
+        let previous = self.previous_proxy.take()?;
+        let pid = previous.pid;
+        if self.main_pid(unit) != Some(pid) {
+            previous.resume().ok()?;
+        }
+        Some(pid)
     }
 
     fn main_pid(&mut self, unit: &str) -> Option<u32> {
