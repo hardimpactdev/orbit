@@ -1,16 +1,16 @@
 # Remote Control Helper
 
-The Remote Control helper (executable `ConnScreen`, bundle id `com.nckrtl.conn-screen`) captures the Mac's main
+The Remote Control helper (executable `orbit-remote-control-helper`, bundle id `dev.hardimpact.orbit.remote-control.helper`) captures the Mac's main
 display, encodes it as H.264 or HEVC and serves it on a Unix socket. It also injects keyboard and mouse input and
 reads and writes the clipboard. The `remote-control` service connects to the socket and relays the stream to one
 viewer on `GET /screen/ws` (see [../README.md](../README.md)).
 
 It is a copy of `conn/apps/server/macos/ConnScreen`, Factory's helper, which Factory keeps until "Remote Control 9".
-Only user-visible names changed. Keep fixes in step in both copies until then.
+Keep fixes in step in both copies until then.
 
 ## Build
 
-macOS 15 or later, Swift 6 toolchain (Xcode 16 or later). No dependencies.
+macOS 27 and a Swift 6 toolchain. No dependencies.
 
 ```sh
 swift build -c release --package-path apps/remote-control/macos
@@ -23,9 +23,9 @@ cannot check.
 ## Bundle
 
 `apps/remote-control/tools/build-app.sh` builds the helper and places it at
-`Remote Control.app/Contents/Helpers/Remote Control Helper.app`. It copies `Resources/Info.plist` into the bundle
+`Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app`. It copies `Resources/Info.plist` into the bundle
 and replaces `__VERSION__` and `__BUILD__`. The helper needs its own bundle: macOS ties Screen Recording and
-Accessibility grants to its bundle id, `com.nckrtl.conn-screen`.
+Accessibility grants to its bundle id, `dev.hardimpact.orbit.remote-control.helper`.
 
 ## Permissions
 
@@ -33,7 +33,7 @@ Accessibility grants to its bundle id, `com.nckrtl.conn-screen`.
   It sends `hello`, `config` and an `error` with code `screen_capture_denied`.
 - **Accessibility** and **event posting**, to inject input.
 
-`"Remote Control Helper.app/Contents/MacOS/ConnScreen" --request-permissions` asks for all three, prints their states and exits. `hello`
+`"Orbit Remote Control Helper.app/Contents/MacOS/orbit-remote-control-helper" --request-permissions` asks for all three, prints their states and exits. `hello`
 reports them on every connection.
 
 ## Flags
@@ -58,10 +58,10 @@ released. Capture runs only while a connection is open.
 
 ## LaunchAgent
 
-`Resources/com.nckrtl.conn-screen.plist` is a LaunchAgent template; the bundle carries it in `Contents/Resources`.
-`remote-control install` fills `__APP_PATH__`, `__SOCKET_PATH__` (`~/.conn/run/screen.sock`) and `__LOG_PATH__`
-(`~/Library/Logs/remote-control-helper.log`), boots out any older `com.nckrtl.conn-screen` job (such as Factory's)
-and loads it with `launchctl bootstrap gui/$(id -u)`.
+`Resources/dev.hardimpact.orbit.remote-control.helper.plist` is a LaunchAgent template; the bundle carries it in `Contents/Resources`.
+`orbit-remote-control install` fills `__APP_PATH__`, `__SOCKET_PATH__` (`~/.conn/run/screen.sock`) and `__LOG_PATH__`
+(`~/Library/Logs/remote-control-helper.log`), retires Factory's `com.nckrtl.conn-screen` job
+and loads the Orbit helper with `launchctl bootstrap gui/$(id -u)`.
 
 The agent has no `KeepAlive`. On macOS 27, launchd starts the helper once when it loads the agent, to set up the
 socket. After the helper exits, the next connection starts it again. The helper captures only while a client is

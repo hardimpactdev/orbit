@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  LaunchAgent template for the Remote Control service. `remote-control install` replaces
-  EXECUTABLE_PATH (Remote Control.app/Contents/MacOS/remote-control) and LOG_PATH
+  LaunchAgent template for the Remote Control service. `orbit-remote-control install` replaces
+  EXECUTABLE_PATH (Orbit Remote Control.app/Contents/MacOS/orbit-remote-control) and LOG_PATH
   (~/Library/Logs/remote-control.log) and loads it with `launchctl bootstrap gui/<uid>`.
   KeepAlive restarts the service whenever it exits. It serves guest port 3780 to the VM's default
   gateway only, and dials the helper's socket only while a viewer is connected.
@@ -10,7 +10,7 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.nckrtl.remote-control</string>
+	<string>dev.hardimpact.orbit.remote-control</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>__EXECUTABLE_PATH__</string>
@@ -18,7 +18,7 @@
 	</array>
 	<key>AssociatedBundleIdentifiers</key>
 	<array>
-		<string>com.nckrtl.remote-control</string>
+		<string>dev.hardimpact.orbit.remote-control</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>

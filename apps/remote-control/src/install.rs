@@ -1,29 +1,22 @@
-//! `remote-control install`: sets up both LaunchAgents for the user who logs in to the VM.
-//!
-//! 1. The service, `com.nckrtl.remote-control`, from `Contents/Resources` of Remote Control.app,
-//!    with `KeepAlive`.
-//! 2. The helper, `com.nckrtl.conn-screen`, from the helper bundle's `Contents/Resources`: the
-//!    same label, socket and bundle id as the agent Factory installs, so it takes that agent's
-//!    place. It stays socket-activated, with no `KeepAlive`.
-//!
-//! Both older jobs are booted out first. `~/.orbit/remote-control` and the socket's folder are
-//! created with mode 0700. `screen.json` is left alone.
+//! `orbit-remote-control install` retires both legacy jobs and installs the socket-activated
+//! helper before the KeepAlive service in the logged-in user's GUI session.
 
 use std::{
     io,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
 use crate::config::{self, Paths};
 
 /// The service's launchd label and bundle id.
-pub const SERVICE_LABEL: &str = "com.nckrtl.remote-control";
-/// The helper's launchd label and bundle id, shared with Factory's copy.
-pub const HELPER_LABEL: &str = "com.nckrtl.conn-screen";
-/// The helper bundle inside Remote Control.app.
-pub const HELPER_BUNDLE: &str = "Contents/Helpers/Remote Control Helper.app";
-const SERVICE_EXECUTABLE: &str = "Contents/MacOS/remote-control";
-const HELPER_EXECUTABLE: &str = "Contents/MacOS/ConnScreen";
+pub const SERVICE_LABEL: &str = "dev.hardimpact.orbit.remote-control";
+/// The helper's launchd label and bundle id.
+pub const HELPER_LABEL: &str = "dev.hardimpact.orbit.remote-control.helper";
+/// The helper bundle inside Orbit Remote Control.app.
+pub const HELPER_BUNDLE: &str = "Contents/Helpers/Orbit Remote Control Helper.app";
+const SERVICE_EXECUTABLE: &str = "Contents/MacOS/orbit-remote-control";
+const HELPER_EXECUTABLE: &str = "Contents/MacOS/orbit-remote-control-helper";
 
 /// Fills `__NAME__` placeholders with XML-escaped paths. Fails on a placeholder left over.
 ///
@@ -47,7 +40,7 @@ pub fn render(template: &str, values: &[(&str, &Path)]) -> Result<String, String
     Ok(plist)
 }
 
-/// The Remote Control.app this executable runs from.
+/// The Orbit Remote Control.app this executable runs from.
 #[must_use]
 pub fn bundled_app() -> Option<PathBuf> {
     let exe = std::fs::canonicalize(std::env::current_exe().ok()?).ok()?;
@@ -56,7 +49,7 @@ pub fn bundled_app() -> Option<PathBuf> {
 }
 
 /// Installs and loads both agents for `app` in `home`'s GUI session. `launchctl` runs one
-/// `launchctl` command and says whether it succeeded.
+/// `launchctl` command. For bootout, return `Ok(false)` only if the job is absent.
 ///
 /// # Errors
 /// What failed, in a sentence.
@@ -68,11 +61,20 @@ pub fn install(
 ) -> Result<String, String> {
     let app =
         std::fs::canonicalize(app).map_err(|e| format!("cannot find {}: {e}", app.display()))?;
+    if app.file_name().and_then(|name| name.to_str()) != Some("Orbit Remote Control.app") {
+        return Err(format!(
+            "{} is not an Orbit Remote Control.app bundle",
+            app.display()
+        ));
+    }
     let helper = app.join(HELPER_BUNDLE);
     for exe in [app.join(SERVICE_EXECUTABLE), helper.join(HELPER_EXECUTABLE)] {
-        if !exe.is_file() {
+        if !exe
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        {
             return Err(format!(
-                "{} is not a Remote Control.app: no {}",
+                "{} is not an Orbit Remote Control.app bundle: missing or non-executable {}",
                 app.display(),
                 exe.display()
             ));
@@ -122,11 +124,25 @@ pub fn install(
         std::fs::create_dir_all(dir).map_err(write_error(dir))?;
     }
     let domain = format!("gui/{uid}");
+    let bootout = |label: &str| {
+        // An absent job is normal on first install.
+        launchctl(&["bootout", &format!("{domain}/{label}")])
+            .map_err(|e| format!("cannot boot out {label}: {e}"))
+    };
+    // launchd reads these again at login. Neither old job may reclaim the socket.
+    for label in ["com.nckrtl.remote-control", "com.nckrtl.conn-screen"] {
+        bootout(label)?;
+        let path = agents.join(format!("{label}.plist"));
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
+        }
+    }
     let mut loaded = Vec::new();
     // The helper first: the service dials it only for a viewer, but it should be there by then.
     for (label, plist) in [(HELPER_LABEL, helper_plist), (SERVICE_LABEL, service_plist)] {
-        // A loaded older copy goes first; when none is loaded this fails, which is fine.
-        let _ = launchctl(&["bootout", &format!("{domain}/{label}")]);
+        bootout(label)?;
         let path = agents.join(format!("{label}.plist"));
         std::fs::write(&path, plist).map_err(write_error(&path))?;
         let arg = path.to_string_lossy();
@@ -146,7 +162,6 @@ pub fn install(
 /// Makes the socket's folder private, since the helper refuses one others may enter. A new
 /// folder, or the default `~/.conn/run`, becomes 0700; an existing custom folder is left as it is.
 fn prepare_socket_dir(dir: &Path, is_default: bool) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     let existed = std::fs::symlink_metadata(dir).is_ok();
     config::create_private_dir(dir)?;
     if !existed || is_default {
@@ -157,15 +172,17 @@ fn prepare_socket_dir(dir: &Path, is_default: bool) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, os::unix::fs::PermissionsExt as _};
+    use std::cell::RefCell;
 
     use super::*;
 
-    const SERVICE_TEMPLATE: &str = include_str!("../resources/com.nckrtl.remote-control.plist");
-    const HELPER_TEMPLATE: &str = include_str!("../macos/Resources/com.nckrtl.conn-screen.plist");
+    const SERVICE_TEMPLATE: &str =
+        include_str!("../resources/dev.hardimpact.orbit.remote-control.plist");
+    const HELPER_TEMPLATE: &str =
+        include_str!("../macos/Resources/dev.hardimpact.orbit.remote-control.helper.plist");
 
     fn fake_app(root: &Path) -> PathBuf {
-        let app = root.join("Remote Control.app");
+        let app = root.join("Orbit Remote Control.app");
         let helper = app.join(HELPER_BUNDLE);
         for (path, text) in [
             (app.join(SERVICE_EXECUTABLE), ""),
@@ -180,7 +197,10 @@ mod tests {
             ),
         ] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
+            std::fs::write(&path, text).unwrap();
+            if text.is_empty() {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         app
     }
@@ -190,12 +210,15 @@ mod tests {
         let service = render(
             SERVICE_TEMPLATE,
             &[
-                ("__EXECUTABLE_PATH__", Path::new("/A & B/remote-control")),
+                (
+                    "__EXECUTABLE_PATH__",
+                    Path::new("/A & B/orbit-remote-control"),
+                ),
                 ("__LOG_PATH__", Path::new("/l.log")),
             ],
         )
         .unwrap();
-        assert!(service.contains("<string>/A &amp; B/remote-control</string>"));
+        assert!(service.contains("<string>/A &amp; B/orbit-remote-control</string>"));
         assert!(
             service.contains("<key>KeepAlive</key>\n\t<true/>"),
             "the service stays alive"
@@ -210,8 +233,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            helper.contains("<string>com.nckrtl.conn-screen</string>"),
-            "Factory's label"
+            helper.contains("<string>dev.hardimpact.orbit.remote-control.helper</string>"),
+            "helper label"
         );
         assert!(
             !helper.contains("<key>KeepAlive</key>"),
@@ -241,27 +264,38 @@ mod tests {
         assert_eq!(
             calls,
             vec![
-                "bootout gui/501/com.nckrtl.conn-screen".to_owned(),
-                format!(
-                    "bootstrap gui/501 {}",
-                    agents.join("com.nckrtl.conn-screen.plist").display()
-                ),
                 "bootout gui/501/com.nckrtl.remote-control".to_owned(),
+                "bootout gui/501/com.nckrtl.conn-screen".to_owned(),
+                "bootout gui/501/dev.hardimpact.orbit.remote-control.helper".to_owned(),
                 format!(
                     "bootstrap gui/501 {}",
-                    agents.join("com.nckrtl.remote-control.plist").display()
+                    agents
+                        .join("dev.hardimpact.orbit.remote-control.helper.plist")
+                        .display()
+                ),
+                "bootout gui/501/dev.hardimpact.orbit.remote-control".to_owned(),
+                format!(
+                    "bootstrap gui/501 {}",
+                    agents
+                        .join("dev.hardimpact.orbit.remote-control.plist")
+                        .display()
                 ),
             ]
         );
         let app = std::fs::canonicalize(app).unwrap();
-        let helper = std::fs::read_to_string(agents.join("com.nckrtl.conn-screen.plist")).unwrap();
+        let helper = std::fs::read_to_string(
+            agents.join("dev.hardimpact.orbit.remote-control.helper.plist"),
+        )
+        .unwrap();
         assert!(helper.contains(&format!(
-            "{}/Contents/MacOS/ConnScreen",
+            "{}/Contents/MacOS/orbit-remote-control-helper",
             app.join(HELPER_BUNDLE).display()
         )));
         assert!(helper.contains(&home.join(".conn/run/screen.sock").display().to_string()));
         let service =
-            std::fs::read_to_string(agents.join("com.nckrtl.remote-control.plist")).unwrap();
+            std::fs::read_to_string(agents.join("dev.hardimpact.orbit.remote-control.plist"))
+                .unwrap();
+        assert!(service.contains("<string>dev.hardimpact.orbit.remote-control</string>"));
         assert!(service.contains(&app.join(SERVICE_EXECUTABLE).display().to_string()));
         for dir in [home.join(".conn/run"), home.join(".orbit/remote-control")] {
             let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
@@ -274,9 +308,73 @@ mod tests {
     }
 
     #[test]
-    fn install_refuses_something_else() {
+    fn upgrade_retires_legacy_jobs_before_bootstrap_and_can_repeat() {
         let root = tempfile::tempdir().unwrap();
-        let err = install(root.path(), root.path(), 501, |_| Ok(true)).unwrap_err();
-        assert!(err.contains("not a Remote Control.app"), "{err}");
+        let home = root.path().join("home");
+        let agents = home.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let app = fake_app(root.path());
+        let legacy = ["com.nckrtl.remote-control", "com.nckrtl.conn-screen"];
+        for label in legacy {
+            std::fs::write(agents.join(format!("{label}.plist")), "old").unwrap();
+        }
+        for _ in 0..2 {
+            let calls = RefCell::new(Vec::new());
+            install(&app, &home, 501, |args| {
+                if args[0] == "bootstrap" {
+                    for label in legacy {
+                        assert!(!agents.join(format!("{label}.plist")).try_exists().unwrap());
+                        assert!(calls.borrow().contains(&format!("bootout gui/501/{label}")));
+                    }
+                }
+                calls.borrow_mut().push(args.join(" "));
+                Ok(true)
+            })
+            .unwrap();
+            let calls = calls.into_inner();
+            let loads: Vec<_> = calls
+                .iter()
+                .filter(|c| c.starts_with("bootstrap "))
+                .collect();
+            assert_eq!(loads.len(), 2);
+            assert!(loads[0].ends_with("/dev.hardimpact.orbit.remote-control.helper.plist"));
+            assert!(loads[1].ends_with("/dev.hardimpact.orbit.remote-control.plist"));
+        }
+    }
+
+    #[test]
+    fn failed_legacy_cleanup_prevents_bootstrap() {
+        let root = tempfile::tempdir().unwrap();
+        let app = fake_app(root.path());
+        let blocked = root
+            .path()
+            .join("Library/LaunchAgents/com.nckrtl.conn-screen.plist");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let err = install(&app, root.path(), 501, |args| {
+            assert_eq!(args[0], "bootout");
+            Ok(true)
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("cannot remove") && err.contains("com.nckrtl.conn-screen.plist"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn install_refuses_invalid_bundle_before_touching_jobs() {
+        let root = tempfile::tempdir().unwrap();
+        let app = fake_app(root.path());
+        let refuse = |path: &Path| {
+            install(path, root.path(), 501, |_| panic!("unexpected launchctl")).unwrap_err()
+        };
+        assert!(refuse(root.path()).contains("Orbit Remote Control.app"));
+        for exe in [
+            app.join(HELPER_BUNDLE).join(HELPER_EXECUTABLE),
+            app.join(SERVICE_EXECUTABLE),
+        ] {
+            std::fs::remove_file(&exe).unwrap();
+            assert!(refuse(&app).contains(&exe.display().to_string()));
+        }
     }
 }

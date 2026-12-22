@@ -1,4 +1,4 @@
-//! `remote-control`: the Remote Control service and its installer. See README.md.
+//! `orbit-remote-control`: the Remote Control service and its installer. See README.md.
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
@@ -13,11 +13,11 @@ use remote_control::{
 };
 
 const USAGE: &str = "usage:
-  remote-control [serve] [--listen <addr:port>] [--gateway <ip>] [--home <dir>]
+  orbit-remote-control [serve] [--listen <addr:port>] [--gateway <ip>] [--home <dir>]
       Serve guest port 3780 to the VM's default gateway (or to --gateway only).
-  remote-control install [--app <Remote Control.app>]
+  orbit-remote-control install [--app <Orbit Remote Control.app>]
       Install and load the service's and the helper's LaunchAgents for this user.
-  remote-control --version";
+  orbit-remote-control --version";
 
 fn main() {
     // Tokens issued at or before this moment are refused.
@@ -25,7 +25,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("--version") => {
-            println!("remote-control {}", env!("CARGO_PKG_VERSION"));
+            println!("orbit-remote-control {}", env!("CARGO_PKG_VERSION"));
             0
         }
         Some("--help" | "-h") => {
@@ -90,7 +90,7 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("remote-control: cannot start the runtime: {error}");
+            eprintln!("orbit-remote-control: cannot start the runtime: {error}");
             return 1;
         }
     };
@@ -103,7 +103,10 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
                 .map_err(std::io::Error::other)?,
         };
         let listener = tokio::net::TcpListener::bind(listen).await?;
-        eprintln!("remote-control: listening on {}", listener.local_addr()?);
+        eprintln!(
+            "orbit-remote-control: listening on {}",
+            listener.local_addr()?
+        );
         let service = Arc::new(Service {
             hub: Hub::new(snapshot.clone()),
             gate: Gate::new(started_ms),
@@ -112,7 +115,7 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
         tokio::select! {
             served = server::serve(listener, filter, service) => served,
             () = terminated() => {
-                eprintln!("remote-control: stopping");
+                eprintln!("orbit-remote-control: stopping");
                 Ok(())
             }
         }
@@ -120,7 +123,7 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
     match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("remote-control: {error}");
+            eprintln!("orbit-remote-control: {error}");
             1
         }
     }
@@ -142,7 +145,7 @@ async fn terminated() {
 }
 
 fn usage_error(message: &str) -> i32 {
-    eprintln!("remote-control: {message}\n{USAGE}");
+    eprintln!("orbit-remote-control: {message}\n{USAGE}");
     2
 }
 
@@ -156,7 +159,7 @@ fn run_install(args: &[String]) -> i32 {
         .map(|(_, app)| PathBuf::from(app))
         .or_else(install::bundled_app);
     let Some(app) = app else {
-        return usage_error("run the Remote Control.app copy, or name it with --app");
+        return usage_error("run the Orbit Remote Control.app copy, or name it with --app");
     };
     let Some(home) = home() else {
         return usage_error("HOME is not set");
@@ -164,10 +167,15 @@ fn run_install(args: &[String]) -> i32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     let launchctl = |args: &[&str]| {
-        std::process::Command::new("/bin/launchctl")
+        let status = std::process::Command::new("/bin/launchctl")
             .args(args)
-            .status()
-            .map(|status| status.success())
+            .status()?;
+        if args[0] == "bootout" && !status.success() && status.code() != Some(libc::ESRCH) {
+            return Err(std::io::Error::other(format!(
+                "launchctl exited with {status}"
+            )));
+        }
+        Ok(status.success())
     };
     match install::install(&app, &home, uid, launchctl) {
         Ok(message) => {
@@ -175,7 +183,7 @@ fn run_install(args: &[String]) -> i32 {
             0
         }
         Err(message) => {
-            eprintln!("remote-control install: {message}");
+            eprintln!("orbit-remote-control install: {message}");
             1
         }
     }

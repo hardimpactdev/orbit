@@ -1,7 +1,7 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-// Remote Control Helper (executable `ConnScreen`): the macOS screen helper of Remote Control.app.
+// Orbit Remote Control Helper: the macOS screen helper of Orbit Remote Control.app.
 // Copied from conn/apps/server/macos/ConnScreen; Factory keeps its own copy until "Remote Control 9".
 // See README.md.
 //
@@ -10,7 +10,7 @@ import PackageDescription
 // ScreenCaptureKit and VideoToolbox callbacks would need annotations that differ between SDKs.
 let package = Package(
     name: "ConnScreen",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS("27.0")],
     products: [
         .executable(name: "ConnScreen", targets: ["ConnScreen"]),
     ],

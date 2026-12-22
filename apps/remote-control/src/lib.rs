@@ -1,7 +1,7 @@
 //! Remote Control: a macOS VM's screen and input, served on guest TCP port 3780.
 //!
 //! The service relays between one viewer on `GET /screen/ws` and the capture and input helper
-//! (`Remote Control Helper.app`, bundle id `com.nckrtl.conn-screen`) on its Unix socket. Hub
+//! (`Orbit Remote Control Helper.app`, bundle id `dev.hardimpact.orbit.remote-control.helper`) on its Unix socket. Hub
 //! connect tokens admit each viewer; only the VM's default gateway may connect. See README.md.
 
 pub mod auth;
