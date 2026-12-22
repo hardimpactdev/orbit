@@ -41,6 +41,11 @@ mod relays;
 #[path = "mcp_nodes.rs"]
 mod mcp_nodes;
 
+#[path = "duplex.rs"]
+mod duplex;
+
+use conn_panel_service::daemon::OUTBOUND_QUEUE;
+
 /// Every service pid seen, checked gone at the end.
 static SERVICES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -106,6 +111,10 @@ const SCENARIOS: &[(&str, fn())] = &[
         relays::api_send_survives_a_killed_shell_and_observations_follow_their_owner,
     ),
     (
+        "a_burst_of_api_observations_never_evicts_the_shell",
+        relays::a_burst_of_api_observations_never_evicts_the_shell,
+    ),
+    (
         "api_send_screens_the_hub_and_never_follows_redirects",
         relays::api_send_screens_the_hub_and_never_follows_redirects,
     ),
@@ -152,6 +161,22 @@ const SCENARIOS: &[(&str, fn())] = &[
     (
         "the_nodes_relay_dials_wss_for_an_https_origin",
         mcp_nodes::the_nodes_relay_dials_wss_for_an_https_origin,
+    ),
+    (
+        "the_lifecycle_log_is_private_bounded_and_names_no_secret",
+        duplex::the_lifecycle_log_is_private_bounded_and_names_no_secret,
+    ),
+    (
+        "the_lifecycle_log_never_follows_a_symlink_or_makes_its_folder",
+        duplex::the_lifecycle_log_never_follows_a_symlink_or_makes_its_folder,
+    ),
+    (
+        "a_split_client_carries_fragmented_traffic_both_ways_then_detaches",
+        duplex::a_split_client_carries_fragmented_traffic_both_ways_then_detaches,
+    ),
+    (
+        "a_split_client_shuts_the_service_down",
+        duplex::a_split_client_shuts_the_service_down,
     ),
 ];
 
@@ -587,7 +612,9 @@ fn a_stalled_shell_is_evicted_and_the_service_keeps_serving() {
         }
         sent += 1;
     }
-    // What was written before the eviction can still be read; then the stream ends.
+    // What was written before the eviction can still be read; then the stream ends. A send
+    // the eviction cut part-way poisoned this connection and shut it down, so the next read may
+    // end at once (`IpcError::Poisoned`, reported as `Disconnected`) with the answers unread.
     let mut answers = 0;
     loop {
         match stalled.recv(within(10)) {

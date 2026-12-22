@@ -207,6 +207,9 @@ fn main() {
     conn_web::host_client::attach::set_attach_observer(Some(|note| handover::note(note)));
     // The CEF host's own lifecycle log, and a note in `handover.log` whenever a host session ends.
     handover::install_cef_host_diagnostics();
+    // The panel service's own lifecycle log, and a note in `handover.log` whenever Commander
+    // loses its connection to the service.
+    handover::install_panel_service_diagnostics();
     let guest = handover::incoming();
     if guest.is_some() {
         if let Some(ms) = ms_since_process_start() {

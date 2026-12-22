@@ -5,6 +5,7 @@
 //!                    [--disconnect-grace-ms <ms>] [--idle-exit-ms <ms>]
 //!                    [--rpc-grace-ms <ms>] [--rpc-grace-capacity <n>]
 //!                    [--rpc-reply-timeout-ms <ms>] [--max-in-flight <n>]
+//!                    [--log-file <path>]
 //! ```
 //!
 //! - `--channel` must be this build's channel: a release build refuses `dev` and a development
@@ -18,6 +19,10 @@
 //!   cleanly. It exits 0 after `ShutdownService`, a replacing client, `SIGTERM`, or
 //!   `--idle-exit-ms` (default 60000) with no session; `0` turns either timer off. A session no
 //!   shell attached for `--disconnect-grace-ms` (default 20000) is closed.
+//!
+//! - `--log-file` names the service's lifecycle log (`conn_panel_service::lifelog`), opened once
+//!   the lock is held: never through a symlink, never creating its folder, `0600`, started over
+//!   past 256 KiB. A log that cannot be opened is skipped; the service runs on without it.
 //!
 //! - A forwarded `/conn/*` request waits up to `--rpc-grace-ms` (default 1500) for a shell to
 //!   attach its session, at most `--rpc-grace-capacity` (default 32) per session; the active
@@ -55,6 +60,7 @@ mod macos {
     use conn_orbit::panels::bridge_guard::HubIdentity;
     use conn_panel_service::channel::{self, check_build_channel, parse_channel};
     use conn_panel_service::daemon::{self, DaemonConfig};
+    use conn_panel_service::lifelog::ServiceLog;
     use conn_panel_service::overrides::NodesOverrides;
     use conn_panel_service::relay::RelayLimits;
     use conn_panel_service::{EXIT_ALREADY_RUNNING, EXIT_FAILURE, READY_LINE};
@@ -107,6 +113,7 @@ mod macos {
         let mut hub_urls: Vec<String> = Vec::new();
         let mut hub_addresses: Vec<IpAddr> = Vec::new();
         let mut nodes_url = None;
+        let mut log_file = None;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -118,6 +125,7 @@ mod macos {
                     );
                 }
                 "--socket-dir" => socket_dir = Some(PathBuf::from(value()?)),
+                "--log-file" => log_file = Some(PathBuf::from(value()?)),
                 "--disconnect-grace-ms" => disconnect_grace = timer(&flag, &value()?)?,
                 "--idle-exit-ms" => idle_exit = timer(&flag, &value()?)?,
                 "--test-protocol-version" => {
@@ -188,8 +196,20 @@ mod macos {
             )),
             other => Failure::from(format!("{}: {other}", socket_dir.display())),
         })?;
+        // Under the lock, so two starting services never truncate each other's log.
+        let log = match log_file.as_deref().map(ServiceLog::open) {
+            Some(Ok(log)) => log,
+            Some(Err(err)) => {
+                // Only the failure's kind: never the path.
+                eprintln!("conn-panel-service: no lifecycle log ({:?})", err.kind());
+                ServiceLog::disabled()
+            }
+            None => ServiceLog::disabled(),
+        };
+        log.starting(channel::channel_name(channel));
         host_process::install_sigterm_flag().map_err(|err| format!("SIGTERM: {err}"))?;
         let mut config = DaemonConfig::new(channel, PeerRequirement::for_role(PeerRole::Commander));
+        config.log = log.clone();
         config.disconnect_grace = disconnect_grace;
         config.idle_exit = idle_exit;
         config.relay_limits = relay;
@@ -213,6 +233,7 @@ mod macos {
             }
         };
         let result = daemon::run(&config, &lock, ready);
+        log.exiting(result.as_ref().map_or("failed", |reason| reason.label()));
         // The socket is gone; only now may another service take the directory.
         drop(lock);
         let reason = result.map_err(|err| err.to_string())?;

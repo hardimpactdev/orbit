@@ -18,31 +18,45 @@
 //! - **Quit.** [`crate::runtime_warmup::HostQuitMode::apply`] detaches ([`detach_if_started`])
 //!   for an update restart or a completed handover, and shuts the service down
 //!   ([`shutdown_if_started`]) for every other quit. Neither starts anything.
+//! - **Full duplex.** A connected link is split ([`ServiceLink::split`]): a reader thread blocks
+//!   on the next whole message, with no deadline that could cut a frame, and a writer thread
+//!   blocks on the outbound queue. Either one's failure closes the connection for both and is
+//!   reported once, as [`RuntimeEvent::Lost`]. One event lock orders every event a connection
+//!   produces: its `Connected` before its messages, no message after its `Lost`, and its `Lost`
+//!   before the next connection's `Connected`.
+//! - **Diagnostics.** A service this process starts keeps its lifecycle log where
+//!   [`PanelServiceRuntime::set_service_log_file`] says, and every lost connection is reported to
+//!   the [`PanelServiceRuntime::set_lost_hook`] hook as fixed categories ([`LostReport`]).
 //!
 //! Release builds start only the verified `Contents/MacOS/conn-panel-service` of their own
 //! official bundle. Development builds take `CONN_PANEL_SERVICE_BIN`, else the service beside
 //! their executable, in a socket directory of their own for each executable and profile.
 
-use conn_panel_service::client::{ClientError, ClientOptions, PanelServiceClient};
+use conn_panel_service::client::{
+    ClientControl, ClientError, ClientOptions, ClientReader, ClientWriter, PanelServiceClient,
+    SplitClient,
+};
+use conn_panel_service::daemon::WRITE_TIMEOUT;
 pub use conn_panel_service_proto::{
     BridgeSessionId, CefHostIncarnation, McpContextConfig, McpEditorScope, ServiceToShell,
     SessionConfig, ShellToService,
 };
 use conn_web::AppChannel;
-use conn_web::ipc::ReadLimit;
+use conn_web::ipc::{IpcError, ReadLimit};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long a recovery pass looks for a running service.
 const RECOVERY_BUDGET: Duration = Duration::from_secs(3);
-/// How long the link thread waits for a message before it sends what is queued.
-const LINK_POLL: Duration = Duration::from_millis(20);
 /// How long a quit waits for a connection under way to end.
 const CANCEL_WAIT: Duration = Duration::from_secs(5);
+/// How long a shutdown waits for the service to answer `ShutdownService` (`ServiceExiting`, or
+/// the end of the stream) before it closes the connection and waits for the process.
+const SHUTDOWN_ACK: Duration = Duration::from_secs(5);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -52,34 +66,121 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // Links and connectors
 // ---------------------------------------------------------------------------------------------
 
-/// Why a link's read ended.
-#[derive(Debug, PartialEq, Eq)]
-pub enum LinkError {
-    /// Nothing arrived in time.
-    Timeout,
-    /// The service is gone.
-    Closed(String),
+/// A link failure, reduced to a fixed category that is safe to log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkErrorKind {
+    /// The service closed the connection, or it was closed here.
+    Disconnected,
+    /// A deadline passed (a write the service did not take in time).
+    TimedOut,
+    /// A wait was cancelled.
+    Cancelled,
+    /// A message that could not be encoded or decoded.
+    Codec,
+    /// An ill-formed frame.
+    Malformed,
+    /// An operating-system error.
+    Io,
+    /// Anything else.
+    Other,
 }
 
-/// One connection to a service.
-pub trait ServiceLink: Send {
-    /// Sends `command`.
+impl LinkErrorKind {
+    /// The fixed label a log line carries.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Disconnected => "disconnected",
+            Self::TimedOut => "timed_out",
+            Self::Cancelled => "cancelled",
+            Self::Codec => "codec",
+            Self::Malformed => "malformed",
+            Self::Io => "io",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Why a link ended: the service is gone, or the connection to it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkError {
+    /// What kind of failure; the only part that is ever logged.
+    pub kind: LinkErrorKind,
+    /// The failure's text, for [`PanelServiceRuntime::failure`] only.
+    pub why: String,
+}
+
+impl LinkError {
+    /// A failure of `kind`, described by `why`.
+    #[must_use]
+    pub fn new(kind: LinkErrorKind, why: impl Into<String>) -> Self {
+        Self {
+            kind,
+            why: why.into(),
+        }
+    }
+}
+
+/// The receiving half of a split link, owned by the runtime's reader thread.
+pub trait LinkReader: Send {
+    /// Waits as long as it takes for the next whole message.
+    ///
+    /// # Errors
+    ///
+    /// Why the link ended: the connection is gone then, for both halves.
+    fn recv(&mut self) -> Result<ServiceToShell, LinkError>;
+}
+
+/// The sending half of a split link, owned by the runtime's writer thread.
+pub trait LinkWriter: Send {
+    /// Sends `command`, written whole within the link's write timeout.
     ///
     /// # Errors
     ///
     /// Why it could not be sent; the link is gone then.
-    fn send(&mut self, command: &ShellToService) -> Result<(), String>;
-    /// Receives the next message within `wait`.
+    fn send(&mut self, command: &ShellToService) -> Result<(), LinkError>;
+}
+
+/// What the runtime keeps of a split link besides its halves.
+pub trait LinkControl: Send + Sync {
+    /// Closes the connection both ways at once, from any thread: a blocked read or write ends.
+    /// Idempotent.
+    fn disconnect(&self);
+    /// Closes the connection, then waits for a service asked to stop to exit (killing one this
+    /// process spawned after its exit grace).
+    fn wait_exit(&self);
+}
+
+/// A link split for its reader and writer threads ([`ServiceLink::split`]).
+pub struct LinkHalves {
+    /// For the reader thread.
+    pub reader: Box<dyn LinkReader>,
+    /// For the writer thread.
+    pub writer: Box<dyn LinkWriter>,
+    /// For the runtime.
+    pub control: Box<dyn LinkControl>,
+}
+
+impl std::fmt::Debug for LinkHalves {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkHalves").finish_non_exhaustive()
+    }
+}
+
+/// One connection to a service.
+pub trait ServiceLink: Send {
+    /// The service's process id.
+    fn service_pid(&self) -> u32;
+    /// Splits the link for a dedicated reader thread and a dedicated writer thread.
     ///
     /// # Errors
     ///
-    /// [`LinkError::Timeout`], or [`LinkError::Closed`] when the service is gone.
-    fn recv(&mut self, wait: Duration) -> Result<ServiceToShell, LinkError>;
-    /// The service's process id.
-    fn service_pid(&self) -> u32;
-    /// Lets go of the service and leaves it running.
+    /// Why it could not be split; the link is closed then.
+    fn split(self: Box<Self>) -> Result<LinkHalves, LinkError>;
+    /// Lets go of the service and leaves it running. For a link that was never split (a
+    /// connection that settled after a quit).
     fn detach(self: Box<Self>);
-    /// Stops the service.
+    /// Stops the service. For a link that was never split.
     fn shutdown(self: Box<Self>);
 }
 
@@ -100,21 +201,64 @@ pub trait Connector: Send + Sync {
     -> Result<Option<Box<dyn ServiceLink>>, String>;
 }
 
-impl ServiceLink for PanelServiceClient {
-    fn send(&mut self, command: &ShellToService) -> Result<(), String> {
-        PanelServiceClient::send(self, command).map_err(|err| err.to_string())
+/// A client failure as a [`LinkError`].
+fn link_error(err: &ClientError) -> LinkError {
+    let kind = match err {
+        ClientError::Disconnected => LinkErrorKind::Disconnected,
+        ClientError::TimedOut(_) => LinkErrorKind::TimedOut,
+        ClientError::Cancelled => LinkErrorKind::Cancelled,
+        ClientError::Codec(_) => LinkErrorKind::Codec,
+        ClientError::Ipc(IpcError::Malformed(_)) => LinkErrorKind::Malformed,
+        ClientError::Ipc(IpcError::Codec(_)) => LinkErrorKind::Codec,
+        ClientError::Ipc(IpcError::Io(_)) => LinkErrorKind::Io,
+        _ => LinkErrorKind::Other,
+    };
+    LinkError::new(kind, err.to_string())
+}
+
+impl LinkReader for ClientReader {
+    fn recv(&mut self) -> Result<ServiceToShell, LinkError> {
+        ClientReader::recv(self).map_err(|err| link_error(&err))
+    }
+}
+
+impl LinkWriter for ClientWriter {
+    fn send(&mut self, command: &ShellToService) -> Result<(), LinkError> {
+        ClientWriter::send(self, command).map_err(|err| link_error(&err))
+    }
+}
+
+impl LinkControl for ClientControl {
+    fn disconnect(&self) {
+        ClientControl::disconnect(self);
     }
 
-    fn recv(&mut self, wait: Duration) -> Result<ServiceToShell, LinkError> {
-        match PanelServiceClient::recv(self, ReadLimit::new(Instant::now() + wait, None)) {
-            Ok(message) => Ok(message),
-            Err(ClientError::TimedOut(_)) => Err(LinkError::Timeout),
-            Err(err) => Err(LinkError::Closed(err.to_string())),
+    fn wait_exit(&self) {
+        if let Err(err) = ClientControl::wait_exit(self) {
+            log::warn!(
+                "the panel service did not shut down cleanly ({})",
+                link_error(&err).kind.label()
+            );
         }
     }
+}
 
+impl ServiceLink for PanelServiceClient {
     fn service_pid(&self) -> u32 {
         PanelServiceClient::service_pid(self)
+    }
+
+    fn split(self: Box<Self>) -> Result<LinkHalves, LinkError> {
+        let SplitClient {
+            reader,
+            writer,
+            control,
+        } = PanelServiceClient::split(*self).map_err(|err| link_error(&err))?;
+        Ok(LinkHalves {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            control: Box::new(control),
+        })
     }
 
     fn detach(self: Box<Self>) {
@@ -122,11 +266,13 @@ impl ServiceLink for PanelServiceClient {
     }
 
     fn shutdown(self: Box<Self>) {
-        if let Err(err) = PanelServiceClient::shutdown(
-            *self,
-            ReadLimit::new(Instant::now() + Duration::from_secs(5), None),
-        ) {
-            log::warn!("the panel service did not shut down cleanly: {err}");
+        if let Err(err) =
+            PanelServiceClient::shutdown(*self, ReadLimit::new(Instant::now() + SHUTDOWN_ACK, None))
+        {
+            log::warn!(
+                "the panel service did not shut down cleanly ({})",
+                link_error(&err).kind.label()
+            );
         }
     }
 }
@@ -169,6 +315,13 @@ impl ClientConnector {
     #[must_use]
     pub fn options(&self) -> &ClientOptions {
         &self.options
+    }
+
+    /// This connector with a service it starts keeping its lifecycle log at `path`.
+    #[must_use]
+    pub fn with_log_file(mut self, path: Option<PathBuf>) -> Self {
+        self.options.log_file = path;
+        self
     }
 }
 
@@ -297,6 +450,40 @@ pub enum RuntimeEvent {
 
 type Listener = Arc<dyn Fn(&RuntimeEvent) + Send + Sync>;
 
+/// Which half of a connection ended it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LostSide {
+    /// The reader: the service closed the connection or sent something malformed.
+    ReaderEnded,
+    /// The writer: a command could not be written in time.
+    WriterFailed,
+}
+
+impl LostSide {
+    /// The fixed label a log line carries.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReaderEnded => "reader_ended",
+            Self::WriterFailed => "writer_failed",
+        }
+    }
+}
+
+/// A lost connection, as fixed categories only: nothing the service sent, no path, no URL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LostReport {
+    /// The service's process id.
+    pub pid: u32,
+    /// Which half ended it.
+    pub side: LostSide,
+    /// The failure's category.
+    pub kind: LinkErrorKind,
+}
+
+/// Told of every connection the runtime lost ([`PanelServiceRuntime::set_lost_hook`]).
+pub type LostHook = Arc<dyn Fn(&LostReport) + Send + Sync>;
+
 /// How this process leaves the service when it quits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceQuit {
@@ -339,6 +526,14 @@ pub struct PanelServiceRuntime {
     recovery_attempts: AtomicU64,
     /// Listeners of every runtime event.
     listeners: Mutex<Vec<Listener>>,
+    /// Orders every event: taken before `state` by whatever emits, and held across the emit.
+    events: Mutex<()>,
+    /// The lifecycle log of a service this process starts.
+    service_log_file: Mutex<Option<PathBuf>>,
+    /// Told of every lost connection.
+    lost_hook: Mutex<Option<LostHook>>,
+    /// Link reader and writer threads running now.
+    link_threads: AtomicUsize,
 }
 
 impl std::fmt::Debug for PanelServiceRuntime {
@@ -350,11 +545,24 @@ impl std::fmt::Debug for PanelServiceRuntime {
     }
 }
 
-/// A connected service: its link, behind the thread that pumps it.
+/// A connected service: its split link, a reader thread and a writer thread.
 struct Live {
-    link: Mutex<Option<Box<dyn ServiceLink>>>,
-    outbound: Mutex<mpsc::Sender<ShellToService>>,
+    /// The writer thread's queue; taken (dropped) on a quit and on the loss, so a writer blocked
+    /// on it always ends.
+    outbound: Mutex<Option<mpsc::Sender<ShellToService>>>,
+    /// Closes the connection under both threads; owns the service process.
+    control: Box<dyn LinkControl>,
+    /// Set by a quit: the threads report nothing from now on.
     stop: AtomicBool,
+    /// Set once the loss of this connection was handled.
+    lost: AtomicBool,
+    /// Whether the reader saw `ServiceExiting` during a quit, or the end of the stream.
+    exit_seen: Mutex<bool>,
+    exit_changed: Condvar,
+    /// Whether the writer is inside a send: a connection that ends then is the writer's to
+    /// report, since a write cut part-way closes the socket under the reader too.
+    writing: Mutex<bool>,
+    writing_changed: Condvar,
     pid: u32,
 }
 
@@ -384,7 +592,34 @@ impl PanelServiceRuntime {
             spawn_attempts: AtomicU64::new(0),
             recovery_attempts: AtomicU64::new(0),
             listeners: Mutex::new(Vec::new()),
+            events: Mutex::new(()),
+            service_log_file: Mutex::new(None),
+            lost_hook: Mutex::new(None),
+            link_threads: AtomicUsize::new(0),
         }
+    }
+
+    /// How many link reader and writer threads run now: two per connection, none once it ended.
+    #[must_use]
+    pub fn link_threads(&self) -> usize {
+        self.link_threads.load(Ordering::Acquire)
+    }
+
+    /// Where a service this runtime starts keeps its lifecycle log; `None` keeps none. Applies
+    /// to connectors configured afterwards ([`ClientConnector::with_log_file`]).
+    pub fn set_service_log_file(&self, path: Option<PathBuf>) {
+        *lock(&self.service_log_file) = path;
+    }
+
+    /// See [`PanelServiceRuntime::set_service_log_file`].
+    #[must_use]
+    pub fn service_log_file(&self) -> Option<PathBuf> {
+        lock(&self.service_log_file).clone()
+    }
+
+    /// Sets the hook told of every lost connection, as fixed categories ([`LostReport`]).
+    pub fn set_lost_hook(&self, hook: Option<LostHook>) {
+        *lock(&self.lost_hook) = hook;
     }
 
     /// Sets how the runtime reaches a service. Without a connector nothing ever connects.
@@ -497,8 +732,10 @@ impl PanelServiceRuntime {
             _ => return Err("the panel service is not connected".into()),
         };
         lock(&live.outbound)
-            .send(command)
-            .map_err(|_| "the panel service connection ended".to_owned())
+            .as_ref()
+            .ok_or(())
+            .and_then(|outbound| outbound.send(command).map_err(|_| ()))
+            .map_err(|()| "the panel service connection ended".to_owned())
     }
 
     /// Holds every connection until [`PanelServiceRuntime::release_hold`]: another Commander
@@ -623,6 +860,9 @@ impl PanelServiceRuntime {
     }
 
     fn settle(&'static self, result: Result<Option<Box<dyn ServiceLink>>, String>, spawning: bool) {
+        // Before `state`: a new connection's `Connected` waits for the last one's `Lost`, and
+        // its reader's first message waits for its `Connected`.
+        let events = lock(&self.events);
         let mut state = lock(&self.state);
         let quitting = state.quitting;
         let upgrade = !spawning && std::mem::take(&mut state.wanted);
@@ -631,6 +871,7 @@ impl PanelServiceRuntime {
             Ok(Some(link)) if quitting.is_some() => {
                 state.phase = Phase::Failed("the panel service was quit".into());
                 drop(state);
+                drop(events);
                 match quitting {
                     Some(ServiceQuit::Shutdown) => link.shutdown(),
                     _ => link.detach(),
@@ -638,17 +879,29 @@ impl PanelServiceRuntime {
                 self.changed.notify_all();
                 return;
             }
-            Ok(Some(link)) => {
-                let live = Live::start(link, self);
-                state.phase = Phase::Running(live);
-                if !spawning {
-                    self.recovery_generation.fetch_add(1, Ordering::AcqRel);
+            Ok(Some(link)) => match Live::start(link, self) {
+                Ok(live) => {
+                    state.phase = Phase::Running(live);
+                    if !spawning {
+                        self.recovery_generation.fetch_add(1, Ordering::AcqRel);
+                    }
+                    event = Some(RuntimeEvent::Connected {
+                        recovered: !spawning,
+                    });
+                    None
                 }
-                event = Some(RuntimeEvent::Connected {
-                    recovered: !spawning,
-                });
-                None
-            }
+                Err(err) => {
+                    log::warn!(
+                        "the panel service link could not start ({})",
+                        err.kind.label()
+                    );
+                    state.phase = Phase::Failed(err.why);
+                    if !spawning {
+                        event = Some(RuntimeEvent::NothingToRecover);
+                    }
+                    upgrade.then_some(())
+                }
+            },
             Ok(None) => {
                 state.phase = Phase::Idle;
                 event = Some(RuntimeEvent::NothingToRecover);
@@ -668,30 +921,63 @@ impl PanelServiceRuntime {
         if let Some(event) = event {
             self.emit(&event);
         }
+        drop(events);
         if outcome.is_some() {
             // A panel asked while the recovery look ran and found nothing: start one now.
             self.request();
         }
     }
 
-    /// The link thread's report that the service is gone.
-    fn lost(&self, live: &Arc<Live>, why: &str) {
-        let mut state = lock(&self.state);
-        if let Phase::Running(current) = &state.phase
-            && Arc::ptr_eq(current, live)
-        {
-            log::warn!("the panel service connection ended: {why}");
-            state.phase = Phase::Failed(why.to_owned());
-            drop(state);
-            self.changed.notify_all();
-            self.emit(&RuntimeEvent::Lost);
-            return;
-        }
-        drop(state);
-        self.changed.notify_all();
+    /// Whether `live` is the running connection now.
+    fn is_current(&self, live: &Arc<Live>) -> bool {
+        matches!(&lock(&self.state).phase, Phase::Running(current) if Arc::ptr_eq(current, live))
     }
 
-    fn deliver(&self, message: ServiceToShell) {
+    /// A thread's report that `live` ended. Handled once per connection: both halves are closed
+    /// and, unless a quit or a newer connection took its place, `Lost` is emitted.
+    fn lost(&self, live: &Arc<Live>, side: LostSide, err: &LinkError) {
+        let events = lock(&self.events);
+        if live.lost.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // The writer ends once its queue is drained; the reader once the socket is closed.
+        live.close_outbound();
+        live.control.disconnect();
+        let mut state = lock(&self.state);
+        let current = matches!(&state.phase, Phase::Running(current) if Arc::ptr_eq(current, live));
+        if !current || live.stop.load(Ordering::Acquire) {
+            drop(state);
+            drop(events);
+            self.changed.notify_all();
+            return;
+        }
+        log::warn!(
+            "the panel service connection ended ({}: {})",
+            side.label(),
+            err.kind.label()
+        );
+        state.phase = Phase::Failed(err.why.clone());
+        drop(state);
+        self.changed.notify_all();
+        let report = LostReport {
+            pid: live.pid,
+            side,
+            kind: err.kind,
+        };
+        let hook = lock(&self.lost_hook).clone();
+        if let Some(hook) = hook {
+            hook(&report);
+        }
+        self.emit(&RuntimeEvent::Lost);
+        drop(events);
+    }
+
+    /// A message of `live`'s, emitted only while `live` is the running connection and not lost.
+    fn deliver(&self, live: &Arc<Live>, message: ServiceToShell) {
+        let _events = lock(&self.events);
+        if live.lost.load(Ordering::Acquire) || !self.is_current(live) {
+            return;
+        }
         self.emit(&RuntimeEvent::Message(message));
     }
 
@@ -757,73 +1043,178 @@ impl PanelServiceRuntime {
 }
 
 impl Live {
-    fn start(link: Box<dyn ServiceLink>, runtime: &'static PanelServiceRuntime) -> Arc<Self> {
-        let (tx, rx) = mpsc::channel::<ShellToService>();
+    /// Splits `link` and starts its reader and writer threads. Their first events wait for the
+    /// caller's (`settle`'s) event lock.
+    fn start(
+        link: Box<dyn ServiceLink>,
+        runtime: &'static PanelServiceRuntime,
+    ) -> Result<Arc<Self>, LinkError> {
         let pid = link.service_pid();
+        let LinkHalves {
+            reader,
+            writer,
+            control,
+        } = link.split()?;
+        let (tx, rx) = mpsc::channel::<ShellToService>();
         let live = Arc::new(Self {
-            link: Mutex::new(Some(link)),
-            outbound: Mutex::new(tx),
+            outbound: Mutex::new(Some(tx)),
+            control,
             stop: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            exit_seen: Mutex::new(false),
+            exit_changed: Condvar::new(),
+            writing: Mutex::new(false),
+            writing_changed: Condvar::new(),
             pid,
         });
-        let pump = Arc::clone(&live);
-        let spawned = std::thread::Builder::new()
-            .name("conn-panel-service-link".into())
-            .spawn(move || pump.pump(&rx, runtime));
-        if let Err(err) = spawned {
-            log::warn!("could not start the panel service link thread: {err}");
-        }
-        live
+        let spawn_failed = |err: std::io::Error| {
+            live.close_outbound();
+            live.control.disconnect();
+            LinkError::new(
+                LinkErrorKind::Other,
+                format!("could not start the panel service link thread: {err}"),
+            )
+        };
+        let writing = Arc::clone(&live);
+        runtime.link_threads.fetch_add(1, Ordering::AcqRel);
+        std::thread::Builder::new()
+            .name("conn-panel-service-writer".into())
+            .spawn(move || {
+                writing.write_loop(writer, &rx, runtime);
+                runtime.link_threads.fetch_sub(1, Ordering::AcqRel);
+            })
+            .map_err(|err| {
+                runtime.link_threads.fetch_sub(1, Ordering::AcqRel);
+                spawn_failed(err)
+            })?;
+        let reading = Arc::clone(&live);
+        runtime.link_threads.fetch_add(1, Ordering::AcqRel);
+        std::thread::Builder::new()
+            .name("conn-panel-service-reader".into())
+            .spawn(move || {
+                reading.read_loop(reader, runtime);
+                runtime.link_threads.fetch_sub(1, Ordering::AcqRel);
+            })
+            .map_err(|err| {
+                runtime.link_threads.fetch_sub(1, Ordering::AcqRel);
+                spawn_failed(err)
+            })?;
+        Ok(live)
     }
 
-    fn pump(
+    /// Blocks on each message as long as it takes; delivers it unless a quit is under way.
+    fn read_loop(self: Arc<Self>, mut reader: Box<dyn LinkReader>, runtime: &PanelServiceRuntime) {
+        let err = loop {
+            match reader.recv() {
+                Ok(message) if self.stop.load(Ordering::Acquire) => {
+                    // A shutdown waits for this answer; nothing is delivered after a quit.
+                    if message == ServiceToShell::ServiceExiting {
+                        self.saw_exit();
+                    }
+                }
+                Ok(message) => runtime.deliver(&self, message),
+                Err(err) => break err,
+            }
+        };
+        self.saw_exit();
+        // A send under way ends within its own deadline; if it fails, the loss is its to report.
+        self.wait_not_writing(WRITE_TIMEOUT + Duration::from_secs(1));
+        runtime.lost(&self, LostSide::ReaderEnded, &err);
+    }
+
+    /// Blocks on the queue; ends once it is dropped and drained, or on the first failed write.
+    fn write_loop(
         self: Arc<Self>,
+        mut writer: Box<dyn LinkWriter>,
         outbound: &mpsc::Receiver<ShellToService>,
         runtime: &PanelServiceRuntime,
     ) {
-        loop {
-            if self.stop.load(Ordering::Acquire) {
+        while let Ok(command) = outbound.recv() {
+            self.set_writing(true);
+            let sent = writer.send(&command);
+            if let Err(err) = sent {
+                // The reader must not wait on a connection the writer gave up on.
+                self.control.disconnect();
+                runtime.lost(&self, LostSide::WriterFailed, &err);
+                self.set_writing(false);
                 return;
             }
-            let mut guard = lock(&self.link);
-            let Some(link) = guard.as_mut() else {
-                return;
-            };
-            let mut ended = None;
-            while let Ok(command) = outbound.try_recv() {
-                if let Err(why) = link.send(&command) {
-                    ended = Some(why);
-                    break;
-                }
-            }
-            if ended.is_none() {
-                match link.recv(LINK_POLL) {
-                    Ok(message) => {
-                        drop(guard);
-                        runtime.deliver(message);
-                        continue;
-                    }
-                    Err(LinkError::Timeout) => {}
-                    Err(LinkError::Closed(why)) => ended = Some(why),
-                }
-            }
-            drop(guard);
-            if let Some(why) = ended {
-                if !self.stop.load(Ordering::Acquire) {
-                    runtime.lost(&self, &why);
-                }
-                return;
-            }
+            self.set_writing(false);
         }
     }
 
+    fn set_writing(&self, writing: bool) {
+        *lock(&self.writing) = writing;
+        self.writing_changed.notify_all();
+    }
+
+    /// Waits up to `wait` for the writer to leave a send.
+    fn wait_not_writing(&self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        let mut writing = lock(&self.writing);
+        while *writing {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            writing = self
+                .writing_changed
+                .wait_timeout(writing, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Drops the writer's queue: the writer sends what is queued and ends.
+    fn close_outbound(&self) {
+        drop(lock(&self.outbound).take());
+    }
+
+    fn saw_exit(&self) {
+        *lock(&self.exit_seen) = true;
+        self.exit_changed.notify_all();
+    }
+
+    /// Waits up to `wait` for the reader to see `ServiceExiting` or the end of the stream.
+    fn wait_exit_seen(&self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        let mut seen = lock(&self.exit_seen);
+        while !*seen {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            seen = self
+                .exit_changed
+                .wait_timeout(seen, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+
     fn stop(&self, mode: ServiceQuit) {
+        // From here the reader delivers nothing and only watches for `ServiceExiting`: the
+        // shutdown's waiter is in place before `ShutdownService` is queued.
         self.stop.store(true, Ordering::Release);
-        let link = lock(&self.link).take();
-        if let Some(link) = link {
-            match mode {
-                ServiceQuit::Detach => link.detach(),
-                ServiceQuit::Shutdown => link.shutdown(),
+        match mode {
+            ServiceQuit::Detach => {
+                self.close_outbound();
+                self.control.disconnect();
+            }
+            ServiceQuit::Shutdown => {
+                let queued = lock(&self.outbound)
+                    .take()
+                    .is_some_and(|outbound| outbound.send(ShellToService::ShutdownService).is_ok());
+                // The queue is dropped: the writer flushes `ShutdownService` and ends, while
+                // both halves stay open for the answer.
+                if queued && !self.wait_exit_seen(SHUTDOWN_ACK) {
+                    log::warn!("the panel service did not acknowledge the shutdown in time");
+                }
+                self.control.disconnect();
+                if queued {
+                    self.control.wait_exit();
+                }
             }
         }
     }
@@ -857,7 +1248,10 @@ fn configure_global() {
         }
     };
     match ClientConnector::for_commander(&exe) {
-        Ok(Some(connector)) => runtime().set_connector(Arc::new(connector)),
+        Ok(Some(connector)) => {
+            let connector = connector.with_log_file(runtime().service_log_file());
+            runtime().set_connector(Arc::new(connector));
+        }
         Ok(None) => log::info!("this Commander has no panel service"),
         Err(why) => log::error!("the bundled panel service does not verify: {why}"),
     }

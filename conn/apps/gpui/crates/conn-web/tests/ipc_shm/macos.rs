@@ -114,6 +114,14 @@ const TESTS: &[(&str, fn())] = &[
         "a_first_frame_replaced_is_read_after_its_sender_left",
         a_first_frame_replaced_is_read_after_its_sender_left,
     ),
+    (
+        "an_idle_read_deadline_is_retryable_and_leaves_the_stream_aligned",
+        an_idle_read_deadline_is_retryable_and_leaves_the_stream_aligned,
+    ),
+    (
+        "a_read_cut_mid_frame_poisons_the_connection_and_every_clone",
+        a_read_cut_mid_frame_poisons_the_connection_and_every_clone,
+    ),
 ];
 
 /// Runs the child role named by `CONN_WEB_IPC_CHILD`, or else every test whose name contains the
@@ -881,6 +889,10 @@ fn malformed_scm_rights_messages_are_refused_and_their_descriptors_closed() {
     let (message, fd) = host.recv_message::<Preamble>().expect("valid message");
     assert_eq!(message, Preamble::Hello(hello()), "stream still aligned");
     assert!(fd.is_none(), "no descriptor");
+    assert!(
+        !host.is_poisoned(),
+        "a whole frame refused for what it holds never poisons"
+    );
 }
 
 fn disconnects_are_clean() {
@@ -1163,8 +1175,20 @@ fn a_send_deadline_is_absolute_across_partial_writes() {
         "the deadline is absolute: {took:?}"
     );
 
+    // The frame was cut part-way: the connection is poisoned and shut down for every handle.
+    assert!(host.is_poisoned(), "a cut write poisons");
+    assert!(
+        matches!(host.send(b"{}", None), Err(IpcError::Poisoned)),
+        "no send after a cut frame"
+    );
+    assert!(
+        matches!(host.recv(), Err(IpcError::Poisoned)),
+        "no receive after a cut frame"
+    );
+
     // A stalled reader: an explicit deadline bounds the send the same way.
     let (_server, mut host, _client) = pair(&root.path().join("ns2"));
+    let mut clone = host.try_clone().expect("clone");
     let started = Instant::now();
     let mut failed = None;
     for _ in 0..64 {
@@ -1177,6 +1201,21 @@ fn a_send_deadline_is_absolute_across_partial_writes() {
     assert!(
         matches!(failed, Some(IpcError::Disconnected)),
         "a stalled reader: {failed:?}"
+    );
+    assert!(clone.is_poisoned(), "the poison is shared with clones");
+    assert!(
+        matches!(
+            clone.send_until(b"{}", None, Some(Instant::now() + Duration::from_secs(1))),
+            Err(IpcError::Poisoned)
+        ),
+        "the clone sends nothing"
+    );
+    assert!(
+        matches!(
+            clone.recv_limited(ipc::ReadLimit::new(Instant::now() + TIMEOUT, None)),
+            Err(IpcError::Poisoned)
+        ),
+        "the clone receives nothing"
     );
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -1294,4 +1333,111 @@ fn a_first_frame_replaced_is_read_after_its_sender_left() {
         ),
         "fails closed: {refused:?}"
     );
+}
+
+fn an_idle_read_deadline_is_retryable_and_leaves_the_stream_aligned() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = socket_dir(&root);
+    let (_server, mut host, mut client) = pair(&dir);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    // Nothing of a frame arrived: the wait may end and be tried again, as often as it likes.
+    for _ in 0..3 {
+        let limit = ipc::ReadLimit::new(Instant::now() + Duration::from_millis(30), Some(&cancel));
+        assert!(
+            matches!(host.recv_limited(limit), Err(IpcError::TimedOut)),
+            "an idle deadline"
+        );
+    }
+    cancel.store(true, std::sync::atomic::Ordering::Release);
+    let limit = ipc::ReadLimit::new(Instant::now() + TIMEOUT, Some(&cancel));
+    assert!(
+        matches!(host.recv_limited(limit), Err(IpcError::Cancelled)),
+        "an idle cancel"
+    );
+    assert!(!host.is_poisoned(), "an idle wait never poisons");
+    client.send(b"{\"after\":1}", None).expect("send");
+    let limit = ipc::ReadLimit::new(Instant::now() + TIMEOUT, None);
+    let received = host.recv_limited(limit).expect("the next frame, whole");
+    assert_eq!(received.payload, b"{\"after\":1}", "aligned on the frame");
+}
+
+fn a_read_cut_mid_frame_poisons_the_connection_and_every_clone() {
+    let root = tempfile::tempdir().expect("tempdir");
+    // Each way a read can end after part of a frame came in.
+    for case in [
+        "timed_out_in_payload",
+        "timed_out_in_header",
+        "cancelled",
+        "truncated_payload",
+        "truncated_header",
+        "over_the_size_limit",
+    ] {
+        let dir = root.path().join(case);
+        let (_server, mut host, client) = pair(&dir);
+        let mut clone = host.try_clone().expect("clone");
+        let mut bytes = header(16, 0);
+        match case {
+            "timed_out_in_header" | "truncated_header" => bytes.truncate(3),
+            "over_the_size_limit" => {
+                bytes = header(u32::MAX, 0);
+            }
+            _ => bytes.extend(b"{\"cut\""),
+        }
+        ipc::send_raw_for_tests(&client, &bytes, &[]).expect("part of a frame");
+        if case.starts_with("truncated") {
+            client.shutdown();
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            if case == "cancelled" {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(60));
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                });
+            }
+            let wait = if case.starts_with("timed_out") {
+                Duration::from_millis(60)
+            } else {
+                TIMEOUT
+            };
+            host.recv_limited(ipc::ReadLimit::new(Instant::now() + wait, Some(&cancel)))
+        });
+        // The read's own error comes back.
+        match case {
+            "timed_out_in_payload" | "timed_out_in_header" => {
+                assert!(
+                    matches!(result, Err(IpcError::TimedOut)),
+                    "{case}: {result:?}"
+                );
+            }
+            "cancelled" => {
+                assert!(
+                    matches!(result, Err(IpcError::Cancelled)),
+                    "{case}: {result:?}"
+                );
+            }
+            _ => assert!(
+                matches!(result, Err(IpcError::Malformed(_))),
+                "{case}: {result:?}"
+            ),
+        }
+        assert!(host.is_poisoned() && clone.is_poisoned(), "{case}");
+        // Never resumed: every later call on any handle refuses.
+        let limit = ipc::ReadLimit::new(Instant::now() + TIMEOUT, None);
+        assert!(
+            matches!(host.recv_limited(limit), Err(IpcError::Poisoned)),
+            "{case}"
+        );
+        assert!(matches!(clone.recv(), Err(IpcError::Poisoned)), "{case}");
+        assert!(
+            matches!(clone.send(b"{}", None), Err(IpcError::Poisoned)),
+            "{case}"
+        );
+        // The stream was shut down: the peer sees it end.
+        let mut client = client;
+        assert!(
+            matches!(client.recv(), Err(IpcError::Disconnected)),
+            "{case}: the peer sees the end"
+        );
+    }
 }
