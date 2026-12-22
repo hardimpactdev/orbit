@@ -33,8 +33,8 @@ impl Restart {
     }
 
     /// Detects only the service that owns this process, without changing systemd state.
-    pub async fn detect(desktop: bool) -> Self {
-        if desktop || !cfg!(target_os = "linux") {
+    pub async fn detect() -> Self {
+        if !cfg!(target_os = "linux") {
             return Self::default();
         }
         let in_service = tokio::task::spawn_blocking(|| {

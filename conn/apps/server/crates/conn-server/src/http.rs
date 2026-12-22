@@ -1684,25 +1684,11 @@ mod tests {
         assert!(!server.auth.has_session_labeled("Orbit Gateway").unwrap());
     }
 
-    /// The local callers keep their own routes only: the desktop by its validated bootstrap
-    /// credential (a loopback connection alone proves nothing), the agent relay at its purpose's
-    /// scopes, and thread MCP tokens on `/mcp` only, each bound to its own MCP session.
+    /// Loopback alone grants no access. Agent and thread credentials keep their own scopes.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_keeps_desktop_relay_threads_and_registration() {
         let server = Incoming::start("local", true).await;
-        // Desktop.
-        let credential = auth::random_hex(32);
-        server
-            .auth
-            .set_desktop_bootstrap(auth::DesktopBootstrap::new(credential.clone(), None, false));
-        let (status, reply) = server.exchange(&auth::random_hex(32), "Conn").await;
-        assert_eq!(status, 401, "a wrong desktop credential: {reply}");
-        let (status, reply) = server.exchange(&credential, "Conn").await;
-        assert_eq!(status, 200, "{reply}");
-        let desktop = serde_json::from_str::<Value>(&reply).unwrap()["access_token"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let desktop = server.cli(None, "Conn", Incoming::standard());
         assert!(server.signed_in(&desktop).await);
         assert_eq!(
             server
@@ -1913,35 +1899,21 @@ mod tests {
         assert_eq!(status, 200, "the Hub session lost its MCP session: {reply}");
     }
 
-    /// The desktop's route opens only for its validated bootstrap credential: loopback proves
-    /// nothing, a wrong, absent, expired or unexchanged credential gets nothing, and a desktop
-    /// session that names itself the Gateway finds no route that mints a held code.
     #[tokio::test(flavor = "current_thread")]
-    async fn incoming_access_gives_the_desktop_route_only_to_its_credential() {
+    async fn auth_rejects_retired_desktop_credentials_even_on_loopback() {
         let server = Incoming::start("desktop", true).await;
         let before = server.grants();
-        // No bootstrap is set yet.
-        let (status, reply) = server.exchange(&auth::random_hex(32), "Conn").await;
-        assert_eq!(status, 401, "no desktop credential is set: {reply}");
-        for credential in ["desktop-bootstrap", "orbit-held-session", "loopback"] {
-            let (status, _) = server.exchange(credential, "Conn").await;
-            assert_ne!(status, 200, "{credential}");
+        let credential = "ab".repeat(32);
+        for token in [
+            credential.as_str(),
+            "desktop-bootstrap",
+            "orbit-held-session",
+            "loopback",
+        ] {
+            let (status, reply) = server.exchange(token, "Conn").await;
+            assert_eq!(status, 401);
+            assert!(!reply.contains(token));
         }
-        assert_eq!(server.grants(), before);
-
-        // An expired credential is no credential.
-        let credential = auth::random_hex(32);
-        let mut expired = auth::DesktopBootstrap::new(credential.clone(), None, false);
-        expired.expires_at_ms = 1;
-        server.auth.set_desktop_bootstrap(expired);
-        let (status, reply) = server.exchange(&credential, "Conn").await;
-        assert_eq!(status, 401, "an expired desktop credential: {reply}");
-        assert_eq!(server.grants(), before);
-
-        // A valid one is spent at the exchange; as a bearer it is nothing.
-        server
-            .auth
-            .set_desktop_bootstrap(auth::DesktopBootstrap::new(credential.clone(), None, false));
         assert_eq!(
             server
                 .http("GET /api/auth/clients", Some(&credential), "")
@@ -1956,14 +1928,10 @@ mod tests {
         assert_eq!(server.ws(None, Some(&credential)).await, 401);
         assert_eq!(server.ticket(Some(&credential)).await.0, 401);
         assert_eq!(server.grants(), before);
-        let (status, reply) = server.exchange(&credential, "Orbit Gateway").await;
-        assert_eq!(status, 200, "{reply}");
-        let desktop = serde_json::from_str::<Value>(&reply).unwrap()["access_token"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        // A client label alone does not grant Gateway access.
+        let desktop = server.cli(None, "Orbit Gateway", Incoming::standard());
         assert!(server.signed_in(&desktop).await);
-        let after_exchange = server.grants();
+        let after_issue = server.grants();
         let (status, reply) = server
             .http(
                 "POST /api/auth/pairing-token",
@@ -1972,7 +1940,7 @@ mod tests {
             )
             .await;
         assert_eq!(status, 404, "a desktop session minted a held code: {reply}");
-        assert_eq!(server.grants(), after_exchange);
+        assert_eq!(server.grants(), after_issue);
     }
 
     /// A session is the Hub's by how it was issued, never by its label: a CLI session whose

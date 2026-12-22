@@ -13,7 +13,6 @@ use conn_provider::Provider;
 
 use crate::{
     AppState,
-    auth::DesktopBootstrap,
     cli::{self, Command, ServeArgs},
     environment::Environment,
     home::{self, OwnershipError, RuntimeState},
@@ -43,8 +42,6 @@ pub struct ServeOptions {
     pub projects: Vec<PathBuf>,
     pub label: Option<String>,
     pub cwd: PathBuf,
-    /// Started by Conn desktop with its bootstrap credential.
-    pub desktop: Option<DesktopBootstrap>,
     /// The provider-specific default, an explicit idle timeout, or disabled idle cleanup.
     pub session_idle: conn_engine::IdleTimeout,
     /// `--sdk-host`. Read by `main` when it builds the Claude provider.
@@ -65,20 +62,17 @@ pub struct ServeOptions {
 }
 
 impl ServeOptions {
-    /// Reads the `serve` command line, including a desktop bootstrap envelope. Exits on any
-    /// other command, after running it.
+    /// Reads the `serve` command line or runs another command and exits.
     pub fn from_args() -> Self {
         Self::from_args_with(|| {})
     }
 
-    /// [`Self::from_args`], calling `on_serve` once the command is `serve`, before the
-    /// bootstrap envelope is read (it can wait up to a second).
+    /// Calls `on_serve` once the command is known to be `serve`.
     pub fn from_args_with(on_serve: impl FnOnce()) -> Self {
-        let raw: Vec<String> = std::env::args().skip(1).collect();
-        match cli::parse(raw.clone()) {
+        match cli::parse(std::env::args().skip(1).collect()) {
             Ok(Command::Serve(args)) => {
                 on_serve();
-                Self::from_serve_args(args, &raw)
+                Self::from_serve_args(args)
             }
             Ok(other) => std::process::exit(cli::run(other)),
             Err(message) => {
@@ -88,27 +82,7 @@ impl ServeOptions {
         }
     }
 
-    pub fn from_serve_args(mut args: ServeArgs, raw: &[String]) -> Self {
-        let mut desktop = None;
-        if let Some(fd) = args.bootstrap_fd
-            && let Some(envelope) = cli::read_bootstrap(fd)
-        {
-            let (explicit_listen, explicit_home) = cli::explicit_listen_and_home(raw);
-            args.apply_bootstrap(&envelope, explicit_listen, explicit_home);
-            if let Some(token) = envelope.desktop_bootstrap_token.clone() {
-                let ip = args.listen.ip();
-                desktop = Some(DesktopBootstrap::new(
-                    token,
-                    envelope.desktop_bootstrap_secret.clone(),
-                    !ip.is_loopback(),
-                ));
-            }
-        }
-        if args.desktop {
-            // Desktop mode offers no folder of its own (`autoBootstrapProjectFromCwd` is web only).
-            let cwd = args.cwd.clone();
-            args.projects.retain(|root| root != &cwd);
-        }
+    pub fn from_serve_args(args: ServeArgs) -> Self {
         // Adopt systemd socket activation (if any) before `login_env::hydrate()` or any provider
         // spawns a subprocess, ensuring original raw fd 3 is closed and the adopted fd has
         // `FD_CLOEXEC`. Fail fast if systemd handed us `LISTEN_FDS` that cannot be adopted.
@@ -122,7 +96,6 @@ impl ServeOptions {
             projects: args.projects,
             label: args.label,
             cwd: args.cwd,
-            desktop,
             session_idle: args.session_idle,
             sdk_host: args.sdk_host,
             scratch_dir: args.scratch_dir,
@@ -159,7 +132,6 @@ pub async fn serve_with_instances(
         projects,
         label,
         cwd,
-        desktop,
         session_idle,
         sdk_host: _,
         scratch_dir,
@@ -220,7 +192,7 @@ pub async fn serve_with_instances(
             workspace_root: root.to_string_lossy().into_owned(),
         })
         .collect();
-    let restart = crate::restart::Restart::detect(desktop.is_some()).await;
+    let restart = crate::restart::Restart::detect().await;
     // Boot `app.sqlite` before `Environment::load_with_app` so `AuthStore` shares the same
     // `AppHandle` and registers itself into the Laravel container.
     let laravel_app = or_exit(
@@ -262,11 +234,6 @@ pub async fn serve_with_instances(
         .map(|p| p.instance_id().as_str().to_owned())
         .collect::<Vec<_>>()
         .join(", ");
-    let is_desktop = desktop.is_some();
-    if let Some(desktop) = desktop {
-        auth.set_desktop_bootstrap(desktop);
-    }
-
     let files = Some(Arc::new(or_exit(
         conn_files::Files::open(&state_dir),
         "cannot open the files store",
@@ -640,7 +607,7 @@ pub async fn serve_with_instances(
             }
         }
         signal = async {
-            tokio::select! {signal=shutdown_signal(is_desktop)=>signal, ()=restart.wait()=>"restart requested"}
+            tokio::select! {signal=shutdown_signal()=>signal, ()=restart.wait()=>"restart requested"}
         } => {
             eprintln!("conn-server: {signal}, stopping");
             // Mark shutdown before draining: provider exits must leave runs for restart recovery.
@@ -860,36 +827,20 @@ pub fn or_exit<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> T {
     }
 }
 
-/// Resolves on SIGTERM (systemd, Conn desktop) or SIGINT (a terminal), or, for a desktop
-/// backend, when the desktop that started it is gone (`launcherWatch.ts`).
-async fn shutdown_signal(watch_parent: bool) -> &'static str {
+/// Resolves on SIGTERM or SIGINT.
+async fn shutdown_signal() -> &'static str {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut term = or_exit(signal(SignalKind::terminate()), "cannot handle SIGTERM");
         let mut int = or_exit(signal(SignalKind::interrupt()), "cannot handle SIGINT");
-        let parent = std::os::unix::process::parent_id();
-        let parent_gone = async move {
-            if !watch_parent {
-                return std::future::pending().await;
-            }
-            let mut tick = crate::http::check_every(Duration::from_secs(2));
-            loop {
-                tick.tick().await;
-                if std::os::unix::process::parent_id() != parent {
-                    return;
-                }
-            }
-        };
         tokio::select! {
             _ = term.recv() => "SIGTERM",
             _ = int.recv() => "SIGINT",
-            _ = parent_gone => "the desktop that started this server exited",
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = watch_parent;
         let _ = tokio::signal::ctrl_c().await;
         "Ctrl-C"
     }

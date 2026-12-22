@@ -442,7 +442,7 @@ fn run_server() {
         conn_server::serve::or_exit(current_thread_runtime().build(), "cannot start the runtime");
     // Runs and exits for every command but `serve`. For `serve`: SIGHUP asks for a reload
     // (`reload.rs`), and its default action stops the process. A handler stays for the life
-    // of the process, so registering it before the bootstrap read covers all of startup.
+    // of the process, so register it as soon as the command is known.
     let options = ServeOptions::from_args_with(|| {
         let _runtime = runtime.enter();
         let _handler =
