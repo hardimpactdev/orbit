@@ -1,6 +1,17 @@
 import { existsSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes, createHash } from "node:crypto";
-import { exec, guests, incus, memory, readWorld, script, until, type World } from "./incus";
+import {
+  command,
+  exec,
+  guests,
+  incus,
+  installPackages,
+  memory,
+  readWorld,
+  script,
+  until,
+  type World,
+} from "./incus";
 import { bin, hash, sha, verifiedBuild } from "./candidates";
 import { api, get, observe, Events } from "./api";
 
@@ -168,12 +179,33 @@ export function disks(w: World, restore: boolean, run = incus) {
   for (const name of names) run("start", name);
 }
 
+// Docker can leave the hosted runner's iptables FORWARD policy at DROP.
+// Incus's own nftables accept does not override a drop in another base chain.
+// Keep the policy intact and only admit this bridge's peers, APT and replies.
+export function runnerForwarding(id: string, add: boolean, run = command) {
+  const tool = ["sudo", "-n", "iptables", "-w", "5"];
+  const rules = run([...tool, "-S", "FORWARD"]).replaceAll('"', "").split("\n");
+  if (add && !rules.includes("-P FORWARD DROP")) return;
+  for (const [label, match] of [
+    ["peers", ["-i", id, "-o", id]],
+    ["apt", ["-i", id, "-p", "tcp", "-m", "multiport", "--dports", "80,443"]],
+    ["replies", ["-o", id, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED"]],
+  ] as const) {
+    const tag = id + "-" + label;
+    const present = rules.some((line) => (line + " ").includes(" --comment " + tag + " "));
+    if (add === present) continue;
+    const owner = ["-m", "comment", "--comment", tag];
+    run([...tool, add ? "-I" : "-D", "FORWARD", ...match, ...owner, "-j", "ACCEPT"]);
+  }
+}
+
 async function provision(w: World) {
   const tag = "user.proof=" + w.id;
   incus("storage", "create", w.id, "dir", tag);
   incus("network", "create", w.id, "ipv4.address=auto", "ipv4.nat=true", "ipv6.address=none", tag);
   const bridge = incus("network", "get", w.id, "ipv4.address");
   if (!/^10\.\d+\.\d+\.1\/24$/.test(bridge)) throw Error("unexpected bridge range");
+  if (w.runner_forwarding) runnerForwarding(w.id, true);
   const prefix = bridge.slice(0, -4);
   for (const [i, g] of guests.entries()) {
     console.error("Creating", g);
@@ -217,15 +249,10 @@ async function provision(w: World) {
     if (g === "gateway" || g === "app-dev") {
       console.error("Installing packages on", g);
       const packages =
-        g === "gateway" ? "curl openssh-client openssl socat" : "openssh-server nftables socat";
-      script(
-        w,
-        g,
-        `export DEBIAN_FRONTEND=noninteractive
-apt-get -o APT::Update::Error-Mode=any update
-apt-get install -y --no-install-recommends ${packages}`,
-        360,
-      );
+        g === "gateway"
+          ? ["curl", "openssh-client", "openssl", "socat"]
+          : ["openssh-server", "nftables", "socat"];
+      installPackages(w, g, packages);
     }
   }
   w.WORLD_API_URL = `http://${w.ips.gateway}:8080/api/v1`;
@@ -259,7 +286,7 @@ apt-get install -y --no-install-recommends ${packages}`,
 }
 
 // Only delete tagged resources. The initial state predates even the first create.
-export function down(w: World, run = incus) {
+export function down(w: World, run = incus, host = command) {
   const errors = [];
   for (const kind of ["", "network", "storage"]) {
     const args = kind ? [kind] : [];
@@ -274,6 +301,7 @@ export function down(w: World, run = incus) {
         )
           continue;
         try {
+          if (kind === "network" && w.runner_forwarding) runnerForwarding(w.id, false, host);
           run(...args, "delete", r.name, ...(kind ? [] : ["--force"]));
         } catch (e) {
           errors.push(e);
@@ -292,7 +320,13 @@ export async function manage(action: string, path: string) {
     const { build_sha, candidates } = verifiedBuild();
     writeFileSync(
       path,
-      JSON.stringify({ id: "op" + randomBytes(6).toString("hex"), build_sha, candidates, ips: {} }),
+      JSON.stringify({
+        id: "op" + randomBytes(6).toString("hex"),
+        build_sha,
+        candidates,
+        ips: {},
+        runner_forwarding: process.env.WORLD_RUNNER_FORWARDING === "1",
+      }),
       { flag: "wx", mode: 0o600 },
     );
   }

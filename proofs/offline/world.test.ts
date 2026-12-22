@@ -5,7 +5,7 @@ import { readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync } from "no
 import { tmpdir } from "node:os";
 import { parse } from "../world";
 import { guests, readWorld, command, type World } from "../lib/incus";
-import { verifyProcess, disks, down, manage } from "../lib/world";
+import { verifyProcess, disks, down, manage, runnerForwarding } from "../lib/world";
 
 const w = { id: "op0123456789ab" } as World;
 
@@ -78,6 +78,42 @@ test("partial cleanup requires ownership, attempts remaining resources and repor
   ]);
 });
 
+test("runner forwarding is scoped to the new bridge and unwinds a partial up", () => {
+  const changes: string[][] = [];
+  let policy = "-P FORWARD ACCEPT";
+  const run = (args: string[]) => {
+    expect(args.slice(0, 5)).toEqual(["sudo", "-n", "iptables", "-w", "5"]);
+    if (args[5] === "-S") return policy;
+    changes.push(args.slice(5));
+    return "";
+  };
+  runnerForwarding(w.id, true, run);
+  expect(changes).toEqual([]);
+  policy = "-P FORWARD DROP";
+  runnerForwarding(w.id, true, run);
+  expect(changes.map((args) => args.slice(0, args.indexOf("comment") - 1))).toEqual([
+    ["-I", "FORWARD", "-i", w.id, "-o", w.id],
+    ["-I", "FORWARD", "-i", w.id, "-p", "tcp", "-m", "multiport", "--dports", "80,443"],
+    ["-I", "FORWARD", "-o", w.id, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED"],
+  ]);
+  // Only the first two rules were installed before provisioning failed.
+  policy += '\n-A FORWARD -i other -m comment --comment "other-apt" -j ACCEPT';
+  for (const rule of changes.slice(0, 2)) policy += "\n-A " + rule.slice(1).join(" ");
+  const owned = { name: w.id, config: { "user.proof": w.id } };
+  const calls: string[][] = [];
+  down(
+    { ...w, runner_forwarding: true },
+    (...args) => {
+      if (args[0] === "query") return JSON.stringify(args[1].includes("/networks") ? [owned] : []);
+      calls.push(args);
+      return "";
+    },
+    run,
+  );
+  expect(changes.slice(3)).toEqual(changes.slice(0, 2).map((args) => ["-D", ...args.slice(1)]));
+  expect(calls).toEqual([["network", "delete", w.id]]);
+});
+
 test("attestation rejects absent or changing PID and stale host, staged or running binary", () => {
   const h = "a".repeat(64);
   verifyProcess(h, "19", "19", [h, h, h]);
@@ -111,38 +147,77 @@ test("a stale world cannot reset a replacement peer", () => {
   expect(calls).toEqual(guests.map(() => "config"));
 });
 
+function stageCandidates(dir: string) {
+  const build_sha = command(["git", "rev-parse", "HEAD"]);
+  const gateway = "#!/bin/sh\necho orbit-gateway " + build_sha + "\n";
+  writeFileSync(dir + "/orbit-gateway", gateway, { mode: 0o755 });
+  writeFileSync(dir + "/orbit-agent", "candidate agent", { mode: 0o755 });
+  const output = (name: string) =>
+    JSON.stringify({ reason: "compiler-artifact", executable: dir + "/" + name });
+  const candidates = builtCandidates(dir, output("orbit-gateway") + "\n" + output("orbit-agent"));
+  writeFileSync(dir + "/proof-build.json", JSON.stringify({ build_sha, candidates }));
+  return { build_sha, candidates, gatewayOnly: output("orbit-gateway") };
+}
+
+function up(dir: string, incus: string) {
+  writeFileSync(dir + "/incus", "#!/bin/sh\n" + incus, { mode: 0o755 });
+  return Bun.spawnSync([process.execPath, "proofs/world.ts", "up", "--state", dir + "/state"], {
+    env: {
+      PATH: dir + ":" + process.env.PATH,
+      WORLD_BIN: dir,
+      WORLD_RECEIPT: dir + "/receipt",
+    },
+    timeout: 4000,
+  });
+}
+
 test("up rejects an Agent replaced before provisioning even when Gateway reports HEAD", () => {
   const dir = mkdtempSync(tmpdir() + "/proof-");
   try {
-    const build_sha = command(["git", "rev-parse", "HEAD"]);
-    const gateway = "#!/bin/sh\necho orbit-gateway " + build_sha + "\n";
-    writeFileSync(dir + "/orbit-gateway", gateway, { mode: 0o755 });
-    writeFileSync(dir + "/orbit-agent", "candidate agent", { mode: 0o755 });
-    const output = (name: string) =>
-      JSON.stringify({ reason: "compiler-artifact", executable: dir + "/" + name });
-    const gatewayOnly = output("orbit-gateway");
+    const { build_sha, candidates, gatewayOnly } = stageCandidates(dir);
     expect(() => builtCandidates(dir, gatewayOnly)).toThrow("missing build output for orbit-agent");
-    const candidates = builtCandidates(dir, gatewayOnly + "\n" + output("orbit-agent"));
     const manifest = dir + "/proof-build.json";
     writeFileSync(manifest, JSON.stringify({ build_sha: "0".repeat(40), candidates }));
     expect(() => verifiedBuild(dir)).toThrow("not for HEAD");
     writeFileSync(manifest, JSON.stringify({ build_sha, candidates }));
     expect(verifiedBuild(dir)).toEqual({ build_sha, candidates });
     writeFileSync(dir + "/orbit-agent", "older, unrelated agent");
-    // A regression must never reach a real daemon.
-    writeFileSync(dir + "/incus", '#!/bin/sh\ntouch "$WORLD_BIN/contacted"\nexit 1\n', {
-      mode: 0o755,
-    });
-    const result = Bun.spawnSync(
-      [process.execPath, "proofs/world.ts", "up", "--state", dir + "/state"],
-      {
-        env: { ...process.env, WORLD_BIN: dir, PATH: dir + ":" + process.env.PATH },
-      },
-    );
+    const result = up(dir, 'touch "$WORLD_BIN/contacted"\nexit 1\n');
     expect(result.exitCode).not.toBe(0);
     expect(existsSync(dir + "/state")).toBe(false);
     expect(existsSync(dir + "/contacted")).toBe(false);
     expect(result.stderr.toString()).toContain("orbit-agent does not match");
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("APT exit 100 fails up and leaves only sanitized setup evidence for upload", () => {
+  const dir = mkdtempSync(tmpdir() + "/proof-");
+  try {
+    const { build_sha } = stageCandidates(dir);
+    const result = up(
+      dir,
+      `
+case "$*" in
+  "network get "*) echo 10.1.2.1/24 ;;
+  "exec "*' ip -4 addr show eth0') echo 'inet 10.1.2.11/24' ;;
+  "exec "*' apt-get '*' APT::Update::Error-Mode=any update')
+    echo 'Failed to fetch http://synthetic:secret@example.invalid' >&2
+    exit 100 ;;
+esac`,
+    );
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("gateway apt update failed (100, download)");
+    expect(result.stderr.toString()).not.toContain("synthetic:secret");
+    expect(JSON.parse(readFileSync(dir + "/receipt", "utf8"))).toEqual({
+      passed: false,
+      build_sha,
+      failed_stage: "up",
+      facts: [{ apt: { guest: "gateway", phase: "update", exit_code: 100, issue: "download" } }],
+      outcomes: [],
+    });
+    expect(readWorld(dir + "/state").attestation_digest).toBeUndefined();
   } finally {
     rmSync(dir, { recursive: true });
   }

@@ -54,6 +54,8 @@ jobs:
           sudo systemctl enable --now incus
           sg incus-admin -c 'incus admin init --minimal'
       - run: time sg incus-admin -c 'bun proofs/world.ts up'
+        env:
+          WORLD_RUNNER_FORWARDING: "1"
       - run: time sg incus-admin -c 'bun proofs/world.ts reset'
       - run: time sg incus-admin -c 'bun proofs/world.ts attest'
       - name: Exercise firewall
