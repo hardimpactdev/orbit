@@ -229,7 +229,7 @@ async fn copy_admission_may_have_reopened(project: i64) {
 }
 
 /// Sends the typed VM-capacity signal for macOS node `node` once the caller's transaction commits (now, outside one).
-/// Call it only when the node's `max_concurrent_vms` rose above the cap in force; a lower or equal cap sends nothing.
+/// Settings and template changes can open capacity for queued starts.
 pub async fn vm_capacity_raised(node: &str) -> crate::db::Result<()> {
     let node = node.to_owned();
     laravel::db::after_commit(move || async move {

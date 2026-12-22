@@ -32,6 +32,54 @@ pub struct GatewayHost<S> {
 }
 
 impl<S> GatewayHost<S> {
+    async fn node_facts(&self, node: db::Node) -> HostResult<NodeFacts> {
+        Ok(NodeFacts {
+            vm_templates: self
+                .state
+                .node_states
+                .reported(&node.name)
+                .map(|state| state.vm_templates)
+                .unwrap_or_default(),
+            task_priority: node.settings.task_priority.unwrap_or_default(),
+            task_vm_count: if node.platform == "macos" {
+                instances::task_vm_count(&node.name)
+                    .await
+                    .map_err(db_error)?
+            } else {
+                0
+            },
+            online: self.state.presence.is_online(&node.name),
+            private_address: api::private_address(&node).ok(),
+            wireguard_peer: node.wireguard_ip.is_some(),
+            wireguard_address: node.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
+            serves_routes: crate::validation::domain::serves_routes(&node),
+            max_concurrent_vms: node.settings.concurrent_vms(),
+            task_instances: node.settings.task_instances,
+            task_slots: node.settings.task_slots,
+            name: node.name,
+            platform: node.platform,
+            roles: node
+                .roles
+                .into_iter()
+                .filter(|r| r.status == "active")
+                .map(|r| r.role)
+                .collect(),
+        })
+    }
+
+    async fn task_nodes() -> HostResult<Vec<db::Node>> {
+        let mut nodes = Vec::new();
+        loop {
+            let after = nodes.last().map(|node: &db::Node| node.name.as_str());
+            let page = db::list_nodes(after, 256).await.map_err(db_error)?;
+            let done = page.len() < 256;
+            nodes.extend(page);
+            if done {
+                return Ok(nodes);
+            }
+        }
+    }
+
     async fn metrics_order(
         &self,
         node: &str,
@@ -570,29 +618,7 @@ impl<S: Resources> Host for GatewayHost<S> {
             let Some(node) = db::get_node(name).await.map_err(db_error)? else {
                 return Ok(None);
             };
-            Ok(Some(NodeFacts {
-                task_vm_count: if node.platform == "macos" {
-                    instances::task_vm_count(name).await.map_err(db_error)?
-                } else {
-                    0
-                },
-                online: self.state.presence.is_online(&node.name),
-                private_address: api::private_address(&node).ok(),
-                wireguard_peer: node.wireguard_ip.is_some(),
-                wireguard_address: node.wireguard_ip.as_deref().and_then(|ip| ip.parse().ok()),
-                serves_routes: crate::validation::domain::serves_routes(&node),
-                max_concurrent_vms: node.settings.concurrent_vms(),
-                task_instances: node.settings.task_instances,
-                task_slots: node.settings.task_slots,
-                name: node.name,
-                platform: node.platform,
-                roles: node
-                    .roles
-                    .into_iter()
-                    .filter(|r| r.status == "active")
-                    .map(|r| r.role)
-                    .collect(),
-            }))
+            Ok(Some(self.node_facts(node).await?))
         })
     }
 
@@ -776,6 +802,10 @@ impl<S: Resources> Host for GatewayHost<S> {
                 None => Ok(None),
             }
         })
+    }
+
+    fn vm_create_refused(&self, id: i64) -> BoxFuture<'_, HostResult<bool>> {
+        Box::pin(async move { instances::vm_create_refused(id).await.map_err(db_error) })
     }
 
     fn instance_dependencies<'a>(
@@ -1030,23 +1060,21 @@ impl<S: Resources> Host for GatewayHost<S> {
         Box::pin(async move { occupied_linux_task_slots(node).await })
     }
 
-    fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>> {
+    fn mac_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<NodeFacts>>> {
         Box::pin(async move {
-            let mut nodes = Vec::new();
-            let mut after: Option<String> = None;
-            loop {
-                let page = db::list_nodes(after.as_deref(), 256)
-                    .await
-                    .map_err(db_error)?;
-                let done = page.len() < 256;
-                if let Some(last) = page.last() {
-                    after = Some(last.name.clone());
-                }
-                nodes.extend(page);
-                if done {
-                    break;
+            let mut result = Vec::new();
+            for node in Self::task_nodes().await? {
+                if node.platform == "macos" {
+                    result.push(self.node_facts(node).await?);
                 }
             }
+            Ok(result)
+        })
+    }
+
+    fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>> {
+        Box::pin(async move {
+            let nodes = Self::task_nodes().await?;
             let mut result = Vec::new();
             for node in nodes {
                 if !node.agent

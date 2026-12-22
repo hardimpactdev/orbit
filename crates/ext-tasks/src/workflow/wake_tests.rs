@@ -475,6 +475,8 @@ impl Host for Fake {
                 wireguard_address: None,
                 serves_routes: false,
                 roles: vec!["app-dev".into()],
+                vm_templates: Vec::new(),
+                task_priority: 0,
                 task_vm_count: 0,
                 max_concurrent_vms: 2,
                 task_instances: Some(true),
@@ -649,6 +651,10 @@ impl Host for Fake {
         _name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>> {
         Box::pin(async { Ok(None) })
+    }
+
+    fn vm_create_refused(&self, _id: i64) -> BoxFuture<'_, HostResult<bool>> {
+        Box::pin(async { Ok(false) })
     }
 
     fn instance_dependencies<'a>(
@@ -859,6 +865,10 @@ impl Host for Fake {
     fn awake_task_copy_count<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<usize>> {
         let count = *self.awake_task_copies.lock().unwrap();
         Box::pin(async move { Ok(count) })
+    }
+
+    fn mac_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<NodeFacts>>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>> {

@@ -9,8 +9,9 @@ use std::{
 use chrono::Utc;
 use orbit_ext_ai_router::{InstanceCredentials, TaskPolicy};
 use orbit_extension::{
-    AgentHomeFile, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED, OperationFacts,
-    OperationOutput, OperationStatus, Refusal, RestrictedClone, task_merge::PullRequestState,
+    AgentHomeFile, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED, MacRunner,
+    OperationFacts, OperationOutput, OperationStatus, Refusal, RestrictedClone,
+    task_merge::PullRequestState,
 };
 use orbit_proto::instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_REACHED};
 use serde::{Deserialize, Serialize};
@@ -787,7 +788,7 @@ async fn start_resumed(
     Ok(())
 }
 
-/// Starts a queued macOS start the host's queue just gave a slot ([`queue`]). It waits for any start or cancel that holds
+/// Starts a queued macOS start the Mac FIFO just gave a slot ([`queue`]). It waits for any start or cancel that holds
 /// the task, then reads the task again: a start cancelled meanwhile has no reservation any more and is skipped.
 pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
     let lock = host.lock(SLUG, &id.to_string()).await?;
@@ -802,7 +803,13 @@ pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()
     };
     let startable = todo
         && binding.as_ref().is_some_and(|binding| {
-            binding.requested && binding.instance_id.is_none() && binding.slot_held
+            binding.requested
+                && binding.instance_id.is_none()
+                && (binding.slot_held
+                    || binding
+                        .waiting
+                        .as_ref()
+                        .is_some_and(|wait| wait.code == INSTANCE_VM_LIMIT_REACHED))
         });
     if !startable {
         // A task that already has its Instance (a manual start cloned it meanwhile) keeps the slot its VM holds.
@@ -1029,7 +1036,7 @@ async fn start_retry(
                 Err(refusal) => refusal.code == runner::NODE_UNAVAILABLE,
             };
             transient.then_some(StartRetry {
-                node: Some(runner.node),
+                node: runner.hint_node,
                 policy,
             })
         }
@@ -1213,10 +1220,14 @@ async fn provision(
         // A valid new target only needs to give back a Mac placement it no longer uses.
         let obsolete = match &target {
             Err(error) => error.status < 500,
-            Ok(target) => binding
-                .host
-                .as_deref()
-                .is_some_and(|node| target.runner().is_none_or(|runner| runner.node != node)),
+            Ok(target) => {
+                target.runner().is_none()
+                    && (binding.host.is_some()
+                        || binding
+                            .waiting
+                            .as_ref()
+                            .is_some_and(|wait| wait.code == INSTANCE_VM_LIMIT_REACHED))
+            }
         };
         let mut freed = None;
         if binding.instance_id.is_none() && obsolete {
@@ -1246,13 +1257,13 @@ async fn provision(
         Ok((task, binding, target, attempt, freed))
     })
     .await?;
-    if let Some(node) = freed {
-        queue::wake(host, &node).await;
+    if freed.is_some() {
+        queue::wake(host).await;
     }
     let target = target.inspect_err(|_| *owner = Owner::Released)?;
     let project = task.project_id;
     *owner = Owner::Claimed(attempt.clone());
-    let runner = target.runner().cloned();
+    let runner = target.runner();
     // A start without a policy keeps the one its waiting start stored.
     let start = match (start, binding.start_policy.as_deref()) {
         (Some(start), _) if start.requested() => start,
@@ -1302,7 +1313,7 @@ async fn provision(
             id,
             ActiveCopy {
                 instance,
-                runner: runner.as_ref(),
+                runner: None,
             },
             &start,
             policy,
@@ -1312,19 +1323,31 @@ async fn provision(
         )
         .await;
     }
-    if let Some(runner) = &runner {
-        match admit_slot(&**host, &task, &binding, &attempt, runner, &start).await? {
-            SlotAdmission::Admitted => {}
+    let mac_epoch = if runner.is_some() {
+        queue::mac_epoch().await
+    } else {
+        0
+    };
+    let mut placement = if let Some(runner) = runner {
+        let (admission, drain) =
+            admit_slot(&**host, &task, &binding, &attempt, runner, &start, reserved).await?;
+        if drain {
+            queue::redrain(host).await;
+        }
+        match admission {
+            SlotAdmission::Admitted(node) => Some(runner.target(node)),
             SlotAdmission::Waiting(waiting) => return Ok(Provisioned::Waiting(waiting)),
             SlotAdmission::Released(refusal) => {
                 *owner = Owner::Released;
-                if let Some(node) = &binding.host {
-                    queue::wake(host, node).await;
+                if binding.host.is_some() {
+                    queue::wake(host).await;
                 }
                 return Err(refusal);
             }
         }
-    }
+    } else {
+        None
+    };
     let name = binding.name;
     // Preserve strict FIFO order when other Linux task starts are already queued: a requested or
     // resumed start (such as one a task entering `todo` queued) enqueues behind existing waiters
@@ -1372,90 +1395,134 @@ async fn provision(
     } else {
         None
     };
-    // A stale attempt asks core for no copy.
-    still_owns(id, &attempt).await?;
-    let cloned = host
-        .instance_clone(RestrictedClone {
-            project,
-            name: name.clone(),
-            files: receipt_files(),
-            runner: runner.as_ref().map(runner::Runner::target),
-            preview: target.interactive_web(),
-        })
-        .await;
-    let (instance, operation) = match cloned {
-        Ok(cloned) => {
-            fenced(id, &attempt, async {
-                if store::clear_wait(id).await? {
-                    tasks::publish(tasks::UPDATED, id).await?;
+    let mut refused = Vec::new();
+    let instance = loop {
+        // A stale attempt asks core for no copy.
+        still_owns(id, &attempt).await?;
+        let cloned = host
+            .instance_clone(RestrictedClone {
+                project,
+                name: name.clone(),
+                files: receipt_files(),
+                runner: placement.clone(),
+                preview: target.interactive_web(),
+            })
+            .await;
+        let finished = match cloned {
+            Ok(cloned) => {
+                fenced(id, &attempt, async {
+                    if store::clear_wait(id).await? {
+                        tasks::publish(tasks::UPDATED, id).await?;
+                    }
+                    Ok(())
+                })
+                .await?;
+                admitted.signal();
+                let (instance, operation) = cloned;
+                let finished = finish(&**host, operation).await?;
+                if finished.status == OperationStatus::Succeeded {
+                    break instance;
                 }
-                Ok(())
-            })
-            .await?;
-            admitted.signal();
-            cloned
-        }
-        Err(refusal) if refusal.code == SEED_IN_FLIGHT => {
-            let stored = start.stored_text();
-            fenced(id, &attempt, async {
-                store::wait(
-                    id,
-                    SEED_IN_FLIGHT,
-                    &refusal.message,
-                    stored.as_deref(),
-                    Utc::now(),
-                )
-                .await?;
-                tasks::publish(tasks::UPDATED, id).await
-            })
-            .await?;
-            return Ok(Provisioned::Waiting(WaitingView {
-                code: SEED_IN_FLIGHT,
-                message: refusal.message,
-            }));
-        }
-        Err(refusal) if runner.is_none() && refusal.code == INSTANCE_TASK_CAPACITY_REACHED => {
-            let stored = start.stored_text();
-            fenced(id, &attempt, async {
-                store::wait_linux_capacity(
-                    id,
-                    INSTANCE_TASK_CAPACITY_REACHED,
-                    &refusal.message,
-                    stored.as_deref(),
-                    Utc::now(),
-                )
-                .await?;
-                tasks::publish(tasks::UPDATED, id).await
-            })
-            .await?;
-            if should_rewake_linux_capacity(trigger, linux_epoch, queue::linux_epoch().await) {
-                queue::wake_linux(host).await;
+                Some(finished)
             }
-            return Ok(Provisioned::Waiting(WaitingView {
-                code: INSTANCE_TASK_CAPACITY_REACHED,
-                message: refusal.message,
-            }));
-        }
-        Err(refusal) => {
-            if let Some(runner) = &runner
-                && release_refused(&**host, id, project, &name, Some(&attempt)).await?
-            {
-                // This attempt gave the reservation back itself: its failure still ends the request.
-                *owner = Owner::Released;
-                // The reservation held the slot: the host's queue can use it now.
-                queue::wake(host, &runner.node).await;
+            Err(refusal) if refusal.code == SEED_IN_FLIGHT => {
+                let stored = start.stored_text();
+                fenced(id, &attempt, async {
+                    store::wait(
+                        id,
+                        SEED_IN_FLIGHT,
+                        &refusal.message,
+                        stored.as_deref(),
+                        Utc::now(),
+                    )
+                    .await?;
+                    tasks::publish(tasks::UPDATED, id).await
+                })
+                .await?;
+                return Ok(Provisioned::Waiting(WaitingView {
+                    code: SEED_IN_FLIGHT,
+                    message: refusal.message,
+                }));
             }
-            return Err(refusal);
-        }
-    };
-    let finished = finish(&**host, operation).await?;
-    if finished.status != OperationStatus::Succeeded {
-        if let Some(runner) = &runner
-            && let Some(waiting) =
-                clone_failed(host, id, &attempt, &runner.node, &finished, &start).await?
+            Err(refusal) if runner.is_none() && refusal.code == INSTANCE_TASK_CAPACITY_REACHED => {
+                let stored = start.stored_text();
+                fenced(id, &attempt, async {
+                    store::wait_linux_capacity(
+                        id,
+                        INSTANCE_TASK_CAPACITY_REACHED,
+                        &refusal.message,
+                        stored.as_deref(),
+                        Utc::now(),
+                    )
+                    .await?;
+                    tasks::publish(tasks::UPDATED, id).await
+                })
+                .await?;
+                if should_rewake_linux_capacity(trigger, linux_epoch, queue::linux_epoch().await) {
+                    queue::wake_linux(host).await;
+                }
+                return Ok(Provisioned::Waiting(WaitingView {
+                    code: INSTANCE_TASK_CAPACITY_REACHED,
+                    message: refusal.message,
+                }));
+            }
+            Err(refusal) if placement.is_some() && local_capacity(refusal.code) => None,
+            Err(refusal) => {
+                if placement.is_some()
+                    && release_refused(&**host, id, project, &name, Some(&attempt)).await?
+                {
+                    // This attempt gave the reservation back itself: its failure still ends the request.
+                    *owner = Owner::Released;
+                    // The reservation held the slot: the Mac FIFO can use it now.
+                    queue::wake(host).await;
+                } else if refusal.code == "instance.placement_conflict"
+                    && let Some(mac) = &placement
+                {
+                    // A failed copy can pin its name to a different Mac. Core made
+                    // no VM here. Keep the name, and never free the original VM's slot.
+                    let released = fenced(id, &attempt, async {
+                        if host
+                            .instance_named(project, &name)
+                            .await?
+                            .is_some_and(|copy| {
+                                copy.restricted && copy.status == "failed" && copy.node != mac.node
+                            })
+                        {
+                            return Ok(store::drop_slot(id).await?);
+                        }
+                        Ok(false)
+                    })
+                    .await?;
+                    if released {
+                        queue::wake(host).await;
+                    }
+                }
+                return Err(refusal);
+            }
+        };
+        if let (Some(mac), Some(runner)) = (&mut placement, runner)
+            && finished
+                .as_ref()
+                .is_none_or(|op| op.error_code.as_deref().is_some_and(local_capacity))
         {
-            return Ok(Provisioned::Waiting(waiting));
+            refused.push(mac.node.clone());
+            match clone_failed(host, id, &attempt, runner, &refused, &start).await? {
+                Spillover::Retry(node) => {
+                    mac.node = node;
+                    continue;
+                }
+                Spillover::Waiting(waiting) => {
+                    // A release during spillover may have drained while we still held a slot.
+                    if queue::mac_epoch().await != mac_epoch {
+                        queue::redrain(host).await;
+                    }
+                    return Ok(Provisioned::Waiting(waiting));
+                }
+            }
         }
+        let Some(finished) = finished else {
+            return Err(superseded());
+        };
         if finished.error_code.as_deref() == Some(INSTANCE_ROLLBACK_DESTROY_FAILED) {
             return Err(Refusal::conflict(
                 INSTANCE_ROLLBACK_DESTROY_FAILED,
@@ -1464,14 +1531,18 @@ async fn provision(
                     .unwrap_or_else(|| format!("{} failed.", finished.kind)),
             ));
         }
+        if placement.is_some() {
+            fenced(id, &attempt, async { Ok(store::drop_slot(id).await?) }).await?;
+            queue::wake(host).await;
+        }
         return Err(failed(finished));
-    }
+    };
     ready(
         host,
         id,
         ActiveCopy {
             instance,
-            runner: runner.as_ref(),
+            runner: placement.as_ref(),
         },
         &start,
         policy,
@@ -1486,7 +1557,7 @@ async fn provision(
 #[derive(Debug, Clone, Copy)]
 struct ActiveCopy<'a> {
     instance: i64,
-    runner: Option<&'a runner::Runner>,
+    runner: Option<&'a MacRunner>,
 }
 
 /// Rechecks the base of the task's active copy ([`recheck`]), applies the start's policy to it and binds it ([`bind_base`]),
@@ -1572,8 +1643,8 @@ async fn admit_blockers(
     let Some((message, freed)) = held else {
         return Ok(None);
     };
-    if let Some(node) = freed {
-        queue::wake(host, &node).await;
+    if freed.is_some() {
+        queue::wake(host).await;
     }
     Ok(Some(WaitingView {
         code: dependencies::BLOCKED,
@@ -1657,8 +1728,7 @@ async fn park_copy(
     }
     let (code, message, freed) = fenced(id, attempt, park).await?;
     match (copy.runner, freed) {
-        (_, Some(node)) => queue::wake(host, &node).await,
-        (Some(runner), None) => queue::wake(host, &runner.node).await,
+        (_, Some(_)) | (Some(_), None) => queue::wake(host).await,
         (None, None) => queue::wake_linux(host).await,
     }
     Ok(WaitingView { code, message })
@@ -1694,7 +1764,7 @@ fn full_commit(text: &str) -> Option<String> {
 ///   with the Project's default branch, which the copy's seed follows, never with the copy's own task branch.
 /// - A task without provenance records what its copy reported, and is never refused for a missing commit.
 fn assess(
-    runner: Option<&runner::Runner>,
+    runner: Option<&MacRunner>,
     previewed: Option<&crate::brief::draft::PreviewedBase>,
     default_branch: Option<&str>,
     copy: &orbit_extension::InstanceFacts,
@@ -1703,7 +1773,7 @@ fn assess(
     let vm_template = match runner {
         Some(runner) => {
             if copy.node != runner.node
-                || copy.vm_template.as_deref() != Some(runner.vm_template.as_str())
+                || copy.vm_template.as_deref() != Some(runner.vm_template.name.as_str())
             {
                 return Err(Refusal::conflict(
                     BASE_INCOMPATIBLE,
@@ -1711,12 +1781,12 @@ fn assess(
                         "The task's VM runs template {} on node {}, not the task runner's template {} on node {}; the start removed it and ran no turn.",
                         copy.vm_template.as_deref().unwrap_or("(unknown)"),
                         copy.node,
-                        runner.vm_template,
+                        runner.vm_template.name,
                         runner.node,
                     ),
                 ));
             }
-            Some(runner.vm_template.clone())
+            Some(runner.vm_template.name.clone())
         }
         None => None,
     };
@@ -1810,14 +1880,14 @@ async fn recheck(
 }
 
 /// Flags the task with the base recheck's `refusal`, removes its copy, and gives its reservation, with any VM slot it
-/// holds, back, so nothing leaks: the host's queue, or the Linux queue, may use the slot at once. Only `attempt`, while
+/// holds, back, so nothing leaks: the Mac FIFO, or the Linux queue, may use the slot at once. Only `attempt`, while
 /// it still owns the start, does any of it. A copy core could not remove keeps the reservation, so a later start finds
 /// it again and a cancel removes it. Answers whether the reservation was given back.
 async fn refuse_base(
     host: &Arc<dyn Host>,
     id: i64,
     copy: i64,
-    runner: Option<&runner::Runner>,
+    runner: Option<&MacRunner>,
     attempt: &store::Attempt,
     refusal: &Refusal,
 ) -> HostResult<bool> {
@@ -1857,7 +1927,7 @@ async fn refuse_base(
     })
     .await?;
     match runner {
-        Some(runner) => queue::wake(host, &runner.node).await,
+        Some(_) => queue::wake(host).await,
         None => queue::wake_linux(host).await,
     }
     Ok(true)
@@ -1875,8 +1945,8 @@ pub(crate) const RESERVED_UNAVAILABLE: &str = "tasks.reserved_instance_unavailab
 /// What a start found under its unbound reserved name before admitting a fresh copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reserved {
-    /// No Instance has the name: the start admits and clones a new copy.
-    Absent,
+    /// No VM occupies the claim, including after a completed capacity refusal.
+    Unmaterialized,
     /// The authenticated, matching active Linux copy an interrupted attempt made: the start binds it with no clone.
     Active(i64),
     /// A matching copy whose create is running or failed, or a macOS VM: the clone replays its existing `instance.create`
@@ -1895,10 +1965,27 @@ async fn probe(
     target: &Target,
 ) -> HostResult<Reserved> {
     let Some(copy) = host.instance_named(task.project_id, &binding.name).await? else {
-        return Ok(Reserved::Absent);
+        return Ok(Reserved::Unmaterialized);
     };
     let runner = target.runner();
-    if !wake::copy_of(task, binding, &copy) || runner.is_some_and(|runner| runner.node != copy.node)
+    // A capacity refusal leaves a failed record under the reserved name, even
+    // across a spillover or a Project template change. Core rechecks this evidence
+    // before replacing it. Other failures retain the template identity check.
+    let mut identity = binding.clone();
+    let refused = copy.status == "failed"
+        && runner.is_some()
+        && copy.vm_template.is_some()
+        && host.vm_create_refused(copy.id).await?;
+    if refused
+        || (copy.status == "failed"
+            && runner.is_some_and(|r| copy.vm_template.as_ref() == Some(&r.vm_template)))
+    {
+        identity.host = None;
+    }
+    if !wake::copy_of(task, &identity, &copy)
+        || (runner.is_some()
+            && copy.status != "failed"
+            && binding.host.as_ref() != Some(&copy.node))
     {
         return Err(reserved_mismatch(&binding.name));
     }
@@ -1912,6 +1999,7 @@ async fn probe(
             }
         }
         "active" | "creating" => Ok(Reserved::Existing { holds_slot: awake }),
+        "failed" if refused => Ok(Reserved::Unmaterialized),
         "failed" => Ok(Reserved::Existing { holds_slot: false }),
         "destroying" => Err(Refusal::new(
             503,
@@ -2089,7 +2177,7 @@ pub(crate) async fn preview(
 }
 
 enum SlotAdmission {
-    Admitted,
+    Admitted(String),
     Waiting(WaitingView),
     /// Return the refusal after committing the release of the unused reservation.
     Released(Refusal),
@@ -2104,13 +2192,13 @@ async fn admit_slot(
     attempt: &store::Attempt,
     runner: &runner::Runner,
     start: &Start,
-) -> HostResult<SlotAdmission> {
+    reserved: Reserved,
+) -> HostResult<(SlotAdmission, bool)> {
     let id = task.id;
-    let node = &runner.node;
     let stored = start.stored_text();
     fenced(id, attempt, async {
-        let cap = match runner::admit(host, runner, task.project_id).await {
-            Ok(cap) => cap,
+        let nodes = match runner::admit(host, runner, task.project_id).await {
+            Ok(nodes) => nodes,
             Err(refusal) if refusal.status < 500 || refusal.code == runner::NODE_UNAVAILABLE => {
                 if host
                     .instance_named(task.project_id, &binding.name)
@@ -2121,15 +2209,26 @@ async fn admit_slot(
                 }
                 store::release_reservation(id).await?;
                 tasks::publish(tasks::UPDATED, id).await?;
-                return Ok(SlotAdmission::Released(refusal));
+                return Ok((SlotAdmission::Released(refusal), false));
             }
             Err(error) => return Err(error),
         };
         let now = Utc::now();
-        match store::admit(id, node, cap, now).await? {
-            Admission::Slot => Ok(SlotAdmission::Admitted),
+        let freed = if reserved == Reserved::Unmaterialized
+            && binding.slot_held
+            && let Some(node) = &binding.host
+        {
+            store::revalidate_claim(id, node, runner, &nodes).await?
+        } else {
+            false
+        };
+        match store::admit(id, runner, &nodes, now).await? {
+            Admission::Slot(node) => Ok((SlotAdmission::Admitted(node), freed)),
             Admission::Queued { position } => {
-                let message = vm_limit_message(node, cap, position);
+                let message = format!(
+                    "Waiting for a free Mac slot with template {} (place {position}).",
+                    runner.vm_template
+                );
                 store::wait(
                     id,
                     INSTANCE_VM_LIMIT_REACHED,
@@ -2139,66 +2238,71 @@ async fn admit_slot(
                 )
                 .await?;
                 tasks::publish(tasks::UPDATED, id).await?;
-                Ok(SlotAdmission::Waiting(WaitingView {
-                    code: INSTANCE_VM_LIMIT_REACHED,
-                    message,
-                }))
+                // Free compatible slots withheld for older waiters need a drain too.
+                let drain = freed
+                    || store::select_mac_task_placement(runner, &nodes, &[])
+                        .await?
+                        .is_some();
+                Ok((
+                    SlotAdmission::Waiting(WaitingView {
+                        code: INSTANCE_VM_LIMIT_REACHED,
+                        message,
+                    }),
+                    drain,
+                ))
             }
         }
     })
     .await
 }
 
-fn vm_limit_message(node: &str, cap: u8, position: i64) -> String {
-    format!(
-        "Node {node} runs at most {cap} task VMs at once; this start waits in its queue (place {position}) for a free slot."
-    )
+fn local_capacity(code: &str) -> bool {
+    matches!(code, INSTANCE_VM_LIMIT_REACHED | "conn.port_unavailable")
 }
 
-/// A macOS clone's `instance.create` that failed. A host at its own VM limit created nothing, so the start returns its
-/// slot and queues again at its original place, and no timer retries it: the next release or cap increase wakes it.
-/// A create whose rollback could not destroy its VM keeps the slot held and wakes no one: the VM may still run, and only
-/// a later destroy that succeeds (the task's cancel) frees the slot. Any other failure gives the slot back and wakes the
-/// host's queue; the caller ends the request.
+enum Spillover {
+    Retry(String),
+    Waiting(WaitingView),
+}
+
+/// A capacity refusal made no VM. Move the slot atomically, trying each Mac at most once
+/// in this attempt. Only exhaustion restores the original FIFO position.
 async fn clone_failed(
     host: &Arc<dyn Host>,
     id: i64,
     attempt: &store::Attempt,
-    node: &str,
-    finished: &OperationFacts,
+    runner: &runner::Runner,
+    refused: &[String],
     start: &Start,
-) -> HostResult<Option<WaitingView>> {
-    if finished.error_code.as_deref() == Some(INSTANCE_VM_LIMIT_REACHED) {
-        let stored = start.stored_text();
+) -> HostResult<Spillover> {
+    fenced(id, attempt, async {
+        let nodes = host.mac_task_nodes().await?;
+        let now = Utc::now();
+        if let Some(node) = store::spillover(id, runner, &nodes, refused, now).await? {
+            return Ok(Spillover::Retry(node));
+        }
         let message = format!(
-            "Node {node} refused the VM: the host is at its own VM limit. The start waits in its queue for a free slot."
+            "Waiting for a free Mac slot with template {}.",
+            runner.vm_template
         );
-        fenced(id, attempt, async {
-            store::requeue(
-                id,
-                INSTANCE_VM_LIMIT_REACHED,
-                &message,
-                stored.as_deref(),
-                Utc::now(),
-            )
-            .await?;
-            tasks::publish(tasks::UPDATED, id).await
-        })
+        store::requeue(
+            id,
+            INSTANCE_VM_LIMIT_REACHED,
+            &message,
+            start.stored_text().as_deref(),
+            now,
+        )
         .await?;
-        return Ok(Some(WaitingView {
+        tasks::publish(tasks::UPDATED, id).await?;
+        Ok(Spillover::Waiting(WaitingView {
             code: INSTANCE_VM_LIMIT_REACHED,
             message,
-        }));
-    }
-    if finished.error_code.as_deref() == Some(INSTANCE_ROLLBACK_DESTROY_FAILED) {
-        return Ok(None);
-    }
-    fenced(id, attempt, async { Ok(store::drop_slot(id).await?) }).await?;
-    queue::wake(host, node).await;
-    Ok(None)
+        }))
+    })
+    .await
 }
 
-/// A macOS runner start that core refused at once (an unknown, offline or non-macOS node, no free Conn port, an invalid
+/// A macOS runner start that core refused at once (an unknown, offline or non-macOS node, an invalid
 /// template) made no Instance, so its reserved name goes with the request and the task is configurable again. A name
 /// whose Instance an earlier attempt made stays for the retry or the cancel. Answers whether no Instance exists. An
 /// attempt's refusal releases the reservation only while `attempt` still owns it; a stale attempt fails with
@@ -2423,9 +2527,9 @@ pub(crate) async fn close(
         workflow::changed(id).await
     })
     .await?;
-    if let Some(node) = slot_host {
-        // The release committed with the end of the task; now the host's queue may start the next start.
-        queue::wake(worker, &node).await;
+    if slot_host.is_some() {
+        // The release committed with the end of the task; now the Mac FIFO may start the next start.
+        queue::wake(worker).await;
     }
     // The task's final status committed: the tasks that wait for it are looked at again, oldest ready first.
     dependencies::released(worker, id).await;

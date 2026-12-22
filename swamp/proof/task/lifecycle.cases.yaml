@@ -625,10 +625,14 @@ cases:
                 json:
                   - {path: data.status, equals: cancelled}
 
+  # This fleet has no Mac. Gateway tests in tasks_vm_queue_tests.rs exercise the same
+  # correction after both Macs refuse, on the previous host and a different host,
+  # and restart with an unused spillover claim and a failed restricted copy.
   - id: macos-runner-target-is-validated-when-configured
     batch: enrolled-nodes
     exclusive: true
     covers:
+      - "A Project can correct its template without supplying a node hint"
       - "PATCH /projects/{project} task_runner refuses an unknown node with 422 validation.failed"
       - "PATCH /projects/{project} task_runner refuses a Linux node (no macOS platform) with 422 validation.failed and details.node"
       - "PATCH /projects/{project} task_runner refuses a vm_template that is empty, longer than 64 characters, a path, or . and .. with 422 validation.failed"
@@ -636,14 +640,41 @@ cases:
       - "A runner-less task moved back to backlog offers move_to_todo, then start and cancel after the update"
       - "a refused runner changes nothing: project:show keeps task_runner null, the task keeps runner null and no Instance, and PATCH /tasks/{task} runner null is accepted"
     summary: >-
-      A fleet with Linux nodes only cannot host a macOS runner, so every runner target is refused at configuration time
-      (422) and the Project and its tasks keep their Linux behavior.
+      A Linux-only fleet accepts a template without a node hint and refuses invalid
+      templates and hints. Clearing the runner restores Linux placement.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
       - project_fixture: {as: proj, slug: proof-tasks-runner-proj}
       - task_fixture: {as: plain, project_id: "${proj.id}", title: Proof runner-less task}
     stages:
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: {vm_template: mac-base}}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_runner.vm_template, equals: mac-base}
+                  - {path: data.task_runner.node, is_null: true}
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: {vm_template: mac-corrected}}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_runner.vm_template, equals: mac-corrected}
+                  - {path: data.task_runner.node, is_null: true}
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: null}
+              expect: {status: 200, request: none}
+        expect: []
       - act:
           - api:
               method: PATCH
@@ -765,7 +796,7 @@ cases:
       - "a refused cap changes nothing: no Operation is recorded and no task start is queued or woken"
       - "a Linux task has no VM queue: task:show answers start_waiting null and no slot is held"
     summary: >-
-      The per-host VM queue belongs to macOS runner nodes. A fleet with Linux nodes only refuses every
+      The shared VM queue serves macOS runner nodes. A fleet with Linux nodes only refuses every
       `max_concurrent_vms` value, and a task without a macOS runner shows no queue wait.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}

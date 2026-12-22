@@ -6,13 +6,12 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use laravel::Application;
-use orbit_extension::InstanceFacts;
+use orbit_extension::{InstanceFacts, MacRunner};
 
 use super::{ActiveCopy, ActualBase, BASE_INCOMPATIBLE, Owner, assess, bind_base, recheck};
 use crate::{
     brief::draft::PreviewedBase,
     model::AttentionReason,
-    runner::Runner,
     store,
     workflow::wake_tests::{BASE, Fake, HEAD, INSTANCE, NAME, app, fake},
 };
@@ -51,10 +50,12 @@ fn previewed(base_ref: &str, base_commit: &str) -> PreviewedBase {
     }
 }
 
-fn nick() -> Runner {
-    Runner {
+fn nick() -> MacRunner {
+    MacRunner {
         node: "nick".into(),
-        vm_template: "nick-vm".into(),
+        vm_template: orbit_proto::instance::VmTemplate {
+            name: "nick-vm".into(),
+        },
     }
 }
 
@@ -285,7 +286,7 @@ async fn saved_workflow(task: i64) -> String {
 async fn run(
     fake: &Arc<Fake>,
     id: i64,
-    runner: Option<&Runner>,
+    runner: Option<&MacRunner>,
 ) -> (
     Result<ActualBase, orbit_extension::Refusal>,
     Owner,
@@ -395,10 +396,13 @@ async fn base_recheck_missing_starting_commit_refuses_and_removes_the_copy(_app:
 async fn base_recheck_mac_template_mismatch_refuses_and_releases_the_vm_slot(_app: Application) {
     let fake = fake("awake").await;
     let id = task(None).await;
-    assert!(matches!(
-        store::admit(id, "nick", 2, Utc::now()).await.unwrap(),
-        store::Admission::Slot
-    ));
+    store::sql("UPDATE task_instances SET host = 'nick', slot_taken_at = ?1 WHERE task_id = ?2")
+        .unwrap()
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
     assert!(store::task_instance(id).await.unwrap().unwrap().slot_held);
     reports(&fake, &mac_copy("nick", Some("studio-vm"), Some(HEAD)));
 
