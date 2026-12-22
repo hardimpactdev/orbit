@@ -1294,8 +1294,14 @@ async fn resume_review_guard(
         // A check that could not run, such as an unavailable candidate: running it again needs no new turn.
         return Ok(false);
     };
+    queue_repair(group, workflow, prompt).await?;
+    Ok(true)
+}
+
+/// Failed checks and rejected verdicts both return to the same implementer in the current round.
+async fn queue_repair(group: &Row, workflow: &mut Workflow, prompt: String) -> HostResult<()> {
     let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());
-    let prompt = with_fixup(task, prompt, workflow.feedback_source.as_deref()).await?;
+    let prompt = with_fixup(group.id, prompt, workflow.feedback_source.as_deref()).await?;
     let work = tasks::find(workflow.work).await?;
     let mut next = queue_with(
         group,
@@ -1315,7 +1321,7 @@ async fn resume_review_guard(
     next.interactive = workflow.interactive.take();
     next.review = std::mem::take(&mut workflow.review);
     *workflow = next;
-    Ok(true)
+    Ok(())
 }
 
 /// Every turn of a fix-up round on the task itself keeps its requested change in view: an interactive task's round has
@@ -1888,6 +1894,15 @@ fn dispatch_inner<'a>(
                     target: Box::new(target),
                     commit: commit.clone(),
                     base: store::checkout(task).await?.and_then(|c| c.base),
+                    round: match (&workflow.feedback_base, &workflow.merge_round) {
+                        (Some(base), _) => Some(base.clone()),
+                        (_, Some(merge)) => Some(merge.head.clone()),
+                        _ if task != work.id => {
+                            context::previous(task, work.id, &store::approvals(task).await?)
+                        }
+                        _ => None,
+                    },
+                    repair: workflow.review.rejected.clone(),
                     supersedes: agent.unrestricted_review().map(str::to_owned).or_else(|| {
                         (handoff_id != request_id).then(|| format!("request:{request_id}"))
                     }),
@@ -2818,30 +2833,9 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             commit,
             blocking_findings,
         } => {
-            let work = tasks::find(workflow.work).await?;
-            let prompt = with_merge_round(
-                findings_prompt(&commit, &blocking_findings),
-                workflow.merge_round.as_ref(),
-            );
-            let prompt = with_fixup(task, prompt, workflow.feedback_source.as_deref()).await?;
-            let mut next = queue_with(
-                &group,
-                &work,
-                workflow.orchestration,
-                Role::Implementer,
-                None,
-                &prompt,
-                workflow.conflict_implementer,
-                workflow.pins(),
-            )
-            .await?;
-            next.conflict_implementer = workflow.conflict_implementer.take();
-            next.merge_round = workflow.merge_round.take();
-            next.feedback_base = workflow.feedback_base.take();
-            next.feedback_source = workflow.feedback_source.take();
-            next.interactive = workflow.interactive.take();
-            // The same piece of work: count the round, and hold the next turn at the limit.
-            let mut review = std::mem::take(&mut workflow.review);
+            let prompt = findings_prompt(&commit, &blocking_findings);
+            queue_repair(&group, workflow, prompt).await?;
+            let review = &mut workflow.review;
             review.count = review.count.saturating_add(1).min(REVIEW_LIMIT);
             review.rejected = Some(commit.clone());
             review.held = review.count >= REVIEW_LIMIT;
@@ -2859,8 +2853,6 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 )
                 .await?;
             }
-            next.review = review;
-            *workflow = next;
         }
         Review::Blocked {
             commit,
@@ -4465,7 +4457,6 @@ async fn settle_check(
             // unchanged-commit loops cannot burn four full rounds.
             if workflow.check_failures < 3 && !repeated_same_commit {
                 let group = tasks::find(task).await?;
-                let work = tasks::find(workflow.work).await?;
                 let prompt = if unchanged {
                     refusal_prompt(task, workflow.work, &commit).await?
                 } else {
@@ -4474,29 +4465,12 @@ async fn settle_check(
                         checked.output
                     )
                 };
-                let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());
-                let prompt = with_fixup(task, prompt, workflow.feedback_source.as_deref()).await?;
-                let mut next = queue_with(
-                    &group,
-                    &work,
-                    workflow.orchestration,
-                    Role::Implementer,
-                    None,
-                    &prompt,
-                    workflow.conflict_implementer,
-                    workflow.pins(),
-                )
-                .await?;
-                next.check_failures = workflow.check_failures + 1;
-                next.last_failed_check_commit = Some(commit);
-                next.same_failed_commit_streak = same_streak;
-                next.conflict_implementer = workflow.conflict_implementer;
-                next.merge_round = workflow.merge_round;
-                next.feedback_base = workflow.feedback_base;
-                next.feedback_source = workflow.feedback_source;
-                next.interactive = workflow.interactive;
-                next.review = workflow.review;
-                store::save(task, &next).await?;
+                let failures = workflow.check_failures + 1;
+                queue_repair(&group, &mut workflow, prompt).await?;
+                workflow.check_failures = failures;
+                workflow.last_failed_check_commit = Some(commit);
+                workflow.same_failed_commit_streak = same_streak;
+                store::save(task, &workflow).await?;
             } else {
                 if let Step::Checking { operation, .. } = &mut workflow.step {
                     *operation = None;

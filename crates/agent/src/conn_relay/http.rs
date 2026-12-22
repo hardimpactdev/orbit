@@ -539,8 +539,10 @@ async fn prompt(
             target,
             commit,
             base,
+            round,
+            repair,
             supersedes,
-        } => (*target, Some((commit, base, supersedes))),
+        } => (*target, Some((commit, base, round, repair, supersedes))),
         target => (target, None),
     };
     let restricted = review.is_some();
@@ -602,7 +604,7 @@ async fn prompt(
         "mode": "queue",
         "clientRequestId": call.request_id
     });
-    let send = if let Some((commit, base, supersedes)) = review {
+    let send = if let Some((commit, base, round, repair, supersedes)) = review {
         let ready: serde_json::Value = tool(
             mcp,
             "orbit_review_ready",
@@ -614,6 +616,8 @@ async fn prompt(
         }
         args["commit"] = json!(commit);
         args["base"] = json!(base);
+        args["round"] = json!(round);
+        args["repair"] = json!(repair);
         "orbit_review_send"
     } else {
         "conn_thread_send"
@@ -1046,6 +1050,8 @@ mod tests {
                 target: Box::new(target),
                 commit: Commit::parse(&"1".repeat(40)).unwrap(),
                 base: Commit::parse(&"2".repeat(40)),
+                round: Commit::parse(&"3".repeat(40)),
+                repair: Commit::parse(&"4".repeat(40)),
                 supersedes: Some("old".into()),
             },
             prompt: "Review".into(),
@@ -1113,6 +1119,9 @@ mod tests {
                 "orbit_review_send" => {
                     assert_eq!(calls[i - 1].0, "orbit_review_ready");
                     assert_eq!(args["commit"], "1".repeat(40));
+                    assert_eq!(args["base"], "2".repeat(40));
+                    assert_eq!(args["round"], "3".repeat(40));
+                    assert_eq!(args["repair"], "4".repeat(40));
                     assert_eq!(args["clientRequestId"], request_id.to_string());
                 }
                 "orbit_review_launch" => assert_eq!(args["runtimeMode"], "approval-required"),

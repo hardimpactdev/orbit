@@ -1417,11 +1417,11 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
     };
     let key = Cx::request_key(args);
     let (message_id, command_id) = if conn_provider::task_review(id) {
-        let commit = str_arg(args, "commit")
+        let binding = str_arg(args, "binding")
             .filter(|_| matches!(cx.caller,Caller::Client(c) if c.task_relay))
             .ok_or_else(super::review::denied)?;
         (
-            format!("review:{key}:{commit}"),
+            format!("review:{key}:{binding}"),
             format!("review-send:{key}"),
         )
     } else {

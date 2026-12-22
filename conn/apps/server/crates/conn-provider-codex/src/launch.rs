@@ -483,7 +483,7 @@ pub fn thread_params(
         let config = &mut params["config"];
         if let Some(conn) = config["mcp_servers.conn"].as_object_mut() {
             conn.remove("disabled_tools");
-            conn.insert("enabled_tools".into(), json!(["orbit_review_receipt"]));
+            conn.insert("enabled_tools".into(), json!(conn_provider::REVIEW_TOOLS));
         }
         if let Some(config) = config.as_object_mut() {
             config
@@ -1397,7 +1397,7 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
         assert!(load["config"].get("mcp_servers.conn-direct").is_none());
         assert_eq!(
             load["config"]["mcp_servers.conn"]["enabled_tools"],
-            json!(["orbit_review_receipt"])
+            json!(["orbit_review_receipt", "orbit_review_read"])
         );
         assert!(
             load["config"]["mcp_servers.conn"]

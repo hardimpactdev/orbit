@@ -9,9 +9,12 @@ and `src/orbit_events.rs`; `crates/conn-engine/src/usage.rs`, `checkpoint.rs` (`
 
 ## Task review access
 
-Only the Agent prompt session with `orchestration:operate` can launch a task reviewer. After the Gateway probes `task.review.ready`, the Agent uses `orbit_review_launch`, checks `orbit_review_ready` on every turn and sends through `orbit_review_send`. A missing capability stops delivery. The immutable `mcp:review:` thread ID keeps the read-only policy through configuration, resume and retry. The Agent supplies the checked commit and base. Conn verifies HEAD and supplies the candidate diff alongside Orbit's check evidence.
+Only the Agent prompt session with `orchestration:operate` can launch a task reviewer. After the Gateway probes `task.review.ready`, the Agent uses `orbit_review_launch`, checks `orbit_review_ready` on every turn and sends through `orbit_review_send`. An explicit refusal stops delivery. A temporary Agent outage leaves the turn pending for retry. The immutable `mcp:review:` thread ID keeps the read-only policy through configuration, resume and retry. The Agent supplies the checked commit, task base and optional round and repair bases. Conn binds these to the handoff in the run’s user message ID and verifies HEAD before dispatch.
 
-The engine applies `readOnly` and `never` after resolving the provider. Claude uses read tools and a strict MCP configuration, Codex disables shell and delegation, and Grok ACP denies non-read permissions. Other drivers fail closed. Only `orbit_review_receipt` is available through the reviewer's Conn credential. It accepts a structured verdict for the active handoff and commit and runs the installed validator. The caller cannot select a path or command. An implementer keeps the ordinary writable task launch.
+The engine applies `readOnly` and `never` after resolving the provider. Claude uses read tools and a strict MCP configuration, Codex disables shell and delegation, and Grok ACP denies non-read permissions. Other drivers fail closed. An implementer keeps the ordinary writable task launch. A reviewer’s Conn credential exposes two tools for its running provider and checked HEAD.
+
+- `orbit_review_read` pages through changed paths (`files`), a binary-capable patch (`diff`) or a committed blob (`file`). The task, round and repair scopes compare the candidate with the task base, the previous approval or pre-fixup head, and the last rejected candidate respectively. The caller supplies a relative path only for a file read. Git reads symlinks as link text. Continue from each byte `next_offset` until null. Pages contain `text` or `base64` for non-UTF-8 data.
+- `orbit_review_receipt` accepts a structured verdict for the active handoff and commit and runs the installed validator. The caller cannot select a path or command. The reviewer gets bounded field diagnostics for invalid verdicts. A stale handoff or HEAD receives a generic refusal.
 
 ## Read access
 

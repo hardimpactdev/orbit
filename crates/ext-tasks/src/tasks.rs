@@ -1132,6 +1132,7 @@ fn deliverables_locked() -> Refusal {
 }
 
 /// What a `task:update` body asks for.
+#[derive(Default)]
 struct Changes {
     title: Option<String>,
     brief: Option<String>,
@@ -1280,17 +1281,11 @@ pub(crate) async fn update(id: i64, body: &Value) -> Result<Value, Refusal> {
 /// Moves requested Backlog start `id` to `todo` once its current brief version is approved, in the caller's
 /// transaction, as `task:update` with `status: todo` does: the todo brief contract, then the queued start
 /// ([`lifecycle::enter_todo`]).
-pub(crate) async fn promote_requested(id: i64) -> Result<(), Refusal> {
-    let task = find(id).await?;
+pub(crate) async fn promote_requested(task: Row) -> Result<(), Refusal> {
+    let id = task.id;
     let changes = Changes {
-        title: None,
-        brief: None,
         status: Some(TaskStatus::Todo.as_str().to_owned()),
-        mode: None,
-        position: None,
-        runner: None,
-        deliverables: None,
-        blocked_by: None,
+        ..Changes::default()
     };
     update_task(task, changes).await?;
     publish(UPDATED, id).await

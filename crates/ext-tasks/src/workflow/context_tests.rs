@@ -244,14 +244,16 @@ async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application)
     .unwrap();
     let prompt = pending_prompt(&first_review);
     assert!(
-        prompt.contains(&format!("Task diff: git diff {BASE} {CANDIDATE}")),
+        prompt.contains(&format!("Task diff: {BASE}..{CANDIDATE}")),
         "{prompt}"
     );
     assert!(
-        prompt.contains(&format!("Subtask diff: git diff {FIRST} {CANDIDATE}")),
+        prompt.contains(&format!("Subtask diff: {FIRST}..{CANDIDATE}")),
         "{prompt}"
     );
     assert!(!prompt.contains("Repair diff"), "{prompt}");
+    assert!(!prompt.contains("git diff"), "{prompt}");
+    assert!(prompt.contains("orbit_review_read"), "{prompt}");
 
     review(
         group.id,
@@ -282,7 +284,7 @@ async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application)
     .unwrap();
     let prompt = pending_prompt(&rereview);
     assert!(
-        prompt.contains(&format!("Repair diff: git diff {REJECTED} {CANDIDATE}")),
+        prompt.contains(&format!("Repair diff: {REJECTED}..{CANDIDATE}")),
         "{prompt}"
     );
     assert!(
@@ -445,11 +447,11 @@ fn identical_endpoints_give_no_empty_diff() {
         ..Facts::default()
     });
     assert!(
-        rendered.contains(&format!("- Task diff: git diff {BASE} {FIRST}")),
+        rendered.contains(&format!("- Task diff: {BASE}..{FIRST}")),
         "{rendered}"
     );
     assert!(
-        !rendered.contains(&format!("git diff {FIRST} {FIRST}")),
+        !rendered.contains(&format!("{FIRST}..{FIRST}")),
         "{rendered}"
     );
 }

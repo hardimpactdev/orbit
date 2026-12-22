@@ -169,15 +169,18 @@ fn workspace_write_allows(policy: &Value, locations: &[String]) -> bool {
     })
 }
 
-/// A review can approve only the Conn receipt RPC and file inspection. A title alone proves nothing.
+/// A review can approve only Conn review tools and file inspection. A title alone proves nothing.
 pub(crate) fn review_permission(call: &Value, kind: Option<&str>) -> Disposition {
     let raw = &call["rawInput"];
     let mcp = call["meta"]["is_mcp_tool_call"] == true;
     if (!mcp && kind.is_some_and(is_read_kind))
         || (mcp
-            && kind == Some("other")
+            && (kind == Some("other")
+                || (kind == Some("read") && raw["tool"] == "orbit_review_read"))
             && raw["server"] == "conn"
-            && raw["tool"] == "orbit_review_receipt")
+            && raw["tool"]
+                .as_str()
+                .is_some_and(|t| conn_provider::REVIEW_TOOLS.contains(&t)))
     {
         Disposition::Allow
     } else {
@@ -240,7 +243,7 @@ mod tests {
             ["--permission-mode", "default", "agent", "stdio"]
         );
         assert_eq!(disposition(&p, Some("read"), &[]), Disposition::Allow);
-        let receipt = json!({"meta":{"is_mcp_tool_call":true},"rawInput":{"server":"conn","tool":"orbit_review_receipt"}});
+        let mut receipt = json!({"meta":{"is_mcp_tool_call":true},"rawInput":{"server":"conn","tool":"orbit_review_receipt"}});
         assert_eq!(
             review_permission(&Value::Null, Some("read")),
             Disposition::Allow
@@ -259,6 +262,15 @@ mod tests {
         assert_eq!(
             review_permission(&receipt, Some("execute")),
             Disposition::Deny
+        );
+        receipt["rawInput"]["tool"] = json!("orbit_review_read");
+        assert_eq!(
+            review_permission(&receipt, Some("read")),
+            Disposition::Allow
+        );
+        assert_eq!(
+            review_permission(&receipt, Some("other")),
+            Disposition::Allow
         );
         for kind in ["edit", "delete", "move", "execute", "other", "delegate"] {
             assert_eq!(

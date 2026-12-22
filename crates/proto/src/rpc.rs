@@ -456,6 +456,8 @@ pub enum TaskTurnTarget {
         target: Box<Self>,
         commit: crate::instance_check::Commit,
         base: Option<crate::instance_check::Commit>,
+        round: Option<crate::instance_check::Commit>,
+        repair: Option<crate::instance_check::Commit>,
         supersedes: Option<String>,
     },
     Existing {

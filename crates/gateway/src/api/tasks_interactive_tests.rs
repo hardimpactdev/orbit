@@ -3611,7 +3611,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
         assert_eq!(sends.len(), 1);
         let (reviewer_thread, reviewer_run, reviewer_prompt) = sends[0].clone();
         assert!(
-            reviewer_prompt.contains(&format!("git diff {base_sha} {approved_sha}")),
+            reviewer_prompt.contains(&format!("{base_sha}..{approved_sha}")),
             "reviewer prompt missing diff range: {reviewer_prompt}"
         );
         let reviewing = show(&s, &json!(task_id)).await;

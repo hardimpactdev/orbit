@@ -1303,10 +1303,11 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
         .join("../../../../../crates/ext-tasks/src/receipt/orbit-receipt");
     let args = json!({"handoff_id":key,"commit":commit,"verdict":"approved","blocking_findings":[],"title":"Title","body":"Body"});
     let submit = |provider| {
-        crate::tools::review::receipt(
+        crate::tools::review::reviewer(
             &p,
             provider,
             helper.clone(),
+            false,
             args.as_object().unwrap().clone(),
         )
     };
@@ -1316,11 +1317,22 @@ async fn task_review_boundary_launch_replay_and_tool_scope() {
         repo.join(format!(".git/orbit/receipts/{key}.json"))
             .is_file()
     );
-    gate.add_permits(1);
     let mut reviewer = Client::open(&r.f.service, parent_caller(thread.as_str().unwrap())).await;
     let list = reviewer.request("tools/list", json!({})).await;
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
     assert_eq!(list["result"]["tools"][0]["name"], "orbit_review_receipt");
+    assert_eq!(list["result"]["tools"][1]["name"], "orbit_review_read");
+    assert_eq!(
+        reviewer
+            .ok("orbit_review_read", json!({"view":"file","path":"work"}))
+            .await["text"],
+        "candidate"
+    );
+    let patch = reviewer
+        .ok("orbit_review_read", json!({"view":"diff"}))
+        .await;
+    assert!(patch["text"].as_str().unwrap().contains("+candidate"));
+    gate.add_permits(1);
     for name in [
         "delegate_task",
         "conn_thread_launch",

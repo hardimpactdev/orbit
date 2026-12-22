@@ -2711,6 +2711,11 @@ fn task_review_boundary_actual_tool_requests_on_git_checkout() {
         ("Agent", json!({"prompt":"edit work"}), "deny"),
         ("mcp__conn__delegate_task", json!({}), "deny"),
         ("mcp__conn__orbit_review_receipt", json!({}), "allow"),
+        (
+            "mcp__conn__orbit_review_read",
+            json!({"view":"file","path":"work"}),
+            "allow",
+        ),
     ] {
         let outs=mapper.handle(Inbound::from_value(json!({"type":"control_request","request_id":"request","request":{"subtype":"can_use_tool","tool_name":name,"input":input,"tool_use_id":"tool"}})));
         let Some(Out::Write(reply)) = outs.last() else {

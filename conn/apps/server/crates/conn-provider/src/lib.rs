@@ -644,6 +644,8 @@ fn unsupported<T: Send + 'static>(
 /// Only the task relay launches in this durable thread namespace.
 pub const REVIEW_PREFIX: &str = "mcp:review:";
 
+pub const REVIEW_TOOLS: [&str; 2] = ["orbit_review_receipt", "orbit_review_read"];
+
 pub fn task_review(thread: &str) -> bool {
     thread.starts_with(REVIEW_PREFIX)
 }

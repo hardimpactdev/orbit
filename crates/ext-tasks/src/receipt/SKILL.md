@@ -41,10 +41,14 @@ deliverables. Do not run the full `task_check` yourself. Report your local
 checks in `check_results`. Orbit shows them as `reported_checks` and records
 its own authoritative handoff result separately in `checks`.
 
-Reviewers use only the Conn tool `orbit_review_receipt`. Read the candidate
-diff, relevant files and check evidence. Submit `handoff_id` from the current
+Reviewers use `orbit_review_read` with `view` set to `files` or `diff` for
+each available scope (`task`, `round` and `repair`). Use `view` set to `file`
+with a repository-relative `path` to read a committed file. Pass each
+`next_offset` as `offset` until it is null. Inspect the check evidence too.
+Submit the verdict through `orbit_review_receipt` with `handoff_id` from the current
 prompt, `commit` with the full checked SHA, and the `verdict` fields below.
 Conn checks the active handoff and checkout `HEAD` and runs the validator.
+Correct any reported field errors and resubmit during this turn.
 Reviewers have no shell, write or delegation access.
 
 - `approved`: you verified the commit and it has no blocking defect. Include

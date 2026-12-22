@@ -126,7 +126,7 @@ sequenceDiagram
       %%> - a failed check sends the output back to the implementer; after three consecutive failed repairs the task needs attention with reason `check_failed`
       G->>I: Read-only reviewer turn<br/>checked diff and check evidence
       %%> Each fix-up starts a fresh conversation. Retries keep the round and its evidence. Recovery replaces an unrestricted conversation before sending work and ignores superseded replies.
-      %%> The reviewer can read files and submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. If the Agent, Conn Server or provider cannot enforce this, the task needs attention with turn_failed.
+      %%> The reviewer pages through changed files, patches and committed file contents with `orbit_review_read`. The task base, current round and last rejection define the available comparisons. Only `orbit_review_receipt` can submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. Unsupported review access flags `turn_failed`. A temporary Agent outage keeps the pending dispatch and its automatic retry.
       I-->>G: Review receipt<br/>verdict on the checked commit
       alt changes requested, first or second time on this work
         G->>D: Back to running<br/>findings to the implementer · round count +1 · rejected commit kept

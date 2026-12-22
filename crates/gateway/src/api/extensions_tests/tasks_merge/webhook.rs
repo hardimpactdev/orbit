@@ -810,6 +810,8 @@ fn feedback_node_order(kind: &str, params: &Value) -> Result<Value, ActionError>
             let prompt = params["prompt"].as_str().unwrap();
             let thread = if prompt.starts_with("Independently review") {
                 assert!(prompt.contains(MOVED));
+                assert_eq!(params["target"]["round"], HEAD);
+                assert_eq!(params["target"]["commit"], MOVED);
                 "mcp:review:reviewer"
             } else {
                 assert!(prompt.contains(REQUEST));
@@ -825,6 +827,44 @@ fn feedback_node_order(kind: &str, params: &Value) -> Result<Value, ActionError>
         rpc::kind::TASK_METRICS => Ok(json!({"usage":{"Err":""}, "line_diff":{"Err":""}})),
         _ => panic!("unexpected order {kind}"),
     }
+}
+
+#[tokio::test]
+async fn task_review_boundary_agent_restart_retries_readiness_before_one_prompt() {
+    use orbit_proto::instance_check::Commit;
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (_, instance) = feedback_task(&s, &github).await;
+        let agent = s.bus.agent().unwrap();
+        let before = agent.runs().len();
+        let call = rpc::TaskTurn {
+            instance_id: instance as u64,
+            request_id: uuid::Uuid::now_v7(),
+            target: rpc::TaskTurnTarget::Review {
+                target: Box::new(rpc::TaskTurnTarget::Existing {
+                    thread_id: "mcp:review:reviewer".into(),
+                }),
+                commit: Commit::parse(MOVED).unwrap(),
+                base: Commit::parse(BASE),
+                round: Commit::parse(HEAD),
+                repair: Commit::parse(PENDING),
+                supersedes: None,
+            },
+            prompt: format!("Independently review {MOVED}"),
+        };
+        agent.fail_next_calls_with_no_responders(1);
+        let accepted = crate::conn_relay::turn(&s, &call).await.unwrap();
+        assert_eq!(accepted.run_id, call.request_id.to_string());
+        let runs = agent.runs();
+        let observed = &runs[before..];
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].kind, rpc::kind::TASK_REVIEW_READY);
+        assert_eq!(observed[1].kind, rpc::kind::TASK_TURN);
+        assert_eq!(observed[1].params["target"]["repair"], PENDING);
+    })
+    .await;
 }
 
 async fn feedback_task(s: &TestState, github: &MockGitHub) -> (i64, i64) {

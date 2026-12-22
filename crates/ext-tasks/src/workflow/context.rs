@@ -74,6 +74,14 @@ pub(super) struct Facts {
     pub completed: Vec<Completed>,
 }
 
+pub(super) fn previous(task: i64, work: i64, approvals: &[(i64, Commit)]) -> Option<Commit> {
+    approvals
+        .iter()
+        .rev()
+        .find(|(other, _)| task != work && *other != work)
+        .map(|(_, sha)| sha.clone())
+}
+
 pub(super) async fn gather(
     group: &Row,
     work: &Row,
@@ -83,15 +91,7 @@ pub(super) async fn gather(
     let project = tasks_store::project(group.project_id).await?;
     let checkout = store::checkout(group.id).await?;
     let approvals = store::approvals(group.id).await?;
-    let previous = if work.id == group.id {
-        None
-    } else {
-        approvals
-            .iter()
-            .rev()
-            .find(|(other, _)| *other != work.id)
-            .map(|(_, commit)| commit.clone())
-    };
+    let previous = previous(group.id, work.id, &approvals);
     let completed = if work.id == group.id {
         tasks_store::subtasks(group.id)
             .await?
@@ -212,9 +212,9 @@ pub(super) fn render(facts: &Facts) -> String {
     if facts.candidate.is_none() {
         out.push_str("- Boundaries: commit locally on the task branch and never push; Orbit publishes the branch. The task Instance holds no GitHub credentials and no Gateway API token.\n");
     } else {
-        out.push_str("- Read-only review. Inspect files and the supplied diff. Report missing evidence with a blocked verdict.\n");
+        out.push_str("- Read-only review. Use orbit_review_read for committed files and all pages of the diff. Report missing evidence with a blocked verdict.\n");
     }
-    if facts.runner.is_none() {
+    if facts.runner.is_none() && facts.candidate.is_none() {
         out.push_str("- Network: HTTP and HTTPS leave only through the egress proxy in HTTP_PROXY and HTTPS_PROXY. There is no DNS, and sudo drops the proxy environment except for apt.\n");
     }
     out
@@ -330,66 +330,47 @@ fn application(root: &str) -> Option<&str> {
 
 /// The commits the turn works from or compares, when they are known.
 fn pins(out: &mut String, facts: &Facts) {
-    match &facts.candidate {
-        None => {
-            if let Some(base) = &facts.base {
-                let _ = writeln!(out, "- Base commit (task start): {}", base.as_str());
-            }
-            if let Some(previous) = &facts.previous {
-                let _ = writeln!(
-                    out,
-                    "- Previous approved subtask commit: {}",
-                    previous.as_str()
-                );
-            }
+    let Some(candidate) = &facts.candidate else {
+        if let Some(base) = &facts.base {
+            let _ = writeln!(out, "- Base commit (task start): {}", base.as_str());
         }
-        Some(candidate) => {
-            if let Some(base) = &facts.base {
-                diff(out, "Task diff", "the task's base commit", base, candidate);
-            }
-            if let Some(previous) = &facts.previous {
-                diff(
-                    out,
-                    "Subtask diff",
-                    "the previous approved subtask commit",
-                    previous,
-                    candidate,
-                );
-            }
-            if let Some((rejected, findings)) = &facts.rejected {
-                diff(
-                    out,
-                    "Repair diff",
-                    "the rejected commit",
-                    rejected,
-                    candidate,
-                );
-                if !findings.is_empty() {
-                    let _ = writeln!(out, "- Blocking findings on {}:", rejected.as_str());
-                    for finding in findings {
-                        let _ = writeln!(
-                            out,
-                            "  - [{}] {}",
-                            finding.category.as_str(),
-                            finding.description
-                        );
-                    }
-                }
-            }
+        if let Some(previous) = &facts.previous {
+            let _ = writeln!(
+                out,
+                "- Previous approved subtask commit: {}",
+                previous.as_str()
+            );
+        }
+        return;
+    };
+    let rejected = facts.rejected.as_ref().map(|(sha, _)| sha);
+    for (label, from, source) in [
+        ("Task", facts.base.as_ref(), "the task's base commit"),
+        (
+            "Subtask",
+            facts.previous.as_ref(),
+            "the previous approved subtask commit",
+        ),
+        ("Repair", rejected, "the rejected commit"),
+    ] {
+        let Some(from) = from else { continue };
+        let sha = from.as_str();
+        if from == candidate {
+            let _ = writeln!(
+                out,
+                "- {label} diff: none, the candidate is {source} {sha} (no new commits)."
+            );
+        } else {
+            let _ = writeln!(out, "- {label} diff: {sha}..{}", candidate.as_str());
         }
     }
-}
-
-/// A `git diff` line from `from` to `to`, or a note that `to` is `from` itself: that diff would be empty.
-fn diff(out: &mut String, label: &str, what: &str, from: &Commit, to: &Commit) {
-    if from == to {
-        let _ = writeln!(
-            out,
-            "- {label}: none, the candidate is {what} {} (no new commits).",
-            to.as_str()
-        );
-    } else {
-        let _ = writeln!(out, "- {label}: git diff {} {}", from.as_str(), to.as_str());
+    if let Some((sha, findings)) = &facts.rejected
+        && !findings.is_empty()
+    {
+        let _ = writeln!(out, "- Blocking findings on {}:", sha.as_str());
+        for line in super::findings_list(findings).lines() {
+            let _ = writeln!(out, "  {line}");
+        }
     }
 }
 

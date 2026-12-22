@@ -2122,7 +2122,7 @@ impl<E: Env> Mapper<E> {
         };
         if conn_provider::task_review(&turn.thread_id) {
             let response = if launch::READ_ONLY_TOOLS.contains(&req.tool_name.as_str())
-                || req.tool_name == launch::REVIEW_RECEIPT
+                || launch::REVIEW_TOOLS.contains(&req.tool_name.as_str())
             {
                 json!({"behavior":"allow","updatedInput":req.input,"toolUseID":tool_use_id})
             } else {

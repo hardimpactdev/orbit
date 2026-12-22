@@ -99,7 +99,10 @@ pub const DEFAULT_IDLE_MAX_HOLD: Duration = Duration::from_secs(4 * 60 * 60);
 pub const T3_MCP_SERVER: &str = "conn";
 /// `CLAUDE_T3_MCP_TOOL_WILDCARD`.
 pub const T3_MCP_WILDCARD: &str = "mcp__conn__*";
-pub const REVIEW_RECEIPT: &str = "mcp__conn__orbit_review_receipt";
+pub const REVIEW_TOOLS: [&str; 2] = [
+    "mcp__conn__orbit_review_receipt",
+    "mcp__conn__orbit_review_read",
+];
 /// `CLAUDE_READ_ONLY_ALLOWED_TOOLS`.
 pub const READ_ONLY_TOOLS: &[&str] = &["Read", "Glob", "Grep"];
 /// `CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS`: the `conn` tools annotated read-only.
@@ -768,7 +771,7 @@ pub fn query_options(
                 READ_ONLY_TOOLS
                     .iter()
                     .copied()
-                    .chain([REVIEW_RECEIPT])
+                    .chain(REVIEW_TOOLS)
                     .collect::<Vec<_>>()
             ),
         );
@@ -1089,7 +1092,13 @@ mod tests {
             assert_eq!(options["tools"], json!(["Read", "Glob", "Grep"]));
             assert_eq!(
                 options["allowedTools"],
-                json!(["Read", "Glob", "Grep", REVIEW_RECEIPT])
+                json!([
+                    "Read",
+                    "Glob",
+                    "Grep",
+                    "mcp__conn__orbit_review_receipt",
+                    "mcp__conn__orbit_review_read"
+                ])
             );
             assert_eq!(options["strictMcpConfig"], true);
         }

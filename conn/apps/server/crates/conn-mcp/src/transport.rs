@@ -268,9 +268,11 @@ async fn call(
     let reviewer = matches!(caller,Caller::Thread(t) if conn_provider::task_review(&t.thread_id));
     let relay = matches!(caller,Caller::Client(c) if c.task_relay);
     let private = match name {
-        "orbit_review_receipt" => reviewer,
+        name if conn_provider::REVIEW_TOOLS.contains(&name) => reviewer,
         "orbit_review_ready" | "orbit_review_send" | "orbit_review_launch" => relay,
-        _ if reviewer => return invalid("Task review permits only orbit_review_receipt"),
+        _ if reviewer => {
+            return invalid("Task review permits only candidate inspection and verdict submission");
+        }
         _ => false,
     };
     let renamed = legacy_tool_name(name);
