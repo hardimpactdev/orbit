@@ -1249,17 +1249,23 @@ impl MacBrowserView {
         true
     }
 
-    pub(crate) fn execute_edit_command(&self, command: EditCommand) {
+    /// Runs `command` in the focused frame (or the main frame) and returns that frame's
+    /// identifier. Fails when the view is closed or has no frame to run it in.
+    pub(crate) fn execute_edit_command(
+        &self,
+        command: EditCommand,
+    ) -> Result<String, crate::EditCommandError> {
         if self.closed.get() {
-            return;
+            return Err(crate::EditCommandError::Closed);
         }
         let frame = self
             .browser
             .focused_frame()
             .or_else(|| self.browser.main_frame());
         let Some(frame) = frame else {
-            return;
+            return Err(crate::EditCommandError::NoFrame);
         };
+        let identifier = CefString::from(&frame.identifier()).to_string();
         match command {
             EditCommand::Copy => frame.copy(),
             EditCommand::Cut => frame.cut(),
@@ -1268,6 +1274,60 @@ impl MacBrowserView {
             EditCommand::Undo => frame.undo(),
             EditCommand::Redo => frame.redo(),
         }
+        Ok(identifier)
+    }
+
+    /// The identifiers of the frames keyboard and pointer input to the view reaches: the
+    /// focused frame (a cross-process iframe included) and the main frame. Empty when closed.
+    pub(crate) fn input_target_frames(&self) -> Vec<String> {
+        if self.closed.get() {
+            return Vec::new();
+        }
+        let mut frames: Vec<String> = [self.browser.focused_frame(), self.browser.main_frame()]
+            .into_iter()
+            .flatten()
+            .map(|frame| CefString::from(&frame.identifier()).to_string())
+            .collect();
+        frames.dedup();
+        frames
+    }
+
+    /// Whether the frame `identifier` is still attached to the view.
+    pub(crate) fn frame_attached(&self, identifier: &str) -> bool {
+        !self.closed.get()
+            && self
+                .browser
+                .frame_by_identifier(Some(&CefString::from(identifier)))
+                .is_some_and(|frame| frame.is_valid() == 1)
+    }
+
+    /// Sends the renderer of frame `identifier` an input fence: once the renderer has handled
+    /// everything sent to it before, it answers with [`crate::host_page::HostSignal::SealFenceAck`]
+    /// for `fence`. Returns `false` when the view is closed or the frame is gone.
+    pub(crate) fn send_seal_fence(&self, identifier: &str, fence: u64) -> bool {
+        if self.closed.get() {
+            return false;
+        }
+        let Some(frame) = self
+            .browser
+            .frame_by_identifier(Some(&CefString::from(identifier)))
+            .filter(|frame| frame.is_valid() == 1)
+        else {
+            return false;
+        };
+        let Some(mut message) =
+            process_message_create(Some(&CefString::from(crate::host_page::SEAL_FENCE_NAME)))
+        else {
+            return false;
+        };
+        let Some(args) = message.argument_list() else {
+            return false;
+        };
+        if args.set_string(0, Some(&CefString::from(fence.to_string().as_str()))) != 1 {
+            return false;
+        }
+        frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
+        true
     }
 
     pub(crate) fn cdp(&self) -> Option<CdpHandle> {
@@ -1669,11 +1729,27 @@ wrap_client! {
             let Some(message) = message else {
                 return 0;
             };
+            let name = CefString::from(&message.name()).to_string();
+            // An input fence's answer may come from any frame's renderer (a focused
+            // cross-process iframe's included): it carries only the fence's number.
+            if name == crate::host_page::SEAL_FENCE_ACK_NAME {
+                if frame.is_none() || self.shared.devtools_frontend {
+                    return 0;
+                }
+                let fence = message
+                    .argument_list()
+                    .map(|args| CefString::from(&args.string(0)).to_string())
+                    .and_then(|text| text.parse::<u64>().ok());
+                if let Some(fence) = fence {
+                    self.shared
+                        .host_signal(crate::host_page::HostSignal::SealFenceAck { fence });
+                }
+                return 1;
+            }
             // Only the main frame's renderer speaks for the page, never a subframe's.
             let Some(frame) = frame.filter(|f| f.is_main() == 1) else {
                 return 0;
             };
-            let name = CefString::from(&message.name()).to_string();
             if name == crate::host_page::DEVTOOLS_MESSAGE_NAME {
                 // Only a companion's bundled frontend talks to the DevTools bridge.
                 let trusted = self.shared.devtools_frontend

@@ -978,8 +978,347 @@ fn edit_commands_carry_the_epoch() {
             page: PAGE,
             epoch: ControllerEpoch(1),
             command: EditCommand::SelectAll,
+            seq: InputSeq(1),
+            replay_id: None,
         }
     );
+}
+
+#[test]
+fn input_and_edit_commands_share_one_sequence_across_clients() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    let other = page.client();
+    assert_eq!(
+        page.input(InputEvent::Focus { focused: true })
+            .expect("input"),
+        InputSeq(1)
+    );
+    assert_eq!(
+        other
+            .execute_edit_command(EditCommand::Paste)
+            .expect("edit"),
+        InputSeq(2)
+    );
+    let replay = ReplayId {
+        handover_nonce: 9,
+        seq: 1,
+    };
+    assert_eq!(
+        other
+            .replay_input(InputEvent::Focus { focused: false }, replay)
+            .expect("replay"),
+        InputSeq(3)
+    );
+    assert_eq!(
+        page.replay_edit_command(EditCommand::Undo, replay)
+            .expect("replay edit"),
+        InputSeq(4)
+    );
+    let seqs: Vec<(u64, Option<ReplayId>)> = (0..4)
+        .map(|_| match recv(&mut fx.host) {
+            ClientToHost::Input(envelope) => (envelope.seq.0, envelope.replay_id),
+            ClientToHost::EditCommand { seq, replay_id, .. } => (seq.0, replay_id),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        seqs,
+        vec![(1, None), (2, None), (3, Some(replay)), (4, Some(replay))]
+    );
+}
+
+/// Answers `count` sequenced inputs in arrival order: odd ones acknowledged, even ones refused.
+fn resolve_inputs(host: &mut Connection, count: usize) -> Vec<InputSeq> {
+    let mut seen = Vec::new();
+    for _ in 0..count {
+        let seq = match recv(host) {
+            ClientToHost::Input(envelope) => envelope.seq,
+            ClientToHost::EditCommand { seq, .. } => seq,
+            other => panic!("unexpected {other:?}"),
+        };
+        seen.push(seq);
+        let reply = if seq.0 % 2 == 1 {
+            HostToClient::InputAck { page: PAGE, seq }
+        } else {
+            HostToClient::InputRejected {
+                page: PAGE,
+                epoch: ControllerEpoch(1),
+                seq,
+                reason: RejectReason::BackendFailed,
+                detail: "frameless".into(),
+            }
+        };
+        host.send_message(&reply, None).expect("resolve");
+    }
+    seen
+}
+
+#[test]
+fn freeze_waits_for_every_sent_input_then_seals_at_the_last_ack() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    let client = page.client();
+    for _ in 0..3 {
+        page.input(InputEvent::Focus { focused: true })
+            .expect("input");
+    }
+    page.execute_edit_command(EditCommand::Paste).expect("edit");
+    std::thread::scope(|scope| {
+        let freezing = scope.spawn(|| client.freeze_and_seal_input(Duration::from_secs(10)));
+        // The host acknowledges 1 and 3 and refuses 2 and 4 while the freeze waits.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!freezing.is_finished(), "the freeze waits for the inputs");
+        let seen = resolve_inputs(&mut fx.host, 4);
+        assert_eq!(seen, (1..=4).map(InputSeq).collect::<Vec<_>>());
+        let ClientToHost::SealInput {
+            request,
+            page: sealed,
+            epoch,
+            through,
+        } = recv(&mut fx.host)
+        else {
+            panic!("expected SealInput");
+        };
+        assert_eq!((sealed, epoch), (PAGE, ControllerEpoch(1)));
+        assert_eq!(
+            through,
+            InputSeq(3),
+            "the last acknowledged input, not the last sent"
+        );
+        fx.host
+            .send_message(
+                &HostToClient::InputSealed {
+                    request,
+                    page: PAGE,
+                    epoch,
+                    through,
+                },
+                None,
+            )
+            .expect("sealed");
+        assert_eq!(
+            freezing.join().expect("freeze").expect("sealed"),
+            InputSeq(3)
+        );
+    });
+    // Frozen: nothing more leaves for the page.
+    assert!(matches!(
+        page.input(InputEvent::Focus { focused: false }),
+        Err(ProxyError::InputFrozen)
+    ));
+    assert!(matches!(
+        page.execute_edit_command(EditCommand::Copy),
+        Err(ProxyError::InputFrozen)
+    ));
+    assert!(matches!(
+        page.cdp("Runtime.evaluate", serde_json::json!({})),
+        Err(ProxyError::InputFrozen)
+    ));
+    assert!(page.is_frozen());
+
+    // Reclaiming takes a new epoch and reopens the gate; the sequence goes on.
+    std::thread::scope(|scope| {
+        let reclaiming = scope.spawn(|| client.reclaim_controller_and_unfreeze());
+        let ClientToHost::Attach {
+            request,
+            page: attached,
+            role: Role::Controller,
+        } = recv(&mut fx.host)
+        else {
+            panic!("expected a controller Attach");
+        };
+        assert_eq!(attached, PAGE);
+        fx.host
+            .send_message(
+                &HostToClient::Attached {
+                    request,
+                    role: Role::Controller,
+                    epoch: Some(ControllerEpoch(2)),
+                    snapshot: snapshot(2, "one", 1),
+                    document_blob: None,
+                },
+                None,
+            )
+            .expect("attached");
+        assert_eq!(
+            reclaiming.join().expect("reclaim").expect("reclaimed"),
+            ControllerEpoch(2)
+        );
+    });
+    assert!(!page.is_frozen());
+    assert_eq!(page.epoch(), Some(ControllerEpoch(2)));
+    assert_eq!(
+        page.input(InputEvent::Focus { focused: true })
+            .expect("input"),
+        InputSeq(5)
+    );
+    let ClientToHost::Input(envelope) = recv(&mut fx.host) else {
+        panic!("expected Input");
+    };
+    assert_eq!(
+        (envelope.epoch, envelope.seq),
+        (ControllerEpoch(2), InputSeq(5))
+    );
+    assert_eq!(page.input_progress(), (InputSeq(0), InputSeq(4)));
+}
+
+#[test]
+fn a_freeze_with_nothing_sent_seals_at_zero_and_times_out_while_inputs_stay_unresolved() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    let client = page.client();
+    std::thread::scope(|scope| {
+        let freezing = scope.spawn(|| client.freeze_and_seal_input(Duration::from_secs(10)));
+        let ClientToHost::SealInput {
+            request, through, ..
+        } = recv(&mut fx.host)
+        else {
+            panic!("expected SealInput");
+        };
+        assert_eq!(through, InputSeq(0));
+        fx.host
+            .send_message(
+                &HostToClient::Rejected {
+                    request: Some(request),
+                    page: Some(PAGE),
+                    reason: RejectReason::BackendFailed,
+                },
+                None,
+            )
+            .expect("rejected");
+        assert!(matches!(
+            freezing.join().expect("freeze"),
+            Err(ProxyError::Rejected(RejectReason::BackendFailed))
+        ));
+    });
+    // The gate stays frozen after a failed seal.
+    assert!(page.is_frozen());
+    page.unfreeze();
+    page.input(InputEvent::Focus { focused: true })
+        .expect("input");
+    let _ = recv(&mut fx.host);
+    // Never resolved: the freeze times out without sealing.
+    assert!(matches!(
+        page.freeze_and_seal_input(Duration::from_millis(100)),
+        Err(ProxyError::Timeout)
+    ));
+}
+
+#[test]
+fn the_gate_serializes_sequencing_sending_and_sealing() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    let senders: Vec<PageClient> = (0..4).map(|_| page.client()).collect();
+    std::thread::scope(|scope| {
+        for client in &senders {
+            scope.spawn(move || {
+                for _ in 0..25 {
+                    match client.input(InputEvent::Focus { focused: true }) {
+                        Ok(_) | Err(ProxyError::InputFrozen) => {}
+                        Err(err) => panic!("send: {err}"),
+                    }
+                }
+            });
+        }
+        let sealer = page.client();
+        let sealing = scope.spawn(move || sealer.freeze_and_seal_input(Duration::from_secs(10)));
+        // The host sees the sequence in order, every input before the seal, and none after it.
+        let mut last = 0;
+        loop {
+            match recv(&mut fx.host) {
+                ClientToHost::Input(envelope) => {
+                    assert_eq!(envelope.seq.0, last + 1, "sent in sequence order");
+                    last = envelope.seq.0;
+                    fx.host
+                        .send_message(
+                            &HostToClient::InputAck {
+                                page: PAGE,
+                                seq: envelope.seq,
+                            },
+                            None,
+                        )
+                        .expect("ack");
+                }
+                ClientToHost::SealInput {
+                    request,
+                    epoch,
+                    through,
+                    ..
+                } => {
+                    assert_eq!(
+                        through.0, last,
+                        "the seal covers every input sent before it"
+                    );
+                    fx.host
+                        .send_message(
+                            &HostToClient::InputSealed {
+                                request,
+                                page: PAGE,
+                                epoch,
+                                through,
+                            },
+                            None,
+                        )
+                        .expect("sealed");
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(sealing.join().expect("seal").expect("sealed").0, last);
+    });
+}
+
+#[test]
+fn read_only_and_replay_finalization_wait_for_their_answers() {
+    let mut fx = fixture();
+    let page = create(&mut fx);
+    std::thread::scope(|scope| {
+        let proxy = &fx.proxy;
+        let pending = scope.spawn(move || proxy.set_read_only(true));
+        let ClientToHost::SetConnectionReadOnly {
+            request,
+            read_only: true,
+        } = recv(&mut fx.host)
+        else {
+            panic!("expected SetConnectionReadOnly");
+        };
+        fx.host
+            .send_message(
+                &HostToClient::ConnectionReadOnlySet {
+                    request,
+                    read_only: true,
+                },
+                None,
+            )
+            .expect("set");
+        pending.join().expect("thread").expect("read-only");
+    });
+    std::thread::scope(|scope| {
+        let client = page.client();
+        let pending = scope.spawn(move || client.finalize_handover_replay(42));
+        let ClientToHost::FinalizeHandoverReplay {
+            request,
+            page: finalized,
+            handover_nonce: 42,
+            ..
+        } = recv(&mut fx.host)
+        else {
+            panic!("expected FinalizeHandoverReplay");
+        };
+        fx.host
+            .send_message(
+                &HostToClient::HandoverReplayFinalized {
+                    request,
+                    page: finalized,
+                    handover_nonce: 42,
+                },
+                None,
+            )
+            .expect("finalized");
+        pending.join().expect("thread").expect("finalized");
+    });
 }
 
 #[test]

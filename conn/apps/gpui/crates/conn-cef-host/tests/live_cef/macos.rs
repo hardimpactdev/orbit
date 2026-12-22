@@ -20,10 +20,10 @@ use conn_web::proxy::{HostProxy, PageHandle, PageRequest, ProxyError};
 use conn_web_proto::{
     ClientToHost, ContextMenuEntry, ContextMenuReply, ContextMenuRequest, Cursor, DialogKind,
     DialogRequest, DocumentId, EditCommand, ExecuteJs, Hello, HiddenMode, HostToClient,
-    INSPECT_COMMAND_ID, InputEvent, JsOutcome, LoadEvent, MAX_DOCUMENT_BLOB_BYTES, Modifiers,
-    MouseButton, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PanelNetworkPolicy, PickerMode,
-    PickerRequest, PointerPhase, PopupPolicy, ProfileSelector, RejectReason, RequestId, Role,
-    ScriptOrigins, ScriptTokenTemplate, ScriptWorld,
+    INSPECT_COMMAND_ID, InputEvent, JsOutcome, KeyPhase, LoadEvent, MAX_DOCUMENT_BLOB_BYTES,
+    Modifiers, MouseButton, NetworkPolicy, OpaqueBlob, PageId, PagePolicy, PanelNetworkPolicy,
+    PickerMode, PickerRequest, PointerPhase, PopupPolicy, ProfileSelector, RejectReason, RequestId,
+    Role, ScriptOrigins, ScriptTokenTemplate, ScriptWorld,
 };
 use conn_web_proto::{
     CredentialField, CredentialSecret, CredentialTarget, FillCredential, FillCredentialOutcome,
@@ -205,6 +205,14 @@ const SCENARIOS: &[(&str, Scenario)] = &[
     (
         "a_stale_dev_bundle_is_replaced_by_a_restaged_host",
         a_stale_dev_bundle_is_replaced_by_a_restaged_host,
+    ),
+    (
+        "a_read_only_observer_watches_through_a_read_only_ring",
+        a_read_only_observer_watches_through_a_read_only_ring,
+    ),
+    (
+        "an_input_seal_fences_cdp_keys_ime_edits_and_a_focused_oopif",
+        an_input_seal_fences_cdp_keys_ime_edits_and_a_focused_oopif,
     ),
     // Last: it covers every scenario before it.
     (
@@ -820,6 +828,27 @@ fn respond(mut stream: TcpStream) {
         );
         return;
     }
+    if path == "/seal" {
+        // A cross-site iframe (another renderer process) holding an input; it reports its
+        // input's state to the page every 20 ms.
+        let port = host.rsplit(':').next().unwrap_or("80");
+        let body = format!(
+            "<!doctype html><html><head><title>seal</title></head>\
+             <body style=\"margin:0\"><input id=\"main\" style=\"display:block;height:40px\">\
+             <iframe id=\"inner\" src=\"http://localhost:{port}/seal-frame\" \
+             style=\"position:fixed;left:0;top:100px;width:400px;height:120px;border:0\">\
+             </iframe><script>window.__inner = null;\
+             addEventListener('message', (e) => {{ window.__inner = e.data; }});</script>\
+             </body></html>"
+        );
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+             Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        return;
+    }
     if path == "/download" {
         // An attachment named by the query (`name=<file>`).
         let name = query
@@ -844,6 +873,16 @@ fn respond(mut stream: TcpStream) {
              <input id=\"field\" value=\"\" \
              style=\"position:fixed;left:0;top:0;width:300px;height:30px\">\
              <script>window.__ws = [];</script></body></html>",
+        ),
+        "/seal-frame" => (
+            "200 OK",
+            "<!doctype html><html><head><title>seal-frame</title></head>\
+             <body style=\"margin:0\"><input id=\"f\" \
+             style=\"position:fixed;left:0;top:0;width:400px;height:120px\">\
+             <script>setInterval(() => parent.postMessage({\
+               value: f.value, start: f.selectionStart, end: f.selectionEnd,\
+               focused: document.hasFocus() && document.activeElement === f,\
+             }, '*'), 20);</script></body></html>",
         ),
         "/cursor" => (
             "200 OK",
@@ -3313,6 +3352,7 @@ fn collect(proxy: &HostProxy, window: Duration) -> Vec<HostToClient> {
 }
 
 /// Like [`wait_event`], but keeps every event it skips in `log`.
+#[track_caller]
 fn wait_logged<T>(
     proxy: &HostProxy,
     log: &mut Vec<HostToClient>,
@@ -3354,6 +3394,7 @@ fn refused_locked<T: std::fmt::Debug>(result: Result<T, ProxyError>, label: &str
 }
 
 /// Waits for a `Rejected` of `page` for `reason`, keeping what it skips.
+#[track_caller]
 fn wait_rejected(
     proxy: &HostProxy,
     log: &mut Vec<HostToClient>,
@@ -3365,6 +3406,9 @@ fn wait_rejected(
             page: Some(p),
             reason: r,
             ..
+        }
+        | HostToClient::InputRejected {
+            page: p, reason: r, ..
         } if *p == page && *r == reason => Some(()),
         _ => None,
     });
@@ -3425,6 +3469,29 @@ fn a_credential_lock_seals_the_document_and_refuses_exposure(session: &mut Sessi
         "the DevTools companion closed with the lock"
     );
 
+    // (6) The page's alert of the value reaches the controller without its text. The page raises
+    // it 50 ms after the fill and it blocks the renderer until answered, so answer it before
+    // anything below needs the renderer (`Page.getLayoutMetrics`). It may already have been logged
+    // by the wait above.
+    let page_dialog = |event: &HostToClient| match event {
+        HostToClient::Dialog(dialog) if dialog.page == id => Some(dialog.clone()),
+        _ => None,
+    };
+    let dialog = match log.iter().find_map(page_dialog) {
+        Some(dialog) => dialog,
+        None => wait_logged(&session.proxy, &mut log, page_dialog),
+    };
+    assert_eq!(
+        dialog.kind,
+        DialogKind::Alert {
+            message: String::new()
+        },
+        "the alert reaches the controller without its text"
+    );
+    page.reply_dialog(dialog.id, true, None).expect("dismiss");
+    log.extend(collect(&session.proxy, Duration::from_millis(400)));
+    assert!(locked(&page), "the dialog leaves the lock in place");
+
     // Scripts, CDP, hooks, screenshots, DevTools and Inspect.
     refused_locked(
         page.execute_js(document, &origin, main_world(), "pw.value", JS_TIMEOUT_MS),
@@ -3445,12 +3512,10 @@ fn a_credential_lock_seals_the_document_and_refuses_exposure(session: &mut Sessi
     ] {
         refused_locked(page.cdp(method, json!({"expression": "1"})), method);
     }
+    let metrics = page.cdp("Page.getLayoutMetrics", json!({}));
     assert!(
-        matches!(
-            page.cdp("Page.getLayoutMetrics", json!({})),
-            Ok(conn_web_proto::CdpOutcome::Ok { .. }),
-        ),
-        "the layout metrics still answer while locked"
+        matches!(metrics, Ok(conn_web_proto::CdpOutcome::Ok { .. })),
+        "the layout metrics still answer while locked: {metrics:?}"
     );
     page.open_devtools(None).expect("send");
     wait_rejected(&session.proxy, &mut log, id, RejectReason::CredentialLocked);
@@ -3506,22 +3571,6 @@ fn a_credential_lock_seals_the_document_and_refuses_exposure(session: &mut Sessi
         json!(2),
         "the other page is not locked"
     );
-
-    // (6) The page's alert of the value reaches the controller without its text.
-    let dialog = wait_logged(&session.proxy, &mut log, |event| match event {
-        HostToClient::Dialog(dialog) if dialog.page == id => Some(dialog.clone()),
-        _ => None,
-    });
-    assert_eq!(
-        dialog.kind,
-        DialogKind::Alert {
-            message: String::new()
-        },
-        "the alert reaches the controller without its text"
-    );
-    page.reply_dialog(dialog.id, true, None).expect("dismiss");
-    log.extend(collect(&session.proxy, Duration::from_millis(400)));
-    assert!(locked(&page), "the dialog leaves the lock in place");
 
     // Trusted input still works: Enter submits the form.
     page.input(InputEvent::Focus { focused: true })
@@ -4048,7 +4097,9 @@ fn rejected_within(
     collect(proxy, window).iter().any(|event| {
         matches!(
             event,
-            HostToClient::Rejected { page: Some(p), reason: r, .. } if *p == page && *r == reason
+            HostToClient::Rejected { page: Some(p), reason: r, .. }
+                | HostToClient::InputRejected { page: p, reason: r, .. }
+                if *p == page && *r == reason
         )
     })
 }
@@ -6001,4 +6052,391 @@ fn the_idle_exit_waits_while_disconnected_and_fires_at_zero_views(session: &mut 
             assert!(other.is_err(), "the connection ended: {other:?}");
         }
     }
+}
+
+/// Waits for `proxy`'s next `Rejected` that answers `request`; returns its reason.
+fn rejection_of(proxy: &HostProxy, request: RequestId, stage: &str) -> RejectReason {
+    wait_event_in(proxy, stage, |event| match event {
+        HostToClient::Rejected {
+            request: Some(r),
+            reason,
+            ..
+        } if *r == request => Some(*reason),
+        _ => None,
+    })
+}
+
+/// (41) A read-only connection only watches: it cannot create a page, take control or shut the
+/// host down; it gets the page's frames through an `O_RDONLY` ring descriptor that it cannot map
+/// writable, and once its mode is lifted it can take control, which revokes the old controller.
+fn a_read_only_observer_watches_through_a_read_only_ring(session: &mut Session) {
+    use std::os::fd::AsFd as _;
+    let origin = session.site_a.clone();
+    let (page, _) = session.create(&format!("{origin}/persist"));
+    let id = page.id();
+    let watcher = connect(&session.dir);
+    watcher.set_read_only(true).expect("read-only");
+    let refused = watcher.create_page(PageRequest {
+        url: format!("{origin}/plain"),
+        profile: ProfileSelector::Shared,
+        policy: PagePolicy::default(),
+        width: WIDTH,
+        height: HEIGHT,
+        scale_milli: 1000,
+    });
+    assert!(
+        matches!(
+            refused,
+            Err(ProxyError::Rejected(RejectReason::NotController))
+        ),
+        "no page creation: {refused:?}"
+    );
+    assert!(
+        matches!(
+            watcher.attach(id, Role::Controller),
+            Err(ProxyError::Rejected(RejectReason::NotController))
+        ),
+        "no controller attach"
+    );
+    let request = RequestId(4100);
+    watcher
+        .send(&ClientToHost::ShutdownHost { request })
+        .expect("send");
+    assert_eq!(
+        rejection_of(&watcher, request, "the read-only shutdown's refusal"),
+        RejectReason::NotController,
+        "no shutdown"
+    );
+    let mut observed = watcher.attach(id, Role::Observer).expect("observe");
+    assert_eq!(observed.role(), Some(Role::Observer), "an observer");
+    assert!(
+        observed.document_blob().is_none(),
+        "an observer gets no blob"
+    );
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    while observed.read_frame().is_none() {
+        assert!(Instant::now() < deadline, "the observer sees live frames");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let navigate = observed.navigate(&format!("{origin}/plain"));
+    assert!(
+        matches!(navigate, Err(ProxyError::NotController)),
+        "{navigate:?}"
+    );
+
+    // A raw read-only observer's ring descriptor is O_RDONLY and cannot be mapped writable.
+    let mut raw = conn_web::ipc::connect(&session.dir, &PeerRequirement::SameUser).expect("raw");
+    raw.set_read_timeout(Some(EVENT_TIMEOUT)).expect("timeout");
+    raw.handshake(&Hello::new(ARCHIVE, CHANNEL)).expect("hello");
+    raw.send_message(
+        &ClientToHost::SetConnectionReadOnly {
+            request: RequestId(1),
+            read_only: true,
+        },
+        None,
+    )
+    .expect("read-only");
+    raw.send_message(
+        &ClientToHost::Attach {
+            request: RequestId(2),
+            page: id,
+            role: Role::Observer,
+        },
+        None,
+    )
+    .expect("attach");
+    let fd = loop {
+        let (message, fd) = raw
+            .recv_message::<HostToClient>()
+            .expect("the observer's messages");
+        if let (HostToClient::FrameRing(_), Some(fd)) = (message, fd) {
+            break fd;
+        }
+    };
+    assert!(
+        conn_web::ipc::descriptor_is_read_only(fd.as_fd()).expect("flags"),
+        "an O_RDONLY ring descriptor"
+    );
+    match conn_web::ipc::probe_writable_mapping(fd.as_fd()) {
+        Err(conn_web::ipc::IpcError::Io(err)) => assert!(
+            matches!(err.raw_os_error(), Some(1 | 13)),
+            "EPERM (XNU) or EACCES: {err}"
+        ),
+        other => panic!("a writable mapping of an observer's ring: {other:?}"),
+    }
+    drop(raw);
+
+    // The host kept running and the controller kept control; lifting the mode allows control.
+    assert_eq!(
+        page.epoch(),
+        Some(conn_web_proto::ControllerEpoch(1)),
+        "control never moved"
+    );
+    watcher.set_read_only(false).expect("lift");
+    let epoch = observed.promote_to_controller().expect("promote");
+    assert_eq!(epoch, conn_web_proto::ControllerEpoch(2), "the next epoch");
+    wait_event_in(
+        &session.proxy,
+        "the old controller's revocation",
+        |event| match event {
+            HostToClient::ControlRevoked { page: p, epoch: e } if *p == id && *e == epoch => {
+                Some(())
+            }
+            _ => None,
+        },
+    );
+    observed.close().expect("close");
+}
+
+/// The input state the `/seal` fixture's iframe last reported.
+fn inner_state(page: &PageHandle, document: DocumentId, origin: &str) -> Value {
+    value(page, document, origin, &main_world(), "window.__inner")
+}
+
+fn wait_inner(page: &PageHandle, document: DocumentId, origin: &str, want: &Value, what: &str) {
+    let deadline = Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let state = inner_state(page, document, origin);
+        if subset_of(want, &state) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the iframe reports {state}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether every field of `want` is in `actual` with the same value.
+fn subset_of(want: &Value, actual: &Value) -> bool {
+    match (want, actual) {
+        (Value::Object(want), Value::Object(actual)) => want
+            .iter()
+            .all(|(key, value)| actual.get(key).is_some_and(|a| subset_of(value, a))),
+        _ => want == actual,
+    }
+}
+
+fn key(page: &PageHandle, character: char) {
+    let text = Some(character.to_string());
+    let code = u32::from(character.to_ascii_uppercase());
+    for phase in [KeyPhase::Down, KeyPhase::Up] {
+        page.input(InputEvent::Key {
+            phase,
+            key_code: code,
+            text: if phase == KeyPhase::Down {
+                text.clone()
+            } else {
+                None
+            },
+            modifiers: Modifiers::default(),
+        })
+        .expect("key");
+    }
+}
+
+fn ime(text: &str) -> InputEvent {
+    InputEvent::ImeCommit { text: text.into() }
+}
+
+/// (42) `SealInput` fences everything before it: a direct `Input.*` CDP command at `through`
+/// 0, sequenced CDP keys and `ImeCommit` text, an edit command, pointer input, and a focused
+/// cross-process iframe in its own renderer. Promotion revokes the outgoing controller without a
+/// synthetic blur or focus, and replayed input applies exactly once across a successor's crash.
+fn an_input_seal_fences_cdp_keys_ime_edits_and_a_focused_oopif(session: &mut Session) {
+    let origin = session.site_a.clone();
+
+    // (a) A direct CDP input command in flight, nothing sequenced: the seal answers after it.
+    let (fresh, _) = session.create(&format!("{origin}/persist"));
+    let fresh_id = fresh.id();
+    let epoch = fresh.epoch().expect("epoch");
+    let cdp_request = RequestId(4200);
+    let seal_request = RequestId(4201);
+    session
+        .proxy
+        .send(&ClientToHost::Cdp(conn_web_proto::CdpRequest {
+            request: cdp_request,
+            page: fresh_id,
+            epoch,
+            method: "Input.insertText".into(),
+            params: json!({"text": "z"}),
+        }))
+        .expect("cdp");
+    session
+        .proxy
+        .send(&ClientToHost::SealInput {
+            request: seal_request,
+            page: fresh_id,
+            epoch,
+            through: conn_web_proto::InputSeq(0),
+        })
+        .expect("seal");
+    let mut order = Vec::new();
+    wait_event_in(&session.proxy, "the direct CDP seal", |event| {
+        match event {
+            HostToClient::CdpResult { request, .. } if *request == cdp_request => {
+                order.push("cdp");
+            }
+            HostToClient::InputSealed { request, .. } if *request == seal_request => {
+                order.push("sealed");
+                return Some(());
+            }
+            HostToClient::Rejected {
+                request: Some(r), ..
+            } if *r == seal_request => panic!("the seal failed: {event:?}"),
+            _ => {}
+        }
+        None
+    });
+    assert_eq!(order, ["cdp", "sealed"], "the CDP reply drains first");
+    fresh
+        .input(InputEvent::Focus { focused: true })
+        .expect("the proxy still sends; the host refuses it");
+    wait_event_in(
+        &session.proxy,
+        "a sealed epoch's input refusal",
+        |event| match event {
+            HostToClient::InputRejected {
+                page,
+                reason: RejectReason::InputSealed,
+                ..
+            } if *page == fresh_id => Some(()),
+            _ => None,
+        },
+    );
+    drop(fresh);
+
+    // (b) Keys, IME text and an edit command into a focused cross-process iframe.
+    let url = format!("{origin}/seal");
+    let (mut page, document) = session.create(&url);
+    let id = page.id();
+    wait_inner(
+        &page,
+        document,
+        &origin,
+        &json!({"value": ""}),
+        "the iframe loads",
+    );
+    click(&mut page, 100.0, 160.0);
+    wait_inner(
+        &page,
+        document,
+        &origin,
+        &json!({"focused": true}),
+        "the click focuses the iframe's input",
+    );
+    key(&page, 'a');
+    key(&page, 'b');
+    page.input(ime("cd")).expect("ime");
+    page.execute_edit_command(EditCommand::SelectAll)
+        .expect("select all");
+    let through = page
+        .freeze_and_seal_input(EVENT_TIMEOUT)
+        .expect("freeze and seal");
+    assert!(through.0 >= 9, "every input acknowledged: {through:?}");
+    // Everything before the seal reached the iframe's renderer; the report lags by one tick.
+    wait_inner(
+        &page,
+        document,
+        &origin,
+        &json!({"value": "abcd", "start": 0, "end": 4, "focused": true}),
+        "the sealed input",
+    );
+    assert!(
+        matches!(page.input(ime("late")), Err(ProxyError::InputFrozen)),
+        "frozen after the seal"
+    );
+
+    // A successor takes over: the outgoing controller is revoked, and nothing blurs the frame.
+    let successor = connect(&session.dir);
+    successor.set_read_only(true).expect("read-only");
+    let watched = successor.attach(id, Role::Observer).expect("observe");
+    successor.set_read_only(false).expect("commit");
+    let epoch = watched.promote_to_controller().expect("promote");
+    wait_event_in(
+        &session.proxy,
+        "the outgoing controller's revocation",
+        |event| match event {
+            HostToClient::ControlRevoked { page: p, epoch: e } if *p == id && *e == epoch => {
+                Some(())
+            }
+            _ => None,
+        },
+    );
+    let barrier = hook(&watched, "ConnHost.inputBarrier");
+    let last = &barrier["last"];
+    assert_eq!(last["outcome"], json!("ok"), "{barrier}");
+    let fenced = last["fenced_frames"].as_array().map_or(0, Vec::len);
+    assert!(
+        fenced >= 2,
+        "the main frame and the focused cross-process iframe were fenced: {barrier}"
+    );
+    assert_eq!(
+        barrier["unfenced_frames"],
+        json!(0),
+        "nothing left unfenced"
+    );
+    assert_eq!(
+        barrier["inflight_inputs"],
+        json!(0),
+        "every CDP input answered"
+    );
+    wait_inner(
+        &watched,
+        document,
+        &origin,
+        &json!({"focused": true}),
+        "the iframe keeps focus across the promotion",
+    );
+
+    // Replays apply once each, even when the first successor crashes part way.
+    let replay = |seq| conn_web_proto::ReplayId {
+        handover_nonce: 0x5ea1,
+        seq,
+    };
+    watched.replay_input(ime("e"), replay(1)).expect("replay");
+    watched.replay_input(ime("f"), replay(2)).expect("replay");
+    wait_inner(
+        &watched,
+        document,
+        &origin,
+        &json!({"value": "ef"}),
+        "two replays",
+    );
+    successor.disconnect();
+    let third = connect(&session.dir);
+    let resumed = third.attach(id, Role::Controller).expect("take over");
+    for (seq, text) in [(1, "e"), (2, "f"), (3, "g")] {
+        resumed
+            .replay_input(ime(text), replay(seq))
+            .expect("replay");
+    }
+    let last_seq = resumed.replay_input(ime("h"), replay(4)).expect("replay");
+    wait_event_in(
+        &third,
+        "the last replay's acknowledgement",
+        |event| match event {
+            HostToClient::InputAck { page: p, seq } if *p == id && *seq == last_seq => Some(()),
+            _ => None,
+        },
+    );
+    wait_inner(
+        &resumed,
+        document,
+        &origin,
+        &json!({"value": "efgh"}),
+        "each replay applied exactly once",
+    );
+    resumed.finalize_handover_replay(0x5ea1).expect("finalize");
+    resumed.replay_input(ime("e"), replay(1)).expect("replay");
+    wait_inner(
+        &resumed,
+        document,
+        &origin,
+        &json!({"value": "efghe"}),
+        "a finalized handover deduplicates nothing",
+    );
+    drop(page);
+    resumed.close().expect("close");
 }

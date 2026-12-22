@@ -1703,6 +1703,9 @@ mod tests {
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
+            // Paused: the clock only moves when the runtime is idle, so the retry count does not
+            // depend on how busy the machine is.
+            .start_paused(true)
             .build()
             .expect("runtime");
         rt.block_on(async {

@@ -19,6 +19,22 @@
 //!   [`HostView::on_frame`]. Hidden pages read no frames and have their revision checked rarely.
 //! - **Lifetime.** Dropping a [`HostView`] closes its page in the host (`ClosePage`); only
 //!   [`HostView::detach`] leaves it running.
+//! - **Read-only observation.** [`HostRuntime::try_connect_existing_read_only`] connects to a
+//!   compatible host that already runs, and only then: it never spawns, replaces or shuts one
+//!   down and never touches its lock, and makes the connection read-only before anything else.
+//!   [`HostRuntime::observe_view_for_incarnation`] then watches a page as an observer (frames,
+//!   snapshots, cursor; no document blob). [`HostRuntime::end_read_only_for_commit`] lifts the
+//!   mode and [`HostView::promote_to_controller`] takes a page's control under a new epoch,
+//!   which revokes the outgoing controller (`ControlRevoked`). Dropping a read-only session only
+//!   closes its socket.
+//! - **Handover input.** A view's input, edit commands and CDP go through its page's input gate
+//!   ([`crate::proxy`]): [`HostView::freeze_and_seal_input`] freezes and seals it,
+//!   [`HostView::reclaim_controller_and_unfreeze`] takes control back, and
+//!   [`HostView::replay_input`], [`HostView::replay_edit_command`] and
+//!   [`HostView::finalize_handover_replay`] replay another controller's input at most once.
+//!   Neither detaching nor promotion sends a synthetic focus change, and
+//!   [`HostView::set_focus`] sends nothing when the page already has the focus state asked for
+//!   ([`HostView::note_page_focus`]).
 //! - **Dialogs and pickers.** The host shows no windows. A dialog or upload picker goes to the
 //!   agent's interception ([`HostPageControl`]) while it is on; everything else, and every
 //!   download's save picker, goes to the owner ([`HostView::on_dialog`], [`HostView::on_picker`]).
@@ -180,6 +196,19 @@ pub fn normalize_unborn(path: &Path) -> Result<PathBuf, WebError> {
 #[must_use]
 pub fn socket_path_fits(dir: &Path) -> bool {
     dir.join(crate::ipc::SOCKET_FILE).as_os_str().len() <= MAX_SOCKET_PATH_BYTES
+}
+
+/// How [`HostRuntime::try_connect_existing_read_only`] reaches a running host: `Ok(None)` when no
+/// compatible host serves. It must never launch, replace or shut down a host.
+pub type ReadOnlyConnector = dyn FnOnce() -> Result<Option<HostSession>, LaunchError> + Send;
+
+/// The read-only connector for Commander's executable at `exe`: [`commander_launch`], then
+/// [`HostSession::connect_existing`].
+pub fn commander_read_only_connector(exe: PathBuf) -> Box<ReadOnlyConnector> {
+    Box::new(move || {
+        let (command, options) = commander_launch(&exe)?;
+        HostSession::connect_existing(&command, &options)
+    })
 }
 
 /// How [`HostRuntime::start`] launches a host: the command and options for Commander's executable
@@ -526,6 +555,126 @@ impl HostRuntime {
         }
     }
 
+    /// Connects read-only to a compatible host that already runs, through `connect`, and returns
+    /// the new session's generation, or `None` when no such host runs (the runtime stays as it
+    /// was). The connection is read-only before this returns: the host refuses its page
+    /// creation, controller attaches, shutdown and every mutation. Nothing is spawned, replaced
+    /// or shut down, and dropping or quitting the session only closes its socket until
+    /// [`HostRuntime::end_read_only_for_commit`]. Blocking: call it off the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// [`WebError::InvalidArgument`] while a session runs or starts, [`WebError::NotRunning`]
+    /// once the runtime quit, or the connector's error or the host's refusal of read-only mode
+    /// (the connection is then closed).
+    pub fn try_connect_existing_read_only(
+        &'static self,
+        connect: Box<ReadOnlyConnector>,
+    ) -> Result<Option<u64>, WebError> {
+        let (cancel, previous) = {
+            let mut state = lock(&self.state);
+            if state.quitting.is_some() {
+                return Err(WebError::NotRunning);
+            }
+            if matches!(state.phase, Phase::Running(_) | Phase::Starting { .. }) {
+                return Err(WebError::InvalidArgument(
+                    "a CEF host session already runs or starts".into(),
+                ));
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let previous = std::mem::replace(
+                &mut state.phase,
+                Phase::Starting {
+                    cancel: Arc::clone(&cancel),
+                },
+            );
+            (cancel, previous)
+        };
+        let connected = connect()
+            .map_err(LaunchError::into_error)
+            .and_then(|session| {
+                let Some(session) = session else {
+                    return Ok(None);
+                };
+                match session.proxy().set_read_only(true) {
+                    Ok(()) => Ok(Some(session)),
+                    // Dropping the session only closes the socket.
+                    Err(err) => Err(proxy_error(err)),
+                }
+            });
+        let mut state = lock(&self.state);
+        let quit = state.quitting.is_some() || cancel.load(Ordering::Acquire);
+        let result = match connected {
+            Ok(Some(session)) if !quit => {
+                let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                let live = Live::start(session, generation);
+                live.read_only.store(true, Ordering::Release);
+                state.phase = Phase::Running(live);
+                Ok(Some(generation))
+            }
+            Ok(Some(session)) => {
+                // A quit meanwhile: a read-only session only lets go.
+                state.phase = Phase::Failed("the CEF host was shut down".into());
+                session.detach();
+                Err(WebError::NotRunning)
+            }
+            Ok(None) => {
+                state.phase = previous;
+                Ok(None)
+            }
+            Err(err) => {
+                state.phase = previous;
+                Err(err)
+            }
+        };
+        drop(state);
+        self.changed.notify_all();
+        if let Ok(Some(generation)) = result
+            && let Some(live) = self.live()
+        {
+            live.watch(self, generation);
+        }
+        result
+    }
+
+    /// Whether the running session is read-only.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.live()
+            .is_some_and(|live| live.read_only.load(Ordering::Acquire))
+    }
+
+    /// Lifts the running session's read-only mode, once this Commander commits to taking over:
+    /// from then on it may create pages and take control, and quitting may shut the host down.
+    /// Blocking (one request to the host).
+    ///
+    /// # Errors
+    ///
+    /// [`WebError::NotRunning`] without a session, or the host's refusal.
+    pub fn end_read_only_for_commit(&self) -> Result<(), WebError> {
+        let live = self.live().ok_or(WebError::NotRunning)?;
+        live.proxy.set_read_only(false).map_err(proxy_error)?;
+        live.read_only.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Watches the page `page` as an observer, only when the running session's host is the
+    /// process `expected` (checked on the same captured session): the view gets the page's
+    /// frames, snapshots and cursor, but no document blob, and dropping it only detaches. The
+    /// view takes the page's current size. Blocking: call it off the UI thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`HostRuntime::attach_view_for_incarnation`].
+    pub fn observe_view_for_incarnation(
+        &self,
+        expected: ProcessIncarnation,
+        page: PageId,
+    ) -> Result<HostView, ReattachError> {
+        let live = self.live().ok_or(ReattachError::NotRunning)?;
+        HostView::observe(&live, expected, page)
+    }
+
     /// Makes a page in the running session. Blocking (one request to the host): call it off the
     /// UI thread.
     ///
@@ -687,6 +836,8 @@ struct Live {
     session: Option<HostSession>,
     router: Arc<Router>,
     stopped: AtomicBool,
+    /// The connection is read-only: quitting never asks the host to shut down.
+    read_only: AtomicBool,
 }
 
 impl Live {
@@ -719,6 +870,7 @@ impl Live {
             session: Some(session),
             router: Arc::new(Router::default()),
             stopped: AtomicBool::new(false),
+            read_only: AtomicBool::new(false),
         })
     }
 
@@ -771,6 +923,12 @@ impl Live {
         for sink in self.router.sinks() {
             sink.host_closed(reason);
         }
+        // A read-only session never asks the host for anything: it only lets go.
+        let mode = if self.read_only.load(Ordering::Acquire) {
+            QuitMode::Detach
+        } else {
+            mode
+        };
         match (&self.session, mode) {
             (Some(session), QuitMode::Shutdown) => {
                 session.shutdown();
@@ -860,6 +1018,9 @@ fn event_page(event: &HostToClient) -> Option<PageId> {
         HostToClient::Attached { snapshot, .. } | HostToClient::Snapshot(snapshot) => snapshot.page,
         HostToClient::ControlRevoked { page, .. }
         | HostToClient::InputAck { page, .. }
+        | HostToClient::InputRejected { page, .. }
+        | HostToClient::InputSealed { page, .. }
+        | HostToClient::HandoverReplayFinalized { page, .. }
         | HostToClient::Console { page, .. }
         | HostToClient::NewTabRequested { page, .. }
         | HostToClient::ContextMenuClosed { page, .. }
@@ -883,7 +1044,8 @@ fn event_page(event: &HostToClient) -> Option<PageId> {
         },
         HostToClient::JsResult { .. }
         | HostToClient::CdpResult { .. }
-        | HostToClient::FillCredentialResult { .. } => return None,
+        | HostToClient::FillCredentialResult { .. }
+        | HostToClient::ConnectionReadOnlySet { .. } => return None,
     })
 }
 
@@ -977,6 +1139,8 @@ struct PageSink {
     /// The newest token of each script template, with the document it lives in.
     tokens: Mutex<HashMap<String, (DocumentId, String)>>,
     closed: Mutex<Option<CloseReason>>,
+    /// The page's keyboard focus as this view last set or learned it.
+    focus: Mutex<Option<bool>>,
     size: Mutex<(i32, i32, f32)>,
 }
 
@@ -1433,7 +1597,8 @@ pub struct HostView {
     sink: Arc<PageSink>,
     /// The session the page lives in, kept alive while the view is.
     live: Weak<Live>,
-    detach: bool,
+    /// Dropping the view leaves the page running (an observer, or [`HostView::detach`]).
+    detach: AtomicBool,
 }
 
 impl std::fmt::Debug for HostView {
@@ -1450,7 +1615,7 @@ impl Drop for HostView {
         if lock(&self.sink.closed).is_none() {
             let handle = lock(&self.sink.handle).take();
             if let Some(handle) = handle {
-                if self.detach {
+                if self.detach.load(Ordering::Acquire) {
                     drop(handle);
                 } else {
                     // Explicit: dropping a handle only detaches, and the page would live on.
@@ -1498,6 +1663,32 @@ impl HostView {
         Ok(view)
     }
 
+    /// A view watching the existing page `page` as an observer, when `live`'s host is the process
+    /// `expected`. Its size is the page's.
+    fn observe(
+        live: &Arc<Live>,
+        expected: ProcessIncarnation,
+        page: PageId,
+    ) -> Result<Self, ReattachError> {
+        live.check_incarnation(expected)?;
+        let handle = live.proxy.attach(page, conn_web_proto::Role::Observer)?;
+        let frame = handle.snapshot().and_then(|snapshot| snapshot.frame);
+        let scale = frame.map_or(1.0, |f| (f.scale_milli as f32 / 1000.0).max(1.0));
+        let (width, height) = frame.map_or((1.0, 1.0), |f| {
+            (f.width as f32 / scale, f.height as f32 / scale)
+        });
+        let bounds = crate::Rect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+        };
+        let view = Self::from_handle(live, handle, bounds, scale);
+        // Dropping an observer leaves the page to its controller.
+        view.detach.store(true, Ordering::Release);
+        Ok(view)
+    }
+
     fn from_handle(live: &Arc<Live>, handle: PageHandle, bounds: crate::Rect, scale: f32) -> Self {
         let request = (bounds, scale);
         let client = handle.client();
@@ -1540,6 +1731,7 @@ impl HostView {
             interception: Mutex::new(Interception::default()),
             tokens: Mutex::new(HashMap::new()),
             closed: Mutex::new(None),
+            focus: Mutex::new(None),
             size: Mutex::new((
                 request.0.width.round() as i32,
                 request.0.height.round() as i32,
@@ -1557,7 +1749,7 @@ impl HostView {
         Self {
             sink,
             live: Arc::downgrade(live),
-            detach: false,
+            detach: AtomicBool::new(false),
         }
     }
 
@@ -1619,8 +1811,8 @@ impl HostView {
     }
 
     /// Lets the page outlive the view: the host keeps it, detached.
-    pub fn detach(mut self) {
-        self.detach = true;
+    pub fn detach(self) {
+        self.detach.store(true, Ordering::Release);
     }
 
     fn snapshot(&self) -> Option<Arc<PageSnapshot>> {
@@ -1904,9 +2096,122 @@ impl HostView {
         }
     }
 
-    /// Gives the page keyboard focus, or takes it.
+    /// Gives the page keyboard focus, or takes it. Nothing is sent when the page already has
+    /// that focus state as far as this view knows ([`Self::note_page_focus`]), so a handover
+    /// never sends a synthetic blur or focus.
     pub fn set_focus(&self, focused: bool) {
-        self.input(InputEvent::Focus { focused });
+        let mut focus = lock(&self.sink.focus);
+        if *focus == Some(focused) {
+            return;
+        }
+        if self
+            .sink
+            .client
+            .input(InputEvent::Focus { focused })
+            .is_ok()
+        {
+            *focus = Some(focused);
+        }
+    }
+
+    /// Records the page's keyboard focus state without sending anything, as when this view
+    /// takes over a page another Commander left focused.
+    pub fn note_page_focus(&self, focused: bool) {
+        *lock(&self.sink.focus) = Some(focused);
+    }
+
+    /// Takes control of the page under a new epoch, revoking the current controller (it gets
+    /// `ControlRevoked` and stays an observer). No focus change is sent. Blocking (one request).
+    ///
+    /// # Errors
+    ///
+    /// The host's refusal (a read-only session: `NotController`), or a transport error.
+    pub fn promote_to_controller(&self) -> Result<conn_web_proto::ControllerEpoch, WebError> {
+        let epoch = self
+            .sink
+            .client
+            .promote_to_controller()
+            .map_err(proxy_error)?;
+        // The view is the page's controller now: dropping it closes the page, as for any
+        // controller's view, unless it is detached.
+        self.detach.store(false, Ordering::Release);
+        Ok(epoch)
+    }
+
+    /// Freezes the page's outbound input, edit commands and CDP, waits until every input
+    /// already sent is acknowledged or refused, and seals the host's input at the last
+    /// acknowledged one, which it returns. Blocking, at most `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageClient::freeze_and_seal_input`]; the input stays frozen.
+    pub fn freeze_and_seal_input(
+        &self,
+        timeout: Duration,
+    ) -> Result<conn_web_proto::InputSeq, WebError> {
+        self.sink
+            .client
+            .freeze_and_seal_input(timeout)
+            .map_err(proxy_error)
+    }
+
+    /// Takes the page's control back under a new epoch after a handover that did not happen,
+    /// and reopens its input. Blocking (one request).
+    ///
+    /// # Errors
+    ///
+    /// As [`PageClient::reclaim_controller_and_unfreeze`]; the input stays frozen.
+    pub fn reclaim_controller_and_unfreeze(
+        &self,
+    ) -> Result<conn_web_proto::ControllerEpoch, WebError> {
+        self.sink
+            .client
+            .reclaim_controller_and_unfreeze()
+            .map_err(proxy_error)
+    }
+
+    /// Replays one input event the outgoing controller sent, at most once per `replay`.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageClient::replay_input`].
+    pub fn replay_input(
+        &self,
+        event: InputEvent,
+        replay: conn_web_proto::ReplayId,
+    ) -> Result<conn_web_proto::InputSeq, WebError> {
+        self.sink
+            .client
+            .replay_input(event, replay)
+            .map_err(proxy_error)
+    }
+
+    /// Replays one edit command the outgoing controller sent, at most once per `replay`.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageClient::replay_edit_command`].
+    pub fn replay_edit_command(
+        &self,
+        command: conn_web_proto::EditCommand,
+        replay: conn_web_proto::ReplayId,
+    ) -> Result<conn_web_proto::InputSeq, WebError> {
+        self.sink
+            .client
+            .replay_edit_command(command, replay)
+            .map_err(proxy_error)
+    }
+
+    /// Lets the host forget a finished handover's replay ids for this page. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageClient::finalize_handover_replay`].
+    pub fn finalize_handover_replay(&self, handover_nonce: u64) -> Result<(), WebError> {
+        self.sink
+            .client
+            .finalize_handover_replay(handover_nonce)
+            .map_err(proxy_error)
     }
 
     /// A pointer move (or leave) in view points.
@@ -2011,7 +2316,7 @@ impl HostView {
             EditCommand::Undo => conn_web_proto::EditCommand::Undo,
             EditCommand::Redo => conn_web_proto::EditCommand::Redo,
         };
-        self.send(self.sink.client.execute_edit_command(command));
+        self.send(self.sink.client.execute_edit_command(command).map(drop));
     }
 
     /// The page's CDP channel, while it is open. Subscribe to event domains with

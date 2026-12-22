@@ -22,6 +22,11 @@
 //! - `Stub.favicon { document, len }` reports a favicon of `len` bytes declared by `document`.
 //!
 //! Edit commands are recorded in order (`Stub.state`'s `edit_commands`).
+//! `Stub.setFrameless { frameless }` makes them fail as on a view without a frame.
+//!
+//! Input barriers ([`PageBackend::seal_barrier`]) fence every input since the previous one and
+//! settle at the next poll; `Stub.state`'s `barriers` lists how many inputs each fenced.
+//! `Stub.holdSealBarriers { hold }` holds them until they time out.
 //!
 //! Every navigation reports its main-frame load start and end (status 200).
 //!
@@ -87,6 +92,12 @@ struct StubPage {
     fills: Vec<Value>,
     /// Every edit command, in order.
     edit_commands: Vec<EditCommand>,
+    /// The page has no frame: edit commands fail, as on a closed or frameless view.
+    frameless: bool,
+    /// Inputs and edit commands taken since the last input barrier.
+    unfenced: u64,
+    /// For each input barrier, how many inputs it fenced.
+    barriers: Vec<u64>,
 }
 
 /// One answer the registry gave the backend.
@@ -148,6 +159,12 @@ pub struct StubBackend {
     pub hold_fills: bool,
     /// What a fill reports; `None` reports [`FillReport::Filled`].
     pub fill_answer: Option<FillReport>,
+    /// Input barriers waiting for the next poll, with their deadline.
+    pending_barriers: Vec<(Ticket, Instant)>,
+    /// Never settle an input barrier: it times out.
+    pub hold_barriers: bool,
+    /// Fail every input barrier.
+    pub fail_barriers: bool,
 }
 
 fn origin_of(url: &str) -> String {
@@ -229,6 +246,22 @@ impl StubBackend {
     /// Queues `event` as if the page did it.
     pub fn emit(&mut self, event: BackendEvent) {
         self.events.push(event);
+    }
+
+    /// Makes the page frameless (edit commands fail) or gives it its frame back.
+    pub fn set_frameless(&mut self, page: PageId, frameless: bool) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.frameless = frameless;
+        }
+    }
+
+    /// For each input barrier of the page, how many inputs it fenced.
+    #[must_use]
+    pub fn barriers(&self, page: PageId) -> Vec<u64> {
+        self.pages
+            .get(&page)
+            .map(|p| p.barriers.clone())
+            .unwrap_or_default()
     }
 
     /// Every edit command the page received, in order.
@@ -396,6 +429,8 @@ impl StubBackend {
             "gated": p.gated,
             "fills": p.fills,
             "edit_commands": serde_json::to_value(&p.edit_commands).unwrap_or(Value::Null),
+            "frameless": p.frameless,
+            "barriers": p.barriers,
             "frontend_emulation": self.frontend_emulation.contains(&page),
             "answers": self.answers_json(),
         })
@@ -407,6 +442,18 @@ impl StubBackend {
             "Stub.state" => CdpOutcome::Ok {
                 result: self.state(page),
             },
+            "Stub.setFrameless" => {
+                let frameless = params
+                    .get("frameless")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                self.set_frameless(page, frameless);
+                CdpOutcome::Ok { result: json!({}) }
+            }
+            "Stub.holdSealBarriers" => {
+                self.hold_barriers = params.get("hold").and_then(Value::as_bool).unwrap_or(true);
+                CdpOutcome::Ok { result: json!({}) }
+            }
             "Stub.openDialog" => {
                 let message = text("message").to_owned();
                 let kind = match text("kind") {
@@ -638,13 +685,20 @@ impl PageBackend for StubBackend {
 
     fn edit_command(&mut self, page: PageId, command: EditCommand) -> Result<(), BackendError> {
         let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
+        if p.frameless {
+            return Err(BackendError(
+                "the view has no frame to run the command in".into(),
+            ));
+        }
         p.edit_commands.push(command);
+        p.unfenced += 1;
         Ok(())
     }
 
     fn input(&mut self, page: PageId, _event: &InputEvent) -> Result<(), BackendError> {
         let p = self.pages.get_mut(&page).ok_or_else(|| missing(page))?;
         p.inputs += 1;
+        p.unfenced += 1;
         Ok(())
     }
 
@@ -869,6 +923,25 @@ impl PageBackend for StubBackend {
             }
         }
         self.pending_fills = kept;
+        let mut kept = Vec::new();
+        for (ticket, deadline) in std::mem::take(&mut self.pending_barriers) {
+            let outcome = if self.fail_barriers {
+                Some(Err("the stub fails input barriers".to_owned()))
+            } else if !self.hold_barriers {
+                Some(Ok(()))
+            } else if deadline <= now {
+                Some(Err("the input barrier timed out".to_owned()))
+            } else {
+                None
+            };
+            match outcome {
+                Some(outcome) => self
+                    .events
+                    .push(BackendEvent::SealBarrierDone { ticket, outcome }),
+                None => kept.push((ticket, deadline)),
+            }
+        }
+        self.pending_barriers = kept;
         std::mem::take(&mut self.events)
     }
 
@@ -906,6 +979,23 @@ impl PageBackend for StubBackend {
             "value_len": spec.value.expose().len(),
         }));
         self.pending_fills.push((ticket, Instant::now() + timeout));
+        None
+    }
+
+    fn seal_barrier(
+        &mut self,
+        ticket: Ticket,
+        page: PageId,
+        timeout: Duration,
+    ) -> Option<Result<(), BackendError>> {
+        let Some(p) = self.pages.get_mut(&page) else {
+            return Some(Err(missing(page)));
+        };
+        // Every input since the last barrier is fenced; the answer comes at the next poll, as
+        // a renderer's fence answer would.
+        p.barriers.push(std::mem::take(&mut p.unfenced));
+        self.pending_barriers
+            .push((ticket, Instant::now() + timeout));
         None
     }
 }

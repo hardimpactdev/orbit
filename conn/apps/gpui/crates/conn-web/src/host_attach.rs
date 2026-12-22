@@ -504,6 +504,22 @@ pub(super) fn connect_or_start(
     }
 }
 
+/// See [`HostSession::connect_existing`]: one probe, never a launch or a replacement.
+pub(super) fn connect_existing(
+    command: &HostCommand,
+    options: &HostOptions,
+) -> Result<Option<HostSession>, LaunchError> {
+    if options.cancelled() {
+        return Err(LaunchError::cancelled());
+    }
+    match probe(command, options, None)? {
+        Probe::Attached(session) => Ok(Some(session)),
+        // Another build, nobody, or a host starting or leaving: nothing to observe. A mismatched
+        // host is never sent `Replaced`; its connection only closes.
+        Probe::Mismatch { .. } | Probe::Absent | Probe::Busy(_) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 #[path = "host_attach_tests.rs"]
 mod tests;
