@@ -14,8 +14,8 @@ from pathlib import Path
 DOCS = Path(__file__).resolve().parent.parent
 FLOWS = DOCS / 'flows'
 DATA = DOCS / 'flows-data.js'
-# Review notes stay in the .mmd sources; the published data leaves them out.
-REVIEW_NOTE = re.compile(r'^\s*%%\s*(source|deviation|not built yet):.*\n?', re.M)
+# Review notes and proof outcomes stay in the .mmd sources; the published data leaves them out.
+REVIEW_NOTE = re.compile(r'^\s*%%\s*(source|deviation|not built yet|outcome):.*\n?', re.M)
 PLACEMENT = re.compile(r'<div className="flow-at" data-chart="([a-z0-9-]+(?:/[a-z0-9-]+)*)"></div>')
 
 
