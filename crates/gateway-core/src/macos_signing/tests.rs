@@ -383,6 +383,60 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     )
     .expect("valid OrbitApp release binding");
     assert_eq!(orbit_release.target(), ReleaseTarget::OrbitApp);
+
+    let annotator = ReleaseTarget::Annotator.policy();
+    assert_eq!(annotator.id, "annotator");
+    assert_eq!(annotator.repository, "hardimpactdev/annotator");
+    assert_eq!(annotator.signing_node, "mini");
+    assert_eq!(annotator.team_id, "9SVJ4SYB9B");
+    assert_eq!(annotator.bundle, ApprovedBundle::Annotator);
+    assert_eq!(annotator.bundle_name(), "Annotator.app");
+    assert_eq!(annotator.bundle_id(), "com.nckrtl.annotator");
+    assert_eq!(annotator.executable_name(), "Annotator");
+    assert_eq!(annotator.source_commit_plist_key(), "AnnotatorCommit");
+    assert_eq!(annotator.helper_layouts, &[ANNOTATOR_HELPERS]);
+    assert!(annotator.allowed_entitlements().is_empty());
+    assert!(annotator.is_release_signing_enabled());
+    assert!(!annotator.requires_signed_cef_runtime());
+    assert!(annotator.cef_distribution_plist_keys().is_none());
+    annotator
+        .verify_requirements()
+        .expect("annotator policy valid");
+    let annotator_release = ApprovedRelease::new(
+        ReleaseTarget::Annotator,
+        ANNOTATOR_REPOSITORY,
+        "0.1.0",
+        "0123456789abcdef0123456789abcdef01234567",
+        Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap(),
+    )
+    .expect("valid Annotator release binding");
+    assert_eq!(annotator_release.target(), ReleaseTarget::Annotator);
+    assert_eq!(annotator_release.repository(), "hardimpactdev/annotator");
+    assert_eq!(annotator_release.helpers(), ANNOTATOR_HELPERS);
+    // Reject cross-repo mismatch: Orbit repo cannot bind Annotator, and Annotator repo cannot bind Orbit.
+    assert!(
+        ApprovedRelease::new(
+            ReleaseTarget::Annotator,
+            APPROVED_REPOSITORY,
+            "0.1.0",
+            "0123456789abcdef0123456789abcdef01234567",
+            Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap(),
+        )
+        .is_err()
+    );
+    assert!(
+        ApprovedRelease::new(
+            ReleaseTarget::OrbitApp,
+            ANNOTATOR_REPOSITORY,
+            "0.1.0",
+            "0123456789abcdef0123456789abcdef01234567",
+            Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap(),
+        )
+        .is_err()
+    );
     assert_eq!(
         COMMANDER_CEF_PLIST_KEYS.archive_bytes,
         "OrbitCefArchiveBytes"

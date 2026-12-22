@@ -44,8 +44,12 @@ pub const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
 /// Apple Developer ID Application leaf certificate OID.
 pub const DEVELOPER_ID_APPLICATION_OID: &str = "1.2.840.113635.100.6.1.13";
 
-/// The sole approved source repository for signed release artifacts and official CEF distribution.
+/// The sole approved source repository for Orbit's own signed release artifacts and official CEF
+/// distribution.
 pub const APPROVED_SIGNING_REPOSITORY: &str = "hardimpactdev/orbit";
+
+/// Approved external source repository for Annotator (`Annotator.app`) signed release artifacts.
+pub const ANNOTATOR_SIGNING_REPOSITORY: &str = "hardimpactdev/annotator";
 
 /// The sole hardened-runtime entitlement permitted in the closed signing policy — restricted
 /// exclusively to [`ApprovedHelper::ConnCefRenderer`] for arm64 V8 `MAP_JIT`. Every other signed
@@ -478,6 +482,17 @@ pub const LEGACY_CONN_GPUI_BUNDLE_NAME: &str = "Conn GPUI.app";
 /// Bundle-relative path of Commander's sealed nested CEF host bundle.
 pub const COMMANDER_CEF_HOST_BUNDLE_PATH: &str = "Contents/Helpers/Commander CEF Host.app";
 
+/// Bundle-relative path of Annotator's sealed nested native helper app bundle.
+pub const ANNOTATOR_NATIVE_BUNDLE_PATH: &str = "Contents/Helpers/AnnotatorNative.app";
+
+/// Exact approved helper layout for Annotator (`Annotator.app`), listed in inside-out signing
+/// order: flat Mach-O core helper under `Contents/Resources/annotator-core` and nested
+/// `Contents/Helpers/AnnotatorNative.app` bundle (zero entitlements on both).
+pub const ANNOTATOR_HELPERS: &[ApprovedHelper] = &[
+    ApprovedHelper::AnnotatorCore,
+    ApprovedHelper::AnnotatorNative,
+];
+
 /// Legacy (rollback-compatible) Commander helper layout: four flat helpers under
 /// `Contents/MacOS/`, no nested CEF host bundle.
 pub const COMMANDER_FLAT_CEF_HELPERS: &[ApprovedHelper] = &[
@@ -547,6 +562,10 @@ pub enum ApprovedBundle {
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, 0 helpers, 0 entitlements) —
     /// operable `.app` signing target.
     Orbit,
+    /// Annotator macOS app (`Annotator.app`, `com.nckrtl.annotator`, 2 helpers:
+    /// `Contents/Resources/annotator-core` + `Contents/Helpers/AnnotatorNative.app`,
+    /// 0 entitlements) — operable `.app` signing target from `hardimpactdev/annotator`.
+    Annotator,
 }
 
 /// Closed set of approved nested helpers (flat executables or nested `.app` bundles) that may be
@@ -586,6 +605,13 @@ pub enum ApprovedHelper {
     FactoryPortal,
     /// Screen helper sealed inside Orbit Remote Control.app.
     RemoteControlHelper,
+    /// Annotator flat Rust core helper (`Contents/Resources/annotator-core`,
+    /// `com.nckrtl.annotator.core`, 0 entitlements).
+    AnnotatorCore,
+    /// Annotator native Swift helper nested `.app` bundle
+    /// (`Contents/Helpers/AnnotatorNative.app`, executable `annotator-native`,
+    /// `com.nckrtl.annotator.native`, 0 entitlements).
+    AnnotatorNative,
 }
 
 impl ApprovedHelper {
@@ -611,11 +637,15 @@ impl ApprovedHelper {
             Self::RemoteControlHelper => {
                 "Contents/Helpers/Orbit Remote Control Helper.app/Contents/MacOS/orbit-remote-control-helper"
             }
+            Self::AnnotatorCore => "Contents/Resources/annotator-core",
+            Self::AnnotatorNative => {
+                "Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native"
+            }
         }
     }
 
     /// Bundle-relative path of the nested `.app` directory when this helper is a nested app bundle,
-    /// or `None` for flat helper executables under `Contents/MacOS/`.
+    /// or `None` for flat helper executables under `Contents/MacOS/` or `Contents/Resources/`.
     #[must_use]
     pub const fn nested_bundle_path(self) -> Option<&'static str> {
         match self {
@@ -625,16 +655,18 @@ impl ApprovedHelper {
             | Self::ConnCefRenderer
             | Self::ConnPanelService
             | Self::ConnCefHostHelper
-            | Self::ConnCefHostRenderer => None,
+            | Self::ConnCefHostRenderer
+            | Self::AnnotatorCore => None,
             Self::ConnCefHost => Some(COMMANDER_CEF_HOST_BUNDLE_PATH),
             Self::FactoryPortal => Some("Contents/Helpers/Factory Portal.app"),
             Self::RemoteControlHelper => Some("Contents/Helpers/Orbit Remote Control Helper.app"),
+            Self::AnnotatorNative => Some(ANNOTATOR_NATIVE_BUNDLE_PATH),
         }
     }
 
     /// Bundle-relative path of the nested `.app` directory that contains this flat helper
-    /// executable, or `None` when the helper lives directly in the outer `Contents/MacOS/` or is
-    /// itself a nested bundle.
+    /// executable, or `None` when the helper lives directly in the outer bundle or is itself a
+    /// nested bundle.
     #[must_use]
     pub const fn containing_bundle_path(self) -> Option<&'static str> {
         match self {
@@ -648,7 +680,9 @@ impl ApprovedHelper {
             | Self::ConnPanelService
             | Self::ConnCefHost
             | Self::FactoryPortal
-            | Self::RemoteControlHelper => None,
+            | Self::RemoteControlHelper
+            | Self::AnnotatorCore
+            | Self::AnnotatorNative => None,
         }
     }
 
@@ -672,6 +706,8 @@ impl ApprovedHelper {
             Self::ConnCefHost => "com.nckrtl.conn.cef-host",
             Self::FactoryPortal => "com.nckrtl.conn-screen",
             Self::RemoteControlHelper => "dev.hardimpact.orbit.remote-control.helper",
+            Self::AnnotatorCore => "com.nckrtl.annotator.core",
+            Self::AnnotatorNative => "com.nckrtl.annotator.native",
         }
     }
 
@@ -690,7 +726,9 @@ impl ApprovedHelper {
             | Self::ConnCefHostHelper
             | Self::ConnCefHost
             | Self::FactoryPortal
-            | Self::RemoteControlHelper => &[],
+            | Self::RemoteControlHelper
+            | Self::AnnotatorCore
+            | Self::AnnotatorNative => &[],
             Self::ConnCefRenderer | Self::ConnCefHostRenderer => &[ALLOW_JIT_ENTITLEMENT],
         }
     }
@@ -779,6 +817,7 @@ impl ApprovedBundle {
             Self::ConnGpui => "Commander.app",
             Self::OrbitAgent => "Orbit Agent.app",
             Self::Orbit => "Orbit.app",
+            Self::Annotator => "Annotator.app",
         }
     }
 
@@ -793,7 +832,11 @@ impl ApprovedBundle {
     pub const fn transition_legacy_bundle_names(self) -> &'static [&'static str] {
         match self {
             Self::ConnGpui => &[LEGACY_CONN_GPUI_BUNDLE_NAME],
-            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
+            Self::Station
+            | Self::RemoteControl
+            | Self::OrbitAgent
+            | Self::Orbit
+            | Self::Annotator => &[],
         }
     }
 
@@ -813,6 +856,7 @@ impl ApprovedBundle {
             Self::ConnGpui => "com.nckrtl.conn",
             Self::OrbitAgent => ORBIT_AGENT_IDENTIFIER,
             Self::Orbit => "dev.hardimpact.orbit",
+            Self::Annotator => "com.nckrtl.annotator",
         }
     }
 
@@ -825,6 +869,7 @@ impl ApprovedBundle {
             Self::ConnGpui => "conn-app",
             Self::OrbitAgent => ORBIT_AGENT_BINARY_NAME,
             Self::Orbit => "OrbitApp",
+            Self::Annotator => "Annotator",
         }
     }
 
@@ -837,6 +882,7 @@ impl ApprovedBundle {
             Self::ConnGpui => "Contents/MacOS/conn-app",
             Self::OrbitAgent => "Contents/MacOS/orbit-agent",
             Self::Orbit => "Contents/MacOS/OrbitApp",
+            Self::Annotator => "Contents/MacOS/Annotator",
         }
     }
 
@@ -847,6 +893,7 @@ impl ApprovedBundle {
             Self::Station => "AppIcon",
             Self::ConnGpui => "Conn",
             Self::RemoteControl | Self::OrbitAgent | Self::Orbit => "Orbit",
+            Self::Annotator => "Annotator",
         }
     }
 
@@ -857,6 +904,7 @@ impl ApprovedBundle {
             Self::Station => "Contents/Resources/AppIcon.icns",
             Self::ConnGpui => "Contents/Resources/Conn.icns",
             Self::RemoteControl | Self::OrbitAgent | Self::Orbit => "Contents/Resources/Orbit.icns",
+            Self::Annotator => "Contents/Resources/Annotator.icns",
         }
     }
 
@@ -877,6 +925,7 @@ impl ApprovedBundle {
             Self::RemoteControl | Self::ConnGpui => "OrbitSourceCommit",
             Self::OrbitAgent => "OrbitAgentCommit",
             Self::Orbit => "OrbitAppCommit",
+            Self::Annotator => "AnnotatorCommit",
         }
     }
 
@@ -887,6 +936,7 @@ impl ApprovedBundle {
             Self::Station => &[ApprovedHelper::FactoryPortal],
             Self::RemoteControl => &[ApprovedHelper::RemoteControlHelper],
             Self::OrbitAgent | Self::Orbit => &[],
+            Self::Annotator => ANNOTATOR_HELPERS,
             Self::ConnGpui => &[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
@@ -906,7 +956,11 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn optional_helpers(self) -> &'static [ApprovedHelper] {
         match self {
-            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
+            Self::Station
+            | Self::RemoteControl
+            | Self::OrbitAgent
+            | Self::Orbit
+            | Self::Annotator => &[],
             Self::ConnGpui => &[ApprovedHelper::ConnPanelService],
         }
     }
@@ -919,6 +973,7 @@ impl ApprovedBundle {
             Self::Station => &[&[ApprovedHelper::FactoryPortal]],
             Self::RemoteControl => &[&[ApprovedHelper::RemoteControlHelper]],
             Self::OrbitAgent | Self::Orbit => &[&[]],
+            Self::Annotator => &[ANNOTATOR_HELPERS],
             Self::ConnGpui => &[
                 COMMANDER_FLAT_CEF_HELPERS,
                 COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
@@ -970,7 +1025,11 @@ impl ApprovedBundle {
         self,
     ) -> &'static [(ApprovedHelper, ApprovedHelper)] {
         match self {
-            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => &[],
+            Self::Station
+            | Self::RemoteControl
+            | Self::OrbitAgent
+            | Self::Orbit
+            | Self::Annotator => &[],
             Self::ConnGpui => &[
                 (
                     ApprovedHelper::ConnCefHelper,
@@ -1007,7 +1066,11 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn cef_distribution_plist_keys(self) -> Option<CefDistributionPlistKeys> {
         match self {
-            Self::Station | Self::RemoteControl | Self::OrbitAgent | Self::Orbit => None,
+            Self::Station
+            | Self::RemoteControl
+            | Self::OrbitAgent
+            | Self::Orbit
+            | Self::Annotator => None,
             Self::ConnGpui => Some(COMMANDER_CEF_PLIST_KEYS),
         }
     }
@@ -1022,14 +1085,19 @@ impl ApprovedBundle {
     /// Whether `.app` release signing execution is currently enabled for this bundle.
     ///
     /// Agent Station ([`Self::Station`]), Commander ([`Self::ConnGpui`], gated on a Hub-verified
-    /// [`SignedCefRuntimeBinding`]), Orbit Agent ([`Self::OrbitAgent`]), and Orbit ([`Self::Orbit`])
-    /// are enabled. Standalone Chromium runtime signing remains gated separately via
-    /// [`ApprovedChromium`].
+    /// [`SignedCefRuntimeBinding`]), Orbit Agent ([`Self::OrbitAgent`]), Orbit ([`Self::Orbit`]),
+    /// and Annotator ([`Self::Annotator`]) are enabled. Standalone Chromium runtime signing
+    /// remains gated separately via [`ApprovedChromium`].
     #[must_use]
     pub const fn is_release_signing_enabled(self) -> bool {
         matches!(
             self,
-            Self::Station | Self::RemoteControl | Self::ConnGpui | Self::OrbitAgent | Self::Orbit
+            Self::Station
+                | Self::RemoteControl
+                | Self::ConnGpui
+                | Self::OrbitAgent
+                | Self::Orbit
+                | Self::Annotator
         )
     }
 
@@ -3700,5 +3768,123 @@ mod tests {
                 .validate_against(&order, "orbit-out-mini")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn annotator_bundle_policy_helpers_and_order_receipt_round_trip() {
+        let bundle = ApprovedBundle::Annotator;
+        assert_eq!(bundle.bundle_name(), "Annotator.app");
+        assert!(bundle.transition_legacy_bundle_names().is_empty());
+        assert_eq!(bundle.bundle_id(), "com.nckrtl.annotator");
+        assert_eq!(bundle.executable_name(), "Annotator");
+        assert_eq!(bundle.main_executable_path(), "Contents/MacOS/Annotator");
+        assert_eq!(bundle.icon_name(), "Annotator");
+        assert_eq!(
+            bundle.icon_relative_path(),
+            "Contents/Resources/Annotator.icns"
+        );
+        assert!(bundle.matches_icon_plist_value("Annotator"));
+        assert!(bundle.matches_icon_plist_value("Annotator.icns"));
+        assert!(!bundle.matches_icon_plist_value("Orbit"));
+        assert_eq!(bundle.source_commit_plist_key(), "AnnotatorCommit");
+        assert_eq!(bundle.permitted_helpers(), ANNOTATOR_HELPERS);
+        assert_eq!(bundle.helper_layouts(), &[ANNOTATOR_HELPERS]);
+        assert!(bundle.optional_helpers().is_empty());
+        assert!(bundle.identical_presign_helper_pairs().is_empty());
+        assert!(bundle.allowed_entitlements().is_empty());
+        assert!(bundle.cef_distribution_plist_keys().is_none());
+        assert!(!bundle.requires_signed_cef_runtime());
+        assert!(bundle.is_release_signing_enabled());
+
+        assert_eq!(
+            ApprovedHelper::AnnotatorCore.relative_path(),
+            "Contents/Resources/annotator-core"
+        );
+        assert_eq!(ApprovedHelper::AnnotatorCore.nested_bundle_path(), None);
+        assert_eq!(
+            ApprovedHelper::AnnotatorCore.identifier(),
+            "com.nckrtl.annotator.core"
+        );
+        assert!(
+            ApprovedHelper::AnnotatorCore
+                .allowed_entitlements()
+                .is_empty()
+        );
+        assert!(!ApprovedHelper::AnnotatorCore.is_launchd_helper_bundle());
+
+        assert_eq!(
+            ApprovedHelper::AnnotatorNative.relative_path(),
+            "Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native"
+        );
+        assert_eq!(
+            ApprovedHelper::AnnotatorNative.nested_bundle_path(),
+            Some("Contents/Helpers/AnnotatorNative.app")
+        );
+        assert_eq!(
+            ApprovedHelper::AnnotatorNative.identifier(),
+            "com.nckrtl.annotator.native"
+        );
+        assert!(
+            ApprovedHelper::AnnotatorNative
+                .allowed_entitlements()
+                .is_empty()
+        );
+        assert!(!ApprovedHelper::AnnotatorNative.is_launchd_helper_bundle());
+
+        let order = AppSignOrder {
+            bundle: ApprovedBundle::Annotator,
+            helpers: ANNOTATOR_HELPERS.to_vec(),
+            expected_bundle_id: "com.nckrtl.annotator".into(),
+            release_version: "0.1.0".into(),
+            source_commit: SAMPLE_COMMIT.into(),
+            signed_cef_runtime: None,
+            input: InputArchive {
+                object: ObjectKey::parse("in-annotator-01").expect("key"),
+                sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
+                bytes: 12_345_678,
+            },
+            output_object: ObjectKey::parse("out-annotator-01").expect("key"),
+        };
+        order.validate().expect("annotator order valid");
+
+        let wire = serde_json::to_value(&order).expect("serialize");
+        assert_eq!(wire["bundle"], json!("annotator"));
+        assert_eq!(
+            wire["helpers"],
+            json!(["annotator_core", "annotator_native"])
+        );
+        assert!(wire.get("signed_cef_runtime").is_none());
+        let back: AppSignOrder = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(back, order);
+
+        // Missing helper or extra helper or CEF binding fails closed.
+        let mut missing_helper = order.clone();
+        missing_helper.helpers = vec![ApprovedHelper::AnnotatorNative];
+        assert!(missing_helper.validate().is_err());
+
+        let mut extra_helper = order.clone();
+        extra_helper.helpers.push(ApprovedHelper::FactoryPortal);
+        assert!(extra_helper.validate().is_err());
+
+        let mut with_cef = order.clone();
+        with_cef.signed_cef_runtime = Some(sample_signed_cef_binding());
+        assert!(with_cef.validate().is_err());
+
+        let receipt = AppSignReceipt {
+            bundle: ApprovedBundle::Annotator,
+            bundle_id: "com.nckrtl.annotator".into(),
+            team_id: TRUSTED_TEAM_ID.into(),
+            signed_helpers: ANNOTATOR_HELPERS.to_vec(),
+            signed_cef_runtime: None,
+            sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
+            bytes: 12_400_000,
+            output: OutputObjectRef {
+                bucket: "orbit-out-mini".into(),
+                object: order.output_object.clone(),
+            },
+        };
+        receipt
+            .validate_against(&order, "orbit-out-mini")
+            .expect("annotator receipt valid");
     }
 }

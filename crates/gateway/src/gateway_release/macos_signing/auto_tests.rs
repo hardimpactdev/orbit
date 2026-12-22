@@ -372,6 +372,7 @@ fn make_recording_signing_agent(
                     ApprovedBundle::OrbitAgent => &signed_tarball,
                     ApprovedBundle::Orbit => SIGNED_ORBIT_ZIP,
                     ApprovedBundle::RemoteControl => SIGNED_REMOTE_CONTROL_ZIP,
+                    ApprovedBundle::Annotator => SIGNED_ORBIT_ZIP,
                 };
                 agent.put_object(
                     &out_bucket,
@@ -615,6 +616,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 orbit_app: ProductDiscovery::None,
                 remote_control: ProductDiscovery::None,
                 commander_ios: ProductDiscovery::None,
+                annotator: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
             let downloads_cb = Arc::clone(&downloads);
@@ -632,10 +634,10 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                         SigningProduct::DarwinTechnician => tech_zip_1.clone(),
                         SigningProduct::Commander => unreachable!("no Commander in this test"),
                         SigningProduct::RemoteControl | SigningProduct::OrbitApp => {
-                            unreachable!("no OrbitApp in this test")
+                            unreachable!("no OrbitApp/RemoteControl in this test")
                         }
-                        SigningProduct::CommanderIos => {
-                            unreachable!("no CommanderIos in this test")
+                        SigningProduct::CommanderIos | SigningProduct::Annotator => {
+                            unreachable!("no CommanderIos/Annotator in this test")
                         }
                     };
                     let dir = dir.to_path_buf();
@@ -770,6 +772,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 orbit_app: ProductDiscovery::None,
                 remote_control: ProductDiscovery::None,
                 commander_ios: ProductDiscovery::None,
+                annotator: ProductDiscovery::None,
             };
             reconcile(
                 &gateway,
@@ -852,6 +855,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             orbit_app: ProductDiscovery::None,
             remote_control: ProductDiscovery::None,
             commander_ios: ProductDiscovery::None,
+            annotator: ProductDiscovery::None,
         };
         reconcile(
             &gateway,
@@ -866,9 +870,11 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                     SigningProduct::DarwinTechnician => tech_zip_1.clone(),
                     SigningProduct::Commander => unreachable!("no Commander in this test"),
                     SigningProduct::RemoteControl | SigningProduct::OrbitApp => {
-                        unreachable!("no OrbitApp in this test")
+                        unreachable!("no OrbitApp/RemoteControl in this test")
                     }
-                    SigningProduct::CommanderIos => unreachable!("no CommanderIos in this test"),
+                    SigningProduct::CommanderIos | SigningProduct::Annotator => {
+                        unreachable!("no CommanderIos/Annotator in this test")
+                    }
                 };
                 let dir = dir.to_path_buf();
                 async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -902,6 +908,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             orbit_app: ProductDiscovery::None,
             remote_control: ProductDiscovery::None,
             commander_ios: ProductDiscovery::None,
+            annotator: ProductDiscovery::None,
         };
         reconcile(
             &gateway,
@@ -1019,6 +1026,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
 
     let outcome = reconcile(
@@ -1080,6 +1088,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     let outcome = reconcile(
         &gateway,
@@ -1418,6 +1427,7 @@ async fn automation_gating_blocks_when_disabled_paused_unadopted_or_during_self_
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     let gateway_ref = gateway.clone();
     let db_path_ref = db_path.clone();
@@ -1784,6 +1794,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
@@ -1886,6 +1897,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -1962,6 +1974,7 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     reconcile_with_policy(
         &gateway,
@@ -2075,6 +2088,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -2114,6 +2128,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     let outcome = reconcile_with_policy(
         &gateway,
@@ -2158,6 +2173,7 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     let outcome_0 = reconcile_with_policy(
         &gateway,
@@ -2256,6 +2272,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
@@ -2498,6 +2515,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     let post_outcome = reconcile_with_policy(
         &gateway,
@@ -3055,6 +3073,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 orbit_app: ProductDiscovery::None,
                 remote_control: ProductDiscovery::None,
                 commander_ios: ProductDiscovery::None,
+                annotator: ProductDiscovery::None,
             };
             let downloads = Arc::new(AtomicUsize::new(0));
             let downloads_cb = Arc::clone(&downloads);
@@ -3149,6 +3168,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 orbit_app: ProductDiscovery::None,
                 remote_control: ProductDiscovery::None,
                 commander_ios: ProductDiscovery::None,
+                annotator: ProductDiscovery::None,
             };
             reconcile_products(
                 &gateway,
@@ -3205,6 +3225,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             orbit_app: ProductDiscovery::None,
             remote_control: ProductDiscovery::None,
             commander_ios: ProductDiscovery::None,
+            annotator: ProductDiscovery::None,
         };
         reconcile_products(
             &gateway,
@@ -3250,6 +3271,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             orbit_app: ProductDiscovery::None,
             remote_control: ProductDiscovery::None,
             commander_ios: ProductDiscovery::None,
+            annotator: ProductDiscovery::None,
         };
         reconcile_products(
             &gateway,
@@ -3381,6 +3403,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
 
     // 1. No published Chromium record yet:
@@ -3405,7 +3428,8 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
                 SigningProduct::Commander
                 | SigningProduct::OrbitApp
                 | SigningProduct::RemoteControl
-                | SigningProduct::CommanderIos => unreachable!(),
+                | SigningProduct::CommanderIos
+                | SigningProduct::Annotator => unreachable!(),
             };
             let dir = dir.to_path_buf();
             async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -3480,6 +3504,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             orbit_app: ProductDiscovery::None,
             remote_control: ProductDiscovery::None,
             commander_ios: ProductDiscovery::None,
+            annotator: ProductDiscovery::None,
         };
         let res = reconcile_products(
             &gateway,
@@ -3972,7 +3997,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
             ApprovedBundle::OrbitAgent => {
                 unreachable!("OrbitAgent bundle signing is not triggered by Hub tests yet")
             }
-            ApprovedBundle::Orbit => SIGNED_ORBIT_ZIP,
+            ApprovedBundle::Orbit | ApprovedBundle::Annotator => SIGNED_ORBIT_ZIP,
             ApprovedBundle::RemoteControl => SIGNED_REMOTE_CONTROL_ZIP,
         };
         let agent = slot_cb
@@ -4060,6 +4085,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
 
     const ZERO_SCHEDULE: &[Duration] = &[Duration::from_secs(0)];
@@ -4281,6 +4307,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
 
     let outcome = reconcile_products(
@@ -4340,6 +4367,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     let hub = hub_caller(&gateway).await.unwrap();
     let proof_old_key = idempotency_key(SigningProduct::Commander, PROOF_OLD);
@@ -4610,6 +4638,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
 
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
@@ -4753,6 +4782,7 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
 
     // 2a. Loose permissions (0644) -> terminal OUTPUT_MISMATCH:
@@ -5084,6 +5114,7 @@ async fn commander_cef_resolver_verifies_real_228_persisted_sqlite_record_and_li
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
     let out = reconcile_products(
         &gateway,
@@ -5172,6 +5203,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
 
     // 1. Arbitrary legacy/unsigned commit on mini (not 13e0444d and no retained signed record) -> REFUSED.
@@ -5369,6 +5401,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
 
     // 4. After migration, re-admitting old 13e0444d baseline is PERMANENTLY REFUSED!
@@ -5575,6 +5608,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
 
     // 1. While tool.status is "updating" or "installing", signing MUST still be blocked.
@@ -5708,6 +5742,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
 
     // 3. After migration, rolled-back 13e0444d baseline is PERMANENTLY BARRED even with intact confirmed_intent.
@@ -6425,6 +6460,7 @@ async fn station_fleet_readiness_requires_technician_at_or_descending_from_targe
         orbit_app: ProductDiscovery::None,
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
     };
 
     // 1. Mini behind `target_agent_sha` (`COMMIT_1` vs `COMMIT_2`) -> WaitForPresence.
@@ -6656,6 +6692,7 @@ async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
                 product, COMMIT_1, 4200, 1, 9420, &zip,
             )),
             commander_ios: ProductDiscovery::None,
+            annotator: ProductDiscovery::None,
         };
         for _ in 0..2 {
             reconcile(
@@ -6695,4 +6732,175 @@ async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
         assert_eq!(filename, "orbit-remote-control-macos-arm64.zip");
     })
     .await;
+}
+
+#[test]
+fn extract_and_bind_annotator_outer_zip_verifies_sidecar_helpers_and_designkit_bundle() {
+    use orbit_gateway_core::macos_signing::ANNOTATOR_REPOSITORY;
+    use orbit_proto::macos_signing::ANNOTATOR_HELPERS;
+
+    let build_inner = |version: &str, commit: &str, include_core: bool, include_native: bool| {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(&mut cursor);
+        let file_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_644);
+        let exec_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_755);
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.annotator</string>
+  <key>CFBundleName</key><string>Annotator</string>
+  <key>CFBundleDisplayName</key><string>Annotator</string>
+  <key>CFBundleExecutable</key><string>Annotator</string>
+  <key>CFBundleIconFile</key><string>Annotator</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>AnnotatorCommit</key><string>{commit}</string>
+</dict></plist>"#
+        );
+        zw.start_file("Annotator.app/Contents/Info.plist", file_opts)
+            .unwrap();
+        zw.write_all(plist.as_bytes()).unwrap();
+        zw.start_file("Annotator.app/Contents/MacOS/Annotator", exec_opts)
+            .unwrap();
+        zw.write_all(b"annotator-main").unwrap();
+        zw.start_file("Annotator.app/Contents/Resources/Annotator.icns", file_opts)
+            .unwrap();
+        zw.write_all(b"icns-annotator").unwrap();
+        zw.start_file(
+            "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/Assets.car",
+            file_opts,
+        )
+        .unwrap();
+        zw.write_all(b"BOMStore").unwrap();
+        if include_core {
+            zw.start_file("Annotator.app/Contents/Resources/annotator-core", exec_opts)
+                .unwrap();
+            zw.write_all(b"annotator-core").unwrap();
+        }
+        if include_native {
+            let native_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.annotator.native</string>
+  <key>CFBundleExecutable</key><string>annotator-native</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>"#;
+            zw.start_file(
+                "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Info.plist",
+                file_opts,
+            )
+            .unwrap();
+            zw.write_all(native_plist.as_bytes()).unwrap();
+            zw.start_file(
+                "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native",
+                exec_opts,
+            )
+            .unwrap();
+            zw.write_all(b"annotator-native").unwrap();
+            zw.start_file(
+                "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Resources/Annotator.icns",
+                file_opts,
+            )
+            .unwrap();
+            zw.write_all(b"icns-annotator").unwrap();
+        }
+        zw.finish().unwrap();
+        cursor.into_inner()
+    };
+
+    let build_outer = |zip_name: &str, inner_bytes: &[u8], sha_line: &str| {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut zw = zip::ZipWriter::new(tmp.as_file_mut());
+        let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_644);
+        zw.start_file(zip_name, opts).unwrap();
+        zw.write_all(inner_bytes).unwrap();
+        zw.start_file(format!("{zip_name}.sha256"), opts).unwrap();
+        zw.write_all(sha_line.as_bytes()).unwrap();
+        zw.finish().unwrap();
+        tmp
+    };
+
+    let candidate = |repo: &str| VerifiedCiSigningInput {
+        product: SigningProduct::Annotator,
+        repository: repo.to_owned(),
+        repository_id: 999_111,
+        source_commit: COMMIT_1.to_owned(),
+        workflow_path: ".github/workflows/ci.yml".to_owned(),
+        run_id: 77_001,
+        run_number: 42,
+        run_attempt: 1,
+        producer_job_id: 1,
+        producer_job_name: SigningProduct::Annotator.contract().build_job.to_owned(),
+        attest_job_id: 2,
+        attest_job_name: SigningProduct::Annotator.contract().attest_job.to_owned(),
+        verify_job_id: 3,
+        verify_job_name: SigningProduct::Annotator.contract().verify_job.to_owned(),
+        checks_verdict_job_id: 4,
+        required_checks_job_id: 5,
+        artifact_id: 55_001,
+        artifact_name: "apple-signing-verified-annotator-darwin-arm64-77001-1".to_owned(),
+        artifact_size_bytes: 1024,
+        artifact_digest_sha256: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
+        artifact_created_at: Utc::now(),
+        artifact_updated_at: Utc::now(),
+    };
+
+    let zip_name = "annotator-0.1.0-macos-arm64-unsigned.zip";
+    let inner = build_inner("0.1.0", COMMIT_1, true, true);
+    let inner_sha = HEXLOWER.encode(&Sha256::digest(&inner));
+    let outer = build_outer(zip_name, &inner, &format!("{inner_sha}  {zip_name}\n"));
+
+    let bound = extract_and_bind_artifact_zip(&candidate(ANNOTATOR_REPOSITORY), outer.path(), None)
+        .expect("valid Annotator outer ZIP + .sha256 must bind");
+    assert_eq!(bound.artifact.repository(), ANNOTATOR_REPOSITORY);
+    assert_eq!(bound.artifact.policy_id(), "annotator");
+    assert_eq!(bound.artifact.release_version(), Some("0.1.0"));
+    assert_eq!(bound.input_sha256.as_str(), inner_sha);
+    match &bound.artifact {
+        ApprovedArtifact::App(rel) => {
+            assert_eq!(rel.target(), ReleaseTarget::Annotator);
+            assert_eq!(rel.helpers(), ANNOTATOR_HELPERS);
+        }
+        other => panic!("expected App artifact, got {other:?}"),
+    }
+
+    // Wrong repository on candidate is rejected fail-closed.
+    assert!(
+        extract_and_bind_artifact_zip(&candidate(APPROVED_REPOSITORY), outer.path(), None).is_err()
+    );
+
+    // Tampered .sha256 sidecar digest is rejected fail-closed.
+    let bad_sha = build_outer(
+        zip_name,
+        &inner,
+        &format!("{}  {zip_name}\n", "0".repeat(64)),
+    );
+    assert!(
+        extract_and_bind_artifact_zip(&candidate(ANNOTATOR_REPOSITORY), bad_sha.path(), None)
+            .is_err()
+    );
+
+    // Missing annotator-core or AnnotatorNative.app is rejected fail-closed.
+    for (core, native) in [(false, true), (true, false)] {
+        let broken_inner = build_inner("0.1.0", COMMIT_1, core, native);
+        let broken_sha = HEXLOWER.encode(&Sha256::digest(&broken_inner));
+        let broken_outer = build_outer(
+            zip_name,
+            &broken_inner,
+            &format!("{broken_sha}  {zip_name}\n"),
+        );
+        assert!(
+            extract_and_bind_artifact_zip(
+                &candidate(ANNOTATOR_REPOSITORY),
+                broken_outer.path(),
+                None
+            )
+            .is_err(),
+            "missing helper (core={core}, native={native}) must fail"
+        );
+    }
+
+    assert_eq!(
+        external_signing_groups(),
+        vec![(ANNOTATOR_REPOSITORY, vec![SigningProduct::Annotator])]
+    );
 }

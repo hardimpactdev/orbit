@@ -1144,6 +1144,31 @@ fn verify_bundle_against_order(
     expect_str("CFBundleExecutable", order.app.executable_name())?;
     expect_str("CFBundleShortVersionString", &order.release_version)?;
     expect_str(order.app.source_commit_plist_key(), &order.source_commit)?;
+    if order.app == ApprovedMacApp::Annotator {
+        expect_str("CFBundleDisplayName", "Annotator")?;
+    }
+    if !order.app.allows_cef_runtime() {
+        for key in &plist.all_keys {
+            if key == order.app.source_commit_plist_key() {
+                continue;
+            }
+            let lower = key.to_ascii_lowercase();
+            if lower.starts_with("orbit")
+                || lower.starts_with("annotator")
+                || lower.contains("cef")
+                || lower.contains("chromium")
+                || lower.contains("bootstrap")
+            {
+                return Err(ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!(
+                        "Info.plist contains disallowed key {}",
+                        bounded_label(key, 64)
+                    ),
+                ));
+            }
+        }
+    }
     match plist.strings.get("CFBundleIconFile").map(String::as_str) {
         Some(actual) if order.app.matches_icon_plist_value(actual) => {}
         Some(_) => {
@@ -1195,7 +1220,18 @@ fn verify_bundle_against_order(
             match fs::symlink_metadata(&nested_dir) {
                 // Older Station releases and rollbacks pre-date bundled Factory Portal; skip
                 // helper checks when the nested bundle is absent (outer --deep still seals all).
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        && *helper == ApprovedHelper::FactoryPortal =>
+                {
+                    continue;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ActionError::coded(
+                        error_code::VERIFY_FAILED,
+                        format!("required nested helper bundle {nested_rel} is missing"),
+                    ));
+                }
                 Err(_) => {
                     return Err(ActionError::coded(
                         error_code::VERIFY_FAILED,
@@ -1252,14 +1288,23 @@ fn verify_macos_dir_entries(
         if helper
             .relative_path()
             .strip_prefix("Contents/MacOS/")
-            .is_none()
+            .is_some()
         {
+            expected.insert(exec_name(helper));
+        } else if helper
+            .relative_path()
+            .strip_prefix("Contents/Resources/")
+            .is_some()
+        {
+            // Flat helpers stored under Contents/Resources/ (e.g. Annotator's annotator-core)
+            // are verified as regular executables and individually codesigned in step 5.
+            continue;
+        } else {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                "approved helper path is outside Contents/MacOS",
+                "approved helper path is outside Contents/MacOS and Contents/Resources",
             ));
         }
-        expected.insert(exec_name(helper));
     }
     verify_exact_dir_entries(
         &app_path.join("Contents").join("MacOS"),
@@ -3056,11 +3101,16 @@ mod tests {
                 "conn-panel-service" => ApprovedHelper::ConnPanelService.identifier().to_owned(),
                 "Factory Portal.app" => ApprovedHelper::FactoryPortal.identifier().to_owned(),
                 "Commander CEF Host.app" => ApprovedHelper::ConnCefHost.identifier().to_owned(),
+                "annotator-core" => ApprovedHelper::AnnotatorCore.identifier().to_owned(),
+                "AnnotatorNative.app" => ApprovedHelper::AnnotatorNative.identifier().to_owned(),
                 "Conn Server.app" => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Station.bundle_id().to_owned())
                 }
                 "Orbit.app" => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Orbit.bundle_id().to_owned())
+                }
+                "Annotator.app" => {
+                    override_id.unwrap_or_else(|| ApprovedMacApp::Annotator.bundle_id().to_owned())
                 }
                 _ => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Commander.bundle_id().to_owned())
@@ -6264,6 +6314,221 @@ mod tests {
                 .await
                 .expect("verified Commander.app is replaced");
             assert!(main_exec_text(&live_app).contains(COMMIT_V2));
+        }
+        server.abort();
+    }
+
+    fn build_annotator_zip(
+        version: &str,
+        commit_key: &str,
+        commit: &str,
+        include_core: bool,
+        include_native: bool,
+        extra_plist_entry: &str,
+    ) -> (Vec<u8>, String) {
+        let mut buf = io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let dir_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o040_755);
+        let file_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_644);
+        let exec_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_755);
+
+        for dir in [
+            "Annotator.app/",
+            "Annotator.app/Contents/",
+            "Annotator.app/Contents/MacOS/",
+            "Annotator.app/Contents/Resources/",
+        ] {
+            zip.add_directory(dir, dir_opts).unwrap();
+        }
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.annotator</string>
+  <key>CFBundleName</key><string>Annotator</string>
+  <key>CFBundleDisplayName</key><string>Annotator</string>
+  <key>CFBundleExecutable</key><string>Annotator</string>
+  <key>CFBundleIconFile</key><string>Annotator</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>{commit_key}</key><string>{commit}</string>{extra_plist_entry}
+</dict></plist>"#
+        );
+        zip.start_file("Annotator.app/Contents/Info.plist", file_opts)
+            .unwrap();
+        zip.write_all(plist.as_bytes()).unwrap();
+        zip.start_file("Annotator.app/Contents/MacOS/Annotator", exec_opts)
+            .unwrap();
+        zip.write_all(format!("annotator-bin-{commit}").as_bytes())
+            .unwrap();
+        zip.start_file("Annotator.app/Contents/Resources/Annotator.icns", file_opts)
+            .unwrap();
+        zip.write_all(b"icns-annotator").unwrap();
+        zip.add_directory(
+            "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/",
+            dir_opts,
+        )
+        .unwrap();
+        zip.start_file(
+            "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/Assets.car",
+            file_opts,
+        )
+        .unwrap();
+        zip.write_all(b"BOMStore-assets").unwrap();
+
+        if include_core {
+            zip.start_file("Annotator.app/Contents/Resources/annotator-core", exec_opts)
+                .unwrap();
+            zip.write_all(b"annotator-core-bin").unwrap();
+        }
+        if include_native {
+            for dir in [
+                "Annotator.app/Contents/Helpers/",
+                "Annotator.app/Contents/Helpers/AnnotatorNative.app/",
+                "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/",
+                "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/",
+            ] {
+                zip.add_directory(dir, dir_opts).unwrap();
+            }
+            zip.start_file(
+                "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native",
+                exec_opts,
+            )
+            .unwrap();
+            zip.write_all(b"annotator-native-bin").unwrap();
+        }
+        zip.finish().unwrap();
+        let bytes = buf.into_inner();
+        let sha = hex_digest(&Sha256::digest(&bytes));
+        (bytes, sha)
+    }
+
+    fn make_annotator_order(
+        version: &str,
+        commit: &str,
+        bytes: u64,
+        sha: &str,
+        path: &str,
+    ) -> AppInstallOrder {
+        AppInstallOrder {
+            app: ApprovedMacApp::Annotator,
+            source_commit: commit.into(),
+            release_version: version.into(),
+            download_url: format!(
+                "https://orbit-releases.eu-central.upcloudobjects.com/{path}?X-Amz-Signature=TEST_PRESIGNED_SIGNATURE"
+            ),
+            allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
+            expected_archive_sha256: sha.into(),
+            expected_archive_bytes: bytes,
+            expected_bundle_id: "com.nckrtl.annotator".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: ApprovedMacApp::Annotator.default_install_scope(),
+            restart_if_running: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn installs_annotator_with_both_helpers_and_rejects_missing_or_wrong_commit_key() {
+        let (valid_zip, valid_sha) =
+            build_annotator_zip("0.1.0", "AnnotatorCommit", COMMIT_V1, true, true, "");
+        let (missing_core_zip, missing_core_sha) =
+            build_annotator_zip("0.1.0", "AnnotatorCommit", COMMIT_V1, false, true, "");
+        let (missing_native_zip, missing_native_sha) =
+            build_annotator_zip("0.1.0", "AnnotatorCommit", COMMIT_V1, true, false, "");
+        let (wrong_key_zip, wrong_key_sha) =
+            build_annotator_zip("0.1.0", "OrbitAppCommit", COMMIT_V1, true, true, "");
+        let (extra_orbit_key_zip, extra_orbit_key_sha) = build_annotator_zip(
+            "0.1.0",
+            "AnnotatorCommit",
+            COMMIT_V1,
+            true,
+            true,
+            "\n  <key>OrbitAppCommit</key><string>deadbeef</string>",
+        );
+
+        let valid_len = valid_zip.len() as u64;
+        let missing_core_len = missing_core_zip.len() as u64;
+        let missing_native_len = missing_native_zip.len() as u64;
+        let wrong_key_len = wrong_key_zip.len() as u64;
+        let extra_orbit_len = extra_orbit_key_zip.len() as u64;
+
+        let (fetcher, _requests, server) = serve_release_zips(vec![
+            ("/annotator-valid.zip", valid_zip),
+            ("/annotator-no-core.zip", missing_core_zip),
+            ("/annotator-no-native.zip", missing_native_zip),
+            ("/annotator-wrong-key.zip", wrong_key_zip),
+            ("/annotator-orbit-key.zip", extra_orbit_key_zip),
+        ])
+        .await;
+
+        // 1. Valid Annotator.app with AnnotatorNative.app and annotator-core installs cleanly.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let live_app = env.system_applications_dir.join("Annotator.app");
+            let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+            let params = serde_json::to_value(make_annotator_order(
+                "0.1.0",
+                COMMIT_V1,
+                valid_len,
+                &valid_sha,
+                "annotator-valid.zip",
+            ))
+            .unwrap();
+            let out = run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+                .await
+                .expect("valid Annotator.app must install");
+            let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
+            assert_eq!(receipt.app, ApprovedMacApp::Annotator);
+            assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
+            assert_eq!(receipt.source_commit, COMMIT_V1);
+            assert!(live_app.join("Contents/Resources/annotator-core").is_file());
+            assert!(
+                live_app
+                    .join("Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native")
+                    .is_file()
+            );
+        }
+
+        // 2. Missing annotator-core, missing AnnotatorNative.app, wrong commit key, or smuggled
+        //    Orbit* key all fail closed with VERIFY_FAILED.
+        for (label, len, sha, path) in [
+            (
+                "missing annotator-core",
+                missing_core_len,
+                missing_core_sha.as_str(),
+                "annotator-no-core.zip",
+            ),
+            (
+                "missing AnnotatorNative.app",
+                missing_native_len,
+                missing_native_sha.as_str(),
+                "annotator-no-native.zip",
+            ),
+            (
+                "wrong commit key",
+                wrong_key_len,
+                wrong_key_sha.as_str(),
+                "annotator-wrong-key.zip",
+            ),
+            (
+                "smuggled Orbit* key",
+                extra_orbit_len,
+                extra_orbit_key_sha.as_str(),
+                "annotator-orbit-key.zip",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let live_app = env.system_applications_dir.join("Annotator.app");
+            let verifier = Arc::new(FakeVerifier::new(live_app));
+            let params =
+                serde_json::to_value(make_annotator_order("0.1.0", COMMIT_V1, len, sha, path))
+                    .unwrap();
+            let err = run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+                .await
+                .expect_err(&format!("{label} must fail verification"));
+            assert_eq!(err.code(), error_code::VERIFY_FAILED, "{label}: {err}");
         }
         server.abort();
     }

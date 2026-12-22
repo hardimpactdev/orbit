@@ -2790,6 +2790,7 @@ const fn primary_bundle_display_name(bundle: ApprovedBundle) -> Option<&'static 
     match bundle {
         ApprovedBundle::ConnGpui => Some("Commander"),
         ApprovedBundle::RemoteControl => Some("Orbit Remote Control"),
+        ApprovedBundle::Annotator => Some("Annotator"),
         ApprovedBundle::Station | ApprovedBundle::OrbitAgent | ApprovedBundle::Orbit => None,
     }
 }
@@ -2932,6 +2933,7 @@ fn validate_bundle_policy(
                     || key == cef_keys.archive_bytes;
                 if !is_approved_orbit_key
                     && (lower.starts_with("orbit")
+                        || lower.starts_with("annotator")
                         || lower.contains("cef")
                         || lower.contains("chromium")
                         || lower.contains("bootstrap"))
@@ -2998,6 +3000,7 @@ fn validate_bundle_policy(
                 let lower = key.to_ascii_lowercase();
                 if key != bundle.source_commit_plist_key()
                     && (lower.starts_with("orbit")
+                        || lower.starts_with("annotator")
                         || lower.contains("cef")
                         || lower.contains("chromium")
                         || lower.contains("bootstrap"))
@@ -10774,6 +10777,302 @@ mod tests {
             &order_json(ApprovedBundle::Station, station_helpers(), &bad_station_zip),
         )
         .expect_err("OrbitAppCommit on Station must still fail policy validation");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+    }
+
+    fn annotator_plist(version: &str, commit: Option<&str>, extra_entries: &str) -> String {
+        let commit_line = commit.map_or_else(String::new, |sha| {
+            format!("\n  <key>AnnotatorCommit</key><string>{sha}</string>")
+        });
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.annotator</string>
+  <key>CFBundleName</key><string>Annotator</string>
+  <key>CFBundleDisplayName</key><string>Annotator</string>
+  <key>CFBundleExecutable</key><string>Annotator</string>
+  <key>CFBundleIconFile</key><string>Annotator</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>1</string>{commit_line}{extra_entries}
+  <key>LSMinimumSystemVersion</key><string>26.0</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>"#
+        )
+    }
+
+    fn annotator_native_plist(bundle_id: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>annotator-native</string>
+  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
+  <key>CFBundleName</key><string>Annotator Capture</string>
+  <key>CFBundleIconFile</key><string>Annotator</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSUIElement</key><true/>
+</dict>
+</plist>"#
+        )
+    }
+
+    fn annotator_zip(
+        outer_plist: &str,
+        native_plist: &str,
+        include_core: bool,
+        include_native: bool,
+        extra_exec: Option<&str>,
+    ) -> Vec<u8> {
+        let app_exe = fake_macho(b"annotator-main-bin");
+        let core_exe = fake_macho(b"annotator-core-bin");
+        let native_exe = fake_macho(b"annotator-native-bin");
+        let rogue_exe = fake_macho(b"rogue-bin");
+        let mut entries = vec![
+            ZipFixtureEntry {
+                path: "Annotator.app/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/MacOS/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: outer_plist.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/MacOS/Annotator",
+                unix_mode: 0o100_755,
+                data: &app_exe,
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/Annotator.icns",
+                unix_mode: 0o100_644,
+                data: b"icns-annotator-icon",
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/",
+                unix_mode: 0o040_755,
+                data: &[],
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/Info.plist",
+                unix_mode: 0o100_644,
+                data: b"<plist version=\"1.0\"><dict/></plist>",
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/Assets.car",
+                unix_mode: 0o100_644,
+                data: b"BOMStore-assets",
+            },
+            ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/default.metallib",
+                unix_mode: 0o100_644,
+                data: b"MTLB-shaders",
+            },
+        ];
+        if include_core {
+            entries.push(ZipFixtureEntry {
+                path: "Annotator.app/Contents/Resources/annotator-core",
+                unix_mode: 0o100_755,
+                data: &core_exe,
+            });
+        }
+        if include_native {
+            entries.extend([
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Resources/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Info.plist",
+                    unix_mode: 0o100_644,
+                    data: native_plist.as_bytes(),
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/MacOS/annotator-native",
+                    unix_mode: 0o100_755,
+                    data: &native_exe,
+                },
+                ZipFixtureEntry {
+                    path: "Annotator.app/Contents/Helpers/AnnotatorNative.app/Contents/Resources/Annotator.icns",
+                    unix_mode: 0o100_644,
+                    data: b"icns-annotator-icon",
+                },
+            ]);
+        }
+        if let Some(path) = extra_exec {
+            entries.push(ZipFixtureEntry {
+                path,
+                unix_mode: 0o100_755,
+                data: &rogue_exe,
+            });
+        }
+        build_zip(&entries)
+    }
+
+    #[test]
+    fn signs_annotator_bundle_inside_out_with_both_helpers_and_rejects_tampering() {
+        let helpers = orbit_proto::macos_signing::ANNOTATOR_HELPERS.to_vec();
+        let valid_outer = annotator_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT), "");
+        let valid_native = annotator_native_plist("com.nckrtl.annotator.native");
+        let valid_zip = annotator_zip(&valid_outer, &valid_native, true, true, None);
+
+        // 1. Valid Annotator.app with AnnotatorCommit, Annotator.icns, annotator-core, and
+        //    AnnotatorNative.app signs inside-out with zero entitlements.
+        let objects = FakeObjects::with_input("sign-in-00000001", valid_zip.clone());
+        let runner = FakeRunner::new();
+        let params = order_json(ApprovedBundle::Annotator, helpers.clone(), &valid_zip);
+
+        let result = run(&mini_root_host(), &objects, &runner, &params)
+            .expect("Annotator.app signing must succeed");
+        let receipt: AppSignReceipt = serde_json::from_value(result).expect("valid receipt");
+        assert_eq!(receipt.bundle, ApprovedBundle::Annotator);
+        assert_eq!(receipt.bundle_id, "com.nckrtl.annotator");
+        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert_eq!(receipt.signed_helpers, helpers);
+        assert!(receipt.signed_cef_runtime.is_none());
+        assert!(objects.out_bucket.borrow().contains_key("sign-out-0000001"));
+
+        assert_eq!(
+            *runner.signed_order.borrow(),
+            vec![
+                (
+                    "annotator-core".to_owned(),
+                    "com.nckrtl.annotator.core".to_owned(),
+                ),
+                (
+                    "AnnotatorNative.app".to_owned(),
+                    "com.nckrtl.annotator.native".to_owned(),
+                ),
+                (
+                    "Annotator.app".to_owned(),
+                    "com.nckrtl.annotator".to_owned(),
+                ),
+            ],
+            "annotator-core and AnnotatorNative.app must be signed inside-out before Annotator.app"
+        );
+        for target_name in ["annotator-core", "AnnotatorNative.app", "Annotator.app"] {
+            assert_eq!(
+                runner.signed_entitlements.borrow().get(target_name),
+                Some(&None),
+                "{target_name} must receive zero entitlements"
+            );
+        }
+
+        // 2. Rejects unexpected Orbit* / CEF keys on Annotator.app.
+        let orbit_key_plist = annotator_plist(
+            SAMPLE_VERSION,
+            Some(SAMPLE_COMMIT),
+            "\n  <key>OrbitAppCommit</key><string>deadbeef</string>",
+        );
+        let bad_zip = annotator_zip(&orbit_key_plist, &valid_native, true, true, None);
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", bad_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(ApprovedBundle::Annotator, helpers.clone(), &bad_zip),
+        )
+        .expect_err("Orbit* key on Annotator.app must fail policy validation");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // 3. Rejects AnnotatorCommit on Orbit.app (commit key is strictly per-bundle).
+        let orbit_with_annotator_commit = orbit_plist(
+            SAMPLE_VERSION,
+            Some(SAMPLE_COMMIT),
+            &format!("\n  <key>AnnotatorCommit</key><string>{SAMPLE_COMMIT}</string>"),
+        );
+        let bad_orbit_zip = orbit_zip_with_plist(&orbit_with_annotator_commit);
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", bad_orbit_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(ApprovedBundle::Orbit, Vec::new(), &bad_orbit_zip),
+        )
+        .expect_err("AnnotatorCommit on Orbit.app must fail policy validation");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // 4. Rejects tampered AnnotatorNative.app bundle ID, missing helper, or rogue executable.
+        let wrong_native_plist = annotator_native_plist("com.example.tampered");
+        let bad_native_zip = annotator_zip(&valid_outer, &wrong_native_plist, true, true, None);
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", bad_native_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(ApprovedBundle::Annotator, helpers.clone(), &bad_native_zip),
+        )
+        .expect_err("tampered AnnotatorNative.app bundle ID must fail");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        let missing_core_zip = annotator_zip(&valid_outer, &valid_native, false, true, None);
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", missing_core_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(
+                ApprovedBundle::Annotator,
+                helpers.clone(),
+                &missing_core_zip,
+            ),
+        )
+        .expect_err("missing annotator-core helper must fail");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        let rogue_exec_zip = annotator_zip(
+            &valid_outer,
+            &valid_native,
+            true,
+            true,
+            Some("Annotator.app/Contents/Resources/DesignKit_DesignKit.bundle/rogue-helper"),
+        );
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", rogue_exec_zip.clone()),
+            &FakeRunner::new(),
+            &order_json(ApprovedBundle::Annotator, helpers, &rogue_exec_zip),
+        )
+        .expect_err("executable inside DesignKit_DesignKit.bundle must fail");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
     }
 }

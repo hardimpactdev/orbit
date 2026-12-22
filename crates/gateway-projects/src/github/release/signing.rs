@@ -26,7 +26,7 @@ use chrono::{DateTime, Utc};
 use data_encoding::HEXLOWER;
 use laravel::http::client::reqwest::Method;
 use orbit_gateway_core::api::constant_time_eq;
-use orbit_gateway_core::macos_signing::APPROVED_REPOSITORY;
+use orbit_gateway_core::macos_signing::{ANNOTATOR_REPOSITORY, APPROVED_REPOSITORY};
 use orbit_proto::macos_signing::{MAX_ARCHIVE_BYTES, Sha256Hex};
 use reqwest::{Client, Response, StatusCode, Url, header};
 use serde::Deserialize;
@@ -35,9 +35,9 @@ use tokio::io::AsyncWriteExt as _;
 use zeroize::Zeroizing;
 
 use super::super::checks::{RequiredCheckState, check_runs, valid_sha};
-use super::super::repository::{CANDIDATES, Commit};
+use super::super::repository::{CANDIDATES, Commit, Repository};
 use super::super::{GitHubError, PAGE_SIZE, PAGES, Result, ok_json, request, send};
-use super::{BRANCH, Settings, token};
+use super::{BRANCH, Settings, token, token_for_repository};
 
 /// Canonical workflow path permitted to produce automated Apple signing inputs.
 pub const SIGNING_WORKFLOW_PATH: &str = ".github/workflows/ci.yml";
@@ -90,6 +90,8 @@ pub enum SigningProduct {
     RemoteControl,
     /// Conn iOS (`Conn.app`, `.zip`) for automated Polar delivery on `nick`.
     CommanderIos,
+    /// Annotator macOS app (`Annotator.app`, `.zip`) from `hardimpactdev/annotator`.
+    Annotator,
 }
 
 /// Static CI workflow correlation contract for one [`SigningProduct`], matching
@@ -98,6 +100,8 @@ pub enum SigningProduct {
 pub struct ProductContract {
     /// Stable product identifier used in keys, audit logs, and diagnostics.
     pub id: &'static str,
+    /// Approved GitHub `owner/name` repository producing this signing input.
+    pub repository: &'static str,
     /// Prefix of the final verified artifact (`<prefix>-<run_id>-<run_attempt>`), uploaded ONLY
     /// by `verify_job`.
     pub verified_artifact_prefix: &'static str,
@@ -138,6 +142,7 @@ impl ProductContract {
 
 const AGENT_STATION_CONTRACT: ProductContract = ProductContract {
     id: "agent-station",
+    repository: APPROVED_REPOSITORY,
     verified_artifact_prefix: "apple-signing-verified-station-darwin-arm64",
     stage_artifact_prefix: Some("apple-signing-stage-station-darwin-arm64"),
     build_job: "Apple signing inputs / Build Station unsigned (macos-arm64)",
@@ -156,6 +161,7 @@ const AGENT_STATION_CONTRACT: ProductContract = ProductContract {
 
 const DARWIN_TECHNICIAN_CONTRACT: ProductContract = ProductContract {
     id: "darwin-technician",
+    repository: APPROVED_REPOSITORY,
     verified_artifact_prefix: "apple-signing-verified-technician-darwin-arm64",
     // `release-orbit-agent-darwin-arm64` also exists on historical commits predating
     // `apple-signing-inputs.yml`, so only signing-specific jobs/artifacts imply signing intent.
@@ -186,6 +192,7 @@ pub const COMMANDER_UNPINNED_BOOTSTRAP_STEP_NAME: &str =
 
 const COMMANDER_CONTRACT: ProductContract = ProductContract {
     id: "commander",
+    repository: APPROVED_REPOSITORY,
     verified_artifact_prefix: "apple-signing-verified-commander-darwin-arm64",
     stage_artifact_prefix: Some("apple-signing-stage-commander-darwin-arm64"),
     build_job: "Apple signing inputs / Build Commander unsigned (macos-arm64)",
@@ -205,6 +212,7 @@ const COMMANDER_CONTRACT: ProductContract = ProductContract {
 
 const ORBIT_APP_CONTRACT: ProductContract = ProductContract {
     id: "orbit-app",
+    repository: APPROVED_REPOSITORY,
     verified_artifact_prefix: "apple-signing-verified-orbit-darwin-arm64",
     stage_artifact_prefix: Some("apple-signing-stage-orbit-darwin-arm64"),
     build_job: "Apple signing inputs / Build Orbit unsigned (macos-arm64)",
@@ -223,6 +231,7 @@ const ORBIT_APP_CONTRACT: ProductContract = ProductContract {
 
 const REMOTE_CONTROL_CONTRACT: ProductContract = ProductContract {
     id: "remote-control",
+    repository: APPROVED_REPOSITORY,
     verified_artifact_prefix: "apple-signing-verified-remote-control-darwin-arm64",
     stage_artifact_prefix: Some("apple-signing-stage-remote-control-darwin-arm64"),
     build_job: "Apple signing inputs / Build Remote Control unsigned (macos-arm64)",
@@ -241,6 +250,7 @@ const REMOTE_CONTROL_CONTRACT: ProductContract = ProductContract {
 
 const COMMANDER_IOS_CONTRACT: ProductContract = ProductContract {
     id: "commander-ios-arm64",
+    repository: APPROVED_REPOSITORY,
     verified_artifact_prefix: "apple-signing-verified-commander-ios-arm64",
     stage_artifact_prefix: Some("apple-signing-stage-commander-ios-arm64"),
     build_job: "Apple signing inputs / Build iOS unsigned (ios-arm64)",
@@ -258,16 +268,36 @@ const COMMANDER_IOS_CONTRACT: ProductContract = ProductContract {
     max_inner_payload_bytes: orbit_proto::polar_release::MAX_UNSIGNED_ARCHIVE_BYTES,
 };
 
+const ANNOTATOR_CONTRACT: ProductContract = ProductContract {
+    id: "annotator",
+    repository: ANNOTATOR_REPOSITORY,
+    verified_artifact_prefix: "apple-signing-verified-annotator-darwin-arm64",
+    stage_artifact_prefix: Some("apple-signing-stage-annotator-darwin-arm64"),
+    build_job: "Apple signing inputs / Build Annotator unsigned (macos-arm64)",
+    attest_job: "Apple signing inputs / Attest Annotator unsigned provenance",
+    verify_job: "Apple signing inputs / Verify Annotator unsigned provenance",
+    verify_steps: &[
+        "Verify Annotator provenance and bundle",
+        "Upload verified Annotator signing input",
+        "Confirm verified Annotator artifact record",
+    ],
+    build_job_implies_signing_intent: true,
+    build_after_checks_verdict: true,
+    max_outer_zip_bytes: MAX_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
+    max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
+};
+
 impl SigningProduct {
     /// All closed products eligible for production automatic Hub signing / Polar delivery, in
     /// deterministic order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::AgentStation,
         Self::DarwinTechnician,
         Self::Commander,
         Self::OrbitApp,
         Self::RemoteControl,
         Self::CommanderIos,
+        Self::Annotator,
     ];
 
     /// Static CI correlation contract for this product.
@@ -280,6 +310,7 @@ impl SigningProduct {
             Self::OrbitApp => &ORBIT_APP_CONTRACT,
             Self::RemoteControl => &REMOTE_CONTROL_CONTRACT,
             Self::CommanderIos => &COMMANDER_IOS_CONTRACT,
+            Self::Annotator => &ANNOTATOR_CONTRACT,
         }
     }
 
@@ -287,6 +318,32 @@ impl SigningProduct {
     #[must_use]
     pub const fn id(self) -> &'static str {
         self.contract().id
+    }
+
+    /// Approved GitHub `owner/name` repository producing this product's signing inputs.
+    #[must_use]
+    pub const fn repository(self) -> &'static str {
+        self.contract().repository
+    }
+
+    /// Returns the canonical allowlisted signing repository name if `repository` matches any
+    /// product in [`Self::ALL`] (case-insensitive).
+    #[must_use]
+    pub fn approved_repository(repository: &str) -> Option<&'static str> {
+        Self::ALL.iter().find_map(|product| {
+            product
+                .repository()
+                .eq_ignore_ascii_case(repository)
+                .then_some(product.repository())
+        })
+    }
+
+    /// Returns `true` when `repository` is an allowlisted external Apple signing repository
+    /// (approved in [`Self::ALL`] and distinct from [`APPROVED_REPOSITORY`]).
+    #[must_use]
+    pub fn is_external_signing_repository(repository: &str) -> bool {
+        Self::approved_repository(repository)
+            .is_some_and(|canonical| !canonical.eq_ignore_ascii_case(APPROVED_REPOSITORY))
     }
 }
 
@@ -361,6 +418,7 @@ pub struct SigningInspection {
     pub orbit_app: ProductDiscovery,
     pub remote_control: ProductDiscovery,
     pub commander_ios: ProductDiscovery,
+    pub annotator: ProductDiscovery,
 }
 
 impl SigningInspection {
@@ -374,6 +432,7 @@ impl SigningInspection {
             SigningProduct::OrbitApp => &self.orbit_app,
             SigningProduct::RemoteControl => &self.remote_control,
             SigningProduct::CommanderIos => &self.commander_ios,
+            SigningProduct::Annotator => &self.annotator,
         }
     }
 
@@ -633,6 +692,7 @@ struct RunIntentFlags {
     orbit_app: bool,
     remote_control: bool,
     commander_ios: bool,
+    annotator: bool,
 }
 
 #[derive(Default)]
@@ -693,6 +753,7 @@ pub struct SigningSettledWatermarks {
     pub orbit_app: Option<SigningWatermark>,
     pub remote_control: Option<SigningWatermark>,
     pub commander_ios: Option<SigningWatermark>,
+    pub annotator: Option<SigningWatermark>,
 }
 
 impl SigningSettledWatermarks {
@@ -704,6 +765,7 @@ impl SigningSettledWatermarks {
             SigningProduct::OrbitApp => self.orbit_app.as_ref(),
             SigningProduct::RemoteControl => self.remote_control.as_ref(),
             SigningProduct::CommanderIos => self.commander_ios.as_ref(),
+            SigningProduct::Annotator => self.annotator.as_ref(),
         }
     }
 }
@@ -745,6 +807,40 @@ impl Settings {
         source.inspect(watermarks, Utc::now()).await
     }
 
+    /// Inspects current protected `refs/heads/main` first-parent history for one allowlisted
+    /// signing repository (for example `"hardimpactdev/annotator"`), minting narrowly scoped
+    /// installation read tokens for that repository via the installed GitHub App.
+    ///
+    /// Strictly refuses any repository outside [`SigningProduct::ALL`]. External repositories with
+    /// no `ci.yml` workflow or no signing runs yet return `ProductDiscovery::None` cleanly.
+    pub async fn inspect_signing_inputs_for_repo(
+        &self,
+        api: &str,
+        repository: &str,
+        watermarks: &SigningSettledWatermarks,
+    ) -> Result<SigningInspection> {
+        let Some(canonical_repo) = SigningProduct::approved_repository(repository) else {
+            return Err(GitHubError::Invalid("signing repository"));
+        };
+        if canonical_repo.eq_ignore_ascii_case(APPROVED_REPOSITORY) {
+            return self.inspect_signing_inputs_since(api, watermarks).await;
+        }
+        let repo_settings = Settings::new(canonical_repo, REQUIRED_CHECKS_JOB_NAME.to_owned())?;
+        let contents_checks_token = Zeroizing::new(
+            token_for_repository(&repo_settings.repository, api, &["contents", "checks"]).await?,
+        );
+        let actions_token = Zeroizing::new(
+            token_for_repository(&repo_settings.repository, api, &["actions"]).await?,
+        );
+        let source = SigningSource {
+            settings: &repo_settings,
+            api,
+            contents_checks_token: &contents_checks_token,
+            actions_token: &actions_token,
+        };
+        source.inspect(watermarks, Utc::now()).await
+    }
+
     /// Revalidates that `(source_commit, ci_run_id, ci_run_attempt, ci_artifact_id)` is still the
     /// latest verified `commander-ios-arm64` CI signing input on current first-parent
     /// `refs/heads/main`, refusing stale or superseded runs.
@@ -776,10 +872,10 @@ impl Settings {
         candidate: &VerifiedCiSigningInput,
         directory: &Path,
     ) -> std::result::Result<DownloadedArtifactZip, ArtifactDownloadError> {
-        if !self.matches_repository(APPROVED_REPOSITORY)
-            || !candidate
-                .repository
-                .eq_ignore_ascii_case(APPROVED_REPOSITORY)
+        let product_repo = candidate.product.repository();
+        let is_orbit_product = product_repo.eq_ignore_ascii_case(APPROVED_REPOSITORY);
+        if (is_orbit_product && !self.matches_repository(APPROVED_REPOSITORY))
+            || !candidate.repository.eq_ignore_ascii_case(product_repo)
         {
             return Err(ArtifactDownloadError::Integrity {
                 code: "macos_signing.policy_violation",
@@ -809,15 +905,23 @@ impl Settings {
             });
         }
 
-        let actions_token =
-            Zeroizing::new(token(self, api, &["actions"]).await.map_err(|err| {
-                ArtifactDownloadError::Unavailable(format!(
-                    "mint actions:read token for artifact download: {err}"
-                ))
-            })?);
+        let target_repo =
+            Repository::parse(product_repo).map_err(|_| ArtifactDownloadError::Integrity {
+                code: "macos_signing.policy_violation",
+                message: "signing product repository is invalid".into(),
+            })?;
+        let actions_token = Zeroizing::new(
+            token_for_repository(&target_repo, api, &["actions"])
+                .await
+                .map_err(|err| {
+                    ArtifactDownloadError::Unavailable(format!(
+                        "mint actions:read token for artifact download: {err}"
+                    ))
+                })?,
+        );
         download_artifact_zip_with_token(
             api,
-            &self.repository.path(),
+            &target_repo.path(),
             actions_token.as_str(),
             candidate,
             directory,
@@ -834,11 +938,19 @@ struct SigningSource<'a> {
 }
 
 impl SigningSource<'_> {
+    fn repo_full_name(&self) -> String {
+        format!(
+            "{}/{}",
+            self.settings.repository.owner, self.settings.repository.name
+        )
+    }
+
     async fn inspect(
         &self,
         watermarks: &SigningSettledWatermarks,
         now: DateTime<Utc>,
     ) -> Result<SigningInspection> {
+        let repo_full_name = self.repo_full_name();
         let commits = self.first_parent_main_commits().await?;
         let branch_head = commits.first().ok_or(GitHubError::Unavailable)?.clone();
 
@@ -848,7 +960,7 @@ impl SigningSource<'_> {
         let mut latest_listed_by_commit: HashMap<String, ListedRunSummary> = HashMap::new();
         for run in &recent_runs {
             let sha = run.head_sha.to_ascii_lowercase();
-            if !valid_sha(&sha) || !is_canonical_ci_main_push(run, &sha) {
+            if !valid_sha(&sha) || !is_canonical_ci_main_push(run, &sha, &repo_full_name) {
                 continue;
             }
             let completed = run.status == "completed";
@@ -874,18 +986,22 @@ impl SigningSource<'_> {
                 });
         }
 
+        let product_applies =
+            |product: SigningProduct| product.repository().eq_ignore_ascii_case(&repo_full_name);
         let mut station: Option<ProductDiscovery> = None;
         let mut technician: Option<ProductDiscovery> = None;
         let mut commander: Option<ProductDiscovery> = None;
         let mut orbit_app: Option<ProductDiscovery> = None;
         let mut remote_control: Option<ProductDiscovery> = None;
         let mut commander_ios: Option<ProductDiscovery> = None;
-        let mut station_done = false;
-        let mut technician_done = false;
-        let mut commander_done = false;
-        let mut orbit_app_done = false;
-        let mut remote_control_done = false;
-        let mut commander_ios_done = false;
+        let mut annotator: Option<ProductDiscovery> = None;
+        let mut station_done = !product_applies(SigningProduct::AgentStation);
+        let mut technician_done = !product_applies(SigningProduct::DarwinTechnician);
+        let mut commander_done = !product_applies(SigningProduct::Commander);
+        let mut orbit_app_done = !product_applies(SigningProduct::OrbitApp);
+        let mut remote_control_done = !product_applies(SigningProduct::RemoteControl);
+        let mut commander_ios_done = !product_applies(SigningProduct::CommanderIos);
+        let mut annotator_done = !product_applies(SigningProduct::Annotator);
         let repo_path = self.settings.repository.path();
 
         for sha in &commits {
@@ -895,6 +1011,7 @@ impl SigningSource<'_> {
                 && (orbit_app.is_some() || orbit_app_done)
                 && (remote_control.is_some() || remote_control_done)
                 && (commander_ios.is_some() || commander_ios_done)
+                && (annotator.is_some() || annotator_done)
             {
                 break;
             }
@@ -930,6 +1047,8 @@ impl SigningSource<'_> {
                 && check_watermark(SigningProduct::RemoteControl, &mut remote_control_done);
             let need_commander_ios = commander_ios.is_none()
                 && check_watermark(SigningProduct::CommanderIos, &mut commander_ios_done);
+            let need_annotator = annotator.is_none()
+                && check_watermark(SigningProduct::Annotator, &mut annotator_done);
 
             if !need_station
                 && !need_technician
@@ -937,6 +1056,7 @@ impl SigningSource<'_> {
                 && !need_orbit_app
                 && !need_remote_control
                 && !need_commander_ios
+                && !need_annotator
             {
                 continue;
             }
@@ -967,7 +1087,8 @@ impl SigningSource<'_> {
                     || (need_commander && cached.commander)
                     || (need_orbit_app && cached.orbit_app)
                     || (need_remote_control && cached.remote_control)
-                    || (need_commander_ios && cached.commander_ios))
+                    || (need_commander_ios && cached.commander_ios)
+                    || (need_annotator && cached.annotator))
             {
                 continue;
             }
@@ -975,7 +1096,7 @@ impl SigningSource<'_> {
             let runs_for_commit = self.list_commit_main_push_runs(sha).await?;
             let valid_runs: Vec<WorkflowRun> = runs_for_commit
                 .into_iter()
-                .filter(|run| is_canonical_ci_main_push(run, sha))
+                .filter(|run| is_canonical_ci_main_push(run, sha, &repo_full_name))
                 .collect();
             if valid_runs.is_empty() {
                 continue;
@@ -1002,7 +1123,10 @@ impl SigningSource<'_> {
                         remote_control = Some(ProductDiscovery::Rejected(err.clone()));
                     }
                     if active.contains(&SigningProduct::CommanderIos) && need_commander_ios {
-                        commander_ios = Some(ProductDiscovery::Rejected(err));
+                        commander_ios = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if active.contains(&SigningProduct::Annotator) && need_annotator {
+                        annotator = Some(ProductDiscovery::Rejected(err));
                     }
                     continue;
                 }
@@ -1036,7 +1160,10 @@ impl SigningSource<'_> {
                         remote_control = Some(ProductDiscovery::Rejected(err.clone()));
                     }
                     if active.contains(&SigningProduct::CommanderIos) && need_commander_ios {
-                        commander_ios = Some(ProductDiscovery::Rejected(err));
+                        commander_ios = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if active.contains(&SigningProduct::Annotator) && need_annotator {
+                        annotator = Some(ProductDiscovery::Rejected(err));
                     }
                     continue;
                 }
@@ -1047,18 +1174,20 @@ impl SigningSource<'_> {
                 .await?;
             let artifacts = self.list_run_artifacts(latest_attempt.id).await?;
 
-            let any_station_intent =
-                has_product_signing_intent(SigningProduct::AgentStation, &jobs, &artifacts);
-            let any_technician_intent =
-                has_product_signing_intent(SigningProduct::DarwinTechnician, &jobs, &artifacts);
-            let any_commander_intent =
-                has_product_signing_intent(SigningProduct::Commander, &jobs, &artifacts);
-            let any_orbit_app_intent =
-                has_product_signing_intent(SigningProduct::OrbitApp, &jobs, &artifacts);
-            let any_remote_control_intent =
-                has_product_signing_intent(SigningProduct::RemoteControl, &jobs, &artifacts);
-            let any_commander_ios_intent =
-                has_product_signing_intent(SigningProduct::CommanderIos, &jobs, &artifacts);
+            let any_station_intent = product_applies(SigningProduct::AgentStation)
+                && has_product_signing_intent(SigningProduct::AgentStation, &jobs, &artifacts);
+            let any_technician_intent = product_applies(SigningProduct::DarwinTechnician)
+                && has_product_signing_intent(SigningProduct::DarwinTechnician, &jobs, &artifacts);
+            let any_commander_intent = product_applies(SigningProduct::Commander)
+                && has_product_signing_intent(SigningProduct::Commander, &jobs, &artifacts);
+            let any_orbit_app_intent = product_applies(SigningProduct::OrbitApp)
+                && has_product_signing_intent(SigningProduct::OrbitApp, &jobs, &artifacts);
+            let any_remote_control_intent = product_applies(SigningProduct::RemoteControl)
+                && has_product_signing_intent(SigningProduct::RemoteControl, &jobs, &artifacts);
+            let any_commander_ios_intent = product_applies(SigningProduct::CommanderIos)
+                && has_product_signing_intent(SigningProduct::CommanderIos, &jobs, &artifacts);
+            let any_annotator_intent = product_applies(SigningProduct::Annotator)
+                && has_product_signing_intent(SigningProduct::Annotator, &jobs, &artifacts);
 
             if valid_runs.len() == 1
                 && latest_attempt.status == "completed"
@@ -1079,6 +1208,7 @@ impl SigningSource<'_> {
                         orbit_app: any_orbit_app_intent,
                         remote_control: any_remote_control_intent,
                         commander_ios: any_commander_ios_intent,
+                        annotator: any_annotator_intent,
                     },
                 );
             }
@@ -1089,12 +1219,14 @@ impl SigningSource<'_> {
             let orbit_app_intent = need_orbit_app && any_orbit_app_intent;
             let remote_control_intent = need_remote_control && any_remote_control_intent;
             let commander_ios_intent = need_commander_ios && any_commander_ios_intent;
+            let annotator_intent = need_annotator && any_annotator_intent;
             if !station_intent
                 && !technician_intent
                 && !commander_intent
                 && !orbit_app_intent
                 && !remote_control_intent
                 && !commander_ios_intent
+                && !annotator_intent
             {
                 continue;
             }
@@ -1179,6 +1311,17 @@ impl SigningSource<'_> {
                     now,
                 ));
             }
+            if annotator_intent {
+                annotator = Some(verify_product_in_run(
+                    SigningProduct::Annotator,
+                    &latest_attempt,
+                    sha,
+                    required_check_passed,
+                    &jobs,
+                    &artifacts,
+                    now,
+                ));
+            }
         }
 
         Ok(SigningInspection {
@@ -1190,6 +1333,7 @@ impl SigningSource<'_> {
             orbit_app: orbit_app.unwrap_or(ProductDiscovery::None),
             remote_control: remote_control.unwrap_or(ProductDiscovery::None),
             commander_ios: commander_ios.unwrap_or(ProductDiscovery::None),
+            annotator: annotator.unwrap_or(ProductDiscovery::None),
         })
     }
 
@@ -1263,6 +1407,13 @@ impl SigningSource<'_> {
                 .query([("per_page", PAGE_SIZE)]),
         )
         .await?;
+        if reply.status() == StatusCode::NOT_FOUND
+            && !self
+                .repo_full_name()
+                .eq_ignore_ascii_case(APPROVED_REPOSITORY)
+        {
+            return Ok(Vec::new());
+        }
         let page: WorkflowRunsPage =
             serde_json::from_value(ok_json(&reply)?).map_err(|_| GitHubError::Unavailable)?;
         if page.workflow_runs.len() > PAGE_SIZE {
@@ -1309,9 +1460,10 @@ impl SigningSource<'_> {
         )
         .map_err(|_| AuthoritativeAttemptError::Transport(GitHubError::Unavailable))?;
 
+        let repo_full_name = self.repo_full_name();
         if current.id != listed.id
             || current.run_number != listed.run_number
-            || !is_canonical_ci_main_push(&current, sha)
+            || !is_canonical_ci_main_push(&current, sha, &repo_full_name)
         {
             return Err(AuthoritativeAttemptError::Rejected(
                 SigningVerificationError {
@@ -1357,7 +1509,7 @@ impl SigningSource<'_> {
         if attempt.id != current.id
             || attempt.run_number != current.run_number
             || attempt.run_attempt != current.run_attempt
-            || !is_canonical_ci_main_push(&attempt, sha)
+            || !is_canonical_ci_main_push(&attempt, sha, &repo_full_name)
         {
             return Err(AuthoritativeAttemptError::Rejected(
                 SigningVerificationError {
@@ -1500,7 +1652,11 @@ enum AuthoritativeAttemptError {
     Rejected(SigningVerificationError),
 }
 
-fn is_canonical_ci_main_push(run: &WorkflowRun, expected_sha: &str) -> bool {
+fn is_canonical_ci_main_push(
+    run: &WorkflowRun,
+    expected_sha: &str,
+    expected_repository: &str,
+) -> bool {
     if run.id <= 0 || run.run_number <= 0 || run.run_attempt == 0 {
         return false;
     }
@@ -1515,7 +1671,7 @@ fn is_canonical_ci_main_push(run: &WorkflowRun, expected_sha: &str) -> bool {
         || !run
             .repository
             .full_name
-            .eq_ignore_ascii_case(APPROVED_REPOSITORY)
+            .eq_ignore_ascii_case(expected_repository)
     {
         return false;
     }
@@ -1525,7 +1681,7 @@ fn is_canonical_ci_main_push(run: &WorkflowRun, expected_sha: &str) -> bool {
     head_repo.id == run.repository.id
         && head_repo
             .full_name
-            .eq_ignore_ascii_case(APPROVED_REPOSITORY)
+            .eq_ignore_ascii_case(expected_repository)
 }
 
 fn select_latest_run<'a>(
@@ -1645,6 +1801,21 @@ fn verify_product_in_run(
         && is_clean_unpinned_commander_bootstrap(run, sha, jobs, artifacts)
     {
         return ProductDiscovery::None;
+    }
+
+    if !run
+        .repository
+        .full_name
+        .eq_ignore_ascii_case(contract.repository)
+    {
+        return reject(
+            "macos_signing.ci_provenance_mismatch",
+            None,
+            format!(
+                "workflow run repository {:?} does not match approved repository {:?} for {}",
+                run.repository.full_name, contract.repository, contract.id
+            ),
+        );
     }
 
     if !required_check_passed {
@@ -1917,7 +2088,7 @@ fn verify_product_in_run(
 
     ProductDiscovery::Candidate(VerifiedCiSigningInput {
         product,
-        repository: APPROVED_REPOSITORY.to_owned(),
+        repository: contract.repository.to_owned(),
         repository_id: run.repository.id,
         source_commit: sha.to_owned(),
         workflow_path: SIGNING_WORKFLOW_PATH.to_owned(),
@@ -2884,7 +3055,11 @@ mod tests {
         ] {
             let mut bad_run = parsed_run.clone();
             mutate(&mut bad_run);
-            assert!(!is_canonical_ci_main_push(&bad_run, COMMIT_A));
+            assert!(!is_canonical_ci_main_push(
+                &bad_run,
+                COMMIT_A,
+                APPROVED_REPOSITORY
+            ));
         }
 
         // Negative: only latest run is allowed (failed newer run rejects older green run).
@@ -4069,6 +4244,7 @@ mod tests {
             orbit_app: None,
             remote_control: None,
             commander_ios: None,
+            annotator: None,
         };
         let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
         assert_eq!(steady.agent_station, ProductDiscovery::None);
@@ -4093,6 +4269,7 @@ mod tests {
             orbit_app: None,
             remote_control: None,
             commander_ios: None,
+            annotator: None,
         };
         let partial = source.inspect(&partial_wm, Utc::now()).await.unwrap();
         assert_eq!(partial.darwin_technician, ProductDiscovery::None);
@@ -4486,6 +4663,7 @@ mod tests {
             orbit_app: None,
             remote_control: None,
             commander_ios: None,
+            annotator: None,
         };
         let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
         assert_eq!(steady.agent_station, ProductDiscovery::None);
@@ -5421,6 +5599,7 @@ mod tests {
                 orbit_app: ProductDiscovery::None,
                 remote_control: ProductDiscovery::None,
                 commander_ios: ProductDiscovery::Candidate(cand.clone()),
+                annotator: ProductDiscovery::None,
             };
             assert!(matches!(
                 evaluate_commander_ios_revalidation(
@@ -5456,5 +5635,185 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn annotator_external_repo_verification_and_idle_handling() {
+        assert_eq!(SigningProduct::Annotator.repository(), ANNOTATOR_REPOSITORY);
+        assert_eq!(
+            SigningProduct::approved_repository("HARDIMPACTDEV/ANNOTATOR"),
+            Some(ANNOTATOR_REPOSITORY)
+        );
+        assert!(SigningProduct::is_external_signing_repository(
+            ANNOTATOR_REPOSITORY
+        ));
+        assert!(!SigningProduct::is_external_signing_repository(
+            APPROVED_REPOSITORY
+        ));
+        assert!(!SigningProduct::is_external_signing_repository(
+            "evil/annotator"
+        ));
+
+        // Unapproved repository is refused immediately before touching GitHub API.
+        let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
+        let err = settings
+            .inspect_signing_inputs_for_repo(
+                "http://127.0.0.1:1",
+                "evil/annotator",
+                &SigningSettledWatermarks::default(),
+            )
+            .await
+            .expect_err("unapproved external repo must be refused");
+        assert_eq!(err, GitHubError::Invalid("signing repository"));
+
+        // External repo with no ci.yml workflow (404) returns None cleanly without error.
+        let routes_404 = axum::Router::new()
+            .route(
+                "/repos/hardimpactdev/annotator/commits",
+                axum::routing::get(async || {
+                    axum::Json(serde_json::json!([
+                        { "sha": COMMIT_A, "parents": [] }
+                    ]))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/annotator/actions/workflows/ci.yml/runs",
+                axum::routing::get(async || axum::http::StatusCode::NOT_FOUND),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_404 = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes_404).await.unwrap() });
+        let ann_settings =
+            Settings::new(ANNOTATOR_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
+        let source_404 = SigningSource {
+            settings: &ann_settings,
+            api: &api_404,
+            contents_checks_token: "cc-token",
+            actions_token: "actions-token",
+        };
+        let idle = source_404
+            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .await
+            .expect("external repo without ci.yml must return None cleanly");
+        assert_eq!(idle.branch_head, COMMIT_A);
+        assert_eq!(idle.annotator, ProductDiscovery::None);
+        assert_eq!(idle.agent_station, ProductDiscovery::None);
+
+        // Positive verification for Annotator run from hardimpactdev/annotator + rejection when
+        // run claims hardimpactdev/orbit instead of hardimpactdev/annotator.
+        let now = DateTime::parse_from_rfc3339("2026-04-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let at = |secs: i64| now - chrono::TimeDelta::seconds(600 - secs);
+        let ann_contract = SigningProduct::Annotator.contract();
+        let ann_run = WorkflowRun {
+            id: 77_001,
+            run_number: 42,
+            run_attempt: 1,
+            path: SIGNING_WORKFLOW_PATH.to_owned(),
+            event: "push".to_owned(),
+            head_branch: Some(BRANCH.to_owned()),
+            head_sha: COMMIT_A.to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            created_at: at(0),
+            repository: RunRepository {
+                id: 999_111,
+                full_name: ANNOTATOR_REPOSITORY.to_owned(),
+            },
+            head_repository: Some(RunRepository {
+                id: 999_111,
+                full_name: ANNOTATOR_REPOSITORY.to_owned(),
+            }),
+        };
+        let mk_job =
+            |id: i64, name: &str, labels: &[&str], s: i64, e: i64, steps: &[&str]| WorkflowJob {
+                id,
+                run_id: ann_run.id,
+                run_attempt: ann_run.run_attempt,
+                head_sha: COMMIT_A.to_owned(),
+                name: name.to_owned(),
+                status: "completed".to_owned(),
+                conclusion: Some("success".to_owned()),
+                started_at: Some(at(s)),
+                completed_at: Some(at(e)),
+                labels: labels.iter().map(|s| (*s).to_owned()).collect(),
+                runner_group_name: Some("GitHub Actions".to_owned()),
+                steps: steps
+                    .iter()
+                    .map(|step| WorkflowStep {
+                        name: (*step).to_owned(),
+                        status: "completed".to_owned(),
+                        conclusion: Some("success".to_owned()),
+                    })
+                    .collect(),
+            };
+        let jobs = vec![
+            mk_job(1, CHECKS_VERDICT_JOB_NAME, &["ubuntu-24.04"], 0, 10, &[]),
+            mk_job(2, ann_contract.build_job, &["xcode-27"], 10, 25, &[]),
+            mk_job(3, ann_contract.attest_job, &["ubuntu-24.04"], 25, 35, &[]),
+            mk_job(
+                4,
+                ann_contract.verify_job,
+                &["ubuntu-24.04"],
+                35,
+                45,
+                ann_contract.verify_steps,
+            ),
+            mk_job(5, REQUIRED_CHECKS_JOB_NAME, &["ubuntu-24.04"], 45, 55, &[]),
+        ];
+        let artifacts = vec![WorkflowArtifact {
+            id: 55_001,
+            name: ann_contract.verified_artifact_name(ann_run.id, ann_run.run_attempt),
+            size_in_bytes: 123_456,
+            expired: false,
+            digest: Some(format!("sha256:{}", "a".repeat(64))),
+            created_at: at(40),
+            updated_at: at(41),
+            expires_at: Some(now + chrono::TimeDelta::days(7)),
+            workflow_run: Some(ArtifactWorkflowRun {
+                id: ann_run.id,
+                repository_id: ann_run.repository.id,
+                head_repository_id: ann_run.repository.id,
+                head_branch: Some(BRANCH.to_owned()),
+                head_sha: COMMIT_A.to_owned(),
+            }),
+        }];
+        let verified = verify_product_in_run(
+            SigningProduct::Annotator,
+            &ann_run,
+            COMMIT_A,
+            true,
+            &jobs,
+            &artifacts,
+            now,
+        );
+        let ProductDiscovery::Candidate(cand) = verified else {
+            panic!("expected verified Annotator candidate, got {verified:?}");
+        };
+        assert_eq!(cand.product, SigningProduct::Annotator);
+        assert_eq!(cand.repository, ANNOTATOR_REPOSITORY);
+        assert_eq!(
+            cand.artifact_name,
+            "apple-signing-verified-annotator-darwin-arm64-77001-1"
+        );
+
+        let mut wrong_repo_run = ann_run;
+        wrong_repo_run.repository.full_name = APPROVED_REPOSITORY.to_owned();
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::Annotator,
+                &wrong_repo_run,
+                COMMIT_A,
+                true,
+                &jobs,
+                &artifacts,
+                now,
+            ),
+            ProductDiscovery::Rejected(SigningVerificationError {
+                code: "macos_signing.ci_provenance_mismatch",
+                ..
+            })
+        ));
     }
 }

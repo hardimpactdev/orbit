@@ -54,7 +54,8 @@ use axum::http::StatusCode;
 use data_encoding::HEXLOWER;
 use orbit_proto::action;
 pub use orbit_proto::macos_signing::{
-    ALLOW_JIT_ENTITLEMENT, APP_RECEIPT_FIELDS, CEF_ASSET_NAME, CEF_FRAMEWORK_IDENTIFIER,
+    ALLOW_JIT_ENTITLEMENT, ANNOTATOR_HELPERS, ANNOTATOR_NATIVE_BUNDLE_PATH,
+    ANNOTATOR_SIGNING_REPOSITORY, APP_RECEIPT_FIELDS, CEF_ASSET_NAME, CEF_FRAMEWORK_IDENTIFIER,
     CEF_FRAMEWORK_NAME, CEF_FRAMEWORK_NATIVE_IDENTIFIERS, CEF_PACKAGE_ROOT_NAME, CEF_PLATFORM,
     CEF_PYTHON_EXECUTABLE, CEF_PYTHON_EXPECTED_VERSION, CEF_REDISTRIBUTION_NOTICES,
     CEF_RELEASE_TAG, CEF_SIGN_SCRIPT_REL_PATH, CEF_SIGNED_RELEASE_URL, CEF_UPSTREAM_ARCHIVE_FILE,
@@ -97,8 +98,11 @@ pub use retention::{LocalPrunePolicy, LocalPruneReport, RetainedArtifactPaths, p
 
 use retention::{BINDING_SCHEMA_VERSION, RetainedBinding, RetainedTarget};
 
-/// The sole repository approved for Hub-dispatched macOS release signing.
+/// The sole repository approved for Orbit's own Hub-dispatched macOS release signing.
 pub const APPROVED_REPOSITORY: &str = "hardimpactdev/orbit";
+
+/// Approved external repository for Annotator (`Annotator.app`) Hub-dispatched macOS release signing.
+pub const ANNOTATOR_REPOSITORY: &str = ANNOTATOR_SIGNING_REPOSITORY;
 
 /// The sole Apple Developer ID TeamIdentifier approved for Hub-dispatched release signing.
 pub const APPROVED_TEAM_ID: &str = TRUSTED_TEAM_ID;
@@ -238,6 +242,10 @@ pub enum ReleaseTarget {
     /// Orbit Agent Darwin Technician app bundle (`Orbit Agent.app`, `dev.hardimpact.orbit-agent`,
     /// 0 helpers, 0 entitlements) — operable `.app` release target.
     OrbitAgent,
+    /// Annotator macOS app (`Annotator.app`, `com.nckrtl.annotator`, 2 helpers:
+    /// `Contents/Resources/annotator-core` + `Contents/Helpers/AnnotatorNative.app`,
+    /// 0 entitlements, repository `hardimpactdev/annotator`) — operable `.app` release target.
+    Annotator,
 }
 
 /// Closed set of Hub-recognized standalone macOS arm64 executable targets under
@@ -399,6 +407,19 @@ const ORBIT_AGENT_POLICY: ApprovedPolicy = ApprovedPolicy {
     helper_layouts: &[&[]],
 };
 
+const ANNOTATOR_POLICY: ApprovedPolicy = ApprovedPolicy {
+    target: ReleaseTarget::Annotator,
+    id: "annotator",
+    repository: ANNOTATOR_REPOSITORY,
+    signing_node: APPROVED_SIGNING_NODE,
+    team_id: APPROVED_TEAM_ID,
+    certificate_class: APPROVED_CERTIFICATE_CLASS,
+    developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
+    developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
+    bundle: ApprovedBundle::Annotator,
+    helper_layouts: &[ANNOTATOR_HELPERS],
+};
+
 const DARWIN_TECHNICIAN_POLICY: ApprovedBinaryPolicy = ApprovedBinaryPolicy {
     target: BinaryTarget::DarwinTechnician,
     id: "darwin-technician",
@@ -433,6 +454,7 @@ impl ReleaseTarget {
             Self::Commander => &COMMANDER_POLICY,
             Self::OrbitApp => &ORBIT_APP_POLICY,
             Self::OrbitAgent => &ORBIT_AGENT_POLICY,
+            Self::Annotator => &ANNOTATOR_POLICY,
         }
     }
 
@@ -618,7 +640,9 @@ impl ApprovedPolicy {
                     | ApprovedHelper::ConnCefHostHelper
                     | ApprovedHelper::ConnCefHost
                     | ApprovedHelper::RemoteControlHelper
-                    | ApprovedHelper::FactoryPortal => &[],
+                    | ApprovedHelper::FactoryPortal
+                    | ApprovedHelper::AnnotatorCore
+                    | ApprovedHelper::AnnotatorNative => &[],
                 };
                 if helper.allowed_entitlements() != expected_entitlements {
                     return Err(format!(
@@ -1432,6 +1456,7 @@ impl ApprovedArtifact {
                 ReleaseTarget::Commander => RetainedTarget::Commander,
                 ReleaseTarget::OrbitApp => RetainedTarget::OrbitApp,
                 ReleaseTarget::OrbitAgent => RetainedTarget::DarwinTechnician,
+                ReleaseTarget::Annotator => RetainedTarget::Annotator,
             },
             Self::Binary(release) => match release.target() {
                 BinaryTarget::DarwinTechnician => RetainedTarget::DarwinTechnician,
