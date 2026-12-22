@@ -239,6 +239,7 @@ class RealTree(unittest.TestCase):
         annotations = sorted({(c["method"], c["id"]) for c in self.calls
                               if c["client"] == "conn-server orbit_link" and c["path"].startswith("/api/v1/annotations")})
         self.assertEqual(annotations, [("DELETE", "annotation-delete"), ("GET", "annotation-list"),
+                                       ("GET", "annotation-screenshot-download"),
                                        ("PATCH", "annotation-update"), ("POST", "annotation-claim"),
                                        ("POST", "annotation-complete"), ("POST", "annotation-create"),
                                        ("POST", "annotation-reassign"), ("POST", "annotation-release"),

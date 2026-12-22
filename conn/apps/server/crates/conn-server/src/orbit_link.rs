@@ -24,7 +24,10 @@ use serde_json::Value;
 
 use crate::{
     peers::PeerLinkError,
-    services::http_client::{self, HttpRequest, Method},
+    services::{
+        annotations::MAX_SCREENSHOT_BYTES,
+        http_client::{self, HttpRequest, HttpResponse, Method},
+    },
 };
 
 pub const DEFAULT_GATEWAY_URL: &str = "https://gateway.orbit";
@@ -34,7 +37,7 @@ pub const GATEWAY_VAR: &str = "ORBIT_GATEWAY_URL";
 /// now; a file already there is still read and never rewritten or deleted.
 pub const GATEWAY_FILE: &str = "orbit-gateway-url";
 const REQUEST_TIMEOUT_SECONDS: u64 = 60;
-/// The largest Gateway answer read.
+/// The largest Gateway text answer read.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Rows asked per page of a Gateway list, and the most pages read of one list.
 const LIST_PAGE_LIMIT: u32 = 200;
@@ -599,6 +602,8 @@ pub(crate) fn configured_gateway(state_dir: &Path) -> Option<String> {
 /// body-bearing call the annotation routes need ([`HubAnnotationClient`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubRequest {
+    accept: &'static str,
+    max_response_bytes: usize,
     pub method: &'static str,
     /// The absolute API path with its query.
     pub path: String,
@@ -609,7 +614,7 @@ pub struct HubRequest {
     pub idempotency_key: Option<String>,
 }
 
-/// A binary request body: a screenshot's bytes and its image type.
+/// A binary upload or download: a screenshot's bytes and its image type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubUpload {
     /// `image/png`, `image/jpeg` or `image/webp`.
@@ -617,10 +622,10 @@ pub struct HubUpload {
     pub bytes: Vec<u8>,
 }
 
-/// A body-bearing Hub transport: a [`HubRequest`] to `(status, body)`, or `Err` when the
+/// A Hub transport returning the raw HTTP response, or `Err` when the
 /// Gateway could not be reached.
 pub type HubTransport = Arc<
-    dyn Fn(HubRequest) -> conn_engine::BoxFuture<'static, Result<(u16, String), String>>
+    dyn Fn(HubRequest) -> conn_engine::BoxFuture<'static, Result<HttpResponse, String>>
         + Send
         + Sync,
 >;
@@ -714,13 +719,9 @@ fn hub_http_transport(base: String, bearer: Option<Secret>, send: HttpSend) -> H
         let http = hub_http_request(&base, bearer.as_ref(), request);
         let send = send.clone();
         Box::pin(async move {
-            let response = send(http?)
+            send(http?)
                 .await
-                .map_err(|e| format!("Orbit is not reachable from this machine: {e}"))?;
-            if response.truncated {
-                return Err("Orbit answered with too much data.".to_owned());
-            }
-            Ok((response.status, response.text()))
+                .map_err(|e| format!("Orbit is not reachable from this machine: {e}"))
         })
     })
 }
@@ -734,9 +735,9 @@ fn hub_http_request(
     let method = Method::from_bytes(request.method.as_bytes())
         .map_err(|e| format!("Invalid HTTP method: {e}"))?;
     let mut http = HttpRequest::new(method, url)
-        .header("accept", "application/json")
+        .header("accept", request.accept)
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECONDS))
-        .max_response_bytes(MAX_RESPONSE_BYTES)
+        .max_response_bytes(request.max_response_bytes)
         .no_proxy();
     if let Some(bearer) = bearer {
         http = http.secret_header("authorization", "Bearer ", bearer.clone());
@@ -768,8 +769,73 @@ pub(crate) enum HubCallError {
         code: String,
         details: Value,
     },
-    /// A 2xx answer without the `data` this call needs.
+    /// A 2xx answer without the expected data or image type.
     Invalid,
+}
+
+trait HubReply: Sized {
+    const ACCEPT: &'static str;
+    const LIMIT: usize;
+    fn decode(response: HttpResponse) -> Result<Self, HubCallError>;
+}
+
+impl HubReply for Value {
+    const ACCEPT: &'static str = "application/json";
+    const LIMIT: usize = MAX_RESPONSE_BYTES;
+
+    fn decode(response: HttpResponse) -> Result<Self, HubCallError> {
+        let status = response.status;
+        let mut parsed: Value = serde_json::from_str(&response.text()).unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            // `get`, never `IndexMut`: an answer that is an array or a string must not panic.
+            let error = parsed.get("error");
+            return Err(HubCallError::Refused {
+                status,
+                code: error
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("gateway.request_failed")
+                    .to_owned(),
+                details: error
+                    .and_then(|e| e.get("details"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            });
+        }
+        match parsed.get_mut("data") {
+            Some(data) => Ok(data.take()),
+            None => Err(HubCallError::Invalid),
+        }
+    }
+}
+
+impl HubReply for HubUpload {
+    const ACCEPT: &'static str = "image/png, image/jpeg, image/webp";
+    const LIMIT: usize = MAX_SCREENSHOT_BYTES;
+
+    fn decode(response: HttpResponse) -> Result<Self, HubCallError> {
+        if !(200..300).contains(&response.status) {
+            // A binary reply is opaque even on failure. Never copy it into error details.
+            return Err(HubCallError::Refused {
+                status: response.status,
+                code: "gateway.request_failed".into(),
+                details: Value::Null,
+            });
+        }
+        let media_type = response
+            .header("content-type")
+            .and_then(|value| value.split(';').next())
+            .ok_or(HubCallError::Invalid)?
+            .trim();
+        let content_type = ["image/png", "image/jpeg", "image/webp"]
+            .into_iter()
+            .find(|ty| ty.eq_ignore_ascii_case(media_type))
+            .ok_or(HubCallError::Invalid)?;
+        Ok(Self {
+            content_type,
+            bytes: response.body,
+        })
+    }
 }
 
 /// What a Hub annotation call sends besides its method and path.
@@ -815,7 +881,7 @@ impl HubOwner<'_> {
 
 /// The Hub's HTTP annotation routes (`/api/v1/annotations`), as Station calls them for the
 /// Orbit Project its Instance serves: intake, list, claim, complete, release, update (PATCH),
-/// reassign, screenshot upload (PUT) and delete. Each answer is the `data` of a 2xx envelope.
+/// reassign, screenshot upload and download, and delete.
 pub(crate) struct HubAnnotationClient {
     transport: HubTransport,
 }
@@ -850,44 +916,29 @@ impl HubAnnotationClient {
         Ok(Self::new(transport))
     }
 
-    /// One call: the `data` of a 2xx answer, or why it failed.
-    async fn call(
+    /// The expected reply determines the read limit before the request leaves.
+    async fn call<R: HubReply>(
         &self,
         method: &'static str,
         path: String,
         sent: Sent,
-    ) -> Result<Value, HubCallError> {
+    ) -> Result<R, HubCallError> {
         let request = HubRequest {
+            accept: R::ACCEPT,
+            max_response_bytes: R::LIMIT,
             method,
             path,
             body: sent.body.map(|body| body.to_string()),
             upload: sent.upload,
             idempotency_key: sent.idempotency_key,
         };
-        let (status, text) = (self.transport)(request)
+        let response = (self.transport)(request)
             .await
             .map_err(|_| HubCallError::Unreachable)?;
-        let mut parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        if !(200..300).contains(&status) {
-            // `get`, never `IndexMut`: an answer that is an array or a string must not panic.
-            let error = parsed.get("error");
-            return Err(HubCallError::Refused {
-                status,
-                code: error
-                    .and_then(|e| e.get("code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("gateway.request_failed")
-                    .to_owned(),
-                details: error
-                    .and_then(|e| e.get("details"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            });
+        if response.truncated || response.body.len() > R::LIMIT {
+            return Err(HubCallError::Unreachable);
         }
-        match parsed.get_mut("data") {
-            Some(data) => Ok(data.take()),
-            None => Err(HubCallError::Invalid),
-        }
+        R::decode(response)
     }
 
     /// `annotation:create`: the intake `body` under `idempotency_key`. A replay answers the
@@ -1029,13 +1080,41 @@ impl HubAnnotationClient {
         put.await
     }
 
+    /// Downloads the screenshot held by the annotation's owner thread.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by the upcoming Factory deliver route")
+    )]
+    pub(crate) async fn download_screenshot(
+        &self,
+        id: i64,
+        owner: HubOwner<'_>,
+    ) -> Result<HubUpload, HubCallError> {
+        let query = owner.query();
+        let sent = Sent::default();
+        // Keep the method and path together for the Gateway caller scan.
+        #[rustfmt::skip]
+        let get = self.call("GET", format!("/api/v1/annotations/{id}/screenshot?{query}"), sent);
+        get.await
+    }
+
     /// `annotation:delete`: `true` when this call removed it, `false` when it was gone.
     pub(crate) async fn delete(&self, id: i64, owner: HubOwner<'_>) -> Result<bool, HubCallError> {
         let query = owner.query();
         let sent = Sent::default();
         let removed = self.call("DELETE", format!("/api/v1/annotations/{id}?{query}"), sent);
-        let data = removed.await?;
+        let data: Value = removed.await?;
         data["removed"].as_bool().ok_or(HubCallError::Invalid)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn json_reply((status, body): (u16, Value)) -> HttpResponse {
+    HttpResponse {
+        status,
+        headers: Vec::new(),
+        body: body.to_string().into_bytes(),
+        truncated: false,
     }
 }
 
@@ -1054,7 +1133,7 @@ mod tests {
         let transport: HubTransport = Arc::new(move |request: HubRequest| {
             let reply = answer(&request);
             log.lock().unwrap().push(request);
-            Box::pin(async move { Ok((reply.0, reply.1.to_string())) })
+            Box::pin(async move { Ok(json_reply(reply)) })
         });
         (HubAnnotationClient::new(transport), seen)
     }
@@ -1293,7 +1372,7 @@ mod tests {
 
     /// A sender that records each prepared request and answers from `answer`, never the network.
     fn recording_send(
-        answer: impl Fn(&HttpRequest) -> Result<(u16, Value), http_client::HttpError>
+        answer: impl Fn(&HttpRequest) -> Result<HttpResponse, http_client::HttpError>
         + Send
         + Sync
         + 'static,
@@ -1303,20 +1382,13 @@ mod tests {
         let send: HttpSend = Arc::new(move |request: HttpRequest| {
             let reply = answer(&request);
             log.lock().unwrap().push(request);
-            Box::pin(async move {
-                reply.map(|(status, body)| http_client::HttpResponse {
-                    status,
-                    headers: Vec::new(),
-                    body: body.to_string().into_bytes(),
-                    truncated: false,
-                })
-            })
+            Box::pin(async move { reply })
         });
         (send, seen)
     }
 
-    fn ok_data(_: &HttpRequest) -> Result<(u16, Value), http_client::HttpError> {
-        Ok((200, json!({ "data": [] })))
+    fn ok_data(_: &HttpRequest) -> Result<HttpResponse, http_client::HttpError> {
+        Ok(json_reply((200, json!({ "data": [] }))))
     }
 
     /// Each header as `name: value`, the bearer's value included (only the test sees it).
@@ -1338,6 +1410,133 @@ mod tests {
         thread_id: "thread-1",
     };
 
+    // Model the HTTP reader's cap, including the flag set on the first excess byte.
+    fn screenshot_send(
+        status: u16,
+        content_type: Option<&'static str>,
+        bytes: Vec<u8>,
+    ) -> (HttpSend, SentLog) {
+        recording_send(move |request| {
+            let limit = request.max_response_bytes;
+            Ok(HttpResponse {
+                status,
+                headers: content_type
+                    .into_iter()
+                    .map(|ty| ("content-type".into(), ty.into()))
+                    .collect(),
+                body: bytes.iter().take(limit).copied().collect(),
+                truncated: bytes.len() > limit,
+            })
+        })
+    }
+
+    fn direct_client(send: HttpSend) -> HubAnnotationClient {
+        HubAnnotationClient::new(hub_http_transport(
+            DEFAULT_GATEWAY_URL.to_owned(),
+            None,
+            send,
+        ))
+    }
+
+    #[tokio::test]
+    async fn screenshot_download_returns_bytes_and_type() {
+        let owner = HubOwner {
+            environment_id: "env 1",
+            thread_id: "thread/1",
+        };
+        for ty in ["image/png", "image/jpeg", "image/webp"] {
+            let bytes = vec![0xff, 0, 0x80, 42];
+            let (send, seen) = screenshot_send(200, Some(ty), bytes.clone());
+            let image = direct_client(send)
+                .download_screenshot(3, owner)
+                .await
+                .unwrap();
+            assert_eq!(image.bytes, bytes);
+            assert_eq!(image.content_type, ty);
+            let seen = seen.lock().unwrap();
+            let request = &seen[0];
+            assert_eq!(request.method, Method::GET);
+            assert_eq!(
+                request.url,
+                "https://gateway.orbit/api/v1/annotations/3/screenshot?environment_id=env%201&thread_id=thread%2F1"
+            );
+            assert!(request.body.is_none());
+            assert_eq!(
+                header_lines(request),
+                ["accept: image/png, image/jpeg, image/webp"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshot_download_accepts_exactly_8_mib() {
+        let size = 8 * 1024 * 1024;
+        let (send, seen) = screenshot_send(200, Some("image/png"), vec![0xff; size]);
+        let image = direct_client(send)
+            .download_screenshot(1, OWNER)
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap()[0].max_response_bytes, size);
+        assert_eq!(image.bytes.len(), size);
+    }
+
+    #[tokio::test]
+    async fn screenshot_download_refuses_8_mib_plus_one() {
+        let (send, _) = screenshot_send(200, Some("image/png"), vec![0xff; 8 * 1024 * 1024 + 1]);
+        let result = direct_client(send).download_screenshot(1, OWNER).await;
+        assert!(matches!(result, Err(HubCallError::Unreachable)));
+    }
+
+    #[tokio::test]
+    async fn screenshot_download_refuses_other_content_types() {
+        for ty in [
+            None,
+            Some("text/plain"),
+            Some("image/gif"),
+            Some("image/pngx"),
+        ] {
+            let (send, _) = screenshot_send(200, ty, b"private".to_vec());
+            assert_eq!(
+                direct_client(send).download_screenshot(1, OWNER).await,
+                Err(HubCallError::Invalid)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn screenshot_download_omits_error_body() {
+        let body = br#"{"error":{"code":"private","details":"private"}}"#;
+        let (send, _) = screenshot_send(403, Some("application/json"), body.to_vec());
+        assert_eq!(
+            direct_client(send).download_screenshot(1, OWNER).await,
+            Err(HubCallError::Refused {
+                status: 403,
+                code: "gateway.request_failed".into(),
+                details: Value::Null,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshot_download_uses_the_services_door_when_set() {
+        let (send, seen) = screenshot_send(200, Some("image/webp"), vec![0xff]);
+        let transport = services_door_transport_with(DOOR, Some(DOOR_KEY), send).unwrap();
+        let image = HubAnnotationClient::new(transport)
+            .download_screenshot(1, OWNER)
+            .await
+            .unwrap();
+        assert_eq!(image.bytes, [0xff]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].url,
+            format!(
+                "{DOOR}/api/v1/annotations/1/screenshot?environment_id=env-1&thread_id=thread-1"
+            )
+        );
+        assert!(header_lines(&seen[0]).contains(&format!("authorization: Bearer {DOOR_KEY}")));
+    }
+
     /// Every annotation route once, so each one's request can be checked.
     async fn call_every_route(client: &HubAnnotationClient) -> Vec<Result<(), HubCallError>> {
         let upload = HubUpload {
@@ -1356,6 +1555,7 @@ mod tests {
             client.update(1, OWNER, 2, "new").await.map(drop),
             client.reassign(1, OWNER, 2, OWNER).await.map(drop),
             client.upload_screenshot(1, OWNER, upload).await.map(drop),
+            client.download_screenshot(1, OWNER).await.map(drop),
             client.delete(1, OWNER).await.map(drop),
         ]
     }
@@ -1368,7 +1568,7 @@ mod tests {
         let transport = services_door_transport_with(DOOR, Some(DOOR_KEY), send).unwrap();
         call_every_route(&HubAnnotationClient::new(transport)).await;
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 9, "one request per route");
+        assert_eq!(seen.len(), 10, "one request per route");
         let routes: Vec<_> = seen
             .iter()
             .map(|r| format!("{} {}", r.method, r.url))
@@ -1384,6 +1584,7 @@ mod tests {
                 "PATCH http://192.168.64.1:8319/api/v1/annotations/1",
                 "POST http://192.168.64.1:8319/api/v1/annotations/1/reassign",
                 "PUT http://192.168.64.1:8319/api/v1/annotations/1/screenshot?environment_id=env-1&thread_id=thread-1",
+                "GET http://192.168.64.1:8319/api/v1/annotations/1/screenshot?environment_id=env-1&thread_id=thread-1",
                 "DELETE http://192.168.64.1:8319/api/v1/annotations/1?environment_id=env-1&thread_id=thread-1",
             ]
         );
@@ -1488,7 +1689,7 @@ mod tests {
                 assert_eq!(result, Err(HubCallError::Unreachable));
             }
             let seen = seen.lock().unwrap();
-            assert_eq!(seen.len(), 9, "one try per call");
+            assert_eq!(seen.len(), 10, "one try per call");
             assert!(
                 seen.iter().all(|r| r
                     .url
@@ -1548,7 +1749,7 @@ mod tests {
                 request.timeout,
                 Duration::from_secs(REQUEST_TIMEOUT_SECONDS)
             );
-            assert_eq!(request.max_response_bytes, MAX_RESPONSE_BYTES);
+            assert_eq!(request.max_response_bytes, 4 * 1024 * 1024);
         }
         // The Gateway rule is unchanged: plain http only to this machine.
         assert!(hub_transport("http://192.168.64.1:8319").is_err());
@@ -1578,6 +1779,8 @@ mod tests {
         });
         let transport = services_door_transport_with(DOOR, Some(DOOR_KEY), send).unwrap();
         let request = HubRequest {
+            accept: Value::ACCEPT,
+            max_response_bytes: Value::LIMIT,
             method: "GET",
             path: "/api/v1/annotations".into(),
             body: None,
