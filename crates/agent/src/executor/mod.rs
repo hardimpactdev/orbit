@@ -23,6 +23,7 @@ mod ping;
 mod pki;
 pub mod processes;
 pub mod progress;
+pub(crate) mod providers;
 pub(crate) mod role;
 pub mod roles;
 mod route;

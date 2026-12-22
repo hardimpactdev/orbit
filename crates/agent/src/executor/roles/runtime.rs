@@ -47,14 +47,13 @@ use sha2::{Digest as _, Sha256};
 
 use super::{Owned, Settings, Step, fetch, pins};
 
-mod agent_cli;
 mod release;
-pub(super) mod stage;
+pub(super) use orbit_agent::stage;
 pub(crate) mod station;
 mod tools;
 
-pub use agent_cli::AgentCli;
-pub(super) use agent_cli::install as install_agent_cli;
+pub use orbit_agent::provider_cli::AgentCli;
+pub(super) use orbit_agent::provider_cli::install as install_agent_cli;
 pub use release::Language;
 pub(super) use release::install as install_release;
 pub(super) use station::install as install_station;
@@ -137,27 +136,28 @@ pub fn shared_bin(root: &str) -> String {
 /// Conn provider drivers whose managed CLI executables are currently exposed under `<root>/bin/`.
 pub(crate) fn installed_agent_drivers(s: &Settings) -> Vec<&'static str> {
     let bin = shared_bin(&root(s));
-    [
-        ("claude", "claudeAgent"),
-        ("codex", "codex"),
-        ("agy", "antigravity"),
-        ("grok", "grok"),
-    ]
-    .into_iter()
-    .filter(|(binary, _)| Path::new(&format!("{bin}/{binary}")).exists())
-    .map(|(_, driver)| driver)
-    .collect()
+    orbit_agent::provider_cli::Target::LinuxX64
+        .pins()
+        .into_iter()
+        .filter(|pin| Path::new(&bin).join(pin.cli.folder()).is_file())
+        .map(|pin| pin.cli.driver())
+        .collect()
 }
 
 /// Whether any changed step description from an `app-dev` converge installed or relinked an agent CLI.
 pub(crate) fn agent_cli_step_changed(s: &Settings, changed_steps: &[&str]) -> bool {
     let root = root(s);
     changed_steps.iter().any(|step| {
-        ["claude", "codex", "agy", "grok"].iter().any(|cli| {
-            step.starts_with(&format!("runtime {cli} "))
-                || step.starts_with(&format!("link {root}/bin/{cli} -> "))
-                || step.starts_with(&format!("link {root}/{cli}/current -> "))
-        })
+        *step == format!("file {root}/conn-login")
+            || orbit_agent::provider_cli::Target::LinuxX64
+                .pins()
+                .iter()
+                .any(|pin| {
+                    let cli = pin.cli.folder();
+                    step.starts_with(&format!("runtime {cli} "))
+                        || step.starts_with(&format!("link {root}/bin/{cli} -> "))
+                        || step.starts_with(&format!("link {root}/{cli}/current -> "))
+                })
     })
 }
 
@@ -210,7 +210,7 @@ fn node_minor() -> &'static str {
     orbit_proto::runtimes::minor_of(pins::NODE_VERSION).unwrap_or(pins::NODE_VERSION)
 }
 
-fn cache(s: &Settings) -> String {
+pub(crate) fn cache(s: &Settings) -> String {
     format!("{}/runtime-parts", s.cache())
 }
 
@@ -337,6 +337,33 @@ fn link(path: String, target: impl Into<String>) -> Step {
     }
 }
 
+/// Each CLI becomes usable before starting the next download.
+pub(crate) fn provider_steps(
+    root: &str,
+    cache: &str,
+    pins: [orbit_agent::provider_cli::Pin; 4],
+) -> Vec<Step> {
+    pins.into_iter()
+        .flat_map(|pin| {
+            let cli = pin.cli;
+            let name = cli.folder();
+            let archive = format!("{cache}/{}", pin.artifact.sha256);
+            [
+                fetch(&pin.artifact, archive.clone()),
+                Step::RuntimeAgentCli {
+                    cli,
+                    root: root.into(),
+                    version: pin.version.into(),
+                    archive,
+                    sha256: pin.artifact.sha256.into(),
+                },
+                link(format!("{root}/{name}/current"), pin.version),
+                link(format!("{root}/bin/{name}"), cli.bin_target()),
+            ]
+        })
+        .collect()
+}
+
 pub fn install(s: &Settings) -> Vec<Step> {
     install_for(s, Flavor::Production)
 }
@@ -358,10 +385,6 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
     let composer = cached(s, pins::COMPOSER.sha256);
     let node = cached(s, pins::NODE.sha256);
     let vp_cli = cached(s, pins::VP_CLI.sha256);
-    let claude = cached(s, pins::CLAUDE_CODE.sha256);
-    let codex = cached(s, pins::CODEX.sha256);
-    let agy = cached(s, pins::AGY.sha256);
-    let grok = cached(s, pins::GROK.sha256);
     let mut steps = vec![
         Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
         Step::Dir(Owned::root(root.clone(), 0o755)),
@@ -395,35 +418,13 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
             &PHPACTOR,
             format!("{root}/phpactor/{PHPACTOR_VERSION}/phpactor.phar"),
         ),
-        fetch(&pins::CLAUDE_CODE, claude.clone()),
-        Step::RuntimeAgentCli {
-            cli: AgentCli::Claude,
-            root: root.clone(),
-            version: pins::CLAUDE_CODE_VERSION.into(),
-            archive: claude,
-        },
-        fetch(&pins::CODEX, codex.clone()),
-        Step::RuntimeAgentCli {
-            cli: AgentCli::Codex,
-            root: root.clone(),
-            version: pins::CODEX_VERSION.into(),
-            archive: codex,
-        },
-        fetch(&pins::AGY, agy.clone()),
-        Step::RuntimeAgentCli {
-            cli: AgentCli::Agy,
-            root: root.clone(),
-            version: pins::AGY_VERSION.into(),
-            archive: agy,
-        },
-        fetch(&pins::GROK, grok.clone()),
-        Step::RuntimeAgentCli {
-            cli: AgentCli::Grok,
-            root: root.clone(),
-            version: pins::GROK_VERSION.into(),
-            archive: grok,
-        },
+        Step::Dir(Owned::root(shared_bin(&root), 0o755)),
     ];
+    steps.extend(provider_steps(
+        &root,
+        &cache_dir,
+        orbit_agent::provider_cli::Target::LinuxX64.pins(),
+    ));
     // Each served minor: its patch unpacked and checked, then its live link.
     let served = [
         (
@@ -464,15 +465,10 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         link(format!("{root}/composer/current"), pins::COMPOSER_VERSION),
         link(format!("{root}/phpactor/current"), PHPACTOR_VERSION),
         link(format!("{root}/vp/current"), pins::VITE_PLUS_VERSION),
-        link(format!("{root}/claude/current"), pins::CLAUDE_CODE_VERSION),
-        link(format!("{root}/codex/current"), pins::CODEX_VERSION),
-        link(format!("{root}/agy/current"), pins::AGY_VERSION),
-        link(format!("{root}/grok/current"), pins::GROK_VERSION),
         link(
             vite_plus_home(s),
             format!("vite-plus/{}", vite_plus_home_id()),
         ),
-        Step::Dir(Owned::root(shared_bin(&root), 0o755)),
     ]);
     let bin = |name: &str| format!("{root}/bin/{name}");
     steps.push(link(bin("composer"), "../composer/current/composer.phar"));
@@ -480,10 +476,6 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         steps.push(link(bin(name), format!("../node/current/bin/{name}")));
     }
     steps.push(link(bin("vp"), "../vite-plus-home/bin/vp"));
-    steps.push(link(bin("claude"), "../claude/current/claude"));
-    steps.push(link(bin("codex"), "../codex/current/bin/codex"));
-    steps.push(link(bin("agy"), "../agy/current/agy"));
-    steps.push(link(bin("grok"), "../grok/current/grok"));
     let default_bun = runtimes.bun.contains(pins::BUN_DEFAULT);
     for name in ["bun", "bunx"] {
         steps.push(if default_bun {
@@ -523,6 +515,11 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         link(format!("{root}/current"), layout.view.clone()),
     ]);
     if flavor == Flavor::Development {
+        steps.push(Step::File {
+            owned: Owned::root(format!("{root}/conn-login"), 0o755),
+            content: crate::executor::providers::LOGIN.into(),
+            check: None,
+        });
         let nats = ServerBinary::pinned();
         let archive = cached(s, &nats.sha256);
         steps.extend([
@@ -835,8 +832,8 @@ fn refs_from_instances_json(root: &Path, instances: &[Value]) -> RuntimeRefs {
 /// What Incus containers name. A node without Incus has none; one whose Incus folder exists without its socket (the
 /// daemon is down) cannot be read, so it fails closed.
 fn refs_from_incus_at(socket: &Path, incus_dir: &Path, root: &Path) -> Result<RuntimeRefs, String> {
-    if !socket.exists() {
-        if incus_dir.exists() {
+    if !socket.try_exists().map_err(|e| e.to_string())? {
+        if incus_dir.try_exists().map_err(|e| e.to_string())? {
             return Err(format!(
                 "{} exists but the incus socket {} does not",
                 incus_dir.display(),
@@ -858,6 +855,29 @@ fn refs_from_incus_at(socket: &Path, incus_dir: &Path, root: &Path) -> Result<Ru
     let instances = value
         .as_array()
         .ok_or_else(|| "unexpected non-array instances response from Incus".to_owned())?;
+    for instance in instances {
+        let mut inspected = false;
+        for key in ["devices", "expanded_devices", "config", "expanded_config"] {
+            if let Some(fields) = instance.get(key) {
+                let fields = fields.as_object().ok_or("invalid Incus instance fields")?;
+                for value in fields.values() {
+                    if key.ends_with("devices") {
+                        if !value["type"].is_string()
+                            || value.get("source").is_some_and(|s| !s.is_string())
+                        {
+                            return Err("invalid Incus device".into());
+                        }
+                    } else if !value.is_string() {
+                        return Err("invalid Incus configuration".into());
+                    }
+                }
+                inspected = true;
+            }
+        }
+        if !inspected {
+            return Err("missing Incus instance references".into());
+        }
+    }
     Ok(refs_from_instances_json(root, instances))
 }
 
@@ -924,9 +944,13 @@ struct Entries {
     releases: BTreeSet<String>,
     /// `current`'s sibling target, when `current` is a link.
     current: Option<String>,
+    previous: Option<String>,
 }
 
 fn read_entries(dir: &Path, tool: &str) -> Option<Entries> {
+    if !fs::symlink_metadata(dir).ok()?.is_dir() {
+        return None;
+    }
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
@@ -941,17 +965,17 @@ fn read_entries(dir: &Path, tool: &str) -> Option<Entries> {
             Ok(e) => e,
             Err(error) => {
                 tracing::warn!(dir = %dir.display(), %error, "failed reading runtime folder entry");
-                continue;
+                return None;
             }
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
+        let meta = fs::symlink_metadata(&path).ok()?;
         if meta.file_type().is_symlink() {
             if name == "current" {
-                out.current = sibling_target(&path);
+                out.current = Some(sibling_target(&path)?);
+            } else if name == "previous" {
+                out.previous = Some(sibling_target(&path)?);
             } else if orbit_proto::runtimes::is_minor(&name) {
                 out.minor_links.insert(name, sibling_target(&path));
             }
@@ -1012,6 +1036,7 @@ fn prune_tool(
     keep_releases.extend(refs.iter().cloned());
     keep_releases.extend(extra.iter().cloned());
     keep_releases.extend(entries.current.clone());
+    keep_releases.extend(entries.previous);
     for (minor, target) in &entries.minor_links {
         if keep_links.contains(minor) {
             keep_releases.extend(target.clone());
@@ -1024,8 +1049,11 @@ fn prune_tool(
         }
     }
     for release in &entries.releases {
-        if !keep_releases.contains(release) {
-            changed |= remove_tree(&dir.join(release));
+        if !keep_releases.contains(release) && remove_tree(&dir.join(release)) {
+            changed = true;
+            if matches!(tool, "claude" | "codex" | "agy" | "grok") {
+                remove_link(&dir.join(format!(".{release}.verified")));
+            }
         }
     }
     changed
@@ -1212,15 +1240,15 @@ fn prune_cache_dir(cache_dir: &Path, keep_files: &BTreeSet<String>) -> bool {
 
 /// Where the node's running processes and Incus containers are read from.
 #[derive(Debug, Clone)]
-pub(super) struct Inspect {
-    pub(super) proc_root: std::path::PathBuf,
-    pub(super) incus_socket: std::path::PathBuf,
-    pub(super) incus_dir: std::path::PathBuf,
+pub(crate) struct Inspect {
+    pub(crate) proc_root: std::path::PathBuf,
+    pub(crate) incus_socket: std::path::PathBuf,
+    pub(crate) incus_dir: std::path::PathBuf,
 }
 
 impl Inspect {
     /// The node itself: `/proc` and the default Incus socket.
-    pub(super) fn system() -> Self {
+    pub(crate) fn system() -> Self {
         Self {
             proc_root: "/proc".into(),
             incus_socket: orbit_incus::DEFAULT_SOCKET.into(),
@@ -1306,14 +1334,45 @@ pub(super) fn prune(root: &Path, cache_dir: &Path, keep: &Layout) -> Result<bool
     )
 }
 
-fn prune_with(
+// A standalone host owns only stamped releases, never another program's
+// cache or a pre-existing, unmarked installation.
+pub(crate) fn prune_providers(root: &Path, inspect: &Inspect) {
+    let Some(refs) = inspect_references(
+        root,
+        &inspect.proc_root,
+        &inspect.incus_socket,
+        &inspect.incus_dir,
+    ) else {
+        return;
+    };
+    for pin in orbit_agent::provider_cli::Target::LinuxX64.pins() {
+        let name = pin.cli.folder();
+        let dir = root.join(name);
+        let Some(entries) = read_entries(&dir, name) else {
+            continue;
+        };
+        let live = refs.tool(name);
+        for release in entries.releases {
+            let proof = dir.join(format!(".{release}.verified"));
+            if release != pin.version
+                && !live.contains(&release)
+                && entries.current.as_ref() != Some(&release)
+                && entries.previous.as_ref() != Some(&release)
+                && fs::symlink_metadata(&proof).is_ok_and(|m| m.is_file())
+                && remove_tree(&dir.join(&release))
+            {
+                remove_link(&proof);
+            }
+        }
+    }
+}
+
+fn inspect_references(
     root: &Path,
-    cache_dir: &Path,
-    keep: &Layout,
     proc_root: &Path,
     incus_socket: &Path,
     incus_dir: &Path,
-) -> Result<bool, String> {
+) -> Option<RuntimeRefs> {
     let paths = match super::proc_paths(proc_root, root) {
         Ok(paths) => paths,
         Err(error) => {
@@ -1322,7 +1381,7 @@ fn prune_with(
                 %error,
                 "skipping runtime prune: cannot read running processes"
             );
-            return Ok(false);
+            return None;
         }
     };
     let incus_refs = match refs_from_incus_at(incus_socket, incus_dir, root) {
@@ -1333,11 +1392,25 @@ fn prune_with(
                 %error,
                 "skipping runtime prune: cannot inspect incus instances"
             );
-            return Ok(false);
+            return None;
         }
     };
     let mut refs = refs_from_processes(root, &paths);
     refs.extend(incus_refs);
+    Some(refs)
+}
+
+fn prune_with(
+    root: &Path,
+    cache_dir: &Path,
+    keep: &Layout,
+    proc_root: &Path,
+    incus_socket: &Path,
+    incus_dir: &Path,
+) -> Result<bool, String> {
+    let Some(refs) = inspect_references(root, proc_root, incus_socket, incus_dir) else {
+        return Ok(false);
+    };
     let tree_changed = prune_runtime_tree(root, keep, &refs);
     let cache_changed = prune_cache_dir(cache_dir, &keep.cache_files);
     Ok(tree_changed || cache_changed)
@@ -1357,4 +1430,4 @@ pub(super) fn stub_runs() -> std::sync::MutexGuard<'static, ()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

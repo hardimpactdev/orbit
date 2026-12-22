@@ -61,10 +61,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err(format!("invalid Core YAML artifact identifier {identifier:?}").into());
         }
-        // Linux tests check that these assets stay out of the installation plan.
-        if identifier.ends_with("_DARWIN_ARM64") {
-            writeln!(constants, r#"#[cfg(any(test, target_os = "macos"))]"#)?;
-        }
         writeln!(
             constants,
             "pub const {identifier}: Artifact = Artifact {{ url: {:?}, sha256: {:?} }};",

@@ -1309,6 +1309,9 @@ pub fn health(liveness: Liveness, items: &[Item]) -> &'static str {
 /// The work a node still needs.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
+    /// Host Conn provider maintenance is independent of assigned roles.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_cli: bool,
     /// Roles to send, in [`ROLES`] order.
     pub roles: Vec<String>,
     /// `tool.converge` inputs of the Tools to send.
@@ -1359,7 +1362,8 @@ impl Plan {
 
     /// Whether this plan needs a `node.converge` order, independent of Tools.
     pub fn has_node_work(&self) -> bool {
-        !self.roles.is_empty()
+        self.provider_cli
+            || !self.roles.is_empty()
             || self.firewall
             || self.unattended_apt
             || self.fleet_root_ca.is_some()
@@ -1392,6 +1396,9 @@ pub fn plan(
             })
     });
     let mut out = Plan {
+        provider_cli: reported
+            .and_then(|s| s.station_observation.as_ref())
+            .is_some_and(|o| o.provider_cli_pending),
         unattended_apt: observed.is_some_and(|s| s.apt_auto_upgrades_disabled == Some(false)),
         fleet_root_ca,
         firewall,
@@ -1457,6 +1464,23 @@ mod tests {
             planned: "p".into(),
             applied: Some(if in_sync { "p" } else { "q" }.into()),
             drift: vec![],
+        }
+    }
+
+    #[test]
+    fn provider_cli_host_dispatches_only_pending_nodes_without_roles() {
+        let mut state = observed();
+        let wanted = Desired::default();
+        for pending in [false, true, false] {
+            state.station_observation = Some(orbit_proto::station::StationObservation {
+                provider_cli_pending: pending,
+                install: orbit_proto::station::StationInstall::Missing,
+                active: None,
+                instances: BTreeMap::new(),
+            });
+            let work = plan(&wanted, Some(&state), None, false);
+            assert_eq!(work.has_node_work(), pending);
+            assert!(work.roles.is_empty() && work.tools.is_empty());
         }
     }
 
@@ -2130,6 +2154,7 @@ mod tests {
         let release = "1".repeat(64);
         let older_release = "2".repeat(64);
         let with_instance = |install, active: &str, state, target: &str| StationObservation {
+            provider_cli_pending: false,
             install,
             active: Some(active.to_owned()),
             instances: BTreeMap::from([(
@@ -2204,6 +2229,7 @@ mod tests {
         };
         let host = |install, active: Option<&str>, instances: &[(I, Option<&str>)]| {
             Some(StationObservation {
+                provider_cli_pending: false,
                 install,
                 active: active.map(str::to_owned),
                 instances: instances

@@ -238,14 +238,21 @@ fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), Str
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RuntimeChange {
+    // A provider was published but the rest of app-dev was not applied.
+    ProvidersOnly,
+    AppDev { cli_changed: bool },
+}
+
 /// After publishing the runtime, sync model files and Station units without waking
 /// frozen or stopped nested guests. Restart idle outdated Stations and refresh
 /// providers on other running guests. Busy Stations wait for the background sweep.
 /// Return whether to prune after releasing the role lock, plus deferred maintenance.
-pub(crate) fn reconcile_conn_after_runtime(
+pub(super) fn reconcile_conn_after_runtime(
     ctx: &Context,
     s: &Settings,
-    runtime_cli_changed: bool,
+    change: RuntimeChange,
     station_changed: bool,
 ) -> Result<(bool, Vec<String>), String> {
     let available = super::roles::runtime::installed_agent_drivers(s);
@@ -256,17 +263,22 @@ pub(crate) fn reconcile_conn_after_runtime(
             Ok(names) => names,
             Err(error) => {
                 tracing::warn!(%project, %error, "post-runtime Conn reconciliation failed");
+                let dir = super::roles::deferred_maintenance(&s.address_problems())
+                    .join("conn")
+                    .join(&project);
+                let problem = format!("{project}: conn.discovery_pending");
+                orbit_atomic_file::publish_file_if_changed(
+                    &dir.join("discovery"),
+                    problem.as_bytes(),
+                    0o600,
+                )
+                .map_err(|e| e.to_string())?;
+                problems.push(problem);
                 continue;
             }
         };
-        let (restarted, busy) = reconcile_project_after_runtime(
-            ctx,
-            s,
-            &project,
-            &names,
-            &available,
-            runtime_cli_changed,
-        )?;
+        let (restarted, busy) =
+            reconcile_project_after_runtime(ctx, s, &project, &names, &available, change)?;
         prune |= restarted;
         problems.extend(busy);
     }
@@ -279,7 +291,7 @@ pub(super) fn reconcile_project_after_runtime(
     project: &str,
     names: &[String],
     available: &[&str],
-    runtime_cli_changed: bool,
+    change: RuntimeChange,
 ) -> Result<(bool, Vec<String>), String> {
     // Host and Conn work complete independently. Don't revisit a guest deferred
     // earlier in this run, even if its lifecycle order has since finished.
@@ -302,9 +314,21 @@ pub(super) fn reconcile_project_after_runtime(
         nested,
         |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
         |id, name, state| match state {
+            "Running" if change == RuntimeChange::ProvidersOnly => {
+                conn::refresh_providers_if_needed(s, project, name, id, available, true).map(|_| ())
+            }
+            "Stopped" if change == RuntimeChange::ProvidersOnly => Ok(()),
             "Running" => {
                 let unit_migrated = conn::migrate_running_exec_start(s, project, name)?;
-                let model_restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
+                // A model environment reload must not bypass the idle check
+                // for a unit still running with the old process environment.
+                let adopt_path = unit_migrated || conn::requires_path_adoption(s, project, name)?;
+                let model_restarted = if adopt_path {
+                    rebind::sync_model_env(ctx, project, name)?;
+                    false
+                } else {
+                    rebind::sync_running_model_env_changed(ctx, project, name)?
+                };
                 let station_outcome = conn::reconcile_running_station(
                     s,
                     project,
@@ -319,21 +343,19 @@ pub(super) fn reconcile_project_after_runtime(
                     station_outcome.as_ref().map_err(String::as_str),
                     conn::container_run(project, name),
                 );
-                let station_restarted = matches!(
-                    station_outcome?,
-                    conn::StationReconcileOutcome::Restarted { .. }
-                );
+                let outcome = station_outcome?;
+                let station_restarted =
+                    matches!(outcome, conn::StationReconcileOutcome::Restarted { .. });
                 any_station_restarted |= station_restarted;
-                let restarted = model_restarted || station_restarted;
-                if !restarted && !available.is_empty() {
-                    conn::refresh_providers_if_needed(
-                        s,
-                        project,
-                        name,
-                        id,
-                        available,
-                        runtime_cli_changed || pending.contains_key(name),
-                    )?;
+                let force = change == RuntimeChange::AppDev { cli_changed: true }
+                    || unit_migrated
+                    || (adopt_path && station_restarted)
+                    || pending.contains_key("discovery")
+                    || pending.contains_key(name);
+                if !matches!(outcome, conn::StationReconcileOutcome::NotRunning)
+                    && (force || !(model_restarted || station_restarted))
+                {
+                    conn::refresh_providers_if_needed(s, project, name, id, available, force)?;
                 }
                 Ok(())
             }
@@ -349,6 +371,12 @@ pub(super) fn reconcile_project_after_runtime(
     );
     for name in maintenance.busy.keys() {
         ctx.deferred_stations.insert(project, name);
+    }
+    for name in &maintenance.skipped {
+        maintenance.busy.insert(
+            name.clone(),
+            format!("{project}/{name}: conn.provider_refresh_pending"),
+        );
     }
     maintenance.record(&conn_root, project)?;
     Ok((
@@ -2253,7 +2281,8 @@ mod tests {
     }
 
     #[test]
-    fn deferred_maintenance_in_conn_clears_on_ineligibility_but_not_reconcile_failure() {
+    fn provider_cli_host_deferred_maintenance_in_conn_clears_on_ineligibility_but_not_reconcile_failure()
+     {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("conn");
         let name = container_name(901_505);

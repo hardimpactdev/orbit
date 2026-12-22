@@ -20,7 +20,7 @@ pub mod mailpit;
 pub mod nats;
 #[cfg(test)]
 pub use orbit_agent::broker_handoff::transfer as nats_transfer;
-pub mod pins;
+pub use orbit_agent::pins;
 mod prerequisites;
 pub(crate) mod runner;
 pub mod runtime;
@@ -634,6 +634,7 @@ pub enum Step {
     /// before it is published ([`runtime::install_agent_cli`]).
     RuntimeAgentCli {
         cli: runtime::AgentCli,
+        sha256: String,
         root: String,
         version: String,
         archive: String,

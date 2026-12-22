@@ -2421,6 +2421,7 @@ mod tests {
         instances: &[(u64, InstanceStationState, &str)],
     ) -> StationObservation {
         StationObservation {
+            provider_cli_pending: false,
             install,
             active: Some(active.to_owned()),
             instances: instances
@@ -2560,6 +2561,7 @@ mod tests {
             "dev-missing",
             None,
             Some(StationObservation {
+                provider_cli_pending: false,
                 install: StationInstall::Missing,
                 active: None,
                 instances: BTreeMap::new(),

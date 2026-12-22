@@ -16,6 +16,7 @@ base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
 libc.workspace = true
+rustix = { version = "1", features = ["event", "fs", "net", "process"] }
 nkeys.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -55,7 +56,6 @@ orbit-incus = { path = "../incus" }
 orbit-power = { path = "../power" }
 hmac.workspace = true
 tokio = { workspace = true, features = ["process", "fs"] }
-rustix = { version = "1", features = ["event", "fs", "net", "process"] }
 # The broker handoff's archive encryption (ChaCha20-Poly1305); the same ring rustls uses.
 ring = "0.17"
 regex.workspace = true

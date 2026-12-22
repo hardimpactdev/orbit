@@ -47,6 +47,8 @@ struct DevInstance {
 struct Params {
     roles: Vec<String>,
     #[serde(default)]
+    provider_cli: bool,
+    #[serde(default)]
     full: bool,
     #[serde(default)]
     settings: Option<orbit_proto::RoleSettings>,
@@ -110,6 +112,8 @@ pub(super) fn converge_with(
     )
 }
 
+use super::instance::RuntimeChange;
+
 type PostRuntime = Result<(bool, Vec<String>), String>;
 
 fn converge_with_post_app_dev(
@@ -118,9 +122,10 @@ fn converge_with_post_app_dev(
     configure_apt: impl FnOnce() -> Result<(), String>,
     install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
     configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
-    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, bool, bool) -> PostRuntime,
+    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, RuntimeChange, bool) -> PostRuntime,
 ) -> Result<Value, String> {
     converge_with_hooks(
+        &super::providers::Host::live(&ctx.roles),
         ctx,
         params,
         configure_apt,
@@ -133,7 +138,8 @@ fn converge_with_post_app_dev(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn converge_with_hooks(
+pub(super) fn converge_with_hooks(
+    host: &super::providers::Host<'_>,
     ctx: &Context,
     params: &Value,
     configure_apt: impl FnOnce() -> Result<(), String>,
@@ -150,7 +156,7 @@ fn converge_with_hooks(
         &str,
         &crate::observer::state::SessionKey,
     ) -> orbit_proto::state::NodeState,
-    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, bool, bool) -> PostRuntime,
+    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, RuntimeChange, bool) -> PostRuntime,
 ) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
@@ -208,6 +214,7 @@ fn converge_with_hooks(
     let before = observe_state(&plan_settings, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
     let mut app_dev_ready = false;
+    let mut app_attempted = false;
     let mut app_dev_problems = BTreeSet::new();
     let mut runtime_cli_changed = false;
     let mut station_changed = false;
@@ -236,6 +243,7 @@ fn converge_with_hooks(
         }
         let started = Instant::now();
         let steps = roles::install(name, &plan_settings);
+        app_attempted |= matches!(name.as_str(), "app-dev" | "app-prod");
         // `dns` is the orbit-dns install, which starts the service only once a zone is saved and verifies it; the step
         // runner never starts it.
         let applied = if name == "dns" {
@@ -255,6 +263,9 @@ fn converge_with_hooks(
                     .filter(|st| st["changed"] == true)
                     .map(|st| &st["step"])
                     .collect();
+                let changed_names: Vec<&str> = changed.iter().filter_map(|v| v.as_str()).collect();
+                runtime_cli_changed |=
+                    roles::runtime::agent_cli_step_changed(&plan_settings, &changed_names);
                 if name == "app-dev" {
                     if let Some(pin) = &p.station
                         && let Err(error) = s.save_station(&pin.identity)
@@ -267,10 +278,6 @@ fn converge_with_hooks(
                         break;
                     }
                     app_dev_ready = true;
-                    let changed_names: Vec<&str> =
-                        changed.iter().filter_map(|v| v.as_str()).collect();
-                    runtime_cli_changed |=
-                        roles::runtime::agent_cli_step_changed(&plan_settings, &changed_names);
                     station_changed |=
                         roles::runtime::station_step_changed(&plan_settings, &changed_names);
                 }
@@ -303,17 +310,34 @@ fn converge_with_hooks(
     // saved B, `after.station` sees B; if `app-dev` failed, `after.station` keeps A (never the
     // failed pin).
     let after = s.reload_station();
-    configure_firewall(&after, p.transport_ports)?;
+    runtime_cli_changed |= run.provider_changed;
+    let problem = host
+        .reconcile(&mut run, p.provider_cli, runtime_cli_changed, app_attempted)
+        .err();
+    runtime_cli_changed |= run.provider_changed;
     let mut prune = false;
-    if app_dev_ready {
-        let (needed, busy) =
-            reconcile_after_app_dev(ctx, &after, runtime_cli_changed, station_changed)?;
+    if app_dev_ready
+        || (runtime_cli_changed
+            && (before.roles.contains_key("app-dev") || p.roles.iter().any(|r| r == "app-dev")))
+    {
+        let change = if app_dev_ready {
+            RuntimeChange::AppDev {
+                cli_changed: runtime_cli_changed,
+            }
+        } else {
+            RuntimeChange::ProvidersOnly
+        };
+        let (needed, busy) = reconcile_after_app_dev(ctx, &after, change, station_changed)?;
         prune = needed;
         app_dev_problems.extend(busy);
         if !app_dev_problems.is_empty() {
-            outcomes["app-dev"]["problems"] = json!(app_dev_problems);
+            outcomes
+                .entry("app-dev")
+                .or_insert_with(|| json!({"status":"unchanged"}))["problems"] =
+                json!(app_dev_problems);
         }
     }
+    configure_firewall(&after, p.transport_ports)?;
     let state = crate::observer::state::with_instance_stations(
         observe_state(&after, &ctx.node, &ctx.session_key),
         &ctx.deferred_stations,
@@ -322,7 +346,11 @@ fn converge_with_hooks(
     if prune {
         roles::runtime::prune_after_reconcile(&after);
     }
-    Ok(json!({"roles": outcomes, "state": state}))
+    let mut result = json!({"roles":outcomes,"state":state});
+    if let Some(error) = problem {
+        result["provider_cli_problem"] = json!(error);
+    }
+    Ok(result)
 }
 
 fn failed_role(error: &ActionError, started: Instant) -> Value {
@@ -589,6 +617,7 @@ mod tests {
         };
         let converge = |ctx: &Context, listed: &[String]| {
             converge_with_hooks(
+                &super::super::providers::Host::live(&ctx.roles),
                 ctx,
                 &params,
                 || Ok(()),
@@ -600,7 +629,14 @@ mod tests {
                 },
                 read,
                 |ctx, s, _, _| {
-                    instance::reconcile_project_after_runtime(ctx, s, project, listed, &[], false)
+                    instance::reconcile_project_after_runtime(
+                        ctx,
+                        s,
+                        project,
+                        listed,
+                        &[],
+                        RuntimeChange::AppDev { cli_changed: false },
+                    )
                 },
             )
             .unwrap()
@@ -777,6 +813,7 @@ mod tests {
         let planned_station = std::cell::RefCell::new(None);
         let reconciled_station = std::cell::RefCell::new(None);
         converge_with_hooks(
+            &super::super::providers::Host::live(&ctx.roles),
             &ctx,
             &json!({
                 "roles": ["app-dev"],
@@ -812,6 +849,7 @@ mod tests {
         let observed_after = std::cell::RefCell::new(None);
         let reconciled_after = std::cell::RefCell::new(None);
         converge_with_hooks(
+            &super::super::providers::Host::live(&ctx.roles),
             &ctx,
             &json!({
                 "roles": ["app-dev"],
@@ -866,6 +904,7 @@ mod tests {
         let apply_called = std::cell::Cell::new(false);
         let reconciled_healed = std::cell::RefCell::new(None);
         let out = converge_with_hooks(
+            &super::super::providers::Host::live(&ctx.roles),
             &ctx,
             &json!({
                 "roles": ["app-dev"],
@@ -928,6 +967,7 @@ mod tests {
         let planned = std::cell::RefCell::new(None);
         let reconciled = std::cell::RefCell::new(None);
         let out = converge_with_hooks(
+            &super::super::providers::Host::live(&ctx.roles),
             &ctx,
             &json!({"roles": ["app-dev"], "runtimes": {"php": ["8.5"], "bun": [bun]}}),
             || Ok(()),

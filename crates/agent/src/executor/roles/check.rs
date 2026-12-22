@@ -659,6 +659,13 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
             orbit_agent_tools::agent_install::runtime::sha256_file(Path::new(dest))
                 .is_ok_and(|found| found == *sha256)
         }
+        Step::RuntimeAgentCli {
+            root,
+            cli,
+            version,
+            sha256,
+            ..
+        } => orbit_agent::provider_cli::installed(Path::new(root), *cli, version, sha256),
         Step::RuntimeStation { root, id, .. } => {
             super::runtime::station_installed(Path::new(root), id)
         }
@@ -675,7 +682,6 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         | Step::Fetch { .. }
         | Step::FetchStation { .. }
         | Step::RuntimeRelease { .. }
-        | Step::RuntimeAgentCli { .. }
         | Step::RuntimeTool(_)
         | Step::CaddyBinary { .. }
         | Step::RuntimePrune { .. }
