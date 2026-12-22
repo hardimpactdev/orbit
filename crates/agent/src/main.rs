@@ -32,6 +32,8 @@ mod journal;
 mod lan_peers;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(unix)]
+mod proxy_checks;
 // The macOS VMPal lifecycle is plain logic over a host trait: Linux builds it for its tests only.
 #[cfg(target_os = "linux")]
 mod observer;
@@ -947,6 +949,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
                 .init();
             Ok(orbit_agent_tools::agent_install::swap::main(&plan))
         }
+        cli::MacosAction::Proxy(state) => macos::proxy_job::main(state),
         cli::MacosAction::Common(cli::CommonAction::Serve) => macos::main(),
     }
 }
