@@ -7,7 +7,9 @@ it with every merged step.
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
 Conn Server accepts model catalogs from the authenticated Orbit Agent, restores the cached
-revision at startup and updates subscribed clients. Family choices resolve on the executing
+revision at startup and updates subscribed clients. Upgrades refresh the adapter manifest
+from the running build while retaining the Hub policy and its fetch time. Before the first
+delivery, enabled Grok uses the local CLI default. Family choices resolve on the executing
 node before launch. The `model_family_` tests use the public Hub fixture and synthetic CLI
 responses. The orchestrator still needs to verify the deployed relay and client refresh
 on machines with different CLI versions.

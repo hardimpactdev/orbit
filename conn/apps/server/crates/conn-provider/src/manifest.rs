@@ -213,12 +213,41 @@ impl LiveManifest {
     }
 }
 
+/// Grok has no bundled model list. Use the CLI's preferred native model
+/// for the offline family, keeping the other rows available for search.
+fn offline_grok_default(models: &[Value]) -> Option<OrbitCatalogModel> {
+    // The local provider owns its default, including unversioned CLI
+    // releases. Parse a version only for display, never to rank CLI rows.
+    let row = models
+        .iter()
+        .filter(|row| row["isCustom"] != true && row["isLegacy"] != true)
+        .filter(|row| {
+            row["slug"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty() && family_provider(id).is_none())
+        })
+        .min_by_key(|row| row["isDefault"] != true)?;
+    let id = row["slug"].as_str()?;
+    let version = id.strip_prefix("grok-").filter(|v| {
+        v.split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    });
+    Some(OrbitCatalogModel {
+        provider: "grok".into(),
+        id: id.into(),
+        family: Some("grok".into()),
+        version: version.map(str::to_owned),
+        display_name: row["name"].as_str().map(str::to_owned),
+        legacy: false,
+    })
+}
+
 fn classify(entry: &mut Value, catalog: &OrbitModelCatalog) {
     let driver = entry["driver"].as_str().unwrap_or_default();
     let provider = provider_name(driver);
     let ready =
         entry["enabled"] != false && entry["installed"] != false && entry["status"] == "ready";
-    let members: HashMap<_, _> = catalog
+    let mut members: HashMap<_, _> = catalog
         .models
         .iter()
         .filter(|m| m.provider == provider && m.family.is_some())
@@ -230,6 +259,7 @@ fn classify(entry: &mut Value, catalog: &OrbitModelCatalog) {
         .filter(|f| f.provider == provider)
         .map(|f| (f.family.as_str(), f))
         .collect();
+    let use_grok_cli = ready && catalog.revision == 0 && provider == "grok" && members.is_empty();
     let Some(models) = entry["models"].as_array_mut() else {
         return;
     };
@@ -240,6 +270,17 @@ fn classify(entry: &mut Value, catalog: &OrbitModelCatalog) {
             .is_some_and(|id| seen.insert(id.to_owned()))
     });
     let mut chosen = HashMap::new();
+    // Revision zero is local only. A live policy always wins, including
+    // an omitted family or a pin the CLI cannot satisfy.
+    let grok = if use_grok_cli {
+        offline_grok_default(models)
+    } else {
+        None
+    };
+    if let (Some(model), Some(family)) = (&grok, families.get("grok")) {
+        members.insert(model.id.as_str(), model);
+        chosen.insert(&family.family, model);
+    }
     for row in models.iter().filter(|m| ready && m["isCustom"] != true) {
         let Some(member) = row["slug"].as_str().and_then(|id| members.get(id)).copied() else {
             continue;

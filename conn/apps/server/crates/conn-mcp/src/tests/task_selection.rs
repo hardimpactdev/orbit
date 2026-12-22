@@ -660,3 +660,63 @@ async fn model_family_active_detail_distinguishes_queued_selection_and_provider_
         detail["model"]
     );
 }
+
+#[tokio::test]
+async fn model_family_offline_grok_default_launch_search_and_delegate() {
+    let live = conn_provider::LiveManifest::default();
+    live.replace(
+        json!({"providers":{}}),
+        Some(conn_provider::manifest::offline_families().clone()),
+    );
+    let f = fixture_listing(
+        "family-offline-grok",
+        None,
+        vec![
+            Arc::new(FakeProvider::new("claudeAgent")),
+            Arc::new(FakeProvider::new("grok").with_driver("grok")),
+        ],
+        Arc::new(move || {
+            vec![live.classify(listing(
+                "grok",
+                "grok",
+                "authenticated",
+                json!([
+                    {"slug":"grok-4.6","name":"Grok 4.6","isCustom":false},
+                    {"slug":"grok-4.7","name":"Grok 4.7","isCustom":false,"isDefault":true}
+                ]),
+            ))]
+        }),
+        None,
+        None,
+    );
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let caps = agent.ok("orchestrator_capabilities", json!({})).await;
+    let models = caps["providers"][0]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"], "grok-4.7");
+    let search = agent
+        .ok("orchestrator_capabilities", json!({"search":"grok-4.6"}))
+        .await;
+    assert_eq!(search["providers"][0]["models"][0]["id"], "grok-4.6");
+    let launched = operator
+        .ok(
+            "conn_thread_launch",
+            json!({"projectId":project_id(),"title":"Grok default"}),
+        )
+        .await;
+    assert_eq!(
+        launched["modelSelection"],
+        json!({"instanceId":"grok","model":"grok-4.7"})
+    );
+    let child = agent
+        .ok(
+            "delegate_task",
+            json!({"task":"hello","mode":"wait","target":{"driverKind":"grok"}}),
+        )
+        .await;
+    assert_eq!(child["model"], "grok-4.7");
+    operator
+        .ok("conn_thread_interrupt", json!({"threadId":parent}))
+        .await;
+    f.service.config.engine.shutdown().await;
+}

@@ -1,7 +1,6 @@
 //! The adapter manifest and the Hub's public policy share one atomic cache.
 //! Keep them separate: a Hub offer must never seed a provider's CLI discovery.
 use std::{
-    collections::HashSet,
     io::{self, Read},
     path::Path,
 };
@@ -32,51 +31,31 @@ pub fn live() -> LiveManifest {
 #[serde(rename_all = "camelCase")]
 struct Cache {
     fetched_at_ms: u64,
+    #[serde(default)]
     manifest: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
     revision: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     catalog: Option<OrbitModelCatalog>,
 }
 
-fn valid_section(section: &Value) -> bool {
-    let Some(models) = section["models"].as_array() else {
-        return false;
-    };
-    let mut slugs = HashSet::new();
-    for model in models {
-        let Some(slug) = model["slug"].as_str() else {
-            return false;
-        };
-        if slug.trim().is_empty()
-            || !slugs.insert(slug)
-            || !model["name"].is_string()
-            || !model["profile"].is_null()
-                && !model["profile"]
-                    .as_str()
-                    .is_some_and(|key| section["profiles"][key].is_object())
-        {
-            return false;
+impl Cache {
+    // Only the policy comes from outside this release. An older build's
+    // adapter schema must not invalidate an otherwise usable Hub revision.
+    fn valid_policy(&self) -> bool {
+        match (&self.catalog, self.revision) {
+            (Some(c), Some(r)) => c.revision == r && valid_catalog(c),
+            (None, None) => true,
+            _ => false,
         }
     }
-    section
-        .pointer("/defaults/chat")
-        .and_then(Value::as_str)
-        .is_none_or(|id| slugs.contains(id))
-}
 
-impl Cache {
-    fn valid(&self) -> bool {
-        self.manifest["version"] == 1
-            && self.manifest["providers"]
-                .as_object()
-                .is_some_and(|sections| {
-                    !sections.is_empty() && sections.values().all(valid_section)
-                })
-            && conn_provider_claude::catalog::manifest_adapters_are_valid(&self.manifest)
-            && match (&self.catalog, self.revision) {
-                (Some(c), Some(r)) => c.revision == r && valid_catalog(c),
-                (None, None) => true,
-                _ => false,
-            }
+    fn write(&self, path: &Path) -> Result<(), ApplyError> {
+        let bytes = serde_json::to_vec(self).map_err(|_| ApplyError::Storage)?;
+        if bytes.len() > MAX_CACHE_BYTES {
+            return Err(ApplyError::Storage);
+        }
+        conn_support::fs::write_atomic(path, &bytes, 0o644).map_err(|_| ApplyError::Storage)
     }
 }
 
@@ -96,14 +75,26 @@ pub async fn restore(state_dir: &Path, live: LiveManifest) -> bool {
                 {
                     return false;
                 }
-                if let Ok(cache) = serde_json::from_slice::<Cache>(&raw)
-                    && cache.valid()
+                if let Ok(mut cache) = serde_json::from_slice::<Cache>(&raw)
+                    && cache.valid_policy()
                 {
-                    live.replace(
-                        cache.manifest,
-                        Some(cache.catalog.unwrap_or_else(|| offline_families().clone())),
-                    );
-                    return true;
+                    // live() starts with this build's adapters. Keep the disk
+                    // copy in sync for Orbit without resetting the Hub clock.
+                    let Some(build) = live.snapshot() else {
+                        return false;
+                    };
+                    let synced = if cache.manifest == build.manifest {
+                        true
+                    } else {
+                        cache.manifest = build.manifest.clone();
+                        cache.write(&path).is_ok()
+                    };
+                    // A failed migration leaves the old file intact. The policy
+                    // was already durable and is still usable in memory.
+                    if let Some(catalog) = cache.catalog {
+                        live.replace(build.manifest.clone(), Some(catalog));
+                    }
+                    return synced;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -166,11 +157,7 @@ pub fn apply(
         revision: Some(revision),
         catalog: Some(catalog),
     };
-    let bytes = serde_json::to_vec(&cache).map_err(|_| ApplyError::Storage)?;
-    if bytes.len() > MAX_CACHE_BYTES {
-        return Err(ApplyError::Storage);
-    }
-    conn_support::fs::write_atomic(&path, &bytes, 0o644).map_err(|_| ApplyError::Storage)?;
+    cache.write(&path)?;
     deps.model_manifest.replace(cache.manifest, cache.catalog);
     deps.provider_status.bump();
     Ok(OrbitModelCatalogAck {
@@ -210,6 +197,43 @@ fn compact_json(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn valid_section(section: &Value) -> bool {
+        let Some(models) = section["models"].as_array() else {
+            return false;
+        };
+        let mut slugs = std::collections::HashSet::new();
+        for model in models {
+            let Some(slug) = model["slug"].as_str() else {
+                return false;
+            };
+            if slug.trim().is_empty()
+                || !slugs.insert(slug)
+                || !model["name"].is_string()
+                || !model["profile"].is_null()
+                    && !model["profile"]
+                        .as_str()
+                        .is_some_and(|key| section["profiles"][key].is_object())
+            {
+                return false;
+            }
+        }
+        section
+            .pointer("/defaults/chat")
+            .and_then(Value::as_str)
+            .is_none_or(|id| slugs.contains(id))
+    }
+
+    #[test]
+    fn bundled_sections_have_valid_profiles_defaults_and_adapters() {
+        let bundled: Value = serde_json::from_str(BUNDLED).unwrap();
+        let sections = bundled["providers"].as_object().unwrap();
+        assert!(!sections.is_empty());
+        assert!(sections.values().all(valid_section));
+        assert!(conn_provider_claude::catalog::manifest_adapters_are_valid(
+            &bundled
+        ));
+    }
+
     #[test]
     fn compact_json_keeps_order_and_strings() {
         assert_eq!(
@@ -241,19 +265,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_family_old_cache_survives_and_corruption_uses_bundled_defaults() {
+    async fn model_family_upgrade_refreshes_adapters_and_retains_hub_policy() {
         let dir = std::env::temp_dir().join(conn_support::uuid_v4());
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(FILE_NAME);
-        let mut manifest: Value = serde_json::from_str(BUNDLED).unwrap();
-        manifest["providers"]["claudeAgent"]["models"][0]["name"] = Value::from("Cached name");
-        let bytes = serde_json::to_vec(&serde_json::json!({"manifest":manifest,"fetchedAtMs":123}))
-            .unwrap();
-        std::fs::write(&path, &bytes).unwrap();
-        let loaded = live();
-        assert!(restore(&dir, loaded.clone()).await);
-        assert_eq!(loaded.snapshot().unwrap().manifest, manifest);
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let bundled: Value = serde_json::from_str(BUNDLED).unwrap();
+        let mut old = bundled.clone();
+        old["providers"]["claudeAgent"]["models"][0]["name"] = Value::from("Old name");
+        old["providers"]["codex"]["defaults"]["chat"] = Value::from("gpt-6-astra");
+        old["compatibility"][0]["recommendedRange"] = Value::from(">=0.1.0");
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../../contracts/ai-router-models.json"
+        ))
+        .unwrap();
+        let policy = &fixture["pin"]["answer"]["catalog"];
+        for has_policy in [false, true] {
+            let mut cached = serde_json::json!({"manifest":old,"fetchedAtMs":123});
+            if has_policy {
+                cached["revision"] = policy["revision"].clone();
+                cached["catalog"] = policy.clone();
+            }
+            std::fs::write(&path, serde_json::to_vec(&cached).unwrap()).unwrap();
+            let loaded = live();
+            assert!(restore(&dir, loaded.clone()).await);
+            let snapshot = loaded.snapshot().unwrap();
+            assert_eq!(snapshot.manifest, bundled);
+            let expected = if has_policy {
+                serde_json::from_value(policy.clone()).unwrap()
+            } else {
+                offline_families().clone()
+            };
+            assert_eq!(snapshot.catalog.as_ref(), Some(&expected));
+            cached["manifest"] = bundled.clone();
+            let migrated = std::fs::read(&path).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&migrated).unwrap(), cached);
+            let restarted = live();
+            assert!(restore(&dir, restarted.clone()).await);
+            assert_eq!(
+                restarted.snapshot().unwrap().catalog.as_ref(),
+                Some(&expected)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), migrated);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_family_corruption_uses_bundled_defaults_and_grok_cli() {
+        let dir = std::env::temp_dir().join(conn_support::uuid_v4());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
         std::fs::write(&path, b"{").unwrap();
         let fallback = live();
         assert!(restore(&dir, fallback.clone()).await);
@@ -280,6 +341,17 @@ mod tests {
                 );
             }
         }
+        let grok = fallback.classify(serde_json::json!({
+            "driver":"grok","enabled":true,"installed":true,"status":"ready",
+            "models":[{"slug":"grok-4.7","isDefault":true},{"slug":"grok-4.6"}]
+        }));
+        assert_eq!(
+            conn_provider::manifest::resolve_family(&grok, "grok").unwrap(),
+            "grok-4.7"
+        );
+        assert_eq!(grok["models"][0]["isDefault"], true);
+        assert_eq!(grok["models"][0]["isLegacy"], false);
+        assert_eq!(grok["models"][1]["isLegacy"], true);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
