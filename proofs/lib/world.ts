@@ -1,0 +1,335 @@
+import { existsSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes, createHash } from "node:crypto";
+import {
+  command,
+  exec,
+  guests,
+  incus,
+  memory,
+  readWorld,
+  script,
+  until,
+  type World,
+} from "./incus";
+import { api, get, observe, Events } from "./api";
+
+const runtime = "/opt/orbit-runtime/current/bin";
+const agent = "/opt/orbit-agent/current/bin";
+const services = [
+  ["gateway", "orbit-gateway", runtime],
+  ["app-dev", "orbit-agent", agent],
+] as const;
+const bin = process.env.WORLD_BIN || "target/debug";
+const sha = () => command(["git", "rev-parse", "HEAD"]);
+const hash = (file: string) => command(["sha256sum", file]).split(" ")[0];
+
+export function verifyProcess(expected: string, before: string, after: string, hashes: string[]) {
+  if (
+    !/^[1-9]\d*$/.test(before) ||
+    before !== after ||
+    !/^[0-9a-f]{64}$/.test(expected) ||
+    hashes.length !== 3 ||
+    hashes.some((h) => h !== expected)
+  )
+    throw Error("service identity or candidate hash mismatch");
+}
+
+export function attest(w: World) {
+  if (sha() !== w.build_sha) throw Error("checkout changed");
+  const processes = services.map(([guest, service, dir]) => {
+    const pid = () => exec(w, guest, ["systemctl", "show", service, "-p", "MainPID", "--value"]);
+    const before = pid();
+    if (!/^[1-9]\d*$/.test(before)) throw Error(service + " absent");
+    const sums = exec(w, guest, ["sha256sum", `${dir}/${service}`, `/proc/${before}/exe`])
+      .split("\n")
+      .map((line) => line.split(" ")[0]);
+    verifyProcess(w.candidates[service], before, pid(), [hash(bin + "/" + service), ...sums]);
+    return { service, pid: Number(before), sha256: sums[1] };
+  });
+  const digest = createHash("sha256")
+    .update(JSON.stringify([w.build_sha, processes]))
+    .digest("hex");
+  const memory_bytes = Object.fromEntries(
+    guests.map((g) => {
+      const state = JSON.parse(incus("query", "/1.0/instances/" + w.id + "-" + g + "/state"));
+      const usage = state.memory.usage;
+      if (!Number.isSafeInteger(usage) || usage <= 0) throw Error("missing memory measurement");
+      return [g, usage];
+    }),
+  );
+  return { build_sha: w.build_sha, processes, digest, memory_bytes };
+}
+
+function configure(w: World, cidr: string) {
+  const ip = w.ips.gateway;
+  script(
+    w,
+    "gateway",
+    `
+install -d ${runtime} /opt/orbit-agent/candidate/bin /etc/orbit/ssh /var/lib/orbit /var/lib/nats /etc/nats
+ln -s candidate /opt/orbit-agent/current
+ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/gateway
+`,
+  );
+  for (const [, name, dir] of services)
+    incus(
+      "file",
+      "push",
+      bin + "/" + name,
+      w.id +
+        "-gateway" +
+        dir.replace("/orbit-agent/current", "/orbit-agent/candidate") +
+        "/" +
+        name,
+      "--mode",
+      "0755",
+    );
+  incus(
+    "file",
+    "push",
+    process.env.ORBIT_TEST_NATS_SERVER || Bun.which("nats-server") || "nats-server",
+    w.id + "-gateway" + runtime + "/nats-server",
+    "--mode",
+    "0755",
+  );
+  const pub = exec(w, "gateway", ["cat", "/etc/orbit/ssh/gateway.pub"]);
+  script(w, "app-dev", "install -d -m700 /root/.ssh; ssh-keygen -A; systemctl enable --now ssh");
+  exec(w, "app-dev", ["tee", "/root/.ssh/authorized_keys"], pub + "\n");
+  script(
+    w,
+    "gateway",
+    `
+umask 077
+cat >/etc/orbit/gateway.env <<ENV
+APP_KEY=base64:$(openssl rand -base64 32)
+ORBIT_NATS_SEED=base64:$(openssl rand -base64 32)
+ORBIT_DB=/var/lib/orbit/gateway.db
+ORBIT_DOMAIN_SUFFIX=test
+ORBIT_LISTEN=0.0.0.0:8080
+ORBIT_NATS_URL=nats://127.0.0.1:4222
+ORBIT_AGENT_NATS_URL=nats://${ip}:4222
+ORBIT_SUBJECT_PREFIX=orbit
+ORBIT_SERVING_NODE=gateway
+ORBIT_SERVING_ADDRESS=${ip}
+ORBIT_WIREGUARD_CIDR=${cidr}
+ORBIT_REALTIME_URL=wss://${ip}:8443
+ORBIT_NATS_WS_PEM=/etc/nats/ws.pem
+ENV
+set -a
+source /etc/orbit/gateway.env
+set +a
+echo 'listen: 0.0.0.0:4222
+jetstream { store_dir: "/var/lib/nats" }' >/etc/nats/nats.conf
+${runtime}/orbit-gateway nats-config >>/etc/nats/nats.conf
+umask 022
+cat >/etc/systemd/system/nats-server.service <<UNIT
+[Unit]
+After=network-online.target
+Wants=network-online.target
+[Service]
+ExecStart=${runtime}/nats-server -c /etc/nats/nats.conf
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+UNIT
+cat >/etc/systemd/system/orbit-gateway.service <<UNIT
+[Unit]
+After=nats-server.service
+Requires=nats-server.service
+[Service]
+EnvironmentFile=/etc/orbit/gateway.env
+ExecStart=${runtime}/orbit-gateway
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+UNIT
+cat >/etc/systemd/system/events.service <<UNIT
+[Unit]
+After=nats-server.service
+[Service]
+ExecStart=/usr/bin/socat TCP4-LISTEN:8444,reuseaddr,fork TCP4:${ip}:8443
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl enable --now nats-server orbit-gateway events
+`,
+    120,
+  );
+}
+
+async function ready(w: World, enrolled: boolean) {
+  await until("Gateway readiness", 90, () => {
+    try {
+      return api(w, "/realtime").status === 200;
+    } catch {
+      return false;
+    }
+  });
+  if (enrolled) await until("agent online", 120, () => get(w, "/nodes/app-dev").online === true);
+}
+
+export function disks(w: World, restore: boolean, run = incus) {
+  const names = guests.map((g) => w.id + "-" + g);
+  // Verify every owner before stopping anything, including after a saved
+  // state file has outlived its original instances.
+  for (const name of names) {
+    if (run("config", "get", name, "user.proof") !== w.id) throw Error("guest ownership mismatch");
+  }
+  for (const name of names) run("stop", name, "--timeout", "60");
+  for (const name of names) run("snapshot", restore ? "restore" : "create", name, "enrolled");
+  for (const name of names) run("start", name);
+}
+
+async function provision(w: World) {
+  const tag = "user.proof=" + w.id;
+  incus("storage", "create", w.id, "dir", tag);
+  incus("network", "create", w.id, "ipv4.address=auto", "ipv4.nat=true", "ipv6.address=none", tag);
+  const bridge = incus("network", "get", w.id, "ipv4.address");
+  if (!/^10\.\d+\.\d+\.1\/24$/.test(bridge)) throw Error("unexpected bridge range");
+  const prefix = bridge.slice(0, -4);
+  for (const [i, g] of guests.entries()) {
+    console.error("Creating", g);
+    const name = w.id + "-" + g;
+    w.ips[g] = prefix + (11 + i);
+    incus(
+      "init",
+      "images:ubuntu/26.04",
+      name,
+      "--no-profiles",
+      "-s",
+      w.id,
+      "-c",
+      tag,
+      "-c",
+      "security.nesting=true",
+      "-c",
+      "limits.memory=" + memory[g] + "MiB",
+    );
+    incus(
+      "config",
+      "device",
+      "add",
+      name,
+      "eth0",
+      "nic",
+      "network=" + w.id,
+      "name=eth0",
+      "ipv4.address=" + w.ips[g],
+    );
+    incus("start", name);
+  }
+  for (const g of guests) {
+    await until(g + " address", 90, () => {
+      try {
+        return exec(w, g, ["ip", "-4", "addr", "show", "eth0"]).includes("inet " + w.ips[g] + "/");
+      } catch {
+        return false;
+      }
+    });
+    if (g === "gateway" || g === "app-dev") {
+      console.error("Installing packages on", g);
+      const packages =
+        g === "gateway" ? "curl openssh-client openssl socat" : "openssh-server nftables socat";
+      script(
+        w,
+        g,
+        `export DEBIAN_FRONTEND=noninteractive
+apt-get -o APT::Update::Error-Mode=any update
+apt-get install -y --no-install-recommends ${packages}`,
+        360,
+      );
+    }
+  }
+  w.WORLD_API_URL = `http://${w.ips.gateway}:8080/api/v1`;
+  console.error("Configuring Gateway and NATS");
+  configure(w, prefix + "0/24");
+  await ready(w, false);
+  const fingerprint = exec(w, "app-dev", [
+    "ssh-keygen",
+    "-lf",
+    "/etc/ssh/ssh_host_ed25519_key.pub",
+  ]).split(" ")[1];
+  const host = w.ips["app-dev"];
+  console.error("Enrolling app-dev");
+  const reply = api(w, "/nodes", "POST", {
+    name: "app-dev",
+    host,
+    wireguard_ip: host,
+    ssh_host_fingerprint: fingerprint,
+    ssh_user: "root",
+    ssh_key: "gateway",
+  });
+  if (reply.status !== 202) throw Error("enrollment admission " + reply.status);
+  const id = reply.data.id;
+  const { op } = await observe(id, new Events(), () => get(w, "/operations/" + id), 660000);
+  if (op.status !== "succeeded") {
+    const code = /^[a-z_]+\.[a-z_]+/.exec(op.error)?.[0];
+    throw Error("enrollment failed" + (code ? " (" + code + ")" : ""));
+  }
+  await ready(w, true);
+  disks(w, false);
+}
+
+// Only delete tagged resources. The initial state predates even the first create.
+export function down(w: World, run = incus) {
+  const errors = [];
+  for (const kind of ["", "network", "storage"]) {
+    const args = kind ? [kind] : [];
+    try {
+      const collection =
+        kind === "storage" ? "storage-pools" : kind === "network" ? "networks" : "instances";
+      const resources = JSON.parse(run("query", "/1.0/" + collection + "?recursion=1"));
+      for (const r of resources) {
+        if (
+          r.config?.["user.proof"] !== w.id ||
+          !(kind ? r.name === w.id : guests.some((g) => r.name === w.id + "-" + g))
+        )
+          continue;
+        try {
+          run(...args, "delete", r.name, ...(kind ? [] : ["--force"]));
+        } catch (e) {
+          errors.push(e);
+        }
+      }
+    } catch (e) {
+      errors.push(e);
+    }
+  }
+  if (errors.length) throw Error("world cleanup incomplete");
+}
+
+export async function manage(action: string, path: string) {
+  if (action === "down" && !existsSync(path)) return { removed: false };
+  if (action === "up") {
+    const build_sha = sha();
+    if (command([bin + "/orbit-gateway", "--version"]) !== "orbit-gateway " + build_sha)
+      throw Error("build Gateway with ORBIT_GATEWAY_BUILD_COMMIT set to HEAD");
+    const candidates = Object.fromEntries(services.map(([, s]) => [s, hash(bin + "/" + s)]));
+    writeFileSync(
+      path,
+      JSON.stringify({ id: "op" + randomBytes(6).toString("hex"), build_sha, candidates, ips: {} }),
+      { flag: "wx", mode: 0o600 },
+    );
+  }
+  const w = readWorld(path);
+  if (action === "down") {
+    down(w);
+    unlinkSync(path);
+    return { removed: true };
+  }
+  if (action === "up") await provision(w);
+  else if (!w.attestation_digest) throw Error("incomplete world");
+  if (action === "reset") disks(w, true);
+  if (action !== "attest") await ready(w, true);
+  const evidence = attest(w);
+  if (action === "attest") {
+    if (evidence.digest !== w.attestation_digest) throw Error("processes changed since start");
+    return evidence;
+  }
+  w.attestation_digest = evidence.digest;
+  const temp = path + "." + w.id;
+  writeFileSync(temp, JSON.stringify(w), { flag: "wx", mode: 0o600 });
+  renameSync(temp, path);
+  return w;
+}

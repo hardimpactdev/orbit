@@ -765,6 +765,16 @@ class SelectorTests(unittest.TestCase):
         result = self.select(".github/workflows/static-php.yml")
         self.assertEqual((result.jobs(), result.clean), ({"tooling"}, False))
 
+    def test_firewall_proof_spike(self):
+        proof = self.select("proofs/world.ts", "proofs/firewall-rule/create.test.ts")
+        self.assertFalse(proof.full)
+        self.assertEqual(proof.jobs(), set())
+        workflow = self.select(".github/workflows/proofs-spike.yml")
+        self.assertEqual(workflow.jobs(), {"tooling"})
+        self.assertTrue(workflow.release_tools)
+        for path in ("tools/ci-plan/surfaces.py", "unknown-proof/world.ts"):
+            self.assertTrue(self.select(path).full)
+
     def test_large_diffs(self):
         # Over 300 paths (GitHub's file list limit) is planned path by path, not truncated.
         docs = {f"conn/docs/page-{i}.mdx" for i in range(450)}
