@@ -1,4 +1,4 @@
-use axum::{Json, extract::Path};
+use axum::{Json, body::Bytes, extract::Path};
 use chrono::{DateTime, Utc};
 use laravel::container::Inject;
 use orbit_extension::{Host, HostResult, Refusal};
@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::{
     SLUG, aliases,
+    catalog::{Catalog, Pin},
     collector::{AccountSwitch, FetchError, Management},
     lifecycle::{LOCK_KEY, database_error},
     runtime::{Collector, load_config},
@@ -154,11 +155,36 @@ pub(super) async fn provider(
     Ok(Data::json(pool.into()))
 }
 
-pub(super) async fn models(host: Inject<dyn Host>) -> HostResult<Json<Data<Vec<Model>>>> {
-    let models = read_snapshot(&*host)
-        .await?
-        .map_or_else(Vec::new, |snapshot| snapshot.models);
-    Ok(Data::json(models))
+#[derive(Default, Serialize)]
+pub(super) struct Models {
+    data: Vec<Model>,
+    catalog: Catalog,
+}
+
+impl From<Option<Snapshot>> for Models {
+    fn from(value: Option<Snapshot>) -> Self {
+        value.map_or_else(Self::default, |s| Self {
+            data: s.models,
+            catalog: s.catalog,
+        })
+    }
+}
+
+pub(super) async fn models(host: Inject<dyn Host>) -> HostResult<Json<Models>> {
+    Ok(Json(read_snapshot(&*host).await?.into()))
+}
+
+pub(super) async fn pin(
+    host: Inject<dyn Host>,
+    collector: Inject<Collector>,
+    body: Bytes,
+) -> HostResult<Json<Models>> {
+    if !configured(&*host).await? {
+        return Err(not_configured());
+    }
+    let _lock = host.try_lock(SLUG, LOCK_KEY)?;
+    let pin = Pin::parse(&body)?;
+    Ok(Json(collector.publisher(&*host)?.pin(&pin).await?.into()))
 }
 
 pub(super) async fn enable(
