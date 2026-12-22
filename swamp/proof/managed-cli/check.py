@@ -3,7 +3,7 @@
 
 Reuses the real Swamp proof loader (`swamp/proof/runner/spec.py`) and `node_sh`
 assertion runner (`swamp/proof/runner/steps.py`) against the verified `core.yaml`
-Claude Code and Codex archives inside a no-privilege private root and loopback-only
+Claude Code, Codex, Antigravity and Grok inputs inside a no-privilege private root and loopback-only
 network namespace.
 """
 import argparse
@@ -43,7 +43,11 @@ CASE_CODEX_CATALOG = ('swamp/proof/ai-router/setup.cases.yaml', 'forwarding-serv
 CASE_CLAUDE_COPY = ('swamp/proof/instance/create.cases.yaml', 'fresh-copy-runs-the-pinned-claude-code')
 CASE_NESTED_GUESTS = ('swamp/proof/instance/create.cases.yaml', 'nested-default-staged-promoted-two-copies-retry-and-teardown')
 
-PLAIN_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+LINUX = 'linux-x64'
+DARWIN = 'darwin-arm64'
+CODEX_TARGET = {LINUX: 'x86_64-unknown-linux-musl', DARWIN: 'aarch64-apple-darwin'}
+PROVIDERS = ('claude-code', 'codex', 'agy', 'grok')
+VERSION_RE = re.compile(r'(?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*)){2}')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 EXPECTED_UID = 60001
 FORWARDER_PORT = 8319
@@ -64,6 +68,15 @@ class Pin:
     version: str
     url: str
     sha256: str
+    platform: str
+
+    @property
+    def cli(self) -> str:
+        return 'claude' if self.name == 'claude-code' else self.name
+
+    @property
+    def entry(self) -> str:
+        return 'bin/codex' if self.name == 'codex' else self.cli
 
 
 def _sanitize_reason(text: str, limit: int = 200) -> str:
@@ -78,34 +91,51 @@ def _conn_path(runtime_root: Path) -> str:
     return f'{runtime_root}/bin:/usr/bin:/bin'
 
 
-def load_pins(core_yaml_path: Path) -> dict[str, Pin]:
-    data = yaml.safe_load(Path(core_yaml_path).read_text(encoding='utf-8'))
+def _artifact_urls(name: str, version: str, linux_url: str) -> dict[str, str]:
+    if name == 'claude-code':
+        return {target: f'https://registry.npmjs.org/@anthropic-ai/claude-code-{target}/-/claude-code-{target}-{version}.tgz'
+                for target in (LINUX, DARWIN)}
+    if name == 'codex':
+        return {target: f'https://github.com/openai/codex/releases/download/rust-v{version}/codex-package-{triple}.tar.gz'
+                for target, triple in CODEX_TARGET.items()}
+    if name == 'agy':
+        base = f'https://storage.googleapis.com/antigravity-public/antigravity-cli/{version}-'
+        build = linux_url.removeprefix(base).partition('/')[0]
+        if not re.fullmatch('[0-9]{1,20}', build):
+            raise CheckError('invalid Antigravity build')
+        return {LINUX: f'{base}{build}/linux-x64/cli_linux_x64.tar.gz',
+                DARWIN: f'{base}{build}/darwin-arm/cli_mac_arm64.tar.gz'}
+    base = f'https://x.ai/cli/unified/agent-host-{version}'
+    return {LINUX: f'{base}-linux-x86_64', DARWIN: f'{base}-macos-aarch64'}
+
+
+def load_pins(core_yaml_path: Path, platform: str = LINUX) -> dict[str, Pin]:
+    data = yaml.safe_load(core_yaml_path.read_text(encoding='utf-8'))
     if not isinstance(data, dict) or not isinstance(data.get('packages'), dict):
-        raise CheckError(f'{core_yaml_path}: missing packages mapping')
-    packages = data['packages']
-    wanted = (
-        ('claude-code', 'CLAUDE_CODE', 'https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/'),
-        ('codex', 'CODEX', 'https://github.com/openai/codex/releases/download/rust-v'),
-    )
-    pins: dict[str, Pin] = {}
-    for pkg_name, artifact_key, url_prefix in wanted:
-        pkg = packages.get(pkg_name)
-        if not isinstance(pkg, dict):
-            raise CheckError(f'{core_yaml_path}: missing package {pkg_name}')
-        version = str(pkg.get('version', '')).strip()
-        if not PLAIN_NAME_RE.fullmatch(version):
-            raise CheckError(f'{core_yaml_path}: invalid {pkg_name} version {version!r}')
-        artifacts = pkg.get('artifacts') or {}
-        art = artifacts.get(artifact_key)
-        if not isinstance(art, dict):
-            raise CheckError(f'{core_yaml_path}: missing {pkg_name}.artifacts.{artifact_key}')
-        url = str(art.get('url', '')).strip()
-        sha = str(art.get('sha256', '')).strip()
-        if not url.startswith(url_prefix) or version not in url:
-            raise CheckError(f'{core_yaml_path}: unexpected {pkg_name} url {url!r}')
-        if not SHA256_RE.fullmatch(sha):
-            raise CheckError(f'{core_yaml_path}: invalid {pkg_name} sha256 {sha!r}')
-        pins[pkg_name] = Pin(name=pkg_name, version=version, url=url, sha256=sha)
+        raise CheckError('missing packages mapping')
+    pins = {}
+    for name in PROVIDERS:
+        pkg = data['packages'].get(name)
+        if not isinstance(pkg, dict) or not VERSION_RE.fullmatch(str(pkg.get('version'))):
+            raise CheckError(f'missing or invalid {name} version')
+        version = pkg['version']
+        key = name.upper().replace('-', '_')
+        keys = {LINUX: key, DARWIN: key + '_DARWIN_ARM64'}
+        artifacts = pkg.get('artifacts')
+        if not isinstance(artifacts, dict) or set(artifacts) != set(keys.values()):
+            raise CheckError(f'{name}: expected Linux x64 and Darwin arm64 pair')
+        if not all(isinstance(a, dict) for a in artifacts.values()):
+            raise CheckError(f'{name}: invalid artifact')
+        urls = _artifact_urls(name, version, str(artifacts[key].get('url')))
+        for target, artifact in keys.items():
+            art = artifacts[artifact]
+            if art.get('url') != urls[target]:
+                raise CheckError(f'{name}: unexpected {target} URL')
+            if not isinstance(art.get('sha256'), str) or not SHA256_RE.fullmatch(art['sha256']):
+                raise CheckError(f'{name}: invalid {target} sha256')
+        if artifacts[key]['sha256'] == artifacts[keys[DARWIN]]['sha256']:
+            raise CheckError(f'{name}: identical platform digests')
+        pins[name] = Pin(name, version, urls[platform], artifacts[keys[platform]]['sha256'], platform)
     return pins
 
 
@@ -168,47 +198,59 @@ def _safe_extract(archive_path: Path, dest: Path, *, allow_in_root_symlinks: boo
     dest.mkdir(parents=True, exist_ok=True)
     try:
         with tarfile.open(archive_path, mode='r:gz') as tf:
-            try:
-                tf.extractall(path=dest, filter='tar')
-            except TypeError:
-                tf.extractall(path=dest)
+            tf.extractall(path=dest, filter='data')
     except (tarfile.TarError, EOFError, zlib.error, OSError) as exc:
         raise ProofFailure(f'archive cannot be safely unpacked ({type(exc).__name__})') from exc
     return names
 
 
-def install_managed_clis(runtime_root: Path, claude_pin: Pin, claude_archive: Path, codex_pin: Pin, codex_archive: Path) -> dict:
-    """Unpack verified Claude Code & Codex archives into the private runtime layout (simplified current/bin -> ../bin view)."""
-    verify_sha256(claude_archive, claude_pin.sha256, f'claude-code {claude_pin.version}')
-    verify_sha256(codex_archive, codex_pin.sha256, f'codex {codex_pin.version}')
-
-    claude_dir = runtime_root / 'claude' / claude_pin.version
-    claude_unpack = runtime_root / 'claude' / f'.unpack-{claude_pin.version}'
-    if claude_dir.exists():
-        shutil.rmtree(claude_dir)
-    if claude_unpack.exists():
-        shutil.rmtree(claude_unpack)
-    _safe_extract(claude_archive, claude_unpack, allow_in_root_symlinks=False)
-    unpacked_bin = claude_unpack / 'package' / 'claude'
+def _check_manifest(path: Path, expected: dict, label: str) -> list[str]:
+    errors = _require_regular_file(path, executable=False, label=label)
+    if errors:
+        return errors
     try:
-        st = os.lstat(unpacked_bin)
-    except OSError as exc:
-        raise ProofFailure(f'claude-code {claude_pin.version}: missing package/claude ({type(exc).__name__})') from exc
-    if not stat.S_ISREG(st.st_mode):
-        raise ProofFailure(f'claude-code {claude_pin.version}: package/claude is not a regular file')
-    claude_dir.mkdir(parents=True, exist_ok=True)
-    claude_bin = claude_dir / 'claude'
-    shutil.move(str(unpacked_bin), str(claude_bin))
-    os.chmod(claude_bin, 0o755)
-    shutil.rmtree(claude_unpack)
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return [f'{label}: invalid JSON']
+    return [f'{label}: wrong {key}' for key, value in expected.items()
+            if not isinstance(data, dict) or data.get(key) != value]
 
-    codex_dir = runtime_root / 'codex' / codex_pin.version
-    if codex_dir.exists():
-        shutil.rmtree(codex_dir)
-    codex_members = _safe_extract(codex_archive, codex_dir, allow_in_root_symlinks=True)
 
-    install_runtime_symlinks(runtime_root, claude_pin.version, codex_pin.version)
-    return {'codex_members': codex_members}
+def install_managed_clis(runtime_root: Path, pins: dict[str, Pin], archives: dict[str, Path]) -> None:
+    """Verify all bytes before unpacking into a fresh private runtime."""
+    for name, pin in pins.items():
+        verify_sha256(archives[name], pin.sha256, name)
+
+    for name, pin in pins.items():
+        release = runtime_root / pin.cli / pin.version
+        release.mkdir(parents=True)
+        if name == 'codex':
+            _safe_extract(archives[name], release, allow_in_root_symlinks=True)
+            continue
+        binary = release / pin.entry
+        if name == 'grok':
+            shutil.copyfile(archives[name], binary)
+        else:
+            with tempfile.TemporaryDirectory(dir=release) as scratch:
+                unpack = Path(scratch)
+                _safe_extract(archives[name], unpack, allow_in_root_symlinks=False)
+                if name == 'claude-code':
+                    system, cpu = pin.platform.split('-')
+                    errors = _check_manifest(unpack / 'package/package.json', {
+                        'name': f'@anthropic-ai/claude-code-{pin.platform}', 'version': pin.version,
+                        'os': [system], 'cpu': [cpu],
+                    }, 'claude-manifest')
+                    if errors:
+                        raise ProofFailure(', '.join(errors))
+                    source = unpack / 'package/claude'
+                else:
+                    source = unpack / 'antigravity'
+                errors = _require_regular_file(source, executable=True, label=pin.cli)
+                if errors:
+                    raise ProofFailure(errors[0])
+                source.rename(binary)
+        binary.chmod(0o755)
+    install_runtime_symlinks(runtime_root, pins)
 
 
 def _atomic_symlink(link_path: Path, target: str) -> None:
@@ -218,12 +260,16 @@ def _atomic_symlink(link_path: Path, target: str) -> None:
     os.symlink(target, link_path)
 
 
-def install_runtime_symlinks(runtime_root: Path, claude_version: str, codex_version: str) -> None:
-    _atomic_symlink(runtime_root / 'claude' / 'current', claude_version)
-    _atomic_symlink(runtime_root / 'bin' / 'claude', '../claude/current/claude')
-    _atomic_symlink(runtime_root / 'codex' / 'current', codex_version)
-    _atomic_symlink(runtime_root / 'bin' / 'codex', '../codex/current/bin/codex')
-    _atomic_symlink(runtime_root / 'current' / 'bin', '../bin')
+def _runtime_links(root: Path, pins: dict[str, Pin]):
+    for pin in pins.values():
+        yield root / pin.cli / 'current', pin.version
+        yield root / 'bin' / pin.cli, f'../{pin.cli}/current/{pin.entry}'
+    yield root / 'current/bin', '../bin'
+
+
+def install_runtime_symlinks(runtime_root: Path, pins: dict[str, Pin]) -> None:
+    for link, target in _runtime_links(runtime_root, pins):
+        _atomic_symlink(link, target)
 
 
 def _require_regular_file(path: Path, *, executable: bool, label: str) -> list[str]:
@@ -239,52 +285,56 @@ def _require_regular_file(path: Path, *, executable: bool, label: str) -> list[s
     return []
 
 
-def validate_installed_packages(runtime_root: Path, claude_version: str, codex_version: str) -> list[str]:
-    """Validate installed binaries, helpers (regular file + executable), and codex-package.json."""
-    failures: list[str] = []
-    failures.extend(_require_regular_file(
-        runtime_root / 'claude' / claude_version / 'claude',
-        executable=True,
-        label='claude',
-    ))
+def _executables(pin: Pin) -> list[str]:
+    if pin.name != 'codex':
+        return [pin.entry]
+    paths = [pin.entry, 'bin/codex-code-mode-host', 'bin/codex-exec-server',
+             'codex-path/rg', 'codex-resources/voice/bin/codex-voice-host']
+    if pin.platform == LINUX:
+        paths.append('codex-resources/bwrap')
+    return paths
 
-    codex_dir = runtime_root / 'codex' / codex_version
-    manifest_path = codex_dir / 'codex-package.json'
-    manifest_err = _require_regular_file(manifest_path, executable=False, label='codex-manifest')
-    failures.extend(manifest_err)
-    if not manifest_err:
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError) as exc:
-            failures.append(f'codex-manifest: invalid json: {exc}')
-        else:
-            got_version = manifest.get('version')
-            if got_version != codex_version:
-                failures.append(f'codex-manifest: version {got_version!r} != expected {codex_version!r}')
 
-    # Required executables matching crates/agent/src/executor/roles/runtime/agent_cli.rs
-    for rel in ('bin/codex', 'bin/codex-code-mode-host'):
-        failures.extend(_require_regular_file(codex_dir / rel, executable=True, label=f'codex:{rel}'))
-
-    # Optional packaged helpers documented in crates/core-yaml/core.yaml; if present, verify file + executable.
-    for rel in ('codex-path/rg', 'codex-resources/bwrap'):
-        candidate = codex_dir / rel
-        if candidate.exists() or candidate.is_symlink():
-            failures.extend(_require_regular_file(candidate, executable=True, label=f'codex:{rel}'))
-
+def validate_binary_platforms(root: Path, pins: dict[str, Pin]) -> list[str]:
+    """Inspect only the executable headers. Never start a Darwin binary."""
+    failures = []
+    for pin in pins.values():
+        for rel in _executables(pin):
+            with (root / pin.cli / pin.version / rel).open('rb') as binary:
+                header = binary.read(64)
+            if pin.platform == LINUX:
+                # ELF64, little-endian, ET_EXEC or ET_DYN, EM_X86_64.
+                valid = (len(header) == 64 and header.startswith(b'\x7fELF\x02\x01\x01')
+                         and header[16:18] in (b'\x02\x00', b'\x03\x00') and header[18:20] == b'\x3e\x00')
+            else:
+                # MH_MAGIC_64, CPU_TYPE_ARM64, MH_EXECUTE.
+                valid = (len(header) >= 32 and header.startswith(b'\xcf\xfa\xed\xfe\x0c\x00\x00\x01')
+                         and header[12:16] == b'\x02\x00\x00\x00')
+            if not valid:
+                failures.append(f'{pin.cli}:{rel}: expected {pin.platform} executable')
     return failures
 
 
-def validate_runtime_symlinks(runtime_root: Path, claude_version: str, codex_version: str) -> list[str]:
+def validate_installed_packages(runtime_root: Path, pins: dict[str, Pin]) -> list[str]:
+    failures = []
+    for pin in pins.values():
+        release = runtime_root / pin.cli / pin.version
+        for rel in _executables(pin):
+            failures.extend(_require_regular_file(release / rel, executable=True, label=f'{pin.cli}:{rel}'))
+        if pin.name == 'codex':
+            failures.extend(_check_manifest(release / 'codex-package.json', {
+                'version': pin.version, 'target': CODEX_TARGET[pin.platform], 'entrypoint': pin.entry,
+                'execServer': 'bin/codex-exec-server', 'pathDir': 'codex-path', 'resourcesDir': 'codex-resources',
+            }, 'codex-manifest'))
+            failures.extend(_check_manifest(release / 'codex-resources/voice/manifest.json', {
+                'appVersion': pin.version, 'appTarget': CODEX_TARGET[pin.platform],
+            }, 'codex:voice-manifest'))
+    return failures
+
+
+def validate_runtime_symlinks(runtime_root: Path, pins: dict[str, Pin]) -> list[str]:
     failures: list[str] = []
-    expected_links = (
-        (runtime_root / 'claude' / 'current', claude_version),
-        (runtime_root / 'bin' / 'claude', '../claude/current/claude'),
-        (runtime_root / 'codex' / 'current', codex_version),
-        (runtime_root / 'bin' / 'codex', '../codex/current/bin/codex'),
-        (runtime_root / 'current' / 'bin', '../bin'),
-    )
-    for link_path, want_target in expected_links:
+    for link_path, want_target in _runtime_links(runtime_root, pins):
         try:
             got_target = os.readlink(link_path)
         except OSError as exc:
@@ -293,17 +343,20 @@ def validate_runtime_symlinks(runtime_root: Path, claude_version: str, codex_ver
         if got_target != want_target:
             failures.append(f'symlink {link_path}: points to {got_target!r}, expected {want_target!r}')
 
-    expected_resolved = (
-        (runtime_root / 'bin' / 'claude', runtime_root / 'claude' / claude_version / 'claude'),
-        (runtime_root / 'current' / 'bin' / 'claude', runtime_root / 'claude' / claude_version / 'claude'),
-        (runtime_root / 'bin' / 'codex', runtime_root / 'codex' / codex_version / 'bin' / 'codex'),
-        (runtime_root / 'current' / 'bin' / 'codex', runtime_root / 'codex' / codex_version / 'bin' / 'codex'),
-    )
-    for link_path, want_real in expected_resolved:
-        got_real = Path(os.path.realpath(link_path))
-        if got_real != want_real.resolve() or not got_real.is_file():
-            failures.append(f'symlink {link_path}: resolved to {got_real}, expected existing file {want_real}')
+    for pin in pins.values():
+        want_real = runtime_root / pin.cli / pin.version / pin.entry
+        for folder in ('bin', 'current/bin'):
+            link_path = runtime_root / folder / pin.cli
+            got_real = Path(os.path.realpath(link_path))
+            if got_real != want_real or not got_real.is_file():
+                failures.append(f'symlink {link_path}: resolved to {got_real}, expected existing file {want_real}')
     return failures
+
+
+def validate_layout(root: Path, pins: dict[str, Pin]) -> list[str]:
+    # Check file kinds and links before opening executables. Never follow a bad link.
+    errors = validate_installed_packages(root, pins) + validate_runtime_symlinks(root, pins)
+    return errors or validate_binary_platforms(root, pins)
 
 
 def verify_isolation(canary_path: str | None) -> dict:
@@ -538,7 +591,8 @@ class LoopbackStubServer:
                     self._send(200, payload)
                     return
                 with parent._lock:
-                    parent.recorded.append({'method': self.command, 'path': self.path, 'body_len': len(raw)})
+                    path = self.path.replace(SYNTHETIC_TOKEN, '[REDACTED]')
+                    parent.recorded.append({'method': self.command, 'path': path, 'body_len': len(raw)})
                     parent.auth_headers.append(self.headers.get('Authorization'))
                 key = f'{self.command} {self.path}'
                 spec_entry = parent.routes.get(key) or parent.routes.get(self.path) or parent.routes.get('*')
@@ -825,13 +879,14 @@ def _stale_needles(contains: list[str], pin_ver: str) -> tuple[list[str], list[s
     return stale, changed
 
 
-def _check_codex_helper_mutation(cases: dict, claude_pin: Pin, codex_pin: Pin,
+def _check_codex_helper_mutation(cases: dict, pins: dict[str, Pin],
                                  runtime_root: Path, config_path: Path, *,
                                  port: int, expected_pkg_keyword: str) -> tuple[bool, str]:
+    codex_pin = pins['codex']
     act1_node = cases['codex_catalog'].stages[0].act[0].args['on']
     guest_node = extract_nested_guest_step_and_script(cases['nested_guests'])[0].args['on']
 
-    pkg_fails = validate_installed_packages(runtime_root, claude_pin.version, codex_pin.version)
+    pkg_fails = validate_installed_packages(runtime_root, pins)
     pkg_ok = (
         len(pkg_fails) == 1
         and 'codex:bin/codex-code-mode-host' in pkg_fails[0]
@@ -859,10 +914,11 @@ def _check_codex_helper_mutation(cases: dict, claude_pin: Pin, codex_pin: Pin,
     return pkg_ok and case1_ok and nested_ok, detail
 
 
-def run_negative_controls(cases: dict, claude_pin: Pin, codex_pin: Pin,
+def run_negative_controls(cases: dict, pins: dict[str, Pin],
                           runtime_root: Path, config_path: Path,
                           *, port: int = FORWARDER_PORT,
                           baseline_failures: list[str] | None = None) -> dict[str, dict]:
+    claude_pin, codex_pin = pins['claude-code'], pins['codex']
     results: dict[str, dict] = {}
 
     def record(name: str, passed: bool, detail: str) -> None:
@@ -878,8 +934,8 @@ def run_negative_controls(cases: dict, claude_pin: Pin, codex_pin: Pin,
         # 0. Establish unmutated input passes before judging mutations
         if baseline_failures is None:
             baseline_failures = (
-                validate_installed_packages(runtime_root, claude_pin.version, codex_pin.version)
-                + validate_runtime_symlinks(runtime_root, claude_pin.version, codex_pin.version)
+                validate_installed_packages(runtime_root, pins)
+                + validate_runtime_symlinks(runtime_root, pins)
                 + run_case_codex_catalog(cases['codex_catalog'], codex_pin, runtime_root, config_path, port=port)['all_failures']
                 + run_case_claude_copy(cases['claude_copy'], runtime_root)['all_failures']
                 + run_case_nested_guests(cases['nested_guests'], runtime_root)['all_failures']
@@ -890,6 +946,9 @@ def run_negative_controls(cases: dict, claude_pin: Pin, codex_pin: Pin,
             baseline_ok,
             'unmutated layout and all 3 cases passed' if baseline_ok else f'baseline_failures={len(baseline_failures)}',
         )
+
+        if not baseline_ok:
+            return results
 
         # 1. Wrong stub route / mismatched client_version
         wrong_routes = {
@@ -924,7 +983,7 @@ def run_negative_controls(cases: dict, claude_pin: Pin, codex_pin: Pin,
         wrong_rest_ok = not wrong_route_res['config_failures'] and not wrong_route_res['exact_stub_failures']
         record(
             'wrong_stub_route_version',
-            baseline_ok and wrong_act_ok and wrong_stub_ok and wrong_rest_ok,
+            wrong_act_ok and wrong_stub_ok and wrong_rest_ok,
             f'act_ok={wrong_act_ok} ({wrong_route_res["act_failures"]}), '
             f'stub_ok={wrong_stub_ok} ({wrong_route_res["stub_expect_failures"]}), '
             f'rest_ok={wrong_rest_ok}',
@@ -964,7 +1023,7 @@ def run_negative_controls(cases: dict, claude_pin: Pin, codex_pin: Pin,
 
         record(
             'stale_case_version_expectation',
-            baseline_ok and stale1_ok and stale2_ok and stale3_ok,
+            stale1_ok and stale2_ok and stale3_ok,
             f'case1_ok={stale1_ok} ({len(res_stale1["act_failures"])}), '
             f'case2_ok={stale2_ok} ({len(res_stale2["act_failures"])}), '
             f'case3_ok={stale3_ok} ({len(res_stale3["all_failures"])})',
@@ -977,21 +1036,21 @@ def run_negative_controls(cases: dict, claude_pin: Pin, codex_pin: Pin,
         try:
             shutil.move(str(helper_path), str(backup_path))
             removed_ok, removed_detail = _check_codex_helper_mutation(
-                cases, claude_pin, codex_pin, runtime_root, config_path,
+                cases, pins, runtime_root, config_path,
                 port=port, expected_pkg_keyword='missing',
             )
-            record('helper_removed', baseline_ok and removed_ok, removed_detail)
+            record('helper_removed', removed_ok, removed_detail)
 
             # Directory with mode 0755 passes shell `[ -x ]`, must still be rejected by package validator!
             helper_path.mkdir(mode=0o755)
             os.chmod(helper_path, 0o755)
-            dir_fails = validate_installed_packages(runtime_root, claude_pin.version, codex_pin.version)
+            dir_fails = validate_installed_packages(runtime_root, pins)
             dir_ok = (
                 len(dir_fails) == 1
                 and 'codex:bin/codex-code-mode-host' in dir_fails[0]
                 and 'directory' in dir_fails[0]
             )
-            record('helper_is_directory', baseline_ok and dir_ok, f'dir_fails={dir_fails}')
+            record('helper_is_directory', dir_ok, f'dir_fails={dir_fails}')
             helper_path.rmdir()
         finally:
             if helper_path.is_dir():
@@ -1007,10 +1066,10 @@ def run_negative_controls(cases: dict, claude_pin: Pin, codex_pin: Pin,
         try:
             os.chmod(helper_path, 0o644)
             noexec_ok, noexec_detail = _check_codex_helper_mutation(
-                cases, claude_pin, codex_pin, runtime_root, config_path,
+                cases, pins, runtime_root, config_path,
                 port=port, expected_pkg_keyword='executable',
             )
-            record('helper_not_executable', baseline_ok and noexec_ok, noexec_detail)
+            record('helper_not_executable', noexec_ok, noexec_detail)
         finally:
             os.chmod(helper_path, orig_mode)
 
@@ -1025,7 +1084,7 @@ def run_negative_controls(cases: dict, claude_pin: Pin, codex_pin: Pin,
             orig_target = os.readlink(link_path)
             try:
                 _atomic_symlink(link_path, bad_target)
-                sym_fails = validate_runtime_symlinks(runtime_root, claude_pin.version, codex_pin.version)
+                sym_fails = validate_runtime_symlinks(runtime_root, pins)
                 sym_ok = any(str(link_path) in f and repr(bad_target) in f for f in sym_fails)
                 if kind == 'codex_current':
                     case_res = run_case_nested_guests(cases['nested_guests'], runtime_root)
@@ -1061,7 +1120,7 @@ def run_negative_controls(cases: dict, claude_pin: Pin, codex_pin: Pin,
                             and not exp_f
                         )
                     case_fails = case_res['all_failures']
-                record(name, baseline_ok and sym_ok and case_ok, f'sym_ok={sym_ok} ({len(sym_fails)}), case_ok={case_ok} ({len(case_fails)})')
+                record(name, sym_ok and case_ok, f'sym_ok={sym_ok} ({len(sym_fails)}), case_ok={case_ok} ({len(case_fails)})')
             finally:
                 _atomic_symlink(link_path, orig_target)
 
@@ -1080,12 +1139,23 @@ def run_negative_controls(cases: dict, claude_pin: Pin, codex_pin: Pin,
     return results
 
 
-def cmd_print_pins(core_yaml: Path) -> int:
-    pins = load_pins(core_yaml)
-    for key in ('claude-code', 'codex'):
-        p = pins[key]
-        print(f'{p.name}\t{p.version}\t{p.sha256}\t{p.url}')
-    return 0
+def check_acp_versions(runtime_root: Path, pins: dict[str, Pin]) -> None:
+    """Match the Linux Agent's version checks without inheriting user configuration."""
+    for name in ('agy', 'grok'):
+        pin = pins[name]
+        with tempfile.TemporaryDirectory() as home:
+            extra = ({'GEMINI_HOME': home, 'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'} if name == 'agy'
+                     else {'GROK_HOME': home, 'GROK_DISABLE_AUTOUPDATER': '1'})
+            try:
+                result = subprocess.run([name, '--version'], cwd=home, timeout=120,
+                                        env=_clean_env(Path(home), _conn_path(runtime_root), extra),
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ProofFailure(f'{name}: version probe failed') from exc
+            got = result.stdout.rstrip('\n')
+            want = pin.version if name == 'agy' else f'grok {pin.version}'
+            if result.returncode or not (got == want or (name == 'grok' and got.startswith(want + ' '))):
+                raise ProofFailure(f'{name}: expected version {pin.version}')
 
 
 def cmd_self_test(ctx: dict[str, str]) -> int:
@@ -1097,38 +1167,42 @@ def cmd_self_test(ctx: dict[str, str]) -> int:
         print(json.dumps({'ok': False, 'isolation': iso, 'archive_safety_failures': tar_fails}, indent=2))
         print(f'PROOF FAILURE stage={ctx["stage"]} reason=archive-safety-negative-failed', file=sys.stderr)
         return 10
+    ctx['stage'] = 'offline_fixtures'
+    import unittest
+    suite = unittest.defaultTestLoader.discover(str(Path(__file__).parent), pattern='test_check.py')
+    if not suite.countTestCases() or not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful():
+        raise ProofFailure('offline fixture checks failed')
     print(json.dumps({'ok': True, 'mode': 'self-test', 'isolation': iso}, indent=2))
     return 0
 
 
-def cmd_run(args, ctx: dict[str, str]) -> int:
+def cmd_run(platform: str, ctx: dict[str, str]) -> int:
     ctx['stage'] = 'isolation'
     iso = verify_isolation(os.environ.get('PROOF_CANARY'))
-    repo = Path(args.repo).resolve()
-    runtime_root = Path(args.runtime_root)
-    config_path = Path(args.codex_config)
+    runtime_root = Path('/opt/orbit-runtime')
+    config_path = Path('/etc/codex/config.toml')
 
     ctx['stage'] = 'load_pins'
-    pins = load_pins(repo / 'crates/core-yaml/core.yaml')
-    claude_pin = pins['claude-code']
+    pins = load_pins(REPO_ROOT / 'crates/core-yaml/core.yaml', platform)
     codex_pin = pins['codex']
-
-    ctx['stage'] = 'load_cases'
-    cases = load_swamp_cases(repo)
+    identities = {name: {'version': pin.version, 'sha256': pin.sha256} for name, pin in pins.items()}
 
     ctx['stage'] = 'install'
-    install_info = install_managed_clis(
-        runtime_root,
-        claude_pin,
-        Path(args.claude_archive),
-        codex_pin,
-        Path(args.codex_archive),
-    )
+    install_managed_clis(runtime_root, pins, {name: REPO_ROOT / name for name in pins})
 
     ctx['stage'] = 'validate_layout'
-    pkg_failures = validate_installed_packages(runtime_root, claude_pin.version, codex_pin.version)
-    sym_failures = validate_runtime_symlinks(runtime_root, claude_pin.version, codex_pin.version)
+    failures = validate_layout(runtime_root, pins)
+    if failures:
+        raise ProofFailure(', '.join(failures))
+    if platform == DARWIN:
+        print(json.dumps({'ok': True, 'mode': 'layout-only', 'platform': platform,
+                          'isolation': iso, 'pins': identities}, indent=2))
+        return 0
 
+    ctx['stage'] = 'acp_versions'
+    check_acp_versions(runtime_root, pins)
+    ctx['stage'] = 'load_cases'
+    cases = load_swamp_cases(REPO_ROOT)
     ctx['stage'] = 'case1_codex_catalog'
     case1 = run_case_codex_catalog(cases['codex_catalog'], codex_pin, runtime_root, config_path)
     ctx['stage'] = 'case2_claude_copy'
@@ -1138,16 +1212,13 @@ def cmd_run(args, ctx: dict[str, str]) -> int:
 
     ctx['stage'] = 'negative_controls'
     baseline_failures = (
-        pkg_failures
-        + sym_failures
-        + case1['all_failures']
+        case1['all_failures']
         + case2['all_failures']
         + case3['all_failures']
     )
     negatives = run_negative_controls(
         cases,
-        claude_pin,
-        codex_pin,
+        pins,
         runtime_root,
         config_path,
         baseline_failures=baseline_failures,
@@ -1155,13 +1226,10 @@ def cmd_run(args, ctx: dict[str, str]) -> int:
 
     # Re-verify positive layout stayed cleanly restored after negative controls.
     ctx['stage'] = 'post_validate'
-    post_pkg_failures = validate_installed_packages(runtime_root, claude_pin.version, codex_pin.version)
-    post_sym_failures = validate_runtime_symlinks(runtime_root, claude_pin.version, codex_pin.version)
+    post_failures = validate_layout(runtime_root, pins)
 
     failed_negatives = [name for name, res in negatives.items() if not res['passed']]
     failed_sections: list[str] = []
-    if pkg_failures or sym_failures:
-        failed_sections.append('layout')
     if case1['all_failures']:
         failed_sections.append('case1_codex_catalog')
     if case2['all_failures']:
@@ -1170,28 +1238,21 @@ def cmd_run(args, ctx: dict[str, str]) -> int:
         failed_sections.append('case3_nested_guests')
     if failed_negatives:
         failed_sections.append(f'negative_controls({",".join(failed_negatives)})')
-    if post_pkg_failures or post_sym_failures:
+    if post_failures:
         failed_sections.append('post_validate')
     all_ok = not failed_sections
 
     report = {
         'ok': all_ok,
         'isolation': iso,
-        'pins': {
-            'claude-code': {'version': claude_pin.version, 'sha256': claude_pin.sha256},
-            'codex': {'version': codex_pin.version, 'sha256': codex_pin.sha256},
-        },
+        'pins': identities,
+        'platform': platform,
         'layout': {
             'runtime_root': str(runtime_root),
             'runtime_view_mode': 'simplified (current/bin -> ../bin)',
             'codex_config_mode': 'simulated (Python render_orbit_codex_config)',
-            'package_failures': pkg_failures,
-            'symlink_failures': sym_failures,
-            'codex_optional_helpers_present': [
-                rel for rel in ('codex-path/rg', 'codex-resources/bwrap')
-                if (runtime_root / 'codex' / codex_pin.version / rel).exists()
-            ],
-            'codex_archive_member_count': len(install_info['codex_members']),
+            'codex_executables': _executables(codex_pin),
+            'acp_versions_checked': ['agy', 'grok'],
         },
         'cases': {
             'ai_router_codex_catalog': case1,
@@ -1217,25 +1278,21 @@ def cmd_run(args, ctx: dict[str, str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Isolated check for the 3 Swamp managed CLI verification cases.')
-    parser.add_argument('--print-pins', metavar='CORE_YAML', help='Print pinned claude-code and codex metadata as TSV.')
-    parser.add_argument('--self-test', action='store_true', help='Verify isolation and archive safety without full archives.')
-    parser.add_argument('--repo', default=str(REPO_ROOT), help='Path to staged repo subset containing core.yaml and swamp/proof.')
-    parser.add_argument('--runtime-root', default='/opt/orbit-runtime', help='Private runtime root path inside isolated root.')
-    parser.add_argument('--codex-config', default='/etc/codex/config.toml', help='Private Codex system config path.')
-    parser.add_argument('--claude-archive', help='Path to verified Claude Code tarball.')
-    parser.add_argument('--codex-archive', help='Path to verified Codex tarball.')
+    parser.add_argument('--print-pins', metavar='CORE_YAML', help='Print local package identities as TSV.')
+    parser.add_argument('--self-test', action='store_true', help='Run isolation and offline fixture checks.')
+    parser.add_argument('--platform', choices=(LINUX, DARWIN), default=LINUX)
     args = parser.parse_args(argv)
 
     ctx: dict[str, str] = {'stage': 'init'}
     try:
         if args.print_pins:
             ctx['stage'] = 'load_pins'
-            return cmd_print_pins(Path(args.print_pins))
+            for pin in load_pins(Path(args.print_pins), args.platform).values():
+                print(f'{pin.name}\t{pin.version}\t{pin.sha256}')
+            return 0
         if args.self_test:
             return cmd_self_test(ctx)
-        if not args.claude_archive or not args.codex_archive:
-            raise CheckError('--claude-archive and --codex-archive are required')
-        return cmd_run(args, ctx)
+        return cmd_run(args.platform, ctx)
     except ProofFailure as exc:
         print(f'PROOF FAILURE stage={ctx["stage"]} reason={_sanitize_reason(str(exc))}', file=sys.stderr)
         return 10

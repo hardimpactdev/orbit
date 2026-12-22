@@ -20,6 +20,55 @@ baseline: [operations]
 parallel: 1
 
 cases:
+  - id: linux-services-door-without-model-forwarding
+    batch: prod-fleet
+    exclusive: true
+    timeout: 900
+    covers: [annotation:list, instance-caller, sibling-isolation]
+    summary: >-
+      With no model setup, use the running Linux Conn Server's services URL and Instance key
+      to list annotations. Hub accepts its own environment and hides another on the same node.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: PUT, path: nodes/app-prod/access/app-dev, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-services}
+      - instance_fixture: {as: first, project: "${proj.slug}", node: app-dev, name: services-first}
+      - instance_fixture: {as: second, project: "${proj.slug}", node: app-dev, name: services-second}
+      - api:
+          method: GET
+          path: "instances/${first.id}"
+          expect: {status: 200, json: [{path: data.conn.environment_id, type: string, min_len: 1}]}
+          save: {data.conn.environment_id: own_env}
+      - api:
+          method: GET
+          path: "instances/${second.id}"
+          expect: {status: 200, json: [{path: data.conn.environment_id, type: string, min_len: 1}]}
+          save: {data.conn.environment_id: sibling_env}
+    act:
+      - api: {method: GET, path: ai-router, expect: {status: 200, json: [{path: data.enabled, equals: false}]}}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${first.container}" -- sh -s
+          stdin: |
+            set -eu
+            pid=$(systemctl show --property=MainPID --value conn-server.service)
+            value() { tr '\0' '\n' < "/proc/$pid/environ" | sed -n "s/^$1=//p"; }
+            door=$(value ORBIT_SERVICES_URL)
+            key=$(value ORBIT_MODEL_KEY)
+            case "$door" in http://*:8319) ;; *) exit 1 ;; esac
+            test -n "$key"
+            test -z "$(value ROUTER_TOKEN)"
+            # Only the HTTP status leaves the guest. The credential reaches curl through stdin.
+            list() {
+              printf 'Authorization: Bearer %s\n' "$key" | curl -sS --noproxy '*' -m 20 -H @- \
+                -o /dev/null -w "$1=%{http_code}\n" -G "$door/api/v1/annotations" \
+                --data-urlencode "environment_id=$2" --data-urlencode thread_id=proof-services
+            }
+            list own "${own_env}"
+            list sibling "${sibling_env}"
+          contains: [own=200, sibling=404]
+
   - id: unknown-environment-and-validation
     batch: fresh-fleet
     covers: [refused, validation, no-operation]

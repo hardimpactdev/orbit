@@ -109,6 +109,33 @@ mod tests {
     }
 
     #[test]
+    fn services_route_host_station_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = settings("orbit");
+        s.state = dir.path().to_str().unwrap().into();
+        for activation in [
+            ai_forwarder::Activation::Disabled,
+            ai_forwarder::Activation::Enabled,
+        ] {
+            ai_forwarder::save(&s, activation).unwrap();
+            for step in install(&s) {
+                match step {
+                    Step::File { owned, content, .. } | Step::DropIn { owned, content } => {
+                        assert!(!owned.path.contains("conn-server.service"));
+                        assert!(!content.contains("ORBIT_SERVICES_URL="));
+                        assert!(!content.contains("ORBIT_MODEL_KEY="));
+                    }
+                    Step::KeyFile { owned, .. } => {
+                        assert_ne!(owned.path, orbit_ai_forwarder::MODEL_ENV)
+                    }
+                    Step::Service { unit, .. } => assert_ne!(unit, "conn-server.service"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
     fn conn_server_station_is_gated_to_app_dev_and_plan_digest_ignores_ephemeral_url() {
         let base = settings("orbit");
         let dev_steps = install(&base);

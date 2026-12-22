@@ -1463,6 +1463,81 @@ fn env_supports_chdir() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_family_claude_reports_new_releases_without_manifest_models() {
+        use conn_provider::{
+            Provider,
+            manifest::{offline_families, resolve_family, valid_catalog},
+        };
+        let live = conn_provider::LiveManifest::default();
+        let mut policy = offline_families().clone();
+        policy.families.retain(|f| f.provider == "claude");
+        policy.models.retain(|m| m.provider == "claude");
+        policy.revision = 15;
+        for key in ["opus", "sonnet"] {
+            let id = format!("claude-{key}-5-6");
+            let family = policy
+                .families
+                .iter_mut()
+                .find(|f| f.family == key)
+                .unwrap();
+            family.latest = Some(id.clone());
+            family.effective = Some(id.clone());
+            policy
+                .models
+                .iter_mut()
+                .find(|m| m.family.as_deref() == Some(key))
+                .unwrap()
+                .legacy = true;
+            policy.models.push(serde_json::from_value(json!({"provider":"claude","id":id,"version":"5.6","family":key,"legacy":false})).unwrap());
+        }
+        assert!(valid_catalog(&policy));
+        live.replace(crate::catalog::bundled_manifest(), Some(policy));
+        let provider = crate::ClaudeProvider::new(
+            "work".into(),
+            crate::ClaudeConfig {
+                model_manifest: live.clone(),
+                ..Default::default()
+            },
+        );
+        let models = catalog_models(&live, 0);
+        let mut rows: Vec<_> = models
+            .iter()
+            .filter(|m| supported(m, Some("9.0.0")))
+            .map(|m| m.model.clone())
+            .collect();
+        let entry = |rows: &[Value]| {
+            *crate::lock(&provider.status) = Some(
+                json!({"instanceId":"work","driver":"claudeAgent","enabled":true,"installed":true,"status":"ready","models":rows}),
+            );
+            provider.server_provider_entry("").unwrap()
+        };
+        let old = entry(&rows);
+        assert_eq!(resolve_family(&old, "opus").unwrap(), "claude-opus-5-5");
+        assert_eq!(
+            model(&old, "claude-opus-5-5")["capabilities"]["family"]["newerVersion"],
+            "5.6"
+        );
+        rows.extend(reported_models(&models,&Default::default(),&[
+            json!({"value":"opus","resolvedModel":"claude-opus-5-6[1m]","supportsEffort":true,"supportedEffortLevels":["high"]}),
+            json!({"value":"claude-sonnet-5-6","displayName":"Sonnet 5.6"})
+        ]));
+        let current = entry(&rows);
+        for key in ["opus", "sonnet"] {
+            let id = resolve_family(&current, key).unwrap();
+            assert_eq!(id, format!("claude-{key}-5-6"));
+            assert_eq!(
+                crate::catalog::compile(&json!({"model":id}), &live).api_model_id,
+                id
+            );
+            assert_eq!(
+                model(&current, &format!("claude-{key}-5-5"))["isLegacy"],
+                true
+            );
+        }
+        assert_eq!(ranked(&current, "claude-opus-5-6"), ["high"]);
+    }
+
     use super::*;
 
     #[test]

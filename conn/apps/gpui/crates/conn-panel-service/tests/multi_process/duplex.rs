@@ -1,11 +1,13 @@
 //! The split, full-duplex client and the service's lifecycle log, against real service daemons.
 
-use super::relays::{call_later, send_body, store_config, target};
+use super::relays::{bridged, call_later};
 use super::{
     ClientError, PanelServiceClient, RequestId, ServiceToShell, ShellToService, attach, config,
     connect, create, options, scratch, shutdown, wait_gone,
 };
 use conn_panel_service::client::SplitClient;
+use conn_panel_service_proto::{ForwardKind, ForwardOutcome};
+use serde_json::json;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -136,14 +138,10 @@ pub(super) fn the_lifecycle_log_never_follows_a_symlink_or_makes_its_folder() {
 
 pub(super) fn a_split_client_carries_fragmented_traffic_both_ways_then_detaches() {
     let dir = scratch();
-    let root = dir.path().join("store");
-    std::fs::create_dir_all(&root).expect("root");
-    let mut observing = store_config(&root, "env-a", "p1");
-    observing.observe_api_responses = true;
     let options = options(dir.path());
     let mut client = connect(&options);
     let pid = client.service_pid();
-    let session = create(&mut client, observing);
+    let session = create(&mut client, bridged("u1"));
     let SplitClient {
         reader,
         mut writer,
@@ -152,12 +150,18 @@ pub(super) fn a_split_client_carries_fragmented_traffic_both_ways_then_detaches(
     assert_eq!(control.service_pid(), pid, "the control names the service");
     let (messages, reading) = read_all(reader);
 
-    // Late, multi-frame notices (5 MiB bodies, chunked) arrive while commands go out.
-    let body = vec![b'o'; 5 * 1024 * 1024];
-    let big = target(Duration::from_millis(300), "200 OK", "", body.clone());
-    let url = format!("http://127.0.0.1:{big}/big");
+    // Multi-frame forwards (near the 4 MiB request cap, chunked) arrive while commands go out,
+    // and multi-frame replies (5 MiB, chunked) go back between them.
+    let blob = "b".repeat(4 * 1024 * 1024 - 128);
+    let answer = "r".repeat(5 * 1024 * 1024);
     let pages: Vec<_> = (0..3)
-        .map(|_| call_later(&session, "POST", "/api/send", send_body(&url)))
+        .map(|page| {
+            let call = json!({
+                "method": "pullRequests.list",
+                "payload": { "blob": blob, "page": page },
+            });
+            call_later(&session, "POST", "/conn/rpc", call)
+        })
         .collect();
     let commands = 200u64;
     for index in 0..commands {
@@ -169,26 +173,50 @@ pub(super) fn a_split_client_carries_fragmented_traffic_both_ways_then_detaches(
             })
             .expect("send");
     }
-    for page in pages {
-        assert_eq!(page.join().expect("page").0, 200, "the page is answered");
-    }
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut attached = Vec::new();
-    let mut observed = 0;
-    while attached.len() < 200 || observed < 3 {
+    let mut forwarded = 0;
+    while attached.len() < 200 || forwarded < 3 {
         let left = deadline.saturating_duration_since(Instant::now());
         match messages.recv_timeout(left) {
             Ok(ServiceToShell::SessionAttached { request_id, .. }) => attached.push(request_id.0),
-            Ok(ServiceToShell::ApiResponseObserved { response, .. }) => {
-                assert_eq!(response.body.len(), body.len(), "the whole body");
-                observed += 1;
+            Ok(ServiceToShell::ForwardRequest {
+                forward_id,
+                request: ForwardKind::Rpc { payload, .. },
+                ..
+            }) => {
+                assert_eq!(
+                    payload["blob"].as_str().map(str::len),
+                    Some(blob.len()),
+                    "the whole request"
+                );
+                writer
+                    .send(&ShellToService::ForwardReply {
+                        forward_id,
+                        outcome: ForwardOutcome::Ok {
+                            result: json!({ "blob": answer, "page": payload["page"] }),
+                        },
+                    })
+                    .expect("reply");
+                forwarded += 1;
             }
             Ok(other) => panic!("unexpected: {other:?}"),
             Err(err) => panic!(
-                "only {} answers and {observed} notices: {err}",
+                "only {} answers and {forwarded} forwards: {err}",
                 attached.len()
             ),
         }
+    }
+    for (index, page) in pages.into_iter().enumerate() {
+        let (status, body) = page.join().expect("page");
+        assert_eq!(status, 200, "the page is answered");
+        assert_eq!(body["ok"], true, "{index}");
+        assert_eq!(body["result"]["page"], index, "its own answer");
+        assert_eq!(
+            body["result"]["blob"].as_str().map(str::len),
+            Some(answer.len()),
+            "the whole reply"
+        );
     }
     assert_eq!(
         attached,

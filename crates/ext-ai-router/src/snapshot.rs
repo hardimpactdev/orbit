@@ -26,6 +26,17 @@ pub(crate) enum Provider {
 }
 
 impl Provider {
+    /// The router provider backing a built-in Conn instance.
+    pub(crate) fn from_instance(provider: &str) -> Option<Self> {
+        match provider {
+            "claudeAgent" => Some(Provider::Claude),
+            "codex" => Some(Provider::Codex),
+            "grok" => Some(Provider::Grok),
+            "antigravity" => Some(Provider::Antigravity),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Antigravity => "antigravity",
@@ -236,7 +247,22 @@ impl Snapshot {
     }
 }
 
+/// Test applications can supply the same snapshot bytes normally read from `JetStream`.
+#[cfg(feature = "test-fixtures")]
+#[derive(Debug, Default)]
+pub struct SnapshotFixture(pub std::sync::Mutex<Option<Vec<u8>>>);
+
 pub(crate) async fn read(host: &dyn Host) -> HostResult<Option<Snapshot>> {
+    #[cfg(feature = "test-fixtures")]
+    if let Ok(fixture) = laravel::resolve::<SnapshotFixture>().await {
+        return fixture
+            .0
+            .lock()
+            .expect("snapshot fixture")
+            .as_deref()
+            .map(decode)
+            .transpose();
+    }
     let js = jetstream::new(host.nats().map_err(|_| unavailable())?);
     let bucket = js.get_key_value(BUCKET).await.map_err(|_| unavailable())?;
     load(&bucket).await

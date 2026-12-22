@@ -22,7 +22,7 @@ Configure autonomy per Project via extension-owned Project settings on [`project
 
 ## Webhook-driven auto-merge and authorship guard
 
-Both paths require an approved review receipt and green CI on the same commit. Hub always uses the queue when the base branch has one. Without a queue, Hub can merge only into the Project's default branch and only after GitHub confirms the pull request is mergeable. GitHub still enforces branch protection.
+Both paths require an open, ready pull request that passes the [task review and CI checks](/concepts/tasks#while-the-pull-request-is-open) on its current commit. Hub always uses the queue when the base branch has one. Without a queue, Hub can merge only into the Project's default branch and only after GitHub confirms the pull request is mergeable. GitHub still enforces branch protection.
 
 If [`task:show`](/api/task/show) reports `tasks.pr_merge.direct_merge_refused`, Hub holds that head until you push a new commit or reopen the pull request. You can also merge it manually on GitHub.
 

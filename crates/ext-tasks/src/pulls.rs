@@ -462,19 +462,7 @@ async fn admit(
     repository: &Repository,
     pull: &PullRequest,
 ) -> HostResult<()> {
-    let head = reviewed_head(reviews, task, pull).await?;
-    if let Some(hold) = state::read(repository.project, pull.number)
-        .await?
-        .hold(&head)
-    {
-        return Err(hold);
-    }
-    if pull.mergeable == Some(false) {
-        return Err(conflicted(pull.number));
-    }
-    if !ci_green(repository, &head).await? {
-        return Err(ci_not_green());
-    }
+    let head = admissible(reviews, task, repository, pull, None).await?;
     match queue_state(repository, pull, &head).await? {
         QueueState::Queued => Ok(()),
         QueueState::Unavailable => {
@@ -485,10 +473,13 @@ async fn admit(
     }
 }
 
-async fn reviewed_head(
+/// Manual, automatic and dependency admission use the same review, holds and CI for the live head.
+async fn admissible(
     reviews: &dyn TaskReviews,
     task: i64,
+    repository: &Repository,
     pull: &PullRequest,
+    cached: Option<&Ci>,
 ) -> HostResult<Commit> {
     if pull.state != "open" || pull.draft || pull.merged {
         return Err(Refusal::conflict(
@@ -503,17 +494,47 @@ async fn reviewed_head(
             "The task has no approved review receipt for the pull request head.",
         ));
     }
+    if let Some(hold) = state::read(repository.project, pull.number)
+        .await?
+        .hold(&head)
+    {
+        return Err(hold);
+    }
+    if pull.mergeable == Some(false) {
+        return Err(conflicted(pull.number));
+    }
+    let green = match cached {
+        Some(ci) if ci.head == head => ci.green,
+        _ => Ci::read(repository, head.clone()).await?.green,
+    };
+    if !green {
+        return Err(ci_not_green());
+    }
     Ok(head)
 }
 
-async fn ci_green(repository: &Repository, head: &Commit) -> HostResult<bool> {
-    let github = &repository.github;
-    let (runs, statuses) = futures::try_join!(
-        github.check_runs(head.as_str()),
-        github.commit_statuses(head.as_str()),
-    )
-    .map_err(github_error)?;
-    Ok(green_ci(&runs, &statuses))
+/// Check runs and commit statuses read on one head.
+struct Ci {
+    head: Commit,
+    green: bool,
+    runs: Vec<CheckRun>,
+    statuses: Vec<CommitStatus>,
+}
+
+impl Ci {
+    async fn read(repository: &Repository, head: Commit) -> HostResult<Self> {
+        let (runs, statuses) = futures::try_join!(
+            repository.github.check_runs(head.as_str()),
+            repository.github.commit_statuses(head.as_str()),
+        )
+        .map_err(github_error)?;
+        Ok(Self {
+            head,
+            green: green_ci(&repository.name, &runs, &statuses),
+            runs,
+            statuses,
+        })
+    }
 }
 
 /// The merge queue state of `pull` at `head`: queued, admissible to its base branch's queue, or without a queue.
@@ -662,29 +683,30 @@ fn ci_not_green() -> Refusal {
     )
 }
 
-/// Green CI on a head: every check run completed as `success`, `neutral` or `skipped`, every commit status `success`,
-/// and at least one of them a `success`. When a run is named `Required checks`, the aggregate job of the repository's
-/// GitHub Actions CI, only a successful one that GitHub Actions itself reported counts: another App's run of that name
-/// never satisfies it.
-fn green_ci(runs: &[CheckRun], statuses: &[CommitStatus]) -> bool {
-    let required_from_actions = runs
-        .iter()
-        .filter(|run| run.name == REQUIRED_CHECKS)
-        .all(|run| run.app.as_ref().map(|app| app.id) == Some(GITHUB_ACTIONS_APP_ID));
-    // GitHub accepts neutral and skipped jobs for branch protection. Still require a successful
-    // check or status so an untested commit cannot pass on an empty or entirely skipped CI run.
-    required_from_actions
-        && (runs
+/// Orbit requires the aggregate even before its workflow reports a run. Elsewhere a reported
+/// aggregate also needs a trusted success. A commit status carries no App identity.
+fn green_ci(repository: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> bool {
+    let mut aggregate = false;
+    let mut success = false;
+    for run in runs {
+        if run.status != "completed" || run.failed() {
+            return false;
+        }
+        let passed = run.conclusion.as_deref() == Some("success");
+        if run.name == REQUIRED_CHECKS {
+            if !passed || run.app.as_ref().map(|app| app.id) != Some(GITHUB_ACTIONS_APP_ID) {
+                return false;
+            }
+            aggregate = true;
+        }
+        success |= passed;
+    }
+    let required = repository.eq_ignore_ascii_case("hardimpactdev/orbit")
+        || statuses
             .iter()
-            .any(|run| run.conclusion.as_deref() == Some("success"))
-            || !statuses.is_empty())
-        && runs.iter().all(|run| {
-            run.status == "completed"
-                && matches!(
-                    run.conclusion.as_deref(),
-                    Some("success" | "neutral" | "skipped")
-                )
-        })
+            .any(|status| status.context == REQUIRED_CHECKS);
+    (!required || aggregate)
+        && (success || !statuses.is_empty())
         && statuses.iter().all(|status| status.state == "success")
 }
 
@@ -834,6 +856,9 @@ mod tests {
 
     #[test]
     fn green_ci_requires_a_success_and_refuses_failed_or_unfinished_signals() {
+        let green_ci = |runs: &[CheckRun], statuses: &[CommitStatus]| {
+            super::green_ci("annotator/design-kit", runs, statuses)
+        };
         let mut run = CheckRun {
             name: "test".into(),
             head_sha: "a".repeat(40),
@@ -865,6 +890,62 @@ mod tests {
         assert!(!green_ci(&[run], &[]));
     }
 
+    #[tokio::test]
+    async fn cached_ci_requires_the_aggregate_on_the_requested_sha_even_on_a_later_page() {
+        use axum::{
+            Json, Router,
+            extract::{Path, Query},
+            routing::get,
+        };
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let routes = Router::new()
+            .route("/repos/hardimpactdev/orbit/commits/{sha}/check-runs", get(
+                |Path(sha): Path<String>, Query(query): Query<HashMap<String, usize>>| async move {
+                    // The second page always reports the earlier head.
+                    let (name, checked) = if query["page"] == 1 {
+                        ("lint", sha.as_str())
+                    } else {
+                        (REQUIRED_CHECKS, HEAD)
+                    };
+                    Json(json!({"total_count": 2, "check_runs": [{
+                        "name": name, "app": {"id": GITHUB_ACTIONS_APP_ID}, "head_sha": checked,
+                        "status": "completed", "conclusion": "success"
+                    }]}))
+                },
+            ))
+            .route("/repos/hardimpactdev/orbit/commits/{sha}/status", get(
+                |Path(sha): Path<String>| async move {
+                    Json(json!({"sha": sha, "total_count": 0, "statuses": []}))
+                },
+            ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let name = "hardimpactdev/orbit";
+        let repository = Repository {
+            github: RepositoryClient::new(&api, name, "ghs_fixture").unwrap(),
+            project: 1,
+            name: name.into(),
+            app_slug: "orbit".into(),
+            bot: Arc::default(),
+        };
+        let ci = Ci::read(&repository, Commit::parse(HEAD).unwrap())
+            .await
+            .unwrap();
+        assert!(ci.green);
+        assert_eq!(ci.runs.len(), 2);
+        assert!(
+            Ci::read(&repository, Commit::parse(MOVED).unwrap())
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
+
     #[test]
     fn required_checks_count_only_from_github_actions() {
         let required = |app: Option<u64>| CheckRun {
@@ -876,12 +957,58 @@ mod tests {
             id: Some(1),
             details_url: None,
         };
-        assert!(green_ci(&[required(Some(GITHUB_ACTIONS_APP_ID))], &[]));
-        assert!(!green_ci(&[required(Some(42))], &[]));
-        assert!(!green_ci(&[required(None)], &[]));
-        assert!(!green_ci(
-            &[required(Some(GITHUB_ACTIONS_APP_ID)), required(Some(42))],
-            &[]
-        ));
+        let actions = || required(Some(GITHUB_ACTIONS_APP_ID));
+        let auxiliary = || CheckRun {
+            name: "lint".into(),
+            ..actions()
+        };
+        let status = |context: &str| CommitStatus {
+            context: context.into(),
+            state: "success".into(),
+            target_url: None,
+        };
+        let generic = "annotator/design-kit";
+        assert!(green_ci(generic, &[auxiliary()], &[]));
+        assert!(green_ci(generic, &[], &[status("build")]));
+        for repository in ["hardimpactdev/orbit", "HardImpactDev/Orbit", generic] {
+            if repository != generic {
+                assert!(!green_ci(repository, &[auxiliary()], &[status("build")]));
+            }
+            let green = |runs: &[CheckRun]| green_ci(repository, runs, &[status("build")]);
+            assert!(green(&[actions()]));
+            assert!(!green(&[required(Some(42))]));
+            assert!(!green(&[required(None)]));
+            assert!(!green(&[actions(), required(Some(42))]));
+            assert!(!green_ci(
+                repository,
+                &[auxiliary()],
+                &[status(REQUIRED_CHECKS)]
+            ));
+            for (state, conclusion) in [
+                ("in_progress", Some("success")),
+                ("queued", None),
+                ("completed", Some("skipped")),
+                ("completed", Some("neutral")),
+                ("completed", Some("failure")),
+                ("completed", None),
+            ] {
+                let run = CheckRun {
+                    status: state.into(),
+                    conclusion: conclusion.map(str::to_owned),
+                    ..actions()
+                };
+                assert!(
+                    !green(&[auxiliary(), run]),
+                    "{repository} {state} {conclusion:?}"
+                );
+            }
+            assert!(!green(&[
+                actions(),
+                CheckRun {
+                    conclusion: Some("failure".into()),
+                    ..auxiliary()
+                }
+            ]));
+        }
     }
 }

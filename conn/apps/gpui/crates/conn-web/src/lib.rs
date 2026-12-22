@@ -1540,6 +1540,17 @@ impl BrowserView {
         let _ = callback;
     }
 
+    /// [`Self::on_address_change`] naming the document committed when the address was shown: the
+    /// generation [`Self::on_document_commit`] reported last. A same-document change
+    /// (`history.pushState`, a hash change) carries its own document's generation; a cross-document
+    /// load shows its URL before it commits, so it carries the previous document's generation.
+    pub fn on_document_address_change(&self, callback: impl Fn(u64, &str) + Send + Sync + 'static) {
+        #[cfg(target_os = "macos")]
+        self.inner.on_document_address_change(callback);
+        #[cfg(not(target_os = "macos"))]
+        let _ = callback;
+    }
+
     /// [`Self::on_favicon`] naming the document that declared the icon: the generation and URL
     /// [`Self::on_document_commit`] reported for it. The icon is reported only while that document
     /// is still the committed one.

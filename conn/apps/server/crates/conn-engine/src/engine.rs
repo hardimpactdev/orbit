@@ -1146,6 +1146,64 @@ impl Inner {
         self.dispatch_value_guarded(command, None, None).await
     }
 
+    /// Freeze fresh choices before transition planning, delegation, and the
+    /// ownership guard. Receipt replay must not depend on today's catalog.
+    async fn pin_command(&self, command: &mut Value) -> Result<(), DispatchError> {
+        use conn_provider::manifest::{is_family, pin_selection};
+        if !(commands::names_selection(command) || command["type"] == "delegated_task.request")
+            || !(is_family(&command["modelSelection"])
+                || is_family(&command["initialMessage"]["modelSelection"]))
+        {
+            return Ok(());
+        }
+        let id = command["commandId"].as_str().unwrap_or_default().to_owned();
+        let thread_id = command["threadId"].as_str().unwrap_or_default().to_owned();
+        let needs_instance = command["type"] == "message.dispatch"
+            && !command["modelSelection"]["instanceId"].is_string()
+            && !command["modelSelection"]["provider"].is_string();
+        let (accepted, instance) = self
+            .db_store(move |store| {
+                if store.receipt(&id)?.is_some() {
+                    return Ok((true, None));
+                }
+                let instance = if needs_instance {
+                    store
+                        .reader()
+                        .thread(&thread_id)?
+                        .map(|t| t["modelSelection"]["instanceId"].clone())
+                } else {
+                    None
+                };
+                Ok((false, instance))
+            })
+            .await?;
+        if accepted {
+            return Ok(());
+        }
+        if let Some(instance) = instance {
+            command["modelSelection"]["instanceId"] = instance;
+        }
+        let listing = self.provider_listing();
+        let pin = |selection: &mut Value| {
+            pin_selection(&listing, selection).map_err(|why| {
+                DispatchError::SelectionRefused(commands::SelectionRefusal::new(
+                    commands::SelectionRefusalKind::Model,
+                    why,
+                ))
+            })
+        };
+        pin(&mut command["modelSelection"])?;
+        if is_family(&command["initialMessage"]["modelSelection"]) {
+            let instance = command["modelSelection"]["instanceId"].clone();
+            let first = &mut command["initialMessage"]["modelSelection"];
+            if first["instanceId"].is_null() && first["provider"].is_null() {
+                first["instanceId"] = instance;
+            }
+            pin(first)?;
+        }
+        Ok(())
+    }
+
     /// [`Self::dispatch_value`] with an ownership check that runs in the command's own
     /// transaction (`guard.rs`).
     pub(crate) async fn dispatch_value_guarded(
@@ -1157,6 +1215,8 @@ impl Inner {
         if let Some(host) = &self.host {
             host.refresh_settings().await;
         }
+        let mut command = command;
+        self.pin_command(&mut command).await?;
         let (command, claimed) = self.claim_attachments(command).await?;
         let command = self.plan_selection(command).await?;
         let command = self.rollback_capabilities(command).await?;
@@ -2216,13 +2276,14 @@ impl Inner {
         input: Value,
         missing_base: MissingBase,
     ) -> Result<Value, LaunchFailure> {
-        self.admit_launch(&input).await?;
+        let mut input = input;
+        self.admit_launch(&mut input).await?;
         self.launch_admitted(input, missing_base).await
     }
 
     /// The launch's admission, before anything is made: the project, the provider instance's
     /// enablement and the provider admission hook. A launch already accepted passes.
-    async fn admit_launch(&self, input: &Value) -> Result<(), LaunchFailure> {
+    async fn admit_launch(&self, input: &mut Value) -> Result<(), LaunchFailure> {
         let command_id = input["commandId"].as_str().unwrap_or_default().to_owned();
         let thread_id = input["threadId"]
             .as_str()
@@ -2248,55 +2309,56 @@ impl Inner {
         // The launch's selection passes the same admission as its `thread.create` will, before
         // a worktree is made for it.
         let listing = self.provider_listing();
-        let selection = input["modelSelection"].clone();
+        let mut selection = input["modelSelection"].clone();
         // A launch into an existing folder binds that folder, not the project's root: it needs
         // no project row here. Its folder must pass the same checks the launch runs, before
         // the project is excused; any other launch still names a project this server has.
         let launch_folder = explicit_launch_folder(input);
         let folder_bound = launch_folder.is_some();
-        let (disabled, rowless) = self
-            .db(move |store| -> Result<(Option<LaunchFailure>, bool), String> {
-                let accepted = store.receipt(&ids.0)?.is_some()
-                    || store.accepted_first_message(&ids.1, &ids.2)?;
-                // T3's `resolve-project` step: a new thread never binds a project this server
-                // lacks. A replay answers from its receipt.
+        let (selection, rowless) = self
+            .db(move |store| -> Result<_, LaunchFailure> {
+                let internal = |error| (error, true);
+                let accepted = store.receipt(&ids.0).map_err(internal)?.is_some()
+                    || store.accepted_first_message(&ids.1, &ids.2).map_err(internal)?;
+                if accepted {
+                    if conn_provider::manifest::is_family(&selection)
+                        && let Some(thread) = store.reader().thread(&ids.2).map_err(internal)?
+                    {
+                        selection = thread["modelSelection"].clone();
+                    }
+                    return Ok((selection, false));
+                }
                 let mut rowless = false;
-                if let (false, Some(project)) = (accepted, &target.0) {
-                    let tx = store.tx()?;
+                if let Some(project) = &target.0 {
+                    let tx = store.tx().map_err(internal)?;
                     let found = tx.project(project);
                     tx.rollback();
-                    if found?.is_none() {
+                    if found.map_err(internal)?.is_none() {
                         if !folder_bound {
-                            return Ok((Some(LaunchFailure::from((format!(
+                            return Err((format!(
                                 "Project {project} was not found. conn_project_list lists this environment's projects."
-                            ), false))), false));
+                            ), false).into());
                         }
                         rowless = true;
                     }
                 }
-                let refusal = match (accepted, host, target) {
-                    (false, Some(host), (Some(project), Some(instance)))
-                        if !host.provider_instance_enabled(Some(&project), &instance) =>
-                    {
-                        Some(LaunchFailure::from((format!(
-                            "Provider instance \"{instance}\" is disabled for project {project}."
-                        ), false)))
-                    }
-                    (false, ..) if selection.is_object() => commands::check_selection(
-                        &listing,
-                        &commands::normalize_model_selection(&selection),
-                    )
-                    .err()
-                    .map(LaunchFailure::from),
-                    _ => None,
-                };
-                Ok((refusal, rowless))
+                if let (Some(host), (Some(project), Some(instance))) = (host, target)
+                    && !host.provider_instance_enabled(Some(&project), &instance)
+                {
+                    return Err((format!(
+                        "Provider instance \"{instance}\" is disabled for project {project}."
+                    ), false).into());
+                }
+                if selection.is_object() {
+                    conn_provider::manifest::pin_selection(&listing, &mut selection)
+                        .map_err(|why| commands::SelectionRefusal::new(
+                            commands::SelectionRefusalKind::Model, why,
+                        ))?;
+                    commands::check_selection(&listing, &commands::normalize_model_selection(&selection))?;
+                }
+                Ok((selection, rowless))
             })
-            .await
-            .map_err(|e| (e, true))?;
-        if let Some(refusal) = disabled {
-            return Err(refusal);
-        }
+            .await?;
         // No project row excuses the launch only when its folder passes the launch's own
         // checks now: the switch is on, the folder exists at its canonical path and no
         // registered project owns it. Nothing is made or registered for it.
@@ -2304,6 +2366,7 @@ impl Inner {
             let project = input["projectId"].as_str().unwrap_or_default();
             self.admit_launch_folder(project, path).await?;
         }
+        input["modelSelection"] = selection;
         Ok(())
     }
 

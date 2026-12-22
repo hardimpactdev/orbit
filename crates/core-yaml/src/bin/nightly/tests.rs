@@ -15,6 +15,10 @@ struct Fake {
 
 impl Backend for Fake {
     fn newer(&mut self, name: &str, pin: &Package) -> Result<Option<Package>> {
+        ensure!(
+            !matches!(name, "claude-code" | "codex" | "agy" | "grok"),
+            "unattended provider lookup"
+        );
         Ok(self
             .updates
             .iter()
@@ -225,4 +229,21 @@ fn pre_one_releases_allow_patch_bumps_only() {
     let current = Version::new(0, 7, 2);
     assert!(releases::allowed_upgrade(&current, &Version::new(0, 7, 3)));
     assert!(!releases::allowed_upgrade(&current, &Version::new(0, 8, 0)));
+}
+
+#[test]
+fn providers_never_enter_the_single_asset_update_path() {
+    let original = Recipe::parse(SOURCE).unwrap();
+    let mut recipe = original.clone();
+    let mut fake = Fake::default();
+    assert_eq!(run(&mut recipe, &mut fake).unwrap(), None);
+    assert_eq!(fake.events, Vec::<String>::new());
+
+    fake.updates.push(("composer", next_patch("composer")));
+    assert_eq!(run(&mut recipe, &mut fake).unwrap(), Some(Outcome::Passed));
+    for name in ["claude-code", "codex", "agy", "grok"] {
+        assert_eq!(recipe.packages[name], original.packages[name]);
+    }
+    assert!(fake.report.contains("composer"));
+    assert!(!fake.proofs.contains(&Proof::AgentExecution));
 }

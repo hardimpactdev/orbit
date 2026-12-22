@@ -12,13 +12,13 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use super::{
-    Author, CheckRun, CommitStatus, Error, Host, HostLock, HostResult, PullRequest, QueueState,
-    Refusal, Repository, TASKS, TRUSTED_AUTHOR_ID, TaskReviews, auto_merge, auto_merge_enabled,
-    auto_merge_projects, check_direct_merge_base, ci_green, ci_not_green, conflicted,
-    connected_repository, default_branch, dependency_group, direct_merge, enqueue, github_error,
-    green_ci, merge_queue_unavailable, outside_author, outside_task, queue_state,
+    Author, Ci, Error, Host, HostLock, HostResult, PullRequest, QueueState, Refusal, Repository,
+    TASKS, TRUSTED_AUTHOR_ID, TaskReviews, admissible, auto_merge, auto_merge_enabled,
+    auto_merge_projects, check_direct_merge_base, ci_not_green, conflicted, connected_repository,
+    default_branch, dependency_group, direct_merge, enqueue, github_error, merge_queue_unavailable,
+    outside_author, outside_task, queue_state,
     red_ci::{Checked, Red, RedCi, TrustedReviewers},
-    resolve_services, reviewed_head, state,
+    resolve_services, state,
     state::FirstCi,
 };
 use crate::github::{Review, workflow_run};
@@ -53,27 +53,7 @@ pub(super) enum Veto {
 /// Refusals that mean the merge queue has nothing to do here.
 const IDLE: [&str; 2] = ["extension.disabled", "source.github_app_required"];
 
-/// Check runs and commit statuses read on one head.
-struct Ci {
-    head: Commit,
-    runs: Vec<CheckRun>,
-    statuses: Vec<CommitStatus>,
-}
-
 impl Ci {
-    async fn read(repository: &Repository, head: Commit) -> HostResult<Self> {
-        let (runs, statuses) = futures::try_join!(
-            repository.github.check_runs(head.as_str()),
-            repository.github.commit_statuses(head.as_str()),
-        )
-        .map_err(github_error)?;
-        Ok(Self {
-            head,
-            runs,
-            statuses,
-        })
-    }
-
     /// The first check run or commit status that finished red.
     fn failure(&self) -> Option<FailedCheck> {
         self.runs
@@ -94,10 +74,6 @@ impl Ci {
                         run: status.target_url.as_deref().and_then(workflow_run),
                     })
             })
-    }
-
-    fn green(&self) -> bool {
-        green_ci(&self.runs, &self.statuses)
     }
 }
 
@@ -560,7 +536,7 @@ async fn reconcile_task(
         if let Some(failed) = ci.failure() {
             state::record_failure(project, number, &head, &failed).await?;
             state::record_first_ci(task, project, number, &head, FirstCi::Failed(&failed)).await?;
-        } else if ci.green() {
+        } else if ci.green {
             state::record_first_ci(task, project, number, &head, FirstCi::Passed).await?;
         }
         Some(ci)
@@ -583,10 +559,10 @@ async fn reconcile_task(
         // infrastructure to run its checks again keeps it only while they still run or the read failed: settled red CI
         // the task does not act on, ignored or past its rounds, is refused as admission says.
         if !acted {
-            let unsettled = matches!(red, Err(_) | Ok(Red::Not)) && !ci.green();
+            let unsettled = matches!(red, Err(_) | Ok(Red::Not)) && !ci.green;
             let keeps = match reviews.admission_refusal(task).await?.as_deref() {
                 Some(super::repairs::MAIN_RED) => {
-                    red.is_err() || !ci.green() || recorded.evicted_for_ci(&head)
+                    red.is_err() || !ci.green || recorded.evicted_for_ci(&head)
                 }
                 Some(super::red_ci::CI_INFRA_FAILURE) => unsettled,
                 _ => false,
@@ -616,7 +592,7 @@ async fn red_ci(
     veto: Veto,
 ) -> HostResult<Red> {
     // Only a settled green head: a rerun still running may yet fail on the head itself.
-    let evicted = ci.green() && recorded.evicted_for_ci(&ci.head);
+    let evicted = ci.green && recorded.evicted_for_ci(&ci.head);
     let group = match recorded.evicted_group(&ci.head) {
         Some(group) if evicted => Some(Ci::read(repository, commit(group)?).await?),
         _ => None,
@@ -837,22 +813,7 @@ impl Admission<'_> {
         {
             return Err(outside_task());
         }
-        let head = reviewed_head(&**reviews, task, pull).await?;
-        if let Some(hold) = state::read(project, pull.number).await?.hold(&head) {
-            return Err(hold);
-        }
-        // A conflicted head never joins the queue: its conflict round, not admission, deals with it.
-        if pull.mergeable == Some(false) {
-            return Err(conflicted(pull.number));
-        }
-        let green = match &self.ci {
-            Some(ci) if ci.head == head => ci.green(),
-            _ => ci_green(repository, &head).await?,
-        };
-        if !green {
-            return Err(ci_not_green());
-        }
-        Ok(head)
+        admissible(&**reviews, task, repository, pull, self.ci.as_ref()).await
     }
 }
 
@@ -907,7 +868,7 @@ async fn reconcile_standalone(
         Some(conflicted(number).code)
     } else if author == Author::App && !trusted_approval(repository, number, &head).await? {
         Some("tasks.pr_merge.review_required")
-    } else if !ci.green() {
+    } else if !ci.green {
         Some(ci_not_green().code)
     } else {
         None

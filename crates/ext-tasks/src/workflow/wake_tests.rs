@@ -1506,6 +1506,7 @@ pub(crate) fn app() -> Application {
 /// The services of [`app`], for a test app that adds its own.
 pub(crate) fn register(services: &mut laravel::container::Registrar) {
     {
+        services.instance(orbit_ext_ai_router::SnapshotFixture::default());
         services.instance(crate::wake::WakeState::default());
         services.instance(crate::park::ParkState::default());
         // Each test app has its own start workers: tests that run at once and share task IDs never skip a resume.
@@ -1523,6 +1524,35 @@ pub(crate) fn register(services: &mut laravel::container::Registrar) {
             Ok(queue)
         });
     }
+}
+
+/// Feed #953's contract cases through the real snapshot decoder and family resolver.
+pub(crate) async fn catalog(case: &str) {
+    tasks_store::sql("INSERT OR IGNORE INTO ai_router_setups (id) VALUES (1)")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let fixture = laravel::resolve::<orbit_ext_ai_router::SnapshotFixture>()
+        .await
+        .unwrap();
+    let cases: Value =
+        serde_json::from_str(include_str!("../../../../contracts/ai-router-models.json")).unwrap();
+    let answer = &cases[case]["answer"];
+    let mut offered = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    for row in answer["data"].as_array().unwrap() {
+        offered
+            .entry(row["provider"].as_str().unwrap())
+            .or_default()
+            .push(row["id"].as_str().unwrap());
+    }
+    *fixture.0.lock().unwrap() = Some(
+        serde_json::to_vec(&json!({
+            "collected_at":"2026-12-22T00:00:00Z", "accounts":[], "providers":[],
+            "models":answer["data"], "catalog":answer["catalog"], "offered":offered,
+        }))
+        .unwrap(),
+    );
 }
 
 /// The test's Fake, its task instance `power`.
@@ -5628,4 +5658,161 @@ async fn dispatch_policy_existing_saved_turn_stays_verbatim(_app: Application) {
     let fake = fake("awake").await;
     start_claimed(&fake.host(), group.id, None).await.unwrap();
     assert_eq!(*fake.prompts.lock().unwrap(), [expected]);
+}
+
+#[laravel::test(app = app)]
+async fn task_family_wake_binds_after_promotion_and_lost_ack_replays(_app: Application) {
+    use crate::roles;
+    let group = interactive_started().await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let Step::Agent(active) = store::workflow(group.id).await.unwrap().unwrap().step else {
+        panic!("no queued agent");
+    };
+    catalog("pin").await;
+    roles::set_project(
+        1,
+        &json!({"implementer":{"provider_instance_id":"codex","model":"astra","effort":"high"}}),
+    )
+    .await
+    .unwrap();
+    let before = roles::required_models(&*host, group.id, 1).await.unwrap();
+    assert_eq!(before, ["gpt-6.3-astra", "claude-opus-5-5"]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    start_claimed(&host, group.id, None).await.unwrap();
+    assert_eq!(roles::turns(active.id).await.unwrap(), Vec::<Value>::new());
+    catalog("clear").await;
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.timeout", "Lost reply."));
+    gate.notify_one();
+    woken(&fake).await;
+    let turns = roles::turns(active.id).await.unwrap();
+    assert_eq!(turns[0]["state"], "pending");
+    assert_eq!(turns[0]["model"], "gpt-6.10-astra");
+    assert_eq!(
+        roles::project_view(1).await.unwrap()["implementer"]["model"],
+        "astra"
+    );
+
+    // A resumed start must not need the now unavailable family, even before dispatch.
+    catalog("unavailable").await;
+    *fake.turn_refusal.lock().unwrap() = None;
+    assert_eq!(
+        roles::required_models(&*host, group.id, 1).await.unwrap(),
+        ["gpt-6.10-astra", "claude-opus-5-5"]
+    );
+    // A changed guard blocks the replay but cannot invalidate the first send.
+    tasks_store::set_applied_policy(group.id, Some(r#"{"allowed_models":["gpt-6.3-astra"]}"#))
+        .await
+        .unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
+    assert_eq!(roles::turns(active.id).await.unwrap(), turns);
+    assert_eq!(fake.targets.lock().unwrap().len(), 1);
+    tasks_store::set_applied_policy(group.id, Some("default"))
+        .await
+        .unwrap();
+    lifecycle::start(Arc::clone(&host), group.id, lifecycle::Start::default())
+        .await
+        .unwrap();
+    let op = fake
+        .operation_inputs()
+        .into_iter()
+        .find(|(_, kind, _)| kind == "tasks.provision")
+        .unwrap()
+        .0;
+    assert_eq!(
+        fake.settle(op).await.unwrap().status,
+        OperationStatus::Succeeded
+    );
+    let ids = fake.request_ids.lock().unwrap().clone();
+    assert_eq!(ids, [ids[0], ids[0]]);
+    let targets = fake.targets.lock().unwrap().clone();
+    assert_eq!(targets[0], targets[1]);
+    let rpc::TaskTurnTarget::New { model, .. } = &targets[0] else {
+        panic!("no launch")
+    };
+    assert_eq!(model.model, "gpt-6.10-astra");
+    assert_eq!(model.instance_id, "codex");
+    assert_eq!(model.effort.as_deref(), Some("high"));
+    let turns = roles::turns(active.id).await.unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["state"], "accepted");
+    let agent = store::agent(active.id).await.unwrap();
+    let replay = roles::freeze(&*host, group.id, 1, &agent, group.title, ids[0])
+        .await
+        .unwrap();
+    assert_eq!(replay.selection.turn_model(), *model);
+}
+
+#[laravel::test(app = app)]
+async fn task_family_fixed_guard_denies_promotion_and_only_refused_request_reselects(
+    _app: Application,
+) {
+    use crate::roles;
+    let group = interactive_started().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let Step::Agent(active) = store::workflow(group.id).await.unwrap().unwrap().step else {
+        panic!("no queued agent");
+    };
+    let policy = r#"{"allowed_models":["gpt-6.3-astra","claude-opus-5-5"]}"#;
+    tasks_store::set_applied_policy(group.id, Some(policy))
+        .await
+        .unwrap();
+    let input = roles::SetInput::parse(
+        &json!({"provider_instance_id":"codex","model":"astra","expected_revision":0}),
+    )
+    .unwrap();
+    catalog("pin").await;
+    let saved = roles::set(&*host, group.id, Role::Implementer, input.clone())
+        .await
+        .unwrap();
+    assert_eq!(saved["model"], "astra");
+    catalog("unavailable").await;
+    start_claimed(&host, group.id, None).await.unwrap();
+    assert_eq!(roles::turns(active.id).await.unwrap(), Vec::<Value>::new());
+    assert!(
+        tasks::find(group.id)
+            .await
+            .unwrap()
+            .attention
+            .unwrap()
+            .message
+            .unwrap()
+            .contains("pin")
+    );
+    catalog("clear").await;
+    let denied = roles::set(&*host, group.id, Role::Implementer, input)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code, "tasks.model_not_allowed");
+    let quota = lifecycle::Start::parse(br#"{"max_requests":12}"#).unwrap();
+    let denial = lifecycle::start(Arc::clone(&host), group.id, quota)
+        .await
+        .unwrap_err();
+    assert_eq!(denial.code, "validation_failed");
+    start_claimed(&host, group.id, None).await.unwrap();
+    let refused = roles::turns(active.id).await.unwrap();
+    assert_eq!(refused[0]["model"], "gpt-6.10-astra");
+    assert_eq!(refused[0]["state"], "refused");
+    assert!(fake.targets.lock().unwrap().is_empty());
+    assert_eq!(
+        tasks_store::applied_policy(group.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(policy)
+    );
+
+    catalog("pin").await;
+    start_claimed(&host, group.id, None).await.unwrap();
+    let turns = roles::turns(active.id).await.unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["state"], "accepted");
+    assert_eq!(turns[0]["model"], "gpt-6.3-astra");
+    let targets = fake.targets.lock().unwrap();
+    let [rpc::TaskTurnTarget::New { model, .. }] = targets.as_slice() else {
+        panic!("expected one launch")
+    };
+    assert_eq!(model.model, turns[0]["model"]);
 }

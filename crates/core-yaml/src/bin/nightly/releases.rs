@@ -11,7 +11,7 @@ use super::github::output;
 
 #[path = "asset.rs"]
 mod asset;
-use asset::{CODEX_ASSET, CODEX_REPO, CODEX_TAG, GitHubRelease};
+use asset::GitHubRelease;
 
 #[derive(Deserialize)]
 struct NodeRelease {
@@ -182,7 +182,6 @@ pub(super) fn newer(name: &str, pin: &Package) -> Result<Option<Package>> {
         "vp" => github_release("voidzero-dev/vite-plus", "v", &current, |_| {
             "vp-x86_64-unknown-linux-gnu.tar.gz".into()
         })?,
-        "codex" => github_release(CODEX_REPO, CODEX_TAG, &current, |_| CODEX_ASSET.into())?,
         "mailpit" => github_release("axllent/mailpit", "v", &current, |_| {
             "mailpit-linux-amd64.tar.gz".into()
         })?,
@@ -345,8 +344,9 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            error
-                .contains("not https://github.com/example/monorepo/releases/download/tool-v0.7.5/"),
+            error.contains(
+                "expected https://github.com/example/monorepo/releases/download/tool-v0.7.5/"
+            ),
             "{error}"
         );
         let mut moved = release(

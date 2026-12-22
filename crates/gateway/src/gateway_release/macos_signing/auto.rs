@@ -37,9 +37,9 @@ use orbit_gateway_core::db::{
 use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::macos_signing::{
     ANNOTATOR_REPOSITORY, APPROVED_REPOSITORY, ApprovedArtifact, ApprovedRelease, BinaryTarget,
-    ReleaseTarget, RetainedOutcome, RetainedSignedArtifact, SignArtifactRequest, SignError,
-    SignedCefRuntimeBinding, SigningTimeouts, error_code, hub_caller,
-    lookup_retained_darwin_technician, sign_artifact_retained_with_timeouts,
+    OPERATOR_REPOSITORY, ReleaseTarget, RetainedOutcome, RetainedSignedArtifact,
+    SignArtifactRequest, SignError, SignedCefRuntimeBinding, SigningTimeouts, error_code,
+    hub_caller, lookup_retained_darwin_technician, sign_artifact_retained_with_timeouts,
 };
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
@@ -47,9 +47,9 @@ use orbit_proto::macos_signing::{
     COMMANDER_FLAT_CEF_HELPERS, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
     COMMANDER_NESTED_CEF_HOST_HELPERS, COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
     MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_EXTRACTED_BYTES,
-    ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY, ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY,
-    ORBIT_CEF_VERSION_PLIST_KEY, RemoteControlLaunchAgent, SIGNING_HOST, Sha256Hex,
-    is_valid_release_version, is_valid_source_commit,
+    OPERATOR_NATIVE_BUNDLE_PATH, OPERATOR_STT_BUNDLE_PATH, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
+    ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY, RemoteControlLaunchAgent,
+    SIGNING_HOST, Sha256Hex, is_valid_release_version, is_valid_source_commit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -150,14 +150,19 @@ const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
 /// Expected Station manifest schema version matching `conn/apps/server/tools/release/release-lib.mjs`.
 const STATION_MANIFEST_SCHEMA: u32 = 1;
 
-const MINI_SIGNING_PRODUCTS: [SigningProduct; 6] = [
+const MINI_SIGNING_PRODUCTS: [SigningProduct; 7] = [
     SigningProduct::AgentStation,
     SigningProduct::DarwinTechnician,
     SigningProduct::Commander,
     SigningProduct::OrbitApp,
     SigningProduct::RemoteControl,
     SigningProduct::Annotator,
+    SigningProduct::Operator,
 ];
+
+/// Maximum byte length allowed for an Operator helper relative symlink target inside an unsigned
+/// ZIP archive (`../Resources/<name>`).
+const MAX_OPERATOR_SYMLINK_TARGET_BYTES: u64 = 256;
 
 /// Maximum byte length accepted for an outer `.sha256` sidecar file inside a verified signing
 /// artifact ZIP (for example `annotator-<semver>-macos-arm64-unsigned.zip.sha256`).
@@ -319,7 +324,14 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
         .await
         .ok()
         .map(|caller| caller.idempotency_scope);
-    let commander_ios = crate::gateway_release::polar::settled_watermark().await?;
+    let commander_ios = crate::gateway_release::polar::settled_watermark_for(
+        orbit_proto::polar_release::ApprovedPolarApp::Commander,
+    )
+    .await?;
+    let operator_ios = crate::gateway_release::polar::settled_watermark_for(
+        orbit_proto::polar_release::ApprovedPolarApp::Operator,
+    )
+    .await?;
     Ok(SigningSettledWatermarks {
         agent_station: latest_settled_watermark(
             caller_scope.as_deref(),
@@ -343,6 +355,9 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
         commander_ios,
         annotator: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::Annotator)
             .await?,
+        operator: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::Operator)
+            .await?,
+        operator_ios,
     })
 }
 
@@ -824,10 +839,13 @@ pub(crate) fn extract_and_bind_artifact_zip(
             extract_orbit_outer_zip(candidate, &mut archive)
         }
         SigningProduct::Annotator => extract_annotator_outer_zip(candidate, &mut archive),
-        SigningProduct::CommanderIos => Err(SignError::PolicyViolation(
-            "CommanderIos signing inputs are orchestrated by Polar release, not mini signing"
-                .into(),
-        )),
+        SigningProduct::Operator => extract_operator_outer_zip(candidate, &mut archive),
+        SigningProduct::CommanderIos | SigningProduct::OperatorIos => {
+            Err(SignError::PolicyViolation(format!(
+                "{} signing inputs are orchestrated by Polar release, not mini signing",
+                candidate.product.id()
+            )))
+        }
     }
 }
 
@@ -2770,6 +2788,530 @@ fn verify_annotator_unsigned_zip(
     Ok(())
 }
 
+fn extract_operator_outer_zip(
+    candidate: &VerifiedCiSigningInput,
+    archive: &mut zip::ZipArchive<File>,
+) -> Result<BoundSigningInput, SignError> {
+    let max_zip = candidate.product.contract().max_inner_payload_bytes;
+    let entries = read_checked_flat_zip_entries(archive, 2, |name| {
+        if name.starts_with("operator-") && name.ends_with("-macos-arm64-unsigned.zip") {
+            Ok(max_zip)
+        } else if name.starts_with("operator-")
+            && name.ends_with("-macos-arm64-unsigned.zip.sha256")
+        {
+            Ok(MAX_SIDECAR_SHA256_BYTES)
+        } else {
+            Err(SignError::ArchiveInvalid(format!(
+                "unexpected file {name:?} in verified Operator signing artifact"
+            )))
+        }
+    })?;
+
+    let mut zip_entry = None;
+    let mut sha_entry = None;
+    for (name, bytes) in entries {
+        if name.ends_with(".zip.sha256") {
+            sha_entry = Some((name, bytes));
+        } else if name.ends_with(".zip") {
+            zip_entry = Some((name, bytes));
+        }
+    }
+    let (Some((zip_name, zip_bytes)), Some((sha_name, sha_bytes))) = (zip_entry, sha_entry) else {
+        return Err(SignError::ArchiveInvalid(
+            "verified Operator signing artifact must contain exactly one unsigned ZIP and one .sha256 sidecar".into(),
+        ));
+    };
+
+    let expected_sha_name = format!("{zip_name}.sha256");
+    if sha_name != expected_sha_name {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Operator checksum sidecar {sha_name:?} does not match unsigned ZIP {zip_name:?}"
+        )));
+    }
+
+    let version = zip_name
+        .strip_prefix("operator-")
+        .and_then(|rest| rest.strip_suffix("-macos-arm64-unsigned.zip"))
+        .ok_or_else(|| {
+            SignError::ArchiveInvalid(format!("unexpected Operator ZIP name {zip_name:?}"))
+        })?
+        .to_owned();
+    if !is_valid_release_version(&version) {
+        return Err(SignError::ValidationFailed(format!(
+            "invalid Operator release version {version:?} in {zip_name:?}"
+        )));
+    }
+    if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
+        return Err(SignError::ArchiveInvalid(
+            "extracted Operator unsigned archive is missing PK local ZIP header".into(),
+        ));
+    }
+
+    let actual_bytes = zip_bytes.len() as u64;
+    let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&zip_bytes));
+    let actual_sha = Sha256Hex::parse(&actual_sha_hex)
+        .ok_or_else(|| SignError::Internal("computed Operator SHA-256 invalid".into()))?;
+
+    let sha_text = std::str::from_utf8(&sha_bytes).map_err(|_| {
+        SignError::ArchiveInvalid("Operator .sha256 sidecar is not valid UTF-8".into())
+    })?;
+    let expected_sidecar_line = format!("{actual_sha_hex}  {zip_name}");
+    if !constant_time_eq(
+        sha_text.trim_end_matches(['\r', '\n']).as_bytes(),
+        expected_sidecar_line.as_bytes(),
+    ) {
+        return Err(SignError::PolicyViolation(
+            "Operator .sha256 sidecar digest or filename does not match extracted unsigned ZIP"
+                .into(),
+        ));
+    }
+
+    verify_operator_unsigned_zip(&zip_bytes, &version, &candidate.source_commit)?;
+
+    let release = ApprovedRelease::new(
+        ReleaseTarget::Operator,
+        OPERATOR_REPOSITORY,
+        version,
+        candidate.source_commit.clone(),
+        actual_sha.clone(),
+    )?;
+
+    Ok(BoundSigningInput {
+        artifact: ApprovedArtifact::App(release),
+        input_sha256: actual_sha,
+        input_bytes: actual_bytes,
+        payload_bytes: zip_bytes,
+    })
+}
+
+fn validate_operator_helper_symlink(
+    app_prefix: &str,
+    entry_name: &str,
+    target: &str,
+) -> Option<String> {
+    let rel = entry_name.strip_prefix(app_prefix)?;
+    for nested in [OPERATOR_NATIVE_BUNDLE_PATH, OPERATOR_STT_BUNDLE_PATH] {
+        let Some(after_nested) = rel.strip_prefix(nested) else {
+            continue;
+        };
+        let Some(name) = after_nested.strip_prefix("/Contents/MacOS/") else {
+            continue;
+        };
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.starts_with("._")
+            || name == ".DS_Store"
+            || name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        {
+            return None;
+        }
+        if target == format!("../Resources/{name}") {
+            return Some(format!("{app_prefix}{nested}/Contents/Resources/{name}"));
+        }
+        return None;
+    }
+    None
+}
+
+fn verify_operator_unsigned_zip(
+    zip_bytes: &[u8],
+    expected_version: &str,
+    expected_commit: &str,
+) -> Result<(), SignError> {
+    let mut inner = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|err| {
+        SignError::ArchiveInvalid(format!("Operator inner archive is not a valid ZIP: {err}"))
+    })?;
+    if inner.is_empty() || inner.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Operator inner ZIP entry count {} must be within 1..={MAX_ARCHIVE_ENTRIES}",
+            inner.len()
+        )));
+    }
+
+    let policy = ReleaseTarget::Operator.policy();
+    let app_prefix = format!("{}/", policy.bundle_name());
+    let macos_prefix = format!("{app_prefix}Contents/MacOS/");
+    let info_plist_path = format!("{app_prefix}Contents/Info.plist");
+    let icon_path = format!("{app_prefix}{}", policy.bundle.icon_relative_path());
+    let native_prefix = format!("{app_prefix}{OPERATOR_NATIVE_BUNDLE_PATH}/");
+    let native_macos_prefix = format!("{native_prefix}Contents/MacOS/");
+    let native_info_plist_path = format!("{native_prefix}Contents/Info.plist");
+    let stt_prefix = format!("{app_prefix}{OPERATOR_STT_BUNDLE_PATH}/");
+    let stt_macos_prefix = format!("{stt_prefix}Contents/MacOS/");
+    let stt_info_plist_path = format!("{stt_prefix}Contents/Info.plist");
+
+    let mut seen_names = HashSet::with_capacity(inner.len());
+    let mut regular_or_dir_paths = HashSet::with_capacity(inner.len());
+    let mut symlink_resolved_targets: Vec<(String, String)> = Vec::new();
+    let mut macos_entries = BTreeSet::new();
+    let mut native_macos_entries = BTreeSet::new();
+    let mut stt_macos_entries = BTreeSet::new();
+    let mut info_plist_bytes: Option<Vec<u8>> = None;
+    let mut native_info_plist_bytes: Option<Vec<u8>> = None;
+    let mut stt_info_plist_bytes: Option<Vec<u8>> = None;
+    let mut icon_present = false;
+
+    for index in 0..inner.len() {
+        let mut entry = inner.by_index(index).map_err(|err| {
+            SignError::ArchiveInvalid(format!("read Operator inner ZIP entry {index}: {err}"))
+        })?;
+        let name = entry
+            .name()
+            .map_err(|err| {
+                SignError::ArchiveInvalid(format!(
+                    "invalid Operator inner ZIP entry name at {index}: {err}"
+                ))
+            })?
+            .into_owned();
+        if name.is_empty()
+            || name.starts_with('/')
+            || name.contains('\\')
+            || name.as_bytes().contains(&0)
+            || name.split('/').any(|seg| seg == "..")
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unsafe path {name:?} in Operator unsigned ZIP"
+            )));
+        }
+        let folded_name = name.trim_end_matches('/').to_ascii_lowercase();
+        if !seen_names.insert(folded_name) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "duplicate or case-colliding entry {name:?} in Operator unsigned ZIP"
+            )));
+        }
+        if name.contains("_CodeSignature") {
+            return Err(SignError::PolicyViolation(format!(
+                "unsigned Operator ZIP unexpectedly contains code signature metadata {name:?}"
+            )));
+        }
+        if name
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|leaf| leaf.starts_with("._"))
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "AppleDouble entry {name:?} refused in Operator unsigned ZIP"
+            )));
+        }
+        if name != policy.bundle_name() && !name.starts_with(&app_prefix) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unexpected top-level entry {name:?} outside {app_prefix:?} in Operator unsigned ZIP"
+            )));
+        }
+
+        if entry.is_symlink() {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_OPERATOR_SYMLINK_TARGET_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Operator symlink entry {name:?} target length {declared} is out of bounds"
+                )));
+            }
+            let mut target_bytes = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_OPERATOR_SYMLINK_TARGET_BYTES.saturating_add(1))
+                .read_to_end(&mut target_bytes)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!(
+                        "read Operator symlink target {name:?}: {err}"
+                    ))
+                })?;
+            if target_bytes.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Operator symlink {name:?} target length disagreed with ZIP header"
+                )));
+            }
+            let target = String::from_utf8(target_bytes).map_err(|_| {
+                SignError::ArchiveInvalid(format!(
+                    "Operator symlink {name:?} target is not valid UTF-8"
+                ))
+            })?;
+            let Some(resolved) = validate_operator_helper_symlink(&app_prefix, &name, &target)
+            else {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "symlink entry {name:?} -> {target:?} refused in Operator unsigned ZIP"
+                )));
+            };
+            symlink_resolved_targets.push((name, resolved));
+            continue;
+        }
+
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170_000;
+            if kind != 0 && kind != 0o100_000 && kind != 0o040_000 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "non-regular entry {name:?} (mode {mode:#o}) in Operator unsigned ZIP"
+                )));
+            }
+        }
+
+        // Record non-symlink paths (and their implicit parent directories) so helper symlinks can
+        // be verified against real existing targets under that helper's `Contents/Resources/`.
+        let trimmed = name.trim_end_matches('/');
+        regular_or_dir_paths.insert(trimmed.to_owned());
+        let mut cur = trimmed;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if !regular_or_dir_paths.insert(parent.to_owned()) {
+                break;
+            }
+            cur = parent;
+        }
+
+        if entry.is_dir() {
+            continue;
+        }
+
+        if let Some(rel) = name.strip_prefix(&macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under Contents/MacOS/"
+                )));
+            }
+            macos_entries.insert(rel.to_owned());
+        } else if let Some(rel) = name.strip_prefix(&native_macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under {OPERATOR_NATIVE_BUNDLE_PATH}/Contents/MacOS/"
+                )));
+            }
+            native_macos_entries.insert(rel.to_owned());
+        } else if let Some(rel) = name.strip_prefix(&stt_macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under {OPERATOR_STT_BUNDLE_PATH}/Contents/MacOS/"
+                )));
+            }
+            stt_macos_entries.insert(rel.to_owned());
+        } else if name == info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Operator Info.plist size {declared} must be within 1..={MAX_COMMANDER_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!("read Operator Info.plist: {err}"))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "Operator Info.plist extracted length disagreed with ZIP header".into(),
+                ));
+            }
+            info_plist_bytes = Some(raw);
+        } else if name == native_info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "OperatorNative Info.plist size {declared} must be within 1..={MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!("read OperatorNative Info.plist: {err}"))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "OperatorNative Info.plist extracted length disagreed with ZIP header".into(),
+                ));
+            }
+            native_info_plist_bytes = Some(raw);
+        } else if name == stt_info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "OperatorSTT Info.plist size {declared} must be within 1..={MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_CEF_HOST_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!("read OperatorSTT Info.plist: {err}"))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "OperatorSTT Info.plist extracted length disagreed with ZIP header".into(),
+                ));
+            }
+            stt_info_plist_bytes = Some(raw);
+        } else if name == icon_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_ARCHIVE_BYTES {
+                return Err(SignError::PolicyViolation(format!(
+                    "Operator app icon {icon_path:?} size {declared} must be non-empty and within bounds"
+                )));
+            }
+            let mut probe = [0u8; 4];
+            let read = entry.read(&mut probe).map_err(|err| {
+                SignError::ArchiveInvalid(format!("read Operator app icon {icon_path:?}: {err}"))
+            })?;
+            if read == 0 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Operator app icon {icon_path:?} extracted empty despite header size {declared}"
+                )));
+            }
+            icon_present = true;
+        }
+    }
+
+    for (link_name, resolved_target) in &symlink_resolved_targets {
+        if !regular_or_dir_paths.contains(resolved_target) {
+            return Err(SignError::PolicyViolation(format!(
+                "Operator helper symlink {link_name:?} target {resolved_target:?} does not exist as a regular resource"
+            )));
+        }
+    }
+
+    if !icon_present {
+        return Err(SignError::PolicyViolation(format!(
+            "Operator unsigned ZIP is missing required app icon {icon_path}"
+        )));
+    }
+
+    let expected_macos: BTreeSet<String> = [policy.bundle.executable_name().to_owned()].into();
+    if macos_entries != expected_macos {
+        return Err(SignError::PolicyViolation(format!(
+            "Operator Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
+        )));
+    }
+    let expected_native_macos: BTreeSet<String> = ["operator-native".to_owned()].into();
+    if native_macos_entries != expected_native_macos {
+        return Err(SignError::PolicyViolation(format!(
+            "OperatorNative Contents/MacOS entries {native_macos_entries:?} did not match exact approved set {expected_native_macos:?}"
+        )));
+    }
+    let expected_stt_macos: BTreeSet<String> = ["operator-stt".to_owned()].into();
+    if stt_macos_entries != expected_stt_macos {
+        return Err(SignError::PolicyViolation(format!(
+            "OperatorSTT Contents/MacOS entries {stt_macos_entries:?} did not match exact approved set {expected_stt_macos:?}"
+        )));
+    }
+
+    let Some(plist_raw) = info_plist_bytes else {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Operator unsigned ZIP is missing {info_plist_path}"
+        )));
+    };
+    let plist_xml = std::str::from_utf8(&plist_raw).map_err(|_| {
+        SignError::PolicyViolation("Operator Info.plist is not valid UTF-8 XML".into())
+    })?;
+    let plist = parse_top_level_plist_values(plist_xml)?;
+
+    let require_str = |key: &str, want: &str| -> Result<(), SignError> {
+        match plist.strings.get(key).map(String::as_str) {
+            Some(actual) if actual == want => Ok(()),
+            Some(actual) => Err(SignError::PolicyViolation(format!(
+                "Operator Info.plist {key} ({actual:?}) does not match expected {want:?}"
+            ))),
+            None => Err(SignError::PolicyViolation(format!(
+                "Operator Info.plist is missing required string key {key}"
+            ))),
+        }
+    };
+    require_str("CFBundleIdentifier", policy.bundle_id())?;
+    require_str("CFBundleExecutable", policy.bundle.executable_name())?;
+    require_str("CFBundleName", "Operator")?;
+    require_str("CFBundleDisplayName", "Operator")?;
+    require_str("CFBundlePackageType", "APPL")?;
+    require_str("CFBundleShortVersionString", expected_version)?;
+    require_str(policy.bundle.source_commit_plist_key(), expected_commit)?;
+    match plist.strings.get("CFBundleIconFile").map(String::as_str) {
+        Some(actual) if policy.bundle.matches_icon_plist_value(actual) => {}
+        Some(actual) => {
+            return Err(SignError::PolicyViolation(format!(
+                "Operator Info.plist CFBundleIconFile ({actual:?}) does not match expected {:?}",
+                policy.bundle.icon_name()
+            )));
+        }
+        None => {
+            return Err(SignError::PolicyViolation(
+                "Operator Info.plist is missing required string key CFBundleIconFile".into(),
+            ));
+        }
+    }
+    for key in &plist.present_keys {
+        if key == policy.bundle.source_commit_plist_key()
+            || matches!(
+                key.as_str(),
+                "OperatorBuildDate" | "OperatorDesignKitCommit"
+            )
+        {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        if lower.starts_with("orbit")
+            || lower.starts_with("annotator")
+            || lower.starts_with("operator")
+            || lower.contains("cef")
+            || lower.contains("chromium")
+            || lower.contains("bootstrap")
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "Operator Info.plist contains disallowed key {key:?}"
+            )));
+        }
+    }
+
+    for (label, plist_bytes, plist_path, expected_id, expected_exec) in [
+        (
+            "OperatorNative",
+            native_info_plist_bytes,
+            native_info_plist_path.as_str(),
+            ApprovedHelper::OperatorNative.identifier(),
+            "operator-native",
+        ),
+        (
+            "OperatorSTT",
+            stt_info_plist_bytes,
+            stt_info_plist_path.as_str(),
+            ApprovedHelper::OperatorStt.identifier(),
+            "operator-stt",
+        ),
+    ] {
+        let Some(raw) = plist_bytes else {
+            return Err(SignError::ArchiveInvalid(format!(
+                "Operator unsigned ZIP is missing {plist_path}"
+            )));
+        };
+        let xml = std::str::from_utf8(&raw).map_err(|_| {
+            SignError::PolicyViolation(format!("{label} Info.plist is not valid UTF-8 XML"))
+        })?;
+        let parsed = parse_top_level_plist_values(xml)?;
+        for (key, want) in [
+            ("CFBundleIdentifier", expected_id),
+            ("CFBundleExecutable", expected_exec),
+            ("CFBundlePackageType", "APPL"),
+        ] {
+            match parsed.strings.get(key).map(String::as_str) {
+                Some(actual) if actual == want => {}
+                Some(actual) => {
+                    return Err(SignError::PolicyViolation(format!(
+                        "{label} Info.plist {key} ({actual:?}) does not match expected {want:?}"
+                    )));
+                }
+                None => {
+                    return Err(SignError::PolicyViolation(format!(
+                        "{label} Info.plist is missing required string key {key}"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 struct TopLevelPlistValues {
     present_keys: BTreeSet<String>,
     strings: BTreeMap<String, String>,
@@ -3141,7 +3683,8 @@ pub(crate) async fn check_signing_fleet_ready(
         | SigningProduct::Commander
         | SigningProduct::OrbitApp
         | SigningProduct::RemoteControl
-        | SigningProduct::Annotator => {
+        | SigningProduct::Annotator
+        | SigningProduct::Operator => {
             // App signing capability depends strictly on the compatible Technician release
             // selected by this Hub's fleet rollout — never on the app's own `source_commit`, so
             // app-only builds ahead of the last agent commit sign immediately while protocol
@@ -3167,10 +3710,13 @@ pub(crate) async fn check_signing_fleet_ready(
                 });
             }
         }
-        SigningProduct::CommanderIos => {
+        SigningProduct::CommanderIos | SigningProduct::OperatorIos => {
             return Ok(SigningFleetReadiness::NotConfigured {
                 code: error_code::POLICY_VIOLATION,
-                message: "CommanderIos is orchestrated by Polar release, not mini signing".into(),
+                message: format!(
+                    "{} is orchestrated by Polar release, not mini signing",
+                    candidate.product.id()
+                ),
             });
         }
     }

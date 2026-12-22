@@ -327,11 +327,14 @@ fn a_session_the_service_ends_replaces_only_its_own_view(cx: &mut TestAppContext
         .read_with(cx, |host, _| host.session_id())
         .unwrap_or_else(|| panic!("session"));
     let kept = hosts[1].read_with(cx, |host, _| (host.session_id(), host.views_for_test()));
-    service.inject(&RuntimeEvent::Message(ServiceToShell::SessionClosed {
-        request_id: None,
-        session_id: gone,
-        reason: conn_panel_service_proto::CloseReason::Expired,
-    }));
+    service.inject(&RuntimeEvent::Message(
+        ServiceToShell::SessionClosed {
+            request_id: None,
+            session_id: gone,
+            reason: conn_panel_service_proto::CloseReason::Expired,
+        },
+        service.reply_handle(),
+    ));
     cx.run_until_parked();
     assert_ne!(
         hosts[0].read_with(cx, |host, _| host.session_id()),
@@ -609,6 +612,7 @@ fn record(document: u64, nav_seq: u64) -> crate::isolated_surface::PageRecord {
         page: conn_web_proto::PageId(1),
         document: Some(conn_web_proto::DocumentId(document)),
         nav_seq,
+        url: String::new(),
         incarnation: Some(conn_web::ipc::ProcessIncarnation {
             pid: 4242,
             start_time_us: 99,
@@ -657,6 +661,56 @@ fn a_recovered_page_with_the_same_document_keeps_nodes_and_webmcp(cx: &mut TestA
             vec!["theme", "context"],
             "theme and context again, no bridge or synthesized load"
         );
+    });
+}
+
+#[gpui_kit::test]
+fn a_recovered_page_keeps_its_live_route(cx: &mut TestAppContext) {
+    let snapshot = left_session(cx, remote_panel(), "env:a", None);
+    let session = snapshot.session_id;
+    let service = AutoService::new();
+    service.leave_running(vec![snapshot]);
+    let (_dir, ledger) = ledger_for(Some(&service), &[("env:a\u{1f}orbit", session)]);
+    install(cx, &service, Some(ledger));
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let routed = hosts[0].read_with(cx, |host, _| format!("{}#/tasks", host.target_url));
+    hosts[0].update(cx, |host, cx| {
+        // The view heard the live route before the takeover was handled.
+        host.surface_event_for_test(
+            &SurfaceEvent::AddressChanged {
+                url: routed.clone(),
+            },
+            cx,
+        );
+        let mut live = record(7, 3);
+        live.url.clone_from(&routed);
+        host.surface_event_for_test(&SurfaceEvent::Reattached(live), cx);
+    });
+    cx.run_until_parked();
+    hosts[0].read_with(cx, |host, _| {
+        assert_eq!(
+            host.address.as_deref(),
+            Some(routed.as_str()),
+            "#/tasks kept"
+        );
+        assert!(
+            host.current_url().ends_with("#/tasks"),
+            "{}",
+            host.current_url()
+        );
+    });
+
+    // With no live address, the configured URL.
+    let snapshot = left_session(cx, remote_panel(), "env:b", None);
+    let session = snapshot.session_id;
+    let service = AutoService::new();
+    service.leave_running(vec![snapshot]);
+    let (_dir, ledger) = ledger_for(Some(&service), &[("env:b\u{1f}orbit", session)]);
+    install(cx, &service, Some(ledger));
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:b"))]);
+    hosts[0].update(cx, |host, cx| {
+        host.surface_event_for_test(&SurfaceEvent::Reattached(record(7, 3)), cx);
+        assert_eq!(host.address.as_deref(), Some(host.target_url.as_str()));
     });
 }
 
@@ -914,4 +968,522 @@ fn a_record_naming_another_owners_session_is_forgotten_not_closed(cx: &mut TestA
         hosts[0].read_with(cx, |host, _| host.session_id()),
         Some(session)
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The link drops while the service survives
+// ---------------------------------------------------------------------------------------------
+
+fn session_of(host: &Entity<WebPanelHost>, cx: &mut TestAppContext) -> BridgeSessionId {
+    host.read_with(cx, |host, _| host.session_id())
+        .unwrap_or_else(|| panic!("a session"))
+}
+
+fn views(hosts: &[Entity<WebPanelHost>], cx: &mut TestAppContext) -> Vec<usize> {
+    hosts
+        .iter()
+        .map(|host| host.read_with(cx, |host, _| host.views_for_test()))
+        .collect()
+}
+
+/// The session a command names, if it names one.
+fn named(command: &ShellToService) -> Option<BridgeSessionId> {
+    match command {
+        ShellToService::AttachSession { session_id, .. }
+        | ShellToService::UpdateSession { session_id, .. }
+        | ShellToService::UpdateRequestsScope { session_id, .. }
+        | ShellToService::SetMcpContext { session_id, .. }
+        | ShellToService::SetMcpEditorVisible { session_id, .. }
+        | ShellToService::CloseSession { session_id, .. }
+        | ShellToService::BeginRequestsClose { session_id, .. }
+        | ShellToService::RevokeNodes { session_id, .. }
+        | ShellToService::NotifyNodesUserInput { session_id, .. }
+        | ShellToService::PushSseEvent { session_id, .. } => Some(*session_id),
+        _ => None,
+    }
+}
+
+fn closes(commands: &[ShellToService], session: BridgeSessionId) -> usize {
+    commands
+        .iter()
+        .filter(|command| matches!(command, ShellToService::CloseSession { session_id, .. } if *session_id == session))
+        .count()
+}
+
+fn test_connection() -> conn_client::Connection {
+    conn_client::Connection::start(
+        conn_client::ServerConfig {
+            http_base_url: url::Url::parse("http://127.0.0.1:1")
+                .unwrap_or_else(|err| panic!("{err}")),
+            credential: conn_client::Credential::Bearer("tok".to_owned()),
+        },
+        conn_ui::RT.handle(),
+    )
+    .0
+}
+
+fn moved_thread(owner: &str) -> WebPanelContext {
+    let mut moved = context(owner);
+    moved.thread_id = Some("another-thread".to_owned());
+    moved
+}
+
+#[gpui_kit::test]
+fn a_surviving_service_reattaches_every_session_in_place(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(
+        cx,
+        vec![
+            (static_panel(), context("env:a")),
+            (remote_panel(), context("env:a")),
+            (plain_panel(), context("env:a")),
+        ],
+    );
+    hosts[0].update(cx, |host, cx| {
+        host.set_connection(Some(test_connection()), cx)
+    });
+    cx.run_until_parked();
+    let (first, second) = (session_of(&hosts[0], cx), session_of(&hosts[1], cx));
+    let before_views = views(&hosts, cx);
+    let created = creates(&service);
+    let incarnation = service.incarnation();
+    assert!(hosts[0].read_with(cx, |host, _| host.upstream_pumping_for_test()));
+
+    // The link drops; the service keeps both sessions in their grace.
+    service.hold_connect();
+    service.inject_link_drop();
+    cx.run_until_parked();
+    for host in &hosts[..2] {
+        host.read_with(cx, |host, _| {
+            assert!(host.session_suspended(), "suspended, not dropped");
+            assert!(!host.upstream_pumping_for_test(), "the pump stopped");
+        });
+    }
+    assert_eq!(views(&hosts, cx), before_views, "no view replaced");
+    // Pages call while no shell holds their sessions: one under the context that is about to
+    // change, one under a context that stays.
+    service.queue_grace_call(first);
+    service.queue_grace_call(second);
+    // The panels change meanwhile: nothing names a suspended session to the service.
+    hosts[0].update(cx, |host, cx| {
+        host.set_context(moved_thread("env:a"), cx);
+        host.surface_event_for_test(&SurfaceEvent::UserInput, cx);
+    });
+    hosts[1].update(cx, |host, cx| host.set_visible(true, cx));
+    cx.run_until_parked();
+    let from = service.sent().len();
+    service.release_connect();
+    cx.run_until_parked();
+
+    assert_eq!(service.incarnation(), incarnation, "the same service");
+    assert_eq!(creates(&service), created, "no new session");
+    assert_eq!(views(&hosts, cx), before_views, "every view kept");
+    let sent = sent_since(&service, from);
+    for (index, session) in [first, second].into_iter().enumerate() {
+        assert_eq!(
+            session_of(&hosts[index], cx),
+            session,
+            "panel {index} keeps its session"
+        );
+        hosts[index].read_with(cx, |host, _| assert!(!host.session_suspended()));
+        // Its first command on the new link is the attachment, carrying the configuration.
+        let first_named = sent
+            .iter()
+            .find(|command| named(command) == Some(session))
+            .unwrap_or_else(|| panic!("panel {index}: nothing sent: {sent:?}"));
+        match first_named {
+            ShellToService::AttachSession { config, .. } => {
+                assert!(config.is_some(), "panel {index}: with its configuration")
+            }
+            other => panic!("panel {index}: {other:?} before the attachment"),
+        }
+    }
+    let held = service.session(first).unwrap_or_else(|| panic!("held"));
+    assert!(
+        held.config
+            .context_key
+            .as_deref()
+            .is_some_and(|key| key.contains("another-thread")),
+        "the attachment carried the new context: {:?}",
+        held.config.context_key
+    );
+    assert_eq!(
+        service
+            .session(second)
+            .map(|session| session.config.mcp_editor_visible),
+        Some(true),
+        "and what changed while suspended"
+    );
+    let mut outcomes = service.grace_outcomes();
+    outcomes.sort();
+    let mut expected = vec![
+        (first, 409, "context_changed".to_owned()),
+        (second, 200, "forwarded".to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(
+        outcomes, expected,
+        "the call made under the old context is refused, the other runs"
+    );
+    assert!(
+        sent.iter()
+            .any(|command| matches!(command, ShellToService::ForwardReply { .. })),
+        "the forwarded call is answered on the new link: {sent:?}"
+    );
+    assert!(
+        hosts[0].read_with(cx, |host, _| host.upstream_pumping_for_test()),
+        "the pump resumed"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|command| matches!(command, ShellToService::UpdateSession { .. })),
+        "nothing changed while attaching: no update follows: {sent:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_reattachment_for_another_owner_forgets_the_record_without_closing(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let session = session_of(&hosts[0], cx);
+    let before = views(&hosts, cx);
+    hosts[0].update(cx, |host, _| {
+        if let Some(held) = host.session.as_mut() {
+            held.config.owner_panel_key = Some("env:b\u{1f}orbit".to_owned());
+        }
+    });
+    let from = service.sent().len();
+    service.inject_link_drop();
+    cx.run_until_parked();
+    let sent = sent_since(&service, from);
+    assert!(
+        !sent.iter().any(|command| named(command) == Some(session)),
+        "never attached, never closed: {sent:?}"
+    );
+    assert!(service.session(session).is_some(), "left to its owner");
+    assert_ne!(session_of(&hosts[0], cx), session, "a session of its own");
+    assert_eq!(views(&hosts, cx)[0], before[0] + 1, "and a new view");
+}
+
+#[gpui_kit::test]
+fn a_reattachment_whose_host_no_longer_fits_closes_on_the_same_service(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let session = session_of(&hosts[0], cx);
+    let incarnation = service.incarnation();
+    hosts[0].update(cx, |host, _| {
+        if let Some(held) = host.session.as_mut() {
+            held.config.host_compat_fingerprint = Some("stale".to_owned());
+        }
+    });
+    let from = service.sent_to(incarnation).len();
+    service.inject_link_drop();
+    cx.run_until_parked();
+    assert_eq!(service.incarnation(), incarnation);
+    let sent = service.sent_to(incarnation)[from..].to_vec();
+    assert_eq!(closes(&sent, session), 1, "closed there: {sent:?}");
+    assert!(
+        !sent
+            .iter()
+            .any(|command| matches!(command, ShellToService::AttachSession { .. })),
+        "never attached: {sent:?}"
+    );
+    assert!(service.session(session).is_none());
+    assert_ne!(session_of(&hosts[0], cx), session, "a new session");
+}
+
+#[gpui_kit::test]
+fn a_reattachment_answering_with_another_bridge_is_closed_and_replaced(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(cx, vec![(static_panel(), context("env:a"))]);
+    let session = session_of(&hosts[0], cx);
+    let before = views(&hosts, cx);
+    service.hold_connect();
+    service.inject_link_drop();
+    cx.run_until_parked();
+    // The bridge moved while the link was down.
+    service.edit_session(session, |held| held.port += 1);
+    let from = service.sent().len();
+    service.release_connect();
+    cx.run_until_parked();
+    let sent = sent_since(&service, from);
+    assert_eq!(closes(&sent, session), 1, "{sent:?}");
+    assert_ne!(session_of(&hosts[0], cx), session);
+    assert_eq!(views(&hosts, cx)[0], before[0] + 1);
+}
+
+#[gpui_kit::test]
+fn an_attachment_cut_by_a_reboot_never_reaches_the_replacement(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(
+        cx,
+        vec![
+            (static_panel(), context("env:a")),
+            (remote_panel(), context("env:a")),
+        ],
+    );
+    let incarnation = service.incarnation();
+    service.hold_connect();
+    service.inject_link_drop();
+    cx.run_until_parked();
+    // The attachments go out but are never answered: the service dies under them.
+    service.set_manual(true);
+    service.release_connect();
+    cx.run_until_parked();
+    assert!(
+        service
+            .sent_to(incarnation)
+            .iter()
+            .any(|command| matches!(command, ShellToService::AttachSession { .. }))
+    );
+    service.set_manual(false);
+    service.inject(&RuntimeEvent::Lost);
+    cx.run_until_parked();
+    let replacement = service.incarnation();
+    assert_ne!(replacement, incarnation, "a fresh service");
+    let sent = service.sent_to(replacement);
+    assert!(
+        sent.iter().all(|command| matches!(
+            command,
+            ShellToService::CreateSession { .. } | ShellToService::UpdateSession { .. }
+        )),
+        "only new sessions on the replacement: {sent:?}"
+    );
+    assert_eq!(creates(&service), 4, "each panel starts over once");
+    for host in &hosts {
+        let session = session_of(host, cx);
+        host.read_with(cx, |host, _| assert!(!host.session_suspended()));
+        assert_eq!(
+            service
+                .session(session)
+                .and_then(|held| held.config.owner_panel_key),
+            host.read_with(cx, |host, _| Some(host.owner_panel_key.clone()))
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_second_link_drop_mid_attachment_still_reattaches_in_place(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let session = session_of(&hosts[0], cx);
+    let before = views(&hosts, cx);
+    service.hold_connect();
+    service.inject_link_drop();
+    cx.run_until_parked();
+    service.set_manual(true);
+    service.release_connect();
+    cx.run_until_parked();
+    // The link drops again before the attachment is answered.
+    service.set_manual(false);
+    service.inject_link_drop();
+    cx.run_until_parked();
+    // The late answer to the first attachment is never delivered.
+    service.release_held();
+    cx.run_until_parked();
+    assert_eq!(session_of(&hosts[0], cx), session, "the same session");
+    assert_eq!(views(&hosts, cx), before, "the same view");
+    hosts[0].read_with(cx, |host, _| assert!(!host.session_suspended()));
+    assert_eq!(creates(&service), 1);
+}
+
+#[gpui_kit::test]
+fn a_failed_reconnect_settles_suspended_panels(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let requests = service.requests();
+    service.set_connect_fails(true);
+    service.inject_link_drop();
+    cx.run_until_parked();
+    hosts[0].read_with(cx, |host, _| {
+        assert!(!host.session_suspended(), "no longer waits");
+        assert_eq!(host.session_id(), None, "its session went");
+    });
+    assert_eq!(
+        service.requests(),
+        requests + 2,
+        "one reconnect, then one start for the new session, and no loop"
+    );
+    // The next start works: the panel asks again when it is used.
+    service.set_connect_fails(false);
+    hosts[0].update(cx, |host, cx| host.session_lost(cx));
+    cx.run_until_parked();
+    assert!(
+        hosts[0]
+            .read_with(cx, |host, _| host.session_id())
+            .is_some()
+    );
+}
+
+#[gpui_kit::test]
+fn suspended_teardown_never_reaches_a_replacement_service(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, mut hosts) = mount(
+        cx,
+        vec![
+            (static_panel(), context("env:a")),
+            (remote_panel(), context("env:a")),
+        ],
+    );
+    service.hold_connect();
+    service.inject_link_drop();
+    cx.run_until_parked();
+    // One tab closes, one panel goes, while the link is down.
+    hosts[0].update(cx, |host, cx| host.tab_closed(cx));
+    drop(hosts.remove(1));
+    cx.run_until_parked();
+    // The service dies too: what comes back is another.
+    service.inject(&RuntimeEvent::Lost);
+    service.release_connect();
+    cx.run_until_parked();
+    let replacement = service.incarnation();
+    let sent = service.sent_to(replacement);
+    assert!(
+        sent.iter().all(|command| named(command).is_none()),
+        "nothing names a session to the replacement: {sent:?}"
+    );
+    assert_eq!(hosts[0].read_with(cx, |host, _| host.session_id()), None);
+}
+
+#[gpui_kit::test]
+fn suspended_teardown_closes_on_the_surviving_service(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, mut hosts) = mount(
+        cx,
+        vec![
+            (static_panel(), context("env:a")),
+            (remote_panel(), context("env:a")),
+        ],
+    );
+    let (closed, dropped) = (session_of(&hosts[0], cx), session_of(&hosts[1], cx));
+    let incarnation = service.incarnation();
+    service.hold_connect();
+    service.inject_link_drop();
+    cx.run_until_parked();
+    hosts[0].update(cx, |host, cx| host.tab_closed(cx));
+    drop(hosts.remove(1));
+    cx.run_until_parked();
+    service.release_connect();
+    cx.run_until_parked();
+    assert_eq!(service.incarnation(), incarnation);
+    let sent = service.sent_to(incarnation);
+    assert_eq!(closes(&sent, closed), 1, "{sent:?}");
+    assert_eq!(closes(&sent, dropped), 1, "{sent:?}");
+    assert!(service.session(closed).is_none() && service.session(dropped).is_none());
+    assert_eq!(
+        hosts[0].read_with(cx, |host, _| host.session_id()),
+        None,
+        "a closed tab never asks again"
+    );
+}
+
+#[gpui_kit::test]
+fn a_late_attachment_never_resurrects_a_closed_panel(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let session = session_of(&hosts[0], cx);
+    let before = views(&hosts, cx);
+    service.hold_connect();
+    service.inject_link_drop();
+    cx.run_until_parked();
+    service.set_manual(true);
+    service.release_connect();
+    cx.run_until_parked();
+    // The tab closes while the attachment is under way.
+    hosts[0].update(cx, |host, cx| host.tab_closed(cx));
+    service.set_manual(false);
+    let from = service.sent().len();
+    service.release_held();
+    cx.run_until_parked();
+    let sent = sent_since(&service, from);
+    assert_eq!(
+        closes(&sent, session),
+        1,
+        "closed where it was attached: {sent:?}"
+    );
+    assert!(service.session(session).is_none());
+    hosts[0].read_with(cx, |host, _| {
+        assert_eq!(host.session_id(), None, "not resurrected");
+        assert!(!host.session_suspended());
+    });
+    assert_eq!(views(&hosts, cx), before);
+    assert_eq!(creates(&service), 1, "no new session for a closed tab");
+}
+
+#[gpui_kit::test]
+fn answers_go_only_to_the_connection_their_request_came_on(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let session = session_of(&hosts[0], cx);
+    let forward = |id: u64, session_id: BridgeSessionId, context_key: Option<String>| {
+        ServiceToShell::ForwardRequest {
+            forward_id: conn_panel_service_proto::ForwardedRequestId(id),
+            session_id,
+            upstream_key: None,
+            context_key,
+            request: conn_panel_service_proto::ForwardKind::Rpc {
+                method: "pullRequests.list".into(),
+                payload: Value::Null,
+            },
+        }
+    };
+    let replies = |service: &AutoService| {
+        service
+            .sent()
+            .into_iter()
+            .filter_map(|command| match command {
+                ShellToService::ForwardReply {
+                    forward_id,
+                    outcome,
+                } => Some((forward_id.0, outcome)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    // Live: a request made under another context is refused.
+    service.inject(&RuntimeEvent::Message(
+        forward(1, session, Some("stale|context".into())),
+        service.reply_handle(),
+    ));
+    cx.run_until_parked();
+    assert_eq!(
+        replies(&service),
+        vec![(
+            1,
+            conn_panel_service_proto::ForwardOutcome::Forbidden {
+                message: "Panel context changed".into()
+            }
+        )]
+    );
+    // Two requests are queued for the app; the link drops and comes back before it handles
+    // them. Their answers are bound to the old connection and never reach the new one, the
+    // missing panel's included.
+    let stale = service.reply_handle();
+    service.inject(&RuntimeEvent::Message(forward(2, session, None), stale));
+    service.inject(&RuntimeEvent::Message(
+        forward(3, BridgeSessionId(999), None),
+        stale,
+    ));
+    service.inject_link_drop();
+    crate::panel_session::ServiceTransport::request(&*service);
+    cx.run_until_parked();
+    assert_eq!(
+        replies(&service).len(),
+        1,
+        "no stale answer: {:?}",
+        replies(&service)
+    );
+    assert_eq!(session_of(&hosts[0], cx), session, "reattached in place");
 }

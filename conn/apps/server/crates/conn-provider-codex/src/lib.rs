@@ -303,7 +303,8 @@ impl Provider for CodexProvider {
     }
 
     fn server_provider_entry(&self, _checked_at: &str) -> Option<Value> {
-        Some(crate::lock(&self.status).clone())
+        let entry = crate::lock(&self.status).clone();
+        Some(self.config.model_manifest.classify(entry))
     }
 
     /// `checkCodexProviderStatus`: starts the instance's `app-server` for the probe and stops

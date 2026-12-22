@@ -80,6 +80,13 @@ struct GitHub {
     /// GitHub Actions runs on every head, as `(name, status, conclusion)`, after the fixture's own run.
     actions: Vec<ActionsRun>,
     ci_reads: usize,
+    /// Raw pages for malformed responses and checks from other Apps.
+    check_page: Option<Value>,
+    status_page: Option<Value>,
+    /// A push between reconciliation and the admission read under the task lock.
+    push_after_checks: Option<&'static str>,
+    queue_reply: Option<Value>,
+    ready_calls: usize,
     /// The live tip of `main`, when it moved past [`BASE`].
     tip: Option<&'static str>,
     /// Submitted reviews by pull request number.
@@ -123,38 +130,30 @@ fn merge_app_with(
     node_order: fn(&str, &Value) -> Result<Value, ActionError>,
     reviewers: Option<&'static str>,
 ) -> Application {
-    let routes = Router::new()
+    let repo = Router::new()
         .route(
-            "/repos/acme/probe-project/installation",
+            "/installation",
             get(|headers: HeaderMap| async move {
                 app_auth(&headers);
                 Json(json!({"id": 5, "app_id": 77, "app_slug": "orbit-acme"}))
             }),
         )
+        .route("/pulls", get(open_pulls))
+        .route("/pulls/{number}", get(pull).patch(close_pull))
+        .route("/pulls/{number}/reviews", get(pull_reviews))
+        .route("/pulls/{number}/merge", axum::routing::put(merge_pull))
+        .route("/commits/{reference}", get(tip))
+        .route("/commits/{sha}/check-runs", get(checks))
+        .route("/commits/{sha}/status", get(statuses));
+    let routes = Router::new()
+        .nest("/repos/acme/probe-project", repo.clone())
+        .nest("/repos/hardimpactdev/orbit", repo)
         .route("/app/installations/5/access_tokens", post(mint))
-        .route("/repos/acme/probe-project/pulls", get(open_pulls))
         .route(
-            "/repos/acme/probe-project/pulls/{number}",
-            get(pull).patch(close_pull),
-        )
-        .route(
-            "/repos/acme/probe-project/pulls/{number}/reviews",
-            get(pull_reviews),
-        )
-        .route(
-            "/repos/acme/probe-project/pulls/{number}/merge",
-            axum::routing::put(merge_pull),
+            "/installation/token",
+            axum::routing::delete(|| async { StatusCode::NO_CONTENT }),
         )
         .route("/users/{login}", get(bot))
-        .route("/repos/acme/probe-project/commits/{reference}", get(tip))
-        .route(
-            "/repos/acme/probe-project/commits/{sha}/check-runs",
-            get(checks),
-        )
-        .route(
-            "/repos/acme/probe-project/commits/{sha}/status",
-            get(statuses),
-        )
         .route("/graphql", post(graphql))
         .route(
             "/repositories/1",
@@ -249,10 +248,12 @@ async fn mint(
             "expires_at": (Utc::now() + TimeDelta::minutes(55)).to_rfc3339()
         }));
     }
-    assert_eq!(body["repositories"], json!(["probe-project"]));
+    assert!([json!(["probe-project"]), json!(["orbit"])].contains(&body["repositories"]));
     let permissions = &body["permissions"];
     let token = if permissions["contents"] == "read" {
         READ_TOKEN
+    } else if permissions == &json!({"contents": "write", "pull_requests": "write"}) {
+        TOKEN
     } else {
         assert_eq!(
             permissions,
@@ -336,6 +337,10 @@ async fn close_pull(
     use axum::http::StatusCode as Status;
     use axum::response::IntoResponse as _;
     token_auth(&headers);
+    if body.get("title").is_some() {
+        assert_eq!(body, json!({"title": "Ready", "body": "Reviewed"}));
+        return Json(github.lock().unwrap().pulls[&number].clone()).into_response();
+    }
     assert_eq!(body, json!({"state": "closed"}));
     let mut github = github.lock().unwrap();
     if github.pull_fails {
@@ -417,6 +422,12 @@ async fn checks(
     token_auth(&headers);
     let mut github = github.lock().unwrap();
     github.ci_reads += 1;
+    if let Some(head) = github.push_after_checks.take() {
+        github.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(head);
+    }
+    if let Some(page) = &github.check_page {
+        return Ok(Json(page.clone()));
+    }
     if sha == BASE && github.base_fails {
         return Err(StatusCode::BAD_GATEWAY);
     }
@@ -461,6 +472,9 @@ async fn statuses(
     ));
     let mut github = github.lock().unwrap();
     github.ci_reads += 1;
+    if let Some(page) = &github.status_page {
+        return Json(page.clone());
+    }
     let status = if matches!(sha.as_str(), BASE | GROUP) {
         "success"
     } else if github.failing_ci {
@@ -531,7 +545,14 @@ async fn graphql(
     token_auth(&headers);
     let query = body["query"].as_str().unwrap();
     let mut github = github.lock().unwrap();
+    if query.contains("markPullRequestReadyForReview") {
+        github.ready_calls += 1;
+        return Json(json!({"errors":[{"message":"draft promotion forbidden"}]}));
+    }
     if query.contains("query QueueEntry") {
+        if let Some(reply) = &github.queue_reply {
+            return Json(reply.clone());
+        }
         let number = pr_number(&body["variables"]["id"]);
         let head = github
             .pulls

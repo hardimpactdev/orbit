@@ -4580,3 +4580,184 @@ fn seal_input_drains_direct_cdp_even_through_zero() {
         .collect();
     assert_eq!(order, ["cdp", "sealed"], "the reply first, then the seal");
 }
+
+fn address_changed(
+    r: &mut Registry<StubBackend>,
+    page: PageId,
+    document: DocumentId,
+    url: &str,
+    history: (bool, bool),
+) -> Vec<(ConnId, HostToClient)> {
+    r.backend_mut_for_tests()
+        .emit(BackendEvent::AddressChanged {
+            page,
+            document,
+            url: url.into(),
+            can_go_back: history.0,
+            can_go_forward: history.1,
+        });
+    drain(r)
+}
+
+fn published(out: &[(ConnId, HostToClient)], to: ConnId) -> Vec<PageSnapshot> {
+    out.iter()
+        .filter(|(c, _)| *c == to)
+        .filter_map(|(_, m)| match m {
+            HostToClient::Snapshot(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_same_document_route_moves_the_address_and_nothing_of_the_document() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    attach(&mut r, B, page, Role::Observer);
+    r.handle(
+        A,
+        ClientToHost::RegisterScriptTemplate {
+            page,
+            epoch: ControllerEpoch(1),
+            template: ScriptTokenTemplate {
+                id: "bridge".into(),
+                source: "start(\"__T__\")".into(),
+                placeholder: "\"__T__\"".into(),
+                world: ScriptWorld::Main,
+                origins: ScriptOrigins::Exact {
+                    origins: vec!["https://a.test".into()],
+                },
+                all_frames: false,
+            },
+        },
+    );
+    // Initial load: the commit first, then the route the page takes once its scripts run.
+    r.handle(A, navigate(page, 1, "https://a.test/mission"));
+    drain(&mut r);
+    let doc = document(&r, page);
+    r.handle(
+        A,
+        ClientToHost::SetDocumentBlob {
+            page,
+            epoch: ControllerEpoch(1),
+            document: doc,
+            expected_origin: "https://a.test".into(),
+            blob: OpaqueBlob(b"secret".to_vec()),
+        },
+    );
+    drain(&mut r);
+    let before = r.snapshot(page).expect("snapshot");
+    assert_eq!(r.token_count(page), 1, "a token");
+    assert!(r.has_blob(page, doc), "a blob");
+
+    let out = address_changed(
+        &mut r,
+        page,
+        doc,
+        "https://a.test/mission#/tasks",
+        (true, false),
+    );
+    let after = r.snapshot(page).expect("snapshot");
+    assert_eq!(after.url, "https://a.test/mission#/tasks", "the route");
+    assert!(after.can_go_back && !after.can_go_forward, "history");
+    assert_eq!(after.revision, before.revision + 1, "published once");
+    assert_eq!(after.document, before.document, "the same document");
+    assert_eq!(after.nav_seq, before.nav_seq, "no navigation");
+    assert_eq!(after.origin, before.origin, "the same origin");
+    assert_eq!(r.token_count(page), 1, "tokens kept");
+    assert!(r.has_blob(page, doc), "blob kept");
+    for to in [A, B] {
+        assert_eq!(
+            published(&out, to)
+                .iter()
+                .map(|s| s.url.as_str())
+                .collect::<Vec<_>>(),
+            ["https://a.test/mission#/tasks"],
+            "{to} hears it"
+        );
+    }
+    assert!(
+        !out.iter()
+            .any(|(_, m)| matches!(m, HostToClient::DocumentCommitted(_))),
+        "no commit"
+    );
+
+    // Nothing changed: nothing published.
+    let out = address_changed(
+        &mut r,
+        page,
+        doc,
+        "https://a.test/mission#/tasks",
+        (true, false),
+    );
+    assert!(published(&out, A).is_empty(), "unchanged");
+    // History alone changed.
+    address_changed(
+        &mut r,
+        page,
+        doc,
+        "https://a.test/mission#/tasks",
+        (true, true),
+    );
+    let history = r.snapshot(page).expect("snapshot");
+    assert!(history.can_go_forward, "forward");
+    assert_eq!(history.revision, after.revision + 1, "published");
+}
+
+#[test]
+fn stale_cross_origin_and_locked_address_changes_are_dropped() {
+    let mut r = registry();
+    let (page, doc) = login_page(&mut r);
+    let before = r.snapshot(page).expect("snapshot");
+    let unchanged = |r: &Registry<StubBackend>, why: &str| {
+        let now = r.snapshot(page).expect("snapshot");
+        assert_eq!(now.url, before.url, "{why}");
+        assert_eq!(now.revision, before.revision, "{why}");
+    };
+
+    // Another (stale or not yet committed) document.
+    let out = address_changed(
+        &mut r,
+        page,
+        DocumentId(doc.0 + 1000),
+        "https://login.test/#/x",
+        (true, false),
+    );
+    assert!(published(&out, A).is_empty());
+    unchanged(&r, "another document");
+
+    // A cross-document load shows its URL before it commits: another origin is never taken.
+    for url in [
+        "https://evil.test/#/tasks",
+        "http://login.test/#/tasks",
+        "https://login.test:8443/",
+        "about:blank",
+        "data:text/html,x",
+        "not a url",
+    ] {
+        let out = address_changed(&mut r, page, doc, url, (true, false));
+        assert!(published(&out, A).is_empty(), "{url}");
+        unchanged(&r, url);
+    }
+
+    // Locked: no address moves, ever.
+    lock_page(&mut r, page, doc);
+    let locked = r.snapshot(page).expect("snapshot");
+    let out = address_changed(&mut r, page, doc, "https://login.test/#/x", (true, false));
+    assert!(published(&out, A).is_empty(), "locked");
+    let now = r.snapshot(page).expect("snapshot");
+    assert_eq!(now.url, locked.url, "locked");
+    assert_eq!(now.revision, locked.revision, "locked");
+
+    // The next document lifts the lock; the locked one's late change still never lands.
+    r.handle(A, navigate(page, 1, "https://next.test/"));
+    drain(&mut r);
+    let next = document(&r, page);
+    let out = address_changed(&mut r, page, doc, "https://next.test/#/late", (true, false));
+    assert!(published(&out, A).is_empty(), "the locked document's");
+    address_changed(&mut r, page, next, "https://next.test/#/own", (true, false));
+    assert_eq!(
+        r.snapshot(page).expect("snapshot").url,
+        "https://next.test/#/own"
+    );
+}

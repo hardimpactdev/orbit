@@ -408,17 +408,26 @@ impl RepositoryClient {
             .data
             .and_then(|data| data.node)
             .ok_or(Error::Response)?;
-        if pull.head_ref_oid == head
-            && pull
+        // A missing queue field or a changed head is not evidence that a direct merge is safe.
+        if pull.head_ref_oid != head
+            || pull
+                .merge_queue
+                .as_ref()
+                .is_some_and(|queue| queue.id.is_empty())
+            || pull
                 .merge_queue_entry
-                .is_some_and(|entry| !entry.id.is_empty())
+                .as_ref()
+                .is_some_and(|entry| entry.id.is_empty())
         {
-            Ok(QueueState::Queued)
-        } else if pull.merge_queue.is_some_and(|queue| !queue.id.is_empty()) {
-            Ok(QueueState::Available)
-        } else {
-            Ok(QueueState::Unavailable)
+            return Err(Error::Response);
         }
+        Ok(if pull.merge_queue_entry.is_some() {
+            QueueState::Queued
+        } else if pull.merge_queue.is_some() {
+            QueueState::Available
+        } else {
+            QueueState::Unavailable
+        })
     }
 
     /// Takes the pull request with node ID `id` out of the merge queue. Requires Pull requests write.
@@ -840,7 +849,10 @@ struct QueueData {
 #[serde(rename_all = "camelCase")]
 struct QueuePull {
     head_ref_oid: String,
+    // GraphQL returns explicit nulls when the branch has no queue or the PR has no entry.
+    #[serde(deserialize_with = "Option::deserialize")]
     merge_queue: Option<QueueNode>,
+    #[serde(deserialize_with = "Option::deserialize")]
     merge_queue_entry: Option<MergeQueueEntry>,
 }
 

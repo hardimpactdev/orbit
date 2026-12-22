@@ -64,47 +64,53 @@ packages:
     proofs: [vpn-peers, agent-execution]
   orbit-agent:
     proofs: [vpn-peers, agent-execution]
-  # Claude Code for each development Instance's Conn Server (Claude's Agent SDK runs it), once per node in the runtime
-  # folder (bin/claude). Conn finds it on PATH. The archive is npm's official linux-x64 (glibc) platform package; its
-  # digest is the tarball's, which matches the registry's published sha512 integrity.
+  # Conn discovers these CLIs on PATH. Only advance a pair after testing both the
+  # release packages and the Conn driver. provider-releases reports metadata only.
+  # Each SHA-256 covers the downloaded file, before unpacking.
+  # npm latest platform tarballs, verified against npm SHA-512. Install package/claude.
   claude-code:
     proofs: [agent-execution]
-    version: "2.1.346"
+    version: "2.1.355"
     artifacts:
       CLAUDE_CODE:
-        url: https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.346.tgz
-        sha256: 99130257232466f5f88f078959bf61c7e337e3200c3cc1b7552f70802a17bd9a
-  # Codex CLI for each development Instance's Conn Server, once per node in the runtime folder (bin/codex). Conn finds
-  # it on PATH. The static musl package is the release's whole install: `bin/codex` with the helpers it runs beside it
-  # (`bin/codex-code-mode-host` runs Code Mode's tool calls), `codex-path/rg` and `codex-resources/bwrap`. Its digest
-  # is the release asset's.
+        url: https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.355.tgz
+        sha256: b117921a1b74f2c6a3f97325ec3ca185cdc0180ab8d83eeba8441947632f831f
+      CLAUDE_CODE_DARWIN_ARM64:
+        url: https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/-/claude-code-darwin-arm64-2.1.355.tgz
+        sha256: 3a1317cfc29fb9b3877f9c1489e87fff40a80cb868127a075e782e86cc6430c7
+  # Keep the complete codex-package.json tree, including helpers and voice resources.
   codex:
     proofs: [agent-execution]
-    version: "0.177.4"
+    version: "0.179.0"
     artifacts:
       CODEX:
-        url: https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-package-x86_64-unknown-linux-musl.tar.gz
-        sha256: 5723c51c71532ed4b14f842a1378b1662ec893164613f639aa61a6bdb13248e9
-  # Antigravity CLI (agy) for each development Instance's Conn Server, once per node in the runtime folder (bin/agy).
-  # Conn finds it on PATH. The archive is Google's official linux-x64 release tarball from the Antigravity CLI manifest,
-  # containing the single `antigravity` executable; its SHA-256 was verified after checking the manifest's SHA-512.
+        url: https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-package-x86_64-unknown-linux-musl.tar.gz
+        sha256: 415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf
+      CODEX_DARWIN_ARM64:
+        url: https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-package-aarch64-apple-darwin.tar.gz
+        sha256: f5ddaf7d46079c0129c96a7f338aaa45720dc01ff0c27354c211e7beeecc9333
+  # Google manifest SHA-512 checked. Install antigravity as agy.
   agy:
     proofs: [agent-execution]
-    version: "1.5.30"
+    version: "1.6.2"
     artifacts:
       AGY:
-        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64/cli_linux_x64.tar.gz
-        sha256: 716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060
-  # Grok Unified CLI for each development Instance's Conn Server, once per node in the runtime folder (bin/grok).
-  # Conn finds it on PATH and runs `grok agent stdio` with the Instance's model forwarding environment. The download is
-  # xAI's standalone Linux x86_64 unified agent-host executable.
+        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/linux-x64/cli_linux_x64.tar.gz
+        sha256: 5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a
+      AGY_DARWIN_ARM64:
+        url: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/darwin-arm/cli_mac_arm64.tar.gz
+        sha256: 4efcdc73c64d8b4021f0eab2b448da902fad8d7398c632fc32de66964e82e59a
+  # xAI Unified standalone agent-host, checked against its named .sha256 file.
   grok:
     proofs: [agent-execution]
-    version: "2.0.21"
+    version: "2.0.25"
     artifacts:
       GROK:
-        url: https://x.ai/cli/unified/agent-host-2.0.21-linux-x86_64
-        sha256: c2e1e0e9b2fdc73e22ca750b739661e937f235ae5813dd2c4549c350f55bc08a
+        url: https://x.ai/cli/unified/agent-host-2.0.25-linux-x86_64
+        sha256: beab55874d800d0c12946f349f2508e83c64cf4773c03f377611dafcf30e6f6f
+      GROK_DARWIN_ARM64:
+        url: https://x.ai/cli/unified/agent-host-2.0.25-macos-aarch64
+        sha256: 56a61d1d2a0636ef581fa187f9e1eaf13d707576035c8bfb06453c6737428ad6
   # Install incus-base and incus-client for LTS 7.0. The incus metapackage adds VM tools the container host does not need.
   # Upstream no longer serves this build. The archived PHP repository still hosts the mirror.
   incus:

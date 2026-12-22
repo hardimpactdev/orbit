@@ -243,8 +243,9 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         if "orbit-agent" in orbit.packages:
             steps.append(Step("orbit", "macOS agent tests", ".", ["cargo", "test", "--locked", "--package", "orbit-agent", "--bin", "orbit-agent", "macos::"], needs="" if IS_MAC else "macos", kind="platform"))
     if orbit.nightly:
-        # CI's rust job step: the Core YAML nightly updater with its feature; nothing runs it.
-        nightly = ["-p", "orbit-core-yaml", "--features", "nightly", "--bin", "core-yaml-nightly"]
+        # Match CI's offline checks for the two feature-gated Core YAML binaries.
+        nightly = ["-p", "orbit-core-yaml", "--features", "nightly,provider-releases",
+                   "--bin", "core-yaml-nightly", "--bin", "provider-releases"]
         steps += [
             Step("orbit-core-yaml-nightly", "clippy", ".", [*orbit_cargo(), "clippy", "--locked", *nightly, "--tests", "--", "-D", "warnings"], {"CARGO_INCREMENTAL": "0"}),
             Step("orbit-core-yaml-nightly", "test", ".", [*orbit_cargo(), "test", "--locked", *nightly], {"CARGO_INCREMENTAL": "0"}),
@@ -705,7 +706,7 @@ def direct_orbit_packages(workspace: ci_plan.Workspace, paths: set[str], package
         return packages
 
     sources, _, _ = workspace.includes(paths)
-    changed = {p for p in paths if not p.startswith(ci_plan.NIGHTLY_SOURCES)
+    changed = {p for p in paths if not p.startswith(ci_plan.CORE_YAML_BINS)
                and not any(surfaces.match(p, pattern) for pattern in surfaces.CONTRACTS_INERT)}
     for name, folder in workspace.paths.items():
         if any(p.startswith(folder + "/") for p in changed):

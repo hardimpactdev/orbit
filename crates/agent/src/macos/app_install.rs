@@ -1144,17 +1144,26 @@ fn verify_bundle_against_order(
     expect_str("CFBundleExecutable", order.app.executable_name())?;
     expect_str("CFBundleShortVersionString", &order.release_version)?;
     expect_str(order.app.source_commit_plist_key(), &order.source_commit)?;
-    if order.app == ApprovedMacApp::Annotator {
-        expect_str("CFBundleDisplayName", "Annotator")?;
+    match order.app {
+        ApprovedMacApp::Annotator => expect_str("CFBundleDisplayName", "Annotator")?,
+        ApprovedMacApp::Operator => expect_str("CFBundleDisplayName", "Operator")?,
+        ApprovedMacApp::Commander | ApprovedMacApp::Station | ApprovedMacApp::Orbit => {}
     }
     if !order.app.allows_cef_runtime() {
         for key in &plist.all_keys {
-            if key == order.app.source_commit_plist_key() {
+            if key == order.app.source_commit_plist_key()
+                || (order.app == ApprovedMacApp::Operator
+                    && matches!(
+                        key.as_str(),
+                        "OperatorBuildDate" | "OperatorDesignKitCommit"
+                    ))
+            {
                 continue;
             }
             let lower = key.to_ascii_lowercase();
             if lower.starts_with("orbit")
                 || lower.starts_with("annotator")
+                || lower.starts_with("operator")
                 || lower.contains("cef")
                 || lower.contains("chromium")
                 || lower.contains("bootstrap")
@@ -3103,6 +3112,8 @@ mod tests {
                 "Commander CEF Host.app" => ApprovedHelper::ConnCefHost.identifier().to_owned(),
                 "annotator-core" => ApprovedHelper::AnnotatorCore.identifier().to_owned(),
                 "AnnotatorNative.app" => ApprovedHelper::AnnotatorNative.identifier().to_owned(),
+                "OperatorNative.app" => ApprovedHelper::OperatorNative.identifier().to_owned(),
+                "OperatorSTT.app" => ApprovedHelper::OperatorStt.identifier().to_owned(),
                 "Conn Server.app" => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Station.bundle_id().to_owned())
                 }
@@ -3111,6 +3122,9 @@ mod tests {
                 }
                 "Annotator.app" => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Annotator.bundle_id().to_owned())
+                }
+                "Operator.app" => {
+                    override_id.unwrap_or_else(|| ApprovedMacApp::Operator.bundle_id().to_owned())
                 }
                 _ => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Commander.bundle_id().to_owned())
@@ -6524,6 +6538,322 @@ mod tests {
             let verifier = Arc::new(FakeVerifier::new(live_app));
             let params =
                 serde_json::to_value(make_annotator_order("0.1.0", COMMIT_V1, len, sha, path))
+                    .unwrap();
+            let err = run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+                .await
+                .expect_err(&format!("{label} must fail verification"));
+            assert_eq!(err.code(), error_code::VERIFY_FAILED, "{label}: {err}");
+        }
+        server.abort();
+    }
+
+    fn build_operator_zip(
+        version: &str,
+        commit_key: &str,
+        commit: &str,
+        include_native: bool,
+        include_stt: bool,
+        extra_plist_entry: &str,
+    ) -> (Vec<u8>, String) {
+        let mut buf = io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let dir_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o040_755);
+        let file_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_644);
+        let exec_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_755);
+        let link_opts = zip::write::SimpleFileOptions::default().unix_permissions(0o120_755);
+
+        for dir in [
+            "Operator.app/",
+            "Operator.app/Contents/",
+            "Operator.app/Contents/MacOS/",
+            "Operator.app/Contents/Resources/",
+            "Operator.app/Contents/Helpers/",
+        ] {
+            zip.add_directory(dir, dir_opts).unwrap();
+        }
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.operator</string>
+  <key>CFBundleName</key><string>Operator</string>
+  <key>CFBundleDisplayName</key><string>Operator</string>
+  <key>CFBundleExecutable</key><string>operator</string>
+  <key>CFBundleIconFile</key><string>icon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>{commit_key}</key><string>{commit}</string>
+  <key>OperatorBuildDate</key><string>2026-12-22</string>
+  <key>OperatorDesignKitCommit</key><string>74bd1a0</string>{extra_plist_entry}
+</dict></plist>"#
+        );
+        zip.start_file("Operator.app/Contents/Info.plist", file_opts)
+            .unwrap();
+        zip.write_all(plist.as_bytes()).unwrap();
+        zip.start_file("Operator.app/Contents/MacOS/operator", exec_opts)
+            .unwrap();
+        zip.write_all(format!("operator-bin-{commit}").as_bytes())
+            .unwrap();
+        zip.start_file("Operator.app/Contents/Resources/icon.icns", file_opts)
+            .unwrap();
+        zip.write_all(b"icns-operator").unwrap();
+        zip.add_directory(
+            "Operator.app/Contents/Resources/DesignKit_DesignKit.bundle/",
+            dir_opts,
+        )
+        .unwrap();
+        zip.start_file(
+            "Operator.app/Contents/Resources/DesignKit_DesignKit.bundle/Assets.car",
+            file_opts,
+        )
+        .unwrap();
+        zip.write_all(b"BOMStore-assets").unwrap();
+
+        if include_native {
+            for dir in [
+                "Operator.app/Contents/Helpers/OperatorNative.app/",
+                "Operator.app/Contents/Helpers/OperatorNative.app/Contents/",
+                "Operator.app/Contents/Helpers/OperatorNative.app/Contents/MacOS/",
+                "Operator.app/Contents/Helpers/OperatorNative.app/Contents/Resources/",
+                "Operator.app/Contents/Helpers/OperatorNative.app/Contents/Resources/silero-vad/",
+                "Operator.app/Contents/Helpers/OperatorNative.app/Contents/Resources/OperatorNative_OperatorNative.bundle/",
+            ] {
+                zip.add_directory(dir, dir_opts).unwrap();
+            }
+            zip.start_file(
+                "Operator.app/Contents/Helpers/OperatorNative.app/Contents/MacOS/operator-native",
+                exec_opts,
+            )
+            .unwrap();
+            zip.write_all(b"operator-native-bin").unwrap();
+            zip.start_file(
+                "Operator.app/Contents/Helpers/OperatorNative.app/Contents/Resources/silero-vad/LICENSE",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(b"MIT").unwrap();
+            zip.add_symlink(
+                "Operator.app/Contents/Helpers/OperatorNative.app/Contents/MacOS/silero-vad",
+                "../Resources/silero-vad",
+                link_opts,
+            )
+            .unwrap();
+        }
+        if include_stt {
+            for dir in [
+                "Operator.app/Contents/Helpers/OperatorSTT.app/",
+                "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/",
+                "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/",
+                "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/Resources/",
+                "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/Resources/silero-vad/",
+            ] {
+                zip.add_directory(dir, dir_opts).unwrap();
+            }
+            zip.start_file(
+                "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/operator-stt",
+                exec_opts,
+            )
+            .unwrap();
+            zip.write_all(b"operator-stt-bin").unwrap();
+            zip.start_file(
+                "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/Resources/silero-vad/LICENSE",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(b"MIT").unwrap();
+            for name in [
+                "mlx.metallib",
+                "cohere-kernels.metallib",
+                "gemma-kernels.metallib",
+            ] {
+                zip.start_file(
+                    format!(
+                        "Operator.app/Contents/Helpers/OperatorSTT.app/Contents/Resources/{name}"
+                    ),
+                    file_opts,
+                )
+                .unwrap();
+                zip.write_all(b"MTLB").unwrap();
+            }
+            for name in [
+                "silero-vad",
+                "mlx.metallib",
+                "cohere-kernels.metallib",
+                "gemma-kernels.metallib",
+            ] {
+                zip.add_symlink(
+                    format!("Operator.app/Contents/Helpers/OperatorSTT.app/Contents/MacOS/{name}"),
+                    format!("../Resources/{name}"),
+                    link_opts,
+                )
+                .unwrap();
+            }
+        }
+        zip.finish().unwrap();
+        let bytes = buf.into_inner();
+        let sha = hex_digest(&Sha256::digest(&bytes));
+        (bytes, sha)
+    }
+
+    fn make_operator_order(
+        version: &str,
+        commit: &str,
+        bytes: u64,
+        sha: &str,
+        path: &str,
+    ) -> AppInstallOrder {
+        AppInstallOrder {
+            app: ApprovedMacApp::Operator,
+            source_commit: commit.into(),
+            release_version: version.into(),
+            download_url: format!(
+                "https://orbit-releases.eu-central.upcloudobjects.com/{path}?X-Amz-Signature=TEST_PRESIGNED_SIGNATURE"
+            ),
+            allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
+            expected_archive_sha256: sha.into(),
+            expected_archive_bytes: bytes,
+            expected_bundle_id: "com.nckrtl.operator".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: ApprovedMacApp::Operator.default_install_scope(),
+            restart_if_running: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn installs_operator_in_user_applications_preserving_helper_symlinks_and_rejects_tampering()
+     {
+        let (valid_zip, valid_sha) =
+            build_operator_zip("0.1.0", "OperatorCommit", COMMIT_V1, true, true, "");
+        let (missing_native_zip, missing_native_sha) =
+            build_operator_zip("0.1.0", "OperatorCommit", COMMIT_V1, false, true, "");
+        let (missing_stt_zip, missing_stt_sha) =
+            build_operator_zip("0.1.0", "OperatorCommit", COMMIT_V1, true, false, "");
+        let (wrong_key_zip, wrong_key_sha) =
+            build_operator_zip("0.1.0", "OrbitAppCommit", COMMIT_V1, true, true, "");
+        let (extra_operator_key_zip, extra_operator_key_sha) = build_operator_zip(
+            "0.1.0",
+            "OperatorCommit",
+            COMMIT_V1,
+            true,
+            true,
+            "\n  <key>OperatorExtraSmuggled</key><string>bad</string>",
+        );
+
+        let valid_len = valid_zip.len() as u64;
+        let missing_native_len = missing_native_zip.len() as u64;
+        let missing_stt_len = missing_stt_zip.len() as u64;
+        let wrong_key_len = wrong_key_zip.len() as u64;
+        let extra_op_len = extra_operator_key_zip.len() as u64;
+
+        let (fetcher, _requests, server) = serve_release_zips(vec![
+            ("/operator-valid.zip", valid_zip),
+            ("/operator-no-native.zip", missing_native_zip),
+            ("/operator-no-stt.zip", missing_stt_zip),
+            ("/operator-wrong-key.zip", wrong_key_zip),
+            ("/operator-extra-key.zip", extra_operator_key_zip),
+        ])
+        .await;
+
+        // 1. Valid Operator.app with OperatorNative.app, OperatorSTT.app, and all 5 helper
+        //    symlinks installs cleanly into ~/Applications/Operator.app.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let live_app = env
+                .user_home_dir
+                .as_ref()
+                .unwrap()
+                .join("Applications")
+                .join("Operator.app");
+            let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+            let params = serde_json::to_value(make_operator_order(
+                "0.1.0",
+                COMMIT_V1,
+                valid_len,
+                &valid_sha,
+                "operator-valid.zip",
+            ))
+            .unwrap();
+            let out = run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+                .await
+                .expect("valid Operator.app must install");
+            let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
+            assert_eq!(receipt.app, ApprovedMacApp::Operator);
+            assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
+            assert_eq!(receipt.source_commit, COMMIT_V1);
+            assert_eq!(receipt.install_path, live_app.to_str().unwrap());
+            assert!(
+                live_app
+                    .join("Contents/Helpers/OperatorNative.app/Contents/MacOS/operator-native")
+                    .is_file()
+            );
+            assert!(
+                live_app
+                    .join("Contents/Helpers/OperatorSTT.app/Contents/MacOS/operator-stt")
+                    .is_file()
+            );
+            assert_eq!(
+                fs::read_link(
+                    live_app.join("Contents/Helpers/OperatorNative.app/Contents/MacOS/silero-vad")
+                )
+                .unwrap(),
+                PathBuf::from("../Resources/silero-vad")
+            );
+            for name in [
+                "silero-vad",
+                "mlx.metallib",
+                "cohere-kernels.metallib",
+                "gemma-kernels.metallib",
+            ] {
+                assert_eq!(
+                    fs::read_link(live_app.join(format!(
+                        "Contents/Helpers/OperatorSTT.app/Contents/MacOS/{name}"
+                    )))
+                    .unwrap(),
+                    PathBuf::from(format!("../Resources/{name}"))
+                );
+            }
+        }
+
+        // 2. Missing OperatorNative.app, missing OperatorSTT.app, wrong commit key, or unexpected
+        //    Operator* key all fail closed with VERIFY_FAILED.
+        for (label, len, sha, path) in [
+            (
+                "missing OperatorNative.app",
+                missing_native_len,
+                missing_native_sha.as_str(),
+                "operator-no-native.zip",
+            ),
+            (
+                "missing OperatorSTT.app",
+                missing_stt_len,
+                missing_stt_sha.as_str(),
+                "operator-no-stt.zip",
+            ),
+            (
+                "wrong commit key",
+                wrong_key_len,
+                wrong_key_sha.as_str(),
+                "operator-wrong-key.zip",
+            ),
+            (
+                "unexpected Operator* key",
+                extra_op_len,
+                extra_operator_key_sha.as_str(),
+                "operator-extra-key.zip",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let live_app = env
+                .user_home_dir
+                .as_ref()
+                .unwrap()
+                .join("Applications")
+                .join("Operator.app");
+            let verifier = Arc::new(FakeVerifier::new(live_app));
+            let params =
+                serde_json::to_value(make_operator_order("0.1.0", COMMIT_V1, len, sha, path))
                     .unwrap();
             let err = run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
                 .await

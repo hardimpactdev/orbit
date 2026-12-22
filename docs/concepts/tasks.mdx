@@ -15,7 +15,7 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | `todo` | Started. The task met the todo brief contract; its title and brief are fixed, and its start begins as it enters `todo`, with no [`task:start`](/api/task/start). A start that waits for the Project's default, a macOS VM slot, a Linux task slot or the tasks in its `blocked_by` keeps the task in `todo` and shows `start_waiting`. A waiting task only cancels, and a task that waits for its blockers still changes its `blocked_by`. |
 | `running` | The task has its Instance, and the implementer agent works on the current subtask, a fixup or a requested correction. |
 | `reviewing` | The Project check passed on the implementer's commit, and the reviewer agent reviews it. |
-| `waiting_for_review` | The reviewer approved the last subtask. The pull request is open and ready for review, and the task keeps its task instance, awake or asleep. |
+| `waiting_for_review` | The reviewer approved the last subtask. The task keeps its task instance, awake or asleep, while it waits for the pull request to merge or close. |
 | `completed` | The pull request merged. The Instance and its model guard are gone. |
 | `cancelled` | [`task:cancel`](/api/task/cancel) ended the task, or its pull request closed without merging. Any open pull request is closed, and the Instance and its model guard are gone. |
 
@@ -90,7 +90,7 @@ On a task whose approval is the head of its open pull request, with nothing else
 
 ### While the pull request is open
 
-After the final approval, the Gateway publishes the approved commit through its GitHub App and marks the pull request ready for review. A publication that fails flags the task `needs_attention` with reason `publish_failed`. Orbit retries a transient failure by itself, [`task:start`](/api/task/start) retries it, and a merge of the pull request ends the task whatever the flag.
+After the final approval, the Gateway publishes the approved commit through its GitHub App. It opens a ready pull request or updates the existing one with the reviewer’s title and body. If you made it a draft, it stays a draft until you mark it ready on GitHub. A reviewed fix or conflict repair can publish while CI or a hold still blocks the previous head. A publication that fails flags the task `needs_attention` with reason `publish_failed`. Orbit retries a transient failure by itself, [`task:start`](/api/task/start) retries it, and a merge of the pull request ends the task whatever the flag.
 
 The tasks extension reacts to every GitHub event on its own open pull requests, driven by webhooks with no polling. Three things wake the task's Instance for a fixup round:
 
@@ -100,7 +100,11 @@ The tasks extension reacts to every GitHub event on its own open pull requests, 
 
 In a round the task shows `running` while the implementer fixes the work and the Project check runs, then `reviewing` while the reviewer reviews the new commit. When the Gateway has pushed the approved commit to the same pull request, the task returns to `waiting_for_review`. The pull request stays open throughout.
 
-With `auto_merge` on, Hub queues a task pull request once CI passes on the exact commit the reviewer approved. If the Project's default branch has no GitHub merge queue, as in repositories owned by a user account, Hub squash-merges that commit directly once GitHub confirms it can merge. With `auto_merge` off, a person merges.
+With `auto_merge` on, Hub checks each task pull request before queueing or merging it, including tasks in a dependency group. The pull request must be open and ready, with no pending feedback, repair or queue hold. The task reviewer’s latest receipt for the exact head must approve it. A brief approval or a review of another commit cannot qualify.
+
+CI must pass on that same commit. Every check run must finish with `success`, `neutral` or `skipped`, every commit status must succeed and at least one result must be a success. In `hardimpactdev/orbit` and any repository reporting `Required checks`, that job must finish with `success` from GitHub Actions (App 15368). A commit status with the same name cannot establish that the job passed.
+
+Hub uses the base branch’s merge queue when available. If the Project's default branch has no GitHub merge queue, as in repositories owned by a user account, Hub squash-merges that commit directly once GitHub confirms it can merge. With `auto_merge` off, a person merges.
 
 Set `auto_merge` and `maintenance` (for dependency maintenance rounds) per Project with [`project:update`](/api/project/update). See [Factory](/concepts/factory).
 
@@ -158,7 +162,7 @@ The Gateway orchestrates each active task through `task_orchestration`, reacting
 2. **Delivery receipt gate:** When the delivery agent's work settles, the Gateway verifies its delivery receipt before advancing. A run can end while the agent's background build or subagent still works, so `orbit-agent` asks the task instance's Conn Server to report when the work is settled, and only then does the Gateway read the receipt.
 3. **`tasks.check`:** Runs automated checks and starts the review gate.
 4. **Review receipt gate:** Verifies the review receipt before publishing.
-5. **`tasks.sync`, `tasks.publish`, and `tasks.pr_ready`:** Syncs the branch, publishes commits through the Gateway's GitHub App, and marks the pull request ready for review. The Instance stays alive for fixup rounds until the pull request merges or closes.
+5. **`tasks.sync`, `tasks.publish`, and `tasks.pr_ready`:** Syncs the branch, publishes commits through the Gateway's GitHub App, and opens or updates the pull request without changing an existing draft. The Instance stays alive for fixup rounds until the pull request merges or closes.
 6. **`tasks.cancel`:** Cancels an active task, closes its open pull request, and tears down its task-owned resources cleanly.
 
 If a gate cannot proceed automatically, the task is flagged `needs_attention` so an operator can inspect it and intervene.
@@ -201,16 +205,34 @@ The preview lives as long as the task's Instance: through Finish, check, review 
 
 ## Models for the implementer and the reviewer
 
-When the Gateway builds a turn request, it uses the first selection set for that role (`implementer` or `reviewer`).
+Choose a [model family](/concepts/ai-router#model-families-and-automatic-promotion) such as `astra` to follow the Hub's release choice, or an explicit ID such as `gpt-6.3-astra` to stay on one release. Either role accepts both forms in the same `model` field. Orbit keeps the string you set.
+
+For each role, the Gateway takes the first selection it finds.
 
 1. The task override from [`task:model-set`](/api/task/model-set).
 2. The Project default in [`task_models`](/api/project/update#task-models-setting).
 3. The Hub default from [`task-models:update`](/api/task-models/update).
 4. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
 
-Use [`task-models:show`](/api/task-models/show) to see which roles have a Hub default. Project and task views report both Hub and built-in selections as `default`.
+The meaning of `source` depends on the response. `task:show` and `task:list` omit role selections and their sources.
 
-You can change a task's choice at any time until it ends. The change applies to the next turn of that role, and every earlier turn keeps the selection it was sent with ([`task:agent:list`](/api/task/agent-list) shows each turn's `turns` record). The Gateway and `orbit-agent` pass the provider instance, model and effort as they are. The task's Conn Server maps the effort to the option its driver uses, and it refuses a model or effort it does not offer: the turn then fails with `model_refused` or `effort_refused` and Orbit uses no other model. A refused request keeps the state `refused`, and the thread stays on its earlier selection. Set a new selection and send the same turn again with its `request_id` and prompt: the retry uses the new selection and goes back to `accepted`. A request whose outcome is unknown, or that is already `accepted`, replays with the selection it was frozen with. When the task Instance runs under a model guard, the Gateway reconciles it with the turn's model at dispatch: a default guard takes the model, and a requested `allowed_models` list is never widened (see [`task:model-set`](/api/task/model-set#model-guard)).
+| Response | Role source |
+| --- | --- |
+| [`task:model-set`](/api/task/model-set) | `task` for the override you just saved. |
+| [`project:show`](/api/project/show) | Each role under `task_models` reports `project` for a Project choice or `default` for an inherited Hub or built-in choice. |
+| [`task-models:show`](/api/task-models/show) | `hub` for a stored Hub choice or `default` for the built-in choice. |
+
+### When a family becomes a concrete model
+
+Suppose the Project sets the implementer to `astra` with provider instance `codex` and the reviewer to `claude-opus-5-5` with `claudeAgent`. The [Hub catalog](/api/ai-router/model-list) offers Astra 6.3 and 6.10. With no pin, it selects `gpt-6.10-astra` because it compares versions numerically. If an operator [pins Astra to 6.3](/api/ai-router/model-pin) before the task starts, the Project still shows `astra`.
+
+- **At start** the Gateway resolves both roles before calculating the [model guard](/api/task/model-set#model-guard). With that pin, the guard needs `gpt-6.3-astra` and `claude-opus-5-5`. A requested `allowed_models` list missing either ID blocks the start.
+- **For each new turn** the Gateway reads the role's current selection and resolves a family to the catalog's `effective` ID. It freezes the provider instance, concrete ID and effort together. The guard check and launch use that same ID. Inspect `turns` in [`task:agent:list`](/api/task/agent-list) to see it.
+- **On replay** a pending or accepted request keeps its frozen selection. After the pin clears, the next implementer turn selects 6.10 and needs the guard to allow it. Replaying a request frozen at 6.3 still uses 6.3. The explicit reviewer ID stays the same throughout.
+
+If the provider withdraws 6.3 while the pin is in place, Astra becomes unavailable even if 6.10 is still listed. Orbit stops before launch. An unknown family, a provider mismatch or a missing catalog also blocks a fresh family selection. An explicit ID needs no catalog and still has to pass the guard and the Conn Server's availability checks.
+
+After a [refused turn](/api/task/model-set#turn-records-and-retries), correct the choice. For an interactive follow-up, retry with the same request ID and prompt. Orbit resolves the role again on that record.
 
 ## Pull-only usage and model pricing
 

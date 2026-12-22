@@ -32,6 +32,14 @@ pub(crate) fn active_run(projection: &Value) -> Option<&Value> {
         .find(|run| is_live(run) && run["status"] != "queued")
 }
 
+/// A running caller owns its attempt even if the thread has a new selection queued.
+pub(crate) fn inherited_selection(projection: &Value) -> &Value {
+    active_run(projection).map_or(
+        &projection["thread"]["modelSelection"],
+        |run| &run["modelSelection"],
+    )
+}
+
 /// T3's `latestSteerableRun`: the latest running run whose active attempt has a running
 /// provider turn. A run that is still preparing or starting its turn has none yet.
 pub(crate) fn steerable_run(projection: &Value) -> Option<&Value> {
@@ -173,6 +181,7 @@ struct ThreadDetailSummary<'a> {
     updated_at: &'a Value,
     latest: Option<&'a Value>,
     active: Option<&'a Value>,
+    turns: &'a [Value],
     run_count: usize,
     item_count: usize,
     pending_request_count: usize,
@@ -199,6 +208,9 @@ pub(crate) fn thread_detail(
             updated_at: &projection["updatedAt"],
             latest: latest_run(projection),
             active: active_run(projection),
+            turns: projection["providerTurns"]
+                .as_array()
+                .map_or(&[], Vec::as_slice),
             run_count: projection["runs"].as_array().map_or(0, Vec::len),
             item_count: projection["visibleTurnItems"]
                 .as_array()
@@ -229,6 +241,7 @@ pub(crate) fn thread_detail_from_read(
             updated_at: &updated_at,
             latest: read.latest_run.as_ref(),
             active: read.active_run.as_ref(),
+            turns: &read.provider_turns,
             run_count: read.run_count,
             item_count: read.item_count,
             pending_request_count: read.pending_request_count,
@@ -259,6 +272,9 @@ fn thread_detail_with(
     let title = thread["title"].as_str().unwrap_or_default();
     let (settled, settled_at) = settled(thread);
     let (snoozed, snoozed_until) = snoozed(thread, now);
+    let selection = summary
+        .active
+        .map_or(&thread["modelSelection"], |run| &run["modelSelection"]);
     let mut detail = json!({
         "threadId": id,
         "projectId": thread["projectId"],
@@ -269,8 +285,8 @@ fn thread_detail_with(
         "status": summary.active.or(summary.latest).map_or(json!("idle"), |run| run["status"].clone()),
         "latestRunId": summary.latest.map_or(Value::Null, |run| run["id"].clone()),
         "activeRunId": summary.active.map_or(Value::Null, |run| run["id"].clone()),
-        "providerInstanceId": thread["modelSelection"]["instanceId"],
-        "model": thread["modelSelection"]["model"],
+        "providerInstanceId": selection["instanceId"],
+        "model": selection["model"],
         "runtimeMode": thread["runtimeMode"],
         "interactionMode": thread["interactionMode"],
         "linkedPullRequest": thread.get("linkedPullRequest").cloned().unwrap_or(Value::Null),
@@ -300,6 +316,9 @@ fn thread_detail_with(
     });
     if let Some(project) = filings.and_then(|index| index.project(id)) {
         detail["orbitProject"] = project.clone();
+    }
+    if let Some(run) = summary.active {
+        detail["executedModel"] = executed_model_from_turns(summary.turns, run);
     }
     insert_pull_requests(&mut detail, &thread["pullRequests"], page == Page::First);
     detail

@@ -26,7 +26,9 @@ use chrono::{DateTime, Utc};
 use data_encoding::HEXLOWER;
 use laravel::http::client::reqwest::Method;
 use orbit_gateway_core::api::constant_time_eq;
-use orbit_gateway_core::macos_signing::{ANNOTATOR_REPOSITORY, APPROVED_REPOSITORY};
+use orbit_gateway_core::macos_signing::{
+    ANNOTATOR_REPOSITORY, APPROVED_REPOSITORY, OPERATOR_REPOSITORY,
+};
 use orbit_proto::macos_signing::{MAX_ARCHIVE_BYTES, Sha256Hex};
 use reqwest::{Client, Response, StatusCode, Url, header};
 use serde::Deserialize;
@@ -41,6 +43,9 @@ use super::{BRANCH, Settings, token, token_for_repository};
 
 /// Canonical workflow path permitted to produce automated Apple signing inputs.
 pub const SIGNING_WORKFLOW_PATH: &str = ".github/workflows/ci.yml";
+
+/// Approved GitHub repository producing Operator macOS and iOS Apple signing inputs.
+pub const OPERATOR_SIGNING_REPOSITORY: &str = OPERATOR_REPOSITORY;
 
 /// Workflow filename segment used for GitHub's `/actions/workflows/{id}/runs` API.
 const SIGNING_WORKFLOW_FILE: &str = "ci.yml";
@@ -92,6 +97,11 @@ pub enum SigningProduct {
     CommanderIos,
     /// Annotator macOS app (`Annotator.app`, `.zip`) from `hardimpactdev/annotator`.
     Annotator,
+    /// Operator macOS app (`Operator.app`, `.zip`) from `hardimpactdev/operator`.
+    Operator,
+    /// Operator iOS app (`Operator.app` + `.appex`, `.zip`) from `hardimpactdev/operator` for
+    /// automated Polar delivery on `nick`.
+    OperatorIos,
 }
 
 /// Static CI workflow correlation contract for one [`SigningProduct`], matching
@@ -287,10 +297,49 @@ const ANNOTATOR_CONTRACT: ProductContract = ProductContract {
     max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
 };
 
+const OPERATOR_CONTRACT: ProductContract = ProductContract {
+    id: "operator",
+    repository: OPERATOR_SIGNING_REPOSITORY,
+    verified_artifact_prefix: "apple-signing-verified-operator-darwin-arm64",
+    stage_artifact_prefix: Some("apple-signing-stage-operator-darwin-arm64"),
+    build_job: "Apple signing inputs / Build Operator unsigned (macos-arm64)",
+    attest_job: "Apple signing inputs / Attest Operator unsigned provenance",
+    verify_job: "Apple signing inputs / Verify Operator unsigned provenance",
+    verify_steps: &[
+        "Verify Operator provenance and bundle",
+        "Upload verified Operator signing input",
+        "Confirm verified Operator artifact record",
+    ],
+    build_job_implies_signing_intent: true,
+    build_after_checks_verdict: true,
+    max_outer_zip_bytes: MAX_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
+    max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
+};
+
+const OPERATOR_IOS_CONTRACT: ProductContract = ProductContract {
+    id: "operator-ios-arm64",
+    repository: OPERATOR_SIGNING_REPOSITORY,
+    verified_artifact_prefix: "apple-signing-verified-operator-ios-arm64",
+    stage_artifact_prefix: Some("apple-signing-stage-operator-ios-arm64"),
+    build_job: "Apple signing inputs / Build Operator iOS unsigned (ios-arm64)",
+    attest_job: "Apple signing inputs / Attest Operator iOS unsigned provenance",
+    verify_job: "Apple signing inputs / Verify Operator iOS unsigned provenance",
+    verify_steps: &[
+        "Verify Operator iOS provenance and bundle",
+        "Upload verified Operator iOS signing input",
+        "Confirm verified Operator iOS artifact record",
+    ],
+    build_job_implies_signing_intent: true,
+    build_after_checks_verdict: true,
+    max_outer_zip_bytes: orbit_proto::polar_release::MAX_UNSIGNED_ARCHIVE_BYTES
+        + OUTER_ZIP_OVERHEAD_BYTES,
+    max_inner_payload_bytes: orbit_proto::polar_release::MAX_UNSIGNED_ARCHIVE_BYTES,
+};
+
 impl SigningProduct {
     /// All closed products eligible for production automatic Hub signing / Polar delivery, in
     /// deterministic order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::AgentStation,
         Self::DarwinTechnician,
         Self::Commander,
@@ -298,6 +347,8 @@ impl SigningProduct {
         Self::RemoteControl,
         Self::CommanderIos,
         Self::Annotator,
+        Self::Operator,
+        Self::OperatorIos,
     ];
 
     /// Static CI correlation contract for this product.
@@ -311,6 +362,8 @@ impl SigningProduct {
             Self::RemoteControl => &REMOTE_CONTROL_CONTRACT,
             Self::CommanderIos => &COMMANDER_IOS_CONTRACT,
             Self::Annotator => &ANNOTATOR_CONTRACT,
+            Self::Operator => &OPERATOR_CONTRACT,
+            Self::OperatorIos => &OPERATOR_IOS_CONTRACT,
         }
     }
 
@@ -419,6 +472,8 @@ pub struct SigningInspection {
     pub remote_control: ProductDiscovery,
     pub commander_ios: ProductDiscovery,
     pub annotator: ProductDiscovery,
+    pub operator: ProductDiscovery,
+    pub operator_ios: ProductDiscovery,
 }
 
 impl SigningInspection {
@@ -433,6 +488,8 @@ impl SigningInspection {
             SigningProduct::RemoteControl => &self.remote_control,
             SigningProduct::CommanderIos => &self.commander_ios,
             SigningProduct::Annotator => &self.annotator,
+            SigningProduct::Operator => &self.operator,
+            SigningProduct::OperatorIos => &self.operator_ios,
         }
     }
 
@@ -479,15 +536,29 @@ pub enum PolarRevalidation {
     Ineligible { code: &'static str, message: String },
 }
 
-/// Evaluates a fresh [`SigningInspection`] against a Polar (`commander-ios-arm64`) candidate.
+/// Evaluates a fresh [`SigningInspection`] against one Polar iOS product (`commander-ios-arm64`
+/// or `operator-ios-arm64`) candidate.
 #[must_use]
-pub fn evaluate_commander_ios_revalidation(
+pub fn evaluate_ios_product_revalidation(
+    product: SigningProduct,
     inspection: SigningInspection,
     source_commit: &str,
     ci_run_id: u64,
     ci_run_attempt: u32,
     ci_artifact_id: u64,
 ) -> PolarRevalidation {
+    if !matches!(
+        product,
+        SigningProduct::CommanderIos | SigningProduct::OperatorIos
+    ) {
+        return PolarRevalidation::Ineligible {
+            code: "polar.policy_violation",
+            message: format!(
+                "product {} is not a Polar iOS signing product",
+                product.id()
+            ),
+        };
+    }
     if !inspection.contains_on_main(source_commit) {
         return PolarRevalidation::Ineligible {
             code: "polar.policy_violation",
@@ -497,7 +568,7 @@ pub fn evaluate_commander_ios_revalidation(
         };
     }
 
-    match inspection.commander_ios.clone() {
+    match inspection.get(product).clone() {
         ProductDiscovery::Candidate(latest) => {
             if latest.source_commit == source_commit {
                 let latest_run_id = u64::try_from(latest.run_id).unwrap_or(0);
@@ -514,8 +585,11 @@ pub fn evaluate_commander_ios_revalidation(
                     PolarRevalidation::Ineligible {
                         code: "polar.policy_violation",
                         message: format!(
-                            "commit {source_commit} latest verified iOS run/attempt/artifact ({}/{}/{}) no longer matches prepared ({ci_run_id}/{ci_run_attempt}/{ci_artifact_id})",
-                            latest.run_id, latest.run_attempt, latest.artifact_id
+                            "commit {source_commit} latest verified {} run/attempt/artifact ({}/{}/{}) no longer matches prepared ({ci_run_id}/{ci_run_attempt}/{ci_artifact_id})",
+                            product.id(),
+                            latest.run_id,
+                            latest.run_attempt,
+                            latest.artifact_id
                         ),
                     }
                 }
@@ -528,7 +602,8 @@ pub fn evaluate_commander_ios_revalidation(
                 PolarRevalidation::Ineligible {
                     code: "polar.policy_violation",
                     message: format!(
-                        "commit {source_commit} is no longer verified for Polar delivery (latest verified is {})",
+                        "commit {source_commit} is no longer verified for {} Polar delivery (latest verified is {})",
+                        product.id(),
                         latest.source_commit
                     ),
                 }
@@ -541,10 +616,30 @@ pub fn evaluate_commander_ios_revalidation(
         ProductDiscovery::None => PolarRevalidation::Ineligible {
             code: "polar.policy_violation",
             message: format!(
-                "commit {source_commit} no longer has a verified iOS CI signing artifact on refs/heads/main"
+                "commit {source_commit} no longer has a verified {} CI signing artifact on refs/heads/main",
+                product.id()
             ),
         },
     }
+}
+
+/// Evaluates a fresh [`SigningInspection`] against a Polar (`commander-ios-arm64`) candidate.
+#[must_use]
+pub fn evaluate_commander_ios_revalidation(
+    inspection: SigningInspection,
+    source_commit: &str,
+    ci_run_id: u64,
+    ci_run_attempt: u32,
+    ci_artifact_id: u64,
+) -> PolarRevalidation {
+    evaluate_ios_product_revalidation(
+        SigningProduct::CommanderIos,
+        inspection,
+        source_commit,
+        ci_run_id,
+        ci_run_attempt,
+        ci_artifact_id,
+    )
 }
 
 /// Verified outer GitHub Actions artifact ZIP downloaded into a private temporary file.
@@ -693,6 +788,8 @@ struct RunIntentFlags {
     remote_control: bool,
     commander_ios: bool,
     annotator: bool,
+    operator: bool,
+    operator_ios: bool,
 }
 
 #[derive(Default)]
@@ -754,6 +851,8 @@ pub struct SigningSettledWatermarks {
     pub remote_control: Option<SigningWatermark>,
     pub commander_ios: Option<SigningWatermark>,
     pub annotator: Option<SigningWatermark>,
+    pub operator: Option<SigningWatermark>,
+    pub operator_ios: Option<SigningWatermark>,
 }
 
 impl SigningSettledWatermarks {
@@ -766,6 +865,8 @@ impl SigningSettledWatermarks {
             SigningProduct::RemoteControl => self.remote_control.as_ref(),
             SigningProduct::CommanderIos => self.commander_ios.as_ref(),
             SigningProduct::Annotator => self.annotator.as_ref(),
+            SigningProduct::Operator => self.operator.as_ref(),
+            SigningProduct::OperatorIos => self.operator_ios.as_ref(),
         }
     }
 }
@@ -849,6 +950,45 @@ impl Settings {
     }
 
     /// Revalidates that `(source_commit, ci_run_id, ci_run_attempt, ci_artifact_id)` is still the
+    /// latest verified CI signing input for a Polar iOS `product` (`CommanderIos` or `OperatorIos`)
+    /// on `product.repository()`'s current first-parent `refs/heads/main`, refusing stale or
+    /// superseded runs.
+    pub async fn revalidate_ios_product(
+        &self,
+        product: SigningProduct,
+        api: &str,
+        source_commit: &str,
+        ci_run_id: u64,
+        ci_run_attempt: u32,
+        ci_artifact_id: u64,
+    ) -> Result<PolarRevalidation> {
+        Box::pin(async move {
+            if !matches!(
+                product,
+                SigningProduct::CommanderIos | SigningProduct::OperatorIos
+            ) {
+                return Err(GitHubError::Invalid("polar signing product"));
+            }
+            let inspection = self
+                .inspect_signing_inputs_for_repo(
+                    api,
+                    product.repository(),
+                    &SigningSettledWatermarks::default(),
+                )
+                .await?;
+            Ok(evaluate_ios_product_revalidation(
+                product,
+                inspection,
+                source_commit,
+                ci_run_id,
+                ci_run_attempt,
+                ci_artifact_id,
+            ))
+        })
+        .await
+    }
+
+    /// Revalidates that `(source_commit, ci_run_id, ci_run_attempt, ci_artifact_id)` is still the
     /// latest verified `commander-ios-arm64` CI signing input on current first-parent
     /// `refs/heads/main`, refusing stale or superseded runs.
     pub async fn revalidate_commander_ios(
@@ -859,16 +999,14 @@ impl Settings {
         ci_run_attempt: u32,
         ci_artifact_id: u64,
     ) -> Result<PolarRevalidation> {
-        Box::pin(async move {
-            let inspection = self.inspect_signing_inputs(api).await?;
-            Ok(evaluate_commander_ios_revalidation(
-                inspection,
-                source_commit,
-                ci_run_id,
-                ci_run_attempt,
-                ci_artifact_id,
-            ))
-        })
+        Box::pin(self.revalidate_ios_product(
+            SigningProduct::CommanderIos,
+            api,
+            source_commit,
+            ci_run_id,
+            ci_run_attempt,
+            ci_artifact_id,
+        ))
         .await
     }
 
@@ -1008,6 +1146,8 @@ impl SigningSource<'_> {
         let mut remote_control: Option<ProductDiscovery> = None;
         let mut commander_ios: Option<ProductDiscovery> = None;
         let mut annotator: Option<ProductDiscovery> = None;
+        let mut operator: Option<ProductDiscovery> = None;
+        let mut operator_ios: Option<ProductDiscovery> = None;
         let mut station_done = !product_applies(SigningProduct::AgentStation);
         let mut technician_done = !product_applies(SigningProduct::DarwinTechnician);
         let mut commander_done = !product_applies(SigningProduct::Commander);
@@ -1015,6 +1155,8 @@ impl SigningSource<'_> {
         let mut remote_control_done = !product_applies(SigningProduct::RemoteControl);
         let mut commander_ios_done = !product_applies(SigningProduct::CommanderIos);
         let mut annotator_done = !product_applies(SigningProduct::Annotator);
+        let mut operator_done = !product_applies(SigningProduct::Operator);
+        let mut operator_ios_done = !product_applies(SigningProduct::OperatorIos);
         let repo_path = self.settings.repository.path();
 
         for sha in &commits {
@@ -1025,6 +1167,8 @@ impl SigningSource<'_> {
                 && (remote_control.is_some() || remote_control_done)
                 && (commander_ios.is_some() || commander_ios_done)
                 && (annotator.is_some() || annotator_done)
+                && (operator.is_some() || operator_done)
+                && (operator_ios.is_some() || operator_ios_done)
             {
                 break;
             }
@@ -1062,6 +1206,10 @@ impl SigningSource<'_> {
                 && check_watermark(SigningProduct::CommanderIos, &mut commander_ios_done);
             let need_annotator = annotator.is_none()
                 && check_watermark(SigningProduct::Annotator, &mut annotator_done);
+            let need_operator =
+                operator.is_none() && check_watermark(SigningProduct::Operator, &mut operator_done);
+            let need_operator_ios = operator_ios.is_none()
+                && check_watermark(SigningProduct::OperatorIos, &mut operator_ios_done);
 
             if !need_station
                 && !need_technician
@@ -1070,6 +1218,8 @@ impl SigningSource<'_> {
                 && !need_remote_control
                 && !need_commander_ios
                 && !need_annotator
+                && !need_operator
+                && !need_operator_ios
             {
                 continue;
             }
@@ -1101,7 +1251,9 @@ impl SigningSource<'_> {
                     || (need_orbit_app && cached.orbit_app)
                     || (need_remote_control && cached.remote_control)
                     || (need_commander_ios && cached.commander_ios)
-                    || (need_annotator && cached.annotator))
+                    || (need_annotator && cached.annotator)
+                    || (need_operator && cached.operator)
+                    || (need_operator_ios && cached.operator_ios))
             {
                 continue;
             }
@@ -1139,7 +1291,13 @@ impl SigningSource<'_> {
                         commander_ios = Some(ProductDiscovery::Rejected(err.clone()));
                     }
                     if active.contains(&SigningProduct::Annotator) && need_annotator {
-                        annotator = Some(ProductDiscovery::Rejected(err));
+                        annotator = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if active.contains(&SigningProduct::Operator) && need_operator {
+                        operator = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if active.contains(&SigningProduct::OperatorIos) && need_operator_ios {
+                        operator_ios = Some(ProductDiscovery::Rejected(err));
                     }
                     continue;
                 }
@@ -1176,7 +1334,13 @@ impl SigningSource<'_> {
                         commander_ios = Some(ProductDiscovery::Rejected(err.clone()));
                     }
                     if active.contains(&SigningProduct::Annotator) && need_annotator {
-                        annotator = Some(ProductDiscovery::Rejected(err));
+                        annotator = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if active.contains(&SigningProduct::Operator) && need_operator {
+                        operator = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if active.contains(&SigningProduct::OperatorIos) && need_operator_ios {
+                        operator_ios = Some(ProductDiscovery::Rejected(err));
                     }
                     continue;
                 }
@@ -1201,6 +1365,10 @@ impl SigningSource<'_> {
                 && has_product_signing_intent(SigningProduct::CommanderIos, &jobs, &artifacts);
             let any_annotator_intent = product_applies(SigningProduct::Annotator)
                 && has_product_signing_intent(SigningProduct::Annotator, &jobs, &artifacts);
+            let any_operator_intent = product_applies(SigningProduct::Operator)
+                && has_product_signing_intent(SigningProduct::Operator, &jobs, &artifacts);
+            let any_operator_ios_intent = product_applies(SigningProduct::OperatorIos)
+                && has_product_signing_intent(SigningProduct::OperatorIos, &jobs, &artifacts);
 
             if valid_runs.len() == 1
                 && latest_attempt.status == "completed"
@@ -1222,6 +1390,8 @@ impl SigningSource<'_> {
                         remote_control: any_remote_control_intent,
                         commander_ios: any_commander_ios_intent,
                         annotator: any_annotator_intent,
+                        operator: any_operator_intent,
+                        operator_ios: any_operator_ios_intent,
                     },
                 );
             }
@@ -1233,6 +1403,8 @@ impl SigningSource<'_> {
             let remote_control_intent = need_remote_control && any_remote_control_intent;
             let commander_ios_intent = need_commander_ios && any_commander_ios_intent;
             let annotator_intent = need_annotator && any_annotator_intent;
+            let operator_intent = need_operator && any_operator_intent;
+            let operator_ios_intent = need_operator_ios && any_operator_ios_intent;
             if !station_intent
                 && !technician_intent
                 && !commander_intent
@@ -1240,6 +1412,8 @@ impl SigningSource<'_> {
                 && !remote_control_intent
                 && !commander_ios_intent
                 && !annotator_intent
+                && !operator_intent
+                && !operator_ios_intent
             {
                 continue;
             }
@@ -1335,6 +1509,28 @@ impl SigningSource<'_> {
                     now,
                 ));
             }
+            if operator_intent {
+                operator = Some(verify_product_in_run(
+                    SigningProduct::Operator,
+                    &latest_attempt,
+                    sha,
+                    required_check_passed,
+                    &jobs,
+                    &artifacts,
+                    now,
+                ));
+            }
+            if operator_ios_intent {
+                operator_ios = Some(verify_product_in_run(
+                    SigningProduct::OperatorIos,
+                    &latest_attempt,
+                    sha,
+                    required_check_passed,
+                    &jobs,
+                    &artifacts,
+                    now,
+                ));
+            }
         }
 
         Ok(SigningInspection {
@@ -1347,6 +1543,8 @@ impl SigningSource<'_> {
             remote_control: remote_control.unwrap_or(ProductDiscovery::None),
             commander_ios: commander_ios.unwrap_or(ProductDiscovery::None),
             annotator: annotator.unwrap_or(ProductDiscovery::None),
+            operator: operator.unwrap_or(ProductDiscovery::None),
+            operator_ios: operator_ios.unwrap_or(ProductDiscovery::None),
         })
     }
 
@@ -4258,6 +4456,8 @@ mod tests {
             remote_control: None,
             commander_ios: None,
             annotator: None,
+            operator: None,
+            operator_ios: None,
         };
         let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
         assert_eq!(steady.agent_station, ProductDiscovery::None);
@@ -4283,6 +4483,8 @@ mod tests {
             remote_control: None,
             commander_ios: None,
             annotator: None,
+            operator: None,
+            operator_ios: None,
         };
         let partial = source.inspect(&partial_wm, Utc::now()).await.unwrap();
         assert_eq!(partial.darwin_technician, ProductDiscovery::None);
@@ -4677,6 +4879,8 @@ mod tests {
             remote_control: None,
             commander_ios: None,
             annotator: None,
+            operator: None,
+            operator_ios: None,
         };
         let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
         assert_eq!(steady.agent_station, ProductDiscovery::None);
@@ -5613,6 +5817,8 @@ mod tests {
                 remote_control: ProductDiscovery::None,
                 commander_ios: ProductDiscovery::Candidate(cand.clone()),
                 annotator: ProductDiscovery::None,
+                operator: ProductDiscovery::None,
+                operator_ios: ProductDiscovery::None,
             };
             assert!(matches!(
                 evaluate_commander_ios_revalidation(
@@ -5830,6 +6036,338 @@ mod tests {
         ));
     }
 
+    #[laravel::test(app = crate::app::testing)]
+    async fn operator_external_repo_contract_verifies_and_handles_missing_workflow() {
+        assert_eq!(
+            SigningProduct::approved_repository("hardimpactdev/operator"),
+            Some(OPERATOR_REPOSITORY)
+        );
+        assert!(SigningProduct::is_external_signing_repository(
+            "hardimpactdev/operator"
+        ));
+        assert!(SigningProduct::is_external_signing_repository(
+            "HardImpactDev/Operator"
+        ));
+
+        let op_contract = SigningProduct::Operator.contract();
+        assert_eq!(op_contract.id, "operator");
+        assert_eq!(op_contract.repository, OPERATOR_REPOSITORY);
+        assert_eq!(
+            op_contract.verified_artifact_prefix,
+            "apple-signing-verified-operator-darwin-arm64"
+        );
+        assert_eq!(
+            op_contract.build_job,
+            "Apple signing inputs / Build Operator unsigned (macos-arm64)"
+        );
+        assert_eq!(
+            op_contract.attest_job,
+            "Apple signing inputs / Attest Operator unsigned provenance"
+        );
+        assert_eq!(
+            op_contract.verify_job,
+            "Apple signing inputs / Verify Operator unsigned provenance"
+        );
+        assert_eq!(
+            op_contract.verify_steps,
+            &[
+                "Verify Operator provenance and bundle",
+                "Upload verified Operator signing input",
+                "Confirm verified Operator artifact record",
+            ]
+        );
+
+        // External repo without `.github/workflows/ci.yml` (404 on runs list) returns None cleanly.
+        let routes_404 = axum::Router::new()
+            .route(
+                "/repos/hardimpactdev/operator/commits",
+                axum::routing::get(async || {
+                    axum::Json(serde_json::json!([{
+                        "sha": COMMIT_A,
+                        "parents": []
+                    }]))
+                }),
+            )
+            .route(
+                "/repos/hardimpactdev/operator/actions/workflows/ci.yml/runs",
+                axum::routing::get(async || axum::http::StatusCode::NOT_FOUND),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_404 = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes_404).await.unwrap() });
+        let op_settings =
+            Settings::new(OPERATOR_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
+        let source_404 = SigningSource {
+            settings: &op_settings,
+            api: &api_404,
+            contents_checks_token: "cc-token",
+            actions_token: "actions-token",
+        };
+        let idle = source_404
+            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .await
+            .expect("external operator repo without ci.yml must return None cleanly");
+        assert_eq!(idle.branch_head, COMMIT_A);
+        assert_eq!(idle.operator, ProductDiscovery::None);
+        assert_eq!(idle.operator_ios, ProductDiscovery::None);
+        assert_eq!(idle.annotator, ProductDiscovery::None);
+        assert_eq!(idle.agent_station, ProductDiscovery::None);
+
+        // Positive verification for Operator run from hardimpactdev/operator + rejection on repo mismatch.
+        let now = DateTime::parse_from_rfc3339("2026-04-20T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let at = |secs: i64| now - chrono::TimeDelta::seconds(600 - secs);
+        let op_run = WorkflowRun {
+            id: 88_001,
+            run_number: 51,
+            run_attempt: 1,
+            path: SIGNING_WORKFLOW_PATH.to_owned(),
+            event: "push".to_owned(),
+            head_branch: Some(BRANCH.to_owned()),
+            head_sha: COMMIT_A.to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            created_at: at(0),
+            repository: RunRepository {
+                id: 888_222,
+                full_name: OPERATOR_REPOSITORY.to_owned(),
+            },
+            head_repository: Some(RunRepository {
+                id: 888_222,
+                full_name: OPERATOR_REPOSITORY.to_owned(),
+            }),
+        };
+        let mk_job =
+            |id: i64, name: &str, labels: &[&str], s: i64, e: i64, steps: &[&str]| WorkflowJob {
+                id,
+                run_id: op_run.id,
+                run_attempt: op_run.run_attempt,
+                head_sha: COMMIT_A.to_owned(),
+                name: name.to_owned(),
+                status: "completed".to_owned(),
+                conclusion: Some("success".to_owned()),
+                started_at: Some(at(s)),
+                completed_at: Some(at(e)),
+                labels: labels.iter().map(|s| (*s).to_owned()).collect(),
+                runner_group_name: Some("GitHub Actions".to_owned()),
+                steps: steps
+                    .iter()
+                    .map(|step| WorkflowStep {
+                        name: (*step).to_owned(),
+                        status: "completed".to_owned(),
+                        conclusion: Some("success".to_owned()),
+                    })
+                    .collect(),
+            };
+        let jobs = vec![
+            mk_job(1, CHECKS_VERDICT_JOB_NAME, &["ubuntu-24.04"], 0, 10, &[]),
+            mk_job(2, op_contract.build_job, &["xcode-27"], 10, 25, &[]),
+            mk_job(3, op_contract.attest_job, &["ubuntu-24.04"], 25, 35, &[]),
+            mk_job(
+                4,
+                op_contract.verify_job,
+                &["ubuntu-24.04"],
+                35,
+                45,
+                op_contract.verify_steps,
+            ),
+            mk_job(5, REQUIRED_CHECKS_JOB_NAME, &["ubuntu-24.04"], 45, 55, &[]),
+        ];
+        let artifacts = vec![WorkflowArtifact {
+            id: 66_001,
+            name: op_contract.verified_artifact_name(op_run.id, op_run.run_attempt),
+            size_in_bytes: 234_567,
+            expired: false,
+            digest: Some(format!("sha256:{}", "b".repeat(64))),
+            created_at: at(40),
+            updated_at: at(41),
+            expires_at: Some(now + chrono::TimeDelta::days(7)),
+            workflow_run: Some(ArtifactWorkflowRun {
+                id: op_run.id,
+                repository_id: op_run.repository.id,
+                head_repository_id: op_run.repository.id,
+                head_branch: Some(BRANCH.to_owned()),
+                head_sha: COMMIT_A.to_owned(),
+            }),
+        }];
+        let verified = verify_product_in_run(
+            SigningProduct::Operator,
+            &op_run,
+            COMMIT_A,
+            true,
+            &jobs,
+            &artifacts,
+            now,
+        );
+        let ProductDiscovery::Candidate(cand) = verified else {
+            panic!("expected verified Operator candidate, got {verified:?}");
+        };
+        assert_eq!(cand.product, SigningProduct::Operator);
+        assert_eq!(cand.repository, OPERATOR_REPOSITORY);
+        assert_eq!(
+            cand.artifact_name,
+            "apple-signing-verified-operator-darwin-arm64-88001-1"
+        );
+
+        let mut wrong_repo_run = op_run.clone();
+        wrong_repo_run.repository.full_name = ANNOTATOR_REPOSITORY.to_owned();
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::Operator,
+                &wrong_repo_run,
+                COMMIT_A,
+                true,
+                &jobs,
+                &artifacts,
+                now,
+            ),
+            ProductDiscovery::Rejected(SigningVerificationError {
+                code: "macos_signing.ci_provenance_mismatch",
+                ..
+            })
+        ));
+
+        // Verify OperatorIos contract, DAG, xcode-27 acceptance, repo binding, and revalidation.
+        let op_ios_contract = SigningProduct::OperatorIos.contract();
+        assert_eq!(op_ios_contract.id, "operator-ios-arm64");
+        assert_eq!(op_ios_contract.repository, OPERATOR_SIGNING_REPOSITORY);
+        assert_eq!(
+            op_ios_contract.stage_artifact_prefix,
+            Some("apple-signing-stage-operator-ios-arm64")
+        );
+        assert_eq!(
+            op_ios_contract.verified_artifact_prefix,
+            "apple-signing-verified-operator-ios-arm64"
+        );
+        assert_eq!(
+            op_ios_contract.build_job,
+            "Apple signing inputs / Build Operator iOS unsigned (ios-arm64)"
+        );
+        assert_eq!(
+            op_ios_contract.attest_job,
+            "Apple signing inputs / Attest Operator iOS unsigned provenance"
+        );
+        assert_eq!(
+            op_ios_contract.verify_job,
+            "Apple signing inputs / Verify Operator iOS unsigned provenance"
+        );
+        assert_eq!(
+            op_ios_contract.verify_steps,
+            &[
+                "Verify Operator iOS provenance and bundle",
+                "Upload verified Operator iOS signing input",
+                "Confirm verified Operator iOS artifact record",
+            ]
+        );
+        let ios_jobs = vec![
+            mk_job(1, CHECKS_VERDICT_JOB_NAME, &["ubuntu-24.04"], 0, 10, &[]),
+            mk_job(2, op_ios_contract.build_job, &["xcode-27"], 10, 25, &[]),
+            mk_job(
+                3,
+                op_ios_contract.attest_job,
+                &["ubuntu-24.04"],
+                25,
+                35,
+                &[],
+            ),
+            mk_job(
+                4,
+                op_ios_contract.verify_job,
+                &["ubuntu-24.04"],
+                35,
+                45,
+                op_ios_contract.verify_steps,
+            ),
+            mk_job(5, REQUIRED_CHECKS_JOB_NAME, &["ubuntu-24.04"], 45, 55, &[]),
+        ];
+        let ios_artifacts = vec![WorkflowArtifact {
+            id: 66_002,
+            name: op_ios_contract.verified_artifact_name(op_run.id, op_run.run_attempt),
+            size_in_bytes: 345_678,
+            expired: false,
+            digest: Some(format!("sha256:{}", "c".repeat(64))),
+            created_at: at(40),
+            updated_at: at(41),
+            expires_at: Some(now + chrono::TimeDelta::days(7)),
+            workflow_run: Some(ArtifactWorkflowRun {
+                id: op_run.id,
+                repository_id: op_run.repository.id,
+                head_repository_id: op_run.repository.id,
+                head_branch: Some(BRANCH.to_owned()),
+                head_sha: COMMIT_A.to_owned(),
+            }),
+        }];
+        let verified_ios = verify_product_in_run(
+            SigningProduct::OperatorIos,
+            &op_run,
+            COMMIT_A,
+            true,
+            &ios_jobs,
+            &ios_artifacts,
+            now,
+        );
+        let ProductDiscovery::Candidate(ios_cand) = verified_ios else {
+            panic!("expected verified OperatorIos candidate, got {verified_ios:?}");
+        };
+        assert_eq!(ios_cand.product, SigningProduct::OperatorIos);
+        assert_eq!(ios_cand.repository, OPERATOR_SIGNING_REPOSITORY);
+        assert_eq!(
+            ios_cand.artifact_name,
+            "apple-signing-verified-operator-ios-arm64-88001-1"
+        );
+
+        let ios_insp = SigningInspection {
+            branch_head: COMMIT_A.into(),
+            main_commits: vec![COMMIT_A.into(), COMMIT_B.into()],
+            agent_station: ProductDiscovery::None,
+            darwin_technician: ProductDiscovery::None,
+            commander: ProductDiscovery::None,
+            orbit_app: ProductDiscovery::None,
+            remote_control: ProductDiscovery::None,
+            commander_ios: ProductDiscovery::None,
+            annotator: ProductDiscovery::None,
+            operator: ProductDiscovery::None,
+            operator_ios: ProductDiscovery::Candidate(ios_cand.clone()),
+        };
+        assert!(matches!(
+            evaluate_ios_product_revalidation(
+                SigningProduct::OperatorIos,
+                ios_insp.clone(),
+                COMMIT_A,
+                ios_cand.run_id as u64,
+                ios_cand.run_attempt,
+                ios_cand.artifact_id as u64,
+            ),
+            PolarRevalidation::Eligible { .. }
+        ));
+        assert!(matches!(
+            evaluate_ios_product_revalidation(
+                SigningProduct::OperatorIos,
+                ios_insp.clone(),
+                COMMIT_B,
+                ios_cand.run_id as u64,
+                ios_cand.run_attempt,
+                ios_cand.artifact_id as u64,
+            ),
+            PolarRevalidation::Superseded { newer_commit, .. } if newer_commit == COMMIT_A
+        ));
+        assert!(matches!(
+            evaluate_ios_product_revalidation(
+                SigningProduct::Operator,
+                ios_insp,
+                COMMIT_A,
+                ios_cand.run_id as u64,
+                ios_cand.run_attempt,
+                ios_cand.artifact_id as u64,
+            ),
+            PolarRevalidation::Ineligible {
+                code: "polar.policy_violation",
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn signing_inspection_futures_stay_compact_on_stack() {
         let settings =
@@ -5845,6 +6383,14 @@ mod tests {
         );
         let revalidate =
             settings.revalidate_commander_ios("https://api.example", COMMIT_A, 1, 1, 1);
+        let revalidate_op_ios = settings.revalidate_ios_product(
+            SigningProduct::OperatorIos,
+            "https://api.example",
+            COMMIT_A,
+            1,
+            1,
+            1,
+        );
 
         // Keep top-level signing inspection futures compact so multi-step async callers and
         // 2 MiB Linux test threads never accumulate multi-kilobyte `SigningSource::inspect`
@@ -5863,6 +6409,11 @@ mod tests {
             std::mem::size_of_val(&revalidate) < 1024,
             "revalidate_commander_ios future too large: {} bytes",
             std::mem::size_of_val(&revalidate)
+        );
+        assert!(
+            std::mem::size_of_val(&revalidate_op_ios) < 1024,
+            "revalidate_ios_product future too large: {} bytes",
+            std::mem::size_of_val(&revalidate_op_ios)
         );
     }
 }

@@ -175,7 +175,7 @@ async fn grok_reopens_on_mode_changes_and_protects_existing_background_work() {
     let db = TempDb::new("provider-grok-warm-policy");
     let (engine, grok) = open_with(&db, FakeProvider::new("privateGrok").with_driver("grok"));
     let mut create = create("t1", "create");
-    create["modelSelection"] = json!({"instanceId":"privateGrok","model":"grok"});
+    create["modelSelection"] = json!({"instanceId":"privateGrok","model":"grok-build"});
     dispatch(&engine, create).await;
     for (i, (mode, prompt, status)) in [
         ("full-access", "first", "completed"),

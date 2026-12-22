@@ -6,11 +6,12 @@
 //!   default, else the Hub default, else the built-in default. That request freezes it in `task_agent_turns`; an earlier turn is never
 //!   rewritten.
 //!
-//! Hub stores and forwards the selection unchanged. It neither checks nor translates provider options: the Station
+//! Hub stores the configured key and resolves families only for policy and launch. The Station
 //! translates the neutral effort for its driver and refuses a model or effort it does not offer (`tasks.model_refused`,
 //! `tasks.effort_refused`), which the task shows as `turn_failed`.
 
 use chrono::Utc;
+use orbit_ext_ai_router::{resolve_model_family, task_model_family};
 use orbit_extension::{Host, HostResult, Refusal};
 use orbit_proto::rpc::{TaskTurnModel, TaskTurnTarget};
 use serde_json::{Map, Value, json};
@@ -94,6 +95,11 @@ impl Selection {
         {
             errors.add(field("model"), "must not hold spaces or control characters");
         }
+        if let (Some(provider), Some(model)) = (&provider, &model)
+            && let Err(error) = task_model_family(provider, model)
+        {
+            errors.add(field("model"), error.message);
+        }
         let effort = match map.get("effort") {
             None | Some(Value::Null) => None,
             Some(v) => {
@@ -144,6 +150,24 @@ impl Selection {
             effort: row.try_get(at + 2).map_err(db)?,
         })
     }
+}
+
+/// Resolve only at a binding decision. Explicit IDs never depend on the catalog.
+/// Validate stored keys too, since they may predate family support.
+pub(crate) async fn concrete_model(
+    host: &dyn Host,
+    instance: &str,
+    model: &str,
+) -> HostResult<String> {
+    let Some(provider) = task_model_family(instance, model)? else {
+        return Ok(model.to_owned());
+    };
+    resolve_model_family(host, provider, model)
+        .await
+        .map_err(|_| crate::validation("The AI Router catalog is unavailable. Restore it or choose an explicit model ID."))?
+        .ok_or_else(|| crate::validation(format!(
+            "The AI Router catalog has no available release for {provider}/{model}. Check the family pin or choose an explicit model ID."
+        )))
 }
 
 /// A Conn provider instance ID: a letter or digit, then letters, digits, `_`, `.` and `-`.
@@ -227,10 +251,24 @@ pub(crate) async fn effective(
 }
 
 /// The models a task's roles run, without repeats, for its start policy.
-pub(crate) async fn required_models(task: i64, project: i64) -> HostResult<Vec<String>> {
+pub(crate) async fn required_models(
+    host: &dyn Host,
+    task: i64,
+    project: i64,
+) -> HostResult<Vec<String>> {
+    let active = crate::workflow::active_request(task).await?;
     let mut models = Vec::with_capacity(2);
     for role in Role::ALL {
-        let model = effective(task, project, role).await?.0.model;
+        let model = if let Some((active_role, agent, request)) = active
+            && role == active_role
+            && let Some((selection, TurnState::Pending | TurnState::Accepted)) =
+                turn(agent, request).await?
+        {
+            selection.model
+        } else {
+            let (selection, _) = effective(task, project, role).await?;
+            concrete_model(host, &selection.provider, &selection.model).await?
+        };
         if !models.contains(&model) {
             models.push(model);
         }
@@ -308,7 +346,7 @@ pub(crate) async fn set(
     role: Role,
     input: SetInput,
 ) -> HostResult<Value> {
-    crate::lifecycle::policy_allows(host, task, &input.selection.model).await?;
+    crate::lifecycle::policy_allows(host, task, &input.selection).await?;
     tasks::transaction(async {
         let (value, _, changed) = save(task, role, input).await?;
         if changed {
@@ -567,6 +605,14 @@ impl TurnState {
     }
 }
 
+/// A single dispatch decision shared by the guard and relay.
+#[derive(Debug)]
+pub(crate) struct Frozen {
+    pub(crate) target: TaskTurnTarget,
+    pub(crate) selection: Selection,
+    pub(crate) replay: bool,
+}
+
 /// The selection a relay request froze, and the target that carries it.
 ///
 /// - The first request records the role's effective selection. From then on the request is frozen: a replay of a
@@ -583,63 +629,69 @@ impl TurnState {
 ///   stays the identical request.
 /// - Every record belongs to its agent: another task's request with the same ID is a different request.
 pub(crate) async fn freeze(
+    host: &dyn Host,
     task: i64,
     project: i64,
     agent: &crate::workflow::Agent,
     title: String,
     request_id: Uuid,
-) -> HostResult<(TaskTurnTarget, Selection)> {
-    let mut accepted_replay = false;
-    let selection = match turn(agent.id, request_id).await? {
-        Some((selection, TurnState::Accepted)) => {
-            accepted_replay = true;
+) -> HostResult<Frozen> {
+    // The task lock serializes dispatches. Keep the catalog read outside the
+    // write transaction, and never consult it for an already admitted request.
+    let saved = turn(agent.id, request_id).await?;
+    let state = saved.as_ref().map(|(_, state)| *state);
+    let selection = match saved {
+        Some((selection, TurnState::Pending | TurnState::Accepted)) => selection,
+        None | Some((_, TurnState::Refused)) => {
+            let (mut selection, _) = effective(task, project, agent.role()).await?;
+            selection.model = concrete_model(host, &selection.provider, &selection.model).await?;
             selection
         }
-        Some((selection, TurnState::Pending)) => selection,
-        Some((_, TurnState::Refused)) => {
-            let selection = effective(task, project, agent.role()).await?.0;
-            sql("UPDATE task_agent_turns SET provider = ?3, model = ?4, effort = ?5, state = 'pending'
-                 WHERE agent_id = ?1 AND request_id = ?2 AND state = 'refused'")?
-            .bind(agent.id)
-            .bind(request_id.to_string())
-            .bind(&selection.provider)
-            .bind(&selection.model)
-            .bind(selection.effort.as_deref())
-            .statement()
-            .await
-            .map_err(crate::database_error)?;
-            selection
-        }
-        None => {
-            let selection = effective(task, project, agent.role()).await?.0;
+    };
+    tasks::transaction(async {
+        let replay = matches!(state, Some(TurnState::Pending | TurnState::Accepted));
+        if !replay {
             sql("INSERT INTO task_agent_turns (agent_id, request_id, provider, model, effort, state, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)")?
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)
+                 ON CONFLICT (agent_id, request_id) DO UPDATE SET provider = excluded.provider,
+                    model = excluded.model, effort = excluded.effort, state = 'pending'
+                 WHERE state = 'refused' RETURNING id")?
             .bind(agent.id)
             .bind(request_id.to_string())
             .bind(&selection.provider)
             .bind(&selection.model)
             .bind(selection.effort.as_deref())
             .bind(ts(Utc::now()))
-            .statement()
+            .select_one()
             .await
-            .map_err(crate::database_error)?;
-            selection
+            .map_err(crate::database_error)?
+            .ok_or_else(|| crate::workflow::store::invalid_record("task turn already frozen"))?;
         }
-    };
+        let target = target(agent, title, request_id, &selection, state).await?;
+        Ok(Frozen { target, selection, replay })
+    }).await
+}
+
+async fn target(
+    agent: &crate::workflow::Agent,
+    title: String,
+    request_id: Uuid,
+    selection: &Selection,
+    state: Option<TurnState>,
+) -> HostResult<TaskTurnTarget> {
     let Some(thread_id) = agent.conversation_id.clone() else {
-        crate::workflow::store::relaunch_selection(agent.id, &selection).await?;
-        let target = TaskTurnTarget::New {
+        crate::workflow::store::relaunch_selection(agent.id, selection).await?;
+        return Ok(TaskTurnTarget::New {
             title: format!("{} · {title}", agent.role().label()),
             model: selection.turn_model(),
-        };
-        return Ok((target, selection));
+        });
     };
     let running = match last_accepted(agent.id, request_id).await? {
         Some(s) => s,
         None => agent.launch_selection(),
     };
-    let unknown = !accepted_replay && configure_unsettled(agent.id).await?;
-    let target = if running == selection && !unknown {
+    let unknown = state != Some(TurnState::Accepted) && configure_unsettled(agent.id).await?;
+    let target = if &running == selection && !unknown {
         TaskTurnTarget::Existing { thread_id }
     } else {
         sql("UPDATE task_agents SET configure_unsettled = 1 WHERE id = ?1")?
@@ -652,7 +704,7 @@ pub(crate) async fn freeze(
             model: selection.turn_model(),
         }
     };
-    Ok((target, selection))
+    Ok(target)
 }
 
 /// Whether a `Configure` went out on `agent`'s thread with no accepted turn since, leaving its selection unknown.

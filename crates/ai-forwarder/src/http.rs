@@ -51,6 +51,16 @@ type AnnotationBody = UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sy
 /// Conn and task runners pass these values to Claude, Codex, Grok, and Antigravity. The token is only a bridge
 /// credential.
 pub fn container_environment(gateway: std::net::Ipv4Addr, token: &str) -> String {
+    model_environment(gateway, token, "")
+}
+
+/// Linux supplies the services line here so rendering the file needs no second copy
+/// of the model credentials. Mac guests supply their own services address separately.
+pub(crate) fn model_environment(
+    gateway: std::net::Ipv4Addr,
+    token: &str,
+    services: &str,
+) -> String {
     format!(
         concat!(
             "ANTHROPIC_BASE_URL=http://{gateway}:{port}\n",
@@ -63,10 +73,12 @@ pub fn container_environment(gateway: std::net::Ipv4Addr, token: &str) -> String
             "GROK_MODELS_BASE_URL=http://{gateway}:{port}/v1\n",
             "GROK_AUTH_PROVIDER_COMMAND='printf %s \"$ROUTER_TOKEN\"'\n",
             "ROUTER_TOKEN={token}\n",
+            "{services}",
         ),
         gateway = gateway,
         port = PORT,
         token = token,
+        services = services,
     )
 }
 

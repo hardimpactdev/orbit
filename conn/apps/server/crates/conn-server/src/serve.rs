@@ -48,7 +48,7 @@ pub struct ServeOptions {
     pub sdk_host: Option<PathBuf>,
     /// `--scratch-dir`: the No project's folder. `None`: `<state-dir>/scratch`.
     pub scratch_dir: Option<PathBuf>,
-    /// The bundled model manifest (`crate::model_manifest`); `main` gives it to the providers.
+    /// The live model manifest shared with every provider built by `main`.
     pub model_manifest: conn_provider::LiveManifest,
     /// Providers report entry changes here; the config streams listen.
     pub status_notifier: conn_provider::StatusNotifier,
@@ -135,7 +135,7 @@ pub async fn serve_with_instances(
         session_idle,
         sdk_host: _,
         scratch_dir,
-        model_manifest: _,
+        model_manifest,
         status_notifier,
         mcp_tool_results,
         mut activated_listener,
@@ -174,6 +174,13 @@ pub async fn serve_with_instances(
             std::process::exit(1);
         }
     };
+    // Orbit's task turns read `model-manifest.json` once the server says it is ready.
+    if !crate::model_manifest::restore(&state_dir, model_manifest.clone()).await {
+        eprintln!(
+            "conn-server: could not load or initialize {}",
+            crate::model_manifest::FILE_NAME
+        );
+    }
     // Agent scopes (T3's `AgentScope`): on Linux with a systemd user manager, every provider
     // CLI runs in its own scope under a memory-limited slice, so an agent's OOM kill stops
     // the agent, not this server. Before recovery: agents a killed server left in this state
@@ -374,6 +381,7 @@ pub async fn serve_with_instances(
         }),
         thread_filings,
         provider_status,
+        model_manifest,
         local_servers: Some(local_servers),
         laravel_app: Some(laravel_app.clone()),
         shutdown: Some(shutdown.clone()),
@@ -541,13 +549,6 @@ pub async fn serve_with_instances(
     };
     crate::laravel_app::attach_state(&laravel_app, state.clone());
 
-    // Orbit's task turns read `model-manifest.json` once the server says it is ready.
-    if !crate::model_manifest::write(&state_dir).await {
-        eprintln!(
-            "conn-server: could not write {}",
-            crate::model_manifest::FILE_NAME
-        );
-    }
     crate::routes::preview_tunnel::serving_on(addr.port());
     let runtime = RuntimeState::new(&addr.ip().to_string(), addr.port(), conn_support::uuid_v4());
     // The write and its fsync run on a blocking thread, as all file work here does.

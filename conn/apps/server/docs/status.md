@@ -6,6 +6,14 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+Conn Server accepts model catalogs from the authenticated Orbit Agent, restores the cached
+revision at startup and updates subscribed clients. Upgrades refresh the adapter manifest
+from the running build while retaining the Hub policy and its fetch time. Before the first
+delivery, enabled Grok uses the local CLI default. Family choices resolve on the executing
+node before launch. The `model_family_` tests use the public Hub fixture and synthetic CLI
+responses. The orchestrator still needs to verify the deployed relay and client refresh
+on machines with different CLI versions.
+
 The Orbit event and history tests exercise turns in a plain project folder. They wait for
 the engine to report completion even when no Git checkpoint exists. The line-diff test
 still checks both turns against a temporary Git repository.
@@ -293,7 +301,7 @@ provider comparisons against the T3 server moved to the audit kit, `tools/audit.
 `audit-ai-cli-providers` skill (formerly `audit-t3-providers`) runs as an optional reference check. The generated contract, `/mcp` catalog, upstream tables,
 instruction texts and case files are hand-owned now; their generators and the checks against
 Conn's forked TypeScript client and Conn-only areas are gone (README.md, "Frozen files"). The
-server writes its bundled model manifest to `model-manifest.json` at start and fetches none.
+server originally wrote the bundled manifest at every start. Startup now preserves a valid cache.
 
 **Server boundaries (2026-11-27):** five steps on the server's own structure. No method, flag or
 answer changed: `/health` and the descriptor's capabilities equal those of the commit before.

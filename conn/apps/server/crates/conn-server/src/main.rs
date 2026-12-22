@@ -508,6 +508,7 @@ fn run_server() {
         ));
     }
     let grok = conn_provider_acp::AcpConfig {
+        model_manifest: options.model_manifest.clone(),
         environment: grok_env,
         workspace_cwd: Some(options.cwd.clone()),
         attachments_dir: Some(options.state_dir.join("attachments")),

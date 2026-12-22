@@ -89,7 +89,10 @@ pub(crate) async fn api_send(request: &Request<'_>, body: &[u8]) -> Vec<u8> {
         Ok(client) => client.send(&api_request).await,
         Err(err) => conn_api_client::ApiResponse::failure(&api_request.url, err, 0.0),
     };
-    if config.observe_api_responses && request.served.requests.is_some() {
+    if config.observe_api_responses
+        && request.served.requests.is_some()
+        && carries_toolbar_metadata(&api_response)
+    {
         // Never waits: a busy core drops the observation, never the response.
         let _ = relay.events.try_send(RelayEvent::ApiObserved {
             session_id: request.shared.session_id,
@@ -105,6 +108,18 @@ pub(crate) async fn api_send(request: &Request<'_>, body: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Whether the toolbar can use this response: a success carrying `x-toolbar` or
+/// `x-toolbar-summary`. Nothing else is observed.
+fn carries_toolbar_metadata(response: &conn_api_client::ApiResponse) -> bool {
+    response.error.is_none()
+        && response.headers.iter().any(|header| {
+            header.name.eq_ignore_ascii_case("x-toolbar")
+                || header.name.eq_ignore_ascii_case("x-toolbar-summary")
+        })
+}
+
+/// The response's metadata for the shell. The body stays with the page: the toolbar reads
+/// only headers, so no response body crosses the service's IPC.
 fn observed(response: &conn_api_client::ApiResponse) -> ApiResponse {
     ApiResponse {
         error: response.error.clone(),
@@ -119,7 +134,7 @@ fn observed(response: &conn_api_client::ApiResponse) -> ApiResponse {
                 value: header.value.clone(),
             })
             .collect(),
-        body: response.body.clone(),
+        body: String::new(),
         body_encoding: match response.body_encoding {
             conn_api_client::BodyEncoding::Text => BodyEncoding::Text,
             conn_api_client::BodyEncoding::Base64 => BodyEncoding::Base64,

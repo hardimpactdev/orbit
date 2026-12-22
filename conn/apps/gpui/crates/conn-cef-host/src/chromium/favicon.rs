@@ -1,4 +1,4 @@
-//! Which bound document a favicon belongs to.
+//! Which bound document a favicon, or a same-document address change, belongs to.
 //!
 //! Two streams reach the backend's FIFO arrival queue for every committed main-frame document:
 //! the view's commit (`on_document_commit`: a generation and the committed URL) and the renderer's
@@ -25,6 +25,12 @@
 //!   correlated, every commit and binding still waiting is poisoned, since one of them may be its
 //!   own. Until then, only an icon of a commit newer than the (correlated) locked document may
 //!   wait for its binding: it can never be the locked document's.
+//!
+//! An address change (`on_document_address_change`: the committed generation when the address
+//! was shown, and the URL) follows the same rules, except that its URL may differ from the
+//! commit's (a `#/...` route or `pushState`): it is reported for the live, correlated, unlocked
+//! document of its generation, and the latest one waits while that document is not named yet.
+//! The registry checks the origin.
 
 use conn_web_proto::{DocumentId, FaviconPng};
 use std::collections::VecDeque;
@@ -108,6 +114,15 @@ pub(super) struct DocumentFavicons {
     waiting: Option<Waiting>,
     /// Credential-locked, with the locked document's generation if it was correlated.
     locked: Option<Option<u64>>,
+    /// The newest address change of a document not named yet: its generation and URL.
+    address: Option<(u64, String)>,
+}
+
+/// An address change to report.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Address {
+    pub(super) document: DocumentId,
+    pub(super) url: String,
 }
 
 impl DocumentFavicons {
@@ -116,6 +131,8 @@ impl DocumentFavicons {
         let retired = self.retired;
         self.waiting
             .take_if(|waiting| waiting.generation() <= retired);
+        self.address
+            .take_if(|(generation, _)| *generation <= retired);
     }
 
     fn live_latest(&self, nonce: &str) -> Option<&Latest> {
@@ -299,6 +316,58 @@ impl DocumentFavicons {
         }
     }
 
+    /// The address change that waited for the binding `nonce` the registry just named
+    /// ([`Self::named`] first).
+    pub(super) fn named_address(&mut self, nonce: &str) -> Option<Address> {
+        let latest = self
+            .latest
+            .as_ref()
+            .filter(|latest| latest.nonce == nonce && !latest.released)?;
+        let (document, generation) = (latest.document?, latest.generation?);
+        let retired = self.retired;
+        let locked = self.locked.is_some();
+        match self.address.take() {
+            Some((waiting, url)) if !locked && waiting == generation && waiting > retired => {
+                Some(Address { document, url })
+            }
+            other => {
+                // Another document's change keeps waiting for its own name.
+                self.address = other.filter(|(waiting, _)| *waiting > generation);
+                None
+            }
+        }
+    }
+
+    /// The main frame showed `url` while the document committed as `generation` was current.
+    pub(super) fn address(&mut self, generation: u64, url: String) -> Option<Address> {
+        if self.locked.is_some() || generation <= self.retired || generation != self.view_generation
+        {
+            return None;
+        }
+        if let Some(latest) = self
+            .latest
+            .as_ref()
+            .filter(|latest| !latest.released && latest.generation == Some(generation))
+        {
+            return match latest.document {
+                Some(document) => Some(Address { document, url }),
+                None => {
+                    self.address = Some((generation, url));
+                    None
+                }
+            };
+        }
+        // Its commit waits for its binding: so does the change.
+        if self
+            .commits
+            .back()
+            .is_some_and(|commit| !commit.poisoned && commit.generation == generation)
+        {
+            self.address = Some((generation, url));
+        }
+        None
+    }
+
     /// The view fetched the icon the document committed as `generation` at `url` declared.
     pub(super) fn favicon(
         &mut self,
@@ -352,6 +421,7 @@ impl DocumentFavicons {
             .and_then(|latest| latest.generation);
         self.locked = Some(generation);
         self.waiting = None;
+        self.address = None;
     }
 
     /// The lock ended early on the same document: icons that arrive from now on are reported
@@ -361,6 +431,7 @@ impl DocumentFavicons {
     pub(super) fn unlock(&mut self) {
         if self.locked.take().is_some() {
             self.waiting = None;
+            self.address = None;
         }
     }
 }
@@ -378,6 +449,7 @@ mod tests {
         favicons: DocumentFavicons,
         names: Vec<(String, DocumentId)>,
         reported: Vec<(DocumentId, String, usize)>,
+        addresses: Vec<(DocumentId, String)>,
     }
 
     impl Page {
@@ -416,7 +488,26 @@ mod tests {
             self.names.push((nonce.to_owned(), document));
             let reported = self.favicons.named(nonce, document);
             self.report(reported);
+            let address = self.favicons.named_address(nonce);
+            self.report_address(address);
             self
+        }
+
+        fn report_address(&mut self, address: Option<Address>) {
+            if let Some(Address { document, url }) = address {
+                self.addresses.push((document, url));
+            }
+        }
+
+        /// The main frame showed `url` while `generation` was the committed document.
+        fn address(&mut self, generation: u64, url: &str) -> &mut Self {
+            let address = self.favicons.address(generation, url.to_owned());
+            self.report_address(address);
+            self
+        }
+
+        fn take_addresses(&mut self) -> Vec<(DocumentId, String)> {
+            std::mem::take(&mut self.addresses)
         }
 
         fn bind_failed(&mut self, url: &str) -> &mut Self {
@@ -657,5 +748,124 @@ mod tests {
         assert!(page.take().is_empty(), "another URL or generation");
         page.released(A_D1).favicon(1, A, 4);
         assert!(page.take().is_empty(), "a released document");
+    }
+
+    const A_TASKS: &str = "https://a.test/#/tasks";
+
+    #[test]
+    fn a_route_reaches_its_document_whichever_stream_arrives_first() {
+        // Commit, route, binding, then the registry's name.
+        let mut page = Page::default();
+        page.navigation(1, A)
+            .address(1, A_TASKS)
+            .bound_unnamed(A_D1, A);
+        assert!(page.take_addresses().is_empty(), "waits for its name");
+        page.name(A_D1);
+        assert_eq!(
+            page.take_addresses(),
+            [(page.document(A_D1), A_TASKS.to_owned())]
+        );
+
+        // The binding before its commit, the route after both.
+        let mut page = Page::default();
+        page.bound(A_D1, A).navigation(1, A).address(1, A_TASKS);
+        assert_eq!(
+            page.take_addresses(),
+            [(page.document(A_D1), A_TASKS.to_owned())]
+        );
+
+        // Bound and named, then routes: each one, the newest last.
+        let mut page = Page::default();
+        page.navigation(1, A)
+            .bound(A_D1, A)
+            .address(1, A_TASKS)
+            .address(1, "https://a.test/#/instances");
+        assert_eq!(
+            page.take_addresses(),
+            [
+                (page.document(A_D1), A_TASKS.to_owned()),
+                (page.document(A_D1), "https://a.test/#/instances".to_owned())
+            ]
+        );
+
+        // Two routes before the name: only the newest waits.
+        let mut page = Page::default();
+        page.navigation(1, A)
+            .bound_unnamed(A_D1, A)
+            .address(1, "https://a.test/#/a")
+            .address(1, A_TASKS)
+            .name(A_D1);
+        assert_eq!(
+            page.take_addresses(),
+            [(page.document(A_D1), A_TASKS.to_owned())]
+        );
+    }
+
+    #[test]
+    fn routes_of_other_or_uncertain_documents_are_dropped() {
+        // A cross-document load's address, shown before its commit, names the old document;
+        // once the new one commits, the old generation is retired.
+        let mut page = Page::default();
+        page.navigation(1, A).bound(A_D1, A).navigation(2, B);
+        page.address(1, A_TASKS);
+        assert!(page.take_addresses().is_empty(), "retired");
+        page.bound(A_D2, B).address(2, "https://b.test/#/x");
+        assert_eq!(
+            page.take_addresses(),
+            [(page.document(A_D2), "https://b.test/#/x".to_owned())]
+        );
+
+        // A waiting route of a document that never correlates.
+        let mut page = Page::default();
+        page.navigation(1, A).address(1, A_TASKS).bound("b", B);
+        assert!(page.take_addresses().is_empty(), "another URL bound");
+
+        // Overlapping commits.
+        let mut page = Page::default();
+        page.navigation(1, A)
+            .navigation(2, A)
+            .address(2, A_TASKS)
+            .bound(A_D1, A)
+            .bound(A_D2, A)
+            .address(2, A_TASKS);
+        assert!(page.take_addresses().is_empty(), "uncertain");
+
+        // A released document, and an unknown generation.
+        let mut page = Page::default();
+        page.navigation(1, A).bound(A_D1, A).address(0, A_TASKS);
+        page.address(2, A_TASKS).released(A_D1).address(1, A_TASKS);
+        assert!(page.take_addresses().is_empty());
+    }
+
+    #[test]
+    fn no_route_is_reported_while_credential_locked() {
+        let mut page = Page::default();
+        // One waiting when the lock begins is dropped.
+        page.navigation(1, A)
+            .bound_unnamed(A_D1, A)
+            .address(1, A_TASKS)
+            .lock()
+            .name(A_D1);
+        page.address(1, "https://a.test/#/locked");
+        assert!(page.take_addresses().is_empty(), "locked");
+        // Unlocked: later routes only, nothing replayed.
+        page.unlock();
+        assert!(page.take_addresses().is_empty(), "nothing replayed");
+        page.address(1, A_TASKS);
+        assert_eq!(
+            page.take_addresses(),
+            [(page.document(A_D1), A_TASKS.to_owned())]
+        );
+        // The next document's binding ends a lock: its own routes flow again.
+        page.lock()
+            .navigation(2, A)
+            .address(2, "https://a.test/#/early")
+            .bound(A_D2, A)
+            .address(1, "https://a.test/#/stale")
+            .address(2, A_TASKS);
+        assert_eq!(
+            page.take_addresses(),
+            [(page.document(A_D2), A_TASKS.to_owned())]
+        );
     }
 }

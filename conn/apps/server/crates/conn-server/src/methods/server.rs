@@ -103,9 +103,7 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
         let deps = providers.clone();
         async move {
             let only = input["instanceId"].as_str();
-            // `modelCatalogOnly` (an opened model picker) ignores the other fields. T3 probes
-            // the providers only when an on-demand manifest fetch changed the manifest; the
-            // bundled manifest never changes, so nothing runs.
+            // Catalog changes arrive through the Agent and trigger their own refresh.
             if input["modelCatalogOnly"] == true {
                 return Ok(json!({ "providers": [] }));
             }
@@ -321,7 +319,9 @@ fn config_stream(
     let mut providers = deps.provider_status.subscribe();
     settings.mark_unchanged();
     keybindings.mark_unchanged();
-    providers.mark_unchanged();
+    // A blocking catalog write can publish between the snapshot and subscribe.
+    // Reconcile once through the same de-duplicating path as later changes.
+    providers.mark_changed();
     // T3 de-dupes the provider list against the last one seen, then debounces 200 ms
     // (`PROVIDER_STATUS_DEBOUNCE_MS`): only the last list of a burst goes out.
     let mut seen_providers = config["providers"].clone();
