@@ -13,7 +13,11 @@ pub fn parse(args: &[OsString]) -> anyhow::Result<Config> {
     let env_upstream = std::env::var("UPSTREAM_PROXY")
         .ok()
         .filter(|v| !v.is_empty());
-    parse_with_env(args, env_upstream.as_deref())
+    let mut config = parse_with_env(args, env_upstream.as_deref())?;
+    if let Some(dir) = std::env::var_os("ORBIT_PROXY_OWNER_DIR") {
+        config.owner_dir = dir.into();
+    }
+    Ok(config)
 }
 
 fn parse_with_env(args: &[OsString], env_upstream: Option<&str>) -> anyhow::Result<Config> {

@@ -3019,7 +3019,7 @@ fn converge_vp_home_in(
 
 /// The Instance a container belongs to: a development container `instance-<id>`, a release `instance-<id>-<sha>`, or a
 /// release in preparation `prepare-instance-<id>`.
-fn container_instance(name: &str) -> Option<u64> {
+pub(super) fn container_instance(name: &str) -> Option<u64> {
     let rest = name.strip_prefix("prepare-").unwrap_or(name);
     let rest = rest.strip_prefix("instance-")?;
     let digits = rest.split('-').next()?;

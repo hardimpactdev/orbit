@@ -4,10 +4,11 @@
 //! restarts never interrupt in-flight container downloads. Enforces client CIDR admission,
 //! private-TLD blocking, single-resolution global IPv4 validation (blocking all private ranges
 //! and all IPv6 at the socket boundary), optional upstream parent proxy chaining, and an
-//! extensible in-memory per-IP domain policy map.
+//! extensible in-memory per-Instance domain policy map.
 
 #![forbid(unsafe_code)]
 
+pub mod identity;
 mod policy;
 mod server;
 

@@ -4,8 +4,10 @@
 //!
 //! Process isolation keeps in-flight container downloads (`composer`, `npm`, `apt`) alive across
 //! `orbit-agent` upgrades and restarts. Target validation (private TLDs, non-global IPv4, all
-//! IPv6, and per-IP domain policies) happens at the socket boundary inside `orbit-proxy`, so no
+//! IPv6, and per-Instance domain policies) happens at the socket boundary inside `orbit-proxy`, so no
 //! Squid package or `egress.nft` table is needed.
+
+pub(crate) mod owners;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -70,6 +72,7 @@ pub fn no_proxy(gateway: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub prefix: String,
+    projects: Vec<String>,
     pub user: String,
     pub unit: String,
     /// The agent folder's `current` link, which the unit runs through [`Config::binary`].
@@ -85,8 +88,14 @@ impl Config {
             .instance_proxy
             .as_deref()
             .and_then(|raw| UpstreamProxy::parse(raw).ok());
+        let mut projects = crate::executor::instance::dev_projects(s);
+        projects.push(super::instances::project(
+            s,
+            super::runtime::Flavor::Production,
+        ));
         Self {
             prefix: s.prefix.clone(),
+            projects,
             user: user(s),
             unit: unit(s),
             current: current(s),
@@ -116,6 +125,9 @@ pub fn prerequisites(s: &Settings) -> Vec<Step> {
 pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
         Step::RemoveUnit { unit: unit(s) },
+        Step::Remove {
+            path: format!("/run/{}", user(s)),
+        },
         Step::RemoveUser { name: user(s) },
     ]
 }
@@ -136,6 +148,8 @@ pub fn render_proxy_unit(cfg: &Config, gateway: &str, cidr: &str) -> String {
          [Service]\n\
          User={user}\n\
          Group={user}\n\
+         Environment=ORBIT_PROXY_OWNER_DIR=/run/{user}\n\
+         ReadOnlyPaths=-/run/{user}\n\
          ExecStart={binary} proxy --listen {gateway}:{port} --cidr {cidr}{upstream}\n\
          Restart=always\n\
          RestartSec=2\n\
@@ -313,6 +327,7 @@ where
 /// units on upgraded nodes first), then verifies that `orbit-proxy` is listening on
 /// `<gateway>:<port>` and active.
 pub fn converge(cfg: &Config, gateway: &str, cidr: &str) -> Result<bool, String> {
+    owners::converge(cfg, gateway, cidr)?;
     let mut changed = cleanup_legacy(&cfg.prefix)?;
     let system = orbit_host::NodeSystem::new();
     let host_err = |f: orbit_host::Failure| format!("{}: {}", f.code, f.detail);
@@ -430,6 +445,7 @@ mod tests {
         );
         assert!(u.contains("\nStartLimitIntervalSec=0\n"), "{u}");
         assert!(u.contains("User=orbit-alt-proxy\n"), "{u}");
+        assert!(u.contains("ReadOnlyPaths=-/run/orbit-alt-proxy\n"));
         assert!(u.contains("Group=orbit-alt-proxy\n"), "{u}");
         assert!(
             u.contains(

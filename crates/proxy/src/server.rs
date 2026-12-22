@@ -21,8 +21,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 use crate::policy::{
-    DenyReason, Ipv4Cidr, PolicyMap, UpstreamProxy, check_target_host, filter_resolved_addrs,
-    normalize_host,
+    DenyReason, DomainPolicy, Ipv4Cidr, PolicyMap, UpstreamProxy, check_target_host,
+    filter_resolved_addrs, normalize_host,
 };
 
 /// Default timeout for opening an upstream TCP connection or parent `CONNECT` handshake.
@@ -89,7 +89,9 @@ pub struct Config {
     pub upstream_proxy: Option<UpstreamProxy>,
     /// Private TLDs rejected before DNS resolution.
     pub private_tlds: Vec<String>,
-    /// Extensible in-memory per-client-IP domain policy map.
+    /// Root-managed directory containing the owner list and its revision.
+    pub owner_dir: std::path::PathBuf,
+    /// Extensible in-memory per-Instance domain policy map.
     pub policies: PolicyMap,
     /// Timeout applied to upstream TCP connections and parent `CONNECT` handshakes.
     pub connect_timeout: Duration,
@@ -109,6 +111,7 @@ impl Config {
                 .iter()
                 .map(|tld| (*tld).to_owned())
                 .collect(),
+            owner_dir: "/run/orbit-proxy".into(),
             policies: crate::policy::empty_policy_map(),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
@@ -120,6 +123,7 @@ struct SharedState {
     client_cidr: Ipv4Cidr,
     upstream_proxy: Option<UpstreamProxy>,
     private_tlds: Vec<String>,
+    owner_dir: std::path::PathBuf,
     policies: PolicyMap,
     connect_timeout: Duration,
     dialer: Arc<dyn Dialer>,
@@ -141,6 +145,7 @@ pub async fn serve_listener(
         client_cidr: config.client_cidr,
         upstream_proxy: config.upstream_proxy,
         private_tlds: config.private_tlds,
+        owner_dir: config.owner_dir,
         policies: config.policies,
         connect_timeout: config.connect_timeout,
         dialer,
@@ -178,16 +183,31 @@ async fn handle_request(
     state: Arc<SharedState>,
     slot: Slot,
 ) -> Response<ProxyBody> {
+    let identity = crate::identity::resolve(&state.owner_dir, client_ip).await;
+    let Some(policy) = crate::policy::policy_for(&state.policies, identity) else {
+        return text_response(
+            StatusCode::FORBIDDEN,
+            "egress.identity_unavailable",
+            Some(AccessLog::new(
+                client_ip,
+                req.method().as_str(),
+                req.uri().to_string(),
+                StatusCode::FORBIDDEN,
+                "-",
+            )),
+        );
+    };
     if req.method() == Method::CONNECT {
-        handle_connect(req, client_ip, state, slot).await
+        handle_connect(req, client_ip, &policy, state, slot).await
     } else {
-        handle_http(req, client_ip, state).await
+        handle_http(req, client_ip, &policy, state).await
     }
 }
 
 async fn handle_connect(
     req: Request<Incoming>,
     client_ip: IpAddr,
+    policy: &DomainPolicy,
     state: Arc<SharedState>,
     slot: Slot,
 ) -> Response<ProxyBody> {
@@ -207,8 +227,7 @@ async fn handle_connect(
     };
     let authority = format!("{host}:{port}");
 
-    let literal_v4 = match check_target_host(client_ip, &host, &state.private_tlds, &state.policies)
-    {
+    let literal_v4 = match check_target_host(policy, &host, &state.private_tlds) {
         Ok(v4) => v4,
         Err(reason) => {
             log_deny(client_ip, "CONNECT", &authority, reason);
@@ -479,6 +498,7 @@ async fn handle_connect_via_parent(
 async fn handle_http(
     req: Request<Incoming>,
     client_ip: IpAddr,
+    policy: &DomainPolicy,
     state: Arc<SharedState>,
 ) -> Response<ProxyBody> {
     let method_str = req.method().as_str().to_owned();
@@ -498,12 +518,7 @@ async fn handle_http(
         );
     };
 
-    let literal_v4 = match check_target_host(
-        client_ip,
-        &parsed.host,
-        &state.private_tlds,
-        &state.policies,
-    ) {
+    let literal_v4 = match check_target_host(policy, &parsed.host, &state.private_tlds) {
         Ok(v4) => v4,
         Err(reason) => {
             log_deny(client_ip, &method_str, &target, reason);
@@ -853,7 +868,17 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap, direction: StripDirection) 
 
     if matches!(direction, StripDirection::Request) {
         headers.remove(header::VIA);
-        headers.remove("x-forwarded-for");
+        headers.remove("forwarded");
+        let guest_headers: Vec<_> = headers
+            .keys()
+            .filter(|name| {
+                name.as_str().starts_with("x-orbit-") || name.as_str().starts_with("x-forwarded-")
+            })
+            .cloned()
+            .collect();
+        for name in guest_headers {
+            headers.remove(name);
+        }
     }
 }
 

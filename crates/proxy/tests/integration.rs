@@ -4,12 +4,12 @@
 //!   private TLDs (before DNS), and non-bridge source IPs are rejected;
 //! - parent-proxy chaining (`upstream_proxy`) forwards both plain HTTP and `CONNECT` without
 //!   local DNS resolution;
-//! - per-IP [`DomainPolicy`] allowlists enforce and live-update through `PolicyMap`.
+//! - per-Instance [`DomainPolicy`] allowlists enforce and live-update through `PolicyMap`.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -124,6 +124,7 @@ impl Dialer for ForbidDirectDialer {
 }
 
 struct RunningProxy {
+    dir: tempfile::TempDir,
     addr: SocketAddr,
     policies: PolicyMap,
     shutdown: Option<oneshot::Sender<()>>,
@@ -160,6 +161,8 @@ async fn start_proxy_with_limit(
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
     let addr = listener.local_addr().expect("local addr");
     let mut cfg = Config::new(addr, client_cidr);
+    let dir = tempfile::tempdir().expect("owner directory");
+    dir.path().clone_into(&mut cfg.owner_dir);
     cfg.upstream_proxy = upstream_proxy;
     cfg.connect_timeout = Duration::from_secs(5);
     cfg.max_connections = max_connections;
@@ -172,6 +175,7 @@ async fn start_proxy_with_limit(
         .await;
     });
     RunningProxy {
+        dir,
         addr,
         policies,
         shutdown: Some(tx),
@@ -525,7 +529,7 @@ async fn parent_proxy_chaining_forwards_http_and_connect_without_local_dns() {
 }
 
 #[tokio::test]
-async fn per_ip_domain_policy_enforces_allowlist_and_live_updates() {
+async fn per_instance_domain_policy_enforces_allowlist_and_live_updates() {
     let http_origin = start_http_origin().await;
     let echo_origin = start_tcp_echo().await;
 
@@ -550,9 +554,9 @@ async fn per_ip_domain_policy_enforces_allowlist_and_live_updates() {
     let dialer = Arc::new(TestDialer::new(dns, routes));
     let proxy = start_proxy("127.0.0.1/32".parse().expect("cidr"), None, dialer).await;
 
-    // Install a per-IP allowlist for 127.0.0.1.
+    proxy.publish(1, Some(7));
     proxy.policies.write().expect("write lock").insert(
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        7,
         DomainPolicy::AllowList(vec!["api.github.com".into(), ".npmjs.org".into()]),
     );
 
@@ -576,7 +580,7 @@ async fn per_ip_domain_policy_enforces_allowlist_and_live_updates() {
         .policies
         .write()
         .expect("write lock")
-        .insert(IpAddr::V4(Ipv4Addr::LOCALHOST), DomainPolicy::AllowAll);
+        .insert(7, DomainPolicy::AllowAll);
     let (st, _) =
         send_http_via_proxy(proxy.addr, Method::GET, "http://blocked.example/now-ok", "").await;
     assert_eq!(st, StatusCode::OK);
@@ -722,4 +726,189 @@ async fn direct_and_chained_connect_tunnels_hold_their_concurrency_slot_until_cl
         .expect("waiting client timed out after chained tunnel closed")
         .expect("waiting client panicked");
     assert_eq!(status, StatusCode::OK);
+}
+
+impl RunningProxy {
+    fn publish(&self, revision: u64, id: Option<u64>) {
+        let list =
+            orbit_proxy::identity::OwnerList::from_claims(revision, [(Ipv4Addr::LOCALHOST, id)]);
+        std::fs::write(
+            self.dir.path().join("owners.revision"),
+            revision.to_string(),
+        )
+        .expect("write revision");
+        std::fs::write(
+            self.dir.path().join("owners.json"),
+            serde_json::to_vec(&list).expect("serialize owners"),
+        )
+        .expect("publish owners");
+    }
+
+    fn restrict(&self) {
+        self.policies
+            .write()
+            .expect("policy lock")
+            .insert(7, DomainPolicy::AllowList(vec![]));
+    }
+
+    async fn get(&self) -> (StatusCode, String) {
+        send_http_via_proxy(self.addr, Method::GET, "http://public.example/", "").await
+    }
+}
+
+async fn identity_proxy() -> RunningProxy {
+    let public = SocketAddr::from((PUBLIC_IP, 80));
+    let dialer = TestDialer::new(
+        HashMap::from([("public.example".into(), vec![public])]),
+        HashMap::from([(public, start_http_origin().await)]),
+    );
+    start_proxy(
+        "127.0.0.1/32".parse().expect("client CIDR"),
+        None,
+        Arc::new(dialer),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn proxy_identity_resolves_an_instance() {
+    use orbit_proxy::identity::{Identity, resolve};
+    let proxy = identity_proxy().await;
+    proxy.publish(1, Some(7));
+    assert_eq!(
+        resolve(proxy.dir.path(), Ipv4Addr::LOCALHOST.into()).await,
+        Identity::Instance(7)
+    );
+}
+
+#[tokio::test]
+async fn proxy_identity_address_reuse_drops_the_old_policy() {
+    let proxy = identity_proxy().await;
+    proxy.restrict();
+    proxy.publish(1, Some(7));
+    assert_eq!(proxy.get().await.0, StatusCode::FORBIDDEN);
+    proxy.publish(2, Some(8));
+    assert_eq!(proxy.get().await.0, StatusCode::OK);
+    proxy.publish(3, Some(7));
+    assert_eq!(proxy.get().await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn proxy_identity_unavailable_with_restricted_policy_is_refused() {
+    let proxy = identity_proxy().await;
+    proxy.restrict();
+    let refusal = (
+        StatusCode::FORBIDDEN,
+        "egress.identity_unavailable".to_owned(),
+    );
+    assert_eq!(proxy.get().await, refusal);
+    proxy.publish(1, Some(8));
+    std::fs::write(proxy.dir.path().join("owners.revision"), "2").expect("advance revision");
+    assert_eq!(proxy.get().await, refusal);
+    std::fs::write(proxy.dir.path().join("owners.json"), "{").expect("corrupt snapshot");
+    assert_eq!(proxy.get().await, refusal);
+}
+
+#[tokio::test]
+async fn proxy_identity_unknown_with_restricted_policy_is_refused() {
+    let proxy = identity_proxy().await;
+    proxy.restrict();
+    proxy.publish(1, None);
+    assert_eq!(
+        connect_via_proxy(proxy.addr, "public.example:443", b"").await,
+        (
+            StatusCode::FORBIDDEN,
+            b"egress.identity_unavailable".to_vec()
+        )
+    );
+}
+
+#[tokio::test]
+async fn proxy_identity_no_policy_keeps_allow_all() {
+    let proxy = identity_proxy().await;
+    assert_eq!(proxy.get().await.0, StatusCode::OK);
+    proxy.publish(1, None);
+    assert_eq!(proxy.get().await.0, StatusCode::OK);
+    proxy.publish(2, Some(7));
+    assert_eq!(proxy.get().await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn proxy_identity_hub_and_private_stay_refused() {
+    let proxy = identity_proxy().await;
+    proxy.publish(1, Some(7));
+    for host in [
+        "hub.orbit",
+        "10.253.0.1",
+        "192.168.1.2",
+        "100.64.0.1",
+        "127.0.0.1",
+    ] {
+        assert_eq!(
+            send_http_via_proxy(proxy.addr, Method::GET, &format!("http://{host}/"), "")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+}
+
+enum Route {
+    Direct,
+    Parent,
+}
+
+async fn check_headers(route: Route) {
+    let parent = matches!(route, Route::Parent);
+    let receiver = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind receiver");
+    let addr = receiver.local_addr().expect("receiver address");
+    let public = SocketAddr::from((PUBLIC_IP, 80));
+    let dialer = TestDialer::new(HashMap::new(), HashMap::from([(public, addr)]));
+    let upstream =
+        parent.then(|| UpstreamProxy::parse(&format!("http://{addr}")).expect("parent URL"));
+    let proxy = start_proxy(
+        "127.0.0.1/32".parse().expect("client CIDR"),
+        upstream,
+        Arc::new(dialer),
+    )
+    .await;
+    let mut guest = TcpStream::connect(proxy.addr).await.expect("connect guest");
+    let request = format!(
+        "GET http://{PUBLIC_IP}/path HTTP/1.1\r\nHost: {PUBLIC_IP}\r\n\
+         X-OrBit-Instance: guest\r\nx-orbit-key: guest\r\nProxy-Authorization: guest\r\n\
+         Forwarded: guest\r\nX-Forwarded-Host: guest\r\nX-Forwarded-For: guest\r\n\
+         Authorization: keep\r\n\r\n"
+    );
+    guest
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    let (mut stream, _) = receiver.accept().await.expect("accept upstream");
+    let mut bytes = vec![];
+    while !bytes.ends_with(b"\r\n\r\n") {
+        bytes.push(stream.read_u8().await.expect("read request headers"));
+    }
+    let request = String::from_utf8(bytes)
+        .expect("ASCII request")
+        .to_lowercase();
+    assert!(
+        request.starts_with(if parent { "get http://" } else { "get /path " }),
+        "{request}"
+    );
+    assert!(request.contains("authorization: keep"), "{request}");
+    for forbidden in ["guest", "x-orbit-", "proxy-authorization", "forwarded"] {
+        assert!(!request.contains(forbidden), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn proxy_identity_strips_orbit_headers_on_absolute_uri() {
+    check_headers(Route::Direct).await;
+}
+
+#[tokio::test]
+async fn proxy_identity_strips_orbit_headers_via_upstream_parent() {
+    check_headers(Route::Parent).await;
 }
