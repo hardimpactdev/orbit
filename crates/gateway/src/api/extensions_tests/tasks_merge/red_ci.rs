@@ -101,6 +101,8 @@ async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_
         log.push_str(
             "export GITHUB_TOKEN=ghs_leakedtoken0123456789\nerror: lint failed on src/lib.rs\n",
         );
+        log.push_str("2026-12-22T03:20:31Z ##[error]Process completed with exit code 101.\n");
+        log.push_str(&"Post job cleanup.\n".repeat(300));
         {
             let mut github = github.lock().unwrap();
             github.actions = vec![failure("lint"), failure("test"), failure("Required checks")];
@@ -125,10 +127,11 @@ async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_
         );
         assert!(brief.contains("- Required checks (failure)"), "{brief}");
         assert!(!brief.contains("summary of the other jobs"), "{brief}");
-        // The log's end, redacted and bounded.
+        // Cleanup longer than the excerpt must not displace the failed step.
         assert!(
             brief.contains("#### Log tail: lint")
-                && brief.contains("error: lint failed on src/lib.rs"),
+                && brief.contains("error: lint failed on src/lib.rs")
+                && brief.contains("Process completed with exit code 101."),
             "{brief}"
         );
         assert!(

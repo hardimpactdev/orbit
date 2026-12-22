@@ -65,6 +65,8 @@ impl TrustedReviewers {
     }
 }
 
+/// Read beyond the brief's excerpt to find a failed step before verbose runner cleanup.
+const LOG_SEARCH_BYTES: usize = 16 * 1024;
 /// The longest tail of one failing job's log in a red CI brief.
 const LOG_TAIL_BYTES: usize = 4096;
 /// The most failing jobs whose log tail a red CI brief shows; every failing check is still listed.
@@ -365,6 +367,27 @@ fn summary(red: &RedCi<'_>, failing: &[Failing<'_>]) -> String {
     body
 }
 
+/// Keep the diagnostic preceding GitHub's last failed process. For other logs keep the ordinary tail.
+fn failure_excerpt(log: &str) -> &str {
+    let log = log.trim_end();
+    if log.len() <= LOG_TAIL_BYTES {
+        return log;
+    }
+    let end = log
+        .rfind("##[error]Process completed with exit code ")
+        .and_then(|index| log[index..].find('\n').map(|offset| index + offset))
+        .unwrap_or(log.len());
+    let start = log.ceil_char_boundary(end.saturating_sub(LOG_TAIL_BYTES));
+    let excerpt = &log[start..end];
+    if start > 0
+        && !log[..start].ends_with('\n')
+        && let Some((_, lines)) = excerpt.split_once('\n')
+    {
+        return lines;
+    }
+    excerpt
+}
+
 /// Appends the redacted log tails of up to [`MAX_LOGS`] failing jobs to `body`, within [`MAX_BODY_BYTES`]: concrete
 /// jobs first, a summary job only when no concrete job failed. A log GitHub does not give is noted, never fatal.
 async fn logs(
@@ -391,12 +414,12 @@ async fn logs(
             intro = true;
         }
         let section = match host
-            .github_job_log_tail(project, repository_id, job, LOG_TAIL_BYTES)
+            .github_job_log_tail(project, repository_id, job, LOG_SEARCH_BYTES)
             .await
         {
             Ok(tail) => format!(
                 "\n#### Log tail: {name}\n````text\n{}\n````\n",
-                tail.trim_end()
+                failure_excerpt(&tail)
             ),
             Err(error) => {
                 tracing::warn!(
@@ -547,6 +570,15 @@ async fn withdraw(repository: &Repository, pull: &PullRequest, head: &Commit) ->
 mod tests {
     use super::*;
     use crate::github::CheckApp;
+
+    #[test]
+    fn logs_without_an_exit_marker_keep_a_bounded_utf8_tail() {
+        let log = format!("{}\nfailed\n", "界".repeat(LOG_TAIL_BYTES));
+        assert_eq!(failure_excerpt(&log), "failed");
+        let line = "界".repeat(LOG_TAIL_BYTES);
+        let tail = failure_excerpt(&line);
+        assert!(line.ends_with(tail) && !tail.is_empty() && tail.len() <= LOG_TAIL_BYTES);
+    }
 
     fn run(name: &str, status: &str, conclusion: Option<&str>, slug: Option<&str>) -> CheckRun {
         CheckRun {
