@@ -658,9 +658,10 @@ async fn cleanup_reads_a_hostile_submodule_without_running_its_programs() {
 /// of the few direct spawns that apply `conn_support::git_guard` themselves.
 #[test]
 fn no_unguarded_git_spawns() {
-    const GUARDED: [&str; 4] = [
+    const GUARDED: [&str; 5] = [
         "conn-engine/src/projects.rs",
         "conn-files/src/git.rs",
+        "conn-mcp/src/tools/review.rs",
         "conn-server/src/cli_thread.rs",
         "conn-source-control/src/repository.rs",
     ];
