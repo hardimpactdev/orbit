@@ -167,6 +167,8 @@ impl Manager for Fixture {
 
 impl Fixture {
     fn new(user: bool) -> Self {
+        // The host installer refuses group-writable cache and runtime directories.
+        crate::standard_test_umask();
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
         fs::create_dir(base.join("proc")).unwrap();
