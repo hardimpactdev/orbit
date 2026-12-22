@@ -46,7 +46,7 @@ sequenceDiagram
         GH--xG: Unreachable · 5xx · rate limited<br/>or merge-queue access could not be minted
         G--xC: Operation failed<br/>github.unavailable
         %%> Errors:
-        %%> - nothing is torn down: the task keeps its status, its start attempt, its running Project check, its Instance and its macOS slot, also with `force: true`; repeat `task:cancel` to retry
+        %%> - nothing is torn down: the task keeps its status, its start attempt, its running Project check, its Instance and any Mac VM slot it holds, also with `force: true`; repeat `task:cancel` to retry
       end
     end
     opt a Project check runs
@@ -77,7 +77,7 @@ sequenceDiagram
           G--xC: Operation failed<br/>tasks.unsaved_work
           %%> Errors:
           %%> - uncommitted, untracked, unpushed or stashed work, a checkout that is not a repository or could not be read (`not_a_repository`, `git_failed`), a truncated or unknown answer, a missing task checkout, a read that fails, or a sleeping Instance whose one safety wake already ran
-          %%> - nothing is committed, pushed, uploaded or discarded; the task keeps its status, its Instance and its macOS slot; save or push the work and repeat `task:cancel`, or repeat it with `force: true`
+          %%> - nothing is committed, pushed, uploaded or discarded; the task keeps its status, its Instance and any Mac VM slot it holds; save or push the work and repeat `task:cancel`, or repeat it with `force: true`
         end
       end
       G->>I: Destroy the task Instance<br/>instance.destroy
@@ -90,7 +90,7 @@ sequenceDiagram
       I--xG: Operation failed
       G--xC: Operation failed<br/>tasks.instance_operation_failed
       %%> Errors:
-      %%> - the task keeps its status, its reservation and its macOS slot; repeat `task:cancel` to retry
+      %%> - the task keeps its status, its reservation and any Mac VM slot it holds; repeat `task:cancel` to retry
     else Instance gone, or none was left
       G->>D: Mark cancelled and release the task<br/>ended_at · attention cleared · reservation and slot
       %%> What it does:
@@ -98,7 +98,7 @@ sequenceDiagram
       %%> - one transaction: the status becomes `cancelled`, every subtask still `todo`, `running` or `reviewing` becomes `cancelled`, and the reservation, any `start_waiting`, the macOS queue entry and the VM slot go, so a waiting or queued start never resumes
       %%> - `interactive.preview` becomes null, so the task no longer names a URL
       %%> - the workflow stops and its agents show `stopped`
-      G-)G: Wake the macOS host's queue<br/>only when a slot was held · see task/slot-release
+      G-)G: Wake the shared Mac FIFO<br/>on Mac VM removal or slot release · see task/slot-release
       %%> What it does:
       %%> - a start that was only queued held no slot, so no one is woken
       G-)C: task.updated live event<br/>task group finished for the merge queue
