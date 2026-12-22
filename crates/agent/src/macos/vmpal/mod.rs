@@ -48,18 +48,20 @@ use orbit_proto::ActionError;
 use serde_json::Value;
 
 #[cfg(test)]
-use cli::VmpalCommand;
+pub(crate) use cli::VmpalCommand;
 // The Linux build of this module has no order consumer to hold a sink.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use export::{BundleSink, JetStreamSink};
 use git::Origin;
-use guest::{HostSource, VmGuest};
+pub(crate) use guest::{HostSource, VmGuest};
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use lifecycle::CmdOutput;
 use lifecycle::Services;
 pub(crate) use lifecycle::{Host, ModelFiles};
 pub(crate) use link::Links;
 #[cfg(target_os = "macos")]
 pub(crate) use link::dir as link_dir;
-use ports::{MIN_PORT, Ports, Reservation};
+pub(crate) use ports::{MIN_PORT, Ports, Reservation};
 use route::Key;
 pub(crate) use route::Routes;
 pub(crate) use system::SystemHost;

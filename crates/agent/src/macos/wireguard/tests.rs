@@ -979,7 +979,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
         public_of(KEY_A)
     );
     let mut hub = spawn_side(&hub_cfg, None, hub_udp);
-    let mut lan_peer_side = spawn_side(&lan_cfg, None, lan_udp);
+    let lan_peer_side = spawn_side(&lan_cfg, None, lan_udp);
 
     let dir = tempfile::tempdir().unwrap();
     let sys = Arc::new(MockSysNet::default());
