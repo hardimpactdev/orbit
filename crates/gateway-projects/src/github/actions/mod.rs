@@ -573,48 +573,36 @@ impl JobLogTail {
 #[derive(Default)]
 struct ErrorExcerpt {
     bytes: Vec<u8>,
-    field_len: usize,
-    quote: Option<u8>,
+    alphanumeric_run: usize,
 }
 
 impl ErrorExcerpt {
     fn reset(&mut self, context: &[u8]) {
         self.bytes.clear();
         self.bytes.extend_from_slice(context);
-        self.field_len = 0;
-        self.quote = None;
+        self.alphanumeric_run = 0;
     }
 
     fn extend(&mut self, block: &[u8], max: usize) {
         if self.bytes.is_empty() || self.bytes.ends_with(b"\n") {
             return;
         }
-        // A token longer than the budget can only fit if redacted. Keep its
-        // prefix and all delimiters so the redactor still sees the assignment
-        // and any following diagnostics. Never shorten a hex run to exactly 64.
-        let field_limit = (max + 1).max(65);
+        // Only shorten uninterrupted ASCII words. Preserve every punctuation
+        // boundary, including JWT dots, URL userinfo and adjacent assignments.
+        // Leave the word too long to fit unredacted or become a 64-digit digest.
+        let keep = (max + 1).max(65);
         for &byte in block {
-            let delimiter = match self.quote {
-                Some(quote) if byte == quote => {
-                    self.quote = None;
-                    true
+            if byte.is_ascii_alphanumeric() {
+                if self.alphanumeric_run == keep {
+                    continue;
                 }
-                Some(_) => matches!(byte, b'\r' | b'\n'),
-                None if self.field_len == 0 && matches!(byte, b'\'' | b'"') => {
-                    self.quote = Some(byte);
-                    true
-                }
-                None => byte.is_ascii_whitespace() || b"=:&#".contains(&byte),
-            };
-            if delimiter {
-                self.field_len = 0;
-            } else if self.field_len == field_limit {
-                continue;
+                self.alphanumeric_run += 1;
             } else {
-                self.field_len += 1;
+                self.alphanumeric_run = 0;
             }
-            // Up to two windows of context, one of diagnostics and one long token.
-            if self.bytes.len() >= 3 * max + field_limit {
+            // Two windows of context, one of diagnostics and two for a long value.
+            if self.bytes.len() >= 5 * keep && !self.compact_assignment(keep) {
+                // An ambiguous cut could unmask a credential. Omit the line.
                 self.bytes.clear();
                 break;
             }
@@ -623,6 +611,42 @@ impl ErrorExcerpt {
                 break;
             }
         }
+    }
+
+    /// A long assigned value can itself contain punctuation or quoted spaces.
+    /// Only fold its interior if the shared redactor masks the entire value.
+    fn compact_assignment(&mut self, keep: usize) -> bool {
+        let Some(equal) = self.bytes[..self.bytes.len() - 2 * keep]
+            .iter()
+            .rposition(|&b| b == b'=')
+        else {
+            return false;
+        };
+        let value = &self.bytes[equal + 1..];
+        let length = match value[0] {
+            quote @ (b'\'' | b'"') => value[1..]
+                .iter()
+                .position(|&b| b == quote)
+                .map(|index| index + 1),
+            _ => value
+                .iter()
+                .position(|b| b.is_ascii_whitespace() || b"&#".contains(b)),
+        };
+        let length = length.unwrap_or(value.len());
+        if length < 2 * keep {
+            return false;
+        }
+        // Check the assignment itself. A bare credential in an unrelated
+        // field can also end in a redaction marker and needs its own syntax.
+        let mut probe = String::from_utf8_lossy(&self.bytes[..=equal]).into_owned();
+        probe.push('x');
+        let masked = orbit_redact::redact_credentials(&probe);
+        let end = equal + 1 + length;
+        if !masked.ends_with("=[REDACTED]") || masked != redact_error(&self.bytes[..end]) {
+            return false;
+        }
+        self.bytes.drain(equal + 1 + keep / 2..end - keep);
+        true
     }
 }
 

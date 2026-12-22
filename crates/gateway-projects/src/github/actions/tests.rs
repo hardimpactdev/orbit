@@ -670,6 +670,31 @@ fn an_error_with_a_long_credential_keeps_the_redacted_line() {
 }
 
 #[test]
+fn long_credentials_preserve_redaction_boundaries_in_error_excerpts() {
+    let payload = "x".repeat(8192);
+    let cases = [
+        format!("##[error]Bearer {payload},PASSWORD=\"synthetic second\"\n"),
+        format!("##[error]https://user:{payload}@host.test failed\n"),
+        format!("##[error]eyJabcdefgh.eyJ{payload}.signature\n"),
+    ];
+    for (case, line) in cases.iter().enumerate() {
+        let expected = orbit_redact::redact_credentials(line);
+        assert!(expected.contains(orbit_redact::REDACTED));
+        let log = format!("{line}post-job cleanup\n");
+        for size in [4, log.len()] {
+            let mut tail = JobLogTail::new(4096);
+            for chunk in log.as_bytes().chunks(size) {
+                tail.push(chunk);
+            }
+            let excerpt = tail.finish();
+            assert!(!excerpt.contains("xxxxxxxx"));
+            assert!(!excerpt.contains("synthetic") && !excerpt.contains("second"));
+            assert!(excerpt == expected, "case {case}, chunk size {size}");
+        }
+    }
+}
+
+#[test]
 fn an_error_line_must_fit_whole_after_redaction() {
     let expected = "##[error]TOKEN=[REDACTED]\n";
     let log = b"diagnostic\n##[error]TOKEN=synthetic_value_for_testing\ncleanup\n";
