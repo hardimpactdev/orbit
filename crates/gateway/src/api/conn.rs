@@ -242,6 +242,7 @@ async fn register(
     })
     .await?;
 
+    state.catalog_ready.host(&saved.node);
     if let Some(old) = &replaced {
         ops::logout_host_admin_session(&old.url, &old.admin_session).await;
     }

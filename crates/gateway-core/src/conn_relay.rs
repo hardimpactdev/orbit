@@ -1,5 +1,7 @@
 //! The Gateway owns the Conn relay inventory. Extensions opt in by Instance ID.
 
+pub mod catalog;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     future::Future,

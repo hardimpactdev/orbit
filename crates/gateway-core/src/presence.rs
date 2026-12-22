@@ -889,6 +889,7 @@ pub(crate) async fn apply_connz(
     } = state.presence.reconcile_connz(live, now);
     // The startup snapshot can be the only indication of an existing connection.
     for node in gained {
+        state.catalog_ready.node(&node);
         db::annotations::Resend::Node(node).after_commit().await;
     }
     for node in came_online {
@@ -944,6 +945,7 @@ pub(crate) async fn apply_advisory(
 async fn main_connected(state: &AppState, node: &str, conn: ConnId, at: DateTime<Utc>) -> bool {
     let change = state.presence.connect(node, conn, at);
     if change != ConnectionChange::Duplicate {
+        state.catalog_ready.node(node);
         db::annotations::Resend::Node(node.to_owned())
             .after_commit()
             .await;
@@ -999,20 +1001,22 @@ async fn record_state(
     at: DateTime<Utc>,
     queue_events: bool,
 ) {
+    let previous = state.node_states.reported(&node.name);
+    if queue_events {
+        state.catalog_ready.reported(previous.as_ref(), &observed);
+    }
     let applied = crate::converge::settings_applied(&observed, node)
-        && !state
-            .node_states
-            .reported(&node.name)
-            .is_some_and(|before| crate::converge::settings_applied(&before, node));
+        && !previous
+            .as_ref()
+            .is_some_and(|before| crate::converge::settings_applied(before, node));
     let lan_ip = (node.platform != "linux")
         .then(|| node.lan_ip.as_deref().and_then(crate::lan::private_host))
         .flatten();
     let was_on_lan = lan_ip.is_some_and(|ip| state.node_states.has_lan_address(&node.name, ip));
     let now_on_lan = lan_ip.is_some_and(|ip| observed.lan_addresses.contains(&ip));
     let templates_changed = node.platform == "macos"
-        && state
-            .node_states
-            .reported(&node.name)
+        && previous
+            .as_ref()
             .is_none_or(|before| before.vm_templates != observed.vm_templates);
     if state.node_states.record(observed, at) && queue_events {
         if templates_changed
@@ -1230,6 +1234,9 @@ async fn apply_agent_state(
         seal
     };
     let restarted = state.presence.record_agent(&node_record.name, agent, at);
+    if restarted || seal == SealKeyRecord::Recorded {
+        state.catalog_ready.node(&node_record.name);
+    }
     if restarted && queue_events {
         let node = node_record.name.clone();
         laravel::task::spawn(async move {
@@ -1450,13 +1457,16 @@ const RETRY_BACKOFF: &[Duration] = &[
 /// fails `/health` and rolls back instead of booting with every node offline).
 const STARTUP_SEED_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn retry_delay(attempt: usize) -> Duration {
+pub(crate) fn retry_delay(attempt: usize) -> Duration {
     RETRY_BACKOFF[attempt.min(RETRY_BACKOFF.len() - 1)]
 }
 
 /// Waits for `delay` before the next seed retry, waking early if Hub's NATS connection reconnects.
 /// Returns `false` if the connection watch sender was dropped.
-async fn wait_retry(delay: Duration, nats_connection: &mut watch::Receiver<(u64, bool)>) -> bool {
+pub(crate) async fn wait_retry(
+    delay: Duration,
+    nats_connection: &mut watch::Receiver<(u64, bool)>,
+) -> bool {
     let deadline = tokio::time::Instant::now() + delay;
     loop {
         tokio::select! {

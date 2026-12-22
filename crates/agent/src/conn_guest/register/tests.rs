@@ -240,6 +240,7 @@ async fn a_registration_posts_the_station_and_records_when_its_session_ends() {
 
     let expected = Registration {
         environment_id: ENV.into(),
+        server_version: None,
         label: "nick".into(),
         url: "http://10.44.0.9:4100".into(),
         admin_session_expires_at: Some(
@@ -463,6 +464,7 @@ fn last(expires: Option<&str>, registered: &str) -> Registration {
     let at = |t: &str| DateTime::parse_from_rfc3339(t).unwrap().with_timezone(&Utc);
     Registration {
         environment_id: ENV.into(),
+        server_version: None,
         label: "nick".into(),
         url: "http://10.44.0.9:3773".into(),
         admin_session_expires_at: expires.map(at),
@@ -508,6 +510,39 @@ async fn a_current_registration_skips_issuing_a_session() {
     assert_eq!(outcome, Ok(Outcome::Current));
     assert_eq!(script.issued(), 0);
     assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn model_family_relay_host_registers_on_new_release_and_recovery_only_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = station_host(&["serve"]);
+    let fake = fake_hub(registered_answer("2027-01-18T12:00:00Z")).await;
+    let mut registrar = Registrar::new(state_path(dir.path()), WG, hub_client(&fake.base));
+    let script = Script::default();
+    for (version, issued) in [
+        (Some("1"), 1),
+        (Some("2"), 2),
+        (Some("2"), 2),
+        (None, 2),
+        (Some("2"), 3),
+        (Some("2"), 3),
+    ] {
+        let fetch = |_| {
+            let version = version.ok_or("conn.unready: unavailable")?;
+            super::super::parse_environment(
+                200,
+                &json!({
+                    "environmentId":ENV, "label":"nick", "serverVersion": version
+                })
+                .to_string(),
+            )
+        };
+        let (result, _) = registrar
+            .tick(&host, &|s, a| script.run(s, a), &fetch, now())
+            .await;
+        assert_eq!(result.is_ok(), version.is_some());
+        assert_eq!(script.issued(), issued);
+    }
 }
 
 #[tokio::test]

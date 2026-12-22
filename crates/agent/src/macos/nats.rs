@@ -270,6 +270,24 @@ pub struct MacRpcHandler {
 }
 
 impl MacRpcHandler {
+    fn host_prompt(
+        &self,
+    ) -> impl FnOnce(&str) -> Result<orbit_agent::conn_relay::Session, String> + Send + 'static + use<>
+    {
+        let system = LiveHost {
+            user: self.ctx.primary_user.clone(),
+        };
+        let wireguard = self.ctx.wireguard.clone();
+        move |environment| {
+            host_annotation_session(
+                &system,
+                &|station, args| station.cli(args),
+                wireguard_ip(&wireguard),
+                environment,
+            )
+        }
+    }
+
     pub(crate) fn new(
         ctx: Arc<MacContext>,
         relay: Arc<MacRelay>,
@@ -374,19 +392,17 @@ impl rpc::Handler for MacRpcHandler {
         &self,
         call: rpc::AnnotationDeliver,
     ) -> Result<rpc::AnnotationDeliverReply, String> {
-        let system = LiveHost {
-            user: self.ctx.primary_user.clone(),
-        };
-        let wireguard = self.ctx.wireguard.clone();
         self.relay
-            .annotation_deliver(call, move |environment| {
-                host_annotation_session(
-                    &system,
-                    &|station, args| station.cli(args),
-                    wireguard_ip(&wireguard),
-                    environment,
-                )
-            })
+            .annotation_deliver(call, self.host_prompt())
+            .await
+    }
+
+    async fn model_catalog_deliver(
+        &self,
+        call: orbit_proto::rpc::ModelCatalogDeliver,
+    ) -> Result<orbit_proto::rpc::ModelCatalogReply, String> {
+        self.relay
+            .model_catalog_deliver(call, self.host_prompt())
             .await
     }
 
