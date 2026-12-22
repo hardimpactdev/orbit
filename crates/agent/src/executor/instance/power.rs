@@ -154,6 +154,16 @@ fn sleep_instance(
     p: &SleepParams,
     idle: bool,
 ) -> Result<Value, orbit_proto::ActionError> {
+    let result = sleep_inner(ctx, p, idle);
+    crate::executor::roles::egress::owners::refresh(&ctx.roles);
+    result
+}
+
+fn sleep_inner(
+    ctx: &Context,
+    p: &SleepParams,
+    idle: bool,
+) -> Result<Value, orbit_proto::ActionError> {
     if p.production {
         return sleep_live(ctx, p.instance_id);
     }
@@ -370,6 +380,7 @@ fn wake_live_with_ready(
         || resume_release(&ctx.roles, &live.name, probe, ready),
         || start_container(&live.project, &live.name, None),
     )?;
+    crate::executor::roles::egress::owners::refresh(&ctx.roles);
     if let Some(cb) = on_ready {
         cb();
     }
@@ -879,6 +890,7 @@ fn wake_container_with_ready(
                 }
             },
         );
+        crate::executor::roles::egress::owners::refresh(&ctx.roles);
         let woke = woke.and_then(|(how, outcome)| {
             if env.is_some() || websocket_env.is_some() {
                 wait_systemd(&project, &name)?;

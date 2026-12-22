@@ -251,9 +251,9 @@ impl DomainPolicy {
     }
 }
 
-/// Shared in-memory per-client-IP policy map, structured for live updates (for example from a
+/// Shared in-memory per-Instance policy map, structured for live updates (for example from a
 /// future NATS KV watcher).
-pub type PolicyMap = Arc<RwLock<HashMap<IpAddr, DomainPolicy>>>;
+pub type PolicyMap = Arc<RwLock<HashMap<u64, DomainPolicy>>>;
 
 /// Creates an empty [`PolicyMap`].
 pub fn empty_policy_map() -> PolicyMap {
@@ -272,7 +272,7 @@ pub enum DenyReason {
     PrivateIp,
     /// Target host is IPv6 or resolved only to IPv6 addresses.
     Ipv6Blocked,
-    /// Client IP has a [`DomainPolicy::AllowList`] that does not include this target host.
+    /// Instance has a [`DomainPolicy::AllowList`] that does not include this target host.
     DomainPolicyDenied,
 }
 
@@ -343,14 +343,17 @@ pub fn is_private_tld(host: &str, private_tlds: &[String]) -> bool {
 /// Returns `Ok(Some(ip))` when `host` is a validated global IPv4 literal (no DNS lookup needed),
 /// `Ok(None)` when `host` is a permitted hostname, or `Err(DenyReason)` when rejected.
 pub(crate) fn check_target_host(
-    client_ip: IpAddr,
+    policy: &DomainPolicy,
     raw_host: &str,
     private_tlds: &[String],
-    policies: &PolicyMap,
 ) -> Result<Option<Ipv4Addr>, DenyReason> {
     let host = normalize_host(raw_host);
     if host.is_empty() {
         return Err(DenyReason::PrivateTld);
+    }
+
+    if !policy.allows(&host) {
+        return Err(DenyReason::DomainPolicyDenied);
     }
 
     // Check literal IP addresses first.
@@ -359,7 +362,6 @@ pub(crate) fn check_target_host(
             IpAddr::V6(_) => return Err(DenyReason::Ipv6Blocked),
             IpAddr::V4(v4) if !is_global_ipv4(v4) => return Err(DenyReason::PrivateIp),
             IpAddr::V4(v4) => {
-                check_client_policy(client_ip, &host, policies)?;
                 return Ok(Some(v4));
             }
         }
@@ -370,22 +372,24 @@ pub(crate) fn check_target_host(
         return Err(DenyReason::PrivateTld);
     }
 
-    check_client_policy(client_ip, &host, policies)?;
     Ok(None)
 }
 
-fn check_client_policy(
-    client_ip: IpAddr,
-    normalized_host: &str,
+/// Select from a single policy snapshot, including the node-wide refusal rule.
+pub(crate) fn policy_for(
     policies: &PolicyMap,
-) -> Result<(), DenyReason> {
-    let guard = policies.read().expect("policy map lock poisoned");
-    if let Some(policy) = guard.get(&client_ip)
-        && !policy.allows(normalized_host)
-    {
-        return Err(DenyReason::DomainPolicyDenied);
+    identity: crate::identity::Identity,
+) -> Option<DomainPolicy> {
+    let policies = policies.read().ok()?;
+    match identity {
+        crate::identity::Identity::Instance(id) => {
+            Some(policies.get(&id).cloned().unwrap_or(DomainPolicy::AllowAll))
+        }
+        _ if policies.values().all(|p| *p == DomainPolicy::AllowAll) => {
+            Some(DomainPolicy::AllowAll)
+        }
+        _ => None,
     }
-    Ok(())
 }
 
 /// Validates the result of a single DNS lookup and extracts only globally routable IPv4 socket

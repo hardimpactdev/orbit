@@ -312,6 +312,23 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
                 .with_code("action.unknown"))
         }
     };
+    // A failed order may still have started or removed a container.
+    if matches!(
+        req.kind.as_str(),
+        action::INSTANCE_CREATE
+            | action::INSTANCE_DESTROY
+            | action::INSTANCE_DEPLOY
+            | action::INSTANCE_ROLLBACK
+            | action::INSTANCE_TRANSFER_EXPORT
+            | action::INSTANCE_TRANSFER_IMPORT
+            | action::INSTANCE_TRANSFER_RESTORE
+            | action::INSTANCE_SPLIT_WORKER_PREPARE
+            | action::INSTANCE_SPLIT_WEB_DEPLOY
+            | action::INSTANCE_SPLIT_WORKER_CUTOVER
+            | action::NODE_CONVERGE
+    ) {
+        roles::egress::owners::refresh(&ctx.roles);
+    }
     finalize(req.id, &req.kind, result)
 }
 

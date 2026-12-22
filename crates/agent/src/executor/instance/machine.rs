@@ -1342,7 +1342,9 @@ impl Machine for Container<'_> {
     }
 
     fn address(&mut self) -> Result<String, ActionError> {
-        Ok(address(&self.project, &self.name)?)
+        let address = address(&self.project, &self.name)?;
+        crate::executor::roles::egress::owners::refresh(&self.ctx.roles);
+        Ok(address)
     }
 
     fn pin_address(&mut self, address: &str) -> Result<(), ActionError> {

@@ -4256,6 +4256,9 @@ dependencies = [
  "hyper",
  "hyper-util",
  "orbit-http1-server",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
