@@ -18,10 +18,11 @@ struct ModelPickerDraft {
     private(set) var optionChanges: [String: String] = [:]
 
     mutating func choose(_ row: FfiModelPickerRow) {
-        if !row.selected { optionChanges = [:] }
-        // Capture the action supplied by the core before clearing the search.
-        pending = (row.instanceId, row.model)
         query = ""
+        // Keep a checked release pinned even if the family advances before Save.
+        guard !row.selected else { return }
+        optionChanges = [:]
+        pending = (row.instanceId, row.model)
     }
 
     mutating func set(_ control: FfiModelControl, to value: String, for row: FfiModelPickerRow) {

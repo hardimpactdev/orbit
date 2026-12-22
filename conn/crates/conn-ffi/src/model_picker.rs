@@ -239,6 +239,25 @@ impl PickerThread {
     fn selection(&self) -> Option<(&str, &str)> {
         Some((self.instance_id.as_deref()?, self.model.as_deref()?))
     }
+
+    /// Re-selecting the family that already resolves to the server's pin is a
+    /// no-op. Option edits on that selection must also keep the concrete id.
+    fn effective_model<'a>(
+        &'a self,
+        catalog: &ModelCatalog,
+        instance: &str,
+        action: &'a str,
+    ) -> &'a str {
+        if let Some((id, pin)) = self.selection()
+            && id == instance
+            && let Some(model) = catalog.selection_model(id, pin)
+            && model.slug == pin
+            && model.picker_selection("") == action
+        {
+            return pin;
+        }
+        action
+    }
 }
 
 pub(crate) fn selection_instance(selection: &ModelSelection, provider: &str) -> Option<String> {
@@ -271,12 +290,14 @@ pub(crate) fn build_model_picker(
     input: &PickerInput<'_>,
 ) -> FfiModelPicker {
     let current = thread.selection();
-    let editing = input.pending.or(current);
+    let editing = input
+        .pending
+        .map(|(id, action)| (id, thread.effective_model(catalog, id, action)))
+        .or(current);
     let query = input.query.trim().to_lowercase();
     let narrowed = !query.is_empty();
     let row = |m: &ModelOption, action: &str| {
         let presentation = m.presentation();
-        let identity = (m.instance_id.as_str(), action);
         FfiModelPickerRow {
             instance_id: m.instance_id.clone(),
             model: action.to_owned(),
@@ -290,7 +311,9 @@ pub(crate) fn build_model_picker(
             },
             is_default: m.is_default,
             is_legacy: m.is_legacy,
-            selected: editing == Some(identity),
+            selected: editing.is_some_and(|(id, selected)| {
+                id == m.instance_id && (selected == action || selected == m.slug)
+            }),
             controls: model_controls(m, Some(&thread.options)),
         }
     };
@@ -382,8 +405,8 @@ pub(crate) fn model_to_save(
     model: &str,
     changes: &std::collections::HashMap<String, String>,
 ) -> SaveDecision {
-    let current = thread.instance_id.as_deref() == Some(instance_id)
-        && thread.model.as_deref() == Some(model);
+    let model = thread.effective_model(catalog, instance_id, model);
+    let current = thread.selection() == Some((instance_id, model));
     if current && changes.is_empty() {
         return SaveDecision::Unchanged;
     }
@@ -477,6 +500,82 @@ mod tests {
             model: Some(model.to_owned()),
             ..PickerThread::default()
         }
+    }
+
+    #[test]
+    fn pinned_release_checks_only_its_own_family_row_and_reselecting_keeps_the_pin() {
+        let models = json!([
+            {"name":"Opus", "slug":"claude-opus-5-6", "isCustom":false, "capabilities":{
+                "family":{"key":"opus","label":"Opus","version":"5.6"},
+                "optionDescriptors":[{"type":"boolean","id":"fastMode","label":"Fast"}]
+            }},
+            {"name":"Sonnet", "slug":"claude-sonnet-5-5", "isCustom":false,
+             "capabilities":{"family":{"key":"sonnet","label":"Sonnet","version":"5.5"}}},
+            {"name":"Opus", "slug":"claude-opus-5-5", "isCustom":false, "isLegacy":true,
+             "capabilities":{"family":{"key":"opus","label":"Opus","version":"5.5"}}}
+        ]);
+        let catalog = ModelCatalog::from_providers(&[
+            provider("claude-work", "claudeAgent", "Work", models.clone()),
+            provider("claude-home", "claudeAgent", "Home", models),
+        ]);
+        let pinned = thread("claude-work", "claude-opus-5-6");
+        let browse = |thread, pending| {
+            build_model_picker(
+                &catalog,
+                true,
+                thread,
+                &PickerInput {
+                    pending,
+                    ..Default::default()
+                },
+            )
+        };
+        let picker = browse(&pinned, None);
+        let row = &picker.sections[0].models[0];
+        assert_eq!(
+            row.model, "opus",
+            "a fresh choice still sends the family key"
+        );
+        assert!(
+            row.selected,
+            "the concrete server pin checks its family row"
+        );
+        assert!(!picker.sections[0].models[1].selected);
+        assert!(!picker.sections[1].models[0].selected);
+
+        let again = browse(&pinned, Some((&row.instance_id, &row.model)));
+        assert!(!again.has_pending);
+        assert_eq!(again.editing_row, picker.editing_row);
+        assert_eq!(
+            model_to_save(
+                &catalog,
+                &pinned,
+                &row.instance_id,
+                &row.model,
+                &Default::default()
+            ),
+            SaveDecision::Unchanged
+        );
+        let changes = std::collections::HashMap::from([("fastMode".to_owned(), "true".to_owned())]);
+        assert_eq!(
+            model_to_save(&catalog, &pinned, &row.instance_id, &row.model, &changes),
+            SaveDecision::Send {
+                instance_id: "claude-work".into(),
+                model: "claude-opus-5-6".into(),
+                options: Some(OptionMap::from_iter([("fastMode".into(), json!(true))]))
+            }
+        );
+
+        let legacy = thread("claude-work", "claude-opus-5-5");
+        assert!(!browse(&legacy, None).sections[0].models[0].selected);
+        let upgrade = browse(&legacy, Some(("claude-work", "opus")));
+        assert!(upgrade.has_pending && upgrade.sections[0].models[0].selected);
+        let explicit = browse(&legacy, Some(("claude-work", "claude-opus-5-6")));
+        assert!(explicit.has_pending && explicit.sections[0].models[0].selected);
+        assert_eq!(
+            explicit.editing_row.expect("explicit choice").model,
+            "claude-opus-5-6"
+        );
     }
 
     #[test]

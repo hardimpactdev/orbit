@@ -21,7 +21,8 @@ final class ComposerIdentityTests: XCTestCase {
     func testModelChipAndTouchDetailsFollowExecutionThroughCatalogRefresh() {
         let hint = "5.6 available — update CLI"
         let initial = picker(opus(version: "5.5", hint: hint))
-        let row = initial.sections[0].models[0]
+        var row = initial.sections[0].models[0]
+        row.selected = false
         var draft = ModelPickerDraft()
         draft.choose(row)
         XCTAssertEqual(draft.pending?.instanceId, "claude-work")
@@ -46,6 +47,26 @@ final class ComposerIdentityTests: XCTestCase {
         let unreported = ComposerModel(picker: refreshed, fallback: "opus", executedModel: nil)
         XCTAssertNil(unreported.runningDetail)
         XCTAssertEqual(unreported.accessibilityLabel, "Model, Opus 5.6")
+    }
+
+    @MainActor
+    func testTappingCheckedFamilyPreservesAppliedAndPendingPins() {
+        let family = opus(version: "5.6")
+        var draft = ModelPickerDraft()
+        draft.choose(family)
+        XCTAssertNil(draft.pending)
+
+        var release = opus(version: "5.6", pin: "claude-opus-5-6")
+        release.isLegacy = false
+        draft.query = "5.6"
+        draft.choose(release)
+        let speed = FfiModelControl(id: "fastMode", label: "Fast", values: ["false", "true"],
+                                    labels: ["Off", "On"], current: "false", toggle: true)
+        draft.set(speed, to: "true", for: release)
+        draft.choose(family)
+        XCTAssertEqual(draft.pending?.model, "claude-opus-5-6")
+        XCTAssertEqual(draft.pending?.instanceId, "claude-work")
+        XCTAssertEqual(draft.optionChanges, ["fastMode": "true"])
     }
 
     @MainActor
