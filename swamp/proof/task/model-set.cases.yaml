@@ -77,13 +77,7 @@ fixtures:
           rules:
             - id: review
               when: "Independently review checked commit (?P<commit>[0-9a-f]{40})"
-              run: |
-                set -eu
-                cd /srv/workspace
-                page=$(git show '{{commit}}:public/orbit-proof.html')
-                grep -q orbit-proof-marker-A <<<"$page"
-                grep -q orbit-proof-marker-B <<<"$page"
-                printf '{"verdict":"approved","commit":"%s","blocking_findings":[],"title":"Add the proof markers","body":"Synthetic proof edit."}' '{{commit}}' | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
+              review: [orbit-proof-marker-A, orbit-proof-marker-B]
             - id: edit
               when: "PROOF-EDIT-(?P<mark>[A-D])"
               run: |

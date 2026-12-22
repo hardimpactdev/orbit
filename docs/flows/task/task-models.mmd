@@ -24,14 +24,9 @@ sequenceDiagram
         G->>D: Save the family key or explicit ID, or clear the role<br/>Read both defaults in the same transaction
         %%> Saving a default does not freeze a release. Keep the provider instance and effort with the configured model string.
         alt transaction fails
-          D--xG: Roll back · no review scheduled
+          D--xG: Roll back
           G--xC: 500 internal
-        else reviewer changed and committed
-          Note over G: Recheck requested Backlog starts<br/>retry unsupported automatic brief reviews
-          %%> Resolve the reviewer's family from the Hub catalog before launching a fresh brief review.
-          G-->>C: 200 OK · updated selections
-        else unchanged reviewer
-          Note over G: No review scheduled
+        else committed
           G-->>C: 200 OK · current selections
         end
       end

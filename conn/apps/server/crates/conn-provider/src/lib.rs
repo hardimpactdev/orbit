@@ -641,6 +641,33 @@ fn unsupported<T: Send + 'static>(
     Box::pin(async move { Err(ProviderError::Unsupported { operation }) })
 }
 
+/// Only the task relay launches in this durable thread namespace.
+pub const REVIEW_PREFIX: &str = "mcp:review:";
+
+pub const REVIEW_TOOLS: [&str; 2] = ["orbit_review_receipt", "orbit_review_read"];
+
+pub fn task_review(thread: &str) -> bool {
+    thread.starts_with(REVIEW_PREFIX)
+}
+
+pub fn review_driver(driver: &str) -> bool {
+    matches!(driver, "claudeAgent" | "codex" | "grok")
+}
+
+impl RuntimePolicy {
+    /// Apply last, including on provider switches and restarts.
+    pub fn bind_task_review(&mut self, thread: &str) {
+        if task_review(thread) {
+            self.runtime_mode = RuntimeMode::ApprovalRequired;
+            self.interaction_mode = InteractionMode::Default;
+            self.approval_policy = Some(serde_json::json!("never"));
+            self.sandbox_policy = Some(
+                serde_json::json!({"type":"readOnly","networkAccess":false,"access":{"type":"fullAccess"}}),
+            );
+        }
+    }
+}
+
 /// `ProviderAdapterV2RuntimePolicy`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

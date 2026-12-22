@@ -99,6 +99,10 @@ pub const DEFAULT_IDLE_MAX_HOLD: Duration = Duration::from_secs(4 * 60 * 60);
 pub const T3_MCP_SERVER: &str = "conn";
 /// `CLAUDE_T3_MCP_TOOL_WILDCARD`.
 pub const T3_MCP_WILDCARD: &str = "mcp__conn__*";
+pub const REVIEW_TOOLS: [&str; 2] = [
+    "mcp__conn__orbit_review_receipt",
+    "mcp__conn__orbit_review_read",
+];
 /// `CLAUDE_READ_ONLY_ALLOWED_TOOLS`.
 pub const READ_ONLY_TOOLS: &[&str] = &["Read", "Glob", "Grep"];
 /// `CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS`: the `conn` tools annotated read-only.
@@ -574,6 +578,9 @@ pub fn query_options(
     env: Map<String, Value>,
     launch: &launch_args::Applied,
 ) -> Value {
+    let review = conn_provider::task_review(&input.thread_id);
+    let clean = launch_args::Applied::default();
+    let launch = if review { &clean } else { launch };
     let mut options = Map::new();
     options.insert("model".into(), json!(input.model));
     if let Some(title) = &input.title {
@@ -754,6 +761,20 @@ pub fn query_options(
     }
     if let Some(cwd) = &input.cwd {
         options.insert("cwd".into(), json!(cwd));
+    }
+    if review {
+        options.insert("settingSources".into(), json!([]));
+        options.insert("strictMcpConfig".into(), json!(true));
+        options.insert(
+            "allowedTools".into(),
+            json!(
+                READ_ONLY_TOOLS
+                    .iter()
+                    .copied()
+                    .chain(REVIEW_TOOLS)
+                    .collect::<Vec<_>>()
+            ),
+        );
     }
     Value::Object(options)
 }
@@ -1038,6 +1059,48 @@ mod tests {
             attachments_dir: Some("/attachments".into()),
             helper: HelperCommand::from_path("/helper"),
             ..ClaudeConfig::default()
+        }
+    }
+
+    #[test]
+    fn task_review_boundary_fable_and_resume_use_query_policy() {
+        for resume in [false, true] {
+            let mut query = input(resume);
+            query.thread_id = "mcp:review:one".into();
+            query.model = "claude-fable-5-2".into();
+            query.policy = query_policy(
+                &PolicyInput {
+                    runtime_mode: "approval-required",
+                    interaction_mode: "default",
+                    sandbox: Some("readOnly"),
+                    approval_policy: Some("never"),
+                    read_only_global_reads: true,
+                },
+                BypassAvailability::default(),
+            );
+            assert!(!query.policy.allow_dangerously_skip_permissions);
+            let options = query_options(
+                &config(),
+                &query,
+                Map::new(),
+                &launch_args::Applied {
+                    skip_permissions: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(options["permissionMode"], "dontAsk");
+            assert_eq!(options["tools"], json!(["Read", "Glob", "Grep"]));
+            assert_eq!(
+                options["allowedTools"],
+                json!([
+                    "Read",
+                    "Glob",
+                    "Grep",
+                    "mcp__conn__orbit_review_receipt",
+                    "mcp__conn__orbit_review_read"
+                ])
+            );
+            assert_eq!(options["strictMcpConfig"], true);
         }
     }
 

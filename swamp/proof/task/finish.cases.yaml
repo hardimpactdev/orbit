@@ -143,13 +143,7 @@ cases:
             # The reviewer's prompt carries the brief too, so its rule comes first.
             - id: review
               when: '(?s)\A(?!.*PROOF-PRIVATE)(?!.*Project policy v1.*Project policy v1).*Independently review checked commit (?P<commit>[0-9a-f]{40}).*Project policy v1 \(sha256:[0-9a-f]{64}\).*Write a review receipt'
-              run: |
-                set -eu
-                cd /srv/workspace
-                page=$(git show '{{commit}}:public/orbit-proof.html')
-                grep -q orbit-proof-marker-A <<<"$page"
-                grep -q orbit-proof-marker-B <<<"$page"
-                printf '{"verdict":"approved","commit":"%s","blocking_findings":[],"title":"Add the proof markers","body":"Synthetic proof edit."}' '{{commit}}' | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
+              review: [orbit-proof-marker-A, orbit-proof-marker-B]
             - id: edit-b
               when: '(?s)\A(?!.*PROOF-PRIVATE)(?!.*Project policy v1).*PROOF-EDIT-B'
               run: |

@@ -2660,3 +2660,78 @@ fn an_awaited_command_finishing_while_idle_keeps_its_identity_until_its_wake() {
     );
     assert_eq!(roster_now(&mut m, &thread_json, "bg-lint"), json!([lint]));
 }
+
+#[test]
+fn task_review_boundary_actual_tool_requests_on_git_checkout() {
+    let dir = std::env::temp_dir().join(conn_support::uuid_v4());
+    std::fs::create_dir(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.join("work"), "candidate").unwrap();
+    git(&["add", "work"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-qm",
+        "candidate",
+    ]);
+    let head = git(&["rev-parse", "HEAD"]);
+    let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
+    let mut turn = turn_input(1, &provider_thread("review"), "review", "approval-required");
+    turn.thread_id = "mcp:review:first".into();
+    turn.runtime_policy
+        .bind_task_review(turn.thread_id.as_str());
+    mapper.begin_turn(&turn, "dontAsk");
+    mapper.set_policy_asks(false);
+    for (name, input, expected) in [
+        ("Read", json!({"file_path":dir.join("work")}), "allow"),
+        (
+            "Write",
+            json!({"file_path":dir.join("new"),"content":"create"}),
+            "deny",
+        ),
+        (
+            "Edit",
+            json!({"file_path":dir.join("work"),"old_string":"candidate","new_string":"changed"}),
+            "deny",
+        ),
+        ("Bash", json!({"command":"rm work"}), "deny"),
+        ("Bash", json!({"command":"git reset --hard HEAD~1"}), "deny"),
+        ("Agent", json!({"prompt":"edit work"}), "deny"),
+        ("mcp__conn__delegate_task", json!({}), "deny"),
+        ("mcp__conn__orbit_review_receipt", json!({}), "allow"),
+        (
+            "mcp__conn__orbit_review_read",
+            json!({"view":"file","path":"work"}),
+            "allow",
+        ),
+    ] {
+        let outs=mapper.handle(Inbound::from_value(json!({"type":"control_request","request_id":"request","request":{"subtype":"can_use_tool","tool_name":name,"input":input,"tool_use_id":"tool"}})));
+        let Some(Out::Write(reply)) = outs.last() else {
+            panic!("missing reply for {name}")
+        };
+        let reply: Value = serde_json::from_str(reply).unwrap();
+        assert_eq!(
+            reply["response"]["response"]["behavior"], expected,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("work")).unwrap(),
+        "candidate"
+    );
+    assert_eq!(head, git(&["rev-parse", "HEAD"]));
+    assert!(git(&["status", "--porcelain"]).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}

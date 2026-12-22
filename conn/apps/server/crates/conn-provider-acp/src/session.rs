@@ -4618,7 +4618,7 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
             }
         }
     }
-    let (params, policy, kind, locations) = {
+    let (params, policy, kind, locations, review) = {
         let state = inner.state.lock().await;
         if state.generation != generation {
             return;
@@ -4633,7 +4633,16 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
             .mapper
             .permission_paths(&params["toolCall"])
             .unwrap_or_default();
-        (params, state.policy.clone(), kind, locations)
+        (
+            params,
+            state.policy.clone(),
+            kind,
+            locations,
+            state
+                .app_thread
+                .as_deref()
+                .is_some_and(conn_provider::task_review),
+        )
     };
     if inner.config.flavor.driver == "antigravity"
         && let Some(key) = params["toolCall"]["toolCallId"]
@@ -4664,15 +4673,19 @@ async fn handle_permission(inner: &Arc<Inner>, generation: u64, id: RequestId, p
         return;
     }
     let flavor = inner.config.flavor;
-    let disposition = match (flavor.permission_override)(&policy) {
-        Some(disposition) => disposition,
-        None => {
-            let policy = policy.clone();
-            tokio::task::spawn_blocking(move || {
-                policy::disposition(&policy, kind.as_deref(), &locations)
-            })
-            .await
-            .unwrap_or(Disposition::Ask)
+    let disposition = if review {
+        policy::review_permission(&params["toolCall"], kind.as_deref())
+    } else {
+        match (flavor.permission_override)(&policy) {
+            Some(disposition) => disposition,
+            None => {
+                let policy = policy.clone();
+                tokio::task::spawn_blocking(move || {
+                    policy::disposition(&policy, kind.as_deref(), &locations)
+                })
+                .await
+                .unwrap_or(Disposition::Ask)
+            }
         }
     };
     let mut state = inner.state.lock().await;

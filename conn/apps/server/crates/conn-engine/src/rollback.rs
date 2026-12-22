@@ -995,6 +995,7 @@ impl Inner {
         if let Some(policy_override) = &self.policy_override {
             policy_override.apply(&mut policy);
         }
+        policy.bind_task_review(thread_id);
         let session_id = context.provider_thread["providerSessionId"]
             .as_str()
             .unwrap_or_default();

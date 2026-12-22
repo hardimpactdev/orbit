@@ -446,8 +446,8 @@ async fn task_start_after_the_limit_sends_one_more_round(_app: Application) {
 }
 
 /// A fix-up round after publication is its own piece of work: it starts at zero, whatever the rounds before it.
-#[laravel::test(app = app)]
-async fn a_fixup_round_counts_its_review_rounds_on_its_own(_app: Application) {
+#[laravel::test(app = super::wake_tests::app)]
+async fn task_review_boundary_fixup_resets_once_then_keeps_review(_app: Application) {
     let group = group_task().await;
     round(group.id, "1", &sha(1), &changes_on(&sha(1), "One.")).await;
     round(group.id, "2", &sha(2), &changes_on(&sha(2), "Two.")).await;
@@ -467,23 +467,28 @@ async fn a_fixup_round_counts_its_review_rounds_on_its_own(_app: Application) {
         location: None,
         commit: Some(sha(3)),
     };
-    tasks::transaction(async {
-        let current = store::workflow(group.id).await?.unwrap();
-        let work = feedback::append(
-            &group,
-            &feedback.source.key(),
-            "Fix",
-            &feedback::brief(&feedback),
-        )
-        .await?;
-        let Step::Approved(commit) = current.step else {
-            panic!("expected the approved commit")
-        };
-        let next = queue_fixup(&group, &work, current.orchestration, commit, None).await?;
-        store::save(group.id, &next).await
-    })
+    let reviewer = store::agent_for(
+        group.id,
+        group.id,
+        Role::Reviewer,
+        Role::Reviewer.scope(TaskOrchestration::default()),
+    )
     .await
     .unwrap();
+    let previous = store::agent(reviewer)
+        .await
+        .unwrap()
+        .conversation_id
+        .unwrap();
+    tasks::transaction(begin_fixup(
+        group.id,
+        &feedback.source.key(),
+        "Fix",
+        &feedback::brief(&feedback),
+    ))
+    .await
+    .unwrap();
+    let mut first = None;
     for n in 4..=5 {
         let commit = sha(n);
         round(
@@ -494,6 +499,18 @@ async fn a_fixup_round_counts_its_review_rounds_on_its_own(_app: Application) {
         )
         .await;
         assert!(flagged(group.id).await.is_none(), "fix-up round {n}");
+        let current = store::workflow(group.id).await.unwrap().unwrap();
+        let id = store::agent_for(
+            group.id,
+            current.work,
+            Role::Reviewer,
+            Role::Reviewer.scope(current.orchestration),
+        )
+        .await
+        .unwrap();
+        let conversation = store::agent(id).await.unwrap().conversation_id.unwrap();
+        assert_ne!(conversation, previous);
+        assert_eq!(&conversation, first.get_or_insert(conversation.clone()));
     }
     round(
         group.id,
@@ -598,6 +615,7 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
                 nudged: false,
                 settled: Vec::new(),
                 handoffs: Vec::new(),
+                review_dispatch: None,
                 turn: Turn::Pending {
                     request_id: Uuid::new_v4(),
                     prompt: Some("Make the button blue.".into()),

@@ -967,9 +967,7 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     .collect()
 }
 
-/// The top-level `backlog` tasks with a requested start (Save and start) and no Instance, oldest request first: the
-/// starts the automatic brief review moves to `todo` ([`crate::brief_review::auto`]). No resume or queue of a start
-/// reads this.
+/// Requested backlog starts without an Instance, oldest first.
 pub(crate) async fn requested_backlog() -> Result<Vec<i64>> {
     sql(
         "SELECT t.id FROM tasks t JOIN task_instances b ON b.task_id = t.id

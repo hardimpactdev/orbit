@@ -95,7 +95,10 @@ async fn approved_and_ended(
     commit: &str,
 ) {
     let review = conn.last();
-    assert!(conn.thread(&review).starts_with("reviewer"), "{review}");
+    assert!(
+        conn.thread(&review).starts_with("mcp:review:reviewer"),
+        "{review}"
+    );
     conn.finish(instance, &review, approval(commit)).await;
     let shown = shown_until(s, task, |shown| shown["status"] == "completed").await;
     assert_eq!(shown["attention"], Value::Null, "{shown}");

@@ -13,6 +13,8 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/start"
 
 ## Behavior
 
+If the Agent is restarting, Orbit retries the pending review with the same model selection. If a review reports `turn_failed` because read-only access is unavailable, update the Agent and Conn Server or select a supported reviewer provider before retrying. Orbit stops an older writable review before resuming the same checked candidate in a restricted conversation.
+
 - **Blockers**: A todo task whose `blocked_by` names a task that has not completed does not start: the Operation succeeds with `result.waiting` `tasks.blocked`, and the task holds no Instance, slot or queue place and is never flagged `start_failed`. Before the first turn, the copy's starting commit must contain the merge commit of each blocker in the same Project: a copy from an older seed is removed and the start waits (`tasks.base_behind_blockers`), and a merge Orbit cannot check refuses the start with `409 tasks.blocker_unverified`. See [Wait for other tasks](/concepts/tasks#wait-for-other-tasks).
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).

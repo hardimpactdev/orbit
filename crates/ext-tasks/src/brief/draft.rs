@@ -13,10 +13,9 @@
 //! - `start: true`, Save and start: the same transaction that saves the draft (or answers the earlier one) also records
 //!   that a start was requested. It needs a `submission_id`, so a lost reply is retried without a second task.
 //!
-//! A draft is saved in `backlog`, and Save and start keeps it there: it reserves the task's Instance name and records
-//! `start_requested_at` ([`start`]), but sets no `ready_at`, never enters `todo` and starts nothing. Every resume and
-//! queue of a requested start selects `todo` tasks only, so a Gateway restart leaves the pending start to the brief
-//! review and credential binding that move the task to `todo`. Its readiness is recomputed from the stored brief like any other
+//! Save and start reserves the task's Instance name and records `start_requested_at` ([`start`]) in `backlog`.
+//! Manual approval of the current version lets the request move to `todo` through the usual readiness and credential
+//! checks. Replay and Gateway startup also recover approved requests. Readiness is recomputed like any other
 //! backlog task's, so an incomplete draft is accepted and shows why it is not ready. Recording `base_ref` and
 //! `base_commit` pins no checkout: the task's copy starts from its Project's default seed, and the start rechecks the
 //! commit it actually started from against them before the first turn ([`crate::lifecycle`]).
@@ -431,16 +430,14 @@ pub(crate) async fn start(task: i64) -> Result<bool, Refusal> {
     if crate::tasks::status_of(&row)? != crate::model::TaskStatus::Backlog {
         return Ok(false);
     }
-    if store::task_instance(task)
+    let requested = store::task_instance(task)
         .await?
-        .is_some_and(|binding| binding.requested)
-    {
-        return Ok(false);
+        .is_some_and(|binding| binding.requested);
+    if !requested {
+        crate::lifecycle::record_start_request(task).await?;
     }
-    crate::lifecycle::record_start_request(task).await?;
-    // The automatic brief review takes the requested start on from here once this commits.
-    crate::brief_review::auto::trigger_after_commit(task).await?;
-    Ok(true)
+    crate::brief_review::promote_after_commit(task).await?;
+    Ok(!requested)
 }
 
 /// The base a draft's brief was previewed against, as the start's base recheck reads it.

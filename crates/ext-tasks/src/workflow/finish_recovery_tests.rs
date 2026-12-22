@@ -278,7 +278,7 @@ async fn recovers_verified_commit_into_normal_check_and_independent_review_witho
     assert_eq!(prompts.len(), 2);
     assert_ne!(prompts[1], original_prompt);
     assert!(
-        prompts[1].contains(&format!("git diff {BASE} {HEAD}")),
+        prompts[1].contains(&format!("{BASE}..{HEAD}")),
         "reviewer prompt missing diff range: {}",
         prompts[1]
     );

@@ -102,6 +102,7 @@ fn active(candidate: Option<Commit>) -> ActiveAgent {
         nudged: false,
         settled: Vec::new(),
         handoffs: vec!["run-1".into()],
+        review_dispatch: None,
         turn: Turn::Accepted {
             run_id: "run-1".into(),
             requests: Vec::new(),
@@ -217,7 +218,7 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
         end(&mut implementer, "run-1", ReceiptFile::Missing),
         Transition::Nudge(_)
     ));
-    implementer.nudge("write the receipt".into());
+    implementer.queue_prompt("write the receipt".into());
     assert!(matches!(
         end(&mut implementer, "run-1", ReceiptFile::Missing),
         Transition::Ignore
@@ -346,7 +347,7 @@ fn settled_without_a_receipt_nudges_once_then_flags_missing_receipt() {
         implementer.observe(&others.0, ObserveMode::Automated, &others.1),
         Transition::Nudge(_)
     ));
-    implementer.nudge("write the receipt".into());
+    implementer.queue_prompt("write the receipt".into());
     dispatch(&mut implementer, "run-2");
     assert!(matches!(
         end(&mut implementer, "run-2", ReceiptFile::Invalid),
@@ -371,7 +372,7 @@ fn a_repeated_settle_for_the_same_result_run_decides_once() {
         implementer.observe(&first.0, ObserveMode::Automated, &first.1),
         Transition::Nudge(_)
     ));
-    implementer.nudge("write the receipt".into());
+    implementer.queue_prompt("write the receipt".into());
     assert!(matches!(
         implementer.observe(&first.0, ObserveMode::Automated, &first.1),
         Transition::Ignore
@@ -416,7 +417,7 @@ fn a_refused_wait_applies_only_to_its_own_turn_end() {
     // The nudge's turn: run-1's leftover refusal arrives while run-2 runs, and after it ended.
     let mut nudged = active(None);
     nudged.observe(&finished("run-1"), ObserveMode::Automated, &[]);
-    nudged.nudge("write the receipt".into());
+    nudged.queue_prompt("write the receipt".into());
     dispatch(&mut nudged, "run-2");
     assert!(matches!(
         nudged.observe(&refusal("run-1"), ObserveMode::Automated, &[]),
@@ -449,7 +450,7 @@ fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
             end(&mut agent, "run-1", ReceiptFile::Missing),
             Transition::Nudge(_)
         ));
-        agent.nudge("write the receipt".into());
+        agent.queue_prompt("write the receipt".into());
         dispatch(&mut agent, "run-2");
         agent.observe(&finished("run-2"), ObserveMode::Automated, &[]);
         agent
@@ -546,7 +547,13 @@ pub(super) async fn accept(
     let id = active.id;
     let agent = store::agent(id).await.unwrap();
     assert_eq!(agent.role, role);
-    let conversation = format!("agent-{id}");
+    let conversation = if role == Role::Reviewer {
+        agent
+            .conversation_id
+            .unwrap_or_else(|| format!("{}{}", rpc::REVIEW_THREAD, Uuid::now_v7()))
+    } else {
+        format!("agent-{id}")
+    };
     store::accept(
         id,
         &AcceptedTaskTurn {
@@ -1866,7 +1873,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         conflict_implementer: None,
         publish_operation: None,
         review_approval_id: None,
-        correction: None,
+        legacy: None,
         review: ReviewRounds::default(),
         interactive: Some(InteractiveWorkflow {
             turns: 1,
@@ -1885,6 +1892,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
             nudged: false,
             settled: Vec::new(),
             handoffs: Vec::new(),
+            review_dispatch: None,
             turn: Turn::Pending {
                 request_id: req_id,
                 prompt: None,
@@ -1992,12 +2000,8 @@ async fn each_approval_gets_a_new_identifier_and_every_approval_publishes(_app: 
 
     assert!(workflow.publication_candidate().is_some());
     // A correction round recorded before every approval published publishes its approval too.
-    workflow.correction = Some(CorrectionRound {
-        round: 1,
-        request_id: Uuid::new_v4(),
-        prior_candidate: Commit::parse(OTHER).unwrap(),
-        reviewer_started: true,
-    });
+    workflow.feedback_base = Some(Commit::parse(OTHER).unwrap());
+    workflow.feedback_source = Some("correction:1".into());
     assert!(workflow.publication_candidate().is_some());
     store::save(group.id, &workflow).await.unwrap();
     assert!(should_publish(group.id).await.unwrap());
@@ -2101,7 +2105,7 @@ fn after_a_nudge_the_newest_handoff_receipt_hands_off_first() {
         settle(&mut implementer, &[("h-1", ReceiptFile::Missing)]),
         Transition::Nudge(reason) if reason == "no receipt was written under handoff ID h-1"
     ));
-    implementer.nudge("write the receipt".into());
+    implementer.queue_prompt("write the receipt".into());
     dispatch_with_handoff(&mut implementer, "h-2", "run-2");
     let mut older = delivery();
     older["candidate_commit"] = json!(OTHER);
@@ -2116,7 +2120,7 @@ fn after_a_nudge_the_newest_handoff_receipt_hands_off_first() {
 
     let mut late = handed_off(None);
     settle(&mut late, &[]);
-    late.nudge("write the receipt".into());
+    late.queue_prompt("write the receipt".into());
     dispatch_with_handoff(&mut late, "h-2", "run-2");
     assert!(matches!(
         settle(&mut late, &[("h-1", present(&delivery()))]),
@@ -2176,7 +2180,7 @@ fn an_unusable_receipt_is_diagnosed_in_the_nudge_and_the_attention() {
     assert!(!reason.chars().any(char::is_control), "{reason}");
 
     // After the nudge, the same diagnosis goes to `missing_receipt`.
-    reviewer.nudge("write the receipt".into());
+    reviewer.queue_prompt("write the receipt".into());
     dispatch_with_handoff(&mut reviewer, "h-2", "run-2");
     let transition = settle(&mut reviewer, &[("h-2", present(&json!([])))]);
     assert!(
@@ -2199,7 +2203,7 @@ fn a_review_of_the_wrong_commit_names_both_commits() {
     );
     // A present but unusable receipt is diagnosed before a missing one, whatever their order.
     let mut later = handed_off(Commit::parse(HEAD));
-    later.nudge("n".into());
+    later.queue_prompt("n".into());
     dispatch_with_handoff(&mut later, "h-2", "run-2");
     later.nudged = false;
     let Transition::Nudge(reason) = settle(

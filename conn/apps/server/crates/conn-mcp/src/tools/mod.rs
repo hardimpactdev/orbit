@@ -32,6 +32,7 @@ pub(crate) mod preview_run;
 mod projects;
 mod pull_request_forge;
 mod pull_requests;
+pub(crate) mod review;
 mod rowless;
 mod scheduled;
 mod script_completion;
@@ -247,6 +248,11 @@ pub(crate) async fn call(
         caller,
         origin,
     };
+    if name.starts_with("orbit_review_")
+        || matches!(caller,Caller::Thread(t) if conn_provider::task_review(&t.thread_id))
+    {
+        return review::call(&cx, name, args).await;
+    }
     // A native bearer session's scopes hold here and there alike: checked before the call
     // goes local or to a linked environment.
     if let Some(scope) = crate::peers::native_scope(name) {

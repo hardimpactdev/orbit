@@ -36,6 +36,13 @@ pub(crate) async fn turn(
         .and_then(|binding| binding.instance_id)
         .and_then(|id| u64::try_from(id).ok())
         .ok_or_else(unavailable)?;
+    let prompt = match &target {
+        TaskTurnTarget::Review { commit, .. } => format!(
+            "{prompt}\n\nReceipt handoff ID: {request_id}\nRead-only review of {}. Use orbit_review_read and submit the verdict with orbit_review_receipt.",
+            commit.as_str()
+        ),
+        _ => format!("{prompt}\n\n{}", crate::receipt::handoff(request_id)),
+    };
     host.task_turn(TaskTurn {
         instance_id,
         request_id,

@@ -122,6 +122,12 @@ pub(crate) struct Agent {
 }
 
 impl Agent {
+    pub(crate) fn unrestricted_review(&self) -> Option<&str> {
+        self.conversation_id
+            .as_deref()
+            .filter(|id| self.role == Role::Reviewer && !id.starts_with(rpc::REVIEW_THREAD))
+    }
+
     fn from_row(row: &laravel::db::Row) -> HostResult<Self> {
         use crate::database_error as db;
         Ok(Self {
@@ -252,10 +258,8 @@ struct Workflow {
     /// The opaque identifier of the verified approval that `Step::Approved` holds, minted with each approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_approval_id: Option<String>,
-    /// The parent correction round of a `task:request-changes` recorded before every approval published. It stays after
-    /// the round's approval, which publishes as every approval does, until the task ends or another round replaces it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    correction: Option<CorrectionRound>,
+    #[serde(default, rename = "correction", skip_serializing)]
+    legacy: Option<LegacyCorrection>,
     /// The review round guard of the current piece of work.
     #[serde(default, skip_serializing_if = "ReviewRounds::is_unset")]
     review: ReviewRounds,
@@ -266,6 +270,8 @@ struct Workflow {
 /// work starts from the default, and an approval resets it.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ReviewRounds {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reviewer_started: bool,
     /// The `changes_requested` verdicts applied to this piece of work, at most [`REVIEW_LIMIT`].
     #[serde(default)]
     count: u8,
@@ -326,15 +332,27 @@ pub(crate) const NOTHING_CHANGED: &str =
 
 const REVIEW_LIMIT_MESSAGE: &str = "The reviewer requested changes three times on this work.";
 
-/// The correction round a workflow runs, as recorded at admission. The feedback stays in `task_corrections`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct CorrectionRound {
-    pub(crate) round: u32,
-    pub(crate) request_id: Uuid,
-    pub(crate) prior_candidate: Commit,
-    /// Whether this round's fresh reviewer conversation was already started.
+/// Fold pre-fixup saves into the same source and check path on read.
+#[derive(Debug, Deserialize)]
+struct LegacyCorrection {
+    round: u32,
+    prior_candidate: Commit,
     #[serde(default)]
-    pub(crate) reviewer_started: bool,
+    reviewer_started: bool,
+}
+
+impl Workflow {
+    fn decode(text: &str) -> serde_json::Result<Self> {
+        let mut state: Self = serde_json::from_str(text)?;
+        if let Some(old) = state.legacy.take() {
+            state
+                .feedback_source
+                .get_or_insert_with(|| format!("correction:{}", old.round));
+            state.feedback_base.get_or_insert(old.prior_candidate);
+            state.review.reviewer_started |= old.reviewer_started;
+        }
+        Ok(state)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -359,6 +377,10 @@ struct ActiveAgent {
     id: i64,
     candidate: Option<Commit>,
     nudged: bool,
+    // The frozen review selection's request. Legacy pending sends get a new restricted
+    // handoff, but the guard must still cover this selection after acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_dispatch: Option<Uuid>,
     turn: Turn,
     /// Conn's result runs this agent's receipt was already decided on, newest last: a repeated
     /// settle of one of them (a replay, a reconnect, a relay restart) decides nothing again.
@@ -666,10 +688,12 @@ enum Transition {
 }
 
 impl ActiveAgent {
-    fn nudge(&mut self, prompt: String) {
+    fn queue_prompt(&mut self, prompt: String) {
         // Persist this ID with the decision so a retry submits the same Conn request.
+        let request_id = Uuid::now_v7();
+        self.review_dispatch = self.candidate.as_ref().map(|_| request_id);
         self.turn = Turn::Pending {
-            request_id: Uuid::now_v7(),
+            request_id,
             prompt: Some(prompt),
             event_id: None,
             buffered: Vec::new(),
@@ -984,14 +1008,16 @@ async fn queue_with(
     };
     let facts = context::gather(group, work, candidate.as_ref(), pins).await?;
     let prompt = prompt(group, work, instruction, &facts);
+    let request_id = Uuid::now_v7();
     let step = Step::Agent(ActiveAgent {
         id,
+        review_dispatch: candidate.as_ref().map(|_| request_id),
         candidate,
         nudged: false,
         settled: Vec::new(),
         handoffs: Vec::new(),
         turn: Turn::Pending {
-            request_id: Uuid::now_v7(),
+            request_id,
             prompt: Some(prompt),
             event_id: None,
             buffered: Vec::new(),
@@ -1016,7 +1042,7 @@ async fn queue_with(
         publish_operation: None,
         interactive: None,
         review_approval_id: None,
-        correction: None,
+        legacy: None,
         review: ReviewRounds::default(),
         step,
     })
@@ -1128,10 +1154,16 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
                 .as_ref()
                 .is_some_and(|state| state.last_request.is_some());
             let rejected = workflow.review.rejected.clone();
-            let round = workflow.merge_round.is_some() || workflow.correction.is_some();
-            if let Some(reason) = retry
-                && let Step::Agent(active) = &mut workflow.step
-                && matches!(active.turn, Turn::Accepted { terminal: true, .. })
+            let round = workflow.merge_round.is_some() || workflow.feedback_base.is_some();
+            if let Step::Agent(active) = &mut workflow.step
+                && let Turn::Accepted { terminal, .. } = active.turn
+                && ((terminal && retry.is_some())
+                    || (!terminal
+                        && active.candidate.is_some()
+                        && store::agent(active.id)
+                            .await?
+                            .unrestricted_review()
+                            .is_some()))
             {
                 if interactive_editing && has_followup {
                     return Err(Refusal::conflict(
@@ -1140,17 +1172,17 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
                     ));
                 }
                 let work = tasks::find(workflow.work).await?;
-                let previous = match reason {
-                    AttentionReason::MissingReceipt => {
+                let previous = match retry {
+                    Some(AttentionReason::MissingReceipt) => {
                         "Retry the previous turn, which ended without a valid receipt"
                     }
+                    None => "Resume in a restricted conversation",
                     _ => "Retry the previous failed turn",
                 };
                 let instruction = if let Some(commit) = &active.candidate {
                     let review = review_instruction(
                         task,
                         commit,
-                        workflow.correction.as_ref(),
                         workflow.merge_round.as_ref(),
                         workflow.feedback_source.as_deref(),
                     )
@@ -1162,14 +1194,7 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
                     } else {
                         "Implement the requested work."
                     };
-                    let mut instruction = format!("{previous}. {action}");
-                    if let Some(round) = &workflow.correction {
-                        let _ = write!(
-                            instruction,
-                            "\n\n{}",
-                            crate::correction::context(task, round).await?
-                        );
-                    }
+                    let instruction = format!("{previous}. {action}");
                     let instruction = with_merge_round(instruction, workflow.merge_round.as_ref());
                     with_fixup(task, instruction, workflow.feedback_source.as_deref()).await?
                 };
@@ -1187,12 +1212,7 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
                 active.nudged = false;
                 // A new work prompt: only receipts of dispatches from here on count.
                 active.handoffs.clear();
-                active.turn = Turn::Pending {
-                    request_id: Uuid::now_v7(),
-                    prompt: Some(prompt(&group, &work, &instruction, &facts)),
-                    event_id: None,
-                    buffered: Vec::new(),
-                };
+                active.queue_prompt(prompt(&group, &work, &instruction, &facts));
                 store::state(active.id, AgentState::Working).await?;
                 store::save(task, &workflow).await?;
                 return Ok(true);
@@ -1229,30 +1249,16 @@ async fn resume_review_guard(
                 prompt: Some(prompt),
                 ..
             } = &mut active.turn
+            && let Some(candidate) = &active.candidate
         {
-            match &active.candidate {
-                // The review held after a blocked review: the operator's evidence, for this exact commit. Released, it
-                // is no longer blocked, so a later start cannot bring evidence it would not get.
-                Some(candidate) => {
-                    tasks_store::clear(task, Utc::now()).await?;
-                    if let Some(evidence) = evidence {
-                        let _ = write!(
-                            prompt,
-                            "\n\nEvidence the operator supplied for commit {}, for what blocked the last review:\n{evidence}",
-                            candidate.as_str()
-                        );
-                    }
-                }
-                // A correction round's held implementer turn also carries the correction's feedback.
-                None => {
-                    if let Some(round) = &workflow.correction {
-                        let _ = write!(
-                            prompt,
-                            "\n\n{}",
-                            crate::correction::context(task, round).await?
-                        );
-                    }
-                }
+            // Operator evidence is scoped to the blocked review of this exact commit.
+            tasks_store::clear(task, Utc::now()).await?;
+            if let Some(evidence) = evidence {
+                let _ = write!(
+                    prompt,
+                    "\n\nEvidence the operator supplied for commit {}, for what blocked the last review:\n{evidence}",
+                    candidate.as_str()
+                );
             }
         }
         if let Step::Agent(active) = &workflow.step {
@@ -1291,8 +1297,14 @@ async fn resume_review_guard(
         // A check that could not run, such as an unavailable candidate: running it again needs no new turn.
         return Ok(false);
     };
+    queue_repair(group, workflow, prompt).await?;
+    Ok(true)
+}
+
+/// Failed checks and rejected verdicts both return to the same implementer in the current round.
+async fn queue_repair(group: &Row, workflow: &mut Workflow, prompt: String) -> HostResult<()> {
     let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());
-    let prompt = with_fixup(task, prompt, workflow.feedback_source.as_deref()).await?;
+    let prompt = with_fixup(group.id, prompt, workflow.feedback_source.as_deref()).await?;
     let work = tasks::find(workflow.work).await?;
     let mut next = queue_with(
         group,
@@ -1310,10 +1322,9 @@ async fn resume_review_guard(
     next.feedback_base = workflow.feedback_base.take();
     next.feedback_source = workflow.feedback_source.take();
     next.interactive = workflow.interactive.take();
-    next.correction = workflow.correction.take();
     next.review = std::mem::take(&mut workflow.review);
     *workflow = next;
-    Ok(true)
+    Ok(())
 }
 
 /// Every turn of a fix-up round on the task itself keeps its requested change in view: an interactive task's round has
@@ -1324,7 +1335,7 @@ async fn with_fixup(task: i64, prompt: String, source: Option<&str>) -> HostResu
     };
     Ok(match feedback::top_level_brief(task, source).await? {
         Some(brief) => format!("{prompt}\n\nThe requested change of this round:\n{brief}"),
-        None => prompt,
+        None => crate::correction::with_context(task, source, prompt).await?,
     })
 }
 
@@ -1836,7 +1847,26 @@ fn dispatch_inner<'a>(
             else {
                 return Ok(Ok(first_accepted));
             };
-            let request_id = *request_id;
+            let handoff_id = *request_id;
+            if active.candidate.is_some() && active.review_dispatch.is_none() {
+                // A restart and a manual retry may race to replace the same legacy send.
+                tasks::transaction(async {
+                    if let Some(mut saved) = store::workflow(task).await?
+                        && let Step::Agent(a) = &mut saved.step
+                        && a.review_dispatch.is_none()
+                        && let Turn::Pending { request_id: id, .. } = &mut a.turn
+                        && *id == handoff_id
+                    {
+                        a.review_dispatch = Some(std::mem::replace(id, Uuid::now_v7()));
+                        a.handoffs.clear();
+                        store::save(task, &saved).await?;
+                    }
+                    Ok(())
+                })
+                .await?;
+                continue;
+            }
+            let request_id = active.review_dispatch.unwrap_or(handoff_id);
             let agent_id = active.id;
             let has_saved_prompt = prompt.is_some();
             let conflict_round = workflow.merge_round.is_some();
@@ -1860,8 +1890,6 @@ fn dispatch_inner<'a>(
                     .await;
             let (accepted, refusal_conclusive) = match frozen {
                 Ok(turn) => {
-                    // The handoff, guard and relay all belong to this frozen request.
-                    let text = format!("{text}\n\n{}", receipt::handoff(request_id));
                     match crate::lifecycle::allow_dispatch(host, task, &turn.selection.model).await
                     {
                         Ok(()) => {
@@ -1869,8 +1897,41 @@ fn dispatch_inner<'a>(
                             // selection. Configure can refuse before send checks that ID.
                             let configuring =
                                 matches!(turn.target, rpc::TaskTurnTarget::Configure { .. });
-                            let result =
-                                relay::turn(host, task, request_id, turn.target, text).await;
+                            let target = turn.target;
+                            let target = match (agent.role(), &active.candidate) {
+                                (Role::Reviewer, Some(commit)) => rpc::TaskTurnTarget::Review {
+                                    target: Box::new(target),
+                                    commit: commit.clone(),
+                                    base: store::checkout(task).await?.and_then(|c| c.base),
+                                    round: match (&workflow.feedback_base, &workflow.merge_round) {
+                                        (Some(base), _) => Some(base.clone()),
+                                        (_, Some(merge)) => Some(merge.head.clone()),
+                                        _ if task != work.id => context::previous(
+                                            task,
+                                            work.id,
+                                            &store::approvals(task).await?,
+                                        ),
+                                        _ => None,
+                                    },
+                                    repair: workflow.review.rejected.clone(),
+                                    supersedes: agent
+                                        .unrestricted_review()
+                                        .map(str::to_owned)
+                                        .or_else(|| {
+                                            (handoff_id != request_id)
+                                                .then(|| format!("request:{request_id}"))
+                                        }),
+                                },
+                                (Role::Implementer, None) => target,
+                                _ => {
+                                    return Err(store::invalid_record(
+                                        "task role and review candidate disagree",
+                                    ));
+                                }
+                            };
+                            let result = relay::turn(host, task, handoff_id, target, text)
+                                .await
+                                .map(|accepted| (accepted, turn.selection));
                             (result, !turn.replay || !configuring)
                         }
                         // A replay stopped at the guard cannot establish the first send's outcome.
@@ -1882,6 +1943,10 @@ fn dispatch_inner<'a>(
                     false,
                 ),
                 Err(error) => return Err(error),
+            };
+            let current = |w: &Workflow| {
+                matches!(&w.step, Step::Agent(a) if a.id==agent_id && a.review_dispatch==active.review_dispatch &&
+                matches!(a.turn,Turn::Pending{request_id:id,..} if id==handoff_id))
             };
             match accepted {
                 Err(error) => {
@@ -1909,6 +1974,9 @@ fn dispatch_inner<'a>(
                         .or(credential.as_ref().map(|c| c.message.as_str()))
                         .unwrap_or(generic);
                     tasks::transaction(async {
+                        if !store::workflow(task).await?.as_ref().is_some_and(current) {
+                            return Ok(());
+                        }
                         tracing::warn!(task, code = error.code, "Could not start task agent turn");
                         if refused.is_some() && refusal_conclusive {
                             crate::roles::settle(
@@ -1953,13 +2021,14 @@ fn dispatch_inner<'a>(
                         Err(error)
                     });
                 }
-                Ok(accepted) => {
+                Ok((accepted, frozen)) => {
                     if first_accepted.is_none() {
                         first_accepted = Some(accepted.clone());
                     }
                     let accepted_now = Utc::now();
                     let baseline =
                         TurnProgress::from_metrics(agent.usage.as_ref(), agent.line_diff.as_ref())
+                            .filter(|_| agent.unrestricted_review().is_none())
                             .map(Box::new);
                     // A settle that arrived while the turn was pending is replayed in the transaction below. Its receipts
                     // are read now, outside it, for the handoff IDs the accepted turn has. A node that does not answer
@@ -1975,7 +2044,7 @@ fn dispatch_inner<'a>(
                                 } else {
                                     ObserveMode::Automated
                                 };
-                                let handoff = request_id.to_string();
+                                let handoff = handoff_id.to_string();
                                 let handoffs = std::iter::once(&handoff).chain(
                                     active.handoffs.iter().rev().filter(|id| **id != handoff),
                                 );
@@ -1999,6 +2068,16 @@ fn dispatch_inner<'a>(
                                     "missing task workflow during accept",
                                 ));
                             };
+                            if !current(&workflow) {
+                                return Ok((None, None, false, false));
+                            }
+                            if agent.unrestricted_review().is_some() {
+                                store::new_conversation(agent_id).await?;
+                                store::relaunch_selection(agent_id, &frozen).await?;
+                            }
+                            if active.candidate.is_some() && workflow.feedback_base.is_some() {
+                                workflow.review.reviewer_started = true;
+                            }
                             let buffered = match &mut workflow.step {
                                 Step::Agent(active) => match &mut active.turn {
                                     Turn::Pending { buffered, .. } => {
@@ -2015,7 +2094,7 @@ fn dispatch_inner<'a>(
                                             progress: baseline.clone(),
                                             ended_at: None,
                                         };
-                                        remember(&mut active.handoffs, &request_id.to_string());
+                                        remember(&mut active.handoffs, &handoff_id.to_string());
                                         taken
                                     }
                                     Turn::Accepted { .. } => Vec::new(),
@@ -2156,7 +2235,11 @@ async fn buffer_pending_observation(task: i64, observation: &Observation) -> Hos
         return Ok(false);
     }
     let agent = store::agent(active.id).await?;
-    if let Some(known_thread) = agent.conversation_id.as_deref() {
+    if agent.unrestricted_review().is_some() {
+        if !observation.thread_id.starts_with(rpc::REVIEW_THREAD) {
+            return Ok(false);
+        }
+    } else if let Some(known_thread) = agent.conversation_id.as_deref() {
         if known_thread != observation.thread_id {
             return Ok(false);
         }
@@ -2355,7 +2438,9 @@ async fn prepare(
         return Ok(None);
     };
     let agent = store::agent(active.id).await?;
-    if agent.conversation_id.as_deref() != Some(&observation.thread_id) {
+    if agent.unrestricted_review().is_some()
+        || agent.conversation_id.as_deref() != Some(&observation.thread_id)
+    {
         return Ok(None);
     }
     let fetched;
@@ -2459,8 +2544,8 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             let commit = active.candidate.as_ref().map_or_else(String::new, |sha| {
                 format!(" The review must name commit {}.", sha.as_str())
             });
-            // Dispatch adds the nudge's own handoff ID and the command (`receipt::handoff`).
-            active.nudge(format!(
+            // Dispatch binds the reminder to its own handoff.
+            active.queue_prompt(format!(
                 "Your turn ended without a valid {required} receipt: {diagnosis}.{commit} Write the receipt for this turn now."
             ));
         }
@@ -2608,12 +2693,10 @@ fn credential_refusal(
     })
 }
 
-/// The `turn_failed` attention message for the Conn Server's model or effort refusal: its short
-/// code (`model_refused` or `effort_refused`), one space and its text, unchanged. Only the exact
-/// [`rpc::TASK_MODEL_REFUSED`] and [`rpc::TASK_EFFORT_REFUSED`] codes qualify, and only with one
-/// nonblank printable line of at most [`MAX_CONN_REFUSAL`] bytes. `None` keeps the generic message.
+/// A short, printable model, effort or review capability refusal for `turn_failed`.
 fn conn_refusal(error: &Refusal) -> Option<String> {
     let code = match error.code {
+        rpc::REVIEW_UNAVAILABLE => "review_unavailable",
         rpc::TASK_MODEL_REFUSED => "model_refused",
         rpc::TASK_EFFORT_REFUSED => "effort_refused",
         _ => return None,
@@ -2773,31 +2856,9 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             commit,
             blocking_findings,
         } => {
-            let work = tasks::find(workflow.work).await?;
-            let prompt = with_merge_round(
-                findings_prompt(&commit, &blocking_findings),
-                workflow.merge_round.as_ref(),
-            );
-            let prompt = with_fixup(task, prompt, workflow.feedback_source.as_deref()).await?;
-            let mut next = queue_with(
-                &group,
-                &work,
-                workflow.orchestration,
-                Role::Implementer,
-                None,
-                &prompt,
-                workflow.conflict_implementer,
-                workflow.pins(),
-            )
-            .await?;
-            next.conflict_implementer = workflow.conflict_implementer.take();
-            next.merge_round = workflow.merge_round.take();
-            next.feedback_base = workflow.feedback_base.take();
-            next.feedback_source = workflow.feedback_source.take();
-            next.interactive = workflow.interactive.take();
-            next.correction = workflow.correction.take();
-            // The same piece of work: count the round, and hold the next turn at the limit.
-            let mut review = std::mem::take(&mut workflow.review);
+            let prompt = findings_prompt(&commit, &blocking_findings);
+            queue_repair(&group, workflow, prompt).await?;
+            let review = &mut workflow.review;
             review.count = review.count.saturating_add(1).min(REVIEW_LIMIT);
             review.rejected = Some(commit.clone());
             review.held = review.count >= REVIEW_LIMIT;
@@ -2815,8 +2876,6 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 )
                 .await?;
             }
-            next.review = review;
-            *workflow = next;
         }
         Review::Blocked {
             commit,
@@ -2833,7 +2892,6 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 review_instruction(
                     task,
                     &commit,
-                    workflow.correction.as_ref(),
                     workflow.merge_round.as_ref(),
                     workflow.feedback_source.as_deref(),
                 )
@@ -2849,12 +2907,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             active.nudged = false;
             // A new work prompt: only receipts of dispatches from here on count.
             active.handoffs.clear();
-            active.turn = Turn::Pending {
-                request_id: Uuid::now_v7(),
-                prompt: Some(held),
-                event_id: None,
-                buffered: Vec::new(),
-            };
+            active.queue_prompt(held);
             store::state(active.id, AgentState::Idle).await?;
             workflow.review.held = true;
             let message = format!(
@@ -2874,7 +2927,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             if workflow.work != group.id {
                 store::progress(workflow.work, workflow.work, TaskStatus::Completed).await?;
                 // A published correction's own fix-up is approved here, even when more fix-ups wait after it.
-                crate::correction::approved(task, None, workflow.work, None, &commit, None).await?;
+                crate::correction::approved(task, workflow.work, None, &commit, None).await?;
             }
             // A fix-up round on the task itself (an interactive task's) is done at its approval.
             let finished = workflow
@@ -2890,7 +2943,6 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 // is one, is approved here as a fix-up subtask's is.
                 crate::correction::approved(
                     task,
-                    None,
                     workflow.work,
                     finished.as_deref(),
                     &commit,
@@ -2908,7 +2960,6 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 next.feedback_source = Some(pending.source);
                 next.merge_round = workflow.merge_round.take();
                 next.interactive = workflow.interactive.take();
-                next.correction = workflow.correction.take();
                 *workflow = next;
             } else if let Some(next) = next_subtask(task).await? {
                 let mut next = if feedback::is_fixup(next.id).await? {
@@ -2928,7 +2979,6 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 };
                 next.merge_round = workflow.merge_round.take();
                 next.interactive = workflow.interactive.take();
-                next.correction = workflow.correction.take();
                 *workflow = next;
             } else {
                 store::progress(task, task, TaskStatus::WaitingForReview).await?;
@@ -2936,7 +2986,6 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 let approval = Uuid::new_v4().simple().to_string();
                 crate::correction::approved(
                     task,
-                    workflow.correction.as_ref(),
                     workflow.work,
                     finished.as_deref(),
                     &commit,
@@ -2972,10 +3021,6 @@ impl Workflow {
             operation: *operation,
             merge_round: self.merge_round.clone(),
             feedback_base: self.feedback_base.clone(),
-            correction_base: self
-                .correction
-                .as_ref()
-                .map(|round| round.prior_candidate.clone()),
             rejected: self.review.rejected.clone(),
         })
     }
@@ -2983,7 +3028,7 @@ impl Workflow {
     /// The commits a turn of this workflow's piece of work compares in its context.
     fn pins(&self) -> Pins<'_> {
         Pins {
-            round: self.merge_round.is_some() || self.correction.is_some(),
+            round: self.merge_round.is_some() || self.feedback_base.is_some(),
             rejected: self.review.rejected.as_ref(),
             check: None,
         }
@@ -3190,8 +3235,6 @@ pub(crate) struct PendingCheck {
     pub operation: Option<Uuid>,
     pub merge_round: Option<MergeRound>,
     pub feedback_base: Option<Commit>,
-    /// The prior approved candidate a correction round must change.
-    pub correction_base: Option<Commit>,
     /// The commit the reviewer last requested changes on in this piece of work.
     pub rejected: Option<Commit>,
 }
@@ -3258,7 +3301,7 @@ pub(crate) async fn active_request(task: i64) -> HostResult<Option<(Role, i64, U
     Ok(Some((
         store::agent(active.id).await?.role(),
         active.id,
-        request_id,
+        active.review_dispatch.unwrap_or(request_id),
     )))
 }
 
@@ -3308,7 +3351,7 @@ fn check_waits_to_start(workflow: &Workflow) -> bool {
     else {
         return false;
     };
-    workflow.correction.is_some() || workflow.recovers_setup(handoff)
+    workflow.feedback_base.is_some() || workflow.recovers_setup(handoff)
 }
 
 /// What [`reconcile`] does for one active workflow.
@@ -4173,7 +4216,25 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
             continue;
         };
         let group = tasks::find(task).await?;
-        let recovery = recovery(task, &workflow, &group).await?;
+        let recovery = if let Step::Agent(active) = &workflow.step
+            && active.candidate.is_some()
+            && matches!(
+                active.turn,
+                Turn::Accepted {
+                    terminal: false,
+                    ..
+                }
+            )
+            && store::agent(active.id)
+                .await?
+                .unrestricted_review()
+                .is_some()
+            && Box::pin(tasks::transaction(prepare_start(task, None))).await?
+        {
+            Recovery::Dispatch
+        } else {
+            recovery(task, &workflow, &group).await?
+        };
         // A publication step that no longer runs holds nothing: it ended without clearing, or a restart cut it off.
         if let Some(id) = workflow.publish_operation
             && !host
@@ -4433,7 +4494,6 @@ async fn settle_check(
             // unchanged-commit loops cannot burn four full rounds.
             if workflow.check_failures < 3 && !repeated_same_commit {
                 let group = tasks::find(task).await?;
-                let work = tasks::find(workflow.work).await?;
                 let prompt = if unchanged {
                     refusal_prompt(task, workflow.work, &commit).await?
                 } else {
@@ -4444,30 +4504,12 @@ async fn settle_check(
                     context::evidence(&mut repair, report.as_ref(), Some(&output));
                     repair
                 };
-                let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());
-                let prompt = with_fixup(task, prompt, workflow.feedback_source.as_deref()).await?;
-                let mut next = queue_with(
-                    &group,
-                    &work,
-                    workflow.orchestration,
-                    Role::Implementer,
-                    None,
-                    &prompt,
-                    workflow.conflict_implementer,
-                    workflow.pins(),
-                )
-                .await?;
-                next.check_failures = workflow.check_failures + 1;
-                next.last_failed_check_commit = Some(commit);
-                next.same_failed_commit_streak = same_streak;
-                next.conflict_implementer = workflow.conflict_implementer;
-                next.merge_round = workflow.merge_round;
-                next.feedback_base = workflow.feedback_base;
-                next.feedback_source = workflow.feedback_source;
-                next.interactive = workflow.interactive;
-                next.correction = workflow.correction;
-                next.review = workflow.review;
-                store::save(task, &next).await?;
+                let failures = workflow.check_failures + 1;
+                queue_repair(&group, &mut workflow, prompt).await?;
+                workflow.check_failures = failures;
+                workflow.last_failed_check_commit = Some(commit);
+                workflow.same_failed_commit_streak = same_streak;
+                store::save(task, &workflow).await?;
             } else {
                 if let Step::Checking { operation, .. } = &mut workflow.step {
                     *operation = None;
@@ -4643,20 +4685,11 @@ async fn checking(task: i64, handoff: i64, commit: &Commit) -> HostResult<Workfl
 async fn review_instruction(
     task: i64,
     commit: &Commit,
-    correction: Option<&CorrectionRound>,
     merge_round: Option<&MergeRound>,
     fixup: Option<&str>,
 ) -> HostResult<String> {
     let instruction = format!("Independently review checked commit {}.", commit.as_str());
     let mut instruction = with_fixup(task, instruction, fixup).await?;
-    if let Some(round) = correction {
-        let _ = write!(
-            instruction,
-            "\n\nThis is correction round {} of an approved task. Review the whole combined candidate on this branch, not only the latest change, against the requested correction and the prior approved candidate.\n\n{}",
-            round.round,
-            crate::correction::context(task, round).await?,
-        );
-    }
     if let Some(round) = merge_round {
         let _ = write!(
             instruction,
@@ -4681,47 +4714,44 @@ async fn checked_delivery(
     let instruction = review_instruction(
         task,
         &commit,
-        workflow.correction.as_ref(),
         workflow.merge_round.as_ref(),
         workflow.feedback_source.as_deref(),
     )
     .await?;
-    let mut correction = workflow.correction;
-    if let Some(round) = &mut correction
-        && !round.reviewer_started
-    {
-        // A fresh, independent reviewer: a new conversation, never the one that approved the prior candidate.
+    let mut review = workflow.review;
+    let fixup = workflow.feedback_base.is_some();
+    let conflict = if let Some(round) = &workflow.merge_round {
+        !crate::conflict::reviewer_started(task, round).await?
+    } else {
+        false
+    };
+    if (fixup && !review.reviewer_started) || conflict {
         let reviewer = store::agent_for(
-            group.id,
+            task,
             work.id,
             Role::Reviewer,
             Role::Reviewer.scope(workflow.orchestration),
         )
         .await?;
-        let prior = store::agent(reviewer).await?;
-        crate::correction::record_prior_reviewer(task, round, &prior.view(group.id)).await?;
-        store::new_conversation(reviewer).await?;
-        round.reviewer_started = true;
-    }
-    if let Some(round) = &workflow.merge_round {
-        // A fresh, independent reviewer for the round: never the conversation that approved the conflicted head. The
-        // earlier reviewer's conversation stays with the round.
-        if !crate::conflict::reviewer_started(task, round).await? {
-            let reviewer = store::agent_for(
-                group.id,
+        let prior = store::agent(reviewer).await?.view(task);
+        if fixup {
+            crate::correction::record_prior_reviewer(
+                task,
                 work.id,
-                Role::Reviewer,
-                Role::Reviewer.scope(workflow.orchestration),
+                workflow.feedback_source.as_deref(),
+                &prior,
             )
             .await?;
-            let prior = store::agent(reviewer).await?;
-            crate::conflict::record_prior_reviewer(task, round, &prior.view(group.id)).await?;
-            store::new_conversation(reviewer).await?;
+            review.reviewer_started = true;
         }
+        if conflict && let Some(round) = &workflow.merge_round {
+            crate::conflict::record_prior_reviewer(task, round, &prior).await?;
+        }
+        store::new_conversation(reviewer).await?;
     }
     let pins = Pins {
-        round: correction.is_some() || workflow.merge_round.is_some(),
-        rejected: workflow.review.rejected.as_ref(),
+        round: fixup || workflow.merge_round.is_some(),
+        rejected: review.rejected.as_ref(),
         check: Some(check),
     };
     let mut next = queue_with(
@@ -4740,8 +4770,7 @@ async fn checked_delivery(
     next.feedback_base = workflow.feedback_base;
     next.feedback_source = workflow.feedback_source;
     next.interactive = workflow.interactive;
-    next.correction = correction;
-    next.review = workflow.review;
+    next.review = review;
     store::save(task, &next).await
 }
 
@@ -5290,6 +5319,7 @@ pub(crate) async fn interactive_turn(
                     nudged: false,
                     settled: Vec::new(),
                     handoffs: Vec::new(),
+                    review_dispatch: None,
                     turn: Turn::Pending {
                         request_id,
                         // Never store caller follow-up prompt text in the database; keep only its hash in last_request.
@@ -5500,7 +5530,6 @@ async fn plan_interactive_finish_recovery(
         && interactive.last_run_id.is_none()
         && workflow.merge_round.is_none()
         && workflow.feedback_base.is_none()
-        && workflow.correction.is_none()
         && workflow.publish_operation.is_none()
         && workflow.review_approval_id.is_none()
         && workflow.review.is_unset()

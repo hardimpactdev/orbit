@@ -228,14 +228,16 @@ async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application)
     .unwrap();
     let prompt = pending_prompt(&first_review);
     assert!(
-        prompt.contains(&format!("Task diff: git diff {BASE} {CANDIDATE}")),
+        prompt.contains(&format!("Task diff: {BASE}..{CANDIDATE}")),
         "{prompt}"
     );
     assert!(
-        prompt.contains(&format!("Subtask diff: git diff {FIRST} {CANDIDATE}")),
+        prompt.contains(&format!("Subtask diff: {FIRST}..{CANDIDATE}")),
         "{prompt}"
     );
     assert!(!prompt.contains("Repair diff"), "{prompt}");
+    assert!(!prompt.contains("git diff"), "{prompt}");
+    assert!(prompt.contains("orbit_review_read"), "{prompt}");
 
     review(
         group.id,
@@ -266,7 +268,7 @@ async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application)
     .unwrap();
     let prompt = pending_prompt(&rereview);
     assert!(
-        prompt.contains(&format!("Repair diff: git diff {REJECTED} {CANDIDATE}")),
+        prompt.contains(&format!("Repair diff: {REJECTED}..{CANDIDATE}")),
         "{prompt}"
     );
     assert!(
@@ -429,11 +431,11 @@ fn identical_endpoints_give_no_empty_diff() {
         ..Facts::default()
     });
     assert!(
-        rendered.contains(&format!("- Task diff: git diff {BASE} {FIRST}")),
+        rendered.contains(&format!("- Task diff: {BASE}..{FIRST}")),
         "{rendered}"
     );
     assert!(
-        !rendered.contains(&format!("git diff {FIRST} {FIRST}")),
+        !rendered.contains(&format!("{FIRST}..{FIRST}")),
         "{rendered}"
     );
 }
@@ -489,10 +491,14 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
         "    - orbit / cargo test: passed",
         "  - Output (redacted tail, last 2 lines):\n    | cargo test\n    | ok 12 passed\n",
         "instead of re-running passing checks to transcribe their results",
-        "Rerun a check only to close a genuine gap in this evidence",
+        "submit a blocked verdict",
+        "Verify uncovered deliverables against the candidate",
+        "No shell, writes or delegation",
+        "orbit_review_receipt",
     ] {
         assert!(prompt.contains(expected), "{expected}\n{prompt}");
     }
+    assert!(!prompt.contains("commit locally") && !prompt.contains("run them yourself"));
     assert!(!prompt.contains("Classification"), "{prompt}");
     assert!(!prompt.contains('\u{1b}'), "{prompt}");
 }
@@ -906,6 +912,8 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
     observed.commit = commit(REJECTED);
     let missing = render_review(&observed).await;
     assert!(!missing.contains("handoff 88"));
-    assert!(missing.contains("Run what the review needs yourself"));
+    assert!(missing.contains("Identify any missing evidence"));
+    assert!(missing.contains("submit a blocked verdict"));
+    assert!(!missing.contains("Run what the review needs yourself"));
     assert_ne!(policy(&review), policy(&missing));
 }

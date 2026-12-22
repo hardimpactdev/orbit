@@ -221,6 +221,9 @@ pub(crate) async fn handle(
 fn list_tools(service: &McpService, caller: &Caller, headers: &HeaderMap, forge: bool) -> String {
     let links = service.links_enabled();
     if let Caller::Thread(thread) = caller {
+        if conn_provider::task_review(&thread.thread_id) {
+            return tools::review::catalog().to_string();
+        }
         let direct = header(headers, "t3-direct-tools").map(str::trim) == Some("1");
         let deferred = header(headers, "t3-tool-exposure") == Some("deferred");
         if direct || deferred {
@@ -262,30 +265,45 @@ async fn call(
     let Some(name) = params["name"].as_str() else {
         return invalid("Invalid method parameters");
     };
+    let reviewer = matches!(caller,Caller::Thread(t) if conn_provider::task_review(&t.thread_id));
+    let relay = matches!(caller,Caller::Client(c) if c.task_relay);
+    let private = match name {
+        name if conn_provider::REVIEW_TOOLS.contains(&name) => reviewer,
+        "orbit_review_ready" | "orbit_review_send" | "orbit_review_launch" => relay,
+        _ if reviewer => {
+            return invalid("Task review permits only candidate inspection and verdict submission");
+        }
+        _ => false,
+    };
     let renamed = legacy_tool_name(name);
     let name = renamed.as_deref().unwrap_or(name);
-    let Some((tool, order)) = catalog::tool(name) else {
-        return invalid(&format!("Tool '{name}' not found"));
-    };
-    if !catalog::offered_to(name, caller, service.links_enabled(), forge) {
-        if matches!(caller, Caller::Thread(thread) if thread.subagent)
-            && catalog::desktop_tool(name)
-        {
-            return invalid(
-                "Only main threads can use the Conn Desktop. Ask your parent agent to do this.",
-            );
+    let capture = if private {
+        None
+    } else {
+        let Some((tool, order)) = catalog::tool(name) else {
+            return invalid(&format!("Tool '{name}' not found"));
+        };
+        if !catalog::offered_to(name, caller, service.links_enabled(), forge) {
+            if matches!(caller, Caller::Thread(thread) if thread.subagent)
+                && catalog::desktop_tool(name)
+            {
+                return invalid(
+                    "Only main threads can use the Conn Desktop. Ask your parent agent to do this.",
+                );
+            }
+            return invalid(&format!("Tool '{name}' not found"));
         }
-        return invalid(&format!("Tool '{name}' not found"));
-    }
-    let capture = ResultCapture::start(service, caller, name, &arguments);
-    if let Err(problem) =
-        catalog::check_arguments(name, &tool["inputSchema"], &order, &mut arguments)
-    {
-        return invalid(&format!("Invalid parameters for tool '{name}': {problem}"));
-    }
-    if let Err(problem) = crate::input::check(name, &mut arguments) {
-        return invalid(&format!("Invalid parameters for tool '{name}': {problem}"));
-    }
+        let capture = ResultCapture::start(service, caller, name, &arguments);
+        if let Err(problem) =
+            catalog::check_arguments(name, &tool["inputSchema"], &order, &mut arguments)
+        {
+            return invalid(&format!("Invalid parameters for tool '{name}': {problem}"));
+        }
+        if let Err(problem) = crate::input::check(name, &mut arguments) {
+            return invalid(&format!("Invalid parameters for tool '{name}': {problem}"));
+        }
+        capture
+    };
     let origin = header(headers, "host")
         .filter(|host| !host.contains(['/', '\\', ' ']))
         .map(|host| {

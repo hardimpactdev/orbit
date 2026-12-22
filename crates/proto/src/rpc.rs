@@ -481,6 +481,17 @@ impl Call for AnnotationDeliver {
     type Reply = AnnotationDeliverReply;
 }
 
+/// Positive acknowledgement before a review prompt crosses the Agent boundary.
+#[derive(Serialize, Deserialize)]
+pub struct TaskReviewReady {}
+impl Call for TaskReviewReady {
+    const KIND: &'static str = kind::TASK_REVIEW_READY;
+    type Reply = bool;
+}
+
+pub const REVIEW_UNAVAILABLE: &str = "tasks.review_unavailable";
+pub const REVIEW_THREAD: &str = "mcp:review:";
+
 /// A prompt accepted by Conn on a task Instance. The caller owns the role-to-thread binding.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TaskTurn {
@@ -502,6 +513,15 @@ pub const TASK_EFFORT_REFUSED: &str = "tasks.effort_refused";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TaskTurnTarget {
+    /// An older Agent must fail decoding before it can call a writable endpoint.
+    Review {
+        target: Box<Self>,
+        commit: crate::instance_check::Commit,
+        base: Option<crate::instance_check::Commit>,
+        round: Option<crate::instance_check::Commit>,
+        repair: Option<crate::instance_check::Commit>,
+        supersedes: Option<String>,
+    },
     Existing {
         thread_id: String,
     },
@@ -714,6 +734,7 @@ pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 pub mod kind {
     pub const MODEL_CATALOG_DELIVER: &str = "model_catalog.deliver";
     pub const ANNOTATION_DELIVER: &str = "annotation.deliver";
+    pub const TASK_REVIEW_READY: &str = "task.review.ready";
     pub const TASK_TURN: &str = "task:turn";
     pub const TASK_METRICS: &str = "task.metrics";
     pub const TASK_RECEIPT: &str = "task.receipt";
@@ -736,6 +757,7 @@ pub mod kind {
     pub const ALL: &[&str] = &[
         MODEL_CATALOG_DELIVER,
         ANNOTATION_DELIVER,
+        TASK_REVIEW_READY,
         TASK_TURN,
         TASK_METRICS,
         TASK_RECEIPT,
@@ -935,6 +957,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
             let call = decode!(AnnotationDeliver);
             encode(&Answer::from(handler.annotation_deliver(call).await))
         }
+        kind::TASK_REVIEW_READY => encode(&Answer::Ok(true)),
         kind::TASK_TURN => {
             let call = decode!(TaskTurn);
             encode(&Answer::from(handler.task_turn(call).await))

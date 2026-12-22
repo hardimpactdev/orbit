@@ -677,19 +677,29 @@ impl Host for Fake {
             self.awake("conn.instance_unavailable")?;
             self.prompts.lock().unwrap().push(call.prompt.clone());
             self.request_ids.lock().unwrap().push(call.request_id);
-            self.targets.lock().unwrap().push(call.target.clone());
+            let review = matches!(call.target, rpc::TaskTurnTarget::Review { .. });
+            let target = match call.target {
+                rpc::TaskTurnTarget::Review { target, .. } => *target,
+                target => target,
+            };
+            self.targets.lock().unwrap().push(target.clone());
             let turn = self.called("task_turn");
             if let Some(refusal) = self.turn_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }
             // A turn on an existing thread is answered on that thread, as the relay does.
-            let thread_id = match &call.target {
+            let thread_id = match &target {
+                rpc::TaskTurnTarget::Review { .. } => unreachable!(),
                 orbit_proto::rpc::TaskTurnTarget::Existing { thread_id }
                 | orbit_proto::rpc::TaskTurnTarget::Configure { thread_id, .. } => {
                     thread_id.clone()
                 }
                 orbit_proto::rpc::TaskTurnTarget::New { .. } => {
-                    format!("thread-{}", call.request_id)
+                    if review {
+                        format!("{}{}", rpc::REVIEW_THREAD, call.request_id)
+                    } else {
+                        format!("thread-{}", call.request_id)
+                    }
                 }
             };
             Ok(AcceptedTaskTurn {
@@ -2606,7 +2616,9 @@ async fn refused_idle_thread_reconciles_last_configured_selection_including_swit
             .map(|target| match target {
                 TaskTurnTarget::New { model, .. } => ("new", model.clone()),
                 TaskTurnTarget::Configure { model, .. } => ("configure", model.clone()),
-                TaskTurnTarget::Existing { .. } => panic!("expected a selection in {target:?}"),
+                TaskTurnTarget::Review { .. } | TaskTurnTarget::Existing { .. } => {
+                    panic!("expected a selection in {target:?}")
+                }
             })
             .collect()
     };
@@ -5548,7 +5560,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
             .unwrap();
         let candidate = (role == Role::Reviewer).then(|| commit(HEAD));
         let instruction = match &candidate {
-            Some(commit) => review_instruction(group.id, commit, None, None, None)
+            Some(commit) => review_instruction(group.id, commit, None, None)
                 .await
                 .unwrap(),
             None => "Implement.".into(),
@@ -5622,21 +5634,82 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
         assert_eq!(prompts.len(), 2);
         assert_eq!(prompts[0], prompts[1]);
         let sent = &prompts[0];
-        handoff_in(sent);
         assert_eq!(sent.matches("Project policy v1").count(), 1);
         assert!(sent.contains("dev/cargo.sh") && !sent.contains(marker));
         if role == Role::Reviewer {
+            let ids = fake.request_ids.lock().unwrap();
+            assert_eq!(ids[ids.len() - 2], ids[ids.len() - 1]);
+            assert_eq!(sent.matches("Receipt handoff ID: ").count(), 1);
+            assert!(sent.contains(&format!("Receipt handoff ID: {}", ids.last().unwrap())));
+            assert!(
+                sent.contains("orbit_review_receipt") && !sent.contains("~/.orbit/orbit-receipt")
+            );
             assert!(sent.contains("Write a review receipt"));
             assert!(sent.contains(&format!("delivery handoff 7 of {HEAD}")));
             assert!(sent.contains("| 42 checks passed") && sent.contains("[REDACTED]"));
             assert!(state.contains("42 checks passed") && state.contains("[REDACTED]"));
             assert!(!fresh.contains("delivery handoff 7"));
         } else {
+            handoff_in(sent);
             assert!(sent.contains("Write a delivery receipt"));
             assert!(sent.contains("Do not run the full Project task_check"));
             assert!(fresh.contains("task_check is null"));
         }
     }
+}
+
+#[laravel::test(app = app)]
+async fn task_review_boundary_recovered_handoff_keeps_the_frozen_guard(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(commit(HEAD)),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("pending review");
+    };
+    let original = active.review_dispatch.take().unwrap();
+    let selection = Some((Role::Reviewer, active.id, original));
+    store::save(group.id, &workflow).await.unwrap();
+    *fake.turn_refusal.lock().unwrap() =
+        Some(Refusal::new(502, "conn.prompt_failed", "unavailable"));
+    start_claimed(&host, group.id, None).await.unwrap();
+    let required = crate::roles::required_models(&*host, group.id, 1)
+        .await
+        .unwrap();
+    crate::roles::set_project(
+        1,
+        &json!({"reviewer":{"provider_instance_id":"codex","model":"gpt-6.3-astra"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(active_request(group.id).await.unwrap(), selection);
+    assert_eq!(
+        crate::roles::required_models(&*host, group.id, 1)
+            .await
+            .unwrap(),
+        required
+    );
+    *fake.turn_refusal.lock().unwrap() = None;
+    start_claimed(&host, group.id, None).await.unwrap();
+    assert_eq!(active_request(group.id).await.unwrap(), selection);
+    assert_eq!(
+        crate::roles::required_models(&*host, group.id, 1)
+            .await
+            .unwrap(),
+        required
+    );
+    let ids = fake.request_ids.lock().unwrap();
+    assert_ne!(ids[0], original);
+    assert_eq!(&*ids, &[ids[0], ids[0]]);
 }
 
 #[laravel::test(app = app)]

@@ -76,6 +76,14 @@ pub(super) struct Facts {
     pub completed: Vec<Completed>,
 }
 
+pub(super) fn previous(task: i64, work: i64, approvals: &[(i64, Commit)]) -> Option<Commit> {
+    approvals
+        .iter()
+        .rev()
+        .find(|(other, _)| task != work && *other != work)
+        .map(|(_, sha)| sha.clone())
+}
+
 pub(super) async fn gather(
     group: &Row,
     work: &Row,
@@ -100,15 +108,7 @@ pub(super) async fn gather(
     };
     let checkout = store::checkout(group.id).await?;
     let approvals = store::approvals(group.id).await?;
-    let previous = if work.id == group.id {
-        None
-    } else {
-        approvals
-            .iter()
-            .rev()
-            .find(|(other, _)| *other != work.id)
-            .map(|(_, commit)| commit.clone())
-    };
+    let previous = previous(group.id, work.id, &approvals);
     let completed = if work.id == group.id {
         tasks_store::subtasks(group.id)
             .await?
@@ -127,7 +127,7 @@ pub(super) async fn gather(
         Vec::new()
     };
     let rejected = match (candidate, pins.rejected) {
-        (Some(candidate), Some(rejected)) if !pins.round && rejected != candidate => {
+        (Some(candidate), Some(rejected)) if rejected != candidate => {
             let findings = store::review(group.id, work.id, rejected)
                 .await?
                 .findings()
@@ -193,13 +193,13 @@ pub(super) fn render(facts: &Facts) -> String {
     if let Some(directory) = facts.root.as_deref().and_then(application) {
         let _ = writeln!(out, "- App directory: {INSTANCE_WORKSPACE}/{directory}");
     }
-    if !facts.round {
+    if !facts.round || facts.rejected.is_some() {
         pins(&mut out, facts);
     }
     if let Some(candidate) = &facts.candidate {
         observations(&mut out, candidate, facts.check.as_ref());
     }
-    if facts.runner.is_none() {
+    if facts.runner.is_none() && facts.candidate.is_none() {
         out.push_str("- Network: HTTP and HTTPS leave only through the egress proxy in HTTP_PROXY and HTTPS_PROXY. There is no DNS, and sudo drops the proxy environment except for apt.\n");
     }
     out.push('\n');
@@ -221,10 +221,10 @@ fn policy(facts: &Facts) -> String {
 - Keep secrets out of the checkout, commands, prompts, transcripts, logs, errors and receipts. Use synthetic values in tests. The task Instance has no GitHub credentials and no Gateway API token. Do not access Recall or Project Documents.\n",
     );
     if facts.candidate.is_some() {
-        rules.push_str("- Review the pinned commit independently without editing or committing. ");
+        rules.push_str("- Review the pinned commit independently without editing or committing. Inspect all pages of the diff and committed files with orbit_review_read. No shell, writes or delegation. ");
         match facts.check.as_ref() {
             Some(check) if check.status == "passed" && check.kind == Kind::Command => {
-                rules.push_str("Use the verified observations instead of re-running passing checks to transcribe their results. Rerun a check only to close a genuine gap in this evidence. Verify any uncovered deliverables. ");
+                rules.push_str("Use the verified observations instead of re-running passing checks to transcribe their results. Verify uncovered deliverables against the candidate and available evidence. ");
             }
             Some(check) if check.kind == Kind::Verification => rules
                 .push_str("Check the deliverables yourself because the Gateway ran no command. "),
@@ -234,10 +234,10 @@ fn policy(facts: &Facts) -> String {
                         "The Project has a task_check. Do not assume it passed on this commit. ",
                     );
                 }
-                rules.push_str("Run what the review needs yourself. ");
+                rules.push_str("Identify any missing evidence. ");
             }
         }
-        rules.push_str("Write a review receipt naming the exact reviewed commit. Approve only verified work, request changes for blocking defects, or report blocked with the missing capability, reason and required evidence.\n");
+        rules.push_str("Write a review receipt using orbit_review_receipt for the exact reviewed commit and handoff. Approve only verified work, request changes for blocking defects, or submit a blocked verdict with the missing capability, reason and required evidence.\n");
     } else {
         rules.push_str("- Orbit verifies that HEAD is the delivered commit on a clean tree. ");
         if facts.task_check {
@@ -246,6 +246,9 @@ fn policy(facts: &Facts) -> String {
             rules.push_str("The Project's task_check is null. Orbit does not run typed `command` deliverables. Run them yourself along with the relevant Project checks.\n");
         }
         rules.push_str("- Commit locally. Write a delivery receipt with check_results and verification_summary. Omit candidate_commit so the helper reads the exact HEAD.\n");
+    }
+    if facts.orbit && facts.candidate.is_some() {
+        rules.push_str("- Use the following Project rules to assess the implementer’s evidence. You cannot run commands.\n");
     }
     versioned(rules, if facts.orbit { ORBIT } else { "" })
 }
@@ -371,66 +374,47 @@ fn application(root: &str) -> Option<&str> {
 
 /// The commits the turn works from or compares, when they are known.
 fn pins(out: &mut String, facts: &Facts) {
-    match &facts.candidate {
-        None => {
-            if let Some(base) = &facts.base {
-                let _ = writeln!(out, "- Base commit (task start): {}", base.as_str());
-            }
-            if let Some(previous) = &facts.previous {
-                let _ = writeln!(
-                    out,
-                    "- Previous approved subtask commit: {}",
-                    previous.as_str()
-                );
-            }
+    let Some(candidate) = &facts.candidate else {
+        if let Some(base) = &facts.base {
+            let _ = writeln!(out, "- Base commit (task start): {}", base.as_str());
         }
-        Some(candidate) => {
-            if let Some(base) = &facts.base {
-                diff(out, "Task diff", "the task's base commit", base, candidate);
-            }
-            if let Some(previous) = &facts.previous {
-                diff(
-                    out,
-                    "Subtask diff",
-                    "the previous approved subtask commit",
-                    previous,
-                    candidate,
-                );
-            }
-            if let Some((rejected, findings)) = &facts.rejected {
-                diff(
-                    out,
-                    "Repair diff",
-                    "the rejected commit",
-                    rejected,
-                    candidate,
-                );
-                if !findings.is_empty() {
-                    let _ = writeln!(out, "- Blocking findings on {}:", rejected.as_str());
-                    for finding in findings {
-                        let _ = writeln!(
-                            out,
-                            "  - [{}] {}",
-                            finding.category.as_str(),
-                            finding.description
-                        );
-                    }
-                }
-            }
+        if let Some(previous) = &facts.previous {
+            let _ = writeln!(
+                out,
+                "- Previous approved subtask commit: {}",
+                previous.as_str()
+            );
+        }
+        return;
+    };
+    let rejected = facts.rejected.as_ref().map(|(sha, _)| sha);
+    for (label, from, source) in [
+        ("Task", facts.base.as_ref(), "the task's base commit"),
+        (
+            "Subtask",
+            facts.previous.as_ref(),
+            "the previous approved subtask commit",
+        ),
+        ("Repair", rejected, "the rejected commit"),
+    ] {
+        let Some(from) = from else { continue };
+        let sha = from.as_str();
+        if from == candidate {
+            let _ = writeln!(
+                out,
+                "- {label} diff: none, the candidate is {source} {sha} (no new commits)."
+            );
+        } else {
+            let _ = writeln!(out, "- {label} diff: {sha}..{}", candidate.as_str());
         }
     }
-}
-
-/// A `git diff` line from `from` to `to`, or a note that `to` is `from` itself: that diff would be empty.
-fn diff(out: &mut String, label: &str, what: &str, from: &Commit, to: &Commit) {
-    if from == to {
-        let _ = writeln!(
-            out,
-            "- {label}: none, the candidate is {what} {} (no new commits).",
-            to.as_str()
-        );
-    } else {
-        let _ = writeln!(out, "- {label}: git diff {} {}", from.as_str(), to.as_str());
+    if let Some((sha, findings)) = &facts.rejected
+        && !findings.is_empty()
+    {
+        let _ = writeln!(out, "- Blocking findings on {}:", sha.as_str());
+        for line in super::findings_list(findings).lines() {
+            let _ = writeln!(out, "  {line}");
+        }
     }
 }
 

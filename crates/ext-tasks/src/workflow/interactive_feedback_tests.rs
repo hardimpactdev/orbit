@@ -256,10 +256,33 @@ async fn interactive_request_changes_is_refused_while_the_task_is_edited(_app: A
 }
 
 #[laravel::test(app = app)]
-async fn interactive_request_changes_on_the_open_pull_request_runs_on_the_task_and_republishes_it(
-    _app: Application,
-) {
+async fn task_review_boundary_interactive_correction_republishes_it(_app: Application) {
     let group = interactive_published().await;
+    let reviewer = store::agent_for(
+        group.id,
+        group.id,
+        Role::Reviewer,
+        Role::Reviewer.scope(TaskOrchestration::default()),
+    )
+    .await
+    .unwrap();
+    let bind = |id: &str| AcceptedTaskTurn {
+        environment_id: "env".into(),
+        thread_id: format!("mcp:review:{id}"),
+        run_id: id.into(),
+    };
+    store::accept(reviewer, &bind("old")).await.unwrap();
+    let check = |head: &str| task_checks::Observation {
+        handoff: 1,
+        commit: commit(head),
+        kind: task_checks::Kind::Command,
+        status: "passed".into(),
+        exit_code: Some(0),
+        summary: "ok".into(),
+        failure: None,
+        report: None,
+        output: None,
+    };
     let fake = fake("awake").await;
     correction::request(
         fake.host(),
@@ -290,6 +313,17 @@ async fn interactive_request_changes_on_the_open_pull_request_runs_on_the_task_a
     assert_eq!(refused.code, "tasks.not_correctable");
 
     // A rejection keeps the round on the task itself, the requested change still in view.
+    checked_delivery(group.id, workflow, commit(NEW), &check(NEW))
+        .await
+        .unwrap();
+    assert!(
+        store::agent(reviewer)
+            .await
+            .unwrap()
+            .conversation_id
+            .is_none()
+    );
+    store::accept(reviewer, &bind("new")).await.unwrap();
     reviewed(group.id, "changes_requested", NEW).await;
     no_subtasks(group.id).await;
     top_level_round(group.id, "correction:1", HEAD).await;
@@ -306,6 +340,22 @@ async fn interactive_request_changes_on_the_open_pull_request_runs_on_the_task_a
     assert!(prompt.contains("Make the button blue."), "{prompt}");
 
     // The approval completes the fix-up and records the correction's candidate and approval.
+    checked_delivery(
+        group.id,
+        store::workflow(group.id).await.unwrap().unwrap(),
+        commit(NEWER),
+        &check(NEWER),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store::agent(reviewer)
+            .await
+            .unwrap()
+            .conversation_id
+            .as_deref(),
+        Some("mcp:review:new")
+    );
     reviewed(group.id, "approved", NEWER).await;
     let workflow = store::workflow(group.id).await.unwrap().unwrap();
     assert!(matches!(&workflow.step, Step::Approved(head) if *head == commit(NEWER)));

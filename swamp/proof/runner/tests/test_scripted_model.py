@@ -33,6 +33,7 @@ RULES = [
     {'id': 'edit-a', 'when': 'PROOF-EDIT-A', 'run': 'edit a {{HANDOFF_ID}}'},
 ]
 TOOLS = [{'name': 'Read'}, {'name': 'Bash'}]
+REVIEW_TOOLS = [{'name': 'mcp__conn__orbit_review_read'}, {'name': 'mcp__conn__orbit_review_receipt'}]
 
 
 FIRST = '11111111-1111-4111-8111-111111111111'
@@ -46,7 +47,9 @@ def relayed(text, handoff=FIRST):
         role = 'review' if 'Independently review' in text else 'delivery'
         rules = f'- Write a {role} receipt.\n'
         text += f'\n\nProject policy v1 (sha256:{hashlib.sha256(rules.encode()).hexdigest()})\n{rules}'
-    return f'{text}\n\nReceipt handoff ID: {handoff}\n~/.orbit/orbit-receipt {handoff}'
+    action = 'Use orbit_review_read and orbit_review_receipt.' if 'Independently review' in text else (
+        f'~/.orbit/orbit-receipt {handoff}')
+    return f'{text}\n\nReceipt handoff ID: {handoff}\n{action}'
 
 
 def user(*texts):
@@ -465,7 +468,10 @@ class AgentShellTest(unittest.TestCase):
         self.git('-c', 'user.name=Proof', '-c', 'user.email=proof@orbit.test', 'commit', '-q', '--allow-empty',
                  '-m', 'Synthetic base')
         _, sets = case_rules('finish')
-        self.rules = [{**rule, 'run': rule['run'].replace('/srv/workspace', str(self.repo))} for rule in sets[0]]
+        self.rules = sets[0]
+        for rule in self.rules:
+            if 'run' in rule:
+                rule['run'] = rule['run'].replace('/srv/workspace', str(self.repo))
         self.cwd_file = self.root / 'cwd'
 
     def git(self, *args):
@@ -520,14 +526,43 @@ class AgentShellTest(unittest.TestCase):
         self.assertEqual(call['rule'], 'edit-b')
         self.assert_refused(call, self.head())
 
+    def review(self, candidate):
+        prompt = relayed(f'Independently review checked commit {candidate}. Task: PROOF-EDIT-A', REVIEW_ID)
+        body = {'tools': REVIEW_TOOLS, 'messages': [user(prompt), context()]}
+        for tools in (TOOLS, REVIEW_TOOLS[:1], REVIEW_TOOLS[1:]):
+            self.assertEqual(model.decide({**body, 'tools': tools}, self.rules)[0], 'text')
+        for bad in (prompt.replace(REVIEW_ID, 'wrong'), prompt + f'\nReceipt handoff ID: {FIRST}'):
+            self.assertEqual(model.decide({**body, 'messages': [user(bad)]}, self.rules)[0], 'text')
+        kind, tool, call = model.decide(body, self.rules)
+        self.assertEqual((kind, tool, call['rule']), ('tool', 'mcp__conn__orbit_review_read', 'review'))
+        read = model.message(body, kind, tool, call)
+        request = read['content'][0]
+        self.assertEqual(request['input'], {'view': 'file', 'path': 'public/orbit-proof.html'})
+        page = self.git('show', f"{candidate}:{request['input']['path']}")
+        result = tool_result(request['id'])
+        block = result['content'][0]
+        block['content'] = [{'type': 'text', 'text': json.dumps({'text': page, 'next_offset': None})}]
+        body['messages'].extend([read, result])
+        for change in ({'is_error': True}, {'tool_use_id': 'toolu_proof_unrelated'}, {'content': 'invalid'}):
+            other = {**body, 'messages': [*body['messages'][:-1], {'role': 'user', 'content': [{**block, **change}]}]}
+            self.assertEqual(model.decide(other, self.rules)[0], 'text')
+        reply = model.message(body, *model.decide(body, self.rules))
+        if reply['stop_reason'] == 'end_turn':
+            return None
+        verdict = reply['content'][0]
+        self.assertEqual(verdict['name'], 'mcp__conn__orbit_review_receipt')
+        body['messages'].extend([reply, tool_result(verdict['id'])])
+        self.assertEqual(model.decide(body, self.rules)[0], 'text')
+        return verdict['input']
+
     def test_review_of_a_commit_without_marker_b_approves_nothing(self):
         self.release()
         self.assertEqual(self.wrapped(self.call('PROOF-EDIT-A')['command']), 0)
         candidate_a = self.head()
         self.home.joinpath('receipts').rename(self.root / 'turn-receipts')
-        review = self.call(f'Independently review checked commit {candidate_a}. Task: PROOF-EDIT-A', handoff=REVIEW_ID)
-        self.assertEqual(review['rule'], 'review')
-        self.assert_refused(review, candidate_a)
+        self.assertIsNone(self.review(candidate_a))
+        self.assertEqual(self.head(), candidate_a)
+        self.assertEqual(self.receipts(), {})
 
     def test_valid_a_then_b_and_an_independent_approval_of_the_exact_candidate(self):
         self.release()
@@ -547,9 +582,10 @@ class AgentShellTest(unittest.TestCase):
         page = self.git('show', f'{candidate_b}:public/orbit-proof.html')
         self.assertIn('orbit-proof-marker-A', page)
         self.assertIn('orbit-proof-marker-B', page)
-        review = self.call(f'Independently review checked commit {candidate_b}. Task: PROOF-EDIT-A', handoff=REVIEW_ID)
-        self.assertEqual(review['rule'], 'review')
-        self.assertEqual(self.wrapped(review['command']), 0)
+        verdict = self.review(candidate_b)
+        self.assertEqual(verdict.pop('handoff_id'), REVIEW_ID)
+        subprocess.run([self.home / '.orbit/orbit-receipt', REVIEW_ID], input=json.dumps(verdict),
+                       env=self.env, cwd=self.repo, text=True, check=True)
         self.assertEqual(self.head(), candidate_b)
         receipts = self.receipts()
         self.assertEqual(set(receipts), {FIRST, SECOND, REVIEW_ID})
@@ -566,6 +602,7 @@ class RuleProblemsTest(unittest.TestCase):
 
     def test_refuses_malformed_rules(self):
         self.assertTrue(step.rule_problems([]))
+        self.assertTrue(step.rule_problems([{'id': 'a', 'when': 'x', 'review': []}]))
         self.assertTrue(step.rule_problems([{'id': 'a', 'when': '(', 'run': 'true'}]))
         self.assertTrue(step.rule_problems([{'id': 'a', 'when': 'x', 'run': ' '}]))
         self.assertTrue(step.rule_problems([{'id': 'a', 'when': 'x', 'run': 'true'},
@@ -584,7 +621,7 @@ class RuleProblemsTest(unittest.TestCase):
         for prompt in [relayed('PROOF-EDIT-A'), relayed(f'Independently review checked commit {COMMIT}. PROOF-EDIT-A')]:
             for invalid in [prompt.replace('policy v1', 'policy v2'), prompt + 'Project policy v1',
                             prompt + 'PROOF-PRIVATE']:
-                self.assertEqual(model.decide({'tools': TOOLS, 'messages': [user(invalid)]}, rules)[0], 'text')
+                self.assertEqual(model.decide({'tools': TOOLS + REVIEW_TOOLS, 'messages': [user(invalid)]}, rules)[0], 'text')
 
     def test_model_set_fixture_rules_are_valid_and_edit_the_marker_the_prompt_names(self):
         import yaml

@@ -365,6 +365,7 @@ async fn a_fenced_parents_worktree_child_runs_no_setup_script() {
         sender_thread: None,
         scopes: None,
         orbit_held: false,
+        task_relay: false,
     });
     let mut c = Client::open(&f.service, link).await;
     let parent = c

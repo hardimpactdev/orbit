@@ -169,6 +169,25 @@ fn workspace_write_allows(policy: &Value, locations: &[String]) -> bool {
     })
 }
 
+/// A review can approve only Conn review tools and file inspection. A title alone proves nothing.
+pub(crate) fn review_permission(call: &Value, kind: Option<&str>) -> Disposition {
+    let raw = &call["rawInput"];
+    let mcp = call["meta"]["is_mcp_tool_call"] == true;
+    if (!mcp && kind.is_some_and(is_read_kind))
+        || (mcp
+            && (kind == Some("other")
+                || (kind == Some("read") && raw["tool"] == "orbit_review_read"))
+            && raw["server"] == "conn"
+            && raw["tool"]
+                .as_str()
+                .is_some_and(|t| conn_provider::REVIEW_TOOLS.contains(&t)))
+    {
+        Disposition::Allow
+    } else {
+        Disposition::Deny
+    }
+}
+
 /// `acpOperationDisposition` for a tool kind and its locations under a runtime policy
 /// (`ProviderAdapterV2RuntimePolicy` as JSON).
 pub(crate) fn disposition(policy: &Value, kind: Option<&str>, locations: &[String]) -> Disposition {
@@ -209,6 +228,58 @@ pub(crate) fn disposition(policy: &Value, kind: Option<&str>, locations: &[Strin
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn task_review_boundary_grok_launch_and_permissions() {
+        let mut policy: conn_provider::RuntimePolicy = serde_json::from_value(
+            json!({"runtimeMode":"full-access","interactionMode":"default"}),
+        )
+        .unwrap();
+        policy.bind_task_review("mcp:review:one");
+        let p = json!(policy);
+        let mode = crate::flavor::grok_launch_runtime_mode(&p);
+        assert_eq!(
+            crate::flavor::grok_spawn_args(Some(&mode)),
+            ["--permission-mode", "default", "agent", "stdio"]
+        );
+        assert_eq!(disposition(&p, Some("read"), &[]), Disposition::Allow);
+        let mut receipt = json!({"meta":{"is_mcp_tool_call":true},"rawInput":{"server":"conn","tool":"orbit_review_receipt"}});
+        assert_eq!(
+            review_permission(&Value::Null, Some("read")),
+            Disposition::Allow
+        );
+        assert_eq!(
+            review_permission(
+                &json!({"meta":{"is_mcp_tool_call":true},"rawInput":{"server":"conn","tool":"delegate_task"}}),
+                Some("read")
+            ),
+            Disposition::Deny
+        );
+        assert_eq!(
+            review_permission(&receipt, Some("other")),
+            Disposition::Allow
+        );
+        assert_eq!(
+            review_permission(&receipt, Some("execute")),
+            Disposition::Deny
+        );
+        receipt["rawInput"]["tool"] = json!("orbit_review_read");
+        assert_eq!(
+            review_permission(&receipt, Some("read")),
+            Disposition::Allow
+        );
+        assert_eq!(
+            review_permission(&receipt, Some("other")),
+            Disposition::Allow
+        );
+        for kind in ["edit", "delete", "move", "execute", "other", "delegate"] {
+            assert_eq!(
+                review_permission(&json!({"title":"orbit_review_receipt"}), Some(kind)),
+                Disposition::Deny
+            );
+            assert_eq!(disposition(&p, Some(kind), &[]), Disposition::Deny);
+        }
+    }
 
     #[test]
     fn follows_the_ts_rules() {

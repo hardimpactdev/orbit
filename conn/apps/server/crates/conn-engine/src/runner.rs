@@ -924,6 +924,7 @@ impl Inner {
             if let Some(policy) = &inner.policy_override {
                 policy.apply(&mut runtime_policy);
             }
+            runtime_policy.bind_task_review(&thread_id);
             // Enforce hard cap = 1 standby warm session: evict any previous idle warm thread.
             let previous_warm = {
                 let mut warm = lock(&inner.warm_thread);
@@ -1000,6 +1001,14 @@ impl Inner {
         let provider = self.providers.resolve(instance).ok_or_else(|| {
             format!("No provider instance `{instance}` is configured on this server.")
         })?;
+        if conn_provider::task_review(thread_id)
+            && (!conn_provider::review_driver(provider.driver())
+                || !crate::directory::is_bound(&thread))
+        {
+            return Err(
+                "Select a provider supporting read-only task review in the task checkout.".into(),
+            );
+        }
         let instance_id = provider.instance_id().as_str().to_owned();
         let mut reused = false;
         let tools = self.host.as_ref().and_then(|host| {
@@ -1439,6 +1448,7 @@ impl Inner {
             policy.apply(&mut runtime_policy);
         }
 
+        runtime_policy.bind_task_review(thread_id);
         let instance = context.run["providerInstanceId"]
             .as_str()
             .unwrap_or_default()
