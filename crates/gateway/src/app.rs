@@ -285,6 +285,9 @@ pub fn serve(
                 "websocket snapshots",
                 crate::websocket_apps::serve((*state).clone(), requests),
             );
+            orbit_gateway_core::node_requests::register_instance_inventory(&state, &mut ready)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("Instance inventory: {error:#}")))?;
             let requests = crate::conn_relay::start(&state)
                 .await
                 .map_err(|error| laravel::Error::msg(format!("Conn relay inventory: {error:#}")))?;

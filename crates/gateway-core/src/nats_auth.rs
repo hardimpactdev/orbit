@@ -196,6 +196,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
         subject::power(prefix, node),
         orbit_proto::conn::observation_subject(prefix, node),
         orbit_proto::conn::inventory_subject(prefix, node),
+        orbit_proto::instance_inventory::subject(prefix, node),
         orbit_proto::managed::subject(prefix, node),
         subject::log_stream(prefix, node, ">"),
     ];
@@ -1725,6 +1726,20 @@ mod unit_tests {
         assert!(!conf.contains(SEED.trim_start_matches("base64:")));
         assert!(Keys::from_seed("base64:AAAA").is_err());
         assert!(Keys::from_seed("plain").is_err());
+    }
+
+    #[test]
+    fn instance_inventory_publish_only_on_the_authenticated_node_subject() {
+        for websocket in [false, true] {
+            let (publish, subscribe) = node_permissions("alt", "mac", websocket);
+            let inventory = |s: &&String| s.ends_with(".instance_inventory");
+            assert_eq!(
+                publish.iter().filter(inventory).collect::<Vec<_>>(),
+                ["alt.agent.mac.instance_inventory"]
+            );
+            assert!(!subscribe.iter().any(|s| s.ends_with(".instance_inventory")));
+            assert!(!publish.iter().any(|s| s.starts_with("_INBOX.")));
+        }
     }
 
     #[tokio::test]

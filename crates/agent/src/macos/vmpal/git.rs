@@ -172,6 +172,13 @@ impl MirrorOrigin {
             .join(format!("{instance_id}.git"))
     }
 
+    pub(super) fn remove_mirror(&self, instance_id: u64) -> std::io::Result<()> {
+        match std::fs::remove_dir_all(self.mirror_path(instance_id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     fn mirror(&self, instance_id: u64) -> Result<String, String> {
         self.mirror_path(instance_id)
             .to_str()
@@ -245,13 +252,8 @@ impl Origin for MirrorOrigin {
     }
 
     fn remove(&self, instance_id: u64) {
-        let path = self.mirror_path(instance_id);
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                tracing::warn!(error = %e, instance_id, "cannot remove the host mirror");
-            }
+        if let Err(error) = self.remove_mirror(instance_id) {
+            tracing::warn!(%error, instance_id, "cannot remove the host mirror");
         }
     }
 }

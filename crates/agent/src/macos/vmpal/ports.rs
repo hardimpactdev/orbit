@@ -41,6 +41,9 @@ impl Reservation {
     }
 }
 
+/// Distinguish a confirmed orphan deletion from an ordinary destroy still in progress.
+const ORPHAN_DELETED: &[u8] = b"orphan-deleted\n";
+
 /// Reservations in a folder of the agent's state.
 #[derive(Debug, Clone)]
 pub(crate) struct Ports {
@@ -67,6 +70,44 @@ impl Ports {
     pub(crate) fn begin_teardown(&self, instance: u64) -> io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         orbit_atomic_file::publish_file(&self.closing(instance), b"1\n", 0o600)
+    }
+
+    /// Keep a retry record until the mirror, link and reservation have all been removed.
+    pub(super) fn orphan_deleted(&self, instance: u64) -> io::Result<()> {
+        orbit_atomic_file::publish_file(&self.closing(instance), ORPHAN_DELETED, 0o600)
+    }
+
+    /// A later create clears the mark when it records its own reservation.
+    pub(super) fn orphan_cleanup_pending(&self, instance: u64) -> io::Result<bool> {
+        match std::fs::read(self.closing(instance)) {
+            Ok(contents) => Ok(contents == ORPHAN_DELETED),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn deleted_orphans(&self) -> io::Result<Vec<u64>> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?,
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".closing"))
+                .and_then(|id| id.parse::<u64>().ok())
+                && id > 0
+                && entry.path() == self.closing(id)
+                && entry.file_type()?.is_file()
+                && self.orphan_cleanup_pending(id)?
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     /// Whether a destroy of Instance `instance` began and has not finished.

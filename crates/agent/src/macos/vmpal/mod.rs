@@ -1,4 +1,4 @@
-//! macOS VMPal clone lifecycle covering creation, sleep, wake, destruction and the pure orphan diff. The task orders
+//! macOS VMPal clone lifecycle covering creation, sleep, wake, destruction and startup reconciliation. The task orders
 //! (`instance.task_merge_base`, `instance.check`, `instance.task_verify`, `instance.task_export`) run in the clone through
 //! `vmpal exec` and `vmpal cp`.
 //!
@@ -11,10 +11,9 @@
 //! Command building, JSON parsing, validation, VM-limit detection, the orphan diff and every task order are plain code over
 //! the [`lifecycle::Host`] trait, so they build and test on Linux too; only [`system`] touches the machine.
 //!
-//! Orphan reconciliation ([`lifecycle::reconcile_orphans`]) is not wired to agent startup. Its inventory must be every
-//! non-destroyed Instance of this node, including provisioning, starting and asleep ones. The Gateway's `conn_inventory`
-//! lists only active, awake Instances that enabled extensions request, so deleting against it would destroy live
-//! work. Startup wiring waits for a Gateway node-scoped inventory subject of non-destroyed Instances.
+//! Before orders or route recovery, reconcile only stopped task clones with trusted local reservations.
+//! The Node's complete Instance inventory includes parked and in-flight VMs. The Conn relay inventory
+//! omits these and must never authorize deletion.
 
 // On Linux this module builds only for its tests, which leaves the macOS-only entry points unused.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -35,6 +34,8 @@ mod scratch;
 mod smoke;
 #[cfg(test)]
 mod smoke_git;
+#[cfg(test)]
+mod startup_tests;
 mod system;
 mod tunnel;
 
@@ -44,7 +45,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use orbit_proto::ActionError;
+use orbit_proto::{ActionError, instance_inventory};
 use serde_json::Value;
 
 #[cfg(test)]
@@ -154,6 +155,41 @@ pub(crate) fn create(
     )?;
     receipt["phases"]["lock_wait"] = done(lock_wait);
     Ok(receipt)
+}
+
+/// The blocking worker shares a single budget across discovery, the Gateway read and deletion.
+pub(super) struct TaskSweep<'a> {
+    pub host: &'a dyn Host,
+    pub cancel: &'a tokio_util::sync::CancellationToken,
+    pub deadline: Instant,
+    pub state_dir: &'a Path,
+    pub routes: &'a Routes,
+    pub links: &'a Links,
+}
+
+/// Startup must not queue behind a long-running VM operation or recover a poisoned lock.
+pub(super) fn try_exclusive() -> Result<MutexGuard<'static, ()>, String> {
+    VM_OPERATIONS
+        .try_lock()
+        .map_err(|_| "VM operations unavailable".to_owned())
+}
+
+/// Runs on a blocking worker, holding the same guard as create until all cleanup has settled.
+pub(super) fn reconcile_task_orphans(
+    _guard: MutexGuard<'static, ()>,
+    sweep: &TaskSweep<'_>,
+    prefix: &str,
+    node: &str,
+    fetch: impl FnOnce(String, Vec<u8>) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u64>, String> {
+    lifecycle::reconcile_orphans(sweep, || {
+        let request = instance_inventory::Request::fresh();
+        let reply = fetch(
+            instance_inventory::subject(prefix, node),
+            serde_json::to_vec(&request).map_err(|e| e.to_string())?,
+        )?;
+        request.validate(node, &reply).map_err(str::to_owned)
+    })
 }
 
 /// Deletes the converge work and verify clones an earlier agent process left behind, at agent startup. Task clones,

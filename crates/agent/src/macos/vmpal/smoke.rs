@@ -6,14 +6,12 @@
 //! The create waits for the guest's Conn Server, so the template (or a staged copy of it) must meet the guest contract
 //! in [`super::guest`]. `ORBIT_TEST_VMPAL_CONN=1` also round-trips the Conn relay through a throwaway clone.
 
-use std::collections::HashSet;
-
 use serde_json::json;
 
 use super::cli::VmpalCommand;
-use super::lifecycle::{Host, reconcile_orphans};
+use super::lifecycle::Host;
 use super::names::clone_name;
-use super::parse::parse_list;
+use super::parse::{orphans, parse_list};
 use super::smoke_git::{smoke_model, smoke_routes};
 use super::system::SystemHost;
 use super::{create, destroy, guest};
@@ -65,15 +63,14 @@ fn clone_boot_and_destroy_a_real_template() {
     };
     assert_eq!(output["container"], name);
     assert!(output["conn"]["environment_id"].is_string(), "{output}");
-    assert!(listed(&host).contains(&name));
-
-    // The sweep keeps the clone while its Instance is known, and removes it once it is not.
+    // Only inspect the diff here. A smoke fixture has no authority over other VMs.
+    let snapshot = parse_list(&host.run(&VmpalCommand::List).unwrap().stdout).unwrap();
+    assert!(snapshot.iter().any(|vm| vm.name == name));
     assert!(
-        reconcile_orphans(&host, &HashSet::from([instance_id]))
-            .expect("sweep")
-            .is_empty()
+        orphans(&snapshot, &std::collections::HashSet::from([instance_id]))
+            .iter()
+            .all(|(id, _)| *id != instance_id)
     );
-    assert!(listed(&host).contains(&name));
 
     destroy(
         None,
