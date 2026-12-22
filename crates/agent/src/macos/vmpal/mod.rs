@@ -1,4 +1,4 @@
-//! macOS VMPal clone lifecycle: `instance.create` and `instance.destroy`, plus the pure orphan diff. The task orders
+//! macOS VMPal clone lifecycle covering creation, sleep, wake, destruction and the pure orphan diff. The task orders
 //! (`instance.task_merge_base`, `instance.check`, `instance.task_verify`, `instance.task_export`) run in the clone through
 //! `vmpal exec` and `vmpal cp`.
 //!
@@ -193,6 +193,30 @@ pub(crate) fn installed() -> bool {
 
 fn template_host(run_as: Option<u32>, cancel: Arc<AtomicBool>) -> SystemHost {
     SystemHost::with_cancel(run_as, Some(cancel)).capped(TEMPLATE_LIST_LIMIT)
+}
+
+pub(crate) fn sleep(
+    run_as: Option<u32>,
+    routes: &Routes,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    let _exclusive = exclusive();
+    lifecycle::sleep(&SystemHost::new(run_as), routes, params)
+}
+
+pub(crate) fn wake(
+    run_as: Option<u32>,
+    state_dir: &Path,
+    routes: &Routes,
+    params: &Value,
+) -> Result<Value, ActionError> {
+    let _exclusive = exclusive();
+    lifecycle::wake(
+        &SystemHost::new(run_as),
+        &Ports::new(state_dir),
+        routes,
+        params,
+    )
 }
 
 /// Runs a macOS `instance.destroy` order: the Instance is durably marked as tearing down, its private route and
@@ -551,14 +575,7 @@ fn recovering_listed(
                     ))
                 }
             })
-            .and_then(|()| {
-                routes.recover(instance, reservation.private(), &reservation.environment)
-            })
-            .and_then(|()| match reservation.remote_control() {
-                // The Conn route proved the forwards are this clone's: `Configure` pinned both at once.
-                Some(rc) => routes.open(Key::remote_control(instance), rc),
-                None => Ok(()),
-            });
+            .and_then(|()| open_private_routes(routes, instance, &reservation));
         if let Err(error) = recovered {
             routes.close(instance);
             tracing::warn!(instance, %error, "the private routes wait");
@@ -566,6 +583,30 @@ fn recovering_listed(
         }
     }
     Ok(waiting)
+}
+
+/// The guest has proved its identity. Check the loopback forward before publishing either service.
+fn open_private_routes(
+    routes: &Routes,
+    instance: u64,
+    reservation: &Reservation,
+) -> Result<(), String> {
+    if routes.at(instance) == Some(reservation.private()) {
+        route::same_environment(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, reservation.port),
+            &reservation.environment,
+        )?;
+    } else {
+        routes.recover(instance, reservation.private(), &reservation.environment)?;
+    }
+    // Configure pinned both forwards together.
+    let key = Key::remote_control(instance);
+    if let Some(rc) = reservation.remote_control()
+        && routes.at(key) != Some(rc)
+    {
+        routes.open(key, rc)?;
+    }
+    Ok(())
 }
 
 fn release(ports: &Ports, instance: u64) -> Result<(), ActionError> {
@@ -633,7 +674,7 @@ pub(crate) fn task_export(
 mod tests {
     use std::net::TcpListener;
 
-    use super::lifecycle::fake::{FakeHost, FakeOrigin, model_files, ok};
+    use super::lifecycle::fake::{FakeHost, FakeOrigin, exit_error, model_files, ok};
     use super::route::fake::{
         FakeGuest, bind_released, claim, claimed, claimed_guest, echo, ended, open_stream, refused,
         refuses_now, retry_taken_port, routes_for, stand_in, status, unbound_port, unreachable,
@@ -940,6 +981,153 @@ mod tests {
         );
         assert_eq!(mac.ports.reservation(7), None);
         assert!(mac.routes.instances().is_empty());
+    }
+
+    #[test]
+    fn sleep_and_frozen_sleep_keep_identity_and_links_for_wake() {
+        let (_, listen) = stand_in().expect("private IPv4 address for the Mac route test");
+        let (_guest, conn) = claimed_guest(listen, "env-1", &[HELD]);
+        let (_remote, rc) = claimed_guest(listen, "env-rc", &[HELD]);
+        let mac = Mac::new(listen);
+        mac.create(&remote_control_order(
+            7,
+            listen,
+            conn.at.port(),
+            rc.at.port(),
+        ))
+        .unwrap();
+        let reservation = mac.ports.reservation(7).unwrap();
+        for frozen in [false, true] {
+            mac.host.runs.borrow_mut().clear();
+            if frozen {
+                mac.host.answer("stop", exit_error("VM is already stopped"));
+            }
+            lifecycle::sleep(
+                &mac.host,
+                &mac.routes,
+                &json!({"instance_id":7,"freeze_only":frozen,"web":{}}),
+            )
+            .unwrap();
+            assert_eq!(mac.host.runs.borrow()[0].args(), ["stop", "orbit-task-7"]);
+            assert!(mac.routes.instances().is_empty());
+            assert!(refused(conn.at) && refused(rc.at));
+            assert_eq!(mac.ports.reservation(7).unwrap(), reservation);
+            std::os::unix::net::UnixStream::connect(mac.links.socket(7)).unwrap();
+
+            mac.host.runs.borrow_mut().clear();
+            if frozen {
+                mac.host.answer("start", exit_error("VM didn't start"));
+                mac.host.answer("exec", exit_error("not ready"));
+            }
+            lifecycle::wake(
+                &mac.host,
+                &mac.ports,
+                &mac.routes,
+                &json!({
+                    "instance_id":7,"web":true,"dev_env":{},"websocket_env":{},"address":"ignored"
+                }),
+            )
+            .unwrap();
+            let commands = mac
+                .host
+                .runs
+                .borrow()
+                .iter()
+                .map(|run| run.args().join(" "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!commands.contains("/opt/conn-server/state") && !commands.contains("rm -rf"));
+            if frozen {
+                assert_eq!(
+                    mac.host.words(),
+                    ["start", "start", "status", "exec", "exec", "exec"]
+                );
+                assert!(
+                    commands.contains("launchctl kickstart ") && !commands.contains("kickstart -k")
+                );
+            } else {
+                assert_eq!(mac.host.words(), ["start", "status", "exec"]);
+            }
+            assert_eq!(status(conn.at, "/api/threads", Some(HELD)), 200);
+            assert_eq!(status(rc.at, "/api/threads", Some(HELD)), 200);
+        }
+    }
+
+    #[test]
+    fn wake_stops_on_failed_readiness_or_partial_route_publication() {
+        let (_, listen) = stand_in().expect("private IPv4 address for the Mac route test");
+        let (_guest, conn) = claimed_guest(listen, "env-1", &[HELD]);
+        let holder = std::net::TcpListener::bind((listen, 0)).unwrap();
+        let mac = Mac::new(listen);
+        let reservation = Reservation {
+            port: conn.at.port(),
+            listen,
+            environment: "env-1".into(),
+            remote_control: Some(holder.local_addr().unwrap().port()),
+        };
+        mac.ports.reserve(7, &reservation).unwrap();
+        for (answer, reason) in [
+            (Some(Ok("other".into())), "different Conn environment"),
+            (Some(Err("timeout".into())), "timeout"),
+            (None, "conn.listen_conflict"),
+        ] {
+            mac.host.runs.borrow_mut().clear();
+            mac.host.guest_environment.replace(answer);
+            let error = lifecycle::wake(
+                &mac.host,
+                &mac.ports,
+                &mac.routes,
+                &json!({"instance_id":7}),
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "conn.unready");
+            assert!(error.message().contains(reason), "{error:?}");
+            assert_eq!(
+                mac.host.runs.borrow().last().unwrap().args(),
+                ["stop", "orbit-task-7"]
+            );
+            assert!(mac.routes.instances().is_empty());
+            assert_eq!(mac.ports.reservation(7).unwrap(), reservation);
+        }
+        // Only the final attempt consumes the test's bound Conn socket and then closes it on rollback.
+        assert!(refused(conn.at));
+    }
+
+    #[test]
+    fn wake_retries_only_transient_start_failures_and_stops_retrying() {
+        let mac = Mac::new(Ipv4Addr::LOCALHOST);
+        mac.ports
+            .reserve(
+                7,
+                &Reservation {
+                    port: 51001,
+                    listen: Ipv4Addr::LOCALHOST,
+                    environment: "env-1".into(),
+                    remote_control: None,
+                },
+            )
+            .unwrap();
+        let wake = || {
+            lifecycle::wake(
+                &mac.host,
+                &mac.ports,
+                &mac.routes,
+                &json!({"instance_id":7}),
+            )
+            .unwrap_err()
+        };
+        mac.host.answer(
+            "start",
+            exit_error("didn't start: VZErrorVirtualMachineLimitExceeded"),
+        );
+        assert_eq!(wake().code(), "instance.vm_limit_reached");
+        assert_eq!(mac.host.words(), ["start"]);
+        mac.host.runs.borrow_mut().clear();
+        for _ in 0..4 {
+            mac.host.answer("start", exit_error("VM didn't start"));
+        }
+        assert!(wake().message().contains("didn't start"));
+        assert_eq!(mac.host.words(), ["start"; 4]);
     }
 
     #[test]

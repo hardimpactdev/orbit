@@ -882,6 +882,16 @@ fn dispatch_order_with(
                 vmpal::create(uid, state_dir, &ctx.routes, &ctx.links, &model, params)
             })
         }
+        action::INSTANCE_SLEEP | action::INSTANCE_SLEEP_FROZEN => {
+            vmpal_result(run_id, ctx, kind, params, |uid, _, params| {
+                vmpal::sleep(uid, &ctx.routes, params)
+            })
+        }
+        action::INSTANCE_WAKE => {
+            vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
+                vmpal::wake(uid, state_dir, &ctx.routes, params)
+            })
+        }
         action::INSTANCE_DESTROY => {
             vmpal_result(run_id, ctx, kind, params, |uid, state_dir, params| {
                 vmpal::destroy(uid, state_dir, &ctx.routes, &ctx.links, params)
