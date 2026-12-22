@@ -5,7 +5,9 @@
 //! authority ([`crate::access::has_control_plane_authority`]). Policy is compiled statically under
 //! `hardimpactdev/orbit`, team `9SVJ4SYB9B`, and node `mini`.
 //!
-//! Four closed release signing targets are operable under static Hub policy:
+//! Closed release signing targets include:
+//! - **Remote Control** ([`ReleaseTarget::RemoteControl`], `Orbit Remote Control.app`,
+//!   with exactly one sealed `Orbit Remote Control Helper.app`)
 //! - **Agent Station** ([`ReleaseTarget::AgentStation`], `Conn Server.app`, `.zip`,
 //!   `com.nckrtl.conn-server`)
 //! - **Commander** ([`ReleaseTarget::Commander`], `Commander.app`, `.zip`, `com.nckrtl.conn`,
@@ -217,16 +219,14 @@ pub mod error_code {
 }
 
 /// Closed set of Hub-recognized macOS `.app` release targets under `hardimpactdev/orbit`.
-///
-/// Only [`Self::AgentStation`] is currently operable for release signing execution.
-/// [`Self::Commander`] is kept in the schema to preserve unsigned preparation while release
-/// signing execution is explicitly refused pending its CEF proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReleaseTarget {
-    /// Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`, no nested helpers) — operable
+    /// Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`, Factory Portal helper) — operable
     /// `.app` release target.
     AgentStation,
+    /// Standalone Orbit Remote Control.app.
+    RemoteControl,
     /// Commander (`Commander.app`, `com.nckrtl.conn`, exact 4-helper set: `conn-browser-panel`,
     /// `conn-database-helper`, `conn-cef-helper`, and `conn-cef-renderer` with `allow-jit` only on
     /// `conn-cef-renderer`) — operable `.app` release target gated on a Hub-verified
@@ -347,6 +347,14 @@ const AGENT_STATION_POLICY: ApprovedPolicy = ApprovedPolicy {
     helper_layouts: &[&[ApprovedHelper::FactoryPortal]],
 };
 
+const REMOTE_CONTROL_POLICY: ApprovedPolicy = ApprovedPolicy {
+    target: ReleaseTarget::RemoteControl,
+    id: "remote-control",
+    bundle: ApprovedBundle::RemoteControl,
+    helper_layouts: ApprovedBundle::RemoteControl.helper_layouts(),
+    ..AGENT_STATION_POLICY
+};
+
 const COMMANDER_POLICY: ApprovedPolicy = ApprovedPolicy {
     target: ReleaseTarget::Commander,
     id: "commander",
@@ -421,6 +429,7 @@ impl ReleaseTarget {
     pub const fn policy(self) -> &'static ApprovedPolicy {
         match self {
             Self::AgentStation => &AGENT_STATION_POLICY,
+            Self::RemoteControl => &REMOTE_CONTROL_POLICY,
             Self::Commander => &COMMANDER_POLICY,
             Self::OrbitApp => &ORBIT_APP_POLICY,
             Self::OrbitAgent => &ORBIT_AGENT_POLICY,
@@ -608,6 +617,7 @@ impl ApprovedPolicy {
                     | ApprovedHelper::ConnPanelService
                     | ApprovedHelper::ConnCefHostHelper
                     | ApprovedHelper::ConnCefHost
+                    | ApprovedHelper::RemoteControlHelper
                     | ApprovedHelper::FactoryPortal => &[],
                 };
                 if helper.allowed_entitlements() != expected_entitlements {
@@ -1418,6 +1428,7 @@ impl ApprovedArtifact {
         match self {
             Self::App(release) => match release.target() {
                 ReleaseTarget::AgentStation => RetainedTarget::AgentStation,
+                ReleaseTarget::RemoteControl => RetainedTarget::RemoteControl,
                 ReleaseTarget::Commander => RetainedTarget::Commander,
                 ReleaseTarget::OrbitApp => RetainedTarget::OrbitApp,
                 ReleaseTarget::OrbitAgent => RetainedTarget::DarwinTechnician,

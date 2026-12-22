@@ -665,6 +665,13 @@ class SelectorTests(unittest.TestCase):
                 if folder.startswith("contracts/"):
                     self.assertEqual(self.select(folder + "/PROVENANCE.md").jobs(), set())
         self.assertNotIn("remote-control", self.select("conn/crates/conn-orbit/src/lib.rs").jobs())
+        for path in ("Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml", "apps/rust-toolchain",
+                     "apps/.cargo/config"):
+            with self.subTest(path):
+                result = self.select(path)
+                self.assertIn("remote-control", result.jobs())
+                self.assertFalse(result.unknown)
+        self.assertNotIn("remote-control", self.select("Cargo.lock").jobs())
 
     def test_orbit_macos_app_and_static_php_select_their_checks(self):
         result = self.select("apps/macos/Sources/OrbitCore/Models.swift")

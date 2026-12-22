@@ -486,6 +486,7 @@ async fn resolve_artifact_keys(options: &PruneOptions<'_>) -> Result<Vec<Artifac
         ArtifactKey::MacosCommander,
         ArtifactKey::MacosStation,
         ArtifactKey::MacosOrbit,
+        ArtifactKey::MacosRemoteControl,
         ArtifactKey::MacosTechnician,
         ArtifactKey::MacosChromium,
         ArtifactKey::LinuxStation,
@@ -774,6 +775,7 @@ fn manifest_artifact_key(artifact: &str) -> Option<ArtifactKey> {
         "commander-darwin-arm64" => Some(ArtifactKey::MacosCommander),
         "station-darwin-arm64" => Some(ArtifactKey::MacosStation),
         "orbit-darwin-arm64" => Some(ArtifactKey::MacosOrbit),
+        "remote-control-darwin-arm64" => Some(ArtifactKey::MacosRemoteControl),
         "technician-darwin-arm64" => Some(ArtifactKey::MacosTechnician),
         "station-linux-x86_64" => Some(ArtifactKey::LinuxStation),
         _ => None,
@@ -815,6 +817,7 @@ fn delivery_app_id_artifact_key(app_id: &str) -> Option<ArtifactKey> {
         "commander" => Some(ArtifactKey::MacosCommander),
         "station" => Some(ArtifactKey::MacosStation),
         "orbit" => Some(ArtifactKey::MacosOrbit),
+        "remote-control" => Some(ArtifactKey::MacosRemoteControl),
         "technician" => Some(ArtifactKey::MacosTechnician),
         _ => None,
     }

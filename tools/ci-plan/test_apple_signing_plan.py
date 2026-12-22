@@ -208,6 +208,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -221,6 +222,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": True,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -234,6 +236,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -247,6 +250,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": True,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -260,6 +264,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": True,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -273,6 +278,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": True,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -286,6 +292,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -299,6 +306,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": True,
                     "apple_deliver_chromium": False,
                 },
@@ -312,6 +320,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -325,6 +334,30 @@ class SelectionTests(unittest.TestCase):
                     selected, uncertainties = asp.select_targets(ROOT, ["some/path.rs"], base="a" * 40)
                 self.assertEqual(selected, expected)
                 self.assertEqual(uncertainties, [])
+
+    def test_remote_control_signs_independently_of_station(self):
+        with mock.patch.object(rs, "select", return_value=self._mock_select([rs.REMOTE_CONTROL], [])):
+            selected, _ = asp.select_targets(ROOT, ["apps/remote-control/src/main.rs"])
+        self.assertEqual(selected, asp.empty_outputs() | {"apple_sign_remote_control": True})
+        self.assertEqual(asp.verified_artifact_name(rs.REMOTE_CONTROL, 12345, 2),
+                         "apple-signing-verified-remote-control-darwin-arm64-12345-2")
+
+    def test_egress_only_keeps_technician_signing_without_remote_control(self):
+        def orbit(root, paths, result, current, base, unknown):
+            result.add((rs.TECHNICIAN_DARWIN,), "agent uses orbit-proto", paths[0])
+            return {"releases": {"orbit-agent"}, "gated": set(), "attributed": {}}
+
+        with (
+            mock.patch.object(rs, "orbit_current", return_value=plan.Plan([], [], ["orbit-agent"], False, False)),
+            mock.patch.object(rs, "_orbit", orbit),
+            mock.patch.object(rs, "_conn"),
+            mock.patch.object(rs, "remote_control_features", return_value={ROOT / "crates/proto": set()}),
+        ):
+            egress = "crates/proto/src/egress.rs"
+            selected, _ = asp.select_targets(ROOT, [egress])
+            self.assertEqual(selected, asp.empty_outputs() | {"apple_sign_technician": True})
+            mixed, _ = asp.select_targets(ROOT, [egress, "crates/proto/src/lib.rs"])
+            self.assertEqual(mixed, selected | {"apple_sign_remote_control": True})
 
     def test_empty_paths_returns_all_false_without_calling_selector(self):
         with mock.patch.object(rs, "select", side_effect=AssertionError("must not call select")):
@@ -375,6 +408,7 @@ class SelectionTests(unittest.TestCase):
                         "apple_sign_technician": "false",
                         "apple_sign_commander": "false",
                         "apple_sign_orbit": "false",
+                        "apple_sign_remote_control": "false",
                         "apple_deliver_polar": "false",
                         "apple_deliver_chromium": "false",
                     },
@@ -555,6 +589,19 @@ class SelectionTests(unittest.TestCase):
     def test_real_graph_selects_affected_mac_products(self):
         import surfaces
 
+        for path, expected in (
+            ("crates/proto/src/egress.rs", False),
+            ("crates/proto/src/lib.rs", True),
+            ("crates/core-yaml/src/bin/nightly/main.rs", False),
+            ("crates/core-yaml/src/bin/provider-releases/main.rs", False),
+            (rs.CORE_YAML, True),
+            ("rust-toolchain.toml", True),
+        ):
+            with self.subTest(path=path):
+                selected, uncertainties = asp.select_targets(ROOT, [path], base="HEAD")
+                self.assertEqual(uncertainties, [])
+                self.assertEqual(selected["apple_sign_remote_control"], expected)
+
         # Changing only chromium-pin.json selects conn-gpui + tooling with zero unknown paths,
         # triggers ONLY apple_deliver_chromium (no per-app Commander/Station/Technician/Polar rebuild).
         sel = surfaces.select({asp.CHROMIUM_PIN_PATH}, ROOT)
@@ -570,6 +617,7 @@ class SelectionTests(unittest.TestCase):
                 "apple_sign_technician": False,
                 "apple_sign_commander": False,
                 "apple_sign_orbit": False,
+                "apple_sign_remote_control": False,
                 "apple_deliver_polar": False,
                 "apple_deliver_chromium": True,
             },
@@ -590,12 +638,14 @@ class SelectionTests(unittest.TestCase):
                 "apple_sign_technician": False,
                 "apple_sign_commander": True,
                 "apple_sign_orbit": False,
+                "apple_sign_remote_control": False,
                 "apple_deliver_polar": False,
                 "apple_deliver_chromium": False,
             },
         )
 
         for path, expected in (
+            ("apps/remote-control/src/main.rs", asp.empty_outputs() | {"apple_sign_remote_control": True}),
             (
                 "conn/apps/server/crates/conn-server/src/main.rs",
                 {
@@ -603,6 +653,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -614,6 +665,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": True,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -625,6 +677,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": True,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -636,6 +689,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": True,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -647,6 +701,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": True,
                     "apple_deliver_chromium": False,
                 },
@@ -658,6 +713,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": True,
                     "apple_deliver_chromium": False,
                 },
@@ -669,6 +725,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": True,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -680,6 +737,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": True,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -691,6 +749,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": True,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -702,6 +761,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -713,6 +773,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -724,6 +785,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -735,6 +797,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -746,6 +809,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -757,6 +821,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -768,6 +833,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": True,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -779,6 +845,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": True,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": True,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -790,6 +857,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": True,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -801,6 +869,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },
@@ -812,6 +881,7 @@ class SelectionTests(unittest.TestCase):
                     "apple_sign_technician": False,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
                     "apple_deliver_polar": False,
                     "apple_deliver_chromium": False,
                 },

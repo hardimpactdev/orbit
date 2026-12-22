@@ -50,7 +50,7 @@ NATS_CORE_PACKAGES = frozenset({
     "orbit-gateway-core", "orbit-gateway-projects", "orbit-gateway-schedules",
     "orbit-gateway-websockets",
 })
-CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}
+CONFIG = surfaces.RUST_BUILD_CONFIG
 # The Core YAML nightly updater: a binary of orbit-core-yaml behind its `nightly` feature, which no
 # other package, binary or release links. Its own sources (and files they include) select only its
 # feature-enabled clippy and tests; every orbit-core-yaml change selects them too.

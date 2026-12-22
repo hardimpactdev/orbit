@@ -104,6 +104,7 @@ jobs:
       apple_sign_technician: ${{ steps.apple_signing_plan.outputs.apple_sign_technician }}
       apple_sign_commander: ${{ steps.apple_signing_plan.outputs.apple_sign_commander }}
       apple_sign_orbit: ${{ steps.apple_signing_plan.outputs.apple_sign_orbit }}
+      apple_sign_remote_control: ${{ steps.apple_signing_plan.outputs.apple_sign_remote_control }}
       apple_deliver_polar: ${{ steps.apple_signing_plan.outputs.apple_deliver_polar }}
       apple_deliver_chromium: ${{ steps.apple_signing_plan.outputs.apple_deliver_chromium }}
       run_attempt: ${{ steps.apple_signing_plan.outputs.run_attempt }}
@@ -295,7 +296,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == hardimpactdev/orbit && ( "$RELEASE_BASE_KIND" == promoted || "$RELEASE_BASE_KIND" == push ) ]]; then
             python3 tools/ci-plan/apple_signing_plan.py "$RELEASE_BASE" --release-base-kind "$RELEASE_BASE_KIND" | tee -a "$GITHUB_OUTPUT"
           else
-            printf 'apple_sign_station=false\napple_sign_technician=false\napple_sign_commander=false\napple_sign_orbit=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
+            printf 'apple_sign_station=false\napple_sign_technician=false\napple_sign_commander=false\napple_sign_orbit=false\napple_sign_remote_control=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
           fi
       - name: Lease Linux runners
         id: linux_lease
@@ -1866,6 +1867,7 @@ jobs:
       || (needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true')
       || needs.plan.outputs.apple_sign_commander == 'true'
       || needs.plan.outputs.apple_sign_orbit == 'true'
+      || needs.plan.outputs.apple_sign_remote_control == 'true'
       || needs.plan.outputs.apple_deliver_polar == 'true')
       && ((needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success')
       || ((needs.plan.outputs.apple_sign_technician != 'true' || needs.plan.outputs.agent_changed != 'true' || needs.plan.outputs.publish != 'true') && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')))
@@ -1880,6 +1882,7 @@ jobs:
       technician: ${{ needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success' }}
       commander: ${{ needs.plan.outputs.apple_sign_commander == 'true' }}
       orbit: ${{ needs.plan.outputs.apple_sign_orbit == 'true' }}
+      remote_control: ${{ needs.plan.outputs.apple_sign_remote_control == 'true' }}
       ios: ${{ needs.plan.outputs.apple_deliver_polar == 'true' }}
       technician_build_attempt: ${{ needs.release-agent-darwin.outputs.run_attempt || '' }}
       technician_build_sha256: ${{ needs.release-agent-darwin.outputs.sha256 || '' }}
@@ -1944,12 +1947,14 @@ jobs:
           APPLE_SIGN_TECHNICIAN: ${{ needs.plan.outputs.apple_sign_technician }}
           APPLE_SIGN_COMMANDER: ${{ needs.plan.outputs.apple_sign_commander }}
           APPLE_SIGN_ORBIT: ${{ needs.plan.outputs.apple_sign_orbit }}
+          APPLE_SIGN_REMOTE_CONTROL: ${{ needs.plan.outputs.apple_sign_remote_control }}
           APPLE_DELIVER_POLAR: ${{ needs.plan.outputs.apple_deliver_polar }}
           APPLE_DELIVER_CHROMIUM: ${{ needs.plan.outputs.apple_deliver_chromium }}
           APPLE_SIGNING_STATION_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.station_attempt }}
           APPLE_SIGNING_TECHNICIAN_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.technician_attempt }}
           APPLE_SIGNING_COMMANDER_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.commander_attempt }}
           APPLE_SIGNING_ORBIT_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.orbit_attempt }}
+          APPLE_SIGNING_REMOTE_CONTROL_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.remote_control_attempt }}
           APPLE_SIGNING_IOS_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.ios_attempt }}
         run: python3 tools/ci-plan/gate.py
       - name: Authorize pinned Chromium runtime
@@ -2025,6 +2030,7 @@ jobs:
           TECHNICIAN_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.technician_attempt }}
           COMMANDER_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.commander_attempt }}
           ORBIT_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.orbit_attempt }}
+          REMOTE_CONTROL_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.remote_control_attempt }}
           IOS_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.ios_attempt }}
         run: |
           set -euo pipefail
@@ -2032,7 +2038,7 @@ jobs:
           [[ "$PLAN_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("plan attempt '${PLAN_ATTEMPT:-missing}'")
           [[ "$BINARIES_RESULT" != success || "$BINARIES_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("release-binaries attempt '${BINARIES_ATTEMPT:-missing}'")
           [[ "$DARWIN_RESULT" != success || "$DARWIN_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("release-agent-darwin attempt '${DARWIN_ATTEMPT:-missing}'")
-          for recorded in "$STATION_ATTEMPT" "$TECHNICIAN_ATTEMPT" "$COMMANDER_ATTEMPT" "$ORBIT_ATTEMPT" "$IOS_ATTEMPT"; do
+          for recorded in "$STATION_ATTEMPT" "$TECHNICIAN_ATTEMPT" "$COMMANDER_ATTEMPT" "$ORBIT_ATTEMPT" "$REMOTE_CONTROL_ATTEMPT" "$IOS_ATTEMPT"; do
             [[ -z "$recorded" || "$recorded" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("apple-signing-inputs attempt '$recorded'")
           done
           if (( ${#problems[@]} )); then
@@ -2088,8 +2094,11 @@ jobs:
           COMMANDER_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.commander_artifact_id }}
           COMMANDER_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.commander_attempt }}
           ORBIT_SHA256: ${{ needs.apple-signing-inputs.outputs.orbit_sha256 }}
+          REMOTE_CONTROL_SHA256: ${{ needs.apple-signing-inputs.outputs.remote_control_sha256 }}
           ORBIT_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.orbit_artifact_id }}
+          REMOTE_CONTROL_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.remote_control_artifact_id }}
           ORBIT_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.orbit_attempt }}
+          REMOTE_CONTROL_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.remote_control_attempt }}
           IOS_SHA256: ${{ needs.apple-signing-inputs.outputs.ios_sha256 }}
           IOS_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.ios_artifact_id }}
           IOS_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.ios_attempt }}
@@ -2100,6 +2109,7 @@ jobs:
 
           targets = {"station-darwin-arm64": "STATION", "technician-darwin-arm64": "TECHNICIAN",
                      "commander-darwin-arm64": "COMMANDER", "orbit-darwin-arm64": "ORBIT",
+                     "remote-control-darwin-arm64": "REMOTE_CONTROL",
                      "commander-ios-arm64": "IOS"}
           inputs = {}
           for target, key in targets.items():

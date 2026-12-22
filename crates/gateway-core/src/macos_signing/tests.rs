@@ -338,6 +338,24 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
         "OrbitCefArchiveSha256"
     );
 
+    let remote = ReleaseTarget::RemoteControl.policy();
+    remote.verify_requirements().unwrap();
+    assert_eq!(remote.signing_node, "mini");
+    assert_eq!(remote.team_id, "9SVJ4SYB9B");
+    assert_eq!(remote.bundle_id(), "dev.hardimpact.orbit.remote-control");
+    assert_eq!(
+        remote.helper_layouts,
+        &[&[ApprovedHelper::RemoteControlHelper][..]]
+    );
+    assert!(
+        ApprovedPolicy {
+            helper_layouts: station.helper_layouts,
+            ..*remote
+        }
+        .verify_requirements()
+        .is_err()
+    );
+
     let orbit = ReleaseTarget::OrbitApp.policy();
     assert_eq!(orbit.id, "orbit-app");
     assert_eq!(orbit.repository, "hardimpactdev/orbit");

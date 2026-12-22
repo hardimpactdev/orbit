@@ -49,6 +49,7 @@ STATION_LINUX = "station-linux-x86_64"
 STATION_DARWIN = "station-darwin-arm64"
 COMMANDER_MACOS = "commander-darwin-arm64"
 COMMANDER_IOS = "commander-ios-arm64"
+REMOTE_CONTROL = "remote-control-darwin-arm64"
 ORBIT_MACOS = "orbit-darwin-arm64"
 
 # Every shipped artifact, by stable ID. Hub is the Orbit Gateway, Technician the Orbit agent, DNS the
@@ -63,6 +64,7 @@ COMPONENTS = {
     STATION_DARWIN: {"component": "station", "platform": "darwin-arm64"},
     COMMANDER_MACOS: {"component": "commander", "platform": "darwin-arm64"},
     COMMANDER_IOS: {"component": "commander", "platform": "ios-arm64"},
+    REMOTE_CONTROL: {"component": "remote-control", "platform": "darwin-arm64"},
     ORBIT_MACOS: {"component": "orbit", "platform": "darwin-arm64"},
 }
 STATION = (STATION_LINUX, STATION_DARWIN)
@@ -129,6 +131,7 @@ RELEASE_WORKFLOWS = {
     ".github/workflows/apple-signing-inputs.yml": {
         "build-station": (STATION_DARWIN,),
         "build-commander": (COMMANDER_MACOS,),
+        "build-remote-control": (REMOTE_CONTROL,),
         "build-orbit": (ORBIT_MACOS,),
     },
 }
@@ -782,6 +785,64 @@ def verified_base(root, base):
                      + ("; this clone is shallow, so fetch the base commit first" if shallow else ""))
 
 
+def remote_control_workspace_changed(root, base):
+    """Compare only root values inherited by Remote Control's path dependencies.
+
+    The app owns its profiles and lockfile. Changes to a member manifest are
+    selected separately, so the current declarations identify the keys to compare.
+    """
+    old = git_show(root, base, "Cargo.toml") if base else None
+    if old is None:
+        return True
+    before = tomllib.loads(old)["workspace"]
+    after = plan.read_toml(root / "Cargo.toml")["workspace"]
+    for folder in surfaces.REMOTE_CONTROL_INPUTS:
+        if not folder.startswith("crates/"):
+            continue  # The contracts crates belong to their own workspace.
+        member = plan.read_toml(root / folder / "Cargo.toml")
+        for section in ("package", "dependencies", "build-dependencies"):
+            keys = "package" if section == "package" else "dependencies"
+            for name, spec in member.get(section, {}).items():
+                # Neither path dependency enables optional features in this build.
+                if isinstance(spec, dict) and spec.get("workspace") and not spec.get("optional"):
+                    if before.get(keys, {}).get(name) != after.get(keys, {}).get(name):
+                        return True
+    return False
+
+
+def remote_control_features(root):
+    """Features of local packages in the standalone app's locked Darwin graph."""
+    data = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1",
+                          "--filter-platform", _DARWIN[0], cwd=root / surfaces.REMOTE_CONTROL))
+    features = {node["id"]: set(node["features"]) for node in data["resolve"]["nodes"]}
+    return {Path(package["manifest_path"]).parent: features[package["id"]]
+            for package in data["packages"] if package.get("source") is None}
+
+
+def _remote_control(root, paths, result, base):
+    features = None
+    for path in paths:
+        if not surfaces.remote_control_input(path):
+            continue
+        if path == "Cargo.toml" and not remote_control_workspace_changed(root, base):
+            continue
+        folder = next((f for f in surfaces.REMOTE_CONTROL_INPUTS if path.startswith(f)), None)
+        if folder:
+            if "/src/bin/" in path or plan.test_path(path):
+                continue
+            # The root and Conn workspaces can enable different features on the
+            # same library. Resolve the app once, only for a gated module.
+            feature = gated_module(root, folder + "src/lib.rs", path)
+            if feature is not None:
+                if features is None:
+                    features = remote_control_features(root)
+                if feature not in features.get(root / folder, set()):
+                    continue
+            elif path in result.excluded:
+                continue
+        result.add((REMOTE_CONTROL,), f"{path}: Remote Control bundle or dependency", path)
+
+
 def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
            base: str | None = None) -> dict:
     """The dry-run release selection for `paths` (repository-relative, as `git diff --name-only`).
@@ -817,6 +878,7 @@ def select(root: Path, paths: list[str], *, generated_unchanged: bool = False,
     finally:
         if older is not None:
             older.close()
+    _remote_control(root, paths, result, base)
     station = _station_verdict(result, before, selection)
     if station["selected"] and publishing.enabled("builds-main"):
         current_releases.append(STATION_LINUX)

@@ -2613,7 +2613,8 @@ class WorkflowTests(unittest.TestCase):
                             self.assertRegex(key, r"-(macos|ios)27-")
                             self.assertTrue(key.startswith(prefix), (key, prefix))
         self.assertEqual(apple, ["apple-signing-inputs.yml build-station", "apple-signing-inputs.yml build-commander",
-                                 "apple-signing-inputs.yml build-orbit", "apple-signing-inputs.yml build-ios",
+                                 "apple-signing-inputs.yml build-orbit", "apple-signing-inputs.yml build-remote-control",
+                                 "apple-signing-inputs.yml build-ios",
                                  "ci.yml macos-agent", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
                                  "conn-ios-checks.yml apple", "conn-server-release.yml macos",
                                  "conn-server-release.yml verify-signed",
@@ -2732,6 +2733,8 @@ class WorkflowTests(unittest.TestCase):
                 for folder in re.findall(r"(?:working-directory|manifest-path):\s*(\S+)", text):
                     if "${{" in folder or folder == ".":
                         continue
+                    if name == "apple-signing-inputs.yml" and folder == "apps/remote-control":
+                        continue
                     self.assertTrue(folder.startswith(("conn", "contracts", "crates/", "fixtures/")), folder)
                 for line in re.findall(r"hashFiles\('([^']+)'\)", text):
                     self.assertTrue(line.startswith("conn/"), line)
@@ -2761,6 +2764,10 @@ class WorkflowTests(unittest.TestCase):
                         continue
                     folder = step.get("working-directory", default) or "."
                     with self.subTest(name, job=job_name, step=step.get("name")):
+                        if job_name == "build-remote-control":
+                            self.assertEqual(folder, "apps/remote-control")
+                            self.assertNotIn("--manifest-path", run)
+                            continue
                         self.assertTrue(folder.startswith(("conn", "contracts")) or re.match(r"\s*cd\s+\S*conn", run),
                                         f"cargo runs at {folder}")
                         self.assertNotRegex(run, r"--manifest-path\s+\S*conn/")
@@ -2921,12 +2928,14 @@ class WorkflowTests(unittest.TestCase):
                 "attest-technician", "verify-technician",
                 "build-commander", "attest-commander", "verify-commander",
                 "build-orbit", "attest-orbit", "verify-orbit",
+                "build-remote-control", "attest-remote-control", "verify-remote-control",
                 "build-ios", "attest-ios", "verify-ios",
             },
         )
         for job_name, job in jobs.items():
             if job_name.startswith("build-"):
                 expected_runs_on = (
+                    "xcode-27" if job_name == "build-remote-control" else
                     ORBIT_STUDIO_RUNS_ON
                     if job_name in {"build-commander", "build-ios"}
                     else ORBIT_NICK_RUNS_ON
@@ -2958,6 +2967,7 @@ class WorkflowTests(unittest.TestCase):
             (rs.STATION_DARWIN, ("build-station", "attest-station", "verify-station")),
             (rs.TECHNICIAN_DARWIN, (None, "attest-technician", "verify-technician")),
             (rs.COMMANDER_MACOS, ("build-commander", "attest-commander", "verify-commander")),
+            (rs.REMOTE_CONTROL, ("build-remote-control", "attest-remote-control", "verify-remote-control")),
             (rs.ORBIT_MACOS, ("build-orbit", "attest-orbit", "verify-orbit")),
             (rs.COMMANDER_IOS, ("build-ios", "attest-ios", "verify-ios")),
         ):
@@ -2985,6 +2995,7 @@ class WorkflowTests(unittest.TestCase):
             target_flag = (
                 "station" if "station" in job_name else
                 "technician" if "technician" in job_name else
+                "remote_control" if "remote-control" in job_name else
                 "orbit" if "orbit" in job_name else
                 "ios" if job_name.endswith("-ios") else
                 "commander"
@@ -3278,8 +3289,8 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(
             set(wf["on"]["workflow_call"]["outputs"]),
-            {"station_attempt", "technician_attempt", "commander_attempt", "orbit_attempt", "ios_attempt",
-             *(f"{target}_{key}" for target in ("station", "technician", "commander", "orbit", "ios")
+            {"station_attempt", "technician_attempt", "commander_attempt", "orbit_attempt", "remote_control_attempt", "ios_attempt",
+             *(f"{target}_{key}" for target in ("station", "technician", "commander", "orbit", "remote_control", "ios")
                for key in ("sha256", "artifact_id")), "commander_cef_pin_status"},
         )
 
@@ -3316,6 +3327,7 @@ class WorkflowTests(unittest.TestCase):
             "attest-technician", "verify-technician",
             "attest-commander", "verify-commander",
             "attest-orbit", "verify-orbit",
+            "attest-remote-control", "verify-remote-control",
             "attest-ios", "verify-ios",
         ):
             steps = wf["jobs"][job_key]["steps"]
@@ -3517,6 +3529,49 @@ class WorkflowTests(unittest.TestCase):
 
         def sha256_bytes(data):
             return hashlib.sha256(data).hexdigest()
+
+        remote_steps = wf["jobs"]["verify-remote-control"]["steps"]
+        remote_verify = next(s["run"] for s in remote_steps if s.get("id") == "verify")
+        remote_confirm = next(s["run"] for s in remote_steps if s.get("id") == "confirm_artifact")
+        remote_name = "orbit-remote-control-0.1.0-macos-arm64-unsigned.zip"
+        for mismatch in (None, "CFBundleIdentifier", "CFBundleExecutable", "ProgramArguments", "digest"):
+            with self.subTest(remote=mismatch), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                (work / "verified").mkdir()
+                write_gh_stub(work, work)
+                archive = work / "verified" / remote_name
+                app = "Orbit Remote Control.app/Contents"
+                with zipfile.ZipFile(archive, "w") as zf:
+                    for nested in (False, True):
+                        folder = f"{app}/Helpers/Orbit Remote Control Helper.app/Contents" if nested else app
+                        identifier = "dev.hardimpact.orbit.remote-control" + (".helper" if nested else "")
+                        exe = "orbit-remote-control" + ("-helper" if nested else "")
+                        info = {"CFBundleIdentifier": identifier, "CFBundleExecutable": exe,
+                                "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "0.1.0",
+                                "CFBundleVersion": "0.1.0"}
+                        resources = ROOT / "apps/remote-control" / ("macos/Resources" if nested else "resources")
+                        agent = plistlib.loads((resources / f"{identifier}.plist").read_bytes())
+                        if nested and mismatch in info:
+                            info[mismatch] = "ConnScreen"
+                        if nested and mismatch == "ProgramArguments":
+                            agent[mismatch] = ["__EXECUTABLE_PATH__", "serve"]
+                        for path, data, mode in (("Info.plist", plistlib.dumps(info), 0o100644),
+                                                 (f"Resources/{identifier}.plist", plistlib.dumps(agent), 0o100644),
+                                                 (f"MacOS/{exe}", b"binary", 0o100755)):
+                            entry = zipfile.ZipInfo(f"{folder}/{path}")
+                            entry.external_attr = mode << 16
+                            zf.writestr(entry, data)
+                digest = "0" * 64 if mismatch == "digest" else sha256_bytes(archive.read_bytes())
+                (work / f"att-{remote_name}.json").write_text(json.dumps(make_attestation(remote_name, digest)))
+                env = {"PATH": f"{tmp}:/usr/bin:/bin", "RUNNER_TEMP": tmp, "GITHUB_SHA": sha,
+                       "GITHUB_RUN_ID": run_id, "GITHUB_RUN_ATTEMPT": run_attempt, "VERSION": "0.1.0",
+                       "GITHUB_OUTPUT": str(work / "out"), "GH_TOKEN": "synthetic-token"}
+                result = subprocess.run(["bash", "-c", remote_verify], cwd=work, env=env,
+                                        capture_output=True, text=True)
+                self.assertNotIn(env["GH_TOKEN"], result.stdout + result.stderr)
+                self.assertEqual(result.returncode == 0, mismatch is None, result.stderr)
+                if mismatch is None:
+                    self.assertIn(f"zip_sha256={digest}", (work / "out").read_text())
 
         # ---- 1. Station verify + confirm ----
         station_verify = next(
@@ -4186,14 +4241,15 @@ class WorkflowTests(unittest.TestCase):
         )
 
         # Confirm uses a single YAML scalar run anchor (&confirm_verified_artifact) on Station
-        # aliased by Technician, Commander, Orbit, and iOS (never << merge keys), keeping all 5 step runs identical.
+        # aliased by every other target (never << merge keys).
         raw_wf = (WORKFLOWS / "apple-signing-inputs.yml").read_text(encoding="utf-8")
         self.assertEqual(raw_wf.count("run: &confirm_verified_artifact |"), 1)
-        self.assertEqual(raw_wf.count("run: *confirm_verified_artifact"), 4)
+        self.assertEqual(raw_wf.count("run: *confirm_verified_artifact"), 5)
         self.assertNotRegex(raw_wf, r"(?m)^\s*<<\s*:")
         self.assertEqual(station_confirm, tech_confirm)
         self.assertEqual(station_confirm, cmd_confirm)
         self.assertEqual(station_confirm, orbit_confirm)
+        self.assertEqual(station_confirm, remote_confirm)
         self.assertEqual(station_confirm, ios_confirm)
 
         confirm_targets = {
@@ -4231,6 +4287,12 @@ class WorkflowTests(unittest.TestCase):
                     "CEF_PIN_STATUS": "pinned",
                     "CEF_RELEASE_TAG": sample_cef_tag,
                 },
+            ),
+            "remote-control": (
+                remote_confirm,
+                "remote-control-darwin-arm64",
+                "### Verified Remote Control Signing Input",
+                {"ZIP_NAME": remote_name, "ZIP_SHA256": "c" * 64, "ZIP_BYTES": "1234"},
             ),
             "orbit": (
                 orbit_confirm,
@@ -5225,11 +5287,11 @@ class PromotedBaselineWorkflowTests(unittest.TestCase):
         good = {"GITHUB_RUN_ATTEMPT": "2", "PLAN_ATTEMPT": "2", "BINARIES_RESULT": "success",
                 "BINARIES_ATTEMPT": "2", "DARWIN_RESULT": "skipped", "DARWIN_ATTEMPT": "",
                 "STATION_ATTEMPT": "2", "TECHNICIAN_ATTEMPT": "", "COMMANDER_ATTEMPT": "",
-                "ORBIT_ATTEMPT": "", "IOS_ATTEMPT": ""}
+                "ORBIT_ATTEMPT": "", "REMOTE_CONTROL_ATTEMPT": "2", "IOS_ATTEMPT": ""}
         status, _, _, log = run_step(guard, good)
         self.assertEqual(status, 0, log)
         for key, value in (("PLAN_ATTEMPT", "1"), ("BINARIES_ATTEMPT", "1"), ("STATION_ATTEMPT", "1"),
-                           ("IOS_ATTEMPT", "1"), ("BINARIES_ATTEMPT", "")):
+                           ("REMOTE_CONTROL_ATTEMPT", "1"), ("IOS_ATTEMPT", "1"), ("BINARIES_ATTEMPT", "")):
             with self.subTest(key=key, value=value):
                 status, _, summary, _ = run_step(guard, good | {key: value})
                 self.assertEqual(status, 1)
