@@ -873,8 +873,17 @@ fn dispatch_order_with(
             }
         }
         action::INSTANCE_CREATE => {
+            let Some(client) = credentials else {
+                return ActionResult::failure(
+                    run_id,
+                    ActionError::from_parts(
+                        "no Hub credential client".into(),
+                        None,
+                        Some("model".into()),
+                    ),
+                );
+            };
             let model = |instance_id, address: Option<&str>| {
-                let client = credentials.ok_or("no Hub credential client")?;
                 ai_forwarder::admit(client, instance_id, address).map(|env| vmpal::ModelFiles {
                     env,
                     codex_config: ai_forwarder::codex_config(),
@@ -886,6 +895,7 @@ fn dispatch_order_with(
                     state_dir,
                     &vmpal::SystemHost::new(uid),
                     &config::nats_key_path(&ctx.state_dir),
+                    client,
                 )
                 .map_err(|_| {
                     ActionError::from_parts(
@@ -1191,7 +1201,11 @@ pub(super) fn clone_address(user: Option<&str>, id: u64) -> Option<std::net::IpA
 }
 
 /// Recover the VMPal inventory before taking orders.
-pub async fn restore_ai_clones(ctx: &Arc<MacContext>, shutdown: &CancellationToken) {
+pub async fn restore_ai_clones(
+    ctx: &Arc<MacContext>,
+    shutdown: &CancellationToken,
+    client: orbit_ai_forwarder::CredentialClient,
+) {
     let user = ctx.primary_user.clone();
     let dir = ctx.state_dir.clone();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1204,6 +1218,7 @@ pub async fn restore_ai_clones(ctx: &Arc<MacContext>, shutdown: &CancellationTok
                     Path::new(&dir),
                     &vmpal::SystemHost::with_cancel(uid, Some(flag)),
                     &config::nats_key_path(&dir),
+                    &client,
                 )
                 .map_err(|err| err.to_string())
             })

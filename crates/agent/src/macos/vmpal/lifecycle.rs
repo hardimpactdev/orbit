@@ -938,37 +938,39 @@ pub(super) fn wake(
 
     // Immediately after a graceful stop, VMPal can still be releasing the VM.
     start_vm(host, &name, &[250, 500, 1000])?;
-    let ready = wake_environment(host, &name).and_then(|inside| {
+    let ready = wake_environment(host, &name).and_then(|(inside, address)| {
         if inside.id != reservation.environment {
             return Err("the guest names a different Conn environment".into());
         }
-        super::open_private_routes(routes, instance, &reservation)
+        super::open_private_routes(routes, instance, &reservation)?;
+        Ok(address)
     });
-    if let Err(error) = ready {
+    let address = ready.map_err(|error| {
         // Gateway still accounts this instance as asleep. Release the slot even on partial publication.
         routes.close(instance);
         if let Err(stop_error) = stop_vm(host, &name) {
             tracing::warn!(instance, %stop_error, "could not stop VM after failed wake");
         }
-        return Err(ActionError::coded(
-            "conn.unready",
-            error.trim_start_matches("conn.unready: "),
-        ));
-    }
-    Ok(json!({"platform": "macos", "clone": name, "running": true}))
+        ActionError::coded("conn.unready", error.trim_start_matches("conn.unready: "))
+    })?;
+    Ok(json!({"platform": "macos", "clone": name, "running": true, "address": address}))
 }
 
-fn wake_environment(host: &dyn Host, name: &str) -> Result<conn_guest::Environment, String> {
+fn wake_environment(
+    host: &dyn Host,
+    name: &str,
+) -> Result<(conn_guest::Environment, Option<String>), String> {
     let status = checked(
         host,
         &VmpalCommand::Status {
             name: name.to_owned(),
         },
     )?;
-    if !parse_status(&status.stdout)?.running {
+    let status = parse_status(&status.stdout)?;
+    if !status.running {
         return Err("the VM is not running after vmpal start".into());
     }
-    guest_environment(host, name, 5).or_else(|_| {
+    let environment = guest_environment(host, name, 5).or_else(|_| {
         // Unlike create, wake must preserve Conn's state and signing keys. Without -k a running job is left alone.
         let kickstart = guest_command(
             name,
@@ -983,7 +985,8 @@ fn wake_environment(host: &dyn Host, name: &str) -> Result<conn_guest::Environme
         );
         let _ = host.run(&kickstart);
         guest_environment(host, name, CONN_READY_SECS)
-    })
+    })?;
+    Ok((environment, status.address))
 }
 
 /// `instance.destroy`: turns the VM off and deletes it, then deletes the Instance's host mirror. A VM already gone is

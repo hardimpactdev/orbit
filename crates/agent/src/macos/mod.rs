@@ -835,7 +835,9 @@ async fn serve(
     }));
 
     // Recover clone identities and addresses before opening the bridge or taking new orders.
-    nats::restore_ai_clones(&ctx, &shutdown).await;
+    let credentials =
+        orbit_ai_forwarder::CredentialClient::new(client.clone(), &subject_prefix, &node);
+    nats::restore_ai_clones(&ctx, &shutdown, credentials).await;
     // A converge never outlives its process: its work and verify clones go before any order runs.
     if !shutdown.is_cancelled() {
         nats::sweep_converge_orphans(&ctx, &shutdown).await;

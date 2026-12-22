@@ -80,29 +80,24 @@ impl InstanceCredentials {
         let row = host
             .database()?
             .query(
-                "SELECT credential_sha256, revoked_at IS NOT NULL, guarded
+                "SELECT credential_sha256, revoked_at IS NOT NULL, guarded, credential IS NULL AND issued_at IS NULL
                  FROM ai_router_instance_credentials WHERE instance_id = ?1",
             )
             .bind(id)
             .select_one()
             .await
             .map_err(|_| unavailable())?;
-        let Some(row) = row else {
-            return Ok(CredentialDecision::Unknown);
-        };
-        let digest: Option<String> = row.try_get(0).map_err(|_| unavailable())?;
-        let revoked: bool = row.try_get(1).map_err(|_| unavailable())?;
-        let guarded: bool = row.try_get(2).map_err(|_| unavailable())?;
-        Ok(if revoked {
-            CredentialDecision::Revoked
-        } else if digest.is_some_and(|digest| digest == sha256(credential.expose())) {
-            CredentialDecision::Verified {
-                instance_id: id,
-                guarded,
-            }
-        } else {
-            CredentialDecision::Unknown
-        })
+        let record = row
+            .map(|row| -> HostResult<VerificationRecord> {
+                Ok(VerificationRecord {
+                    digest: row.try_get(0).map_err(|_| unavailable())?,
+                    revoked: row.try_get(1).map_err(|_| unavailable())?,
+                    guarded: row.try_get(2).map_err(|_| unavailable())?,
+                    never_issued: row.try_get(3).map_err(|_| unavailable())?,
+                })
+            })
+            .transpose()?;
+        Ok(verification(&instance, credential, record))
     }
 
     /// Revokes the Instance's credential durably, even one never issued. Only [`Self::reissue`] restores access.
@@ -173,6 +168,45 @@ impl InstanceCredentials {
             return Err(mismatch(id));
         }
         Ok(())
+    }
+}
+
+/// Verification reads only the digest and metadata, never the encrypted secret.
+struct VerificationRecord {
+    digest: Option<String>,
+    revoked: bool,
+    guarded: bool,
+    never_issued: bool,
+}
+
+fn verification(
+    instance: &InstanceFacts,
+    credential: &InstanceCredential,
+    record: Option<VerificationRecord>,
+) -> CredentialDecision {
+    let instance_id = instance.id;
+    let unissued = |guarded| CredentialDecision::Unissued {
+        instance_id,
+        guarded: instance.restricted || guarded,
+    };
+    let Some(record) = record else {
+        return unissued(false);
+    };
+    if record.revoked {
+        CredentialDecision::Revoked
+    } else if record.never_issued && record.digest.is_none() {
+        // A task guard can create a row before the first credential fetch.
+        unissued(record.guarded)
+    } else if record
+        .digest
+        .is_some_and(|digest| digest == sha256(credential.expose()))
+    {
+        CredentialDecision::Verified {
+            instance_id,
+            guarded: record.guarded,
+        }
+    } else {
+        CredentialDecision::Unknown
     }
 }
 
@@ -404,6 +438,57 @@ mod tests {
             starting_commit: None,
             vm_template: Some("mac-base".into()),
         }
+    }
+
+    #[test]
+    fn mac_credential_only_absent_and_guard_only_records_are_unissued() {
+        let vm = task_vm();
+        let key = generate(vm.id).unwrap();
+        let unissued = CredentialDecision::Unissued {
+            instance_id: vm.id,
+            guarded: true,
+        };
+        let check = |record| verification(&vm, &key, record);
+        assert_eq!(check(None), unissued);
+        let empty = || VerificationRecord {
+            digest: None,
+            revoked: false,
+            guarded: true,
+            never_issued: true,
+        };
+        assert_eq!(check(Some(empty())), unissued);
+        assert_eq!(
+            check(Some(VerificationRecord {
+                revoked: true,
+                ..empty()
+            })),
+            CredentialDecision::Revoked
+        );
+        assert_eq!(
+            check(Some(VerificationRecord {
+                never_issued: false,
+                ..empty()
+            })),
+            CredentialDecision::Unknown
+        );
+        let issued = || VerificationRecord {
+            digest: Some(sha256(key.expose())),
+            never_issued: false,
+            ..empty()
+        };
+        assert_eq!(
+            check(Some(issued())),
+            CredentialDecision::Verified {
+                instance_id: vm.id,
+                guarded: true
+            }
+        );
+        let placeholder =
+            InstanceCredential::new(orbit_ai_forwarder::placeholder("seed", "instance-42"));
+        assert_eq!(
+            verification(&vm, &placeholder, Some(issued())),
+            CredentialDecision::Unknown
+        );
     }
 
     #[test]

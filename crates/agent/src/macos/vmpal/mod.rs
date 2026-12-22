@@ -1013,7 +1013,13 @@ mod tests {
                 mac.host.answer("start", exit_error("VM didn't start"));
                 mac.host.answer("exec", exit_error("not ready"));
             }
-            lifecycle::wake(
+            mac.host.answer(
+                "status",
+                lifecycle::fake::ok(
+                    r#"{"state":"running","vm":{"internetAddress":"192.168.64.10"}}"#,
+                ),
+            );
+            let output = lifecycle::wake(
                 &mac.host,
                 &mac.ports,
                 &mac.routes,
@@ -1022,6 +1028,7 @@ mod tests {
                 }),
             )
             .unwrap();
+            assert_eq!(output["address"], "192.168.64.10");
             let commands = mac
                 .host
                 .runs

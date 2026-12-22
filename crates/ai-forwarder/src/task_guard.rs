@@ -196,6 +196,13 @@ pub enum CredentialDecision {
         /// The Hub tagged the container as guarded. An untagged development or feature Instance can use every model.
         guarded: bool,
     },
+    /// Read-only verification found no issued credential. This does not authenticate the key.
+    Unissued {
+        /// The Instance served by this node.
+        instance_id: i64,
+        /// Whether the Instance must pass the task guard.
+        guarded: bool,
+    },
     /// The Instance's credential was revoked. Only an explicit reissue restores access.
     Revoked,
     /// The presented credential is not the Instance's current one.
