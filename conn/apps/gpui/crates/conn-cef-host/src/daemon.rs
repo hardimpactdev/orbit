@@ -871,15 +871,7 @@ mod tests {
         // Fill each client's socket: nobody reads, so a `SHUTDOWN` cannot fit.
         let mut stalled = BTreeMap::new();
         for (id, mut host) in (1..).zip(hosts) {
-            let chunk = vec![0u8; 64 * 1024];
-            while host
-                .send_until(
-                    &chunk,
-                    None,
-                    Some(Instant::now() + Duration::from_millis(20)),
-                )
-                .is_ok()
-            {}
+            stall(&mut host);
             stalled.insert(id, host);
         }
         let started = Instant::now();
@@ -892,18 +884,22 @@ mod tests {
     }
 
     /// Fills `host`'s way to its client, whose end never reads, until not one byte more fits.
+    /// Raw non-blocking writes on a duplicate of its socket: a framed send cut by a deadline
+    /// would poison `host` (`IpcError::Poisoned`), and the stall must leave it a live connection
+    /// that is merely full.
     fn stall(host: &mut Connection) {
+        use std::io::Write as _;
+        let mut raw = std::os::unix::net::UnixStream::from(
+            host.as_fd().try_clone_to_owned().expect("dup the socket"),
+        );
+        // The flag is the socket's, shared with `host`: set back before returning.
+        raw.set_nonblocking(true).expect("non-blocking");
         for size in [64 * 1024, 4096, 256, 1] {
             let chunk = vec![0u8; size];
-            while host
-                .send_until(
-                    &chunk,
-                    None,
-                    Some(Instant::now() + Duration::from_millis(20)),
-                )
-                .is_ok()
-            {}
+            while raw.write(&chunk).is_ok_and(|written| written > 0) {}
         }
+        raw.set_nonblocking(false).expect("blocking again");
+        assert!(!host.is_poisoned(), "a full connection, not a cut one");
     }
 
     /// Client `conn` creates a page and is its controller; returns the page.
