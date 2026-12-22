@@ -791,7 +791,11 @@ impl EmbeddedDocumentCard {
                 self.applied = false;
                 self.apply_src(cx);
             }
-            SurfaceEvent::UserInput => self.last_input = Some(Instant::now()),
+            SurfaceEvent::UserInput => {
+                let now = Instant::now();
+                self.last_input = Some(now);
+                conn_ui::activity::note_user_input_at(now);
+            }
             SurfaceEvent::Message(message) => self.on_page_message(message, cx),
             // Only web panels hold their surface to an origin.
             SurfaceEvent::OpenTab(_)

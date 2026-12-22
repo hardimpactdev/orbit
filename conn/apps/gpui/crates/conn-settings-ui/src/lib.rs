@@ -156,6 +156,9 @@ pub enum SettingsEvent {
     OrbitToggleSyncWorkspaces(bool),
     OrbitToggleSyncAppearance(bool),
     OrbitToggleSyncDesktopSettings(bool),
+    /// General → "Reload updates when idle": this device's opt-in to swapping in an installed
+    /// update by itself while nothing is going on (off by default).
+    AutoReloadWhenIdle(bool),
     Close,
 }
 
@@ -212,6 +215,8 @@ pub struct SettingsModal {
     active_theme_id: String,
     reduce_transparency: bool,
     persist_composer_context_strip: bool,
+    /// This device's idle auto-reload opt-in, as `conn-app` last saved it (off by default).
+    auto_reload_when_idle: bool,
     connection: SettingsConnectionInfo,
     orbit: OrbitSettingsInfo,
     themes: Vec<ThemeOption>,
@@ -377,6 +382,7 @@ impl SettingsModal {
             active_theme_id: active_theme_id.into(),
             reduce_transparency,
             persist_composer_context_strip,
+            auto_reload_when_idle: false,
             connection,
             orbit,
             themes,
@@ -514,6 +520,29 @@ impl SettingsModal {
     fn toggle_reduce_transparency(&mut self, cx: &mut Context<'_, Self>) {
         self.reduce_transparency = !self.reduce_transparency;
         cx.emit(SettingsEvent::ReduceTransparency(self.reduce_transparency));
+        cx.notify();
+    }
+
+    /// Shows this device's saved idle auto-reload opt-in.
+    pub fn set_auto_reload_when_idle(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
+        if self.auto_reload_when_idle != enabled {
+            self.auto_reload_when_idle = enabled;
+            cx.notify();
+        }
+    }
+
+    /// The idle auto-reload switch as shown.
+    #[must_use]
+    pub fn auto_reload_when_idle(&self) -> bool {
+        self.auto_reload_when_idle
+    }
+
+    /// Flips the idle auto-reload opt-in and tells `conn-app`, which saves it.
+    pub fn toggle_auto_reload_when_idle(&mut self, cx: &mut Context<'_, Self>) {
+        self.auto_reload_when_idle = !self.auto_reload_when_idle;
+        cx.emit(SettingsEvent::AutoReloadWhenIdle(
+            self.auto_reload_when_idle,
+        ));
         cx.notify();
     }
 
@@ -713,7 +742,7 @@ impl SettingsModal {
             self.render_search_results(&needle, cx)
         } else {
             match self.active_page {
-                SettingsPage::General => self.render_general_page(),
+                SettingsPage::General => self.render_general_page(cx),
                 SettingsPage::Appearance => self.render_appearance_page(cx),
                 SettingsPage::Terminal => self.render_terminal_page(cx),
                 SettingsPage::Editor => self.render_editor_page(cx),
@@ -757,9 +786,29 @@ impl SettingsModal {
             )
     }
 
-    fn render_general_page(&self) -> AnyElement {
+    fn render_general_page(&self, cx: &mut Context<'_, Self>) -> AnyElement {
         let muted = hsla(self.tokens.muted_foreground_raised);
+        let entity = cx.entity();
+        let auto_reload_switch = pill_switch(
+            "conn-settings-auto-reload-when-idle",
+            self.auto_reload_when_idle,
+            &self.tokens,
+            move |_window, cx| {
+                entity.update(cx, |this, cx| this.toggle_auto_reload_when_idle(cx));
+            },
+        );
         let rows = vec![
+            settings_row(
+                "Reload updates when idle",
+                Some(
+                    "Swap in an installed update by itself once Conn has been idle, with no \
+                     terminal, query, stream, dictation or agent request running. Off by \
+                     default; the update button always works.",
+                ),
+                auto_reload_switch.into_any_element(),
+                &self.tokens,
+                &self.geometry,
+            ),
             settings_row(
                 "Application",
                 Some("Conn native desktop shell powered by Rust and GPUI."),
@@ -2446,5 +2495,94 @@ mod tests {
         cx.update_window(window, |_, w, cx| w.render_frame(cx))
             .expect("Settings -> Connections render frame failed");
         let _ = modal;
+    }
+
+    #[gpui_kit::test]
+    fn the_idle_auto_reload_switch_is_off_by_default_and_emits_its_choice(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+        use gpui_kit::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+
+        use super::{SettingsConnectionInfo, SettingsEvent, SettingsModal, SettingsPage};
+
+        let tokens = conn_theme::Tokens::derive(
+            &conn_theme::theme_by_id("dark-ocean").expect("dark-ocean built-in theme missing"),
+        );
+        let (window, modal) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Point::default(),
+                        size(px(1200.0), px(840.0)),
+                    ))),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut m = SettingsModal::new(
+                            "dark-ocean",
+                            tokens.clone(),
+                            false,
+                            false,
+                            SettingsConnectionInfo::default(),
+                            None,
+                            Vec::new(),
+                            (None, String::new()),
+                            crate::orbit_info::OrbitSettingsInfo::default(),
+                            &[],
+                            window,
+                            cx,
+                        );
+                        m.select_page(SettingsPage::General, cx);
+                        m
+                    })
+                },
+            )
+            .expect("failed opening settings test window")
+        });
+        let events: Rc<RefCell<Vec<SettingsEvent>>> = Rc::default();
+        let seen = Rc::clone(&events);
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&modal, move |_, event: &SettingsEvent, _| {
+                seen.borrow_mut().push(event.clone());
+            })
+        });
+        assert!(
+            !cx.read(|cx| modal.read(cx).auto_reload_when_idle()),
+            "off by default"
+        );
+        cx.update_window(window, |_, w, cx| w.render_frame(cx))
+            .expect("render");
+        let shown = cx
+            .update_window(window, |_, w, _| {
+                w.elements()
+                    .iter()
+                    .any(|e| e.label() == Some("Auto reload when idle"))
+            })
+            .expect("window");
+        assert!(shown, "General shows the switch");
+
+        cx.update(|cx| modal.update(cx, |m, cx| m.toggle_auto_reload_when_idle(cx)));
+        cx.update(|cx| modal.update(cx, |m, cx| m.toggle_auto_reload_when_idle(cx)));
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                SettingsEvent::AutoReloadWhenIdle(true),
+                SettingsEvent::AutoReloadWhenIdle(false)
+            ]
+        );
+        // The saved choice shows without emitting anything.
+        cx.update(|cx| modal.update(cx, |m, cx| m.set_auto_reload_when_idle(true, cx)));
+        assert!(cx.read(|cx| modal.read(cx).auto_reload_when_idle()));
+        assert_eq!(events.borrow().len(), 2);
     }
 }

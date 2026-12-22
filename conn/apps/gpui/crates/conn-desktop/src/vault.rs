@@ -8,7 +8,7 @@
 //! disk and live only for the single database open or browser fill call.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -508,6 +508,33 @@ const UNAVAILABLE: &str = "Vault is unavailable on this Mac. Open or update Vaul
 const TIMED_OUT: &str = "Vault did not answer in time.";
 const INTERRUPTED: &str = "Vault stopped answering. Try again.";
 
+/// Vault requests that may show Vault's own UI (an unlock prompt, Touch ID, a passkey panel) and
+/// have not ended yet, across the process.
+static INTERACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// How many Vault ceremonies (requests that may prompt the person) are in flight now. Commander's
+/// idle-gated auto-reload never swaps the app under one.
+#[must_use]
+pub fn interactive_in_flight() -> usize {
+    INTERACTIVE.load(Ordering::Acquire)
+}
+
+/// Counts one interactive request for as long as it lives, however its future ends.
+struct InteractiveGuard;
+
+impl InteractiveGuard {
+    fn begin() -> Self {
+        INTERACTIVE.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for InteractiveGuard {
+    fn drop(&mut self) {
+        INTERACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Client for the Vault Mac app.
 ///
 /// Every call sends one request through the client's [`VaultTransport`] and waits for its one
@@ -802,6 +829,7 @@ impl VaultClient {
         if options.is_empty() || options.len() > PASSKEY_OPTIONS_MAX_BYTES {
             return Err(PasskeyError::NotSupported);
         }
+        let _ceremony = InteractiveGuard::begin();
         let request_id = next_request_id();
         let body = serde_json::to_vec(&PasskeyBridgeRequest {
             version: 1,
@@ -841,6 +869,8 @@ impl VaultClient {
             field,
             allow_unlock,
         };
+        // A request that may unlock may prompt the person.
+        let _ceremony = allow_unlock.then(InteractiveGuard::begin);
         let body = serde_json::to_vec(&payload)
             .map_err(|_| VaultError::new(VaultErrorKind::Error, "Vault request is invalid."))?;
         // One deadline per request: human-length when Vault may prompt, short when it never does.

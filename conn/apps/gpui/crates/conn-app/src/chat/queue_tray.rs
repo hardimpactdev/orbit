@@ -300,6 +300,16 @@ pub(super) struct QueueState {
 }
 
 impl QueueState {
+    /// The queued-message menu is open.
+    pub(super) fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    /// A queued run is being dragged over the tray.
+    pub(super) fn dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
     pub(super) fn new() -> Self {
         Self {
             menu: None,

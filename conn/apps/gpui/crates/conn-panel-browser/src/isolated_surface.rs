@@ -1265,6 +1265,7 @@ impl crate::web_pointer::WebPointer for IsolatedSurface {
                 map_modifiers(event.modifiers, Some(event.button), false),
             );
         }
+        conn_ui::activity::note_user_input();
         cx.emit(SurfaceEvent::UserInput);
     }
 
@@ -1382,6 +1383,7 @@ impl IsolatedSurface {
         if !self.focus_handle.is_focused(window) {
             return;
         }
+        conn_ui::activity::note_user_input();
         cx.emit(SurfaceEvent::UserInput);
         let guard = self.view.borrow();
         let Some(view) = guard.as_ref() else {

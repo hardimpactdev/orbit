@@ -573,6 +573,14 @@ impl fmt::Display for PullRequestCodeRefusal {
     }
 }
 
+/// What [`RightPanel::busy_subsystems`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BusySubsystems {
+    pub(crate) live_local_pty: bool,
+    pub(crate) database_busy: bool,
+    pub(crate) device_stream: bool,
+}
+
 /// Right-panel GPUI entity mounted inside Conn's right-panel card.
 #[expect(
     unreachable_pub,
@@ -2959,6 +2967,32 @@ impl RightPanel {
             });
         }
         self.server_config = Some(config);
+    }
+
+    /// Whether the panel header's add menu is open.
+    pub(crate) fn header_menu_open(&self) -> bool {
+        self.add_menu_open
+    }
+
+    /// What the right panel's subsystems hold that an app reload would cut off: a live local
+    /// shell, Database work (a running query, unsaved SQL, a failed save, a waiting query) and a
+    /// live device or Mac screen stream. A panel that is not mounted holds nothing.
+    pub(crate) fn busy_subsystems(&self, cx: &gpui_kit::App) -> BusySubsystems {
+        #[cfg(feature = "panel-database")]
+        let database_busy = self
+            .database
+            .as_ref()
+            .is_some_and(|database| database.read(cx).has_active_or_unsaved_query());
+        #[cfg(not(feature = "panel-database"))]
+        let database_busy = false;
+        BusySubsystems {
+            live_local_pty: self.terminal.read(cx).has_live_local_pty(),
+            database_busy,
+            device_stream: self
+                .device
+                .as_ref()
+                .is_some_and(|device| device.read(cx).has_active_stream()),
+        }
     }
 
     /// The terminal view, which the shell also hosts as a bottom drawer under the chat.

@@ -236,6 +236,24 @@ impl LockedQueue {
         Ok(Appended::Queued(replay))
     }
 
+    /// Empties the queue and reopens it: the records and the closed mark go, so a later
+    /// handover of the same channel starts from nothing. Call it only after draining what the
+    /// queue held, under the commit lock.
+    ///
+    /// # Errors
+    ///
+    /// A removal's error other than a missing file.
+    pub fn reset(&self) -> io::Result<()> {
+        for name in [QUEUE_FILE, CLOSED] {
+            match std::fs::remove_file(self.dir.join(name)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
     /// Closes the queue and returns every record (the take-over drain).
     ///
     /// # Errors

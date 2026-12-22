@@ -1503,3 +1503,89 @@ impl gpui_kit::Render for LabFrame {
 fn point_at(x: f32, y: f32) -> Point<Pixels> {
     gpui_kit::point(px(x), px(y))
 }
+
+fn busy(cx: &mut TestAppContext, panel: &Entity<DatabasePanel>) -> bool {
+    cx.read(|cx| panel.read(cx).has_active_or_unsaved_query())
+}
+
+#[gpui_kit::test]
+fn an_idle_panel_blocks_no_reload(cx: &mut TestAppContext) {
+    let (_window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
+    assert!(!busy(cx, &panel));
+}
+
+#[gpui_kit::test]
+fn a_query_waiting_for_its_thread_counts_as_busy_until_it_goes(cx: &mut TestAppContext) {
+    let (_window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
+    let owner = conn_state::PanelOwner::new("env-a", "thread-elsewhere");
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel
+                .queue_sql(&owner, "select 1".to_owned(), cx)
+                .expect("queued");
+        })
+    });
+    assert!(
+        busy(cx, &panel),
+        "an accepted query waits in PendingQueries"
+    );
+    cx.update(|cx| panel.update(cx, |panel, _| panel.forget_owner(&owner)));
+    assert!(!busy(cx, &panel));
+}
+
+#[gpui_kit::test]
+fn a_failed_save_of_the_sql_counts_as_unsaved(cx: &mut TestAppContext) {
+    let (_window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
+    cx.update(|cx| panel.update(cx, |panel, _| panel.note_persisted_for_test(false)));
+    assert!(
+        busy(cx, &panel),
+        "SQL the store could not write lives only here"
+    );
+    cx.update(|cx| panel.update(cx, |panel, _| panel.note_persisted_for_test(true)));
+    assert!(!busy(cx, &panel));
+}
+
+/// The in-flight count `run_sql` and `run_agent_query` keep around each runner call. A real
+/// runner call is not started here: its answer comes on the shared Tokio runtime, which the
+/// deterministic test scheduler refuses (and aborts on once the test has ended).
+#[gpui_kit::test]
+fn a_running_query_counts_as_busy(cx: &mut TestAppContext) {
+    let (_window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
+    cx.update(|cx| {
+        panel.update(cx, |panel, _| {
+            panel.begin_query();
+            panel.begin_query();
+        })
+    });
+    assert!(busy(cx, &panel), "two runs have not answered yet");
+    cx.update(|cx| panel.update(cx, |panel, _| panel.end_query()));
+    assert!(
+        busy(cx, &panel),
+        "a superseded run still holds its connection"
+    );
+    cx.update(|cx| {
+        panel.update(cx, |panel, _| {
+            panel.end_query();
+            panel.end_query();
+        })
+    });
+    assert!(!busy(cx, &panel), "the count never goes below zero");
+}
+
+#[gpui_kit::test]
+fn sql_typed_with_nowhere_to_file_it_is_unsaved(cx: &mut TestAppContext) {
+    let (window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.set_project(None, None, cx)));
+    cx.update_window(window, |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.sql_input.update(cx, |state, cx| {
+                state.set_value("select 2", window, cx);
+                // What a keystroke in the editor reports.
+                cx.emit(gpui_kit::component::input::InputEvent::Change);
+            });
+        });
+    })
+    .expect("window");
+    cx.run_until_parked();
+    assert!(busy(cx, &panel), "no project or connection holds this SQL");
+}

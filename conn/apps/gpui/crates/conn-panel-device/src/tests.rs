@@ -1024,3 +1024,19 @@ fn panel_teardown_announces_lost_focus(cx: &mut TestAppContext) {
     cx.update(|cx| panel.update(cx, |p, cx| p.vm_close(cx)));
     rt.shutdown_background();
 }
+
+#[test]
+fn only_an_uncancelled_stream_is_live() {
+    use super::stream_live;
+    assert!(!stream_live(None, None), "no session");
+    assert!(stream_live(Some(false), None), "a live device stream");
+    assert!(stream_live(None, Some(false)), "a live Mac screen");
+    assert!(!stream_live(Some(true), Some(true)), "both cancelled");
+    assert!(stream_live(Some(true), Some(false)));
+}
+
+#[gpui_kit::test]
+fn a_panel_without_a_stream_has_no_active_stream(cx: &mut TestAppContext) {
+    let (_window, panel) = mount(cx);
+    assert!(!cx.read(|cx| panel.read(cx).has_active_stream()));
+}

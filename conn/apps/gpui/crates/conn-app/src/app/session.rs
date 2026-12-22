@@ -524,6 +524,8 @@ impl ConnApp {
             }
         });
         self._update_check_task = Some(task);
+        // Idle auto-reload swaps the installed update in by itself, on this device's opt-in.
+        self.start_auto_reload_poll(window, cx);
     }
 
     /// Flushes all local screen/draft/sidebar/panel state immediately, spawns a clean detached

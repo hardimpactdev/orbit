@@ -6,6 +6,7 @@
 use std::sync::LazyLock;
 
 pub mod a11y;
+pub mod activity;
 pub mod chrome;
 pub mod color;
 pub mod controls;

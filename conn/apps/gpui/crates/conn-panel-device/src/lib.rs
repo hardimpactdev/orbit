@@ -191,6 +191,12 @@ pub struct DevicePanel {
     vm: vm_screen::VmState,
 }
 
+/// Whether a device or Mac screen stream is live: a session is held and was not cancelled.
+/// `None` is no session; `Some(cancelled)` a held one.
+fn stream_live(device: Option<bool>, vm: Option<bool>) -> bool {
+    device.is_some_and(|cancelled| !cancelled) || vm.is_some_and(|cancelled| !cancelled)
+}
+
 impl EventEmitter<AnnotationAction> for DevicePanel {}
 
 impl std::fmt::Debug for DevicePanel {
@@ -223,6 +229,21 @@ impl Drop for DevicePanel {
 }
 
 impl DevicePanel {
+    /// Whether a device stream (simulator or emulator screen and input) or a Mac VM screen is
+    /// live. Commander's idle-gated auto-reload waits while this holds.
+    #[must_use]
+    pub fn has_active_stream(&self) -> bool {
+        stream_live(
+            self.stream_session
+                .as_ref()
+                .map(StreamSessionHandle::is_cancelled),
+            self.vm
+                .stream
+                .as_ref()
+                .map(vm_stream::VmStreamHandle::is_cancelled),
+        )
+    }
+
     pub fn new(
         tokens: Tokens,
         connection: Option<Connection>,

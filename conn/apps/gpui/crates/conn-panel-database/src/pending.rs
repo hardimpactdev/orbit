@@ -71,6 +71,11 @@ impl PendingQueries {
         Some(self.queries.remove(index).1)
     }
 
+    /// Whether any thread has an accepted query still waiting to land.
+    pub(super) fn is_empty(&self) -> bool {
+        self.queries.is_empty()
+    }
+
     /// Drops a deleted thread's query.
     pub(super) fn forget(&mut self, owner: &PanelOwner) {
         self.queries.retain(|(waiting, _)| waiting != owner);

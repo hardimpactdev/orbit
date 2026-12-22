@@ -905,24 +905,36 @@ mod over_xpc {
 
     #[tokio::test]
     async fn a_timeout_cancels_the_session_and_frees_the_slot() -> TestResult {
-        let fixture = Fixture::start(Mode::Hang).ok_or("fixture")?;
-        let client = xpc_client(&fixture).with_timeout(Duration::from_millis(300));
-        let err = client
-            .call(frame(), Duration::from_millis(300))
-            .await
-            .unwrap_err();
-        assert_eq!(err.message, TIMED_OUT);
-        settled(&fixture, 1).await;
-        let started = Instant::now();
-        while fixture.stats().sessions_ended < 1 {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "session never ended"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // The deadline covers the session's setup too. Under load (other XPC tests' sessions
+        // queued on the same listeners) it can pass before the fixture has even accepted the
+        // session: then nothing reached Vault and there is no session to end. Such an attempt
+        // still times out and frees its slot; the scenario runs again on a fresh fixture until
+        // the frame reached Vault before the deadline, and only then is the cancel checked.
+        for _ in 0..20 {
+            let fixture = Fixture::start(Mode::Hang).ok_or("fixture")?;
+            let client = xpc_client(&fixture).with_timeout(Duration::from_millis(300));
+            let err = client
+                .call(frame(), Duration::from_millis(300))
+                .await
+                .unwrap_err();
+            assert_eq!(err.message, TIMED_OUT);
+            settled(&fixture, 1).await;
+            assert_eq!(client.slots.available_permits(), MAX_IN_FLIGHT);
+            if fixture.stats().frames == 0 {
+                continue;
+            }
+            let started = Instant::now();
+            while fixture.stats().sessions_ended < 1 {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "session never ended: {:?}",
+                    fixture.stats()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            return Ok(());
         }
-        assert_eq!(client.slots.available_permits(), MAX_IN_FLIGHT);
-        Ok(())
+        Err("no attempt reached Vault before its deadline".into())
     }
 
     #[tokio::test]
@@ -970,4 +982,11 @@ mod over_xpc {
 async fn off_macos_the_default_client_reports_vault_unavailable() {
     let response = VaultClient::new().login_status().await;
     assert_eq!(response.status, VaultLoginsStatus::Unavailable);
+}
+
+#[test]
+fn an_interactive_request_counts_as_a_ceremony_until_it_ends() {
+    let guard = super::InteractiveGuard::begin();
+    assert!(super::interactive_in_flight() >= 1);
+    drop(guard);
 }

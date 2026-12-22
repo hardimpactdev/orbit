@@ -164,6 +164,11 @@ impl EventListener for Listener {
     }
 }
 
+/// Whether a session's shell is a live local child: not ended, and not on a server.
+fn local_pty_alive(exited: bool, remote: bool) -> bool {
+    !exited && !remote
+}
+
 /// Live terminal session owned by [`TerminalPanel`]: a local PTY, or a shell on a linked
 /// environment ([`RemoteLink`]). Kills a local child process on drop; a remote shell keeps
 /// running on its server and the next attach picks it up again.
@@ -526,6 +531,16 @@ impl TerminalPanel {
             self.remove_session(key);
         }
         keys.len()
+    }
+
+    /// Whether a local shell this panel started still runs, on screen or parked: its jobs would
+    /// end with the app. A shell on a server (a remote terminal) keeps running there, so it does
+    /// not count. Commander's idle-gated auto-reload waits while this holds.
+    #[must_use]
+    pub fn has_live_local_pty(&self) -> bool {
+        self.sessions
+            .values()
+            .any(|session| local_pty_alive(session.exited, session.remote.is_some()))
     }
 
     /// The keys of the sessions that are not on screen.
@@ -2228,6 +2243,37 @@ mod tests {
             assert_eq!(pad + cell_height / 2.0, 24.0, "cell height {cell_height}");
         }
         assert_eq!(terminal_pad_top(18.0), 15.0);
+    }
+
+    #[gpui_kit::test]
+    fn a_parked_or_shown_live_local_shell_is_a_live_pty(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        let theme = conn_theme::theme_by_id("dark-ocean").expect("dark-ocean is built in");
+        let tokens = Tokens::derive(&theme);
+        let panel = cx.new(|cx| TerminalPanel::new(tokens, cx));
+        let key = |thread: &str| SessionKey {
+            environment: None,
+            thread: Some(thread.to_owned()),
+        };
+        cx.update(|cx| {
+            assert!(!panel.read(cx).has_live_local_pty(), "no session at all");
+            panel.update(cx, |panel, cx| {
+                panel.insert_session_for_test(key("ended"), true, cx);
+            });
+            assert!(!panel.read(cx).has_live_local_pty(), "an ended shell");
+            panel.update(cx, |panel, cx| {
+                panel.insert_session_for_test(key("parked-live"), false, cx);
+            });
+            assert!(panel.read(cx).has_live_local_pty(), "a parked live shell");
+        });
+    }
+
+    #[test]
+    fn only_a_live_local_shell_counts_as_a_live_pty() {
+        assert!(local_pty_alive(false, false), "a running local shell");
+        assert!(!local_pty_alive(true, false), "an ended local shell");
+        assert!(!local_pty_alive(false, true), "a shell on the server");
+        assert!(!local_pty_alive(true, true));
     }
 
     #[test]
