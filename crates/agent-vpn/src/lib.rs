@@ -57,7 +57,8 @@ use serde_json::{Value, json};
 
 pub use host::Host;
 pub use netlink::RouteMonitor;
-pub use peer::{Input as PeerInput, LAN_PROBE_DEADLINE, ProbeOutcome};
+pub use orbit_proto::lan_route::{LAN_PROBE_DEADLINE, ProbeOutcome, SettleOutcome};
+pub use peer::Input as PeerInput;
 use zone::Zone;
 
 /// The WireGuard peers, transport ports and, from a Hub that publishes DNS through the hub, the private DNS zone for
@@ -176,8 +177,8 @@ pub fn probe_lan_peers(host: &Host) -> Result<ProbeOutcome, String> {
 }
 
 /// Phase 2 of Cluster LAN peer path selection: promotes LAN peers with a fresh handshake to `/32`
-/// and removes LAN peers without one under the WireGuard lock. Answers whether any peer changed.
-pub fn settle_lan_peers(host: &Host) -> Result<bool, String> {
+/// and removes LAN peers without one under the WireGuard lock. Reports changes and any new probe window.
+pub fn settle_lan_peers(host: &Host) -> Result<SettleOutcome, String> {
     locked(host, || peer::settle_lan_peers_at(host, peer::unix_now()))
 }
 

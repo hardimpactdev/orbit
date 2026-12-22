@@ -525,10 +525,12 @@ async fn serve() -> anyhow::Result<()> {
     // Each running Instance's Station reconciliation outcome, which the observer reports.
     let deferred_stations =
         std::sync::Arc::new(orbit_agent::conn_guest::DeferredStationSet::default());
+    let lan_shutdown = tokio_util::sync::CancellationToken::new();
     let lan_peers = tokio::spawn(lan_peers::run(
         config.roles.clone(),
         std::sync::Arc::clone(&lan_peers_trigger),
         std::sync::Arc::clone(&changed),
+        lan_shutdown.clone(),
     ));
     tokio::spawn(observer::state::run(
         js,
@@ -687,7 +689,7 @@ async fn serve() -> anyhow::Result<()> {
     let _ = deferred_shutdown_tx.send(true);
     deferred_station_sweep.abort();
     let _ = deferred_station_sweep.await;
-    lan_peers.abort();
+    lan_shutdown.cancel();
     let _ = lan_peers.await;
     host_station_registration.abort();
     let _ = host_station_registration.await;

@@ -8,6 +8,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// One direct Cluster LAN WireGuard peer delivered to a Cluster member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +77,145 @@ pub fn decide_promoted_peer_route(
     }
 }
 
+/// One-shot deadline after adding or re-probing Cluster LAN peers (with `PersistentKeepalive = 25`)
+/// before checking for a WireGuard handshake to decide LAN promotion vs removal.
+pub const LAN_PROBE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// WireGuard session lifetime (`REJECT_AFTER_TIME`): a peer keeping its tunnel alive renews its
+/// handshake roughly every two minutes, so a handshake older than 180 s means no live session.
+pub const HANDSHAKE_LIFETIME: Duration = Duration::from_secs(180);
+
+/// Whether a WireGuard handshake age still represents a live session.
+#[must_use]
+pub fn handshake_fresh(age: Option<Duration>) -> bool {
+    age.is_some_and(|age| age <= HANDSHAKE_LIFETIME)
+}
+
+/// Phase of Cluster LAN peer path selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanPhase {
+    /// Add LAN peers with empty `AllowedIPs` and `PersistentKeepalive = 25` so WireGuard initiates
+    /// a handshake without carrying traffic yet; preserve already-promoted LAN peers whose endpoint
+    /// still matches and whose handshake is fresh.
+    Probe,
+    /// Promote LAN peers with a fresh handshake to their `<wireguard_ip>/32` route, and remove any
+    /// LAN peer without a fresh handshake so traffic keeps going through the hub.
+    Settle,
+}
+
+/// Outcome of probing Cluster LAN peers on a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// No Cluster LAN peers are configured (or this interface is not an active peer tunnel).
+    Idle,
+    /// Every configured LAN peer is already promoted with a fresh handshake; no settle wait needed.
+    Settled,
+    /// At least one LAN peer is probing with empty `AllowedIPs` and must be settled after
+    /// [`LAN_PROBE_DEADLINE`].
+    NeedsSettle,
+}
+
+/// Result of applying a one-shot settle pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleOutcome {
+    /// No peer changed.
+    Unchanged,
+    /// Peer changes are ready to publish.
+    Changed,
+    /// A route changed during probing and a new probe needs its own deadline.
+    Reprobing,
+}
+
+/// Route pinned for a promoted peer or for an in-flight probe.
+/// Promoted entries retain the original flat Linux route file format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanRouteRecord {
+    #[serde(flatten)]
+    pub route: EndpointRoute,
+    /// Original initiation time in the same clock as the live handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_started_at: Option<Duration>,
+}
+
+/// Live session compared with the desired endpoint and host route by the platform.
+#[derive(Debug, Clone, Copy)]
+pub struct LanSession {
+    pub endpoint_matches: bool,
+    pub promoted: bool,
+    pub last_handshake: Option<Duration>,
+}
+
+/// Desired state of one dynamic peer. Static peers are excluded by the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanDecision {
+    /// Keep or install the direct host route.
+    Direct,
+    /// Empty allowed IPs. Reset discards the old session before adding the peer.
+    Probe { reset: bool, started_at: Duration },
+    /// Withdraw the peer, including keepalives.
+    Remove,
+}
+
+/// Decide one peer's path using timestamps from a single clock.
+#[must_use]
+pub fn decide_lan_peer(
+    phase: LanPhase,
+    now: Duration,
+    required_source: Option<Ipv4Addr>,
+    live: Option<LanSession>,
+    recorded: Option<&LanRouteRecord>,
+    current: Option<&EndpointRoute>,
+) -> LanDecision {
+    if let Some(ip) = required_source
+        && current.and_then(|route| route.source_ip) != Some(IpAddr::V4(ip))
+    {
+        return LanDecision::Remove;
+    }
+    let handshake = live
+        .filter(|p| p.endpoint_matches)
+        .and_then(|p| p.last_handshake);
+    let fresh = handshake_fresh(handshake.map(|at| now.saturating_sub(at)));
+    let promoted = live.is_some_and(|p| p.promoted);
+    let baseline = recorded
+        .filter(|r| r.probe_started_at.is_none())
+        .map(|r| &r.route);
+    if promoted
+        && fresh
+        && decide_promoted_peer_route(baseline, current) == PromotedRouteAction::Keep
+    {
+        return LanDecision::Direct;
+    }
+
+    let probe = recorded.filter(|r| r.probe_started_at.is_some());
+    let unchanged_start = probe
+        .filter(|r| Some(&r.route) == current)
+        .and_then(|r| r.probe_started_at);
+    if phase == LanPhase::Settle {
+        if let (Some(at), Some(start)) = (handshake, unchanged_start)
+            && fresh
+            && at >= start
+        {
+            return LanDecision::Direct;
+        }
+        // Only a live probe that moved to another route gets another window.
+        if live.is_none() || probe.is_none() || current.is_none() || unchanged_start.is_some() {
+            return LanDecision::Remove;
+        }
+    }
+    if let Some(started_at) = unchanged_start
+        && live.is_some_and(|p| p.endpoint_matches && !p.promoted)
+    {
+        return LanDecision::Probe {
+            reset: false,
+            started_at,
+        };
+    }
+    LanDecision::Probe {
+        reset: live.is_some(),
+        started_at: now,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +275,101 @@ mod tests {
         assert_eq!(
             decide_promoted_peer_route(None, None),
             PromotedRouteAction::Demote
+        );
+    }
+    fn decide(phase: LanPhase, at: u64, start: u64, interface: u32) -> LanDecision {
+        decide_lan_peer(
+            phase,
+            Duration::from_secs(30),
+            None,
+            Some(LanSession {
+                endpoint_matches: true,
+                promoted: false,
+                last_handshake: Some(Duration::from_secs(at)),
+            }),
+            Some(&LanRouteRecord {
+                route: route(2, None),
+                probe_started_at: Some(Duration::from_secs(start)),
+            }),
+            Some(&route(interface, None)),
+        )
+    }
+
+    #[test]
+    fn lan_core_pre_roam_handshake_never_promotes() {
+        assert_eq!(decide(LanPhase::Settle, 19, 20, 2), LanDecision::Remove);
+        assert_eq!(decide(LanPhase::Settle, 21, 20, 2), LanDecision::Direct);
+    }
+
+    #[test]
+    fn lan_core_probe_route_change_resets_peer() {
+        for phase in [LanPhase::Probe, LanPhase::Settle] {
+            assert_eq!(
+                decide(phase, 15, 10, 3),
+                LanDecision::Probe {
+                    reset: true,
+                    started_at: Duration::from_secs(30)
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn lan_core_handshake_after_original_probe_start_promotes() {
+        // One side completes at initiation, the other just after. Both precede the follow-up.
+        for start in [4, 5] {
+            assert_eq!(
+                decide(LanPhase::Probe, 5, start, 2),
+                LanDecision::Probe {
+                    reset: false,
+                    started_at: Duration::from_secs(start)
+                }
+            );
+            assert_eq!(decide(LanPhase::Settle, 5, start, 2), LanDecision::Direct);
+        }
+    }
+
+    #[test]
+    fn lan_core_source_endpoint_and_expiry_gate_direct_routes() {
+        let current = route(2, Some("192.168.6.10"));
+        let session = LanSession {
+            endpoint_matches: true,
+            promoted: true,
+            last_handshake: Some(Duration::from_secs(1)),
+        };
+        for phase in [LanPhase::Probe, LanPhase::Settle] {
+            let check = |ip, age: u64| {
+                decide_lan_peer(
+                    phase,
+                    Duration::from_secs(age + 1),
+                    Some(Ipv4Addr::new(192, 168, 6, ip)),
+                    Some(session),
+                    None,
+                    Some(&current),
+                )
+            };
+            assert_eq!(check(11, 1), LanDecision::Remove);
+            assert_eq!(check(10, 180), LanDecision::Direct);
+            assert_ne!(check(10, 181), LanDecision::Direct);
+        }
+        let pin = LanRouteRecord {
+            route: current.clone(),
+            probe_started_at: Some(Duration::ZERO),
+        };
+        assert_eq!(
+            decide_lan_peer(
+                LanPhase::Settle,
+                Duration::from_secs(2),
+                None,
+                Some(LanSession {
+                    endpoint_matches: false,
+                    promoted: false,
+                    ..session
+                }),
+                Some(&pin),
+                Some(&current)
+            ),
+            LanDecision::Remove
         );
     }
 }

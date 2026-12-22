@@ -6,6 +6,7 @@ use super::super::fixture::{Fixture, OTHER_PRIVATE, PRIVATE, RESOLVED, other_pub
 use super::super::kernel::KernelWg;
 use super::super::peer_dns::{Check, usable_uplink};
 use super::*;
+use crate::LAN_PROBE_DEADLINE;
 
 const HUB: &str = "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHA=";
 
@@ -795,6 +796,7 @@ fn lan_peers_and_listen_port_validate_and_compute_probe_then_settle_desired() {
     );
 
     // Settle phase with a fresh handshake promotes the LAN peer to its /32 AllowedIPs.
+    converge_at(&f.host, &parsed, "probe".into(), now - LAN_PROBE_DEADLINE).unwrap();
     let live_with_handshake = DeviceState {
         peers: vec![crate::kernel::PeerState {
             public_key: keys::decode_public(&peer_key).unwrap(),
@@ -944,7 +946,10 @@ fn lan_peers_promote_on_handshake_remove_on_silence_and_report_paths() {
         50,
     );
 
-    assert!(settle_lan_peers_at(&f.host, settle_now).unwrap());
+    assert_eq!(
+        settle_lan_peers_at(&f.host, settle_now).unwrap(),
+        SettleOutcome::Changed
+    );
     assert!(
         observe(&f.host).is_some(),
         "promoted + removed LAN peer state must observe as converged"
@@ -1064,7 +1069,10 @@ fn non_member_is_unchanged_and_probe_is_idle() {
         probe_lan_peers_at(&f.host, now).unwrap(),
         ProbeOutcome::Idle
     );
-    assert!(!settle_lan_peers_at(&f.host, now).unwrap());
+    assert_eq!(
+        settle_lan_peers_at(&f.host, now).unwrap(),
+        SettleOutcome::Unchanged
+    );
     assert_eq!(f.live_peers(), vec![(HUB.to_owned(), "10.6.0.0/24".into())]);
     let Tunnel::Up { peers, .. } = tunnel(&f.host).unwrap() else {
         panic!("tunnel up");
@@ -1097,7 +1105,10 @@ fn expired_promoted_lan_peer_demotes_on_trigger_and_removes_on_settle() {
         10,
         20,
     );
-    assert!(settle_lan_peers_at(&f.host, t0 + LAN_PROBE_DEADLINE).unwrap());
+    assert_eq!(
+        settle_lan_peers_at(&f.host, t0 + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Changed
+    );
 
     // While handshake is fresh, a network trigger keeps sabre promoted without touching it.
     f.kernel.clear_log();
@@ -1124,7 +1135,10 @@ fn expired_promoted_lan_peer_demotes_on_trigger_and_removes_on_settle() {
     );
 
     // Still no new handshake at settle -> sabre is removed completely.
-    assert!(settle_lan_peers_at(&f.host, expired_at + LAN_PROBE_DEADLINE).unwrap());
+    assert_eq!(
+        settle_lan_peers_at(&f.host, expired_at + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Changed
+    );
     let device = f.kernel.device("orbit").unwrap().unwrap();
     assert!(
         device
@@ -1143,7 +1157,10 @@ fn expired_promoted_lan_peer_demotes_on_trigger_and_removes_on_settle() {
         5,
         5,
     );
-    assert!(settle_lan_peers_at(&f.host, later + LAN_PROBE_DEADLINE).unwrap());
+    assert_eq!(
+        settle_lan_peers_at(&f.host, later + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Changed
+    );
     assert_eq!(
         f.kernel.endpoint_of("orbit", &peer_key),
         Some("192.168.6.99:51820".parse().unwrap())
@@ -1210,7 +1227,10 @@ fn hub_switch_leaves_new_hub_intact_across_probe_settle_and_observation() {
         10,
         20,
     );
-    assert!(settle_lan_peers_at(&f.host, now + LAN_PROBE_DEADLINE).unwrap());
+    assert_eq!(
+        settle_lan_peers_at(&f.host, now + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Changed
+    );
 
     // Execute staged hub switch from H1 to H2 (leaves peer_input pointing at H1).
     let prior = handoff::snapshot(&f.host).unwrap();
@@ -1225,7 +1245,10 @@ fn hub_switch_leaves_new_hub_intact_across_probe_settle_and_observation() {
         probe_lan_peers_at(&f.host, after_switch).unwrap(),
         ProbeOutcome::Idle
     );
-    assert!(!settle_lan_peers_at(&f.host, after_switch + LAN_PROBE_DEADLINE).unwrap());
+    assert_eq!(
+        settle_lan_peers_at(&f.host, after_switch + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Unchanged
+    );
     assert!(
         f.kernel.log().is_empty(),
         "probe/settle must not write to the kernel after a hub switch: {:?}",
@@ -1285,7 +1308,10 @@ fn withdrawing_lan_route_demotes_promoted_peer_immediately_while_unrelated_route
         10,
         20,
     );
-    assert!(settle_lan_peers_at(&f.host, t0 + LAN_PROBE_DEADLINE).unwrap());
+    assert_eq!(
+        settle_lan_peers_at(&f.host, t0 + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Changed
+    );
 
     // Unrelated route change (e.g. Incus/Docker bridge added): LAN endpoint route is unchanged,
     // so promoted peers stay completely untouched with zero kernel writes.
@@ -1347,7 +1373,10 @@ fn withdrawing_lan_route_demotes_promoted_peer_immediately_while_unrelated_route
     );
 
     // After the 10 s settle with no route / no handshake, the peer is removed completely.
-    assert!(settle_lan_peers_at(&f.host, t2 + LAN_PROBE_DEADLINE).unwrap());
+    assert_eq!(
+        settle_lan_peers_at(&f.host, t2 + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Changed
+    );
     let device = f.kernel.device("orbit").unwrap().unwrap();
     assert!(
         device
@@ -1374,7 +1403,10 @@ fn withdrawing_lan_route_demotes_promoted_peer_immediately_while_unrelated_route
         5,
         5,
     );
-    assert!(settle_lan_peers_at(&f.host, t3 + LAN_PROBE_DEADLINE).unwrap());
+    assert_eq!(
+        settle_lan_peers_at(&f.host, t3 + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Changed
+    );
     assert_eq!(
         f.kernel
             .device("orbit")
@@ -1458,8 +1490,14 @@ fn remote_initiated_handshake_before_probe_promotes_both_sides_and_keeps_hub_unc
     );
 
     let settle_at = t0 + LAN_PROBE_DEADLINE;
-    assert!(settle_lan_peers_at(&node_a.host, settle_at).unwrap());
-    assert!(settle_lan_peers_at(&node_b.host, settle_at).unwrap());
+    assert_eq!(
+        settle_lan_peers_at(&node_a.host, settle_at).unwrap(),
+        SettleOutcome::Changed
+    );
+    assert_eq!(
+        settle_lan_peers_at(&node_b.host, settle_at).unwrap(),
+        SettleOutcome::Changed
+    );
 
     let dev_a = node_a.kernel.device("orbit").unwrap().unwrap();
     let dev_b = node_b.kernel.device("orbit").unwrap().unwrap();
@@ -1488,3 +1526,73 @@ fn remote_initiated_handshake_before_probe_promotes_both_sides_and_keeps_hub_unc
 }
 
 use std::os::unix::fs::PermissionsExt;
+fn linux_lan_probe() -> (Fixture, Duration, String) {
+    let f = Fixture::new("orbit");
+    let start = Duration::from_secs(1_800_000_000);
+    let key = other_public();
+    let mut cfg = input(false);
+    cfg.listen_port = Some(51820);
+    cfg.lan_peers.push(LanPeer {
+        name: "sabre".into(),
+        public_key: key.clone(),
+        endpoint: "192.168.6.20:51820".into(),
+        allowed_ips: "10.6.0.6/32".parse().unwrap(),
+    });
+    converge_at(&f.host, &cfg, "probe".into(), start).unwrap();
+    f.kernel.set_traffic("orbit", &key, Some(start), 10, 20);
+    (f, start, key)
+}
+
+#[test]
+fn linux_lan_route_change_demotes() {
+    let (f, start, key) = linux_lan_probe();
+    let raw = keys::decode_public(&key).unwrap();
+    let settle = start + LAN_PROBE_DEADLINE;
+    f.kernel.set_endpoint_route(
+        "192.168.6.20".parse().unwrap(),
+        Some(orbit_proto::lan_route::EndpointRoute {
+            out_interface: 3,
+            source_ip: Some("192.168.7.10".parse().unwrap()),
+        }),
+    );
+    assert_eq!(
+        settle_lan_peers_at(&f.host, settle).unwrap(),
+        SettleOutcome::Reprobing
+    );
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    let peer = device.peer(&raw).unwrap();
+    assert!(peer.allowed_ips.is_empty());
+    assert_eq!(peer.last_handshake, None);
+    f.kernel.set_traffic("orbit", &key, Some(settle), 1, 2);
+    assert_eq!(
+        settle_lan_peers_at(&f.host, settle + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Changed
+    );
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    assert_eq!(
+        device.peer(&raw).unwrap().allowed_ips,
+        vec!["10.6.0.6/32".parse().unwrap()]
+    );
+}
+
+#[test]
+fn linux_lan_stale_handshake_demotes_on_trigger() {
+    let (f, start, key) = linux_lan_probe();
+    assert_eq!(
+        settle_lan_peers_at(&f.host, start + LAN_PROBE_DEADLINE).unwrap(),
+        SettleOutcome::Changed
+    );
+    let expiry = start + orbit_proto::lan_route::HANDSHAKE_LIFETIME;
+    assert_eq!(
+        probe_lan_peers_at(&f.host, expiry).unwrap(),
+        ProbeOutcome::Settled
+    );
+    assert_eq!(
+        probe_lan_peers_at(&f.host, expiry + Duration::from_nanos(1)).unwrap(),
+        ProbeOutcome::NeedsSettle
+    );
+    let device = f.kernel.device("orbit").unwrap().unwrap();
+    let peer = device.peer(&keys::decode_public(&key).unwrap()).unwrap();
+    assert!(peer.allowed_ips.is_empty());
+    assert_eq!(peer.last_handshake, None);
+}
