@@ -6,9 +6,9 @@
 //! and demote it immediately back to the hub if the route disappeared or moved.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 
 /// One direct Cluster LAN WireGuard peer delivered to a Cluster member.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +142,9 @@ pub struct LanRouteRecord {
 pub struct LanSession {
     pub endpoint_matches: bool,
     pub promoted: bool,
+    /// Session age reported by WireGuard, independent of probe timing.
+    pub handshake_age: Option<Duration>,
+    /// Completion timestamp on the probe clock, when observed.
     pub last_handshake: Option<Duration>,
 }
 
@@ -171,16 +174,11 @@ pub fn decide_lan_peer(
     {
         return LanDecision::Remove;
     }
-    let handshake = live
-        .filter(|p| p.endpoint_matches)
-        .and_then(|p| p.last_handshake);
-    let fresh = handshake_fresh(handshake.map(|at| now.saturating_sub(at)));
-    let promoted = live.is_some_and(|p| p.promoted);
+    let fresh = live.filter(|p| p.endpoint_matches && handshake_fresh(p.handshake_age));
     let baseline = recorded
         .filter(|r| r.probe_started_at.is_none())
         .map(|r| &r.route);
-    if promoted
-        && fresh
+    if fresh.is_some_and(|p| p.promoted)
         && decide_promoted_peer_route(baseline, current) == PromotedRouteAction::Keep
     {
         return LanDecision::Direct;
@@ -191,8 +189,7 @@ pub fn decide_lan_peer(
         .filter(|r| Some(&r.route) == current)
         .and_then(|r| r.probe_started_at);
     if phase == LanPhase::Settle {
-        if let (Some(at), Some(start)) = (handshake, unchanged_start)
-            && fresh
+        if let (Some(at), Some(start)) = (fresh.and_then(|p| p.last_handshake), unchanged_start)
             && at >= start
         {
             return LanDecision::Direct;
@@ -277,6 +274,7 @@ mod tests {
             PromotedRouteAction::Demote
         );
     }
+
     fn decide(phase: LanPhase, at: u64, start: u64, interface: u32) -> LanDecision {
         decide_lan_peer(
             phase,
@@ -285,6 +283,7 @@ mod tests {
             Some(LanSession {
                 endpoint_matches: true,
                 promoted: false,
+                handshake_age: Some(Duration::from_secs(30 - at)),
                 last_handshake: Some(Duration::from_secs(at)),
             }),
             Some(&LanRouteRecord {
@@ -335,6 +334,7 @@ mod tests {
         let session = LanSession {
             endpoint_matches: true,
             promoted: true,
+            handshake_age: Some(Duration::from_secs(1)),
             last_handshake: Some(Duration::from_secs(1)),
         };
         for phase in [LanPhase::Probe, LanPhase::Settle] {
@@ -343,7 +343,10 @@ mod tests {
                     phase,
                     Duration::from_secs(age + 1),
                     Some(Ipv4Addr::new(192, 168, 6, ip)),
-                    Some(session),
+                    Some(LanSession {
+                        handshake_age: Some(Duration::from_secs(age)),
+                        ..session
+                    }),
                     None,
                     Some(&current),
                 )
@@ -356,20 +359,35 @@ mod tests {
             route: current.clone(),
             probe_started_at: Some(Duration::ZERO),
         };
-        assert_eq!(
-            decide_lan_peer(
-                LanPhase::Settle,
-                Duration::from_secs(2),
-                None,
-                Some(LanSession {
-                    endpoint_matches: false,
-                    promoted: false,
-                    ..session
-                }),
-                Some(&pin),
-                Some(&current)
-            ),
-            LanDecision::Remove
-        );
+        let probing = LanSession {
+            promoted: false,
+            ..session
+        };
+        for invalid in [
+            LanSession {
+                endpoint_matches: false,
+                ..probing
+            },
+            LanSession {
+                handshake_age: None,
+                ..probing
+            },
+            LanSession {
+                last_handshake: None,
+                ..probing
+            },
+        ] {
+            assert_eq!(
+                decide_lan_peer(
+                    LanPhase::Settle,
+                    Duration::from_secs(2),
+                    None,
+                    Some(invalid),
+                    Some(&pin),
+                    Some(&current)
+                ),
+                LanDecision::Remove
+            );
+        }
     }
 }

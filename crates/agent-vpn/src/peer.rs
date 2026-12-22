@@ -207,7 +207,7 @@ fn plan_lan_peers(
         let Some(lan_key) = keys::decode_public(&lan.public_key) else {
             continue;
         };
-        let lan_endpoint = match host.resolve(&lan.endpoint, 1) {
+        let mut lan_endpoint = match host.resolve(&lan.endpoint, 1) {
             Ok(resolved) => resolved,
             Err(error) => {
                 tracing::warn!(
@@ -225,25 +225,34 @@ fn plan_lan_peers(
         // will retain, or the first resolved address when installing a new endpoint.
         let matching_endpoint = existing
             .and_then(|peer| peer.endpoint)
-            .filter(|ep| lan_endpoint.contains(ep));
-        let current_route = matching_endpoint
-            .or_else(|| lan_endpoint.first().copied())
-            .and_then(|sa| match host.kernel.endpoint_route(sa.ip()) {
-                Ok(route) => route,
-                Err(error) => {
-                    tracing::warn!(
-                        peer = %lan.name,
-                        endpoint = %sa,
-                        %error,
-                        "could not look up OS route to WireGuard LAN endpoint"
-                    );
-                    None
-                }
-            });
-        let session = existing.map(|peer| LanSession {
-            endpoint_matches: matching_endpoint.is_some(),
-            promoted: peer.allowed_ips == lan_allowed,
-            last_handshake: peer.last_handshake.filter(|at| !at.is_zero()),
+            .and_then(|ep| lan_endpoint.iter().position(|&addr| addr == ep));
+        if let Some(index) = matching_endpoint {
+            // A reset re-adds the first address. Keep it on the route being pinned.
+            lan_endpoint.swap(0, index);
+        }
+        let current_route =
+            lan_endpoint
+                .first()
+                .and_then(|sa| match host.kernel.endpoint_route(sa.ip()) {
+                    Ok(route) => route,
+                    Err(error) => {
+                        tracing::warn!(
+                            peer = %lan.name,
+                            endpoint = %sa,
+                            %error,
+                            "could not look up OS route to WireGuard LAN endpoint"
+                        );
+                        None
+                    }
+                });
+        let session = existing.map(|peer| {
+            let last_handshake = peer.last_handshake.filter(|at| !at.is_zero());
+            LanSession {
+                endpoint_matches: matching_endpoint.is_some(),
+                promoted: peer.allowed_ips == lan_allowed,
+                handshake_age: last_handshake.map(|at| now.saturating_sub(at)),
+                last_handshake,
+            }
         });
         // Linux converge orders have no required source address.
         let decision = decide_lan_peer(
