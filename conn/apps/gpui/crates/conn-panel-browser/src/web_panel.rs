@@ -1615,7 +1615,7 @@ impl WebPanelHost {
                 background: request.background,
             }),
             SurfaceEvent::Message(value) => self.handle_surface_message(value, cx),
-            SurfaceEvent::Reattached(record) => self.page_reattached(*record, cx),
+            SurfaceEvent::Reattached(record) => self.page_reattached(record.clone(), cx),
             SurfaceEvent::ReattachFailed => {
                 // A new page: nothing the old document was granted survives.
                 self.recovered = None;
@@ -1685,10 +1685,13 @@ impl WebPanelHost {
             }),
             owner_panel_key: Some(self.owner_panel_key.clone()),
             host_compat_fingerprint: Some(fingerprint),
-            cef_page_id: record.map(|record| record.page.0),
-            cef_document_id: record.and_then(|record| record.document.map(|document| document.0)),
-            cef_nav_seq: record.map(|record| record.nav_seq),
+            cef_page_id: record.as_ref().map(|record| record.page.0),
+            cef_document_id: record
+                .as_ref()
+                .and_then(|record| record.document.map(|document| document.0)),
+            cef_nav_seq: record.as_ref().map(|record| record.nav_seq),
             cef_host_incarnation: record
+                .as_ref()
                 .and_then(|record| record.incarnation)
                 .map(crate::panel_service::cef_incarnation),
             webmcp_console_prefix: Some(self.webmcp_console_prefix.clone()),
@@ -1914,7 +1917,13 @@ impl WebPanelHost {
         self.page_loaded = true;
         self.load_failure = None;
         let url = self.target_url.clone();
-        self.address = Some(url.clone());
+        // The live address, a same-document route (`#/tasks`) included: the page was not
+        // loaded again, so the configured URL is only a fallback.
+        self.address = Some(if record.url.is_empty() {
+            url.clone()
+        } else {
+            record.url
+        });
         match continuity {
             crate::panel_service::PageContinuity::Unchanged => {
                 // The same document: Nodes stays live, WebMCP keeps its key and reports its

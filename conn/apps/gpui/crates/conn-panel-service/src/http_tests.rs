@@ -582,30 +582,71 @@ async fn api_send_reports_responses_only_for_an_observing_store_session() {
     observing.observe_api_responses = true;
     let (server, mut events) = start_with(&observing, HttpLimits::default()).await;
     let auth = bearer(&server);
-    let echo = target("200 OK", "").await;
-    let body = serde_json::json!({
-        "method": "GET", "url": format!("http://127.0.0.1:{echo}/o"), "headers": [], "body": null,
-    })
-    .to_string();
-    let (status, _, _) = send(server.port(), &post("/api/send", &auth, &body)).await;
+    let send_to = |port: u16| {
+        serde_json::json!({
+            "method": "GET", "url": format!("http://127.0.0.1:{port}/o"), "headers": [], "body": null,
+        })
+        .to_string()
+    };
+    // A response without toolbar headers reaches the page only.
+    let plain = target("200 OK", "").await;
+    let (status, _, answer) = send(server.port(), &post("/api/send", &auth, &send_to(plain))).await;
     assert_eq!(status, 200, "relayed");
-    match events.try_recv() {
-        Ok(RelayEvent::ApiObserved {
-            method,
-            response,
-            capture,
-            ..
-        }) => {
-            assert_eq!(method, "GET", "method");
-            assert_eq!(response.status, 200, "status");
-            assert_eq!(
-                capture.registration_id.as_deref(),
-                Some("api-addon"),
-                "captured"
-            );
+    assert!(
+        !json_of(&answer)["body"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "the page gets the body"
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "no toolbar headers, no observation"
+    );
+
+    for (header, extra) in [
+        ("X-Toolbar", "X-Toolbar: e30=\r\n"),
+        ("x-toolbar-summary", "x-toolbar-summary: e30=\r\n"),
+    ] {
+        let toolbar = target("200 OK", extra).await;
+        let (status, _, answer) =
+            send(server.port(), &post("/api/send", &auth, &send_to(toolbar))).await;
+        assert_eq!(status, 200, "relayed");
+        let answer = json_of(&answer);
+        let page_body = answer["body"].as_str().expect("body").to_owned();
+        assert!(!page_body.is_empty(), "the page still gets the whole body");
+        match events.try_recv() {
+            Ok(RelayEvent::ApiObserved {
+                method,
+                response,
+                capture,
+                ..
+            }) => {
+                assert_eq!(method, "GET", "method");
+                assert_eq!(response.status, 200, "status");
+                assert!(
+                    response
+                        .headers
+                        .iter()
+                        .any(|h| h.name.eq_ignore_ascii_case(header) && h.value == "e30="),
+                    "{header} intact"
+                );
+                assert_eq!(
+                    response.size,
+                    answer["size"].as_u64().expect("size"),
+                    "the size the page saw"
+                );
+                assert!(response.body.is_empty(), "no body crosses IPC");
+                assert_eq!(
+                    capture.registration_id.as_deref(),
+                    Some("api-addon"),
+                    "captured"
+                );
+            }
+            other => panic!("expected an observation, got {other:?}"),
         }
-        other => panic!("expected an observation, got {other:?}"),
     }
+    let body = send_to(target("200 OK", "x-toolbar: e30=\r\n").await);
     let mut quiet = observing.clone();
     quiet.observe_api_responses = false;
     server.update(&quiet);

@@ -197,6 +197,8 @@ struct Shared {
     on_document_favicon: Mutex<Option<DocumentFaviconCallback>>,
     /// A new main-frame document committed.
     on_document_commit: Mutex<Option<DocumentCommitCallback>>,
+    /// [`Self::on_address_change`] with the generation of the committed document it was shown in.
+    on_document_address_change: Mutex<Option<DocumentCommitCallback>>,
     on_context_menu: Mutex<Option<ContextMenuCallback>>,
     on_open_tab: OpenTabSlot,
     /// The only origin the main frame may load, for a view held to one (a web panel).
@@ -584,6 +586,7 @@ impl MacBrowserView {
             on_favicon: Mutex::new(None),
             on_document_favicon: Mutex::new(None),
             on_document_commit: Mutex::new(None),
+            on_document_address_change: Mutex::new(None),
             on_context_menu: Mutex::new(None),
             on_open_tab: Arc::new(Mutex::new(None)),
             navigation_origin: Arc::new(Mutex::new(None)),
@@ -967,6 +970,15 @@ impl MacBrowserView {
 
     pub(crate) fn on_document_commit(&self, callback: impl Fn(u64, &str) + Send + Sync + 'static) {
         if let Ok(mut slot) = self.shared.on_document_commit.lock() {
+            *slot = Some(Arc::new(callback));
+        }
+    }
+
+    pub(crate) fn on_document_address_change(
+        &self,
+        callback: impl Fn(u64, &str) + Send + Sync + 'static,
+    ) {
+        if let Ok(mut slot) = self.shared.on_document_address_change.lock() {
             *slot = Some(Arc::new(callback));
         }
     }
@@ -1399,6 +1411,9 @@ impl MacBrowserView {
             slot.take();
         }
         if let Ok(mut slot) = self.shared.on_document_commit.lock() {
+            slot.take();
+        }
+        if let Ok(mut slot) = self.shared.on_document_address_change.lock() {
             slot.take();
         }
         if let Ok(mut slot) = self.shared.on_open_tab.lock() {
@@ -2952,6 +2967,18 @@ wrap_display_handler! {
                 .and_then(|slot| slot.clone());
             if let Some(callback) = callback {
                 callback(&url);
+            }
+            let of_document = self
+                .shared
+                .on_document_address_change
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(of_document) = of_document {
+                // Labelled with the document committed when it was shown: a cross-document load
+                // shows its URL before its own commit, so it names the previous document, and the
+                // receiver decides what to trust.
+                of_document(self.shared.address.committed().generation, &url);
             }
             self.shared.notify_page_state();
         }

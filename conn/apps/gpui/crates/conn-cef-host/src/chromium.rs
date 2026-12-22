@@ -414,6 +414,8 @@ enum Arrival {
     Commit(PageId, u64, String),
     /// The view fetched the icon the document committed as generation `.1` at `.2` declared.
     Favicon(PageId, u64, String, Vec<u8>),
+    /// The main frame showed `.2` while the document committed as generation `.1` was current.
+    Address(PageId, u64, String),
     /// `Page.getLayoutMetrics` for the Inspect run `.1` of page `.0`.
     InspectMetrics(PageId, u64, Result<Value, String>),
     /// `DOM.getNodeForLocation` for the Inspect run `.1` of page `.0`.
@@ -1034,6 +1036,7 @@ impl CefBackend {
             Arrival::Favicon(page, generation, url, png) => {
                 self.favicon(page, generation, url, png);
             }
+            Arrival::Address(page, generation, url) => self.address(page, generation, url),
             Arrival::InspectMetrics(page, generation, metrics) => {
                 self.inspect_metrics(page, generation, metrics);
             }
@@ -1059,6 +1062,24 @@ impl CefBackend {
                 document: icon.document,
                 url: icon.url,
                 png: icon.png,
+            });
+        }
+    }
+
+    /// Reports a same-document address change for the document it was shown in, once its commit
+    /// and binding are certainly paired. One of a document the registry has not named yet waits
+    /// until [`PageBackend::bind_document`] names it.
+    fn address(&mut self, page: PageId, generation: u64, url: String) {
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        if let Some(address) = p.favicons.address(generation, url) {
+            self.events.push(BackendEvent::AddressChanged {
+                page,
+                document: address.document,
+                url: address.url,
+                can_go_back: p.view.can_go_back(),
+                can_go_forward: p.view.can_go_forward(),
             });
         }
     }
@@ -1530,7 +1551,7 @@ impl CefBackend {
         view.on_load_error(move |error, main_frame| {
             push(BackendEvent::Load(error.to_wire(page, main_frame)));
         });
-        // Both on the arrival queue, in order with the renderer's bindings.
+        // All on the arrival queue, in order with the renderer's bindings.
         let arrivals = Arc::clone(&self.arrivals);
         view.on_document_commit(move |generation, url| {
             lock(&arrivals).push(Arrival::Commit(page, generation, url.to_owned()));
@@ -1538,6 +1559,10 @@ impl CefBackend {
         let arrivals = Arc::clone(&self.arrivals);
         view.on_document_favicon(move |generation, url, png| {
             lock(&arrivals).push(Arrival::Favicon(page, generation, url.to_owned(), png));
+        });
+        let arrivals = Arc::clone(&self.arrivals);
+        view.on_document_address_change(move |generation, url| {
+            lock(&arrivals).push(Arrival::Address(page, generation, url.to_owned()));
         });
     }
 }
@@ -2319,6 +2344,7 @@ impl PageBackend for CefBackend {
             // Earlier documents can never run a script again.
             p.documents.clear();
             let waiting = p.favicons.named(&binding.nonce, document);
+            let address = p.favicons.named_address(&binding.nonce);
             p.documents.insert(document, binding);
             if let Some(icon) = waiting {
                 self.events.push(BackendEvent::Favicon {
@@ -2326,6 +2352,16 @@ impl PageBackend for CefBackend {
                     document,
                     url: icon.url,
                     png: icon.png,
+                });
+            }
+            // After the registry's `DocumentCommitted` handling, which runs this call.
+            if let Some(address) = address {
+                self.events.push(BackendEvent::AddressChanged {
+                    page,
+                    document: address.document,
+                    url: address.url,
+                    can_go_back: p.view.can_go_back(),
+                    can_go_forward: p.view.can_go_forward(),
                 });
             }
         }
