@@ -3472,16 +3472,18 @@ fn verify_vault_unsigned_zip(
     let macos_prefix = format!("{app_prefix}Contents/MacOS/");
     let frameworks_prefix = format!("{app_prefix}Contents/Frameworks/");
     let helpers_prefix = format!("{app_prefix}Contents/Helpers/");
-    let plugins_prefix = format!("{app_prefix}Contents/PlugIns/");
-    let launch_agents_prefix = format!("{app_prefix}Contents/Library/LaunchAgents/");
     let info_plist_path = format!("{app_prefix}Contents/Info.plist");
     let icon_path = format!("{app_prefix}{}", policy.bundle.icon_relative_path());
     let launch_agent_path = format!("{app_prefix}{VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH}");
     let autofill_prefix = format!("{app_prefix}{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/");
     let autofill_macos_prefix = format!("{autofill_prefix}Contents/MacOS/");
+    let autofill_macos_lower =
+        format!("{VAULT_MAC_AUTOFILL_BUNDLE_PATH}/contents/macos/").to_ascii_lowercase();
     let autofill_info_plist_path = format!("{autofill_prefix}Contents/Info.plist");
     let safari_prefix = format!("{app_prefix}{VAULT_SAFARI_MAC_BUNDLE_PATH}/");
     let safari_macos_prefix = format!("{safari_prefix}Contents/MacOS/");
+    let safari_macos_lower =
+        format!("{VAULT_SAFARI_MAC_BUNDLE_PATH}/contents/macos/").to_ascii_lowercase();
     let safari_info_plist_path = format!("{safari_prefix}Contents/Info.plist");
     let safari_res_prefix = format!("{safari_prefix}Contents/Resources/");
 
@@ -3525,12 +3527,16 @@ fn verify_vault_unsigned_zip(
                 "duplicate or case-colliding entry {name:?} in Vault unsigned ZIP"
             )));
         }
-        if name.contains("_CodeSignature") {
+        if name
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case("_CodeSignature"))
+        {
             return Err(SignError::PolicyViolation(format!(
                 "unsigned Vault ZIP unexpectedly contains code signature metadata {name:?}"
             )));
         }
-        if name.to_ascii_lowercase().ends_with(".provisionprofile") {
+        let lower_name = name.to_ascii_lowercase();
+        if lower_name.ends_with(".provisionprofile") || lower_name.ends_with(".mobileprovision") {
             return Err(SignError::PolicyViolation(format!(
                 "unsigned Vault ZIP unexpectedly contains provisioning profile {name:?}"
             )));
@@ -3564,23 +3570,51 @@ fn verify_vault_unsigned_zip(
             }
         }
 
-        if let Some(after_plugins) = name.strip_prefix(&plugins_prefix)
-            && !after_plugins.is_empty()
-            && !name.starts_with(&autofill_prefix)
-            && !name.starts_with(&safari_prefix)
-            && name.trim_end_matches('/') != autofill_prefix.trim_end_matches('/')
-            && name.trim_end_matches('/') != safari_prefix.trim_end_matches('/')
+        let rel_trimmed = name
+            .strip_prefix(&app_prefix)
+            .unwrap_or("")
+            .trim_end_matches('/');
+        let rel_lower = rel_trimmed.to_ascii_lowercase();
+        if (rel_lower == "contents/plugins" || rel_lower.starts_with("contents/plugins/"))
+            && rel_trimmed != "Contents/PlugIns"
         {
-            return Err(SignError::PolicyViolation(format!(
-                "unexpected entry {name:?} under Contents/PlugIns/ in Vault unsigned ZIP"
-            )));
+            let in_approved_appex = [VAULT_MAC_AUTOFILL_BUNDLE_PATH, VAULT_SAFARI_MAC_BUNDLE_PATH]
+                .iter()
+                .any(|appex| {
+                    rel_trimmed == *appex
+                        || rel_trimmed
+                            .strip_prefix(appex)
+                            .is_some_and(|after| after.starts_with('/'))
+                });
+            if !in_approved_appex {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected entry {name:?} under Contents/PlugIns/ in Vault unsigned ZIP"
+                )));
+            }
         }
-        if let Some(after_la) = name.strip_prefix(&launch_agents_prefix)
-            && !after_la.is_empty()
-            && name != launch_agent_path
+        if (rel_lower == "contents/library/launchagents"
+            || rel_lower.starts_with("contents/library/launchagents/"))
+            && rel_trimmed != "Contents/Library/LaunchAgents"
+            && rel_trimmed != VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH
         {
             return Err(SignError::PolicyViolation(format!(
                 "unexpected entry {name:?} under Contents/Library/LaunchAgents/ in Vault unsigned ZIP"
+            )));
+        }
+        if (rel_lower == "contents/frameworks" || rel_lower.starts_with("contents/frameworks/"))
+            && rel_trimmed != "Contents/Frameworks"
+            && rel_trimmed != ApprovedHelper::VaultSshBridge.relative_path()
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "unexpected entry {name:?} under Contents/Frameworks/ in Vault unsigned ZIP"
+            )));
+        }
+        if (rel_lower == "contents/helpers" || rel_lower.starts_with("contents/helpers/"))
+            && rel_trimmed != "Contents/Helpers"
+            && rel_trimmed != ApprovedHelper::VaultChromeBridge.relative_path()
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "unexpected entry {name:?} under Contents/Helpers/ in Vault unsigned ZIP"
             )));
         }
 
@@ -3588,7 +3622,7 @@ fn verify_vault_unsigned_zip(
             continue;
         }
 
-        if name.to_ascii_lowercase().ends_with(".js") {
+        if lower_name.ends_with(".js") {
             let allowed_js = name
                 .strip_prefix(&safari_res_prefix)
                 .is_some_and(|leaf| VAULT_SAFARI_ALLOWED_JS_FILES.contains(&leaf));
@@ -3599,35 +3633,60 @@ fn verify_vault_unsigned_zip(
             }
         }
 
-        if let Some(rel) = name.strip_prefix(&macos_prefix) {
+        if rel_lower.starts_with("contents/macos/") {
+            let Some(rel) = name.strip_prefix(&macos_prefix) else {
+                return Err(SignError::PolicyViolation(format!(
+                    "non-canonical path {name:?} under Contents/MacOS/"
+                )));
+            };
             if rel.is_empty() || rel.contains('/') {
                 return Err(SignError::PolicyViolation(format!(
                     "unexpected nested path {name:?} under Contents/MacOS/"
                 )));
             }
             macos_entries.insert(rel.to_owned());
-        } else if let Some(rel) = name.strip_prefix(&frameworks_prefix) {
+        } else if rel_lower.starts_with("contents/frameworks/") {
+            let Some(rel) = name.strip_prefix(&frameworks_prefix) else {
+                return Err(SignError::PolicyViolation(format!(
+                    "non-canonical path {name:?} under Contents/Frameworks/"
+                )));
+            };
             if rel.is_empty() || rel.contains('/') {
                 return Err(SignError::PolicyViolation(format!(
                     "unexpected nested path {name:?} under Contents/Frameworks/"
                 )));
             }
             framework_entries.insert(rel.to_owned());
-        } else if let Some(rel) = name.strip_prefix(&helpers_prefix) {
+        } else if rel_lower.starts_with("contents/helpers/") {
+            let Some(rel) = name.strip_prefix(&helpers_prefix) else {
+                return Err(SignError::PolicyViolation(format!(
+                    "non-canonical path {name:?} under Contents/Helpers/"
+                )));
+            };
             if rel.is_empty() || rel.contains('/') {
                 return Err(SignError::PolicyViolation(format!(
                     "unexpected nested path {name:?} under Contents/Helpers/"
                 )));
             }
             helper_entries.insert(rel.to_owned());
-        } else if let Some(rel) = name.strip_prefix(&autofill_macos_prefix) {
+        } else if rel_lower.starts_with(&autofill_macos_lower) {
+            let Some(rel) = name.strip_prefix(&autofill_macos_prefix) else {
+                return Err(SignError::PolicyViolation(format!(
+                    "non-canonical path {name:?} under {VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/MacOS/"
+                )));
+            };
             if rel.is_empty() || rel.contains('/') {
                 return Err(SignError::PolicyViolation(format!(
                     "unexpected nested path {name:?} under {VAULT_MAC_AUTOFILL_BUNDLE_PATH}/Contents/MacOS/"
                 )));
             }
             autofill_macos_entries.insert(rel.to_owned());
-        } else if let Some(rel) = name.strip_prefix(&safari_macos_prefix) {
+        } else if rel_lower.starts_with(&safari_macos_lower) {
+            let Some(rel) = name.strip_prefix(&safari_macos_prefix) else {
+                return Err(SignError::PolicyViolation(format!(
+                    "non-canonical path {name:?} under {VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/MacOS/"
+                )));
+            };
             if rel.is_empty() || rel.contains('/') {
                 return Err(SignError::PolicyViolation(format!(
                     "unexpected nested path {name:?} under {VAULT_SAFARI_MAC_BUNDLE_PATH}/Contents/MacOS/"

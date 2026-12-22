@@ -7870,6 +7870,53 @@ fn extract_and_bind_vault_outer_zip_verifies_sidecar_helpers_appex_and_launch_ag
                 ),
             ),
         ),
+        (
+            "pre-existing embedded.mobileprovision",
+            build_inner(
+                "0.37.0",
+                COMMIT_1,
+                "9SVJ4SYB9B.com.nckrtl.vault.shared",
+                Some(("Vault.app/Contents/embedded.mobileprovision", b"mobileprov")),
+                None,
+                None,
+            ),
+        ),
+        (
+            "case-variant _codesignature",
+            build_inner(
+                "0.37.0",
+                COMMIT_1,
+                "9SVJ4SYB9B.com.nckrtl.vault.shared",
+                Some(("Vault.app/Contents/_codesignature/CodeResources", b"sig")),
+                None,
+                None,
+            ),
+        ),
+        (
+            "lowercase Contents/Library/launchagents/evil.plist",
+            build_inner(
+                "0.37.0",
+                COMMIT_1,
+                "9SVJ4SYB9B.com.nckrtl.vault.shared",
+                Some((
+                    "Vault.app/Contents/Library/launchagents/evil.plist",
+                    b"<plist/>",
+                )),
+                None,
+                None,
+            ),
+        ),
+        (
+            "case-variant Contents/frameworks/extra.dylib",
+            build_inner(
+                "0.37.0",
+                COMMIT_1,
+                "9SVJ4SYB9B.com.nckrtl.vault.shared",
+                Some(("Vault.app/Contents/frameworks/extra.dylib", b"dylib")),
+                None,
+                None,
+            ),
+        ),
     ] {
         let broken_sha = HEXLOWER.encode(&Sha256::digest(&broken_inner));
         let broken_outer = build_outer(

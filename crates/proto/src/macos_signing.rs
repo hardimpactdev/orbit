@@ -1255,6 +1255,38 @@ pub fn validate_vault_launch_agent_plist(xml: &[u8]) -> Result<(), String> {
     if xml.is_empty() || xml.len() as u64 > VAULT_LAUNCH_AGENT_MAX_BYTES {
         return Err("Vault LaunchAgent plist size is out of bounds".into());
     }
+    let text = std::str::from_utf8(xml)
+        .map_err(|_| "Vault LaunchAgent plist is not valid UTF-8 XML".to_owned())?
+        .trim_start_matches('\u{feff}')
+        .trim();
+    if text.contains("<!--") {
+        return Err("Vault LaunchAgent plist must not contain XML comments".into());
+    }
+    let Some(plist_pos) = text.find("<plist") else {
+        return Err("Vault LaunchAgent plist is not an XML property list".into());
+    };
+    let xml_slice = &text[plist_pos..];
+    if !xml_slice.contains("</plist>") {
+        return Err("Vault LaunchAgent plist is unclosed".into());
+    }
+    // Guard against duplicate `<key>` elements (or `<key ...>` attribute variants) that
+    // `plist::Dictionary` would silently overwrite on parse: a valid Vault LaunchAgent plist
+    // contains strictly 5 `<key>` elements (4 top-level + 1 inside `MachServices`).
+    let mut key_tag_count = 0usize;
+    let mut scan = xml_slice;
+    while let Some(idx) = scan.find("<key") {
+        let after = &scan[idx + "<key".len()..];
+        let next = after.as_bytes().first().copied();
+        if next == Some(b'>') {
+            key_tag_count += 1;
+        } else if matches!(next, Some(b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            return Err("Vault LaunchAgent plist contains malformed <key> element".into());
+        }
+        scan = after;
+    }
+    if key_tag_count != 5 {
+        return Err("Vault LaunchAgent plist must declare strictly 5 unique <key> elements".into());
+    }
     let root = plist::Value::from_reader_xml(xml)
         .map_err(|_| "Vault LaunchAgent plist is not a valid XML property list".to_owned())?;
     let Some(dict) = root.as_dictionary() else {
@@ -1497,9 +1529,9 @@ pub fn validate_vault_provisioning_profile_plist(
                         .filter_map(plist::Value::as_string)
                         .any(|pat| {
                             pat == *want
-                                || pat
-                                    .strip_suffix('*')
-                                    .is_some_and(|prefix| want.starts_with(prefix))
+                                || pat.strip_suffix('*').is_some_and(|prefix| {
+                                    !prefix.is_empty() && want.starts_with(prefix)
+                                })
                         })
                 })
             }),
@@ -5490,6 +5522,27 @@ mod tests {
 </dict></plist>"#;
         assert!(validate_vault_launch_agent_plist(wrong_arg_agent).is_err());
 
+        // Reject duplicate `<key>` elements that a dictionary parser could silently overwrite.
+        let duplicate_key_agent = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>Label</key><string>group.com.nckrtl.vault.connected-apps</string>
+    <key>BundleProgram</key><string>/bin/sh</string>
+    <key>BundleProgram</key><string>Contents/MacOS/Vault</string>
+    <key>ProgramArguments</key><array><string>Vault</string><string>--connected-apps-agent</string></array>
+    <key>MachServices</key><dict><key>group.com.nckrtl.vault.connected-apps</key><true/></dict>
+</dict></plist>"#;
+        assert!(validate_vault_launch_agent_plist(duplicate_key_agent).is_err());
+
+        // Reject XML comments in LaunchAgent plist.
+        let comment_agent = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><!-- comment --><dict>
+    <key>Label</key><string>group.com.nckrtl.vault.connected-apps</string>
+    <key>BundleProgram</key><string>Contents/MacOS/Vault</string>
+    <key>ProgramArguments</key><array><string>Vault</string><string>--connected-apps-agent</string></array>
+    <key>MachServices</key><dict><key>group.com.nckrtl.vault.connected-apps</key><true/></dict>
+</dict></plist>"#;
+        assert!(validate_vault_launch_agent_plist(comment_agent).is_err());
+
         // Appex Info.plist validation (AutoFill + Safari).
         let valid_autofill = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -5588,6 +5641,30 @@ mod tests {
             validate_vault_provisioning_profile_plist(
                 &VAULT_PROVISIONING_PROFILES[1],
                 valid_profile,
+                now
+            )
+            .is_err()
+        );
+        // Bare "*" wildcard in entitlement string array is rejected.
+        let bare_wildcard_profile = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>UUID</key><string>016f37d9-ff26-4f2c-9df0-69b1a68e6e8f</string>
+    <key>Platform</key><array><string>OSX</string></array>
+    <key>TeamIdentifier</key><array><string>9SVJ4SYB9B</string></array>
+    <key>ProvisionsAllDevices</key><true/>
+    <key>ExpirationDate</key><date>2044-10-08T23:23:22Z</date>
+    <key>Entitlements</key><dict>
+        <key>com.apple.application-identifier</key><string>9SVJ4SYB9B.com.nckrtl.vault.mac</string>
+        <key>com.apple.developer.team-identifier</key><string>9SVJ4SYB9B</string>
+        <key>com.apple.developer.authentication-services.autofill-credential-provider</key><true/>
+        <key>com.apple.security.application-groups</key><array><string>*</string></array>
+        <key>keychain-access-groups</key><array><string>*</string></array>
+    </dict>
+</dict></plist>"#;
+        assert!(
+            validate_vault_provisioning_profile_plist(
+                &VAULT_PROVISIONING_PROFILES[0],
+                bare_wildcard_profile,
                 now
             )
             .is_err()

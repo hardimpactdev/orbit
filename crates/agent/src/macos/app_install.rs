@@ -1402,6 +1402,14 @@ fn verify_macos_dir_entries(
             &BTreeSet::from(["VaultMacAutoFill.appex", "VaultSafariMac.appex"]),
             "Contents/PlugIns",
         )?;
+        verify_exact_dir_entries(
+            &app_path
+                .join("Contents")
+                .join("Library")
+                .join("LaunchAgents"),
+            &BTreeSet::from(["group.com.nckrtl.vault.connected-apps.plist"]),
+            "Contents/Library/LaunchAgents",
+        )?;
     }
 
     // A nested helper bundle that also hosts flat helpers (Commander CEF Host.app) must contain

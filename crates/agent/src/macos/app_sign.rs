@@ -1717,6 +1717,7 @@ fn inspect_and_baseline_zip(
 
     let mut total_uncompressed = 0u64;
     let mut seen_lower = BTreeSet::new();
+    let mut canonical_by_lower: BTreeMap<String, String> = BTreeMap::new();
     let mut has_code_resources = false;
     let mut inventory: BTreeMap<String, TreeEntry> = BTreeMap::new();
     let bundle_prefix = format!("{bundle_name}/");
@@ -1854,23 +1855,24 @@ fn inspect_and_baseline_zip(
         }
 
         if !expect_signed
-            && (normalized == code_sig_prefix
-                || normalized.starts_with(&format!("{code_sig_prefix}/"))
-                || normalized.split('/').any(|seg| seg == "_CodeSignature"))
+            && (normalized.eq_ignore_ascii_case(&code_sig_prefix)
+                || normalized
+                    .split('/')
+                    .any(|seg| seg.eq_ignore_ascii_case("_CodeSignature")))
         {
             return Err(ActionError::coded(
                 err_code,
                 "unsigned input must not contain _CodeSignature",
             ));
         }
+        let normalized_lower = normalized.to_ascii_lowercase();
         if !expect_signed
-            && normalized
-                .to_ascii_lowercase()
-                .ends_with(".provisionprofile")
+            && (normalized_lower.ends_with(".provisionprofile")
+                || normalized_lower.ends_with(".mobileprovision"))
         {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                "unsigned input must not contain embedded.provisionprofile",
+                "unsigned input must not contain provisioning profiles",
             ));
         }
         if entry_type == ZipEntryType::File && normalized == code_resources_path {
@@ -1910,11 +1912,26 @@ fn inspect_and_baseline_zip(
             ));
         };
 
-        // Ensure every implicit parent directory is recorded in `inventory` and never collides
-        // with a regular file or symlink entry.
+        // Ensure every implicit parent directory is recorded in `inventory`, never collides with a
+        // differing-case ancestor directory (APFS case-insensitivity), and never collides with a
+        // regular file or symlink entry.
         let mut cursor = 0usize;
         while let Some(slash) = rel[cursor..].find('/') {
             let parent = &rel[..cursor + slash];
+            let parent_lower = parent.to_ascii_lowercase();
+            if let Some(existing) = canonical_by_lower.get(&parent_lower) {
+                if existing != parent {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!(
+                            "{}: case-colliding ancestor directory in zip",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
+            } else {
+                canonical_by_lower.insert(parent_lower, parent.to_owned());
+            }
             match inventory.get(parent) {
                 Some(TreeEntry {
                     kind: EntryKind::Dir,
@@ -1946,6 +1963,17 @@ fn inspect_and_baseline_zip(
                 }
             }
             cursor += slash + 1;
+        }
+        let rel_lower = rel.to_ascii_lowercase();
+        if let Some(existing) = canonical_by_lower.get(&rel_lower) {
+            if existing != rel {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{}: case-colliding path in zip", bounded_label(rel, 96)),
+                ));
+            }
+        } else {
+            canonical_by_lower.insert(rel_lower, rel.to_owned());
         }
 
         match entry_type {
@@ -3296,18 +3324,49 @@ fn validate_bundle_policy(
         .iter()
         .map(|spec| spec.bundle_rel_path)
         .collect();
+    let mut allowed_code_sig_dirs: BTreeSet<String> =
+        BTreeSet::from(["Contents/_CodeSignature".to_owned()]);
+    for nested in &allowed_nested_bundles {
+        allowed_code_sig_dirs.insert(format!("{nested}/Contents/_CodeSignature"));
+    }
 
     for (rel, entry) in inventory {
-        if !allow_code_signature && rel.split('/').any(|seg| seg == "_CodeSignature") {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "pre-existing signature metadata is not allowed in unsigned input",
-            ));
+        let rel_lower = rel.to_ascii_lowercase();
+        if rel
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case("_CodeSignature"))
+        {
+            if !allow_code_signature {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "pre-existing signature metadata is not allowed in unsigned input",
+                ));
+            }
+            let in_allowed_sig_dir = allowed_code_sig_dirs.iter().any(|sig_dir| {
+                rel == sig_dir
+                    || rel.strip_prefix(sig_dir.as_str()).is_some_and(|rest| {
+                        rest.strip_prefix('/').is_some_and(|tail| {
+                            !tail
+                                .split('/')
+                                .any(|seg| seg.eq_ignore_ascii_case("_CodeSignature"))
+                        })
+                    })
+            });
+            if !in_allowed_sig_dir {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "{}: _CodeSignature directory is outside approved signing targets",
+                        bounded_label(rel, 96)
+                    ),
+                ));
+            }
         }
 
-        // LaunchAgents directory/plists are permitted ONLY for Vault at its single exact path.
-        if (rel == "Contents/Library/LaunchAgents"
-            || rel.starts_with("Contents/Library/LaunchAgents/"))
+        // LaunchAgents directory/plists are permitted ONLY for Vault at its single exact canonical
+        // path; match case-insensitively so APFS case variants cannot smuggle plists on any bundle.
+        if (rel_lower == "contents/library/launchagents"
+            || rel_lower.starts_with("contents/library/launchagents/"))
             && (bundle != ApprovedBundle::Vault
                 || (rel != "Contents/Library/LaunchAgents"
                     && rel != VAULT_CONNECTED_APPS_LAUNCH_AGENT_PATH))
@@ -3321,10 +3380,11 @@ fn validate_bundle_policy(
             ));
         }
 
-        // Vault strict subdirectory containment for Frameworks/, Helpers/, and PlugIns/.
+        // Vault strict subdirectory containment for Frameworks/, Helpers/, and PlugIns/
+        // (matched case-insensitively while enforcing exact canonical casing for approved paths).
         if bundle == ApprovedBundle::Vault {
-            if let Some(rest) = rel.strip_prefix("Contents/Frameworks/")
-                && !rest.is_empty()
+            if (rel_lower == "contents/frameworks" || rel_lower.starts_with("contents/frameworks/"))
+                && rel != "Contents/Frameworks"
                 && rel != ApprovedHelper::VaultSshBridge.relative_path()
             {
                 return Err(ActionError::coded(
@@ -3335,8 +3395,8 @@ fn validate_bundle_policy(
                     ),
                 ));
             }
-            if let Some(rest) = rel.strip_prefix("Contents/Helpers/")
-                && !rest.is_empty()
+            if (rel_lower == "contents/helpers" || rel_lower.starts_with("contents/helpers/"))
+                && rel != "Contents/Helpers"
                 && rel != ApprovedHelper::VaultChromeBridge.relative_path()
             {
                 return Err(ActionError::coded(
@@ -3347,8 +3407,8 @@ fn validate_bundle_policy(
                     ),
                 ));
             }
-            if let Some(rest) = rel.strip_prefix("Contents/PlugIns/")
-                && !rest.is_empty()
+            if (rel_lower == "contents/plugins" || rel_lower.starts_with("contents/plugins/"))
+                && rel != "Contents/PlugIns"
             {
                 let in_approved_appex =
                     [VAULT_MAC_AUTOFILL_BUNDLE_PATH, VAULT_SAFARI_MAC_BUNDLE_PATH]
@@ -3370,7 +3430,11 @@ fn validate_bundle_policy(
                 }
             }
             // No _CodeSignature inside resource *.bundle directories even when signed.
-            if rel.contains(".bundle/") && rel.split('/').any(|seg| seg == "_CodeSignature") {
+            if rel_lower.contains(".bundle/")
+                && rel
+                    .split('/')
+                    .any(|seg| seg.eq_ignore_ascii_case("_CodeSignature"))
+            {
                 return Err(ActionError::coded(
                     error_code::POLICY_VIOLATION,
                     format!(
@@ -3474,8 +3538,9 @@ fn validate_bundle_policy(
                 let is_exec_mode = (entry.mode & 0o111) != 0;
                 let lower = rel.to_ascii_lowercase();
                 let is_shared_lib = lower.ends_with(".dylib") || lower.ends_with(".so");
-                if lower.ends_with(".provisionprofile")
-                    && (!allow_code_signature || !allowed_profile_paths.contains(rel.as_str()))
+                if lower.ends_with(".mobileprovision")
+                    || (lower.ends_with(".provisionprofile")
+                        && (!allow_code_signature || !allowed_profile_paths.contains(rel.as_str())))
                 {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
@@ -12816,9 +12881,175 @@ mod tests {
             &host,
             &FakeObjects::with_input("sign-in-00000001", valid_zip.clone()),
             &FakeRunner::with_faults(faults),
-            &order_json(ApprovedBundle::Vault, helpers, &valid_zip),
+            &order_json(ApprovedBundle::Vault, helpers.clone(), &valid_zip),
         )
         .expect_err("entitlement drift on VaultSafariMac.appex must fail");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // 6. Rejects .mobileprovision, case-variant _codesignature inside .appex/.bundle,
+        //    differing-case implicit ancestors, and lowercase LaunchAgents on non-Vault bundles.
+        for (label, zip_bytes, expected_code) in [
+            (
+                "embedded.mobileprovision in unsigned input",
+                build_vault_zip(
+                    &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.shared", ""),
+                    valid_launch_agent,
+                    &valid_dylib,
+                    &[(
+                        "Vault.app/Contents/embedded.mobileprovision",
+                        b"smuggled-mobileprovision",
+                        0o100_644,
+                    )],
+                    &[],
+                ),
+                error_code::POLICY_VIOLATION,
+            ),
+            (
+                "lowercase _codesignature inside .bundle",
+                build_vault_zip(
+                    &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.shared", ""),
+                    valid_launch_agent,
+                    &valid_dylib,
+                    &[(
+                        "Vault.app/Contents/Resources/DesignKit_DesignKit.bundle/_codesignature/CodeResources",
+                        b"fake-sig",
+                        0o100_644,
+                    )],
+                    &[],
+                ),
+                error_code::ARCHIVE_INVALID,
+            ),
+            (
+                "lowercase _codesignature inside .appex",
+                build_vault_zip(
+                    &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.shared", ""),
+                    valid_launch_agent,
+                    &valid_dylib,
+                    &[(
+                        "Vault.app/Contents/PlugIns/VaultSafariMac.appex/Contents/_codesignature/CodeResources",
+                        b"fake-sig",
+                        0o100_644,
+                    )],
+                    &[],
+                ),
+                error_code::ARCHIVE_INVALID,
+            ),
+            (
+                "differing-case implicit ancestor directories",
+                build_vault_zip(
+                    &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.shared", ""),
+                    valid_launch_agent,
+                    &valid_dylib,
+                    &[(
+                        "Vault.app/Contents/Library/launchagents/evil.plist",
+                        b"<plist/>",
+                        0o100_644,
+                    )],
+                    &[],
+                ),
+                error_code::ARCHIVE_INVALID,
+            ),
+        ] {
+            let err = run(
+                &host,
+                &FakeObjects::with_input("sign-in-00000001", zip_bytes.clone()),
+                &FakeRunner::new(),
+                &order_json(ApprovedBundle::Vault, helpers.clone(), &zip_bytes),
+            )
+            .expect_err(&format!("{label} must fail"));
+            assert_eq!(err.code(), expected_code, "{label}: {err}");
+        }
+
+        // Non-Vault bundle (`Station`) must reject lowercase `Contents/Library/launchagents/evil.plist`.
+        let station_plist_xml = station_plist_with_meta(
+            "com.nckrtl.conn-server",
+            SAMPLE_VERSION,
+            Some(SAMPLE_COMMIT),
+        );
+        let station_bin = build_arm64_macho(b"station-bin", b"linker-sig", 0);
+        let station_with_lc_launch_agent = build_zip(&[
+            ZipFixtureEntry {
+                path: "Conn Server.app/",
+                unix_mode: 0o040_755,
+                data: b"",
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/",
+                unix_mode: 0o040_755,
+                data: b"",
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Info.plist",
+                unix_mode: 0o100_644,
+                data: station_plist_xml.as_bytes(),
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/",
+                unix_mode: 0o040_755,
+                data: b"",
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/MacOS/conn-server",
+                unix_mode: 0o100_755,
+                data: &station_bin,
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/",
+                unix_mode: 0o040_755,
+                data: b"",
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Resources/AppIcon.icns",
+                unix_mode: 0o100_644,
+                data: b"icns",
+            },
+            ZipFixtureEntry {
+                path: "Conn Server.app/Contents/Library/launchagents/evil.plist",
+                unix_mode: 0o100_644,
+                data: b"<plist/>",
+            },
+        ]);
+        let err = run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", station_with_lc_launch_agent.clone()),
+            &FakeRunner::new(),
+            &order_json(
+                ApprovedBundle::Station,
+                vec![],
+                &station_with_lc_launch_agent,
+            ),
+        )
+        .expect_err("lowercase Contents/Library/launchagents/evil.plist on Station must fail");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // Post-sign validate_bundle_policy must reject `_codesignature` nested inside `.appex` or `.bundle`.
+        let mut fake_signed_tree: BTreeMap<String, TreeEntry> = BTreeMap::new();
+        fake_signed_tree.insert(
+            "Contents/PlugIns/VaultSafariMac.appex/Contents/Resources/DesignKit_DesignKit.bundle/_codesignature/CodeResources"
+                .to_owned(),
+            TreeEntry {
+                kind: EntryKind::File {
+                    size: 4,
+                    sha256: "a".repeat(64),
+                    is_macho: false,
+                    is_arm64_macho: false,
+                    macho_filetype: None,
+                },
+                mode: 0o644,
+            },
+        );
+        let err = validate_bundle_policy(
+            &fake_signed_tree,
+            ApprovedBundle::Vault,
+            &helpers,
+            SAMPLE_VERSION,
+            SAMPLE_COMMIT,
+            None,
+            &vault_outer_plist("9SVJ4SYB9B.com.nckrtl.vault.shared", ""),
+            "Vault.app",
+            true,
+        )
+        .expect_err("nested _codesignature inside .bundle must fail post-sign policy check");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
     }
 }
