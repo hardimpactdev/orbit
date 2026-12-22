@@ -2750,6 +2750,13 @@ impl<B: PageBackend> Registry<B> {
                     );
                 }
             }
+            BackendEvent::AddressChanged {
+                page,
+                document,
+                url,
+                can_go_back,
+                can_go_forward,
+            } => self.address_changed(page, document, url, (can_go_back, can_go_forward)),
             BackendEvent::Crashed { page, status } => {
                 self.log.line(format_args!(
                     "renderer_gone page_id={} status={}",
@@ -2769,6 +2776,39 @@ impl<B: PageBackend> Registry<B> {
             BackendEvent::SealBarrierDone { ticket, outcome } => {
                 self.seal_barrier_done(ticket, outcome);
             }
+        }
+    }
+
+    /// A same-document address change (or one shown before the next commit): only for the
+    /// committed, unlocked document and its own origin. It moves the address and history state
+    /// alone; the document, its origin, `nav_seq`, tokens and blob stay as they are.
+    fn address_changed(
+        &mut self,
+        page: PageId,
+        document: DocumentId,
+        url: String,
+        (can_go_back, can_go_forward): (bool, bool),
+    ) {
+        let Some(p) = self.pages.get_mut(&page) else {
+            return;
+        };
+        if p.document != Some(document) || p.credential_locked() {
+            return;
+        }
+        let same_origin = url::Url::parse(&url).is_ok_and(|parsed| {
+            let origin = parsed.origin();
+            origin.is_tuple() && p.origin.as_deref() == Some(origin.ascii_serialization().as_str())
+        });
+        if !same_origin {
+            return;
+        }
+        let changed =
+            p.url != url || p.can_go_back != can_go_back || p.can_go_forward != can_go_forward;
+        if changed {
+            p.url = url;
+            p.can_go_back = can_go_back;
+            p.can_go_forward = can_go_forward;
+            self.publish(page);
         }
     }
 

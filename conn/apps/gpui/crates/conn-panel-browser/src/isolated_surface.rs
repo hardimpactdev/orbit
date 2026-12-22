@@ -181,7 +181,7 @@ pub enum SurfaceEvent {
 }
 
 /// Where a surface's page lives in the CEF host, and what it shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageRecord {
     /// The page.
     pub page: conn_web_proto::PageId,
@@ -189,6 +189,9 @@ pub struct PageRecord {
     pub document: Option<conn_web_proto::DocumentId>,
     /// Its navigation sequence.
     pub nav_seq: u64,
+    /// The address it shows now, a same-document `#/...` route included; empty when the host
+    /// sent none.
+    pub url: String,
     /// The host process it lives in.
     pub incarnation: Option<conn_web::ipc::ProcessIncarnation>,
 }
@@ -563,6 +566,7 @@ impl IsolatedSurface {
             page: view.page_id(),
             document,
             nav_seq,
+            url: view.url(),
             incarnation: view.host_incarnation(),
         })
     }
@@ -1041,6 +1045,7 @@ impl IsolatedSurface {
                             page: browser_view.page_id(),
                             document: browser_view.navigation().and_then(|(document, _)| document),
                             nav_seq: browser_view.navigation().map_or(0, |(_, seq)| seq),
+                            url: browser_view.url(),
                             incarnation: browser_view.host_incarnation(),
                         };
                         *view_slot.borrow_mut() = Some(browser_view);

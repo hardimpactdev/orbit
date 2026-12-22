@@ -554,6 +554,59 @@ fn a_new_document_commit_is_reported_with_a_rising_serial() {
 }
 
 #[test]
+fn an_address_shown_before_the_callback_is_registered_is_not_missed() {
+    let mut fx = fixture(1);
+    let page = PageId(4);
+    let view = create(&mut fx, page);
+    view.resume_events();
+    // A same-document route the page took before anyone listened (a reattach, say).
+    push(
+        &mut fx.host,
+        &HostToClient::Snapshot(snapshot(page, 2, "https://site.test/#/tasks", "t", false)),
+    );
+    pump_until(&fx, || {
+        view.snapshot()
+            .is_some_and(|snapshot| snapshot.revision == 2)
+    });
+    fx.live.router.tick();
+    assert_eq!(view.url(), "https://site.test/#/tasks");
+
+    let (tx, rx) = mpsc::channel();
+    view.on_address_change(move |url| {
+        let _ = tx.send(url.to_owned());
+    });
+    fx.live.router.tick();
+    assert_eq!(
+        rx.try_recv().as_deref(),
+        Ok("https://site.test/#/tasks"),
+        "the live route reaches the late callback"
+    );
+    fx.live.router.tick();
+    assert!(rx.try_recv().is_err(), "once");
+
+    // Later changes keep arriving.
+    push(
+        &mut fx.host,
+        &HostToClient::Snapshot(snapshot(
+            page,
+            3,
+            "https://site.test/#/instances",
+            "t",
+            false,
+        )),
+    );
+    pump_until(&fx, || {
+        view.snapshot()
+            .is_some_and(|snapshot| snapshot.revision == 3)
+    });
+    fx.live.router.tick();
+    assert_eq!(
+        rx.try_recv().as_deref(),
+        Ok("https://site.test/#/instances")
+    );
+}
+
+#[test]
 fn dropping_a_view_closes_its_page_and_detach_keeps_it() {
     let mut fx = fixture(1);
     let view = create(&mut fx, PageId(11));

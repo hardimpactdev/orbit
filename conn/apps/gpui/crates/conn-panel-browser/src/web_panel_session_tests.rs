@@ -609,6 +609,7 @@ fn record(document: u64, nav_seq: u64) -> crate::isolated_surface::PageRecord {
         page: conn_web_proto::PageId(1),
         document: Some(conn_web_proto::DocumentId(document)),
         nav_seq,
+        url: String::new(),
         incarnation: Some(conn_web::ipc::ProcessIncarnation {
             pid: 4242,
             start_time_us: 99,
@@ -657,6 +658,56 @@ fn a_recovered_page_with_the_same_document_keeps_nodes_and_webmcp(cx: &mut TestA
             vec!["theme", "context"],
             "theme and context again, no bridge or synthesized load"
         );
+    });
+}
+
+#[gpui_kit::test]
+fn a_recovered_page_keeps_its_live_route(cx: &mut TestAppContext) {
+    let snapshot = left_session(cx, remote_panel(), "env:a", None);
+    let session = snapshot.session_id;
+    let service = AutoService::new();
+    service.leave_running(vec![snapshot]);
+    let (_dir, ledger) = ledger_for(Some(&service), &[("env:a\u{1f}orbit", session)]);
+    install(cx, &service, Some(ledger));
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    let routed = hosts[0].read_with(cx, |host, _| format!("{}#/tasks", host.target_url));
+    hosts[0].update(cx, |host, cx| {
+        // The view heard the live route before the takeover was handled.
+        host.surface_event_for_test(
+            &SurfaceEvent::AddressChanged {
+                url: routed.clone(),
+            },
+            cx,
+        );
+        let mut live = record(7, 3);
+        live.url.clone_from(&routed);
+        host.surface_event_for_test(&SurfaceEvent::Reattached(live), cx);
+    });
+    cx.run_until_parked();
+    hosts[0].read_with(cx, |host, _| {
+        assert_eq!(
+            host.address.as_deref(),
+            Some(routed.as_str()),
+            "#/tasks kept"
+        );
+        assert!(
+            host.current_url().ends_with("#/tasks"),
+            "{}",
+            host.current_url()
+        );
+    });
+
+    // With no live address, the configured URL.
+    let snapshot = left_session(cx, remote_panel(), "env:b", None);
+    let session = snapshot.session_id;
+    let service = AutoService::new();
+    service.leave_running(vec![snapshot]);
+    let (_dir, ledger) = ledger_for(Some(&service), &[("env:b\u{1f}orbit", session)]);
+    install(cx, &service, Some(ledger));
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:b"))]);
+    hosts[0].update(cx, |host, cx| {
+        host.surface_event_for_test(&SurfaceEvent::Reattached(record(7, 3)), cx);
+        assert_eq!(host.address.as_deref(), Some(host.target_url.as_str()));
     });
 }
 

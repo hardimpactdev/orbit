@@ -1592,18 +1592,18 @@ impl PageSink {
             && self.last_revision.swap(snapshot.revision, Ordering::AcqRel) != snapshot.revision
         {
             self.page_state_generation.fetch_add(1, Ordering::AcqRel);
-            let changed = {
+            // Only a registered callback consumes a change: one registered later still hears the
+            // address the page shows now ([`HostView::on_address_change`]).
+            let callback = self.callbacks().address_change.clone();
+            let changed = callback.and_then(|callback| {
                 let mut url = lock(&self.last_url);
                 (*url != snapshot.url).then(|| {
                     url.clone_from(&snapshot.url);
-                    snapshot.url.clone()
+                    (callback, snapshot.url.clone())
                 })
-            };
-            if let Some(url) = changed {
-                let callback = self.callbacks().address_change.clone();
-                if let Some(callback) = callback {
-                    callback(&url);
-                }
+            });
+            if let Some((callback, url)) = changed {
+                callback(&url);
             }
             woke = true;
         }
@@ -2526,9 +2526,13 @@ impl HostView {
         self.sink.callbacks().load_start = Some(Arc::new(callback));
     }
 
-    /// Called when the main frame's address changes, same-document changes included.
+    /// Called when the main frame's address changes, same-document changes included. An address
+    /// that changed before the callback was registered (a reattached page's live `#/...` route,
+    /// say) is delivered on the next tick.
     pub fn on_address_change(&self, callback: impl Fn(&str) + Send + Sync + 'static) {
         self.sink.callbacks().address_change = Some(Arc::new(callback));
+        // The next tick looks at the newest snapshot again, whatever its revision.
+        self.sink.last_revision.store(u64::MAX, Ordering::Release);
     }
 
     /// Called for each response that may carry Laravel Toolbar data.

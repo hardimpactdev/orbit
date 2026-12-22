@@ -504,8 +504,10 @@ pub enum ServiceToShell {
         /// What to do.
         request: ForwardKind,
     },
-    /// An `/api/send` response of a session that observes them. The response body travels as
-    /// the message's raw body ([`ServiceToShell::take_body`]).
+    /// An `/api/send` response of a session that observes them, sent only for a success that
+    /// carries `x-toolbar` or `x-toolbar-summary`. Its metadata only: the service sends an empty
+    /// body (the page alone gets the body), which travels as the message's raw body
+    /// ([`ServiceToShell::take_body`]).
     ApiResponseObserved {
         /// The session.
         session_id: BridgeSessionId,
