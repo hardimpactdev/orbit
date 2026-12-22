@@ -22,14 +22,29 @@ use std::time::{Duration, Instant};
 
 /// Spawns may overlap each other, but not a unit test checking last-close flock release.
 #[cfg(test)]
-pub(crate) static TEST_SPAWNS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static TEST_SPAWNS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Unit tests using Command need the same barrier as spawn_detached. Release it
+/// before waiting for the child or interacting with it over IPC.
+#[cfg(test)]
+pub(crate) fn spawn_test_child(
+    command: &mut std::process::Command,
+) -> io::Result<std::process::Child> {
+    let _guard = TEST_SPAWNS.read().expect("spawn barrier");
+    command.spawn()
+}
 
 /// A concurrent spawn can temporarily own even a close-on-exec descriptor until exec.
-/// Exclude just the spawn syscall while dropping a lock whose release we check immediately.
+/// Exclude the spawn syscall while a test releases a lock it will check immediately.
+#[cfg(test)]
+pub(crate) fn without_test_spawns<T>(operation: impl FnOnce() -> T) -> T {
+    let _guard = TEST_SPAWNS.write().expect("spawn barrier");
+    operation()
+}
+
 #[cfg(test)]
 pub(crate) fn drop_lock<T>(lock: T) {
-    let _guard = TEST_SPAWNS.write().expect("spawn barrier");
-    drop(lock);
+    without_test_spawns(|| drop(lock));
 }
 
 /// `POSIX_SPAWN_SETSID` from `<spawn.h>` (not in `libc`).

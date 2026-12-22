@@ -485,52 +485,44 @@ fn a_departing_host_cannot_consume_a_new_budget_or_ignore_cancellation() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    for cancel in [false, true] {
-        let root = tempfile::tempdir().expect("tempdir");
-        let command = HostCommand::development(std::env::current_exe().expect("exe"));
-        let mut options = HostOptions::new(root.path().join("ns"), root.path().join("profile"));
-        let pid = std::process::id();
-        let _profile = hold_profile(&options.profile_dir, pid);
-        let server = IpcServer::bind(&options.socket_dir, PeerRequirement::SameUser).expect("bind");
-        options.departing = Some(super::super::DepartingHost {
-            pid,
-            start_time_us: None,
-        });
-        let cancelled = Arc::new(AtomicBool::new(false));
-        options.cancel = Some(Arc::clone(&cancelled));
-        options.contention_budget = if cancel {
-            Duration::from_secs(5)
-        } else {
-            Duration::from_millis(200)
-        };
-        let hello = command.hello.clone();
-        let host = std::thread::spawn(move || {
-            let mut conn = server
-                .accept_timeout(Duration::from_secs(5))
-                .expect("accept");
-            assert!(matches!(
-                conn.accept_preamble(&hello, Duration::from_secs(2)),
-                Ok(ipc::FirstFrame::Hello)
-            ));
-            if cancel {
-                cancelled.store(true, Ordering::Release);
-            }
-            // Keep the socket bound but stop answering. Subsequent probes share the
-            // original budget even if the departing host never closes the socket.
-            (server, conn)
-        });
-        let began = Instant::now();
-        let err = connect_or_start(&command, &options, &mut |_| panic!("never running"))
-            .expect_err("no successor");
-        let _host = host.join().expect("host");
-        assert!(began.elapsed() < Duration::from_secs(2), "{err}");
-        if cancel {
-            assert!(err.to_string().contains("cancelled"), "{err}");
-        } else {
-            assert!(began.elapsed() >= options.contention_budget);
-            assert!(err.to_string().contains("could not be reached"), "{err}");
-        }
-    }
+    let root = tempfile::tempdir().expect("tempdir");
+    let command = HostCommand::development(std::env::current_exe().expect("exe"));
+    let mut options = HostOptions::new(root.path().join("ns"), root.path().join("profile"));
+    let pid = std::process::id();
+    let _profile = hold_profile(&options.profile_dir, pid);
+    let _server = IpcServer::bind(&options.socket_dir, PeerRequirement::SameUser).expect("bind");
+    options.departing = Some(super::super::DepartingHost {
+        pid,
+        start_time_us: None,
+    });
+
+    // Cancel after the probe's initial check, while it connects. The handshake
+    // must propagate cancellation instead of reporting the departing peer as busy.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    options.cancel = Some(Arc::clone(&cancelled));
+    let connect = |requirement: &PeerRequirement| {
+        let conn = ipc::connect(&options.socket_dir, requirement)?;
+        cancelled.store(true, Ordering::Release);
+        Ok(conn)
+    };
+    let deadline = Instant::now() + options.contention_budget;
+    let Err(err) = probe_with(&command, &options, None, deadline, &connect) else {
+        panic!("cancellation must end the probe");
+    };
+    assert!(err.to_string().contains("cancelled"), "{err}");
+
+    // Leave the socket listening but silent. No server thread has to reply within
+    // PROBE_POLL, and every unanswered HELLO must share the original budget.
+    options.cancel = None;
+    options.contention_budget = Duration::from_millis(200);
+    let began = Instant::now();
+    let err = connect_or_start(&command, &options, &mut |_| panic!("never running"))
+        .expect_err("no successor");
+    let elapsed = began.elapsed();
+    assert!(elapsed >= options.contention_budget);
+    assert!(elapsed < Duration::from_secs(2), "{err}");
+    assert!(err.to_string().contains("could not be reached"), "{err}");
+    assert!(err.to_string().contains("is exiting"), "{err}");
 }
 
 #[cfg(not(conn_web_official_release))]

@@ -14,6 +14,8 @@ An update waits to pre-warm its guest until Commander can name the host process 
 
 On `nick-vm`, a scripted inherited host reproduced the final `HELLO` race before the fix. In 20 consecutive runs after the fix, the runtime skipped that connection and stayed on a writable replacement. The launch and timer tests passed alongside the scripted late Observer handshake, the GPUI recovery tests, 34 auto-reload tests and 73 handover tests. The host passed 44 live Chromium scenarios and 26 multi-process scenarios. The normal and build dependency graphs for `conn-app` and `conn-web --no-default-features` remain free of CEF.
 
+Parallel tests on `nick-vm` exposed two races. The departing-host test expected a reply within a 50 ms probe, and concurrent test helpers could briefly inherit a staging lock. The test now checks cancellation during connection and the timeout against a silent socket. Test helpers coordinate process creation with lock release. All 268 `conn-web` unit tests passed 15 consecutive runs with 32 test threads.
+
 ## Release host survival, swapped-bundle peers and no-host auto-reload (CEF Host 6c), 22 December 2026
 
 Signed Release updates (`377787db` → `27fef461`, macOS 27) showed three faults: every update replaced the running CEF host, an older Commander failed its handshake once `/Applications/Commander.app` was replaced, and idle auto-reload was deferred as `incompatible_host` for as long as no CEF host ran.
