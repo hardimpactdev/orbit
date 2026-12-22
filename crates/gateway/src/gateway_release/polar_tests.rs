@@ -129,6 +129,7 @@ fn inspection_for(commits: &[&str], candidate: VerifiedCiSigningInput) -> Box<Si
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::Candidate(candidate),
         annotator: ProductDiscovery::None,
+        operator: ProductDiscovery::None,
     })
 }
 

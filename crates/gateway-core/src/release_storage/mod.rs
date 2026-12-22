@@ -60,6 +60,8 @@ pub enum ArtifactKey {
     MacosRemoteControl,
     /// `macos/annotator` — revision is `<commit_40hex>`.
     MacosAnnotator,
+    /// `macos/operator` — revision is `<commit_40hex>`.
+    MacosOperator,
     /// `macos/technician` — revision is `<commit_40hex>`.
     MacosTechnician,
     /// `macos/chromium` — revision is `<cef_version>/<platform>`.
@@ -93,6 +95,7 @@ impl ArtifactKey {
             "macos/orbit" => Ok(Self::MacosOrbit),
             "macos/remote-control" => Ok(Self::MacosRemoteControl),
             "macos/annotator" => Ok(Self::MacosAnnotator),
+            "macos/operator" => Ok(Self::MacosOperator),
             "macos/technician" => Ok(Self::MacosTechnician),
             "macos/chromium" => Ok(Self::MacosChromium),
             "linux/station" => Ok(Self::LinuxStation),
@@ -116,6 +119,7 @@ impl ArtifactKey {
             Self::MacosOrbit => "macos/orbit".to_owned(),
             Self::MacosRemoteControl => "macos/remote-control".to_owned(),
             Self::MacosAnnotator => "macos/annotator".to_owned(),
+            Self::MacosOperator => "macos/operator".to_owned(),
             Self::MacosTechnician => "macos/technician".to_owned(),
             Self::MacosChromium => "macos/chromium".to_owned(),
             Self::LinuxStation => "linux/station".to_owned(),
@@ -134,6 +138,7 @@ impl ArtifactKey {
             | Self::MacosOrbit
             | Self::MacosRemoteControl
             | Self::MacosAnnotator
+            | Self::MacosOperator
             | Self::MacosTechnician
             | Self::LinuxStation
             | Self::Static(_) => 1,
@@ -148,6 +153,7 @@ impl ArtifactKey {
             | Self::MacosOrbit
             | Self::MacosRemoteControl
             | Self::MacosAnnotator
+            | Self::MacosOperator
             | Self::MacosTechnician
             | Self::LinuxStation => {
                 if !is_valid_source_commit(revision) {

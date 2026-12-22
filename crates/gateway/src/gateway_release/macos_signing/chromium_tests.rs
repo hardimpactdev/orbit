@@ -1026,6 +1026,7 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_statio
         remote_control: crate::github::release::ProductDiscovery::None,
         commander_ios: crate::github::release::ProductDiscovery::None,
         annotator: crate::github::release::ProductDiscovery::None,
+        operator: crate::github::release::ProductDiscovery::None,
     };
     let station_outcome = super::super::auto::reconcile(
         &gateway,
