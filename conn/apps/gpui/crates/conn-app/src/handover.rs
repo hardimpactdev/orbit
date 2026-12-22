@@ -44,7 +44,7 @@ use crate::session_state::{FocusedSurface, SavedReadingPosition, SavedSelection,
 pub(crate) mod cutover;
 pub(crate) mod prewarm;
 mod trace;
-pub(crate) use trace::note;
+pub(crate) use trace::{install_cef_host_diagnostics, note};
 
 /// How long the outgoing app waits for the new copy to say READY.
 pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(20);

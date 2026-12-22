@@ -542,6 +542,55 @@ pub enum RendererOutcome {
     },
 }
 
+/// How a page's renderer process ended (`cef_termination_status_t`), as a label only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RendererTermination {
+    /// A non-zero exit status.
+    Abnormal,
+    /// `SIGKILL` or a task manager kill.
+    Killed,
+    /// A crash (segmentation fault and the like).
+    Crashed,
+    /// Out of memory.
+    OutOfMemory,
+    /// The process never launched.
+    LaunchFailed,
+    /// The operating system ended it for a code integrity failure.
+    IntegrityFailure,
+    /// A value this build does not know.
+    Other(u32),
+}
+
+impl RendererTermination {
+    /// The status for CEF's raw `cef_termination_status_t` value.
+    #[must_use]
+    pub fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::Abnormal,
+            1 => Self::Killed,
+            2 => Self::Crashed,
+            3 => Self::OutOfMemory,
+            4 => Self::LaunchFailed,
+            5 => Self::IntegrityFailure,
+            other => Self::Other(other),
+        }
+    }
+
+    /// A short label for logs.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Abnormal => "abnormal_termination",
+            Self::Killed => "killed",
+            Self::Crashed => "crashed",
+            Self::OutOfMemory => "out_of_memory",
+            Self::LaunchFailed => "launch_failed",
+            Self::IntegrityFailure => "integrity_failure",
+            Self::Other(_) => "other",
+        }
+    }
+}
+
 /// A console message's severity, as Chromium reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleSeverity {
@@ -566,7 +615,10 @@ pub enum HostSignal {
         fence: u64,
     },
     /// The page's renderer process died.
-    RendererGone,
+    RendererGone {
+        /// How it ended (`cef_termination_status_t`).
+        status: RendererTermination,
+    },
     /// A console message.
     Console {
         /// Its severity.

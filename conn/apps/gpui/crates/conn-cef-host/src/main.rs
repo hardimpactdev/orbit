@@ -3,7 +3,7 @@
 //! ```text
 //! conn-cef-host --backend stub|cef --cef-archive-sha256 <hex> --channel <name>
 //!               [--socket-dir <dir>] [--frame-interval-ms <ms>] [--staging-lock-fd <fd>]
-//!               [--disconnect-grace-ms <ms>] [--idle-exit-ms <ms>]
+//!               [--disconnect-grace-ms <ms>] [--idle-exit-ms <ms>] [--log-file <path>]
 //!               [--profile-dir <dir>] [--test-hooks] [--install-if-missing]   (cef only)
 //! ```
 //!
@@ -14,7 +14,7 @@
 //! closed and Chromium shut down cleanly, when a client sends `ShutdownHost`, when a client
 //! replaces it (a first-frame `SHUTDOWN`, `replaced`), on `SIGTERM`, when no client has been
 //! connected for `--disconnect-grace-ms` (default 20000), and when clients are connected but no
-//! page has existed for `--idle-exit-ms` (default 60000); `0` turns either timer off. While
+//! page has existed for `--idle-exit-ms` (default 300000); `0` turns either timer off. While
 //! clients are connected, a page nobody has attached for the disconnect grace is closed. See
 //! [`conn_cef_host::daemon`].
 //!
@@ -27,6 +27,11 @@
 //! - **Output.** Errors before `READY` stream to `stderr` for the launcher. Right after `READY`
 //!   is flushed, a `stdout` or `stderr` that is a pipe moves to `/dev/null`, so the launcher may
 //!   close its ends or exit; `SIGPIPE` is ignored.
+//! - **Log.** `--log-file` names the host's own lifecycle log ([`conn_cef_host::lifelog`]): opened
+//!   once the host holds `host.lock`, private to this user, never through a symlink, and only
+//!   ever written with sanitized lines (no URLs, payloads or secrets). A file the host refuses,
+//!   or cannot open, leaves the host running without a log. Its `stderr` is never redirected
+//!   there.
 //!
 //! - **Identity.** The host resolves its own runtime mode first (a bundle whose official markers
 //!   do not verify exits with status 2). An official host needs `--channel release` and the
@@ -93,6 +98,7 @@ mod macos {
     use conn_cef_host::chromium::{CefBackend, CefOptions};
     use conn_cef_host::daemon::{self, DaemonConfig};
     use conn_cef_host::launch::{self, RuntimeInstaller};
+    use conn_cef_host::lifelog::HostLog;
     use conn_cef_host::stub::StubBackend;
     use conn_web::WebRuntime;
     use conn_web::host_process;
@@ -151,6 +157,7 @@ mod macos {
         let mut disconnect_grace = Some(daemon::DEFAULT_DISCONNECT_GRACE);
         let mut idle_exit = Some(daemon::DEFAULT_IDLE_EXIT);
         let mut staging_lock = None;
+        let mut log_file: Option<PathBuf> = None;
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
@@ -183,6 +190,7 @@ mod macos {
                 }
                 "--disconnect-grace-ms" => disconnect_grace = timer(&flag, &value()?)?,
                 "--idle-exit-ms" => idle_exit = timer(&flag, &value()?)?,
+                "--log-file" => log_file = Some(PathBuf::from(value()?)),
                 other => return Err(format!("unknown argument {other}").into()),
             }
         }
@@ -193,6 +201,12 @@ mod macos {
         let identity =
             conn_web::current_runtime_identity().map_err(|err| format!("identity: {err}"))?;
         let identity = launch::host_identity(&identity, &archive, &channel)?;
+        // Only the verified channel's name reaches the log.
+        let identity_channel = if identity.hello.channel == "release" {
+            "release"
+        } else {
+            "dev"
+        };
         let mut config = DaemonConfig::new(identity.requirement, identity.hello);
         config.frame_interval = frame_interval;
         config.disconnect_grace = disconnect_grace;
@@ -237,6 +251,23 @@ mod macos {
             },
             other => Failure::from(format!("{}: {other}", socket_dir.display())),
         })?;
+        // Under the lock: no other host truncates or writes the file while this one starts.
+        if let Some(path) = &log_file {
+            match HostLog::open(path) {
+                Ok(log) => config.log = log,
+                Err(err) => eprintln!("conn-cef-host: --log-file refused: {err}"),
+            }
+        }
+        let ms = |timer: Option<Duration>| {
+            timer.map_or_else(|| "off".to_owned(), |d| d.as_millis().to_string())
+        };
+        config.log.line(format_args!(
+            "starting pid={} channel={} backend={backend_name} grace_ms={} idle_ms={}",
+            std::process::id(),
+            identity_channel,
+            ms(config.disconnect_grace),
+            ms(config.idle_exit)
+        ));
         let stopped = match profile_dir {
             None => {
                 host_process::install_sigterm_flag().map_err(|err| format!("SIGTERM: {err}"))?;

@@ -39,6 +39,7 @@
 //!   focused cross-process iframe included) answered a fence sent after it. It answers at once
 //!   or later with [`BackendEvent::SealBarrierDone`], within the timeout it is given.
 
+pub use conn_web::host_page::RendererTermination;
 use conn_web_proto::{
     CdpOutcome, CloseReason, ConsoleLevel, ContextMenuEntry, CredentialField, CredentialSecret,
     CredentialTarget, Cursor, DialogId, DialogKind, DocumentId, EditCommand, FaviconPng,
@@ -282,6 +283,8 @@ pub enum BackendEvent {
     Crashed {
         /// The page.
         page: PageId,
+        /// How it ended, when the engine says.
+        status: Option<RendererTermination>,
     },
     /// A deferred `ExecuteJs` finished.
     JsCompleted {
