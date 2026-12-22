@@ -12,6 +12,8 @@ Fails when:
 
 Check the supported Mermaid subset before publication and report source paths and line numbers.
 """
+import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -30,6 +32,7 @@ BLOCK = re.compile(rf'^({"|".join(BLOCKS)})\b')
 SECTION = re.compile(r'^(else|and)\b')
 NOTE = re.compile(r'^Note\s+over\s+([\w,\s]+):\s*(.+)$')
 LANE = re.compile(r'^%%\s*lane\s+(\w+)\s+(.*)$')
+OUTCOME = re.compile(r'^%%\s*outcome\b(.*)$')
 # Any Mermaid message, whatever its arrow: `A <arrow> B: text`. Tried only after the renderer's own arrows.
 OTHER_MESSAGE = re.compile(r'^\w+?\s*((?:<<)?--?(?:>>|>|x|\)|/\||\\|\|/|\\\\)?)\s*\w+\s*:')
 CHART = re.compile(r'^chart:\s*(\S+)\s*$', re.M)
@@ -61,13 +64,25 @@ def stylesheet_tones(css: str) -> set[str]:
     return themes[0] & themes[1]
 
 
-def check_chart(path: Path, arrows: list[str], icons: set[str], tones: set[str]) -> list[str]:
-    """What the renderer would drop or draw wrong in one chart."""
+def check_chart(path: Path, arrows: list[str], icons: set[str], tones: set[str]) -> tuple[list[str], list[dict[str, str]]]:
+    """Check the drawing and collect optional proof outcomes in source order.
+
+    %% outcome: id | lane | status | code | summary
+
+    --outcomes family/command prints a JSON array with these five string fields.
+    Keep IDs stable and unique within the chart (lowercase words and digits
+    separated by hyphens, starting with a letter). Lane is the participant ID
+    responsible for the result. A 4xx or 5xx status means HTTP refusal without
+    an Operation. Otherwise use the terminal Operation status and its public
+    error code or result.outcome. Fields are required and cannot contain pipes.
+    """
     name = path.relative_to(ROOT).as_posix()
     problems: list[str] = []
     message = re.compile(rf'^(\w+)\s*({"|".join(map(re.escape, arrows))})\s*(\w+)\s*:\s*(.+)$')
     participants: list[str] = []
     lanes: dict[str, tuple[int, dict[str, str]]] = {}
+    outcomes: dict[str, dict[str, str]] = {}
+    outcome_lanes: list[tuple[int, str]] = []
     open_blocks: list[int] = []
     started = False
 
@@ -81,6 +96,25 @@ def check_chart(path: Path, arrows: list[str], icons: set[str], tones: set[str])
     for number, raw in enumerate(path.read_text().splitlines(), 1):
         line = raw.strip()
         if not line:
+            continue
+        if match := OUTCOME.match(line):
+            body = match.group(1)
+            fields = [field.strip() for field in body.removeprefix(':').split('|')]
+            if not body.startswith(':') or len(fields) > 5:
+                problem(number, 'expected %% outcome: id | lane | status | code | summary')
+                continue
+            if len(fields) < 5 or not all(fields):
+                problem(number, 'all fields required for outcome: id | lane | status | code | summary')
+                continue
+            ident, lane, status, code, summary = fields
+            if not re.fullmatch(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*', ident):
+                problem(number, f'invalid outcome ID `{ident}`')
+            elif ident in outcomes:
+                problem(number, f'duplicate outcome ID `{ident}`')
+            if status not in ('succeeded', 'failed', 'cancelled') and not re.fullmatch(r'[45][0-9]{2}', status):
+                problem(number, f'invalid outcome status `{status}`')
+            outcome_lanes.append((number, lane))
+            outcomes[ident] = dict(id=ident, lane=lane, status=status, code=code, summary=summary)
             continue
         if match := LANE.match(line):
             options = dict(pair.split('=', 1) for pair in match.group(2).split() if '=' in pair)
@@ -145,7 +179,10 @@ def check_chart(path: Path, arrows: list[str], icons: set[str], tones: set[str])
         icon = options.get('icon')
         if icon is not None and icon not in icons:
             problem(number, f'icon `{icon}` is not drawn by docs/sequence-diagram.js')
-    return problems
+    for number, lane in outcome_lanes:
+        if lane not in participants:
+            problem(number, f'outcome lane `{lane}` is not a declared participant')
+    return problems, list(outcomes.values())
 
 
 def check_placements(charts: set[str]) -> list[str]:
@@ -194,16 +231,31 @@ def check_proofs(charts: set[str]) -> list[str]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--outcomes', metavar='CHART', help='export one chart’s proof outcomes as JSON')
+    args = parser.parse_args()
     renderer = (DOCS / 'sequence-diagram.js').read_text()
     arrows = renderer_arrows(renderer)
     icons = renderer_icons(renderer)
     tones = stylesheet_tones((DOCS / 'flow.css').read_text())
     sources = sorted(FLOWS.rglob('*.mmd'))
-    charts = {source.relative_to(FLOWS).with_suffix('').as_posix() for source in sources}
+    by_name = {source.relative_to(FLOWS).with_suffix('').as_posix(): source for source in sources}
+    if args.outcomes is not None:
+        if args.outcomes not in by_name:
+            parser.error(f'unknown chart: {args.outcomes}')
+        problems, outcomes = check_chart(by_name[args.outcomes], arrows, icons, tones)
+        if problems:
+            for line in problems:
+                print(line, file=sys.stderr)
+            return 1
+        print(json.dumps(outcomes, indent=2))
+        return 0
 
+    charts = set(by_name)
     problems = []
     for source in sources:
-        problems += check_chart(source, arrows, icons, tones)
+        errors, _ = check_chart(source, arrows, icons, tones)
+        problems += errors
     problems += check_placements(charts)
     problems += check_proofs(charts)
     if not problems and build.main(['--check']) != 0:

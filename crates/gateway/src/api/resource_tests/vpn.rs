@@ -733,8 +733,6 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
             tld: Some("lab".into()),
             names: vec!["app.internal".into()],
             router_address: "10.44.0.20".parse().unwrap(),
-            router_lan: Some("192.168.6.20".parse().unwrap()),
-            lan_members: vec!["beast".into(), "unregistered".into()],
         },
         Utc::now(),
     )

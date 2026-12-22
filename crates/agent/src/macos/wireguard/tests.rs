@@ -773,6 +773,85 @@ fn a_disconnect_does_not_wait_for_the_engine_to_resolve_its_endpoint() {
     assert_eq!(wg.connect("home").unwrap(), "utun41", "a retry connects");
 }
 
+async fn with_promoted_peer(check: impl FnOnce(&WireGuardManager, &MockSysNet, &[String])) {
+    let dir = tempfile::tempdir().unwrap();
+    let sys = Arc::new(MockSysNet::default());
+    let (wg, _ends) = mock_manager(dir.path(), Arc::clone(&sys));
+    wg.import("home", None, &network("10.44.0.6")).unwrap();
+    wg.connect("home").unwrap();
+    let profile_commands = sys.commands();
+    let handle = wg.current_handle().unwrap();
+    let ip = "10.44.0.10".parse().unwrap();
+    let key = public_of(KEY_C);
+    let lan = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let route = EndpointRoute {
+        out_interface: 4,
+        source_ip: Some("192.168.1.180".parse().unwrap()),
+    };
+    wg.apply_lan_peers_order(&WireGuardLanPeers {
+        lan_peers: vec![orbit_proto::lan_route::LanPeer {
+            name: "studio".into(),
+            public_key: key.clone(),
+            endpoint: lan.local_addr().unwrap().to_string(),
+            allowed_ips: format!("{ip}/32"),
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Wait for handshake confirmation before settling. The engine expires a
+    // promoted peer without a session on its next timer tick.
+    engine::tests::answer_lan_probe(&lan, KEY_C).await;
+    assert_eq!(
+        wg.settle_lan_peers().unwrap(),
+        lan_peers::SettleOutcome::Changed
+    );
+    assert_eq!(
+        handle.snapshot().unwrap().live_lan_peers[0].promoted_ip,
+        Some(ip)
+    );
+    assert_eq!(
+        handle.lan_routes.lock().unwrap().recorded_routes.get(&key),
+        Some(&route)
+    );
+    assert!(!wg.dir.join("lan-routes.json").exists());
+    check(&wg, &sys, &profile_commands);
+    wg.disconnect().unwrap();
+}
+
+#[tokio::test]
+async fn no_host_routes_promote_adds_no_os_route() {
+    with_promoted_peer(|_, sys, profile_commands| {
+        assert_eq!(sys.commands(), profile_commands);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn no_host_routes_demote_removes_no_os_route() {
+    with_promoted_peer(|wg, sys, profile_commands| {
+        wg.apply_lan_peers_order(&WireGuardLanPeers::default())
+            .unwrap();
+        let handle = wg.current_handle().unwrap();
+        assert!(handle.snapshot().unwrap().live_lan_peers.is_empty());
+        assert!(handle.lan_routes.lock().unwrap().recorded_routes.is_empty());
+        assert_eq!(sys.commands(), profile_commands);
+    })
+    .await;
+}
+
+#[test]
+fn no_host_routes_leftover_file_deleted_on_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wg, _ends) = mock_manager(dir.path(), Arc::default());
+    wg.import("home", None, &network("10.44.0.6")).unwrap();
+    let leftover = wg.dir.join("lan-routes.json");
+    fs::write(&leftover, b"stale").unwrap();
+    wg.connect("home").unwrap();
+    assert!(!leftover.exists());
+    wg.disconnect().unwrap();
+}
+
 #[tokio::test]
 async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() {
     use orbit_proto::lan_route::LanPeer;
@@ -818,6 +897,7 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
     );
     wg.import("home", None, &mac_cfg).unwrap();
     wg.connect("home").unwrap();
+    let profile_commands = sys.commands();
 
     // Establish hub session and verify initial packet goes via hub.
     let (mac_in, mut mac_out) = ends.lock().unwrap().pop().unwrap();
@@ -885,13 +965,8 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
         lan_peers::SettleOutcome::Changed
     );
 
-    // Promoted: `/32` route installed on utun40 and observation reports `path: "lan"`.
-    assert!(
-        sys.commands()
-            .contains(&"/sbin/route -q -n add -inet 10.44.0.10/32 -interface utun40".to_owned()),
-        "{:?}",
-        sys.commands()
-    );
+    assert!(!wg.dir.join("lan-routes.json").exists());
+    assert_eq!(sys.commands(), profile_commands);
     let obs = wg.observe().unwrap();
     let peers = obs.peers.unwrap();
     let hub_obs = peers
@@ -927,12 +1002,7 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
         wg.probe_lan_peers().unwrap(),
         lan_peers::ProbeOutcome::NeedsSettle
     );
-    assert!(
-        sys.commands()
-            .contains(&"/sbin/route -q -n delete -inet 10.44.0.10/32 -interface utun40".to_owned()),
-        "{:?}",
-        sys.commands()
-    );
+    assert_eq!(sys.commands(), profile_commands);
     let ping_fallback = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], b"back-to-hub");
     mac_in.send(ping_fallback.clone()).await.unwrap();
     assert_eq!(&next(&mut hub).await[4..], ping_fallback.as_slice());
@@ -1005,6 +1075,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
     );
     wg.import("home", None, &mac_cfg).unwrap();
     wg.connect("home").unwrap();
+    let profile_commands = sys.commands();
 
     let (mac_in, _mac_out) = ends.lock().unwrap().pop().unwrap();
     let ping_hub = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 1], b"hub-before");
@@ -1050,13 +1121,8 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
         .unwrap_err();
     assert_eq!(err.code(), "wireguard.lan_peers_apply_failed", "{err}");
 
-    // Dynamic peer and its `/32` route are gone despite the rebind failure.
-    assert!(
-        sys.commands()
-            .contains(&"/sbin/route -q -n delete -inet 10.44.0.10/32 -interface utun40".to_owned()),
-        "{:?}",
-        sys.commands()
-    );
+    // The dynamic peer is gone despite the rebind failure.
+    assert_eq!(sys.commands(), profile_commands);
     let obs = wg.observe().unwrap();
     assert_eq!(obs.peers.unwrap().len(), 1, "only hub peer remains");
     // Failed port transition was NOT recorded as applied: persisted `listen_port` stays `Some(fixed_port)`.

@@ -414,8 +414,6 @@ pub struct LanRefresh {
     pub cluster_id: i64,
     /// Earlier LAN addresses the Router keeps admitting until the refresh succeeds.
     pub obsolete: Vec<String>,
-    /// The member joined or left the Cluster's LAN members: its DNS answer must still be published.
-    pub dns_pending: bool,
     /// The upstream (`address:port`) the Router last applied for the member's sites. Live Router rebuilds keep it
     /// until the refresh has probed the member's new upstream. `None` when the member served no private Route
     /// through the Router.
@@ -423,7 +421,7 @@ pub struct LanRefresh {
 }
 
 pub async fn lan_refresh(node: &str) -> Result<Option<LanRefresh>> {
-    sql("SELECT cluster_id, obsolete, dns_pending, applied_upstream FROM cluster_lan_refreshes WHERE node = ?1")?
+    sql("SELECT cluster_id, obsolete, applied_upstream FROM cluster_lan_refreshes WHERE node = ?1")?
         .bind(node)
         .select_one()
         .await?
@@ -431,8 +429,7 @@ pub async fn lan_refresh(node: &str) -> Result<Option<LanRefresh>> {
             Ok(LanRefresh {
                 cluster_id: r.try_get(0)?,
                 obsolete: json(&r, 1)?,
-                dns_pending: r.try_get::<i64>(2)? != 0,
-                applied_upstream: r.try_get(3)?,
+                applied_upstream: r.try_get(2)?,
             })
         })
         .transpose()
@@ -440,7 +437,7 @@ pub async fn lan_refresh(node: &str) -> Result<Option<LanRefresh>> {
 
 /// Records a member's LAN change from `previous` to `next` for its Cluster's refresh, in the transaction that writes
 /// the address. `applied` is the upstream the Router proxies the member's sites to before the change. An unfinished
-/// refresh of the same member keeps its obsolete addresses, pending DNS publication and applied upstream: the Router
+/// refresh of the same member keeps its obsolete addresses and applied upstream: the Router
 /// has not taken an unprobed upstream since.
 pub async fn record_lan_refresh(
     id: i64,
@@ -463,23 +460,20 @@ pub async fn record_lan_refresh(
     }
     obsolete.retain(|ip| Some(ip.as_str()) != next);
     obsolete.sort_unstable();
-    let dns_pending = pending.as_ref().is_some_and(|pending| pending.dns_pending)
-        || previous.is_some() != next.is_some();
     let applied = match &pending {
         Some(pending) => pending.applied_upstream.clone(),
         None => applied.map(str::to_owned),
     };
     sql(
-        "INSERT INTO cluster_lan_refreshes (node, cluster_id, obsolete, dns_pending, applied_upstream, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO cluster_lan_refreshes (node, cluster_id, obsolete, applied_upstream, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (node) DO UPDATE SET cluster_id = excluded.cluster_id, obsolete = excluded.obsolete,
-             dns_pending = excluded.dns_pending, applied_upstream = excluded.applied_upstream,
+             applied_upstream = excluded.applied_upstream,
              created_at = excluded.created_at",
     )?
     .bind(node)
     .bind(id)
     .bind(serde_json::to_string(&obsolete).expect("strings serialize"))
-    .bind(i64::from(dns_pending))
     .bind(applied)
     .bind(ts(now))
     .statement()
@@ -551,10 +545,6 @@ pub struct RouterLanChange {
     pub node: String,
     /// The Router's earlier LAN addresses that Route owners keep admitting until the change ends.
     pub obsolete: Vec<String>,
-    /// The Router LAN address the last acknowledged private DNS answer names.
-    pub published_lan: Option<String>,
-    /// The hub acknowledged the DNS answer for the Router's current address: only the cleanup is left.
-    pub dns_published: bool,
 }
 
 fn router_lan_change_row(r: &Row) -> Result<RouterLanChange> {
@@ -562,14 +552,12 @@ fn router_lan_change_row(r: &Row) -> Result<RouterLanChange> {
         cluster_id: r.try_get(0)?,
         node: r.try_get(1)?,
         obsolete: json(r, 2)?,
-        published_lan: r.try_get(3)?,
-        dns_published: r.try_get::<i64>(4)? != 0,
     })
 }
 
 /// The Cluster's unfinished Router LAN change.
 pub async fn router_lan_change(id: i64) -> Result<Option<RouterLanChange>> {
-    sql("SELECT cluster_id, node, obsolete, published_lan, dns_published FROM cluster_router_lan_changes WHERE cluster_id = ?1")?
+    sql("SELECT cluster_id, node, obsolete FROM cluster_router_lan_changes WHERE cluster_id = ?1")?
         .bind(id)
         .select_one()
         .await?
@@ -579,7 +567,7 @@ pub async fn router_lan_change(id: i64) -> Result<Option<RouterLanChange>> {
 
 /// The unfinished Router LAN change of the Router `node`.
 pub async fn router_lan_change_of(node: &str) -> Result<Option<RouterLanChange>> {
-    sql("SELECT cluster_id, node, obsolete, published_lan, dns_published FROM cluster_router_lan_changes WHERE node = ?1")?
+    sql("SELECT cluster_id, node, obsolete FROM cluster_router_lan_changes WHERE node = ?1")?
         .bind(node)
         .select_one()
         .await?
@@ -589,7 +577,7 @@ pub async fn router_lan_change_of(node: &str) -> Result<Option<RouterLanChange>>
 
 /// Every unfinished Router LAN change, for recovery after a Gateway restart.
 pub async fn router_lan_changes() -> Result<Vec<RouterLanChange>> {
-    sql("SELECT cluster_id, node, obsolete, published_lan, dns_published FROM cluster_router_lan_changes ORDER BY cluster_id")?
+    sql("SELECT cluster_id, node, obsolete FROM cluster_router_lan_changes ORDER BY cluster_id")?
         .select()
         .await?
         .iter()
@@ -598,8 +586,7 @@ pub async fn router_lan_changes() -> Result<Vec<RouterLanChange>> {
 }
 
 /// Records the Router's LAN change from `previous` to `next`, in the transaction that writes the address. An
-/// unfinished change of the same Router keeps its obsolete addresses and the last acknowledged DNS address; the new
-/// address always needs its own DNS publication.
+/// unfinished change keeps the earlier addresses until Route owners accept the new sources.
 pub async fn record_router_lan_change(
     id: i64,
     node: &str,
@@ -620,33 +607,18 @@ pub async fn record_router_lan_change(
     }
     obsolete.retain(|ip| Some(ip.as_str()) != next);
     obsolete.sort_unstable();
-    let published_lan = match &pending {
-        Some(pending) => pending.published_lan.clone(),
-        None => previous.map(str::to_owned),
-    };
     sql(
-        "INSERT INTO cluster_router_lan_changes (cluster_id, node, obsolete, published_lan, dns_published, created_at)
-         VALUES (?1, ?2, ?3, ?4, 0, ?5)
+        "INSERT INTO cluster_router_lan_changes (cluster_id, node, obsolete, created_at)
+         VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (cluster_id) DO UPDATE SET node = excluded.node, obsolete = excluded.obsolete,
-             published_lan = excluded.published_lan, dns_published = 0, created_at = excluded.created_at",
+             created_at = excluded.created_at",
     )?
     .bind(id)
     .bind(node)
     .bind(serde_json::to_string(&obsolete).expect("strings serialize"))
-    .bind(published_lan)
     .bind(ts(now))
     .statement()
     .await?;
-    Ok(())
-}
-
-/// Records that the hub acknowledged the DNS answer naming the Router's LAN address `lan`.
-pub async fn router_lan_published(id: i64, lan: Option<&str>) -> Result<()> {
-    sql("UPDATE cluster_router_lan_changes SET published_lan = ?2, dns_published = 1 WHERE cluster_id = ?1")?
-        .bind(id)
-        .bind(lan)
-        .statement()
-        .await?;
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 #![expect(clippy::panic, reason = "test helpers panic as assertions")]
 
 use super::*;
-use crate::ipc::{IpcServer, PeerRejection, PeerRequirement};
+use crate::ipc::{CEF_HOST_SIGNING_ID, IpcServer, PeerRejection, PeerRequirement};
 use conn_web_proto::Hello;
 use std::cell::RefCell;
 use std::fs::File;
@@ -153,13 +153,19 @@ fn gathered_facts_of_this_very_process_match() {
     assert!(facts.verdict().is_err());
 }
 
-fn release_command() -> HostCommand {
+/// A Release command whose verified host build has the code directory hash `cdhash` and whose
+/// `HELLO` carries the archive digest `archive`.
+fn release_command_of(cdhash: &str, archive: char) -> HostCommand {
     HostCommand::new(
         PathBuf::from("/Applications/Commander.app/Contents/Helpers/x"),
-        Hello::new("a".repeat(64), "release"),
-        PeerRequirement::developer_id_pinned(CEF_HOST_SIGNING_ID, &"ab".repeat(20)),
+        Hello::new(archive.to_string().repeat(64), "release"),
+        PeerRequirement::developer_id_pinned(CEF_HOST_SIGNING_ID, cdhash),
         AppChannel::Release,
     )
+}
+
+fn release_command() -> HostCommand {
+    release_command_of(&"ab".repeat(20), 'a')
 }
 
 fn rejected() -> IpcError {
@@ -167,7 +173,25 @@ fn rejected() -> IpcError {
 }
 
 #[test]
-fn a_release_peer_that_fails_both_requirements_is_an_imposter() {
+fn a_release_command_pins_its_launch_and_not_its_attach() {
+    let command = release_command();
+    assert_eq!(
+        *command.requirement(),
+        PeerRequirement::developer_id_pinned(CEF_HOST_SIGNING_ID, &"ab".repeat(20)),
+        "a freshly launched host must be exactly the verified build"
+    );
+    assert_eq!(
+        *command.attach_requirement(),
+        PeerRequirement::developer_id(CEF_HOST_SIGNING_ID),
+        "a running host may be any build of Commander's Developer ID host"
+    );
+    // Development keeps one requirement for both.
+    let dev = HostCommand::development(PathBuf::from("/tmp/conn-cef-host"));
+    assert_eq!(dev.attach_requirement(), dev.requirement());
+}
+
+#[test]
+fn a_release_peer_that_fails_the_attach_requirement_is_an_imposter() {
     let root = tempfile::tempdir().expect("tempdir");
     let command = release_command();
     let options = HostOptions::new(root.path().join("ns"), root.path().join("profile"));
@@ -182,52 +206,179 @@ fn a_release_peer_that_fails_both_requirements_is_an_imposter() {
     assert!(matches!(err.error(), WebError::Integrity(_)), "{err}");
     assert_eq!(
         *tried.borrow(),
-        vec![
-            command.requirement().clone(),
-            PeerRequirement::developer_id(CEF_HOST_SIGNING_ID),
-        ],
-        "pinned first, then any build of Commander's host, and nothing else"
+        vec![PeerRequirement::developer_id(CEF_HOST_SIGNING_ID)],
+        "only Commander's Developer ID host requirement, never the pinned build"
     );
+}
+
+/// A host on `dir` that answers one client's `HELLO` with `hello` and keeps the connection until
+/// the test ends; returns what the client's first frame was.
+#[cfg(not(conn_web_official_release))]
+fn serve_hello(
+    server: IpcServer,
+    hello: Hello,
+) -> std::thread::JoinHandle<Result<ipc::FirstFrame, IpcError>> {
+    std::thread::spawn(move || {
+        let mut conn = server
+            .accept_timeout(Duration::from_secs(5))
+            .expect("accepted");
+        let first = conn.accept_preamble(&hello, Duration::from_secs(5));
+        // Hold the connection until the client lets go.
+        conn.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let _ = conn.recv();
+        first
+    })
+}
+
+/// Connects through the real socket for the Release attach requirement only (a development
+/// test build cannot prove a Developer ID signature), and rejects any other requirement.
+#[cfg(not(conn_web_official_release))]
+fn attach_only<'a>(
+    dir: &'a Path,
+    command: &'a HostCommand,
+    tried: &'a RefCell<Vec<PeerRequirement>>,
+) -> impl Fn(&PeerRequirement) -> Result<Connection, IpcError> + 'a {
+    move |requirement: &PeerRequirement| {
+        tried.borrow_mut().push(requirement.clone());
+        if requirement == command.attach_requirement() {
+            ipc::connect(dir, &PeerRequirement::SameUser)
+        } else {
+            Err(rejected())
+        }
+    }
 }
 
 #[cfg(not(conn_web_official_release))]
 #[test]
-fn a_release_peer_of_another_build_is_a_mismatch_and_the_pinned_one_a_match() {
+fn a_release_host_of_another_cdhash_with_a_matching_hello_is_kept() {
+    // Two Release builds of the same host: each stamps its own commit into the host bundle, so
+    // their code directory hashes differ, and their frozen `HELLO` is the same.
+    for cdhash in ["ab".repeat(20), "cd".repeat(20)] {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("ns");
+        let command = release_command_of(&cdhash, 'a');
+        let server = IpcServer::bind(&dir, PeerRequirement::SameUser).expect("bind");
+        let host = serve_hello(server, release_command().hello().clone());
+        let options = HostOptions::new(dir.clone(), root.path().join("profile"));
+        let tried = RefCell::new(Vec::new());
+        let connect = attach_only(&dir, &command, &tried);
+        match probe_with(&command, &options, None, &connect) {
+            Ok(Probe::Attached(session)) => {
+                assert!(session.is_attached());
+                assert_eq!(session.pid(), std::process::id());
+                drop(session);
+            }
+            Ok(Probe::Mismatch { why, .. }) => panic!("a matching HELLO is kept: {why}"),
+            Ok(Probe::Busy(why)) => panic!("busy: {why}"),
+            Ok(Probe::Absent) => panic!("the host is there"),
+            Err(err) => panic!("not an imposter: {err}"),
+        }
+        assert_eq!(
+            *tried.borrow(),
+            vec![PeerRequirement::developer_id(CEF_HOST_SIGNING_ID)],
+            "never the pinned build"
+        );
+        assert!(matches!(
+            host.join().expect("host"),
+            Ok(ipc::FirstFrame::Hello)
+        ));
+    }
+}
+
+#[cfg(not(conn_web_official_release))]
+#[test]
+fn a_release_host_with_another_hello_is_a_mismatch_to_replace() {
     let root = tempfile::tempdir().expect("tempdir");
     let dir = root.path().join("ns");
+    // Same host code, another CEF archive: replaced, whatever its code directory hash.
+    let command = release_command_of(&"ab".repeat(20), 'b');
     let server = IpcServer::bind(&dir, PeerRequirement::SameUser).expect("bind");
-    let command = release_command();
+    let host = serve_hello(server, release_command().hello().clone());
     let options = HostOptions::new(dir.clone(), root.path().join("profile"));
-    let real = |_: &PeerRequirement| ipc::connect(&dir, &PeerRequirement::SameUser);
-    // The pinned requirement fails, the plain Developer ID one passes: another build.
-    let attempts = RefCell::new(0);
-    let other_build = |requirement: &PeerRequirement| {
-        *attempts.borrow_mut() += 1;
-        if *requirement == *command.requirement() {
-            Err(rejected())
-        } else {
-            real(requirement)
+    let tried = RefCell::new(Vec::new());
+    let connect = attach_only(&dir, &command, &tried);
+    match probe_with(&command, &options, None, &connect) {
+        Ok(Probe::Mismatch { pid, why }) => {
+            assert_eq!(pid, i32::try_from(std::process::id()).expect("pid"));
+            assert!(why.contains("HELLO"), "{why}");
         }
-    };
-    match authenticate_with(&command, &options, None, &other_build) {
-        Ok(Some(Auth::Mismatch(..))) => {}
-        Ok(Some(Auth::Match(_) | Auth::Busy(_))) => panic!("another build must mismatch"),
-        Ok(None) => panic!("the host is there"),
+        Ok(Probe::Attached(_)) => panic!("another HELLO is never kept"),
+        Ok(Probe::Busy(why)) => panic!("busy: {why}"),
+        Ok(Probe::Absent) => panic!("the host is there"),
         Err(err) => panic!("not an imposter: {err}"),
     }
-    assert_eq!(*attempts.borrow(), 2);
-    let _ = server.accept_timeout(Duration::from_secs(1));
-    match authenticate_with(&command, &options, None, &real) {
-        Ok(Some(Auth::Match(_))) => {}
-        _ => panic!("the pinned build matches"),
-    }
+    assert!(matches!(
+        host.join().expect("host"),
+        Err(IpcError::Handshake(_))
+    ));
+}
+
+#[cfg(not(conn_web_official_release))]
+#[test]
+fn a_release_imposter_is_refused_without_replaced_and_nobody_is_absent() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("ns");
+    let server = listen(&dir);
+    let command = release_command();
+    let options = HostOptions::new(dir.clone(), root.path().join("profile"));
+    // The peer answers but proves no Developer ID signature: an imposter.
+    let imposter = |_: &PeerRequirement| {
+        let conn = ipc::connect(&dir, &PeerRequirement::SameUser)?;
+        drop(conn);
+        Err(rejected())
+    };
+    let Err(err) = probe_with(&command, &options, None, &imposter) else {
+        panic!("an imposter must be refused");
+    };
+    assert!(matches!(err.error(), WebError::Integrity(_)), "{err}");
+    assert_no_frame(&server);
     // Nobody there at all is absent, not an imposter.
     drop(server);
+    let _ = std::fs::remove_file(dir.join(ipc::SOCKET_FILE));
     let absent = |requirement: &PeerRequirement| ipc::connect(&dir, requirement);
     assert!(matches!(
         authenticate_with(&command, &options, None, &absent),
         Ok(None)
     ));
+}
+
+#[test]
+fn attach_notes_name_the_outcome_the_pid_and_why() {
+    let note = |outcome| {
+        AttachNote {
+            call: AttachCall::ConnectExisting,
+            outcome,
+        }
+        .to_string()
+    };
+    assert_eq!(
+        note(AttachOutcome::Keep { pid: 7 }),
+        "cef_host_attach call=connect_existing outcome=keep pid=7"
+    );
+    assert_eq!(
+        note(AttachOutcome::Skip {
+            pid: Some(7),
+            why: "the CEF host speaks another HELLO (ArchiveMismatch)".into(),
+        }),
+        "cef_host_attach call=connect_existing outcome=skip pid=7 \
+         why=\"the CEF host speaks another HELLO (ArchiveMismatch)\""
+    );
+    assert_eq!(
+        note(AttachOutcome::Absent),
+        "cef_host_attach call=connect_existing outcome=absent"
+    );
+    let replace = AttachNote {
+        call: AttachCall::ConnectOrStart,
+        outcome: AttachOutcome::Replace {
+            pid: 9,
+            why: "x".into(),
+        },
+    };
+    assert_eq!(
+        replace.to_string(),
+        "cef_host_attach call=connect_or_start outcome=replace pid=9 why=\"x\""
+    );
 }
 
 #[cfg(not(conn_web_official_release))]

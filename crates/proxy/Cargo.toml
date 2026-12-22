@@ -10,9 +10,16 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-tokio = { workspace = true, features = ["io-util", "net", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "signal", "sync", "time"] }
 tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 orbit-http1-server = { path = "../http1-server" }
+orbit-proto = { path = "../proto", features = ["egress"] }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

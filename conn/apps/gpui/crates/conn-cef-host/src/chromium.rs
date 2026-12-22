@@ -1309,14 +1309,17 @@ impl CefBackend {
                     barrier.fences.remove(&fence);
                 }
             }
-            HostSignal::RendererGone => {
+            HostSignal::RendererGone { status } => {
                 if let Some(p) = self.pages.get_mut(&page) {
                     p.favicons.renderer_gone();
                     for binding in p.documents.values_mut().chain(p.latest.iter_mut()) {
                         binding.released = true;
                     }
                 }
-                self.events.push(BackendEvent::Crashed { page });
+                self.events.push(BackendEvent::Crashed {
+                    page,
+                    status: Some(status),
+                });
             }
             HostSignal::Console { level, message } => {
                 self.events.push(BackendEvent::Console {

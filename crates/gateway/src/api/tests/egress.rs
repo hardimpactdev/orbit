@@ -128,3 +128,19 @@ async fn egress_allow_changes_are_audited(app: Application) {
         assert_eq!(rows[0].caller_node.as_deref(), Some(super::SERVING_NODE));
     }
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn egress_snapshot_project_update_republishes(app: Application) {
+    use futures::FutureExt as _;
+    let s = state(&app).await;
+    orbit_gateway_test_support::instance("shop").await;
+    let _ = s.egress_changed.notified().now_or_never();
+    for changed in [true, false] {
+        let (status, body) = call(&s, Method::PATCH, PROJECT, Some(settings())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            s.egress_changed.notified().now_or_never().is_some(),
+            changed
+        );
+    }
+}

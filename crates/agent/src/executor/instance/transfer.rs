@@ -592,6 +592,7 @@ fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
         if sha256 != p.sha256 || bytes != p.bytes {
             return Err("instance.transfer_archive_mismatch: the received export is not the one that was sent".into());
         }
+        crate::egress_policy::before_import(ctx, nats, p.instance_id)?;
         // The Instance's own ACL exists on the destination before the import: the exported container's eth0 names it
         // (`16de962`), and `instance.connection_environment` fills its egress rules right after. The export reserves
         // no address (see [`ready_for_export`]), so Incus accepts its NIC on this node's bridge.
@@ -729,6 +730,7 @@ fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError
                 content: span_reader(&file, span)?,
             })
         };
+        crate::egress_policy::before_import(ctx, nats, id)?;
         let staged = release::transfer_stage(
             ctx,
             &p,

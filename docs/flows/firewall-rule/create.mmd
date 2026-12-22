@@ -27,6 +27,16 @@ sequenceDiagram
   %%> - a repeat of an active or failed rule reuses its record and checks the node in a new Operation; a new label replaces the old one
   alt refused
     %% path: refused
+    %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Gateway cannot identify the WireGuard peer.
+    %% outcome: forbidden-origin | GW | 403 | peer.origin_forbidden | The browser request comes from a forbidden origin.
+    %% outcome: missing-access | GW | 403 | node_access.required | The peer lacks access to the Node.
+    %% outcome: unknown-node | GW | 404 | not_found | No Node has this name.
+    %% outcome: target-busy | GW | 409 | operation.target_busy | Another firewall Operation runs on this Node.
+    %% outcome: refused-conflict | GW | 409 | firewall_rule.conflict | The same port, protocol and source have the opposite action.
+    %% outcome: refused-overlap | GW | 409 | firewall_rule.overlap | Both protocols and a single protocol overlap for the same port and source.
+    %% outcome: invalid-request | GW | 422 | validation.failed | A request field is missing, invalid or unknown.
+    %% outcome: unsupported-platform | GW | 422 | firewall_rule.platform_unsupported | The Node does not run Linux.
+    %% outcome: refused-protected-port | GW | 422 | firewall_rule.protected_port | The deny covers a port the Gateway protects.
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
     %%> Result:
     %%> - no rule and no Operation is recorded, and the node is not contacted
@@ -76,6 +86,18 @@ sequenceDiagram
       end
       alt offline, order failed or Node refused the change
         %% path: failed
+        %% outcome: offline | GW | failed | node.offline | The Node is offline, so the Gateway sends no order.
+        %% outcome: agent-failed | N | failed | firewall_rule.agent_failed | The agent gives no reply or no error code.
+        %% outcome: agent-conflict | N | failed | firewall_rule.conflict | The Node stores the opposite action for this rule.
+        %% outcome: agent-overlap | N | failed | firewall_rule.overlap | The Node finds overlapping protocol scopes.
+        %% outcome: id-taken | N | failed | firewall_rule.id_taken | Another rule on the Node uses this ID.
+        %% outcome: rule-limit | N | failed | firewall_rule.limit | The Node already holds 512 rules.
+        %% outcome: allow-unavailable | N | failed | firewall_rule.allow_unavailable | An external firewall controls inbound access on the shared host.
+        %% outcome: agent-protected-port | N | failed | firewall_rule.protected_port | The deny covers a WireGuard port the Node protects.
+        %% outcome: read-failed | N | failed | firewall_rule.read_failed | The Node cannot read its firewall state.
+        %% outcome: apply-failed | N | failed | firewall_rule.apply_failed | The kernel refuses the table replacement.
+        %% outcome: verify-failed | N | failed | firewall_rule.verify_failed | The replacement table differs from the plan.
+        %% outcome: store-failed | N | failed | firewall_rule.store_failed | The Node cannot save the rules file.
         opt Node reports an error
           N--xGW: Failure<br/>firewall.*
         end
@@ -86,11 +108,15 @@ sequenceDiagram
       else successful receipt
         alt operator rule
           %% path: applied
+          %% outcome: applied-allow | N | succeeded | applied | The Node applies the allow rule.
+          %% outcome: applied-deny | N | succeeded | applied | The Node applies the deny rule.
+          %% outcome: unchanged-repeat | N | succeeded | rule_exists | The repeated rule stays active with changed=false.
           N-->>GW: Receipt: applied<br/>changed
           Note over GW: Mark the rule active
           %%> - the outcome is `applied` for a replacement or `rule_exists` for `changed: false`
         else host policy already allows access
           %% path: protected
+          %% outcome: protected-allow | N | succeeded | rule_exists | Host policy already allows access. The Gateway returns protected=true and rule_id=null.
           N-->>GW: Receipt: protected<br/>protected: true
           Note over GW: Delete the provisioning record
           %%> - the result has `rule_id: null`, `outcome: rule_exists` and `protected: true`

@@ -289,6 +289,10 @@ pub fn serve(
                 .await
                 .map_err(|error| laravel::Error::msg(format!("Conn relay inventory: {error:#}")))?;
             ready.listen("Conn relay inventory", crate::conn_relay::serve(requests));
+            let policy = orbit_gateway_core::egress::start(&state)
+                .await
+                .map_err(|error| laravel::Error::msg(format!("egress policy: {error:#}")))?;
+            ready.listen("egress policy", policy.serve((*state).clone()));
             let managed_requests = crate::managed::start(&state)
                 .await
                 .map_err(|error| laravel::Error::msg(format!("managed inventory: {error:#}")))?;

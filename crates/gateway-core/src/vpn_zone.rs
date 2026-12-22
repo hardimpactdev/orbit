@@ -54,20 +54,15 @@ pub struct ClusterAnswer {
     pub tld: Option<String>,
     pub names: Vec<String>,
     pub router_address: Ipv4Addr,
-    pub router_lan: Option<Ipv4Addr>,
-    pub lan_members: Vec<String>,
 }
 
-/// One proved private name of a Cluster in `direct` mode and its owning member's client-facing addresses.
+/// One proved private name of a Cluster in `direct` mode and its owning member's WireGuard address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct DirectName {
     /// The Route's domain: an exact name, or `*.suffix` for a wildcard Route.
     pub name: String,
     /// The owner's WireGuard address.
     pub address: Ipv4Addr,
-    /// The owner's LAN address, answered to the Cluster's LAN members.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lan: Option<Ipv4Addr>,
 }
 
 /// A Cluster's names answered directly by their owning members. Only `cluster:mode:set` stores it, after every name
@@ -77,7 +72,6 @@ pub struct DirectName {
 pub struct DirectAnswer {
     pub cluster_id: i64,
     pub names: Vec<DirectName>,
-    pub lan_members: Vec<String>,
 }
 
 /// An imported answer: `record` or `suffix`, for everyone (`requester` empty) or one requester.
@@ -483,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn cluster_members_with_a_lan_address_get_the_router_wireguard_answer() {
+    fn cluster_members_get_the_router_wireguard_answer() {
         let mut f = facts();
         f.routes.push(("detached.test".into(), "dev".into()));
         f.routes.push(("*.direct.test".into(), "dev".into()));
@@ -492,8 +486,6 @@ mod tests {
             tld: Some("test".into()),
             names: vec!["shop.example.net".into()],
             router_address: ip("10.44.0.4"),
-            router_lan: Some(ip("192.168.6.20")),
-            lan_members: vec!["member".into(), "not-a-node".into()],
         });
         let z = build(&f);
         assert_eq!(z.suffixes["test"], ip("10.44.0.4"));
@@ -717,8 +709,6 @@ mod tests {
             tld: Some("test".into()),
             names: vec!["shop.example.net".into()],
             router_address: ip("10.44.0.4"),
-            router_lan: Some(ip("192.168.6.20")),
-            lan_members: vec!["member".into()],
         });
         let z = build(&f);
         assert_eq!(
@@ -762,8 +752,6 @@ mod tests {
                 tld: Some("lab".into()),
                 names: vec!["app.internal".into()],
                 router_address: ip("10.44.0.20"),
-                router_lan: Some(ip("192.168.6.20")),
-                lan_members: vec!["beast".into(), "unregistered".into()],
             }],
             serving: Some(Serving {
                 node: "control-host".into(),

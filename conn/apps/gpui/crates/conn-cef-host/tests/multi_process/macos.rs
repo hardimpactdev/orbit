@@ -126,6 +126,18 @@ const SCENARIOS: &[(&str, fn())] = &[
         "a_sealed_handover_replays_each_input_once_across_a_crash",
         a_sealed_handover_replays_each_input_once_across_a_crash,
     ),
+    (
+        "oversized_page_payloads_are_bounded_and_never_evict_the_client",
+        oversized_page_payloads_are_bounded_and_never_evict_the_client,
+    ),
+    (
+        "the_log_file_records_the_lifecycle_without_urls",
+        the_log_file_records_the_lifecycle_without_urls,
+    ),
+    (
+        "a_refused_log_file_leaves_the_host_serving_without_a_log",
+        a_refused_log_file_leaves_the_host_serving_without_a_log,
+    ),
 ];
 
 /// Runs the client role when `CONN_CEF_HOST_TEST_CLIENT` is set, else every scenario whose name
@@ -521,7 +533,11 @@ fn run(state: &mut ClientState, command: &Value) -> Value {
             let request = PageRequest {
                 url: command["url"].as_str().expect("url").to_owned(),
                 profile: ProfileSelector::Shared,
-                policy: PagePolicy::default(),
+                policy: command
+                    .get("policy")
+                    .map_or_else(PagePolicy::default, |policy| {
+                        serde_json::from_value(policy.clone()).expect("policy")
+                    }),
                 width: u32::try_from(command["width"].as_u64().unwrap_or(64)).unwrap_or(64),
                 height: u32::try_from(command["height"].as_u64().unwrap_or(48)).unwrap_or(48),
                 scale_milli: 2000,
@@ -675,7 +691,7 @@ fn page_command(state: &mut ClientState, op: &str, command: &Value) -> Value {
                 DocumentId(command["document"].as_u64().expect("document")),
                 command["origin"].as_str().expect("origin"),
                 ScriptWorld::Main,
-                "document.title",
+                command["source"].as_str().unwrap_or("document.title"),
                 1000,
             )
             .map(|outcome| serde_json::to_value(outcome).expect("outcome json")),
@@ -730,6 +746,15 @@ fn page_command(state: &mut ClientState, op: &str, command: &Value) -> Value {
         "promote" => handle
             .promote_to_controller()
             .map(|epoch| json!({"epoch": epoch.0})),
+        "cdp_subscribe" => handle
+            .cdp_subscribe(
+                command["domains"]
+                    .as_array()
+                    .expect("domains")
+                    .iter()
+                    .map(|d| d.as_str().expect("domain").to_owned()),
+            )
+            .map(|()| json!({"ok": true})),
         "reply_dialog" => handle
             .reply_dialog(
                 DialogId(command["id"].as_u64().expect("id")),
@@ -1884,5 +1909,244 @@ fn a_sealed_handover_replays_each_input_once_across_a_crash() {
         second.stub_state(page)["inputs"],
         json!(6),
         "a finalized handover replays nothing away"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Payload bounds and the lifecycle log
+// ---------------------------------------------------------------------------------------------
+
+/// More than one IPC message holds.
+const OVERSIZED: u64 = conn_web_proto::MAX_MESSAGE_BYTES as u64 + 512 * 1024;
+
+fn oversized_page_payloads_are_bounded_and_never_evict_the_client() {
+    let logs = tempfile::tempdir().expect("log dir");
+    let log = logs.path().join("cef-host.log");
+    let mut daemon = Daemon::start_with(&["--log-file", log.to_str().expect("utf-8 path")]);
+    let mut client = Client::connected(&daemon);
+    // Console lines reach the client only through a forwarding rule.
+    let policy = PagePolicy {
+        console: vec![conn_web_proto::ConsoleRule {
+            levels: Vec::new(),
+            origin: None,
+            message_contains: None,
+            action: conn_web_proto::ConsoleAction::Forward,
+        }],
+        ..PagePolicy::default()
+    };
+    let created = client.ok(json!({"op": "create", "url": "https://a.test/", "policy": policy}));
+    let page = created["page"].as_u64().expect("page");
+    let committed = client.ok(json!({"op": "wait_snapshot", "page": page,
+                                     "match": {"origin": "https://a.test"}}));
+    let document = committed["document"].as_u64().expect("document");
+    client.ok(json!({"op": "cdp_subscribe", "page": page, "domains": ["Big"]}));
+
+    // A script result too large for one message: its own request gets an exception.
+    let js = client.ok(json!({"op": "js", "page": page, "document": document,
+                              "origin": "https://a.test", "source": format!("stub:big:{OVERSIZED}")}));
+    assert_eq!(
+        js,
+        json!({"outcome": "exception", "message": conn_cef_host::bounds::JS_TOO_LARGE}),
+        "the oversized script result's own request gets an exception"
+    );
+
+    // A CDP result too large: its own request gets a -32000 error.
+    let cdp = client.ok(
+        json!({"op": "cdp", "page": page, "method": "Stub.bigResult",
+                               "params": {"bytes": OVERSIZED}}),
+    );
+    assert_eq!(cdp["outcome"], json!("error"), "{cdp}");
+    assert_eq!(cdp["code"], json!(-32000), "{cdp}");
+    assert_eq!(
+        cdp["message"],
+        json!(conn_cef_host::bounds::CDP_TOO_LARGE),
+        "{cdp}"
+    );
+
+    // CDP events with an oversized array and an oversized object: valid, bounded params.
+    for (method, key, items) in [
+        ("Big.array", "array_items", OVERSIZED / 4),
+        ("Big.object", "object_items", OVERSIZED / 16),
+    ] {
+        client.ok(
+            json!({"op": "cdp", "page": page, "method": "Stub.emitEvent",
+                         "params": {"method": method, key: items}}),
+        );
+        let event = client.wait("cdp_event", json!({"method": method}));
+        assert_eq!(
+            event["params"],
+            json!({"_truncated": true,
+                   "reason": conn_cef_host::bounds::CDP_EVENT_TOO_LARGE}),
+            "{method}"
+        );
+    }
+
+    // A console flood of two-byte characters: cut on a character boundary, marked.
+    client.ok(json!({"op": "cdp", "page": page, "method": "Stub.console",
+                     "params": {"level": "info", "message": "\u{e9}", "repeat": OVERSIZED}}));
+    let console = client.wait("console", json!({"page": page}));
+    let text = console["message"].as_str().expect("console text");
+    assert!(
+        text.len() <= conn_cef_host::bounds::MAX_TEXT_BYTES,
+        "{}",
+        text.len()
+    );
+    assert!(
+        text.ends_with(conn_cef_host::bounds::TRUNCATION_MARKER),
+        "marked as cut"
+    );
+    assert!(
+        text.trim_end_matches(conn_cef_host::bounds::TRUNCATION_MARKER)
+            .chars()
+            .all(|c| c == '\u{e9}'),
+        "cut on a character boundary"
+    );
+
+    // An oversized prompt reaches its controller, cut, and can be answered.
+    client.ok(
+        json!({"op": "cdp", "page": page, "method": "Stub.openDialog",
+                     "params": {"kind": "prompt", "message": "\u{fc}", "default_text": "d",
+                                "repeat": OVERSIZED}}),
+    );
+    let dialog = client.wait("dialog", json!({"page": page}));
+    for field in ["message", "default_text"] {
+        let text = dialog["kind"][field].as_str().expect("dialog text");
+        assert!(
+            text.len() <= conn_cef_host::bounds::MAX_TEXT_BYTES,
+            "{field}"
+        );
+        assert!(
+            text.ends_with(conn_cef_host::bounds::TRUNCATION_MARKER),
+            "{field}"
+        );
+    }
+    let id = dialog["id"].as_u64().expect("dialog id");
+    client.ok(json!({"op": "reply_dialog", "page": page, "id": id, "accept": false}));
+
+    // The same connection still works.
+    let ran = client
+        .ok(json!({"op": "js", "page": page, "document": document, "origin": "https://a.test"}));
+    assert_eq!(ran["outcome"], json!("value"), "{ran}");
+    assert_eq!(
+        client.call(json!({"op": "closed"})),
+        json!({"open": true}),
+        "the connection is still open"
+    );
+    assert!(client.snapshot(page).is_object(), "the page lives on");
+    assert!(daemon.running(), "the host still serves");
+    let text = std::fs::read_to_string(&log).expect("log");
+    assert!(
+        !text.contains("client_evicted"),
+        "nobody was evicted:\n{text}"
+    );
+    client.ok(json!({"op": "shutdown_host"}));
+    assert!(daemon.wait_exit().success(), "a clean exit");
+}
+
+/// The log's text once it contains `needle`, within the wait.
+fn log_with(path: &Path, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_millis(WAIT_MS);
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.contains(needle) {
+            return text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {needle:?} in the log:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn the_log_file_records_the_lifecycle_without_urls() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let logs = tempfile::tempdir().expect("log dir");
+    let log = logs.path().join("cef-host.log");
+    // A large log from an earlier host starts over.
+    std::fs::write(&log, vec![b'x'; 300 * 1024]).expect("old log");
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let daemon = Daemon::start_with(&[
+        "--log-file",
+        log.to_str().expect("utf-8 path"),
+        "--idle-exit-ms",
+        "0",
+    ]);
+    let pid = daemon.pid();
+    let starting = log_with(&log, "starting");
+    assert!(!starting.contains("xxx"), "truncated at start:\n{starting}");
+    assert!(
+        starting.contains(&format!(
+            "starting pid={pid} channel=dev backend=stub grace_ms=20000 idle_ms=off"
+        )),
+        "{starting}"
+    );
+    let mode = std::fs::metadata(&log).expect("meta").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the log stays private");
+
+    // A client with a secret-bearing URL whose renderer dies, then leaves.
+    let mut first = Client::connected(&daemon);
+    let (page, _) = first.create("https://secret.test/path?token=hunter2");
+    log_with(&log, "client_accepted conn_id=1 pid=");
+    first.ok(json!({"op": "cdp", "page": page, "method": "Stub.crash", "params": {}}));
+    log_with(
+        &log,
+        &format!("renderer_gone page_id={page} status=crashed"),
+    );
+    first.kill();
+    log_with(&log, "client_gone conn_id=1 pid=");
+
+    // A refused handshake, and a client that stops reading and is evicted.
+    let mut imposter = daemon.client();
+    imposter.ok(json!({"op": "raw_hello", "channel": "release"}));
+    log_with(&log, "client_refused pid=");
+    let mut stalled = daemon.client();
+    stalled.ok(json!({"op": "flood", "count": 4000}));
+    log_with(&log, "client_evicted conn_id=");
+
+    let mut last = Client::connected(&daemon);
+    last.ok(json!({"op": "shutdown_host"}));
+    assert!(daemon.wait_exit().success(), "a clean exit");
+    let text = log_with(&log, "exiting reason=shutdown_host pages=0 clients=");
+    for secret in ["secret.test", "hunter2", "token", "https://"] {
+        assert!(!text.contains(secret), "{secret} leaked:\n{text}");
+    }
+    for line in text.lines() {
+        assert!(
+            line.len() > 25 && line.as_bytes()[23] == b'Z',
+            "UTC-stamped: {line}"
+        );
+    }
+}
+
+fn a_refused_log_file_leaves_the_host_serving_without_a_log() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let logs = tempfile::tempdir().expect("log dir");
+    let target = logs.path().join("elsewhere");
+    std::fs::write(&target, b"keep").expect("target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let symlink = logs.path().join("symlink.log");
+    std::os::unix::fs::symlink(&target, &symlink).expect("symlink");
+    let hard = logs.path().join("hard.log");
+    std::fs::hard_link(&target, &hard).expect("hard link");
+    let open = logs.path().join("open.log");
+    std::fs::write(&open, b"keep").expect("open");
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    for path in [&symlink, &hard, &open] {
+        let daemon = Daemon::start_with(&["--log-file", path.to_str().expect("utf-8 path")]);
+        let mut client = Client::connected(&daemon);
+        client.create("https://a.test/");
+        client.ok(json!({"op": "shutdown_host"}));
+        assert!(daemon.wait_exit().success(), "{}", path.display());
+    }
+    assert_eq!(
+        std::fs::read(&target).expect("target"),
+        b"keep",
+        "never written through a link"
+    );
+    assert_eq!(
+        std::fs::read(&open).expect("open"),
+        b"keep",
+        "an open-mode log is left alone"
     );
 }

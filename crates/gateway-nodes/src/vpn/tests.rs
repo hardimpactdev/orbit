@@ -124,9 +124,7 @@ fn direct(id: i64) -> DirectAnswer {
         names: vec![DirectName {
             name: "shop.example.com".into(),
             address: "10.44.0.5".parse().unwrap(),
-            lan: Some("192.168.6.5".parse().unwrap()),
         }],
-        lan_members: vec!["router".into()],
     }
 }
 
@@ -167,8 +165,6 @@ async fn cluster_dns_direct_replaces_the_router_answer_and_restore_rolls_it_back
         tld: None,
         names: vec!["shop.example.com".into()],
         router_address: "10.44.0.6".parse().unwrap(),
-        router_lan: None,
-        lan_members: vec![],
     };
     super::cluster_dns_switch(&s, &router).await.unwrap();
     assert_eq!(zone(&s).await["records"]["shop.example.com"], "10.44.0.6");
@@ -206,7 +202,6 @@ fn cluster_direct_dns_refuses_invalid_or_doubly_owned_names() {
     answer.names.push(DirectName {
         name: "shop.example.com".into(),
         address: "10.44.0.7".parse().unwrap(),
-        lan: None,
     });
     assert_eq!(
         super::validate_direct_dns(&answer).unwrap_err().code(),
@@ -241,15 +236,12 @@ fn cluster_direct_answers_name_each_owner_and_override_imports() {
                 DirectName {
                     name: "shop.example.com".into(),
                     address: "10.44.0.5".parse().unwrap(),
-                    lan: Some("192.168.6.5".parse().unwrap()),
                 },
                 DirectName {
                     name: "*.apps.example.com".into(),
                     address: "10.44.0.7".parse().unwrap(),
-                    lan: None,
                 },
             ],
-            lan_members: vec!["router".into()],
         }],
         clustered_nodes: BTreeSet::from(["router".to_owned()]),
         ..zone::Facts::default()

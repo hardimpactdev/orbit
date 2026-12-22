@@ -2,14 +2,23 @@
 //! `<UTC time> pid=<pid> <event>`, in `logs/handover.log` beside the app's other files
 //! (`CONN_GPUI_CONFIG_DIR`, else `~/Library/Application Support/conn-gpui`), `0600`. Past
 //! [`MAX_BYTES`] it moves to `handover.log.1`. A failed write is dropped.
+//!
+//! The CEF host keeps its own lifecycle log beside it, `logs/cef-host.log`, which
+//! [`install_cef_host_diagnostics`] names for the hosts Commander launches; every host session
+//! that ends is noted here as `cef_host_ended clean=… views=… phase=… reason=…`, with the
+//! reason reduced to a short token that carries no path or URL.
 
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_BYTES: u64 = 64 * 1024;
+/// The CEF host's own lifecycle log, beside `handover.log`.
+const CEF_HOST_LOG: &str = "cef-host.log";
+/// The longest `reason` a `cef_host_ended` line carries.
+const MAX_REASON_CHARS: usize = 96;
 
 /// Appends `event` as one line. Unit tests write nothing unless `CONN_GPUI_CONFIG_DIR` is set.
 pub(crate) fn note(event: impl std::fmt::Display) {
@@ -17,6 +26,11 @@ pub(crate) fn note(event: impl std::fmt::Display) {
     let Some(path) = PATH.get_or_init(log_path) else {
         return;
     };
+    note_at(path, event);
+}
+
+/// [`note`] to the log at `path`.
+fn note_at(path: &Path, event: impl std::fmt::Display) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -37,6 +51,67 @@ fn log_path() -> Option<PathBuf> {
         }
     };
     Some(dir.join("logs").join("handover.log"))
+}
+
+/// Names `cef-host.log` beside the handover log as the lifecycle log of every CEF host this
+/// process launches, and notes every host session that ends in the handover log. Unit tests
+/// change nothing unless `CONN_GPUI_CONFIG_DIR` is set.
+pub(crate) fn install_cef_host_diagnostics() {
+    if let Some(dir) = log_path().as_deref().and_then(Path::parent) {
+        configure_cef_host_diagnostics(conn_web::host_runtime::HostRuntime::global(), dir);
+    }
+}
+
+/// [`install_cef_host_diagnostics`] for `runtime`, with its logs in `logs_dir`.
+fn configure_cef_host_diagnostics(runtime: &conn_web::host_runtime::HostRuntime, logs_dir: &Path) {
+    // The host opens its log but never creates its folder.
+    let made = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(logs_dir);
+    if made.is_ok() {
+        runtime.set_host_log_file(Some(logs_dir.join(CEF_HOST_LOG)));
+    }
+    let handover = logs_dir.join("handover.log");
+    runtime.set_session_ended_hook(Some(Arc::new(
+        move |ended: &conn_web::host_runtime::SessionEnded| {
+            note_at(&handover, cef_host_ended(ended));
+        },
+    )));
+}
+
+/// `cef_host_ended clean=<bool> views=<n> phase=<phase> reason=<token>`.
+fn cef_host_ended(ended: &conn_web::host_runtime::SessionEnded) -> String {
+    format!(
+        "cef_host_ended generation={} clean={} views={} phase={} reason={}",
+        ended.generation,
+        ended.clean,
+        ended.view_count,
+        ended.phase,
+        reason_token(&ended.why)
+    )
+}
+
+/// `why` as one short token: cut before the first path or URL (`/`), every character but ASCII
+/// letters, digits and `_-.:()` turned into `_`, at most [`MAX_REASON_CHARS`].
+fn reason_token(why: &str) -> String {
+    let head = why.split('/').next().unwrap_or_default().trim();
+    let token: String = head
+        .chars()
+        .take(MAX_REASON_CHARS)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "_-.:()".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if token.is_empty() {
+        "unknown".into()
+    } else {
+        token
+    }
 }
 
 /// `2026-12-19T10:36:49.041Z`.
@@ -83,6 +158,90 @@ fn append(path: &Path, line: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ended(
+        clean: bool,
+        why: &str,
+        views: usize,
+        phase: &'static str,
+    ) -> conn_web::host_runtime::SessionEnded {
+        conn_web::host_runtime::SessionEnded {
+            generation: 3,
+            clean,
+            why: why.into(),
+            view_count: views,
+            phase,
+        }
+    }
+
+    #[test]
+    fn handover_wires_the_cef_host_log_beside_the_handover_log() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let logs = temp.path().join("logs");
+        let runtime = conn_web::host_runtime::HostRuntime::new();
+        configure_cef_host_diagnostics(&runtime, &logs);
+        assert_eq!(runtime.host_log_file(), Some(logs.join("cef-host.log")));
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&logs).expect("logs").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "the folder the host's log goes in");
+        }
+    }
+
+    #[test]
+    fn handover_notes_sanitized_cef_host_ended_lines() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let logs = temp.path().join("logs");
+        let path = logs.join("handover.log");
+        note_at(
+            &path,
+            cef_host_ended(&ended(true, "host shut down: HostExiting", 0, "idle")),
+        );
+        note_at(
+            &path,
+            cef_host_ended(&ended(
+                false,
+                "insecure socket location: /Users/nick/secret https://x.test/?token=1",
+                2,
+                "failed",
+            )),
+        );
+        let text = std::fs::read_to_string(&path).expect("read");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(
+            lines[0].ends_with(
+                "cef_host_ended generation=3 clean=true views=0 phase=idle \
+                 reason=host_shut_down:_HostExiting"
+            ),
+            "{text}"
+        );
+        assert!(
+            lines[1].ends_with(
+                "cef_host_ended generation=3 clean=false views=2 phase=failed \
+                 reason=insecure_socket_location:"
+            ),
+            "{text}"
+        );
+        for secret in ["nick", "secret", "token", "x.test"] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert_eq!(reason_token(&"z".repeat(500)).len(), MAX_REASON_CHARS);
+        assert_eq!(reason_token("/only/a/path"), "unknown");
+    }
+
+    #[test]
+    fn handover_hook_records_a_session_end_in_the_handover_log() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let logs = temp.path().join("logs");
+        let runtime: &'static conn_web::host_runtime::HostRuntime =
+            Box::leak(Box::new(conn_web::host_runtime::HostRuntime::new()));
+        configure_cef_host_diagnostics(runtime, &logs);
+        // Nothing runs: a lost host of no session changes nothing and notes nothing.
+        runtime.host_lost(1, "gone");
+        assert!(!logs.join("handover.log").exists());
+    }
 
     #[test]
     fn timestamps_carry_milliseconds() {

@@ -364,8 +364,10 @@ pub(super) async fn retire_role_answer(node: &str, kind: &str, name: &str) -> Re
 }
 
 pub async fn cluster_answers() -> Result<Vec<ClusterAnswer>> {
-    sql("SELECT cluster_id, tld, names, router_address, router_lan, lan_members FROM vpn_cluster_answers
-         ORDER BY cluster_id")?
+    sql(
+        "SELECT cluster_id, tld, names, router_address FROM vpn_cluster_answers
+         ORDER BY cluster_id",
+    )?
     .select()
     .await?
     .iter()
@@ -379,25 +381,21 @@ pub async fn cluster_answers() -> Result<Vec<ClusterAnswer>> {
             tld: r.try_get(1)?,
             names: super::json(r, 2)?,
             router_address: ip(r.try_get(3)?)?,
-            router_lan: r.try_get::<Option<String>>(4)?.map(ip).transpose()?,
-            lan_members: super::json(r, 5)?,
         })
     })
     .collect()
 }
 
+// Both answer tables require lan_members on insert. Leave legacy values untouched on update.
 pub async fn set_cluster_answer(a: &ClusterAnswer, now: DateTime<Utc>) -> Result<()> {
-    sql("INSERT INTO vpn_cluster_answers (cluster_id, tld, names, router_address, router_lan, lan_members, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+    sql("INSERT INTO vpn_cluster_answers (cluster_id, tld, names, router_address, lan_members, updated_at)
+         VALUES (?1, ?2, ?3, ?4, '[]', ?5)
          ON CONFLICT (cluster_id) DO UPDATE SET tld = excluded.tld, names = excluded.names,
-             router_address = excluded.router_address, router_lan = excluded.router_lan,
-             lan_members = excluded.lan_members, updated_at = excluded.updated_at")?
+             router_address = excluded.router_address, updated_at = excluded.updated_at")?
     .bind(a.cluster_id)
     .bind(&a.tld)
     .bind(serde_json::to_string(&a.names).expect("strings serialize"))
     .bind(a.router_address.to_string())
-    .bind(a.router_lan.map(|l| l.to_string()))
-    .bind(serde_json::to_string(&a.lan_members).expect("strings serialize"))
     .bind(ts(now))
     .statement()
     .await?;
@@ -416,30 +414,25 @@ pub async fn delete_cluster_answer(cluster_id: i64) -> Result<bool> {
 }
 
 pub async fn direct_answers() -> Result<Vec<DirectAnswer>> {
-    sql(
-        "SELECT cluster_id, names, lan_members FROM vpn_cluster_direct_answers ORDER BY cluster_id",
-    )?
-    .select()
-    .await?
-    .iter()
-    .map(|r| {
-        Ok(DirectAnswer {
-            cluster_id: r.try_get(0)?,
-            names: super::json(r, 1)?,
-            lan_members: super::json(r, 2)?,
+    sql("SELECT cluster_id, names FROM vpn_cluster_direct_answers ORDER BY cluster_id")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(DirectAnswer {
+                cluster_id: r.try_get(0)?,
+                names: super::json(r, 1)?,
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 pub async fn set_direct_answer(a: &DirectAnswer, now: DateTime<Utc>) -> Result<()> {
     sql("INSERT INTO vpn_cluster_direct_answers (cluster_id, names, lan_members, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (cluster_id) DO UPDATE SET names = excluded.names, lan_members = excluded.lan_members,
-             updated_at = excluded.updated_at")?
+         VALUES (?1, ?2, '[]', ?3)
+         ON CONFLICT (cluster_id) DO UPDATE SET names = excluded.names, updated_at = excluded.updated_at")?
     .bind(a.cluster_id)
     .bind(serde_json::to_string(&a.names).expect("direct names serialize"))
-    .bind(serde_json::to_string(&a.lan_members).expect("strings serialize"))
     .bind(ts(now))
     .statement()
     .await?;

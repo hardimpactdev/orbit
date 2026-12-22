@@ -232,6 +232,7 @@ pub enum DomainPolicy {
     /// Allow only destinations whose normalized hostname matches an entry.
     ///
     /// A rule without a leading dot (`"api.github.com"`) matches that exact hostname.
+    /// A wildcard (`*.npmjs.org`) matches only subdomains.
     /// A rule with a leading dot (`".npmjs.org"`) matches that domain and any subdomain
     /// (`"npmjs.org"`, `"registry.npmjs.org"`).
     AllowList(Vec<String>),
@@ -251,9 +252,8 @@ impl DomainPolicy {
     }
 }
 
-/// Shared in-memory per-client-IP policy map, structured for live updates (for example from a
-/// future NATS KV watcher).
-pub type PolicyMap = Arc<RwLock<HashMap<IpAddr, DomainPolicy>>>;
+/// Shared in-memory per-Instance policy map.
+pub type PolicyMap = Arc<RwLock<HashMap<u64, DomainPolicy>>>;
 
 /// Creates an empty [`PolicyMap`].
 pub fn empty_policy_map() -> PolicyMap {
@@ -272,7 +272,7 @@ pub enum DenyReason {
     PrivateIp,
     /// Target host is IPv6 or resolved only to IPv6 addresses.
     Ipv6Blocked,
-    /// Client IP has a [`DomainPolicy::AllowList`] that does not include this target host.
+    /// Instance has a [`DomainPolicy::AllowList`] that does not include this target host.
     DomainPolicyDenied,
 }
 
@@ -284,7 +284,7 @@ impl DenyReason {
             Self::PrivateTld => "private_tld",
             Self::PrivateIp => "private_ip",
             Self::Ipv6Blocked => "ipv6_blocked",
-            Self::DomainPolicyDenied => "domain_policy_denied",
+            Self::DomainPolicyDenied => "egress.domain_not_allowed",
         }
     }
 }
@@ -343,14 +343,17 @@ pub fn is_private_tld(host: &str, private_tlds: &[String]) -> bool {
 /// Returns `Ok(Some(ip))` when `host` is a validated global IPv4 literal (no DNS lookup needed),
 /// `Ok(None)` when `host` is a permitted hostname, or `Err(DenyReason)` when rejected.
 pub(crate) fn check_target_host(
-    client_ip: IpAddr,
+    policy: &DomainPolicy,
     raw_host: &str,
     private_tlds: &[String],
-    policies: &PolicyMap,
 ) -> Result<Option<Ipv4Addr>, DenyReason> {
     let host = normalize_host(raw_host);
     if host.is_empty() {
         return Err(DenyReason::PrivateTld);
+    }
+
+    if !policy.allows(&host) {
+        return Err(DenyReason::DomainPolicyDenied);
     }
 
     // Check literal IP addresses first.
@@ -359,7 +362,6 @@ pub(crate) fn check_target_host(
             IpAddr::V6(_) => return Err(DenyReason::Ipv6Blocked),
             IpAddr::V4(v4) if !is_global_ipv4(v4) => return Err(DenyReason::PrivateIp),
             IpAddr::V4(v4) => {
-                check_client_policy(client_ip, &host, policies)?;
                 return Ok(Some(v4));
             }
         }
@@ -370,22 +372,7 @@ pub(crate) fn check_target_host(
         return Err(DenyReason::PrivateTld);
     }
 
-    check_client_policy(client_ip, &host, policies)?;
     Ok(None)
-}
-
-fn check_client_policy(
-    client_ip: IpAddr,
-    normalized_host: &str,
-    policies: &PolicyMap,
-) -> Result<(), DenyReason> {
-    let guard = policies.read().expect("policy map lock poisoned");
-    if let Some(policy) = guard.get(&client_ip)
-        && !policy.allows(normalized_host)
-    {
-        return Err(DenyReason::DomainPolicyDenied);
-    }
-    Ok(())
 }
 
 /// Validates the result of a single DNS lookup and extracts only globally routable IPv4 socket
@@ -422,6 +409,12 @@ fn domain_matches(normalized_host: &str, rule: &str) -> bool {
     if rule.is_empty() {
         return false;
     }
+    if let Some(suffix) = rule.strip_prefix("*.") {
+        return !suffix.is_empty()
+            && normalized_host
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'));
+    }
     if let Some(suffix) = rule.strip_prefix('.') {
         if suffix.is_empty() {
             return false;
@@ -432,6 +425,86 @@ fn domain_matches(normalized_host: &str, rule: &str) -> bool {
                 && normalized_host.as_bytes()[normalized_host.len() - suffix.len() - 1] == b'.')
     } else {
         normalized_host == rule
+    }
+}
+
+/// The agent publishes by atomic rename. Holding the old file open prevents inode reuse.
+#[derive(Default)]
+pub(crate) struct Loaded {
+    revision: u64,
+    file: Option<std::fs::File>,
+}
+
+impl Loaded {
+    /// Select from a single policy snapshot, including the node-wide refusal rule.
+    pub(crate) fn policy_for(
+        &self,
+        policies: &PolicyMap,
+        identity: crate::identity::Identity,
+    ) -> Option<DomainPolicy> {
+        let policies = policies.read().ok()?;
+        match identity {
+            crate::identity::Identity::Instance(id) => {
+                // An explicit empty list authorizes public access. A missing member
+                // of a received snapshot has no such grant, even during placement changes.
+                policies
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| (self.revision == 0).then_some(DomainPolicy::AllowAll))
+            }
+            _ if policies.values().all(|p| *p == DomainPolicy::AllowAll) => {
+                Some(DomainPolicy::AllowAll)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        directory: &std::path::Path,
+        policies: &PolicyMap,
+    ) -> std::io::Result<()> {
+        use std::{
+            fs::File,
+            io::{Error, ErrorKind, Read as _},
+        };
+        let mut file = match File::open(directory.join("egress.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        #[cfg(unix)]
+        if let Some(old) = &self.file {
+            use std::os::unix::fs::MetadataExt as _;
+            let before = old.metadata()?;
+            let after = file.metadata()?;
+            if (before.dev(), before.ino()) == (after.dev(), after.ino()) {
+                return Ok(());
+            }
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let snapshot = orbit_proto::egress::Snapshot::decode(&bytes)?;
+        if snapshot.revision > self.revision {
+            let replacement = snapshot
+                .instances
+                .into_iter()
+                .map(|(id, entry)| {
+                    let policy = if entry.allow.is_empty() {
+                        DomainPolicy::AllowAll
+                    } else {
+                        DomainPolicy::AllowList(entry.allow)
+                    };
+                    (id, policy)
+                })
+                .collect();
+            *policies
+                .write()
+                .map_err(|_| Error::other("policy lock poisoned"))? = replacement;
+            self.revision = snapshot.revision;
+        }
+        self.file = Some(file);
+        Ok(())
     }
 }
 

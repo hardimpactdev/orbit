@@ -344,12 +344,14 @@ cases:
               printf '%s\n' "$out" | grep -q '"id":"proof-bound-model"' && models=listed
               echo "$3 status=$status code=$code models=$models"
             }
+            stat -c 'owners %U %G %a' /run/orbit-proxy/owners.json
             probe "${first.container}" "${first.container}" first-own
             probe "${second.container}" "${second.container}" second-own
             probe "${second.container}" "${first.container}" second-with-first
             probe "${first.container}" "${second.container}" first-with-second
             probe "${second.container}" "${first.container}" annotation-with-other-key
           contains:
+            - owners root orbit-proxy 640
             - first-own status=200 code=none models=listed
             - second-own status=200 code=none models=listed
             - second-with-first status=403 code=model_key_mismatch models=none

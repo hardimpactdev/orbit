@@ -373,7 +373,9 @@ wrap_request_handler! {
             // Only host pages listen: their registry closes the page and fails its scripts.
             let sink = self.signals.lock().ok().and_then(|slot| slot.clone());
             if let Some(sink) = sink {
-                sink(crate::host_page::HostSignal::RendererGone);
+                sink(crate::host_page::HostSignal::RendererGone {
+                    status: crate::host_page::RendererTermination::from_raw(status.get_raw()),
+                });
             }
         }
 

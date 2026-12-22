@@ -804,6 +804,110 @@ fn a_clean_idle_exit_with_no_view_returns_to_idle_and_restarts_at_once() {
     host.join().expect("host");
 }
 
+/// A hook that reports each [`SessionEnded`] together with the runtime's state, read from
+/// inside the hook: were the hook called under the runtime's lock, that read would deadlock.
+fn reporting_hook(
+    runtime: &'static HostRuntime,
+) -> mpsc::Receiver<(SessionEnded, WebRuntimeState)> {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    runtime.set_session_ended_hook(Some(Arc::new(move |ended: &SessionEnded| {
+        let state = runtime.state();
+        let _ = lock(&tx).send((ended.clone(), state));
+    })));
+    rx
+}
+
+#[test]
+fn a_clean_idle_exit_tells_the_session_ended_hook_outside_the_lock() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (host, session) = scripted_session(root.path(), |conn| {
+        conn.send_shutdown(conn_web_proto::ShutdownReason::HostExiting)
+            .expect("goodbye");
+        conn.shutdown();
+    });
+    let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    let ended = reporting_hook(runtime);
+    let generation = runtime
+        .start(Box::new(move |_, _| Ok(session)))
+        .expect("start");
+    host.join().expect("host");
+    let (report, state) = ended
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the hook ran without deadlocking");
+    assert_eq!(
+        report,
+        SessionEnded {
+            generation,
+            clean: true,
+            why: ProxyError::HostShutdown(conn_web_proto::ShutdownReason::HostExiting).to_string(),
+            view_count: 0,
+            phase: "idle",
+        }
+    );
+    assert_eq!(state, WebRuntimeState::NotInstalled, "already idle");
+    assert!(ended.try_recv().is_err(), "once per session");
+}
+
+#[test]
+fn a_lost_host_with_a_view_tells_the_hook_it_failed() {
+    let mut fx = fixture(7);
+    let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    let ended = reporting_hook(runtime);
+    {
+        let mut state = lock(&runtime.state);
+        state.phase = Phase::Running(Arc::clone(&fx.live));
+    }
+    let _view = create(&mut fx, PageId(1));
+    runtime.host_lost(7, "host connection closed");
+    let (report, state) = ended
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the hook ran");
+    assert_eq!(
+        report,
+        SessionEnded {
+            generation: 7,
+            clean: false,
+            why: "host connection closed".into(),
+            view_count: 1,
+            phase: "failed",
+        }
+    );
+    assert!(matches!(state, WebRuntimeState::Failed(_)), "{state:?}");
+    // Another generation's report changes nothing and tells nobody.
+    runtime.host_lost(6, "stale");
+    assert!(ended.recv_timeout(Duration::from_millis(100)).is_err());
+}
+
+#[test]
+fn commander_launch_passes_the_configured_log_file_to_the_host_command() {
+    if std::env::var_os(crate::host_client::HOST_BIN_ENV).is_some() {
+        return;
+    }
+    let root = tempfile::tempdir().expect("tempdir");
+    let commander = root.path().join("conn-app");
+    let host = root.path().join(crate::OFFICIAL_HOST_BIN_NAME);
+    for exe in [&commander, &host] {
+        std::fs::write(exe, b"#!/bin/sh\n").expect("write");
+        std::fs::set_permissions(exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+    }
+    let log = root.path().join("logs").join("cef-host.log");
+    let runtime = HostRuntime::global();
+    let previous = runtime.host_log_file();
+    runtime.set_host_log_file(Some(log.clone()));
+    let configured = commander_launch(&commander);
+    runtime.set_host_log_file(previous);
+    let (command, options) = configured.expect("launch");
+    assert_eq!(command.log_file(), Some(log.as_path()));
+    let args = crate::host_client::launch_args(&command, &options);
+    let at = args
+        .iter()
+        .position(|arg| arg == "--log-file")
+        .expect("--log-file");
+    assert_eq!(args[at + 1], log.as_os_str());
+}
+
 #[test]
 fn a_host_that_drops_the_connection_is_a_failure() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -906,6 +1010,7 @@ fn attaching_by_incarnation_never_hijacks_a_reused_page_id() {
 #[test]
 fn read_only_connect_never_spawns_replaces_or_shuts_down() {
     let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    assert!(runtime.is_idle(), "a fresh runtime is idle");
     // No compatible host: nothing happens and the runtime stays idle.
     assert_eq!(
         runtime
@@ -914,6 +1019,10 @@ fn read_only_connect_never_spawns_replaces_or_shuts_down() {
         None
     );
     assert!(!runtime.is_running());
+    assert!(
+        runtime.is_idle(),
+        "a probe that found no host leaves the runtime idle"
+    );
     assert_eq!(runtime.state(), WebRuntimeState::NotInstalled);
 
     // The real connector against an empty socket directory: one probe, nothing launched, and
@@ -956,6 +1065,7 @@ fn read_only_connect_never_spawns_replaces_or_shuts_down() {
         .expect("a session");
     assert_eq!(runtime.generation(), Some(generation));
     assert!(runtime.is_read_only());
+    assert!(!runtime.is_idle(), "a running session is never idle");
     assert!(matches!(
         runtime.try_connect_existing_read_only(Box::new(|| Ok(None))),
         Err(WebError::InvalidArgument(_))

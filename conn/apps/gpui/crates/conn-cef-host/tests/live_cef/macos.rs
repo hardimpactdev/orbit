@@ -2902,13 +2902,23 @@ fn hidden_modes_switch_in_place_and_restore_the_frame_rate(session: &mut Session
         &main_world(),
         "window.__ticks = 0; 1",
     );
-    std::thread::sleep(Duration::from_secs(1));
-    let ticks = value(&page, document, &origin, &main_world(), "window.__ticks")
-        .as_u64()
-        .expect("ticks");
+    // A 50 ms timer ticks about 20 times a second. Under a loaded machine the count in any
+    // fixed second can drop well below that, so wait for 10 ticks within a bounded window: one
+    // a suspended page (0) or a page throttled to one tick a second (at most 4) never reaches.
+    let counting = Instant::now();
+    let ticks = loop {
+        let ticks = value(&page, document, &origin, &main_world(), "window.__ticks")
+            .as_u64()
+            .expect("ticks");
+        if ticks >= 10 || counting.elapsed() >= Duration::from_secs(4) {
+            break ticks;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert!(
         ticks >= 10,
-        "timers run while hidden with KeepRunning: {ticks}"
+        "timers run while hidden with KeepRunning: {ticks} in {:?}",
+        counting.elapsed()
     );
 
     // A rate set while hidden waits for the page to show.

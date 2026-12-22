@@ -33,9 +33,16 @@
 //!   - *Orphaned pages*: while clients are connected, a page with neither controller nor observer
 //!     for the disconnect grace is closed ([`Registry::evict_orphans`]). The clock starts when the
 //!     first client is back, so a returning client has the whole grace to attach.
-//!   - *Idle exit* ([`DaemonConfig::idle_exit`]): clients connected and no page for that long.
+//!   - *Idle exit* ([`DaemonConfig::idle_exit`]): clients connected and no page for that long
+//!     ([`DEFAULT_IDLE_EXIT`], five minutes, unless the command line says otherwise).
+//! - **Payload bounds.** Every message is bounded before it is encoded ([`crate::bounds`]): a
+//!   page's oversized script result, CDP result or event, console line or dialog text never makes
+//!   a send fail, so it never evicts the client.
+//! - **Log.** Clients accepted, refused, gone and evicted, orphaned pages closed and the way out
+//!   go to [`DaemonConfig::log`] ([`crate::lifelog`]), with categories, never payloads.
 
 use crate::backend::PageBackend;
+use crate::lifelog::{HostLog, ipc_error_summary};
 use crate::registry::{ConnId, Outbound, Registry};
 use conn_web::ipc::{Connection, FirstFrame, HostLock, IpcError, IpcServer, PeerRequirement};
 use conn_web_proto::{ClientToHost, Hello, HostToClient, RejectReason, ShutdownReason};
@@ -49,8 +56,9 @@ use std::time::{Duration, Instant};
 
 /// The disconnect grace when the command line names none.
 pub const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_secs(20);
-/// The idle exit when the command line names none.
-pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(60);
+/// The idle exit when the command line names none: long enough that a web panel briefly out of
+/// use does not cost a cold Chromium start.
+pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(300);
 /// The longest one message may take to send to one client, end to end.
 pub const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 /// The longest one pass of the loop spends sending.
@@ -80,6 +88,8 @@ pub struct DaemonConfig {
     /// Polled on every pass; `true` shuts the host down as [`Exit::Terminated`] (the host's
     /// `SIGTERM` flag).
     pub terminate_requested: fn() -> bool,
+    /// Where lifecycle lines go ([`crate::lifelog`]); disabled by default.
+    pub log: HostLog,
 }
 
 impl DaemonConfig {
@@ -95,6 +105,7 @@ impl DaemonConfig {
             disconnect_grace: Some(DEFAULT_DISCONNECT_GRACE),
             idle_exit: Some(DEFAULT_IDLE_EXIT),
             terminate_requested: || false,
+            log: HostLog::disabled(),
         }
     }
 }
@@ -126,6 +137,18 @@ pub enum Exit {
 }
 
 impl Exit {
+    /// The log's label for this exit.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ShutdownHost => "shutdown_host",
+            Self::Replaced => "replaced",
+            Self::Terminated => "terminated",
+            Self::Orphaned => "orphaned",
+            Self::Idle => "idle",
+        }
+    }
+
     /// The `SHUTDOWN` reason the remaining clients get.
     fn reason(self) -> ShutdownReason {
         match self {
@@ -151,7 +174,8 @@ enum Event {
     Connected(Connection),
     Message(ConnId, ClientToHost),
     Malformed(ConnId),
-    Gone(ConnId),
+    /// A client's connection ended; why, as a transport error category.
+    Gone(ConnId, String),
     Replaced,
 }
 
@@ -188,7 +212,9 @@ pub fn run<B: PageBackend>(
     };
     ready();
 
+    let log = &config.log;
     let mut registry = Registry::new(backend);
+    registry.set_log(log.clone());
     let mut clients: BTreeMap<ConnId, Connection> = BTreeMap::new();
     let mut outbox = Outbox::default();
     let mut timers = Timers::new(config, Instant::now());
@@ -209,12 +235,20 @@ pub fn run<B: PageBackend>(
             Ok(Event::Connected(conn)) => {
                 let id = next_conn;
                 next_conn += 1;
+                let pid = conn.peer().pid;
                 match conn.try_clone() {
                     Ok(reader) => {
                         spawn_reader(id, reader, tx.clone());
                         clients.insert(id, conn);
+                        log.line(format_args!("client_accepted conn_id={id} pid={pid}"));
                     }
-                    Err(err) => eprintln!("conn-cef-host: client {id}: {err}"),
+                    Err(err) => {
+                        log.line(format_args!(
+                            "client_refused pid={pid} reason={}",
+                            ipc_error_summary(&err)
+                        ));
+                        eprintln!("conn-cef-host: client {id}: {err}");
+                    }
                 }
             }
             Ok(Event::Message(id, message)) => {
@@ -237,8 +271,12 @@ pub fn run<B: PageBackend>(
                     });
                 }
             }
-            Ok(Event::Gone(id)) => {
-                if clients.remove(&id).is_some() {
+            Ok(Event::Gone(id, reason)) => {
+                if let Some(conn) = clients.remove(&id) {
+                    log.line(format_args!(
+                        "client_gone conn_id={id} pid={} reason={reason}",
+                        conn.peer().pid
+                    ));
                     outbox.forget(id);
                     registry.disconnected(id);
                 }
@@ -271,8 +309,15 @@ pub fn run<B: PageBackend>(
             &mut clients,
             &mut outbox,
             Instant::now() + FLUSH_BUDGET,
+            log,
         );
     };
+    log.line(format_args!(
+        "exiting reason={} pages={} clients={}",
+        exit.label(),
+        registry.page_count(),
+        clients.len()
+    ));
 
     // No new client from here on; the acceptor notices within its poll interval.
     stop.store(true, Ordering::Release);
@@ -280,7 +325,7 @@ pub fn run<B: PageBackend>(
         registry.shut_down();
     }
     let deadline = Instant::now() + EXIT_BUDGET;
-    drain_for_exit(&mut registry, &mut clients, &mut outbox, deadline);
+    drain_for_exit(&mut registry, &mut clients, &mut outbox, deadline, log);
     say_goodbye(std::mem::take(&mut clients), exit.reason(), deadline);
     // Dropping the server stops accepting and removes the socket, under the caller's lock.
     let _ = acceptor.join();
@@ -308,6 +353,7 @@ struct Timers {
     alone_since: Option<Instant>,
     /// Since when clients are connected but no page exists.
     idle_since: Option<Instant>,
+    log: HostLog,
 }
 
 impl Timers {
@@ -317,6 +363,7 @@ impl Timers {
             idle: config.idle_exit.filter(|d| !d.is_zero()),
             alone_since: Some(started),
             idle_since: None,
+            log: config.log.clone(),
         }
     }
 
@@ -341,6 +388,8 @@ impl Timers {
         self.alone_since = None;
         if let Some(grace) = self.grace {
             for page in registry.evict_orphans(now, grace) {
+                self.log
+                    .line(format_args!("orphan_evicted page_id={}", page.0));
                 eprintln!(
                     "conn-cef-host: page {} was unattached for {grace:?}; closed",
                     page.0
@@ -441,9 +490,14 @@ fn evict<B: PageBackend>(
     clients: &mut BTreeMap<ConnId, Connection>,
     outbox: &mut Outbox,
     id: ConnId,
+    (log, reason): (&HostLog, &str),
 ) {
     outbox.forget(id);
     if let Some(conn) = clients.remove(&id) {
+        log.line(format_args!(
+            "client_evicted conn_id={id} pid={} reason={reason}",
+            conn.peer().pid
+        ));
         conn.shutdown();
         registry.disconnected(id);
     }
@@ -458,6 +512,7 @@ fn flush<B: PageBackend>(
     clients: &mut BTreeMap<ConnId, Connection>,
     outbox: &mut Outbox,
     deadline: Instant,
+    log: &HostLog,
 ) {
     loop {
         outbox.collect(registry);
@@ -479,6 +534,7 @@ fn flush<B: PageBackend>(
                 outbox,
                 message,
                 Instant::now() + WRITE_TIMEOUT,
+                log,
             );
         }
     }
@@ -491,6 +547,7 @@ fn drain_for_exit<B: PageBackend>(
     clients: &mut BTreeMap<ConnId, Connection>,
     outbox: &mut Outbox,
     deadline: Instant,
+    log: &HostLog,
 ) {
     loop {
         outbox.collect(registry);
@@ -509,30 +566,32 @@ fn drain_for_exit<B: PageBackend>(
                 outbox,
                 message,
                 now + left.min(EXIT_WRITE_CAP),
+                log,
             );
         }
     }
 }
 
-/// Sends `message` by `until`; a client gone already gets nothing, one whose send fails is
-/// evicted.
+/// Sends `message` by `until`, bounded first ([`crate::bounds::bound`]); a client gone already
+/// gets nothing, one whose send fails is evicted.
 fn send_or_evict<B: PageBackend>(
     registry: &mut Registry<B>,
     clients: &mut BTreeMap<ConnId, Connection>,
     outbox: &mut Outbox,
     message: Outbound,
     until: Instant,
+    log: &HostLog,
 ) {
-    let Some(conn) = clients.get_mut(&message.to) else {
-        outbox.forget(message.to);
+    let Outbound { to, message, fd } = message;
+    let Some(conn) = clients.get_mut(&to) else {
+        outbox.forget(to);
         return;
     };
-    let fd = message.fd.as_ref().map(|fd| fd.as_fd());
-    if conn
-        .send_message_until(&message.message, fd, until)
-        .is_err()
-    {
-        evict(registry, clients, outbox, message.to);
+    let message = crate::bounds::bound(message);
+    let fd = fd.as_ref().map(|fd| fd.as_fd());
+    if let Err(err) = conn.send_message_until(&message, fd, until) {
+        let reason = ipc_error_summary(&err);
+        evict(registry, clients, outbox, to, (log, &reason));
     }
 }
 
@@ -544,17 +603,24 @@ fn spawn_acceptor(
 ) -> Result<JoinHandle<()>, DaemonError> {
     let hello = config.hello.clone();
     let timeout = config.handshake_timeout;
+    let log = config.log.clone();
     std::thread::Builder::new()
         .name("conn-cef-host-accept".into())
         .spawn(move || {
             while !stop.load(Ordering::Acquire) {
                 match server.accept_timeout(Duration::from_millis(50)) {
                     Ok(conn) => {
-                        let (tx, hello) = (tx.clone(), hello.clone());
-                        std::thread::spawn(move || handshake(conn, &hello, timeout, &tx));
+                        let (tx, hello, log) = (tx.clone(), hello.clone(), log.clone());
+                        std::thread::spawn(move || handshake(conn, &hello, timeout, &tx, &log));
                     }
                     Err(IpcError::Io(err)) if err.kind() == std::io::ErrorKind::TimedOut => {}
-                    Err(err) => eprintln!("conn-cef-host: refused a client: {err}"),
+                    Err(err) => {
+                        log.line(format_args!(
+                            "client_refused reason={}",
+                            ipc_error_summary(&err)
+                        ));
+                        eprintln!("conn-cef-host: refused a client: {err}");
+                    }
                 }
             }
             // Dropping the server stops accepting and removes the socket file.
@@ -562,23 +628,37 @@ fn spawn_acceptor(
         .map_err(DaemonError::Spawn)
 }
 
-fn handshake(mut conn: Connection, hello: &Hello, timeout: Duration, tx: &Sender<Event>) {
+fn handshake(
+    mut conn: Connection,
+    hello: &Hello,
+    timeout: Duration,
+    tx: &Sender<Event>,
+    log: &HostLog,
+) {
     let pid = conn.peer().pid;
     match conn.accept_preamble(hello, timeout) {
         Ok(FirstFrame::Hello) => {
             let _ = tx.send(Event::Connected(conn));
         }
         Ok(FirstFrame::Shutdown(ShutdownReason::Replaced)) => {
+            log.line(format_args!("client_replaces_host pid={pid}"));
             eprintln!("conn-cef-host: pid {pid} replaces this host");
             // Best effort: the sender may be gone already.
             conn.close_until(ShutdownReason::HostExiting, Instant::now() + WRITE_TIMEOUT);
             let _ = tx.send(Event::Replaced);
         }
         Ok(FirstFrame::Shutdown(reason)) => {
+            log.line(format_args!(
+                "client_refused pid={pid} reason=first_frame_shutdown"
+            ));
             eprintln!("conn-cef-host: pid {pid} sent SHUTDOWN ({reason:?}) instead of HELLO");
             conn.shutdown();
         }
         Err(err) => {
+            log.line(format_args!(
+                "client_refused pid={pid} reason={}",
+                ipc_error_summary(&err)
+            ));
             eprintln!("conn-cef-host: handshake with pid {pid} failed: {err}");
             conn.shutdown();
         }
@@ -602,8 +682,8 @@ fn spawn_reader(id: ConnId, mut conn: Connection, tx: Sender<Event>) {
                         return;
                     }
                 }
-                Err(_) => {
-                    let _ = tx.send(Event::Gone(id));
+                Err(err) => {
+                    let _ = tx.send(Event::Gone(id, ipc_error_summary(&err)));
                     return;
                 }
             }
@@ -641,6 +721,31 @@ mod tests {
         );
         registry.pump_backend();
         drop(registry.take_outbound());
+    }
+
+    #[test]
+    fn a_connected_host_waits_five_minutes_without_pages_by_default() {
+        assert_eq!(DEFAULT_IDLE_EXIT, Duration::from_secs(300));
+        assert_eq!(DEFAULT_DISCONNECT_GRACE, Duration::from_secs(20));
+        let config = DaemonConfig::new(PeerRequirement::SameUser, Hello::new(ARCHIVE, "dev"));
+        assert_eq!(config.idle_exit, Some(DEFAULT_IDLE_EXIT));
+        assert!(!config.log.is_enabled(), "no log unless asked");
+        let t0 = Instant::now();
+        let mut registry = Registry::new(StubBackend::new());
+        let mut timers = Timers::new(&config, t0);
+        assert_eq!(timers.tick(&mut registry, 1, t0), None);
+        assert_eq!(
+            timers.tick(&mut registry, 1, t0 + Duration::from_secs(60)),
+            None
+        );
+        assert_eq!(
+            timers.tick(&mut registry, 1, t0 + Duration::from_secs(299)),
+            None
+        );
+        assert_eq!(
+            timers.tick(&mut registry, 1, t0 + Duration::from_secs(300)),
+            Some(Exit::Idle)
+        );
     }
 
     #[test]
@@ -902,6 +1007,7 @@ mod tests {
             &mut clients,
             &mut outbox,
             started + FLUSH_BUDGET,
+            &HostLog::disabled(),
         );
         let took = started.elapsed();
         assert!(took >= WRITE_TIMEOUT, "the stalled send ran out: {took:?}");
@@ -927,6 +1033,7 @@ mod tests {
             &mut clients,
             &mut outbox,
             Instant::now() + FLUSH_BUDGET,
+            &HostLog::disabled(),
         );
         assert!(outbox.is_empty());
         assert!(registry.take_outbound().is_empty());
@@ -960,7 +1067,13 @@ mod tests {
         let started = Instant::now();
         registry.shut_down();
         let deadline = started + EXIT_BUDGET;
-        drain_for_exit(&mut registry, &mut clients, &mut outbox, deadline);
+        drain_for_exit(
+            &mut registry,
+            &mut clients,
+            &mut outbox,
+            deadline,
+            &HostLog::disabled(),
+        );
         say_goodbye(
             std::mem::take(&mut clients),
             ShutdownReason::HostExiting,

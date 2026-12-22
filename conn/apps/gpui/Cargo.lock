@@ -1375,6 +1375,7 @@ version = "0.1.0"
 dependencies = [
  "conn-web",
  "conn-web-proto",
+ "libc",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
