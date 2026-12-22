@@ -223,7 +223,9 @@ impl Provider for ClaudeProvider {
 
     fn server_provider_entry(&self, checked_at: &str) -> Option<Value> {
         let probed = lock(&self.status).clone();
-        Some(probed.unwrap_or_else(|| pending_entry(self.instance_id.as_str(), checked_at)))
+        Some(self.config.model_manifest.classify(
+            probed.unwrap_or_else(|| pending_entry(self.instance_id.as_str(), checked_at)),
+        ))
     }
 
     fn refresh_workspace(&self, cwd: String) -> BoxFuture<'_, ()> {

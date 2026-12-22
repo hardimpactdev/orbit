@@ -481,3 +481,242 @@ async fn task_selection_retry_replays_after_the_listing_changed() {
     assert_eq!(first["threadId"], again["threadId"]);
     assert_eq!(first["modelSelection"], again["modelSelection"]);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn model_family_remote_and_local_launch_pin_before_task_effort_and_replay() {
+    let s = station("family-destination");
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    let entry = |id: &str| {
+        let mut row = model(id, vec![reasoning("thought_level", &["low", "high"])]);
+        row["capabilities"]["family"] = json!({"key":"neon","label":"Neon","version":"4"});
+        row["isCustom"] = json!(false);
+        row
+    };
+    *s.agy.lock().unwrap() = vec![entry("gemini-4-neon")];
+    let request = task(AGY, "neon", Some("high"));
+    let id = idle_launch(&mut c, "family-task", request.clone()).await;
+    let expected = saved_option(AGY, "gemini-4-neon", "thought_level", "high");
+    assert_eq!(s.saved(&mut c, &id).await, expected);
+    *s.agy.lock().unwrap() = vec![entry("gemini-5-neon")];
+    let mut prompt = launch("family-task", request.clone());
+    prompt["message"] = json!("first");
+    // A CLI which dropped the saved release must refuse the first prompt,
+    // even though it advertises a newer member of the requested family.
+    let (_, marker) = s
+        .refused(&mut c, "conn_thread_launch", prompt.clone())
+        .await;
+    assert_eq!(marker["code"], "model_refused");
+    assert_eq!(s.saved(&mut c, &id).await, expected);
+    let mut previous = entry("gemini-4-neon");
+    previous["isLegacy"] = json!(true);
+    *s.agy.lock().unwrap() = vec![previous, entry("gemini-5-neon")];
+    let started = c.ok("conn_thread_launch", prompt).await;
+    assert_eq!(started["modelSelection"], expected);
+    assert_eq!(
+        projection_of(&s.f, &id).await["runs"][0]["modelSelection"],
+        expected
+    );
+    let mut remote = launch("family-there", json!({"instanceId":AGY,"model":"neon"}));
+    remote["message"] = json!("remote");
+    remote["delegatedFrom"] =
+        json!({"environmentId":"elsewhere","threadId":"parent","title":"Parent"});
+    let launched = c
+        .ok(crate::remote_tasks::DELEGATE_LAUNCH, remote.clone())
+        .await;
+    assert_eq!(launched["modelSelection"]["model"], "gemini-5-neon");
+    let remote_id = launched["threadId"].as_str().unwrap();
+    assert_eq!(
+        projection_of(&s.f, remote_id).await["runs"][0]["modelSelection"],
+        launched["modelSelection"]
+    );
+    *s.agy.lock().unwrap() = vec![entry("gemini-5-neon")];
+    let (_, marker) = s
+        .refused(
+            &mut c,
+            "conn_thread_launch",
+            launch("missing", task(AGY, "gemini-4-neon", None)),
+        )
+        .await;
+    assert_eq!(marker["code"], "model_refused");
+    *s.agy.lock().unwrap() = vec![];
+    let replay = c.ok(crate::remote_tasks::DELEGATE_LAUNCH, remote).await;
+    assert_eq!(replay["modelSelection"], launched["modelSelection"]);
+    let again = idle_launch(&mut c, "family-task", request).await;
+    assert_eq!(again, id);
+    assert_eq!(s.saved(&mut c, &id).await, expected);
+}
+
+#[tokio::test]
+async fn model_family_capabilities_search_and_delegate_keep_legacy_parent() {
+    use conn_provider::manifest::offline_families;
+    let live = conn_provider::LiveManifest::default();
+    let mut policy = offline_families().clone();
+    policy.revision = 15;
+    for row in &mut policy.models {
+        if row.family.as_deref() == Some("opus") {
+            row.legacy = true;
+        }
+    }
+    policy.families.retain(|f| f.provider == "claude");
+    policy.models.retain(|m| m.provider == "claude");
+    let opus = policy
+        .families
+        .iter_mut()
+        .find(|f| f.family == "opus")
+        .unwrap();
+    opus.latest = Some("claude-opus-5-6".into());
+    opus.effective.clone_from(&opus.latest);
+    policy.models.push(serde_json::from_value(json!({"provider":"claude","id":"claude-opus-5-6","family":"opus","version":"5.6","legacy":false})).unwrap());
+    assert!(conn_provider::manifest::valid_catalog(&policy));
+    live.replace(json!({}), Some(policy));
+    let listing_live = live.clone();
+    let f = fixture_listing(
+        "family-delegate",
+        None,
+        vec![Arc::new(FakeProvider::new("claudeAgent"))],
+        Arc::new(move || {
+            let descriptors = vec![select("effort", &["low", "high"])];
+            let rows: Vec<_> = ["claude-haiku-5-5","claude-opus-5-5","claude-opus-5","other"].into_iter()
+                .map(|slug|json!({"slug":slug,"name":slug,"isCustom":false,"capabilities":{"optionDescriptors":descriptors}})).collect();
+            vec![listing_live.classify(listing(
+                "claudeAgent",
+                "claudeAgent",
+                "authenticated",
+                json!(rows),
+            ))]
+        }),
+        None,
+        None,
+    );
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let caps = agent.ok("orchestrator_capabilities", json!({})).await;
+    let models = caps["providers"][0]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    let best = models
+        .iter()
+        .find(|m| m["family"]["key"] == "opus")
+        .unwrap();
+    assert_eq!(best["id"], "claude-opus-5-5");
+    assert_eq!(best["hint"], "5.6 available — update CLI");
+    let search = agent
+        .ok("orchestrator_capabilities", json!({"search":"other"}))
+        .await;
+    assert_eq!(search["providers"][0]["models"][0]["id"], "other");
+    let args = json!({"task":"hang","target":{"model":"opus","options":{"effort":"high"}},"clientRequestId":"one"});
+    let child = agent.ok("delegate_task", args.clone()).await;
+    let child_id = child["childThreadId"].as_str().unwrap();
+    until_provider_turn(&f, child_id).await;
+    let expected = saved_option("claudeAgent", "claude-opus-5-5", "effort", "high");
+    assert_eq!(thread_field(&f, child_id, "modelSelection").await, expected);
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../../../contracts/ai-router-models.json"
+    ))
+    .unwrap();
+    live.replace(
+        json!({}),
+        Some(serde_json::from_value(fixture["pin"]["answer"]["catalog"].clone()).unwrap()),
+    );
+    let caps = agent.ok("orchestrator_capabilities", json!({})).await;
+    assert_eq!(caps["inheritedModel"], "claude-haiku-5-5");
+    assert_eq!(caps["providers"][0]["models"], json!([]));
+    let replay = agent.ok("delegate_task", args).await;
+    assert_eq!(replay["childThreadId"], child_id);
+    assert_eq!(thread_field(&f, child_id, "modelSelection").await, expected);
+    let explicit = agent
+        .ok(
+            "delegate_task",
+            json!({"task":"usage","mode":"wait","target":{"model":"claude-opus-5"}}),
+        )
+        .await;
+    assert_eq!(explicit["model"], "claude-opus-5");
+    assert_eq!(explicit["executedModel"], "fake-model");
+    operator
+        .ok("conn_thread_interrupt", json!({"threadId":parent}))
+        .await;
+    f.service.config.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn model_family_active_detail_distinguishes_queued_selection_and_provider_report() {
+    let s = station("family-detail");
+    let projection = json!({
+        "thread":{"id":"t","modelSelection":{"instanceId":CODEX,"model":"future"}},
+        "runs":[{"id":"r","status":"running","activeAttemptId":"a","modelSelection":{"instanceId":AGY,"model":"gemini-4-neon"}}],
+        "providerTurns":[{"runAttemptId":"a","model":"gemini-4-neon-high"},{"runAttemptId":"old","model":"previous"}]
+    });
+    let detail = crate::view::thread_detail(
+        &s.f.service.config,
+        &client(true),
+        &projection,
+        "",
+        crate::view::Page::First,
+        None,
+    );
+    assert_eq!(detail["providerInstanceId"], AGY);
+    assert_eq!(detail["model"], "gemini-4-neon");
+    assert_eq!(detail["executedModel"], "gemini-4-neon-high");
+    assert_eq!(
+        crate::view::inherited_selection(&projection)["model"],
+        detail["model"]
+    );
+}
+
+#[tokio::test]
+async fn model_family_offline_grok_default_launch_search_and_delegate() {
+    let live = conn_provider::LiveManifest::default();
+    live.replace(
+        json!({"providers":{}}),
+        Some(conn_provider::manifest::offline_families().clone()),
+    );
+    let f = fixture_listing(
+        "family-offline-grok",
+        None,
+        vec![
+            Arc::new(FakeProvider::new("claudeAgent")),
+            Arc::new(FakeProvider::new("grok").with_driver("grok")),
+        ],
+        Arc::new(move || {
+            vec![live.classify(listing(
+                "grok",
+                "grok",
+                "authenticated",
+                json!([
+                    {"slug":"grok-4.6","name":"Grok 4.6","isCustom":false},
+                    {"slug":"grok-4.7","name":"Grok 4.7","isCustom":false,"isDefault":true}
+                ]),
+            ))]
+        }),
+        None,
+        None,
+    );
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    let caps = agent.ok("orchestrator_capabilities", json!({})).await;
+    let models = caps["providers"][0]["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"], "grok-4.7");
+    let search = agent
+        .ok("orchestrator_capabilities", json!({"search":"grok-4.6"}))
+        .await;
+    assert_eq!(search["providers"][0]["models"][0]["id"], "grok-4.6");
+    let launched = operator
+        .ok(
+            "conn_thread_launch",
+            json!({"projectId":project_id(),"title":"Grok default"}),
+        )
+        .await;
+    assert_eq!(
+        launched["modelSelection"],
+        json!({"instanceId":"grok","model":"grok-4.7"})
+    );
+    let child = agent
+        .ok(
+            "delegate_task",
+            json!({"task":"hello","mode":"wait","target":{"driverKind":"grok"}}),
+        )
+        .await;
+    assert_eq!(child["model"], "grok-4.7");
+    operator
+        .ok("conn_thread_interrupt", json!({"threadId":parent}))
+        .await;
+    f.service.config.engine.shutdown().await;
+}

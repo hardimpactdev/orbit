@@ -124,6 +124,7 @@ cases:
     exclusive: true
     timeout: 3600
     covers:
+      - "The first implementer and independent reviewer each receive Project policy v1 without raw Project instructions. The follow-up has just its own handoff."
       - "task:finish while the first turn of an interactive web task works is refused 409 (tasks.turn_in_progress or tasks.dispatch_unacknowledged) and starts nothing"
       - "after two turns (markers A and B), task:finish hands the latest candidate (B's commit) to tasks.check and an independent review"
       - "the final approval schedules the task's ready pull request at once (tasks.sync starts) and the task stays in waiting_for_review: Finish itself pushes, opens and merges nothing"
@@ -141,16 +142,10 @@ cases:
           rules:
             # The reviewer's prompt carries the brief too, so its rule comes first.
             - id: review
-              when: "Independently review checked commit (?P<commit>[0-9a-f]{40})"
-              run: |
-                set -eu
-                cd /srv/workspace
-                page=$(git show '{{commit}}:public/orbit-proof.html')
-                grep -q orbit-proof-marker-A <<<"$page"
-                grep -q orbit-proof-marker-B <<<"$page"
-                printf '{"verdict":"approved","commit":"%s","blocking_findings":[],"title":"Add the proof markers","body":"Synthetic proof edit."}' '{{commit}}' | ~/.orbit/orbit-receipt '{{RUN_ID}}'
+              when: '(?s)\A(?!.*PROOF-PRIVATE)(?!.*Project policy v1.*Project policy v1).*Independently review checked commit (?P<commit>[0-9a-f]{40}).*Project policy v1 \(sha256:[0-9a-f]{64}\).*Write a review receipt'
+              review: [orbit-proof-marker-A, orbit-proof-marker-B]
             - id: edit-b
-              when: PROOF-EDIT-B
+              when: '(?s)\A(?!.*PROOF-PRIVATE)(?!.*Project policy v1).*PROOF-EDIT-B'
               run: |
                 set -eu
                 cd /srv/workspace
@@ -158,10 +153,10 @@ cases:
                 echo '<p>orbit-proof-marker-B</p>' >> public/orbit-proof.html
                 git add public/orbit-proof.html
                 git -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker B'
-                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker B","status":"passed"}],"verification_summary":"Marker B is beside marker A."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{RUN_ID}}'
+                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker B","status":"passed"}],"verification_summary":"Marker B is beside marker A."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
             # The first turn holds until the proof releases it, so the early Finish meets a working turn.
             - id: edit-a
-              when: PROOF-EDIT-A
+              when: '(?s)\A(?!.*PROOF-PRIVATE)(?!.*Independently review)(?!.*Project policy v1.*Project policy v1).*PROOF-EDIT-A.*Project policy v1 \(sha256:[0-9a-f]{64}\).*Write a delivery receipt'
               run: |
                 set -eu
                 cd /srv/workspace
@@ -171,7 +166,7 @@ cases:
                 echo '<p>orbit-proof-marker-A</p>' > public/orbit-proof.html
                 git add public/orbit-proof.html
                 git -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker A'
-                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker A","status":"passed"}],"verification_summary":"Marker A is on the proof page."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{RUN_ID}}'
+                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker A","status":"passed"}],"verification_summary":"Marker A is on the proof page."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
       - api:
           method: POST
           path: ai-router
@@ -184,6 +179,11 @@ cases:
             json:
               - {path: data.enabled, equals: true}
       - project_fixture: {as: proj, type: laravel-app, root: public}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {instructions: "PROOF-PRIVATE Mac VM routing"}
+          expect: {status: 200}
       - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
       # Core places the copy with the same rule as every Linux task copy: app-dev is the only opted-in node.
       - api:

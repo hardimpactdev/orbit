@@ -359,7 +359,7 @@ fn names(events: &[(String, Value)]) -> Vec<&str> {
     events.iter().map(|(name, _)| name.as_str()).collect()
 }
 
-fn bridged(upstream: &str) -> SessionConfig {
+pub(super) fn bridged(upstream: &str) -> SessionConfig {
     let mut config = config(None);
     config.upstream_key = Some(upstream.into());
     config.context_key = Some("ctx-1".into());
@@ -445,14 +445,41 @@ pub(super) fn api_send_survives_a_killed_shell_and_observations_follow_their_own
     );
     assert!(alive(service_pid), "the service lives on");
 
-    // An attached observer gets the 20 MiB body raw, beside its metadata.
+    // An attached observer of a response without toolbar headers gets nothing: the 20 MiB body
+    // stays with the page.
     let mut client = connect(&options(dir.path()));
     attach_with(&mut client, session.session_id, None);
+    let (status, answer) = call(&session, "POST", "/api/send", &send_body(&url));
+    assert_eq!(status, 200, "answered");
+    assert!(
+        answer["body"].as_str() == Some(expected.as_str()),
+        "the page gets the body byte for byte"
+    );
+    assert_quiet(&mut client, Duration::from_millis(800), |m| {
+        matches!(m, ServiceToShell::ApiResponseObserved { .. })
+    });
+
+    // A toolbar response is observed by its metadata alone, whatever its body's size.
+    let raw: Vec<u8> = (0..20 * 1024 * 1024)
+        .map(|i: usize| [0x00, 0xff, 0x1f, b'"', b'\\', 0xc3][i % 6])
+        .collect();
+    let toolbar = target(
+        Duration::from_millis(1500),
+        "200 OK",
+        "Content-Type: text/plain\r\nx-toolbar: e30=\r\n",
+        raw,
+    );
+    let url = format!("http://127.0.0.1:{toolbar}/toolbar");
     let pending = call_later(&session, "POST", "/api/send", send_body(&url));
     let observed = recv_where(&mut client, Duration::from_secs(20), |m| {
         matches!(m, ServiceToShell::ApiResponseObserved { .. })
     });
-    assert_eq!(pending.join().expect("join").0, 200, "answered");
+    let (status, answer) = pending.join().expect("join");
+    assert_eq!(status, 200, "answered");
+    assert!(
+        answer["body"].as_str() == Some(expected.as_str()),
+        "the page still gets the whole body byte for byte"
+    );
     match observed {
         ServiceToShell::ApiResponseObserved {
             session_id,
@@ -462,7 +489,16 @@ pub(super) fn api_send_survives_a_killed_shell_and_observations_follow_their_own
         } => {
             assert_eq!(session_id, session.session_id, "its session");
             assert_eq!(method, "GET", "method");
-            assert!(response.body == expected, "the body byte for byte");
+            assert!(
+                response
+                    .headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case("x-toolbar") && h.value == "e30="),
+                "the toolbar header"
+            );
+            assert_eq!(Some(response.size), answer["size"].as_u64(), "its size");
+            assert_eq!(response.size, 20 * 1024 * 1024, "the target's size");
+            assert!(response.body.is_empty(), "no body crosses IPC");
         }
         other => panic!("{other:?}"),
     }
@@ -511,7 +547,13 @@ pub(super) fn a_burst_of_api_observations_never_evicts_the_shell() {
     observing.observe_api_responses = true;
     let mut client = connect(&options(dir.path()));
     let session = create(&mut client, observing);
-    let echo = target(Duration::ZERO, "200 OK", "", vec![b'o'; 4096]);
+    // Toolbar responses: only those are observed, so only they can fill the shell's queue.
+    let echo = target(
+        Duration::ZERO,
+        "200 OK",
+        "x-toolbar-summary: e30=\r\n",
+        vec![b'o'; 4096],
+    );
     let url = format!("http://127.0.0.1:{echo}/burst");
 
     // The shell reads nothing for a moment (well within the write timeout) while the page sends
@@ -1040,7 +1082,7 @@ pub(super) fn the_grace_queue_rechecks_and_bounds_waiting_requests() {
     std::thread::sleep(Duration::from_millis(200));
     let mut moved = config.clone();
     moved.upstream_key = Some("u2".into());
-    attach_with(&mut c, session.session_id, Some(moved));
+    attach_with(&mut c, session.session_id, Some(moved.clone()));
     let (status, body) = queued.join().expect("join");
     assert_eq!(
         (status, body["kind"].clone()),
@@ -1048,6 +1090,22 @@ pub(super) fn the_grace_queue_rechecks_and_bounds_waiting_requests() {
         "{body}"
     );
     assert_quiet(&mut c, Duration::from_millis(300), is_forward);
+
+    // The same upstream under another context (the panel changed threads while its link was
+    // down): the attachment's configuration applies before the queue runs, so it is refused.
+    let mut c2 = connect(&options);
+    let queued = call_later(&session, "POST", "/conn/rpc", rpc("pullRequests.list"));
+    std::thread::sleep(Duration::from_millis(200));
+    let mut retargeted = moved;
+    retargeted.context_key = Some("ctx-2".into());
+    attach_with(&mut c2, session.session_id, Some(retargeted));
+    let (status, body) = queued.join().expect("join");
+    assert_eq!(
+        (status, body["kind"].clone()),
+        (409, json!("context_changed")),
+        "{body}"
+    );
+    assert_quiet(&mut c2, Duration::from_millis(300), is_forward);
 
     // The grant revoked while it waited: 403.
     let mut d = connect(&options);

@@ -1,4 +1,4 @@
-//! Ready pull requests on branches published through the Gateway's GitHub App.
+//! Task pull requests on branches published through the Gateway's GitHub App.
 
 use orbit_extension::{
     HostResult, PublishedPullRequest, Refusal, ReviewedPullRequest, TaskPullRequest,
@@ -79,10 +79,8 @@ async fn send<T: DeserializeOwned>(request: RequestBuilder) -> HostResult<T> {
 #[derive(Deserialize)]
 struct Pull {
     number: u64,
-    node_id: String,
     html_url: String,
     state: String,
-    draft: bool,
     head: Ref,
     base: Ref,
     user: Option<User>,
@@ -251,6 +249,7 @@ pub async fn ready(
             }))
             .await?
         }
+        // Only edit the review text. An existing draft stays under its owner’s control.
         Target::Update(number) => {
             send(call(Method::PATCH, &format!("{path}/{number}")).json(&text)).await?
         }
@@ -262,9 +261,6 @@ pub async fn ready(
     {
         return Err(not_open());
     }
-    if pull.draft {
-        mark_ready(&client, api, token, &pull.node_id, commit).await?;
-    }
     let repository_id = pull.base.repo.as_ref().and_then(|repo| repo.id);
     Ok(PublishedPullRequest {
         pull_request: TaskPullRequest {
@@ -274,65 +270,6 @@ pub async fn ready(
         },
         repository_id,
     })
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Ready {
-    id: String,
-    is_draft: bool,
-    head_ref_oid: String,
-    state: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GraphData {
-    mark_pull_request_ready_for_review: Marked,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Marked {
-    pull_request: Ready,
-}
-
-async fn mark_ready(
-    client: &Client,
-    api: &str,
-    token: &str,
-    id: &str,
-    commit: &str,
-) -> HostResult<()> {
-    #[derive(Serialize)]
-    struct Mutation<'a> {
-        query: &'static str,
-        variables: Variables<'a>,
-    }
-
-    #[derive(Serialize)]
-    struct Variables<'a> {
-        id: &'a str,
-    }
-
-    #[derive(Deserialize)]
-    struct Response {
-        data: GraphData,
-    }
-
-    let response: Response = send(request(client, api, token, Method::POST, "/graphql").json(&Mutation {
-        query: "mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft headRefOid state } } }",
-        variables: Variables { id },
-    })).await?;
-    let pull = response
-        .data
-        .mark_pull_request_ready_for_review
-        .pull_request;
-    if pull.id == id && !pull.is_draft && pull.head_ref_oid == commit && pull.state == "OPEN" {
-        Ok(())
-    } else {
-        Err(failed())
-    }
 }
 
 #[cfg(test)]

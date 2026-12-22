@@ -167,7 +167,7 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
             let mut github = github.lock().unwrap();
             github.actions = vec![failure("lint")];
             github.commits.insert(BASE, vec![failure("lint")]);
-            github.logs = BTreeMap::from([("lint", Ok("compiling\nerror: lint broke main\n".into()))]);
+            github.logs = BTreeMap::from([("lint", Ok("compiling\nGITHUB_TOKEN=ghs_syntheticprivatevalue\nerror: lint broke main\n".into()))]);
         }
 
         // Three pull requests red only on a check red on main: each waits, and one repair task opens.
@@ -190,6 +190,8 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
         let brief = shown["brief"].as_str().unwrap();
         assert!(brief.contains(BASE) && brief.contains("error: lint broke main"), "{brief}");
         assert!(brief.contains("actions/runs/7/job/9000"), "{brief}");
+        assert!(brief.contains("[REDACTED]") && !brief.contains("ghs_syntheticprivatevalue"));
+        assert!(brief.contains("## Proof\n- Reproduce the failure"));
 
         // A shared repair task repairs its own red CI: its pull request is never held by a repair.
         db::sql(

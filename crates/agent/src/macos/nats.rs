@@ -1732,6 +1732,13 @@ pub async fn run_orders(
 /// Leaves the node after `node.remove` answered: stops the Orbit-managed node exporter and the active WireGuard
 /// tunnel, removes the agent's keys, config and journal, and boots out its LaunchDaemon.
 fn cleanup_and_stop(state_dir: &str) {
+    if host::is_root() {
+        if let Err(err) = launchd::ProxyJob::new(Path::new(state_dir)).and_then(|job| job.remove())
+        {
+            tracing::warn!(%err, "could not remove Orbit Proxy");
+        }
+        let _ = std::fs::remove_dir_all(Path::new(state_dir).join("proxy"));
+    }
     if let Err(err) = metrics::teardown() {
         tracing::warn!(%err, "could not remove the node exporter job");
     }

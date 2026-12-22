@@ -2140,3 +2140,37 @@ async fn capabilities_advertise_existing_folder_launch_as_an_optional_feature() 
         "{required}"
     );
 }
+
+#[tokio::test]
+async fn model_family_remote_delegate_leaves_resolution_to_destination() {
+    let peers = Arc::new(StandIn::default());
+    let f = fixture_full(
+        "family-forward",
+        None,
+        FakeProvider::new("claudeAgent"),
+        Some(peers.clone()),
+    );
+    let (parent, mut operator, mut agent) = parent_with_agent(&f).await;
+    // The stand-in records the request, without launching a real remote thread.
+    agent
+        .request(
+            "tools/call",
+            json!({"name":"delegate_task","arguments":{
+        "task":"there","target":{"environmentId":"env-peer","projectId":"p",
+        "model":"opus","options":{"effort":"high"}}}}),
+        )
+        .await;
+    let sent = crate::lock(&peers.calls)
+        .iter()
+        .find(|call| call.tool == crate::remote_tasks::DELEGATE_LAUNCH)
+        .unwrap()
+        .arguments["modelSelection"]
+        .clone();
+    assert_eq!(
+        sent,
+        json!({"instanceId":"claudeAgent","model":"opus","options":[{"id":"effort","value":"high"}]})
+    );
+    operator
+        .ok("conn_thread_interrupt", json!({"threadId":parent}))
+        .await;
+}

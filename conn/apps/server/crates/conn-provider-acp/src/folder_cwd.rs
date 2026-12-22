@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 
 use crate::{AcpConfig, AcpProvider, AntigravityConfig, AntigravityProvider, GROK};
 
+mod provider_pin;
+
 /// A stand-in ACP agent. It logs one JSON line per start and per request, and gives each
 /// process its own session id, so a new process never owns a saved one.
 const STAND_IN: &str = r#"#!/usr/bin/env node

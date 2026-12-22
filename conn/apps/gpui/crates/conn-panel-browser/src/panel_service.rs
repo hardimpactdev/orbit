@@ -24,6 +24,13 @@
 //!   reported once, as [`RuntimeEvent::Lost`]. One event lock orders every event a connection
 //!   produces: its `Connected` before its messages, no message after its `Lost`, and its `Lost`
 //!   before the next connection's `Connected`.
+//! - **Connection fencing.** Each connection has its own [`ConnectionId`]. `Connected` names it,
+//!   and every message carries a [`ReplyHandle`] bound to the connection it was read from, taken
+//!   before the message is queued for the app. [`PanelServiceRuntime::send_on`] sends only while
+//!   that connection is the live one, so an answer or a session command never reaches a service
+//!   (or a connection) it was not meant for.
+//! - **Failures.** A spawning connection that fails (the service, its link, or a thread could not
+//!   start) is reported as [`RuntimeEvent::ConnectFailed`], so whatever waits for it settles.
 //! - **Diagnostics.** A service this process starts keeps its lifecycle log where
 //!   [`PanelServiceRuntime::set_service_log_file`] says, and every lost connection is reported to
 //!   the [`PanelServiceRuntime::set_lost_hook`] hook as fixed categories ([`LostReport`]).
@@ -431,6 +438,33 @@ pub fn dev_socket_dir(executable: &Path, profile: &Path, uid: u32) -> Result<Pat
 // The runtime
 // ---------------------------------------------------------------------------------------------
 
+/// One connection to the service, numbered by the transport that made it. A new connection,
+/// to the same service or another, always gets a new id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ConnectionId(pub u64);
+
+/// Where the answer to one message goes: the connection the message was read from, bound when
+/// it was read (before it was queued for the app). An answer sent after that connection ended
+/// is dropped, never delivered to a later connection or another service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplyHandle {
+    connection: ConnectionId,
+}
+
+impl ReplyHandle {
+    /// The handle of a message read from `connection`.
+    #[must_use]
+    pub const fn on(connection: ConnectionId) -> Self {
+        Self { connection }
+    }
+
+    /// The connection answers go to.
+    #[must_use]
+    pub const fn connection(self) -> ConnectionId {
+        self.connection
+    }
+}
+
 /// What the runtime tells its listeners.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RuntimeEvent {
@@ -439,13 +473,19 @@ pub enum RuntimeEvent {
     Connected {
         /// Whether a recovery pass found it.
         recovered: bool,
+        /// The connection.
+        connection: ConnectionId,
     },
     /// A recovery pass found no service: nothing is left to reattach.
     NothingToRecover,
-    /// The connection ended (the service died or exited): every session is gone.
+    /// A connection that would have started the service failed: nothing is connected, and
+    /// what waited for a connection must settle.
+    ConnectFailed,
+    /// The connection ended. The service may have died, or only the connection: sessions of a
+    /// service that survives wait out their grace for this shell to attach them again.
     Lost,
-    /// A message from the service.
-    Message(ServiceToShell),
+    /// A message from the service, with where its answer goes.
+    Message(ServiceToShell, ReplyHandle),
 }
 
 type Listener = Arc<dyn Fn(&RuntimeEvent) + Send + Sync>;
@@ -534,6 +574,8 @@ pub struct PanelServiceRuntime {
     lost_hook: Mutex<Option<LostHook>>,
     /// Link reader and writer threads running now.
     link_threads: AtomicUsize,
+    /// The next connection's id.
+    next_connection: AtomicU64,
 }
 
 impl std::fmt::Debug for PanelServiceRuntime {
@@ -564,6 +606,8 @@ struct Live {
     writing: Mutex<bool>,
     writing_changed: Condvar,
     pid: u32,
+    /// Which connection this is.
+    connection: ConnectionId,
 }
 
 static GLOBAL: PanelServiceRuntime = PanelServiceRuntime::new();
@@ -596,6 +640,7 @@ impl PanelServiceRuntime {
             service_log_file: Mutex::new(None),
             lost_hook: Mutex::new(None),
             link_threads: AtomicUsize::new(0),
+            next_connection: AtomicU64::new(1),
         }
     }
 
@@ -697,12 +742,21 @@ impl PanelServiceRuntime {
         }
     }
 
+    /// The live connection, while there is one.
+    #[must_use]
+    pub fn connection(&self) -> Option<ConnectionId> {
+        match &lock(&self.state).phase {
+            Phase::Running(live) => Some(live.connection),
+            _ => None,
+        }
+    }
+
     /// A receiver of every message the service sends from now on.
     pub fn subscribe(&self) -> mpsc::Receiver<ServiceToShell> {
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         self.listen(move |event| {
-            if let RuntimeEvent::Message(message) = event {
+            if let RuntimeEvent::Message(message, _) = event {
                 let _ = lock(&tx).send(message.clone());
             }
         });
@@ -731,11 +785,20 @@ impl PanelServiceRuntime {
             Phase::Running(live) => Arc::clone(live),
             _ => return Err("the panel service is not connected".into()),
         };
-        lock(&live.outbound)
-            .as_ref()
-            .ok_or(())
-            .and_then(|outbound| outbound.send(command).map_err(|_| ()))
-            .map_err(|()| "the panel service connection ended".to_owned())
+        live.queue(command)
+    }
+
+    /// Queues `command` on `connection` only: while it is the live connection.
+    ///
+    /// # Errors
+    ///
+    /// When `connection` is not the live connection (it ended, or another took its place).
+    pub fn send_on(&self, connection: ConnectionId, command: ShellToService) -> Result<(), String> {
+        let live = match &lock(&self.state).phase {
+            Phase::Running(live) if live.connection == connection => Arc::clone(live),
+            _ => return Err("that panel service connection ended".into()),
+        };
+        live.queue(command)
     }
 
     /// Holds every connection until [`PanelServiceRuntime::release_hold`]: another Commander
@@ -841,8 +904,22 @@ impl PanelServiceRuntime {
             .name("conn-panel-service-connect".into())
             .spawn(move || self.connect_now(&cancel, spawning));
         if let Err(err) = spawned {
-            self.settle(Err(format!("could not start a thread: {err}")), false);
+            // This may run inside a listener (one asking for a connection from its `Lost`), which
+            // holds the event lock: order the failure after it when it is free, else at once.
+            let events = self.events.try_lock().ok();
+            self.settle_with(
+                events,
+                Err(format!("could not start a thread: {err}")),
+                spawning,
+            );
         }
+    }
+
+    /// A connection could not even be begun (its thread did not start): reported as `failed`
+    /// says, so whatever waits for it settles.
+    pub fn report_unstarted(&self, failed: &RuntimeEvent) {
+        let _events = lock(&self.events);
+        self.emit(failed);
     }
 
     /// Makes the connection on this thread. Blocking: the runtime calls it on its own thread.
@@ -863,10 +940,19 @@ impl PanelServiceRuntime {
         // Before `state`: a new connection's `Connected` waits for the last one's `Lost`, and
         // its reader's first message waits for its `Connected`.
         let events = lock(&self.events);
+        self.settle_with(Some(events), result, spawning);
+    }
+
+    fn settle_with(
+        &'static self,
+        events: Option<MutexGuard<'_, ()>>,
+        result: Result<Option<Box<dyn ServiceLink>>, String>,
+        spawning: bool,
+    ) {
         let mut state = lock(&self.state);
         let quitting = state.quitting;
         let upgrade = !spawning && std::mem::take(&mut state.wanted);
-        let mut event = None;
+        let event;
         let outcome = match result {
             Ok(Some(link)) if quitting.is_some() => {
                 state.phase = Phase::Failed("the panel service was quit".into());
@@ -881,24 +967,29 @@ impl PanelServiceRuntime {
             }
             Ok(Some(link)) => match Live::start(link, self) {
                 Ok(live) => {
+                    let connection = live.connection;
                     state.phase = Phase::Running(live);
                     if !spawning {
                         self.recovery_generation.fetch_add(1, Ordering::AcqRel);
                     }
                     event = Some(RuntimeEvent::Connected {
                         recovered: !spawning,
+                        connection,
                     });
                     None
                 }
                 Err(err) => {
+                    // No `Running` is published for a link whose threads did not both start.
                     log::warn!(
                         "the panel service link could not start ({})",
                         err.kind.label()
                     );
                     state.phase = Phase::Failed(err.why);
-                    if !spawning {
-                        event = Some(RuntimeEvent::NothingToRecover);
-                    }
+                    event = Some(if spawning {
+                        RuntimeEvent::ConnectFailed
+                    } else {
+                        RuntimeEvent::NothingToRecover
+                    });
                     upgrade.then_some(())
                 }
             },
@@ -910,9 +1001,11 @@ impl PanelServiceRuntime {
             Err(why) => {
                 log::warn!("the panel service is unavailable: {why}");
                 state.phase = Phase::Failed(why);
-                if !spawning {
-                    event = Some(RuntimeEvent::NothingToRecover);
-                }
+                event = Some(if spawning {
+                    RuntimeEvent::ConnectFailed
+                } else {
+                    RuntimeEvent::NothingToRecover
+                });
                 upgrade.then_some(())
             }
         };
@@ -978,7 +1071,11 @@ impl PanelServiceRuntime {
         if live.lost.load(Ordering::Acquire) || !self.is_current(live) {
             return;
         }
-        self.emit(&RuntimeEvent::Message(message));
+        // Bound now, before the app queues it: its answer can only go back on this connection.
+        self.emit(&RuntimeEvent::Message(
+            message,
+            ReplyHandle::on(live.connection),
+        ));
     }
 
     /// For an update restart or a completed handover: lets go of the service and leaves it
@@ -1056,6 +1153,7 @@ impl Live {
             control,
         } = link.split()?;
         let (tx, rx) = mpsc::channel::<ShellToService>();
+        let connection = ConnectionId(runtime.next_connection.fetch_add(1, Ordering::AcqRel));
         let live = Arc::new(Self {
             outbound: Mutex::new(Some(tx)),
             control,
@@ -1066,6 +1164,7 @@ impl Live {
             writing: Mutex::new(false),
             writing_changed: Condvar::new(),
             pid,
+            connection,
         });
         let spawn_failed = |err: std::io::Error| {
             live.close_outbound();
@@ -1165,6 +1264,15 @@ impl Live {
         }
     }
 
+    /// Queues `command` for the writer, unless this connection ended.
+    fn queue(&self, command: ShellToService) -> Result<(), String> {
+        lock(&self.outbound)
+            .as_ref()
+            .ok_or(())
+            .and_then(|outbound| outbound.send(command).map_err(|_| ()))
+            .map_err(|()| "the panel service connection ended".to_owned())
+    }
+
     /// Drops the writer's queue: the writer sends what is queued and ends.
     fn close_outbound(&self) {
         drop(lock(&self.outbound).take());
@@ -1257,8 +1365,9 @@ fn configure_global() {
     }
 }
 
-/// Runs `then` on a background thread once the global runtime is configured.
-fn with_global(then: fn(&'static PanelServiceRuntime)) {
+/// Runs `then` on a background thread once the global runtime is configured. When the thread
+/// cannot start, the runtime reports `failed` instead, so whatever waits on it settles.
+fn with_global(then: fn(&'static PanelServiceRuntime), failed: Option<RuntimeEvent>) {
     if disabled() {
         return;
     }
@@ -1270,17 +1379,26 @@ fn with_global(then: fn(&'static PanelServiceRuntime)) {
         });
     if let Err(err) = spawned {
         log::warn!("could not start the panel service thread: {err}");
+        if let Some(failed) = failed {
+            runtime().report_unstarted(&failed);
+        }
     }
 }
 
 /// A panel that needs a bridge is opening: start or attach to the service.
 pub fn request() {
-    with_global(|runtime| runtime.request());
+    with_global(
+        |runtime| runtime.request(),
+        Some(RuntimeEvent::ConnectFailed),
+    );
 }
 
 /// After launch: look for a service an earlier Commander left (never start one).
 pub fn prepare_after_launch() {
-    with_global(|runtime| runtime.try_connect_existing());
+    with_global(
+        |runtime| runtime.try_connect_existing(),
+        Some(RuntimeEvent::NothingToRecover),
+    );
 }
 
 /// Holds every connection while another Commander owns the service.
@@ -1290,7 +1408,7 @@ pub fn hold() {
 
 /// Ends [`hold`]: runs what was asked meanwhile, or a recovery look.
 pub fn release_hold() {
-    with_global(|runtime| runtime.release_hold());
+    with_global(|runtime| runtime.release_hold(), None);
 }
 
 /// Detaches from the service if this process reached one.

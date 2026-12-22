@@ -1144,6 +1144,68 @@ async fn a_station_refusal_stays_visible_with_no_fallback_and_a_new_choice_is_us
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_family_refused_launch_replay_can_be_corrected_on_the_same_request() {
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let task = todo(&s, project, "Retry launch").await;
+        set(
+            &s,
+            &task,
+            "implementer",
+            body("codex-work", "gpt-x", Some("high"), 0),
+        )
+        .await;
+        conn.refuse.lock().unwrap().extend([
+            ("conn.unavailable", "Conn is unreachable."),
+            (rpc::TASK_MODEL_REFUSED, MODEL_TEXT),
+        ]);
+        started(&app, &s, project, &task).await;
+        let first = conn.received().pop().unwrap();
+        let request = first["request_id"].as_str().unwrap();
+        assert_eq!(first["target"]["type"], "new");
+        assert_eq!(
+            row(request).await.as_deref(),
+            Some("codex-work/gpt-x/high/pending")
+        );
+
+        // The launch never reached Conn. Its replay now positively refuses the frozen model.
+        let (status, reply) = begin(&app, &s, &task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(conn.received(), [first.clone(), first.clone()]);
+        assert!(conn.deliveries().is_empty());
+        assert_eq!(
+            row(request).await.as_deref(),
+            Some("codex-work/gpt-x/high/refused")
+        );
+
+        set(
+            &s,
+            &task,
+            "implementer",
+            body("codex-work", "gpt-5.5", Some("low"), 1),
+        )
+        .await;
+        crate::extensions::settle_background().await;
+        let (status, reply) = begin(&app, &s, &task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(conn.request_ids(), HashSet::from([request.to_owned()]));
+        assert_eq!(conn.deliveries().len(), 1);
+        assert_eq!(
+            conn.last()["target"]["model"],
+            sel("codex-work", "gpt-5.5", Some("low"))
+        );
+        assert_eq!(
+            row(request).await.as_deref(),
+            Some("codex-work/gpt-5.5/low/accepted")
+        );
+        assert_eq!(rows().await, 1);
+    })
+    .await;
+}
+
 /// Refusals change nothing: unauthorized, unknown task, subtask, ended task, unknown role, unknown or malformed fields,
 /// a missing or malformed `expected_revision`, and the switch. A task refused every time still starts with the default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2178,6 +2240,176 @@ async fn hub_task_models_project_null_restores_inheritance() {
         assert_eq!(
             conn.last()["target"]["model"],
             sel("codex", "gpt-6.3-astra", Some("high"))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn task_family_settings_validate_keys_without_freezing_a_release() {
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let task = todo(&s, project, "Family validation").await;
+        for (provider, model) in [
+            ("codex", "unknown"),
+            ("claudeAgent", "astra"),
+            ("codex", "opus"),
+            ("custom", "neon"),
+        ] {
+            let (status, reply) =
+                put(&s, &task, "implementer", body(provider, model, None, 0)).await;
+            assert_eq!(
+                (status, code(&reply)),
+                (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed")
+            );
+        }
+        let (status, reply) = call(
+            &s,
+            Method::PATCH,
+            PROJECT,
+            Some(json!({"task_models":{
+                "reviewer":chosen("antigravity", "astra", "high")
+            }})),
+        )
+        .await;
+        assert_eq!(
+            (status, code(&reply)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed")
+        );
+        assert_eq!(overrides(&task).await, 0);
+        let saved = set(
+            &s,
+            &task,
+            "implementer",
+            body("codex", "astra", Some("high"), 0),
+        )
+        .await;
+        assert_eq!(saved["model"], "astra");
+        assert_eq!(saved["source"], "task");
+        let (status, reply) = begin(
+            &app,
+            &s,
+            &task,
+            Some(json!({"allowed_models":["astra","claude-opus-5-5"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert!(reply.to_string().contains("catalog"));
+        assert_eq!(conn.received(), Vec::<Value>::new());
+
+        set(
+            &s,
+            &task,
+            "implementer",
+            body("claudeAgent", "claude-opus-5-5[1m]", Some("high"), 1),
+        )
+        .await;
+        started(&app, &s, project, &task).await;
+        assert_eq!(
+            conn.last()["target"]["model"],
+            sel("claudeAgent", "claude-opus-5-5[1m]", Some("high"))
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn task_family_live_nats_guard_matches_implementer_reviewer_and_promotion() {
+    let conn = Arc::new(FakeConn::default());
+    let (_live, app) = live(&conn).await;
+    app.scope(async || {
+        let (s, project) = live_gateway(&app).await;
+        let catalog = async_nats::jetstream::new(s.nats.clone())
+            .create_key_value(async_nats::jetstream::kv::Config {
+                bucket: "orbit_ai_router_snapshot".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        db::sql(
+            "INSERT INTO ai_router_setups (id, router_url, management_key, created_at, updated_at)
+             VALUES (1, 'http://127.0.0.1:9', 'fixture', '', '')",
+        )
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+        let publish = async |release: &str| {
+            let snapshot = json!({
+                "collected_at":"2026-12-22T00:00:00Z", "accounts":[], "providers":[],
+                "models":[{"provider":"codex","id":release},{"provider":"claude","id":"claude-opus-5-5"}],
+                "offered":{"codex":[release],"claude":["claude-opus-5-5"]}
+            });
+            catalog.put("snapshot", serde_json::to_vec(&snapshot).unwrap().into()).await.unwrap();
+        };
+        publish("gpt-6.3-astra").await;
+        project_models(&s, json!({"implementer": chosen("codex", "astra", "high")})).await;
+        let task = todo(&s, project, "Family guard").await;
+        set(&s, &task, "reviewer", body("claudeAgent", "opus", None, 0)).await;
+        let instance = copy(project, task.as_i64().unwrap()).await;
+        let invalid = json!({"allowed_models":["astra","claude-opus-5-5"]});
+        let (status, reply) = begin(&app, &s, &task, Some(invalid)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert!(reply.to_string().contains("gpt-6.3-astra"));
+        assert_eq!(conn.received(), Vec::<Value>::new());
+
+        let (status, reply) = begin(&app, &s, &task, Some(json!({"max_requests":6}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        let kv = guard_store(&s).await;
+        let initial = ["gpt-6.3-astra", "claude-opus-5-5"];
+        assert_eq!(read_guard(&kv, instance).await.0, guard_entry(&initial, Some(6), 0));
+        let launch = sel("codex", initial[0], Some("high"));
+        assert_eq!(conn.last()["target"]["model"], launch);
+        put_guard(&kv, instance, &guard_entry(&initial, Some(6), 2)).await;
+
+        // The accepted implementer is still calling 6.3. Changing the quota
+        // after promotion must keep that release and the consumed requests.
+        publish("gpt-6.10-astra").await;
+        let (status, reply) = begin(&app, &s, &task, Some(json!({"max_requests":9}))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(conn.received().len(), 1);
+        assert_eq!(read_guard(&kv, instance).await.0, guard_entry(&initial, Some(9), 2));
+        assert_eq!(deliver(&app, &conn, instance, C1).await.status, db::Status::Succeeded);
+        assert_eq!(conn.last()["target"]["model"], sel("claudeAgent", initial[1], None));
+
+        // Conn accepted Configure and the send, but the reply never reached Hub.
+        conn.lose.store(1, Ordering::SeqCst);
+        conn.finish(instance, &conn.last(), rejection(C1)).await;
+        let next = conn.last();
+        assert_eq!(next["target"]["type"], "configure");
+        assert_eq!(next["target"]["model"], sel("codex", "gpt-6.10-astra", Some("high")));
+        let promoted = next["target"]["model"]["model"].as_str().unwrap();
+        let guard = read_guard(&kv, instance).await;
+        assert_eq!(guard.0, guard_entry(&[initial[0], initial[1], promoted], Some(9), 2));
+        let request = next["request_id"].as_str().unwrap();
+        let pending = "codex/gpt-6.10-astra/high/pending";
+        assert_eq!(row(request).await.as_deref(), Some(pending));
+
+        // A changed listing can refuse Configure before the send checks the
+        // request ID. Neither refusal establishes what happened on the first send.
+        publish("gpt-6.11-astra").await;
+        for refusal in [rpc::TASK_MODEL_REFUSED, rpc::TASK_EFFORT_REFUSED] {
+            let before = conn.received().len();
+            conn.refuse.lock().unwrap().push_back((refusal, "No longer listed."));
+            let (status, reply) = begin(&app, &s, &task, None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+            assert_eq!(conn.received().len(), before + 1);
+            assert_eq!(conn.received().last(), Some(&next));
+            assert_eq!(row(request).await.as_deref(), Some(pending));
+            assert_eq!(read_guard(&kv, instance).await, guard);
+        }
+        let (status, reply) = begin(&app, &s, &task, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(conn.received().last(), Some(&next));
+        assert_eq!(conn.deliveries().len(), 3);
+        assert_eq!(row(request).await.as_deref(), Some("codex/gpt-6.10-astra/high/accepted"));
+        assert_eq!(read_guard(&kv, instance).await, guard);
+        assert_eq!(
+            history(&agent(&s, &task, "implementer").await),
+            [launch, next["target"]["model"].clone()]
         );
     })
     .await;

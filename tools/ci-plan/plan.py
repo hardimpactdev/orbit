@@ -51,11 +51,10 @@ NATS_CORE_PACKAGES = frozenset({
     "orbit-gateway-websockets",
 })
 CONFIG = surfaces.RUST_BUILD_CONFIG
-# The Core YAML nightly updater: a binary of orbit-core-yaml behind its `nightly` feature, which no
-# other package, binary or release links. Its own sources (and files they include) select only its
-# feature-enabled clippy and tests; every orbit-core-yaml change selects them too.
+# Neither feature-gated Core YAML binary ships. Their sources select the same
+# offline checks. Library and catalog changes also select downstream consumers.
 CORE_YAML = "orbit-core-yaml"
-NIGHTLY_SOURCES = "crates/core-yaml/src/bin/nightly/"
+CORE_YAML_BINS = ("crates/core-yaml/src/bin/nightly/", "crates/core-yaml/src/bin/provider-releases/")
 # Files the agent provisions a node with live in crates/agent/assets; node/ keeps only its map. Anything else
 # added under node/ runs the agent's tests, whose provisioning shell guard reads every file there, and releases
 # nothing.
@@ -249,7 +248,7 @@ class Workspace:
                     folder = path if match[1] else posixpath.dirname(relative)
                     file = match[2].lstrip("/") if match[1] else match[2]
                     included = posixpath.normpath(posixpath.join(folder, file))
-                    is_nightly = relative.startswith(NIGHTLY_SOURCES)
+                    is_nightly = relative.startswith(CORE_YAML_BINS)
                     is_release = False
                     if not is_nightly and not (
                         test_path(relative) or test_path(included)
@@ -270,7 +269,7 @@ class Workspace:
             if included not in changed:
                 continue
             if is_nightly:
-                nightly = True  # read only by the nightly updater
+                nightly = True  # read only by a Core YAML binary
             else:
                 tests.add(name)
                 if is_release:
@@ -393,9 +392,9 @@ class Plan:
 def plan(current, base, changed, full=False, *, releases_only=False):
     """Orbit's root workspace. `full` runs every Orbit check without forcing a release."""
     sources, release, nightly = current.includes(changed)
-    # The updater's own sources: its check only, never orbit-core-yaml's dependents or releases.
-    nightly |= any(p.startswith(NIGHTLY_SOURCES) for p in changed)
-    changed = {p for p in changed if not p.startswith(NIGHTLY_SOURCES)}
+    # Core YAML binary sources: their checks only, never orbit-core-yaml's dependents or releases.
+    nightly |= any(p.startswith(CORE_YAML_BINS) for p in changed)
+    changed = {p for p in changed if not p.startswith(CORE_YAML_BINS)}
     # The contracts workspace's prose (README, each crate's PROVENANCE.md) is read by no build or
     # test. orbit-gateway-operations is a root member, so without this its provenance would test
     # and release the Gateway. Swamp still sees every contracts/ path (below).
@@ -455,6 +454,9 @@ def plan(current, base, changed, full=False, *, releases_only=False):
     if all_tests:
         sources.update(current.paths)
     affected = closure(sources, current.normal)
+    # provider-releases reads Conn's lock and enables an optional orbit-http
+    # dependency absent from the default graph. Only add the feature checks.
+    nightly |= surfaces.PROVIDER_SDK_LOCK in changed or "orbit-http" in affected
     tests = affected | {dependent for p in affected for dependent in current.dev[p]}
     proof = any(path.startswith("dev/fanout/") for path in changed)
     if proof:
@@ -553,7 +555,7 @@ def release_paths(root, paths):
         )}
     return {p for p in paths if not surfaces.under(p, "conn")
             or p in surfaces.orbit_included_by(root)
-            or (not large and surfaces.conn_renderer_input(p))}
+            or (not large and (p == surfaces.PROVIDER_SDK_LOCK or surfaces.conn_renderer_input(p)))}
 
 
 def releases_only(root, paths, base=None):

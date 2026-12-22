@@ -554,14 +554,15 @@ async fn resolve_conflicts_repins_a_round_saved_under_the_earlier_instruction() 
 
         // The earlier template ended at the delivery receipt sentence.
         let earlier = db::sql(
-            "UPDATE task_workflows SET state = replace(state, ?2, '') WHERE task_id = ?1 AND instr(state, ?2) > 0",
+            "UPDATE task_workflows SET state = replace(state, ?2, ?3) WHERE task_id = ?1 AND instr(state, ?2) > 0",
         )
         .unwrap()
         .bind(task)
         .bind(
-            " When only generated files or recorded digests conflicted and no source file changed, regenerate them \
+            "run the relevant checks and commit the merge. When only generated files or recorded digests conflicted and no source file changed, regenerate them \
              and run the checks that cover them instead of the full test suite.",
         )
+        .bind("run the relevant checks, commit the merge, and write a delivery receipt for the new commit.")
         .statement()
         .await
         .unwrap();

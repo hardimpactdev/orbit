@@ -38,7 +38,7 @@ pub(crate) async fn turn(
         .ok_or_else(unavailable)?;
     let prompt = match &target {
         TaskTurnTarget::Review { commit, .. } => format!(
-            "{prompt}\n\nRead-only review. Inspect the check evidence and use orbit_review_read for diffs and files. Submit your structured verdict for {} using orbit_review_receipt only. No shell, edits or delegation.",
+            "{prompt}\n\nReceipt handoff ID: {request_id}\nRead-only review of {}. Use orbit_review_read and submit the verdict with orbit_review_receipt.",
             commit.as_str()
         ),
         _ => format!("{prompt}\n\n{}", crate::receipt::handoff(request_id)),

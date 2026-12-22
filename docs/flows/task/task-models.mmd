@@ -21,7 +21,8 @@ sequenceDiagram
       alt invalid body or selection
         G--xC: 422 validation_failed · no changes
       else valid
-        G->>D: Save or clear changed roles and read both defaults in one transaction
+        G->>D: Save the family key or explicit ID, or clear the role<br/>Read both defaults in the same transaction
+        %%> Saving a default does not freeze a release. Keep the provider instance and effort with the configured model string.
         alt transaction fails
           D--xG: Roll back
           G--xC: 500 internal
@@ -32,8 +33,13 @@ sequenceDiagram
     else GET
       G->>D: Read both role defaults
       G-->>C: 200 OK · implementer and reviewer<br/>provider_instance_id · model · effort · source
+      %%> `task-models:show` returns `source` as `hub` for a stored Hub choice or `default` for the built-in choice.
+      %%> In `project:show`, each role under `task_models` has source `project` for a Project choice or `default` for either inherited choice.
+      %%> `task:model-set` returns source `task` for the saved override. `task:show` and `task:list` omit role selections and sources.
     end
-    %%> Each source is hub for a stored choice or default for the built-in Claude model.
-    %%> Future turns use the task override, then Project, then Hub, then built-in. Project and task views report both fallbacks as default. Frozen turns keep their selection.
-    %%> At dispatch only a default guard may expand. A requested or unknown guard refuses an unlisted model with tasks.model_not_allowed. Conn Server checks model availability.
+  end
+  opt later task start or new turn
+    Note over G: Select each role in order<br/>task override → Project → Hub → built-in
+    %%> Before calculating the start guard, resolve both roles to concrete IDs. For a family, use the Hub catalog's effective ID for that provider (pin or highest eligible version). Explicit IDs need no catalog.
+    %%> Freeze each new turn's concrete selection before dispatch. Check the guard and launch with that same ID. Only a default guard may expand. Pending and accepted replays keep the frozen selection.
   end

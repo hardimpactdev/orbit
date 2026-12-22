@@ -174,6 +174,17 @@ impl Rig {
     }
 
     async fn request(&self, subject: &str, scope: &str) -> (u16, Value) {
+        self.post_body("/api/orbit/annotations/deliver", subject, scope, &self.body)
+            .await
+    }
+
+    async fn post_body(
+        &self,
+        path: &str,
+        subject: &str,
+        scope: &str,
+        body: &Value,
+    ) -> (u16, Value) {
         let session = self
             .state
             .auth
@@ -184,10 +195,13 @@ impl Rig {
                 ttl_ms: auth::SESSION_TTL_MS,
             })
             .unwrap();
-        let request = Request::post("/api/orbit/annotations/deliver")
-            .header("authorization", format!("Bearer {}", session.token))
+        let mut request = Request::post(path);
+        if !subject.is_empty() {
+            request = request.header("authorization", format!("Bearer {}", session.token));
+        }
+        let request = request
             .header("content-type", "application/json")
-            .body(Body::from(self.body.to_string()))
+            .body(Body::from(body.to_string()))
             .unwrap();
         let router = crate::routes::router().with_state(self.state.clone());
         let response = TowerToHyperService::new(router)
@@ -198,6 +212,7 @@ impl Rig {
         let bytes = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-private-value"));
         (
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
@@ -550,4 +565,170 @@ async fn deliver_route_leaves_stopped_user_work_held() {
     assert_eq!(held["id"], before["runs"][1]["id"]);
     assert_eq!(held["status"], "queued");
     assert_eq!(held["queueHeld"], true);
+}
+
+const CATALOG: &str = "/api/orbit/model-catalog";
+
+impl Rig {
+    async fn catalog_rig() -> Self {
+        let mut rig = Self::new().await;
+        rig.state.deps.model_manifest = crate::model_manifest::live();
+        let live = rig.state.deps.model_manifest.clone();
+        assert!(crate::model_manifest::restore(&rig.dir.0, live.clone()).await);
+        let provider = conn_provider_claude::ClaudeProvider::new(
+            "claudeAgent".into(),
+            conn_provider_claude::ClaudeConfig {
+                model_manifest: live,
+                status_probe: false,
+                ..Default::default()
+            },
+        );
+        rig.state.deps.providers =
+            vec![Arc::new(provider) as Arc<dyn conn_provider::Provider>].into();
+        rig
+    }
+
+    fn catalog_body(&self, case: &str) -> Value {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../../../contracts/ai-router-models.json"
+        ))
+        .unwrap();
+        let catalog = &fixture[case]["answer"]["catalog"];
+        json!({"environmentId": self.body["environmentId"], "revision":catalog["revision"],"catalog":catalog})
+    }
+
+    async fn catalog_post(&self, body: &Value) -> (u16, Value) {
+        self.post_body(CATALOG, SUBJECT, OPERATE, body).await
+    }
+}
+
+#[tokio::test]
+async fn model_family_authenticated_delivery_refreshes_stream_and_restores_revision() {
+    let rig = Rig::catalog_rig().await;
+    let path = rig.dir.0.join(crate::model_manifest::FILE_NAME);
+    let initial = std::fs::read(&path).unwrap();
+    let mut table = MethodTable::new();
+    crate::methods::server::register(&mut table, &rig.state.deps);
+    let crate::table::Handler::Stream(stream) = table.get("subscribeServerConfig").unwrap() else {
+        panic!("stream")
+    };
+    let mut stream = stream(Default::default(), json!({})).await.unwrap();
+    let snapshot = stream.recv().await.unwrap().unwrap();
+    let models = &snapshot["config"]["providers"][0]["models"];
+    assert!(
+        models
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["capabilities"]["family"]["key"] == "sonnet")
+    );
+    let body = rig.catalog_body("list");
+    let changes = rig.state.deps.provider_status.subscribe();
+    for (subject, scope, status) in [
+        ("", OPERATE, 401),
+        ("orbit-agent-conn-observe", OPERATE, 403),
+        (SUBJECT, "orchestration:read", 403),
+    ] {
+        assert_eq!(
+            rig.post_body(CATALOG, subject, scope, &body).await.0,
+            status
+        );
+    }
+    let mut foreign = body.clone();
+    foreign["environmentId"] = json!("foreign");
+    assert_eq!(rig.catalog_post(&foreign).await.0, 409);
+    for (pointer, value) in [
+        ("/catalog/models/0/id", json!("")),
+        (
+            "/catalog/families/0/effective",
+            json!("synthetic-private-value"),
+        ),
+        ("/revision", json!(6)),
+        ("/catalog/models/0/legacy", json!(true)),
+        ("/catalog/models/0/provider", json!("codex")),
+    ] {
+        let mut invalid = body.clone();
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(rig.catalog_post(&invalid).await.0, 400, "{pointer}");
+    }
+    let mut extra = body.clone();
+    extra["catalog"]["credentials"] = json!("synthetic-private-value");
+    assert_eq!(rig.catalog_post(&extra).await.0, 400);
+    assert!(!changes.has_changed().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), initial);
+    assert_eq!(
+        rig.catalog_post(&body).await,
+        (200, json!({"revision":7,"applied":true}))
+    );
+    let event = tokio::time::timeout(Duration::from_secs(3), stream.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(event["type"], "providerStatuses");
+    let models = event["payload"]["providers"][0]["models"]
+        .as_array()
+        .unwrap();
+    assert!(
+        models
+            .iter()
+            .all(|m| m["capabilities"]["family"]["key"] != "sonnet")
+    );
+    assert!(
+        models
+            .iter()
+            .any(|m| m["capabilities"]["family"]["key"] == "opus")
+    );
+    let saved = std::fs::read(&path).unwrap();
+    let cached: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(
+        cached["manifest"],
+        serde_json::from_slice::<Value>(&initial).unwrap()["manifest"]
+    );
+    assert_eq!(cached["catalog"], body["catalog"]);
+    assert_eq!(cached["revision"], 7);
+    let mut restarted = Rig::new().await;
+    restarted.state.deps.environment = rig.state.deps.environment.clone();
+    restarted.state.descriptor = rig.state.descriptor.clone();
+    restarted.state.deps.model_manifest = crate::model_manifest::live();
+    assert!(
+        crate::model_manifest::restore(&rig.dir.0, restarted.state.deps.model_manifest.clone())
+            .await
+    );
+    let changes = restarted.state.deps.provider_status.subscribe();
+    assert_eq!(
+        restarted.catalog_post(&body).await,
+        (200, json!({"revision":7,"applied":false}))
+    );
+    let mut conflict = body.clone();
+    conflict["catalog"]["models"][0]["display_name"] = json!("Conflict");
+    assert_eq!(restarted.catalog_post(&conflict).await.0, 409);
+    let mut stale = body;
+    stale["revision"] = json!(6);
+    stale["catalog"]["revision"] = json!(6);
+    assert_eq!(restarted.catalog_post(&stale).await.0, 409);
+    assert!(!changes.has_changed().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+}
+
+#[tokio::test]
+async fn model_family_concurrent_updates_and_failed_write_keep_one_snapshot() {
+    let rig = Rig::catalog_rig().await;
+    let pin = rig.catalog_body("pin");
+    let missing = rig.catalog_body("unavailable");
+    let (a, b) = tokio::join!(rig.catalog_post(&pin), rig.catalog_post(&missing));
+    assert!(matches!(a.0, 200 | 409));
+    assert_eq!(b, (200, json!({"revision":13,"applied":true})));
+    let path = rig.dir.0.join(crate::model_manifest::FILE_NAME);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["catalog"], missing["catalog"]);
+    let changes = rig.state.deps.provider_status.subscribe();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(rig.catalog_post(&rig.catalog_body("clear")).await.0, 500);
+    assert!(!changes.has_changed().unwrap());
+    assert_eq!(
+        rig.catalog_post(&missing).await,
+        (200, json!({"revision":13,"applied":false}))
+    );
 }

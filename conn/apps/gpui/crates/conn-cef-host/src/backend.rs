@@ -279,6 +279,21 @@ pub enum BackendEvent {
         /// The icon.
         png: FaviconPng,
     },
+    /// The main frame's address changed within `document` (a `#/...` route, `history.pushState`),
+    /// or before the next document committed. The registry takes it only for its committed,
+    /// unlocked document and the same origin, and never changes the document for it.
+    AddressChanged {
+        /// The page.
+        page: PageId,
+        /// The document the address was shown in.
+        document: DocumentId,
+        /// The address.
+        url: String,
+        /// Whether history can go back.
+        can_go_back: bool,
+        /// Whether history can go forward.
+        can_go_forward: bool,
+    },
     /// The page's renderer died; the registry closes the page.
     Crashed {
         /// The page.

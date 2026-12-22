@@ -212,6 +212,11 @@ async fn queue_state_reads_the_entry_at_the_head_and_the_base_branch_queue() {
                 Some("PR_ENTRY_WITHOUT_QUEUE") => (None, Some(entry("MQE_1"))),
                 Some("PR_AVAILABLE") => (Some(entry("MQ_1")), None),
                 Some("PR_UNAVAILABLE") => (None, None),
+                Some("PR_MISSING") => {
+                    return Json(
+                        json!({"data":{"node":{"headRefOid": HEAD, "mergeQueueEntry": null}}}),
+                    );
+                }
                 Some("PR_EMPTY") => (Some(entry("")), Some(entry(""))),
                 Some("PR_EMPTY_ENTRY") => (Some(entry("MQ_1")), Some(entry(""))),
                 id => panic!("unexpected pull request: {id:?}"),
@@ -230,17 +235,16 @@ async fn queue_state_reads_the_entry_at_the_head_and_the_base_branch_queue() {
         state("PR_UNAVAILABLE", HEAD).await,
         Ok(QueueState::Unavailable)
     );
-    // An entry on another head does not count as queued at the checked head.
-    assert_eq!(state("PR_QUEUED", STALE).await, Ok(QueueState::Available));
-    assert_eq!(
-        state("PR_ENTRY_WITHOUT_QUEUE", STALE).await,
-        Ok(QueueState::Unavailable)
-    );
-    assert_eq!(state("PR_EMPTY", HEAD).await, Ok(QueueState::Unavailable));
-    assert_eq!(
-        state("PR_EMPTY_ENTRY", HEAD).await,
-        Ok(QueueState::Available)
-    );
+    for (id, head) in [
+        ("PR_QUEUED", STALE),
+        ("PR_ENTRY_WITHOUT_QUEUE", STALE),
+        ("PR_UNAVAILABLE", STALE),
+        ("PR_MISSING", HEAD),
+        ("PR_EMPTY", HEAD),
+        ("PR_EMPTY_ENTRY", HEAD),
+    ] {
+        assert_eq!(state(id, head).await, Err(Error::Response), "{id}");
+    }
 }
 
 #[tokio::test]

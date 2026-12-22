@@ -92,14 +92,10 @@ const FULL_CATALOG_DRIVERS: &[&str] = &["codex", "claudeAgent", "muse", "grok"];
 
 /// `listCapabilityModels` (`OrchestratorMcpService.ts`), without the user's model order,
 /// hidden models and favourites, which this server does not keep. A search lists the matching
-/// models; otherwise the current (not legacy) ones, all for a full-catalog driver, and the
-/// pinned ones (custom, or the caller's own model). Returns the listed models and how many
+/// models. Otherwise list current models only. Inherited selections are returned
+/// separately, even for legacy releases. Returns the listed models and how many
 /// were left out.
-fn list_models<'a>(
-    provider: &'a Value,
-    terms: &[String],
-    inherited: Option<&Value>,
-) -> (Vec<&'a Value>, usize) {
+fn list_models<'a>(provider: &'a Value, terms: &[String]) -> (Vec<&'a Value>, usize) {
     let visible: Vec<&Value> = provider["models"]
         .as_array()
         .map(|m| m.iter().collect())
@@ -119,10 +115,12 @@ fn list_models<'a>(
         .collect();
     let model_text = |model: &Value| {
         format!(
-            "{} {} {}",
+            "{} {} {} {} {}",
             text(&model["slug"]),
             text(&model["name"]),
-            text(&model["subProvider"])
+            text(&model["subProvider"]),
+            text(&model["capabilities"]["family"]["key"]),
+            text(&model["capabilities"]["family"]["version"])
         )
         .to_lowercase()
     };
@@ -160,19 +158,8 @@ fn list_models<'a>(
         .filter(|m| m["isLegacy"] != true)
         .take(if full { usize::MAX } else { LISTED_MODEL_LIMIT })
         .collect();
-    let pinned = |m: &Value| {
-        m["isCustom"] == true
-            || inherited.is_some_and(|i| {
-                i["instanceId"] == provider["instanceId"] && i["model"] == m["slug"]
-            })
-    };
-    let listed: Vec<&Value> = visible
-        .iter()
-        .copied()
-        .filter(|m| pinned(m) || shown.iter().any(|s| std::ptr::eq(*s, *m)))
-        .collect();
-    let omitted = visible.len().saturating_sub(listed.len());
-    (listed, omitted)
+    let omitted = visible.len().saturating_sub(shown.len());
+    (shown, omitted)
 }
 
 /// One listed model: its id, its name when it differs, and its options as
@@ -183,6 +170,13 @@ fn listed_model(model: &Value) -> Value {
     let mut entry = json!({ "id": slug });
     if !name.eq_ignore_ascii_case(slug) {
         entry["label"] = json!(name);
+    }
+    let family = &model["capabilities"]["family"];
+    if family.is_object() {
+        entry["family"] = family.clone();
+        if let Some(newer) = family["newerVersion"].as_str() {
+            entry["hint"] = json!(format!("{newer} available — update CLI"));
+        }
     }
     let options: Vec<Value> = model["capabilities"]["optionDescriptors"]
         .as_array()
@@ -230,7 +224,7 @@ fn model_option(descriptor: &Value) -> Value {
 pub(super) async fn capabilities(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let limits = cx.limits().await?;
     let own = cx.caller_projection().await?;
-    let inherited = own.as_ref().map(|p| p["thread"]["modelSelection"].clone());
+    let inherited = own.as_ref().map(crate::view::inherited_selection);
     let terms: Vec<String> = str_arg(args, "search")
         .unwrap_or_default()
         .to_lowercase()
@@ -241,7 +235,7 @@ pub(super) async fn capabilities(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .iter()
         .filter(|p| p["enabled"] != false)
         .map(|provider| {
-            let (listed, omitted) = list_models(provider, &terms, inherited.as_ref());
+            let (listed, omitted) = list_models(provider, &terms);
             let listed: Vec<Value> = listed.into_iter().map(listed_model).collect();
             let ready = provider["status"] == "ready" && provider["installed"] != false;
             let mut entry = json!({
@@ -287,9 +281,14 @@ pub(super) async fn capabilities(cx: &Cx<'_>, args: &Args) -> ToolResult {
 pub(super) fn default_model_selection(cx: &Cx<'_>) -> Option<Value> {
     (cx.config().providers)()
         .into_iter()
-        .find(|p| p["status"] == "ready" && p["enabled"] != false)
-        .and_then(|p| {
-            let model = p["models"][0]["slug"].as_str()?.to_owned();
+        .filter(|p| p["status"] == "ready" && p["enabled"] != false && p["installed"] != false)
+        .find_map(|p| {
+            let model = p["models"]
+                .as_array()?
+                .iter()
+                .filter(|m| m["isLegacy"] != true)
+                .min_by_key(|m| m["isDefault"] != true)?["slug"]
+                .as_str()?;
             Some(json!({"instanceId": p["instanceId"], "model": model}))
         })
 }
@@ -496,11 +495,11 @@ mod tests {
     }
 
     /// The T3 server lists a full-catalog driver's current models and leaves the legacy ones
-    /// out, counted in `omittedModels`; a caller's own legacy model stays listed.
+    /// out, counted in `omittedModels`.
     #[test]
-    fn legacy_models_are_left_out_unless_pinned_or_searched() {
+    fn legacy_models_are_left_out_unless_searched() {
         let provider = claude();
-        let (listed, omitted) = list_models(&provider, &[], None);
+        let (listed, omitted) = list_models(&provider, &[]);
         assert_eq!(
             ids(&listed),
             ["claude-sonnet-5-5", "claude-haiku-5-5"],
@@ -508,17 +507,9 @@ mod tests {
         );
         assert_eq!(omitted, 10, "the ten legacy models are counted");
 
-        let own = json!({"instanceId": "claudeAgent", "model": "claude-haiku-4-5"});
-        let (listed, omitted) = list_models(&provider, &[], Some(&own));
-        assert!(
-            ids(&listed).contains(&"claude-haiku-4-5".to_owned()),
-            "the caller's model is pinned"
-        );
-        assert_eq!(omitted, 9, "one fewer left out");
-
         // "claude" names the provider, so only "haiku" and "4.5" search the models.
         let terms = ["claude".to_owned(), "haiku".to_owned(), "4.5".to_owned()];
-        let (listed, omitted) = list_models(&provider, &terms, None);
+        let (listed, omitted) = list_models(&provider, &terms);
         assert_eq!(
             ids(&listed),
             ["claude-haiku-4-5"],

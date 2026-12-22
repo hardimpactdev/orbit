@@ -43,7 +43,7 @@ pub fn session_deadline() -> Instant {
 pub const PORT: u16 = 3773;
 /// The server's environment document, which names its environment id.
 pub const ENVIRONMENT_PATH: &str = "/.well-known/t3/environment";
-/// The longest answer read from the server.
+/// The default answer limit. Full orchestration snapshots include thread history.
 pub const MAX_ANSWER: u64 = 1024 * 1024;
 
 /// What the server's environment document names.
@@ -193,11 +193,20 @@ fn http_until(
     stream
         .write_all(request.as_bytes())
         .map_err(|e| format!("send to {at}: {e}"))?;
+    let limit =
+        if path.starts_with("/api/orchestration/threads/") || path == "/api/orchestration/shell" {
+            32 * MAX_ANSWER
+        } else {
+            MAX_ANSWER
+        };
     let mut raw = Vec::new();
     stream
-        .take(MAX_ANSWER)
+        .take(limit + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("read from {at}: {e}"))?;
+    if raw.len() as u64 > limit {
+        return Err("conn.answer_too_large".into());
+    }
     parse_answer(&raw)
 }
 
@@ -467,6 +476,128 @@ fn thread_is_active(thread: &Value) -> Result<bool, String> {
     Ok(false)
 }
 
+/// Run one maintenance operation with a short-lived read session. A refused
+/// logout is retried through the issuing CLI. Never propagate CLI diagnostics.
+pub fn with_provider_session<T>(
+    at: SocketAddrV4,
+    cli: Cli<'_>,
+    action: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    let subject = format!("orbit-refresh-{}", uuid::Uuid::new_v4().simple());
+    let session = issue(
+        cli,
+        &[
+            "--label",
+            "Orbit provider refresh",
+            "--subject",
+            &subject,
+            "--ttl",
+            "5m",
+            "--scope",
+            "orchestration:read",
+        ],
+    )
+    .map_err(|_| "conn.provider_auth_failed")?;
+    let result = action(&session.token);
+    if !matches!(
+        http(at, "POST", "/api/auth/logout", Some(&session.token), None),
+        Ok((200, _))
+    ) {
+        cli(&["auth", "session", "revoke", &session.id])
+            .map_err(|_| "conn.provider_logout_failed")?;
+    }
+    result
+}
+
+/// Adoption requires a complete, stable snapshot. An idle thread can still
+/// own a running provider session. Include archived and older settled threads.
+pub fn idle_for_adoption(at: SocketAddrV4, bearer: &str) -> Result<bool, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Ignore message bodies, tool output and other unrelated projection data.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Snapshot {
+        snapshot_sequence: u64,
+        projection: Projection,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Projection {
+        thread: Thread,
+        provider_sessions: Vec<Activity>,
+        runs: Vec<Activity>,
+    }
+    #[derive(Deserialize)]
+    struct Thread {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    struct Activity {
+        status: String,
+    }
+
+    let read = |path: &str| -> Result<String, String> {
+        let (status, body) = http_until(
+            at,
+            "GET",
+            path,
+            Some(bearer),
+            &[("X-T3-Orchestration-Protocol", "2")],
+            None,
+            Some(deadline),
+        )?;
+        if status != 200 {
+            return Err("conn.activity_unavailable".into());
+        }
+        Ok(body)
+    };
+    let shell = || -> Result<Value, String> {
+        serde_json::from_str(&read("/api/orchestration/shell")?)
+            .map_err(|_| "conn.activity_unavailable".into())
+    };
+    let doc = shell()?;
+    let sequence = doc["snapshotSequence"]
+        .as_u64()
+        .ok_or("conn.activity_unavailable")?;
+    for key in ["threads", "archivedThreads"] {
+        for thread in doc[key].as_array().ok_or("conn.activity_unavailable")? {
+            if thread_is_active(thread)? {
+                return Ok(false);
+            }
+            let id = thread["id"]
+                .as_str()
+                .filter(|id| {
+                    !id.is_empty()
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                })
+                .ok_or("conn.activity_unavailable")?;
+            let snapshot: Snapshot =
+                serde_json::from_str(&read(&format!("/api/orchestration/threads/{id}"))?)
+                    .map_err(|_| "conn.activity_unavailable")?;
+            let projection = snapshot.projection;
+            if snapshot.snapshot_sequence != sequence
+                || projection.thread.id != id
+                || projection
+                    .provider_sessions
+                    .iter()
+                    .any(|session| !matches!(session.status.as_str(), "stopped" | "error"))
+                || projection.runs.iter().any(|run| {
+                    !matches!(
+                        run.status.as_str(),
+                        "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back"
+                    )
+                })
+            {
+                return Ok(false);
+            }
+        }
+    }
+    let final_state = shell()?;
+    Ok(final_state == doc)
+}
+
 /// Whether a Conn Server's reported `providers` list needs a targeted `server.refreshProviders` pass:
 /// either because the host runtime just updated agent CLI links (`force == true`), or because any enabled provider
 /// backed by a host-installed CLI (`available_drivers`) still reports `installed != true`.
@@ -476,18 +607,48 @@ pub fn needs_provider_refresh(
     available_drivers: &[&str],
     force: bool,
 ) -> bool {
-    if force {
+    force
+        || providers
+            .iter()
+            .any(|entry| provider_pending(&Value::Null, entry, available_drivers, false))
+}
+
+// A startup probe can finish after a link switch and still report the old
+// version. A configured executable belongs to the user, even when missing.
+fn provider_pending(settings: &Value, entry: &Value, available: &[&str], verify: bool) -> bool {
+    let Some(driver) = entry["driver"]
+        .as_str()
+        .or_else(|| entry["instanceId"].as_str())
+    else {
+        return true;
+    };
+    if !available.contains(&driver) || entry["enabled"] == false {
+        return false;
+    }
+    let id = entry["instanceId"].as_str().unwrap_or(driver);
+    let config = &settings["providerInstances"][id]["config"];
+    if [
+        &config["binaryPath"],
+        &settings["providers"][driver]["binaryPath"],
+    ]
+    .iter()
+    .any(|path| path.as_str().is_some_and(|p| !p.trim().is_empty()))
+    {
+        return false;
+    }
+    if entry["enabled"] != true || entry["installed"] != true {
         return true;
     }
-    providers.iter().any(|entry| {
-        if entry["enabled"].as_bool() != Some(true) || entry["installed"].as_bool() == Some(true) {
-            return false;
-        }
-        let driver = entry["driver"]
-            .as_str()
-            .or_else(|| entry["instanceId"].as_str());
-        driver.is_some_and(|driver| available_drivers.contains(&driver))
-    })
+    let version = entry["version"]
+        .as_str()
+        .or_else(|| entry["installedVersion"].as_str());
+    (verify || version.is_some())
+        && crate::provider_cli::Target::native().is_some_and(|target| {
+            target
+                .pins()
+                .iter()
+                .any(|p| p.cli.driver() == driver && version != Some(p.version))
+        })
 }
 
 /// Checks a running Conn Server over `/ws?orchestrationProtocol=2` and runs a non-disruptive
@@ -507,19 +668,34 @@ pub fn refresh_providers_if_needed(
     let config = ws.rpc("1", "server.getConfig", json!({}))?;
     let providers = config["providers"]
         .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if !needs_provider_refresh(providers, available_drivers, force) {
+        .ok_or("conn.provider_refresh_invalid")?;
+    let pending =
+        |entry: &Value| provider_pending(&config["settings"], entry, available_drivers, force);
+    if !force && !providers.iter().any(pending) {
         ws.close();
         return Ok(false);
     }
-    let refreshed = ws.rpc("2", "server.refreshProviders", json!({}))?;
-    let after = refreshed["providers"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if !after.is_empty() && needs_provider_refresh(after, available_drivers, false) {
-        let _ = ws.rpc("3", "server.refreshProviders", json!({}))?;
+    for id in ["2", "3"] {
+        let refreshed = ws.rpc(id, "server.refreshProviders", json!({}))?;
+        let after = refreshed["providers"]
+            .as_array()
+            .ok_or("conn.provider_refresh_invalid")?;
+        if after.is_empty()
+            || providers.iter().any(|old| {
+                old["enabled"] == true
+                    && !after.iter().any(|new| {
+                        new["instanceId"] == old["instanceId"] && new["driver"] == old["driver"]
+                    })
+            })
+        {
+            return Err("conn.provider_refresh_invalid".into());
+        }
+        if !after.iter().any(pending) {
+            break;
+        }
+        if id == "3" {
+            return Err("conn.provider_refresh_pending".into());
+        }
     }
     ws.close();
     Ok(true)
@@ -1497,6 +1673,21 @@ mod tests {
         assert!(p("Upper", "mac", &seal).check().is_err());
         assert!(p("ok", "--flag", &seal).check().is_err());
         assert!(p("ok", "mac", "not-a-key").check().is_err());
+    }
+
+    #[test]
+    fn provider_cli_host_verifies_versions_without_overriding_explicit_or_disabled_providers() {
+        let settings =
+            json!({"providerInstances":{"local":{"config":{"binaryPath":"/user/codex"}}}});
+        let mut row = json!({"instanceId":"local","driver":"codex","enabled":true,"installed":true,"version":"0.0.0"});
+        assert!(!provider_pending(&settings, &row, &["codex"], true));
+        row["instanceId"] = json!("codex");
+        assert!(provider_pending(&settings, &row, &["codex"], true));
+        row["enabled"] = json!(false);
+        assert!(!provider_pending(&settings, &row, &["codex"], true));
+        row["enabled"] = json!(true);
+        row["version"] = json!(crate::pins::CODEX_VERSION);
+        assert!(!provider_pending(&settings, &row, &["codex"], true));
     }
 
     #[test]

@@ -29,6 +29,8 @@ struct FakeWire {
 struct FakeLink {
     log: Arc<LinkLog>,
     wire: Arc<FakeWire>,
+    /// Whether its split fails, as a link whose threads cannot start does.
+    split_fails: bool,
 }
 
 struct FakeReader(Arc<FakeWire>);
@@ -92,6 +94,9 @@ impl ServiceLink for FakeLink {
     }
 
     fn split(self: Box<Self>) -> Result<LinkHalves, LinkError> {
+        if self.split_fails {
+            return Err(LinkError::new(LinkErrorKind::Other, "no thread"));
+        }
         Ok(LinkHalves {
             reader: Box::new(FakeReader(Arc::clone(&self.wire))),
             writer: Box::new(FakeWriter {
@@ -124,6 +129,12 @@ struct FakeConnector {
     opened: Condvar,
     log: Arc<LinkLog>,
     inbound: Mutex<Option<mpsc::Sender<ServiceToShell>>>,
+    /// Whether a start fails outright.
+    spawn_fails: AtomicBool,
+    /// Whether the links it makes cannot start their threads.
+    split_fails: AtomicBool,
+    /// The last link's wire.
+    wire: Mutex<Option<Arc<FakeWire>>>,
 }
 
 impl FakeConnector {
@@ -136,6 +147,9 @@ impl FakeConnector {
             opened: Condvar::new(),
             log: Arc::default(),
             inbound: Mutex::new(None),
+            spawn_fails: AtomicBool::new(false),
+            split_fails: AtomicBool::new(false),
+            wire: Mutex::new(None),
         })
     }
 
@@ -166,13 +180,16 @@ impl FakeConnector {
     fn link(&self) -> Box<dyn ServiceLink> {
         let (tx, rx) = mpsc::channel();
         *lock(&self.inbound) = Some(tx.clone());
+        let wire = Arc::new(FakeWire {
+            inbound: Mutex::new(rx),
+            service: tx,
+            closed: AtomicBool::new(false),
+        });
+        *lock(&self.wire) = Some(Arc::clone(&wire));
         Box::new(FakeLink {
             log: Arc::clone(&self.log),
-            wire: Arc::new(FakeWire {
-                inbound: Mutex::new(rx),
-                service: tx,
-                closed: AtomicBool::new(false),
-            }),
+            wire,
+            split_fails: self.split_fails.load(Ordering::Acquire),
         })
     }
 
@@ -188,6 +205,9 @@ impl Connector for FakeConnector {
         self.spawns.fetch_add(1, Ordering::AcqRel);
         if !self.wait_gate(cancel) {
             return Err("cancelled".into());
+        }
+        if self.spawn_fails.load(Ordering::Acquire) {
+            return Err("the service could not start".into());
         }
         self.existing.store(true, Ordering::Release);
         Ok(self.link())
@@ -237,6 +257,135 @@ fn nothing_starts_without_a_bridge_panel_and_quitting_starts_nothing() {
     runtime.try_connect_existing();
     assert!(!runtime.is_connecting() && !runtime.is_running());
     assert_eq!(connector.spawns.load(Ordering::Acquire), 0);
+}
+
+/// Every event `runtime` emits from now on.
+fn record(runtime: &PanelServiceRuntime) -> Arc<Mutex<Vec<RuntimeEvent>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    runtime.listen(move |event| lock(&sink).push(event.clone()));
+    seen
+}
+
+#[test]
+fn a_start_or_a_link_that_fails_is_reported_so_whatever_waits_settles() {
+    let connector = FakeConnector::new(false);
+    let runtime = runtime_with(&connector);
+    let seen = record(runtime);
+    // The service cannot start.
+    connector.spawn_fails.store(true, Ordering::Release);
+    runtime.request();
+    settle(runtime);
+    assert!(!runtime.is_running());
+    assert_eq!(*lock(&seen), vec![RuntimeEvent::ConnectFailed]);
+    // It starts, but the link's threads cannot: no `Running` is ever published.
+    connector.spawn_fails.store(false, Ordering::Release);
+    connector.split_fails.store(true, Ordering::Release);
+    runtime.request();
+    settle(runtime);
+    assert!(!runtime.is_running(), "no broken connection is published");
+    assert_eq!(runtime.connection(), None);
+    assert_eq!(runtime.link_threads(), 0);
+    assert_eq!(
+        *lock(&seen),
+        vec![RuntimeEvent::ConnectFailed, RuntimeEvent::ConnectFailed]
+    );
+    // A recovery look that fails is no failed start: it found nothing.
+    runtime.try_connect_existing();
+    settle(runtime);
+    assert_eq!(lock(&seen).last(), Some(&RuntimeEvent::NothingToRecover));
+    // A thread that could not start is reported the same way.
+    runtime.report_unstarted(&RuntimeEvent::ConnectFailed);
+    assert_eq!(lock(&seen).last(), Some(&RuntimeEvent::ConnectFailed));
+    // And the next start works.
+    connector.split_fails.store(false, Ordering::Release);
+    runtime.request();
+    settle(runtime);
+    assert!(runtime.is_running());
+    let connection = runtime
+        .connection()
+        .unwrap_or_else(|| panic!("a connection"));
+    assert_eq!(
+        lock(&seen).last(),
+        Some(&RuntimeEvent::Connected {
+            recovered: false,
+            connection
+        })
+    );
+    runtime.detach_if_started();
+}
+
+#[test]
+fn messages_carry_a_handle_to_their_own_connection_only() {
+    let connector = FakeConnector::new(false);
+    let runtime = runtime_with(&connector);
+    let seen = record(runtime);
+    runtime.request();
+    settle(runtime);
+    let first = runtime.connection().unwrap_or_else(|| panic!("connected"));
+    connector.push(ServiceToShell::ServiceExiting);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let handle = loop {
+        let found = lock(&seen).iter().find_map(|event| match event {
+            RuntimeEvent::Message(_, handle) => Some(*handle),
+            _ => None,
+        });
+        if let Some(handle) = found {
+            break handle;
+        }
+        assert!(Instant::now() < deadline, "no message");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(handle.connection(), first, "bound when it was read");
+    let reply = ShellToService::ForwardReply {
+        forward_id: conn_panel_service_proto::ForwardedRequestId(1),
+        outcome: conn_panel_service_proto::ForwardOutcome::NoConnection,
+    };
+    assert!(runtime.send_on(first, reply.clone()).is_ok(), "live: sent");
+    // The connection ends; a new one takes its place.
+    if let Some(wire) = lock(&connector.wire).as_ref() {
+        wire.closed.store(true, Ordering::Release);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !lock(&seen).contains(&RuntimeEvent::Lost) {
+        assert!(Instant::now() < deadline, "never lost");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    runtime.request();
+    settle(runtime);
+    let second = runtime
+        .connection()
+        .unwrap_or_else(|| panic!("reconnected"));
+    assert_ne!(second, first, "a new connection, a new id");
+    let before = lock(&connector.log.sent).len();
+    assert!(
+        runtime.send_on(first, reply).is_err(),
+        "an answer bound to the ended connection is dropped"
+    );
+    assert!(
+        runtime
+            .send_on(
+                second,
+                ShellToService::RevokeNodes {
+                    session_id: BridgeSessionId(1),
+                    reason: "now".into(),
+                },
+            )
+            .is_ok()
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while lock(&connector.log.sent).len() == before {
+        assert!(Instant::now() < deadline, "never written");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let after: Vec<ShellToService> = lock(&connector.log.sent)[before..].to_vec();
+    assert!(
+        !after
+            .iter()
+            .any(|command| matches!(command, ShellToService::ForwardReply { .. })),
+        "the replacement never sees the stale answer: {after:?}"
+    );
+    runtime.detach_if_started();
 }
 
 #[test]
@@ -843,7 +992,57 @@ mod socket {
     }
 
     fn connected(events: &[RuntimeEvent]) -> usize {
-        count(events, &RuntimeEvent::Connected { recovered: false })
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    RuntimeEvent::Connected {
+                        recovered: false,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    /// `events` with every connection id as 0, after checking that each message is bound to
+    /// the connection whose `Connected` preceded it.
+    fn strip(events: Vec<RuntimeEvent>) -> Vec<RuntimeEvent> {
+        let mut live = None;
+        events
+            .into_iter()
+            .map(|event| match event {
+                RuntimeEvent::Connected {
+                    recovered,
+                    connection,
+                } => {
+                    assert_ne!(live, Some(connection), "each connection is new");
+                    live = Some(connection);
+                    up(recovered)
+                }
+                RuntimeEvent::Message(message, handle) => {
+                    assert_eq!(
+                        Some(handle.connection()),
+                        live,
+                        "bound to the connection it came on"
+                    );
+                    msg(message)
+                }
+                other => other,
+            })
+            .collect()
+    }
+
+    fn up(recovered: bool) -> RuntimeEvent {
+        RuntimeEvent::Connected {
+            recovered,
+            connection: ConnectionId(0),
+        }
+    }
+
+    fn msg(message: ServiceToShell) -> RuntimeEvent {
+        RuntimeEvent::Message(message, ReplyHandle::on(ConnectionId(0)))
     }
 
     fn error(message: String) -> ServiceToShell {
@@ -924,13 +1123,8 @@ mod socket {
         }
         events.wait_until("all three messages", |seen| seen.len() == 4);
         assert_eq!(
-            events.snapshot(),
-            vec![
-                RuntimeEvent::Connected { recovered: false },
-                RuntimeEvent::Message(fragmented),
-                RuntimeEvent::Message(chunked),
-                RuntimeEvent::Message(small),
-            ],
+            strip(events.snapshot()),
+            vec![up(false), msg(fragmented), msg(chunked), msg(small)],
             "whole messages, in order, and the slow frames never cost the connection"
         );
 
@@ -962,7 +1156,7 @@ mod socket {
             0,
             "a quit is no loss: {seen:?}"
         );
-        assert!(!seen.contains(&RuntimeEvent::Message(ServiceToShell::ServiceExiting)));
+        assert!(!strip(seen).contains(&msg(ServiceToShell::ServiceExiting)));
     }
 
     #[test]
@@ -988,13 +1182,13 @@ mod socket {
         let second = Service::new(pass(services.recv_timeout(WAIT), "second"));
         events.wait_until("reconnected", |seen| connected(seen) == 2);
         assert_eq!(
-            events.snapshot(),
+            strip(events.snapshot()),
             vec![
-                RuntimeEvent::Connected { recovered: false },
-                RuntimeEvent::Message(error("before".into())),
-                RuntimeEvent::Message(ServiceToShell::ServiceExiting),
+                up(false),
+                msg(error("before".into())),
+                msg(ServiceToShell::ServiceExiting),
                 RuntimeEvent::Lost,
-                RuntimeEvent::Connected { recovered: false },
+                up(false),
             ]
         );
         assert_eq!(

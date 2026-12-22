@@ -2661,8 +2661,14 @@ async fn claude_launch_update_evidence_rules() {
         ),
         ("other-driver", other_driver, OPUS),
         ("unknown", opus_evidence.clone(), "claude-mystery-1"),
-        ("alias", opus_evidence.clone(), "opus"),
+        ("alias", opus_evidence.clone(), "opus-5.5"),
     ];
+    // A bare family is reserved. It cannot fall through as a CLI alias
+    // when the instance has no eligible local release.
+    s.set_entry(opus_evidence);
+    let (code, _) = refused_launch(&s, &mut c, claude_plain("family", "opus", Some("hello"))).await;
+    assert_eq!(code, "model_unavailable");
+    assert_eq!(s.work(&mut c, &[]).await, before);
     for (key, entry, model) in cases {
         s.set_entry(entry);
         let launched = c

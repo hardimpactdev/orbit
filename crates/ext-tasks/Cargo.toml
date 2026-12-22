@@ -26,6 +26,7 @@ url = "2"
 uuid.workspace = true
 
 [dev-dependencies]
+orbit-ext-ai-router = { path = "../ext-ai-router", features = ["test-fixtures"] }
 tempfile.workspace = true
 async-nats.workspace = true
 orbit-extension = { path = "../extension", features = ["testing"] }

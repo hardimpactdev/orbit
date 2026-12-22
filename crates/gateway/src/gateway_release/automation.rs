@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,6 +37,7 @@ use orbit_gateway_core::{
     release_assets::DARWIN_ASSET_NOT_READY,
 };
 use orbit_proto::macos_signing::{SIGNING_HOST, is_valid_source_commit};
+use orbit_proto::polar_release::ApprovedPolarApp;
 
 pub(super) mod fleet;
 pub(crate) mod promoted;
@@ -581,9 +582,11 @@ pub(crate) async fn webhook(
     };
     let current = state().await?;
     if matches && (current.running() || (is_orbit_repo && current.can_auto_heal_fleet_pause())) {
-        if is_orbit_repo && current.running() {
+        if current.running() {
             polar_auto::polar_wake().notify_one();
-            station_auto::notify_webhook();
+            if is_orbit_repo {
+                station_auto::notify_webhook();
+            }
         }
         release.wake.notify_one();
         return Ok(true);
@@ -1052,8 +1055,13 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
         let shared_signing_inspection: Arc<
             tokio::sync::OnceCell<Option<github::release::SigningInspection>>,
         > = Arc::new(tokio::sync::OnceCell::new());
+        let shared_external_inspections: Arc<
+            tokio::sync::Mutex<HashMap<&'static str, Option<github::release::SigningInspection>>>,
+        > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
         let shared_for_signing = Arc::clone(&shared_signing_inspection);
         let shared_for_polar = Arc::clone(&shared_signing_inspection);
+        let shared_ext_for_signing = Arc::clone(&shared_external_inspections);
+        let shared_ext_for_polar = Arc::clone(&shared_external_inspections);
         let result = tick_inner(
             &gateway,
             || {
@@ -1366,6 +1374,13 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     .await
                     {
                         Ok(mut inspection) => {
+                            // Cache the raw external repo inspection (preserving the external
+                            // repo's own `main_commits`) so Polar reconciliation for external apps
+                            // like `hardimpactdev/operator` reuses it with zero duplicate API calls.
+                            shared_ext_for_signing
+                                .lock()
+                                .await
+                                .insert(external_repo, Some(inspection.clone()));
                             // `main_commits` inside `reconcile_products` is used solely to check
                             // `mini`'s Orbit Technician ancestry on `hardimpactdev/orbit`, never
                             // against an external repository's commit SHAs.
@@ -1377,6 +1392,10 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                             Some(inspection)
                         }
                         Err(github::GitHubError::NotInstalled) => {
+                            shared_ext_for_signing
+                                .lock()
+                                .await
+                                .insert(external_repo, None);
                             tracing::debug!(
                                 repository = external_repo,
                                 "GitHub App not installed on external signing repository; skipping"
@@ -1486,26 +1505,103 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                         }
                     })
                     .await;
-                let Some(inspection) = signing_inspection.as_ref() else {
-                    return Ok(polar_auto::PolarReconcileOutcome::RetryAfter(
+                let commander_outcome = if let Some(inspection) = signing_inspection.as_ref() {
+                    polar_auto::reconcile_app(
+                        &gateway,
+                        ApprovedPolarApp::Commander,
+                        target_agent_sha.as_deref(),
+                        inspection,
+                        false,
+                        || async {
+                            let current = release
+                                .settings
+                                .current()
+                                .ok()
+                                .map(|version| version.commit);
+                            gate.open(current.as_deref()).await
+                        },
+                    )
+                    .await?
+                } else {
+                    polar_auto::PolarReconcileOutcome::RetryAfter(
                         Instant::now() + polar_auto::INSPECT_RETRY_BACKOFF,
-                    ));
+                    )
                 };
-                polar_auto::reconcile(
-                    &gateway,
-                    target_agent_sha.as_deref(),
-                    inspection,
-                    false,
-                    || async {
-                        let current = release
-                            .settings
-                            .current()
-                            .ok()
-                            .map(|version| version.commit);
-                        gate.open(current.as_deref()).await
-                    },
-                )
-                .await
+
+                // Reconcile Operator iOS Polar delivery in its own error-isolated boundary,
+                // reusing the already-inspected `hardimpactdev/operator` `SigningInspection` from
+                // the signing pass (zero duplicate GitHub API calls).
+                let operator_repo = ApprovedPolarApp::Operator.repository();
+                let cached_operator = shared_ext_for_polar
+                    .lock()
+                    .await
+                    .get(operator_repo)
+                    .cloned();
+                let operator_inspection = match cached_operator {
+                    Some(existing) => existing,
+                    None => {
+                        let watermarks = macos_auto::settled_watermarks(&gateway)
+                            .await
+                            .unwrap_or_default();
+                        match github::retry_webhook_read(
+                            || async {
+                                time::timeout(
+                                    CHECK_TIMEOUT,
+                                    release.source.inspect_signing_inputs_for_repo(
+                                        &gateway.github_api,
+                                        operator_repo,
+                                        &watermarks,
+                                    ),
+                                )
+                                .await
+                                .unwrap_or(Err(github::GitHubError::Unavailable))
+                            },
+                            retry,
+                        )
+                        .await
+                        {
+                            Ok(inspection) => Some(inspection),
+                            Err(github::GitHubError::NotInstalled) => None,
+                            Err(error) => {
+                                tracing::warn!(
+                                    repository = operator_repo,
+                                    %error,
+                                    "could not check Operator iOS CI signing inputs on main"
+                                );
+                                None
+                            }
+                        }
+                    }
+                };
+                let operator_outcome = if let Some(inspection) = operator_inspection.as_ref() {
+                    match polar_auto::reconcile_app(
+                        &gateway,
+                        ApprovedPolarApp::Operator,
+                        target_agent_sha.as_deref(),
+                        inspection,
+                        false,
+                        || async {
+                            let current = release
+                                .settings
+                                .current()
+                                .ok()
+                                .map(|version| version.commit);
+                            gate.open(current.as_deref()).await
+                        },
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            tracing::error!(%err, "automatic Operator iOS Polar reconcile failed");
+                            polar_auto::PolarReconcileOutcome::Idle
+                        }
+                    }
+                } else {
+                    polar_auto::PolarReconcileOutcome::Idle
+                };
+
+                Ok(merge_polar_outcomes(commander_outcome, operator_outcome))
             },
         )
         .await;
@@ -2062,6 +2158,26 @@ fn merge_reconcile_outcomes(
         (ReconcileOutcome::WaitForMiniPresence(p), _)
         | (_, ReconcileOutcome::WaitForMiniPresence(p)) => ReconcileOutcome::WaitForMiniPresence(p),
         (ReconcileOutcome::Idle, ReconcileOutcome::Idle) => ReconcileOutcome::Idle,
+    }
+}
+
+fn merge_polar_outcomes(
+    first: polar_auto::PolarReconcileOutcome,
+    second: polar_auto::PolarReconcileOutcome,
+) -> polar_auto::PolarReconcileOutcome {
+    use polar_auto::PolarReconcileOutcome;
+    match (first, second) {
+        (PolarReconcileOutcome::RetryAfter(d1), PolarReconcileOutcome::RetryAfter(d2)) => {
+            PolarReconcileOutcome::RetryAfter(d1.min(d2))
+        }
+        (PolarReconcileOutcome::RetryAfter(deadline), _)
+        | (_, PolarReconcileOutcome::RetryAfter(deadline)) => {
+            PolarReconcileOutcome::RetryAfter(deadline)
+        }
+        (PolarReconcileOutcome::Started(id), _) | (_, PolarReconcileOutcome::Started(id)) => {
+            PolarReconcileOutcome::Started(id)
+        }
+        (PolarReconcileOutcome::Idle, PolarReconcileOutcome::Idle) => PolarReconcileOutcome::Idle,
     }
 }
 
@@ -2944,5 +3060,122 @@ mod tests {
             .await
             .unwrap()
         );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn external_operator_webhook_wakes_signing_only_for_green_main_checks(_app: Application) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("orbit.sqlite");
+        let settings =
+            super::super::Settings::from_config(db_path.to_str().unwrap(), "127.0.0.1:0", 3)
+                .unwrap();
+        let service = super::super::Service {
+            settings,
+            source: github::release::Settings::new(
+                "hardimpactdev/orbit",
+                REQUIRED_CHECKS_JOB_NAME.into(),
+            )
+            .unwrap(),
+            wake: Arc::new(Notify::new()),
+        };
+
+        change(Change::Enable).await.unwrap();
+
+        let mk = |repo: &str, event: GitHubWebhookEvent| GitHubWebhookSignal {
+            repository: repo.to_owned(),
+            event,
+        };
+
+        // Green CheckSuite and gate CheckRuns on hardimpactdev/operator main wake signing.
+        assert!(
+            webhook(
+                &service,
+                &mk(
+                    "hardimpactdev/operator",
+                    GitHubWebhookEvent::CheckSuite {
+                        branch: Some("main".into()),
+                        sha: GREEN.into(),
+                        conclusion: "success".into(),
+                    }
+                )
+            )
+            .await
+            .unwrap()
+        );
+        for check_name in [CHECKS_VERDICT_JOB_NAME, REQUIRED_CHECKS_JOB_NAME] {
+            assert!(
+                webhook(
+                    &service,
+                    &mk(
+                        "hardimpactdev/operator",
+                        GitHubWebhookEvent::CheckRun {
+                            name: check_name.into(),
+                            branch: Some("main".into()),
+                            sha: GREEN.into(),
+                            conclusion: "success".into(),
+                        }
+                    )
+                )
+                .await
+                .unwrap(),
+                "{check_name} on operator main must wake"
+            );
+        }
+
+        // Unrelated check run, non-main branch, failed suite, and Release event are ignored.
+        for (label, ignored) in [
+            (
+                "unrelated check run",
+                mk(
+                    "hardimpactdev/operator",
+                    GitHubWebhookEvent::CheckRun {
+                        name: "Lint".into(),
+                        branch: Some("main".into()),
+                        sha: GREEN.into(),
+                        conclusion: "success".into(),
+                    },
+                ),
+            ),
+            (
+                "non-main branch",
+                mk(
+                    "hardimpactdev/operator",
+                    GitHubWebhookEvent::CheckSuite {
+                        branch: Some("feature".into()),
+                        sha: GREEN.into(),
+                        conclusion: "success".into(),
+                    },
+                ),
+            ),
+            (
+                "failed check suite",
+                mk(
+                    "hardimpactdev/operator",
+                    GitHubWebhookEvent::CheckSuite {
+                        branch: Some("main".into()),
+                        sha: GREEN.into(),
+                        conclusion: "failure".into(),
+                    },
+                ),
+            ),
+            (
+                "external release tag",
+                mk(
+                    "hardimpactdev/operator",
+                    GitHubWebhookEvent::Release {
+                        tag: BUILDS_TAG.into(),
+                    },
+                ),
+            ),
+        ] {
+            assert!(
+                !webhook(&service, &ignored).await.unwrap(),
+                "expected ignored signal: {label}"
+            );
+        }
+
+        // Verify external_signing_groups discovers both annotator and operator independently.
+        let groups = macos_auto::external_signing_groups();
+        assert!(groups.contains(&("hardimpactdev/operator", vec![SigningProduct::Operator])));
     }
 }

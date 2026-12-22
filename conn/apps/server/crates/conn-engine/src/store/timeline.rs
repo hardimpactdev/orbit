@@ -750,6 +750,7 @@ impl StoreRead<'_> {
         let mut seen_attempts = HashSet::new();
         let attempt_ids: Vec<&str> = recent_runs
             .iter()
+            .chain(active_run.iter())
             .filter_map(|run| run["activeAttemptId"].as_str())
             .filter(|id| seen_attempts.insert(*id))
             .collect();

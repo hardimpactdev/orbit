@@ -16,6 +16,7 @@ base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
 libc.workspace = true
+rustix = { version = "1", features = ["event", "fs", "net", "process"] }
 nkeys.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -31,6 +32,7 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 orbit-http = { path = "../http" }
 # Portable: Linux Incus containers and macOS VMPal clones relay model requests through it.
 orbit-ai-forwarder = { path = "../ai-forwarder" }
+orbit-proxy = { path = "../proxy" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json"] }
 tokio = { workspace = true, features = ["io-util", "sync", "net", "signal", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
@@ -52,10 +54,8 @@ orbit-host = { path = "../host" }
 orbit-http1-server = { path = "../http1-server" }
 orbit-incus = { path = "../incus" }
 orbit-power = { path = "../power" }
-orbit-proxy = { path = "../proxy" }
 hmac.workspace = true
 tokio = { workspace = true, features = ["process", "fs"] }
-rustix = { version = "1", features = ["event", "fs", "net", "process"] }
 # The broker handoff's archive encryption (ChaCha20-Poly1305); the same ring rustls uses.
 ring = "0.17"
 regex.workspace = true

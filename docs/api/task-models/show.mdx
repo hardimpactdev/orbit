@@ -24,7 +24,7 @@ For example, this Hub sets the implementer's effort to `high` and leaves the rev
 
 ## Behavior
 
-- **Response** A successful request returns `200 OK` with both roles under `data`. Each role's `source` is `hub` for a stored selection or `default` for the built-in selection. Project and task views label both as `default`.
+- **Response** A successful request returns `200 OK` with both roles under `data`. Each role's `source` is `hub` for a stored selection or `default` for the built-in selection. Use this response to distinguish the two when [`project:show`](/api/project/show) reports `default` for a role under `task_models`.
 - **Precedence** For each turn, the Gateway takes the first selection set for the role, starting with the task override ([`task:model-set`](/api/task/model-set)), followed by the Project default ([`task_models`](/api/project/update#task-models-setting)), the Hub default ([`task-models:update`](/api/task-models/update)), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
 - **Access** Requires [WireGuard peer identity and Gateway access](/api/overview#authentication) with the `tasks` extension enabled.
 - **MCP** Available on [`POST /mcp`](/api/mcp/tools) as `task-models-show`.

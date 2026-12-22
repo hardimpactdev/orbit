@@ -732,6 +732,51 @@ async fn requested_start() -> i64 {
     id
 }
 
+#[laravel::test(app = app)]
+async fn task_family_quota_retry_keeps_the_waiting_allowlist_across_promotion(_app: Application) {
+    use crate::lifecycle::{Start, start};
+    use orbit_extension::INSTANCE_TASK_CAPACITY_REACHED;
+
+    let id = task("todo", NAME).await;
+    let fake = fake("awake").await;
+    *fake.clone_refusal.lock().unwrap() = Some(Refusal::conflict(
+        INSTANCE_TASK_CAPACITY_REACHED,
+        "No free slots.",
+    ));
+    wake_tests::catalog("pin").await;
+    crate::roles::set_project(
+        1,
+        &json!({"implementer":{"provider_instance_id":"codex","model":"astra"}}),
+    )
+    .await
+    .unwrap();
+    let models = ["gpt-6.3-astra", "claude-opus-5-5"];
+    let quota = || Start::parse(br#"{"max_requests":12}"#).unwrap();
+    let fixed = Start::parse(json!({"allowed_models":models}).to_string().as_bytes()).unwrap();
+    for (request, limit) in [(fixed, None), (quota(), Some(12))] {
+        start(fake.host(), id, request).await.unwrap();
+        let op = fake.operation_inputs().last().unwrap().0;
+        let done = fake.settle(op).await.unwrap();
+        assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
+        let binding = tasks_store::task_instance(id).await.unwrap().unwrap();
+        assert_eq!(binding.instance_id, None);
+        assert_eq!(
+            binding.waiting.unwrap().code,
+            INSTANCE_TASK_CAPACITY_REACHED
+        );
+        let policy: Value = serde_json::from_str(&binding.start_policy.unwrap()).unwrap();
+        assert_eq!(policy["allowed_models"], json!(models));
+        assert_eq!(policy["max_requests"], json!(limit));
+    }
+
+    wake_tests::catalog("clear").await;
+    let denied = start(fake.host(), id, quota()).await.unwrap_err();
+    assert_eq!(denied.code, "validation_failed");
+    assert!(denied.message.contains("gpt-6.10-astra"));
+    assert_eq!(fake.clone_calls(), 2);
+    assert!(fake.targets.lock().unwrap().is_empty());
+}
+
 /// Resumes the task's requested start, whose copy core holds until `gate` is notified and then refuses with a `503`
 /// that would schedule an automatic retry, and returns once the attempt is mid-clone.
 async fn attempt_mid_clone(

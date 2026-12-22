@@ -36,11 +36,6 @@ Implementers include `check_results` as a list of objects with `command` and
 what they verified. `candidate_commit` is the full commit SHA; leave it out
 to use the checkout's `HEAD`.
 
-If the Project has a `task_check`, run targeted checks for your changes and
-deliverables. Do not run the full `task_check` yourself. Report your local
-checks in `check_results`. Orbit shows them as `reported_checks` and records
-its own authoritative handoff result separately in `checks`.
-
 Reviewers use `orbit_review_read` with `view` set to `files` or `diff` for
 each available scope (`task`, `round` and `repair`). Use `view` set to `file`
 with a repository-relative `path` to read a committed file. Pass each
@@ -61,8 +56,7 @@ Reviewers have no shell, write or delegation access.
 - `blocked`: you could not verify the commit because this task instance lacks a
   capability or environment the verification needs, for example the Gateway API,
   a Swamp `proof-verify` run, macOS or another runtime, or network or GitHub
-  access. Do not approve a commit you could not verify, and do not request
-  changes for something the implementer cannot fix in the code. Include
+  access. Include
   `capability` (a short name such as `gateway_api`, `swamp_proof_verify`,
   `macos_runtime`, or `network_access`), `reason` (why the commit could not be
   verified), and `required_evidence` (a nonempty list of the checks or evidence

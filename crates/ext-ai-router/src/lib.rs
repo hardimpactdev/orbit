@@ -14,8 +14,10 @@ mod quota;
 mod runtime;
 mod snapshot;
 mod task_guard;
-pub use catalog::resolve_model_family;
+pub use catalog::{resolve_model_family, task_model_family};
 pub use credentials::InstanceCredentials;
+#[cfg(feature = "test-fixtures")]
+pub use snapshot::SnapshotFixture;
 pub use task_guard::TaskPolicy;
 
 use futures::future::BoxFuture;

@@ -71,6 +71,8 @@ pub struct Deps {
     pub text_generators: Option<Arc<crate::text_generation::TextGenerators>>,
     /// Bumped when a provider's `ServerProvider` entry changes (`provider::ProviderStatus`).
     pub provider_status: provider::ProviderStatus,
+    pub model_manifest: conn_provider::LiveManifest,
+    pub catalog_writer: Arc<std::sync::Mutex<()>>,
     /// MCP OAuth for outside agents and peer links (`crate::oauth`).
     pub oauth: Option<Arc<crate::oauth::McpOAuth>>,
     /// Links to other environments through Orbit (`crate::peers`), for `/mcp`.

@@ -7,7 +7,6 @@ sequenceDiagram
   %% not built yet: reading GitHub when `tasks.pr_merge` or `tasks.dependency_merge` ends and at Gateway start, and matching a merged pull request by the task's branch when no publication was recorded; built: the merged webhook ends the task whoever merged it and whatever its merged head, with or without Factory (`crates/ext-tasks/src/merged.rs`), Gateway start ends every open task whose merge is already recorded, and the reconciliation tick every ten minutes finds a merge into the default branch whose webhook never arrived
   %% internal: one level-triggered reconciliation of each pull request (`crates/ext-tasks/src/pulls/reactive.rs`) reads GitHub's live pull request and acts on what it shows now; every signed delivery and the task's own publication only start it early, and the tasks extension's scheduled tick runs it every ten minutes for every open task publication and, with `auto_merge` on, every open pull request of the Project, so a dropped webhook or a mergeability GitHub computed later is found without a timer; a tick still running makes the next skip, and a failed GitHub read skips that pull request until the next tick
   %% internal: `task_pull_state` keeps, per pull request and always for one head, the first red check (`failed_sha`, `failed_check`, its check run and workflow run IDs) and GitHub's last dequeue (`dequeued_sha`, `dequeued_reason`, `dequeued_group_sha`); a new head clears both; a merged pull request drops its row, while one closed unmerged keeps it, and a `pull_request` `reopened` ends a dequeue's hold, as does Orbit queuing the pull request again, which starts a new queue cycle; a red check a delivery names is recorded once the live read confirms its commit is the head, and a later failure never replaces the first one recorded; the first red check is audit evidence for `task:insights` and never holds admission by itself
-  %% not built yet: the pushed commit becomes the publication's commit as soon as `tasks.publish` succeeds, and `tasks.pr_ready` waits for GitHub's pull request head to show it before it refuses `tasks.pull_request_head_mismatch`; today the publication is recorded only after all three steps succeed (`crates/ext-tasks/src/publish.rs:158`), so a round whose push landed but whose `tasks.pr_ready` read an older head keeps the earlier commit as the record and flags `publish_failed`
   autonumber
   %% lane I icon=server pill=instance tone=amber
   %% lane G icon=gateway pill=reacts tone=blue
@@ -20,10 +19,10 @@ sequenceDiagram
   I-->>G: Approved review receipt<br/>last open subtask · checked commit
   G->>D: Mark waiting_for_review<br/>approved commit
   %%> What it does:
-  %%> - the reviewer approved the checked commit and no subtask is left in `todo`; the task Instance and its agents stay
+  %%> - the independent reviewer approved the checked commit and no subtask is left in `todo`. Initial publication, fixups and conflict repairs use their own review receipt. Publication does not wait for hosted CI or for holds on the previous head to clear
   G->>GH: Push the approved commit<br/>tasks.sync · tasks.publish
   %%> What it does:
-  %%> - holds the task lock across three internal Operations, ten minutes each at most: `tasks.sync` exports the commit from the Instance, `tasks.publish` pushes it to the task's branch through the Gateway's GitHub App, and `tasks.pr_ready` opens the pull request, or updates the open one, and marks it ready for review with the reviewer's title and body
+  %%> - holds the task lock across three internal Operations, ten minutes each at most: `tasks.sync` exports the commit from the Instance, `tasks.publish` pushes it to the task's branch through the Gateway's GitHub App, and `tasks.pr_ready` opens a ready pull request or updates the title and body of the open one. An existing draft stays a draft
   %%> - the task container holds no GitHub credential: the Gateway pushes, never the agents
   alt push fails
     GH--xG: Export or push refused
@@ -32,41 +31,43 @@ sequenceDiagram
     %%> - the task stays `waiting_for_review` with its approved commit; `task:start` on the task retries the publication (see `task/start`)
     %%> - `task:show` shows the flag with the step and GitHub's answer, for example "tasks.publish failed: GitHub refused the push. Use task:start to retry."; it offers `start` and `cancel`, and `complete` only once the pull request has merged (see `task/complete`, which today still offers `complete` before the merge)
   else pushed
-    %% not built yet: the record of the pushed commit before `tasks.pr_ready`, and the wait for GitHub's head below
-    G->>D: Record the pushed commit<br/>publication commit · before the pull request step
-    %%> What it does:
-    %%> - from here the approved commit is the task's published commit, also when the pull request step fails: the record never stays on an earlier head that the branch no longer has
-    %%> - a first publication records the commit before it has a pull request number; the number follows below
-    G->>GH: Open or update the ready pull request<br/>tasks.pr_ready
+    G->>GH: Open or update the pull request<br/>tasks.pr_ready
     %%> Checks:
-    %%> - GitHub can show a pull request's previous head for a short time after a push: `tasks.pr_ready` reads the pull request again until its head is the pushed commit, for 30 seconds at most, before it refuses `tasks.pull_request_head_mismatch`
+    %%> - GitHub can briefly return the previous head after a push. If the head still differs after three more reads, the step refuses with `tasks.pull_request_head_mismatch`
+    %%> - a revision updates only the recorded open pull request. A closed or replaced pull request fails with `tasks.pull_request_not_open`
     alt pull request step fails
       GH--xG: Pull request refused<br/>or head never showed the pushed commit
-      G->>D: Flag needs_attention<br/>publish_failed · pushed commit kept
+      G->>D: Flag needs_attention<br/>publish_failed · approval kept
       %%> What it does:
-      %%> - the flag's message names what GitHub showed, for example "Pushed f105c3cf, but the pull request still points to 9e42d829. Use task:start to retry."; `task:start` then runs only the pull request step, since the branch already has the commit (see `task/start`)
-      %%> - a merge of the pull request meanwhile still ends the task (below): the merge, not the flag, decides
-    else pull request ready
+      %%> - the publication record changes only when all three steps succeed. A failed step keeps the approval for a publication retry
+      %%> - a merge of the pull request meanwhile still ends the task (below)
+    else pull request open
       GH-->>G: Pull request<br/>number · url · head commit
       G->>D: Record the publication<br/>pull_request · published_at · attention cleared
       %%> What it does:
       %%> - a new commit on the same pull request keeps the time it was first published; `task:show` shows `pull_request`
       %%> Actions observation:
-      %%> - after this record commits, for automatic scheduling and `task:complete` alike, Tasks hints the repository GitHub reported and the published head to Actions observation, which reads that head's jobs now; a rolled-back publication hints nothing, and the hint never delays, fails or retries the publication (see `ci/actions-observe`)
+      %%> - after this record commits, Tasks hints the repository GitHub reported and the published head to Actions observation, which reads that head's jobs now; a rolled-back publication hints nothing, and the hint never delays, fails or retries the publication (see `ci/actions-observe`)
       opt Project has auto_merge on
-        G->>GH: Queue or squash-merge the approved head<br/>tasks.pr_merge · tasks.dependency_merge
+        G->>GH: Check the live pull request and CI<br/>automatic or manual admission · including dependencies
         %%> Checks:
-        %%> - Tasks admits only pull requests the Orbit GitHub App opened (`tasks.pr_merge.outside_author`) on the task's branch (`tasks.pr_merge.outside_task`), open and ready (`tasks.pr_merge.not_ready`), whose head has an approved review receipt (`tasks.pr_merge.review_required`) and green CI (`tasks.pr_merge.ci_not_green`); a pending fixup round blocks it
+        %%> - Tasks admits only pull requests the Orbit GitHub App opened (`tasks.pr_merge.outside_author`) on the task's branch (`tasks.pr_merge.outside_task`), open and ready (`tasks.pr_merge.not_ready`), whose exact head has an approved receipt from the task reviewer as the latest review (`tasks.pr_merge.review_required`) and green CI (`tasks.pr_merge.ci_not_green`). Pending feedback or a repair blocks admission. A new head needs its own review, hold and CI checks
         %%> - a red check on the head keeps it out only while live CI is red: a rerun that turns its checks green admits the same head without a fixup round; a head GitHub evicted from the merge queue for `CI_FAILURE` or `CI_TIMEOUT` stays out until a new commit (`tasks.pr_merge.failed_check`), and a `MANUAL` dequeue keeps that head out until a new commit (`tasks.pr_merge.manually_dequeued`); a merge group GitHub destroyed with reason `dequeued` before the pull request's own `dequeued` event arrives keeps the head out (`tasks.pr_merge.dequeue_pending`) until that event names the reason, which then decides alone
-        %%> - green CI: every check run completed as `success`, `neutral` or `skipped`, every commit status `success`, at least one `success`; a run named `Required checks` counts only from GitHub Actions (App 15368)
+        %%> - every check run must finish with `success`, `neutral` or `skipped`, every commit status must succeed and at least one result must be `success`. On `hardimpactdev/orbit` and wherever a run or status reports `Required checks`, GitHub Actions (App 15368) must complete that run with `success` on this head. Neither a commit status nor another job can supply that result
         %%> - a task of a dependency group waits for the earlier pull requests of its group (`tasks.pr_merge.dependency_waiting`)
         %%> - without a queue, the base must be the Project's default branch (`tasks.pr_merge.outside_task`) and GitHub must report `mergeable: true`. While it reports `null`, automatic admission starts no Operation and records nothing. The next event or tick checks again
-        %%> What it does:
-        %%> - `tasks.pr_merge` or `tasks.dependency_merge` succeeds when GitHub queues the pull request or merges it directly. The merged webhook or reconciliation tick completes the task
-        %%> - if the base branch has a queue, Tasks sends the reviewed head as `expectedHeadOid` and leaves an already queued pull request alone
-        %%> - only if the base has no queue, Tasks requests one squash merge with the reviewed head as `sha`, without updating the branch. GitHub applies branch protection and supplies the default squash title and body
-        %%> - a 409 means the head changed. The next read checks the new head. A 409, server error or network failure records no refusal and leaves no hold
-        %%> - for any other 4xx, Tasks records `tasks.pr_merge.direct_merge_refused` once as `last_admission_refusal` on `task:show`. Until a new head or a reopened pull request clears the hold, automatic admission starts no Operation and manual attempts make no merge call
+        alt draft, missing approval, CI still pending or red, hold or incomplete evidence
+          G->>G: Leave the pull request alone<br/>check again on fresh evidence
+        else approved and green
+          G->>GH: Queue or squash-merge the approved head<br/>tasks.pr_merge · tasks.dependency_merge
+          %%> What it does:
+          %%> - `tasks.pr_merge` or `tasks.dependency_merge` succeeds when GitHub queues the pull request or merges it directly. The merged webhook or reconciliation tick completes the task
+          %%> - a queue read with a changed head, missing fields or errors stops admission. A queue error never triggers a squash merge
+          %%> - if the base branch has a queue, Tasks sends the reviewed head as `expectedHeadOid` and leaves an already queued pull request alone
+          %%> - only if the base has no queue, Tasks requests one squash merge with the reviewed head as `sha`, without updating the branch. GitHub applies branch protection and supplies the default squash title and body
+          %%> - a 409 means the head changed. The next read checks the new head. A 409, server error or network failure records no refusal and leaves no hold
+          %%> - for any other 4xx, Tasks records `tasks.pr_merge.direct_merge_refused` once as `last_admission_refusal` on `task:show`. Until a new head or a reopened pull request clears the hold, automatic admission starts no Operation and manual attempts make no merge call
+        end
       end
     end
   end
@@ -120,7 +121,7 @@ sequenceDiagram
       alt fewer than three red CI rounds on the task
         G->>D: Append a fixup subtask<br/>Fix red CI · failing checks · log tails · head commit
         %%> What it does:
-        %%> - the brief lists every failing check with its details page and the redacted end of the logs of at most three failing GitHub Actions jobs, read with an `actions: read` token; a log GitHub does not give is noted and never stops the round
+        %%> - the Gateway lists failing checks with their details pages and includes bounded, redacted log tails for up to three failing GitHub Actions jobs. A shared repair gets the failing job's log tail on the base commit. An unavailable log never stops the round
       else three red CI rounds already ran
         G->>D: Flag needs_attention<br/>check_failed · Instance kept
         %%> What it does:
@@ -151,7 +152,7 @@ sequenceDiagram
         %%> - the round's approval of the new commit becomes the task's approved commit as the review ends; the push, `tasks.pr_ready` and the merge queue use that commit, never the head the round started from, also after a `changes_requested` inside the round
         G->>GH: Push the new commit to the same pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready
         %%> What it does:
-        %%> - the same three steps as the first publication above: the pushed commit is recorded before `tasks.pr_ready`, so a failed pull request step leaves the record on the new commit and flags `publish_failed`, and auto-merge never sees the earlier head as the reviewed one
+        %%> - publication follows the same three steps as above and leaves an existing draft alone. Admission checks the new head’s receipt, holds and CI
         G->>D: Mark waiting_for_review<br/>publication updated · fixup subtask completed
         G->>I: Park the task Instance again<br/>when only waiting · see task/park-and-wake
       end

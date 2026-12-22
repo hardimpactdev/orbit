@@ -14,8 +14,9 @@ use orbit_gateway_core::operations;
 use orbit_proto::action;
 use orbit_proto::macos_signing::Sha256Hex;
 use orbit_proto::polar_release::{
-    APPROVED_REPOSITORY, DeliveryStatus, POLAR_CI_ARTIFACT_CAPABILITY, POLAR_HOST, PolarOrder,
-    PolarReceipt, error_code,
+    APPROVED_REPOSITORY, ApprovedPolarApp, DeliveryStatus, OPERATOR_REPOSITORY,
+    POLAR_CI_ARTIFACT_CAPABILITY, POLAR_HOST, POLAR_MULTI_APP_CAPABILITY, PolarOrder, PolarReceipt,
+    error_code,
 };
 use orbit_proto::state::KnownRoles;
 use serde_json::{Value, json};
@@ -129,6 +130,8 @@ fn inspection_for(commits: &[&str], candidate: VerifiedCiSigningInput) -> Box<Si
         remote_control: ProductDiscovery::None,
         commander_ios: ProductDiscovery::Candidate(candidate),
         annotator: ProductDiscovery::None,
+        operator: ProductDiscovery::None,
+        operator_ios: ProductDiscovery::None,
     })
 }
 
@@ -212,6 +215,7 @@ async fn setup_nick(
 
 fn ok_prepare_receipt(order: &PolarOrder, build: &str) -> Value {
     serde_json::to_value(PolarReceipt::Prepared {
+        app: order.app(),
         release_id: order.release_id().into(),
         source_commit: order.source_commit().into(),
         marketing_version: "0.1.0".into(),
@@ -229,6 +233,7 @@ fn ok_deliver_receipt(order: &PolarOrder, build: &str, status: DeliveryStatus) -
         DeliveryStatus::SkippedEqual => None,
     };
     serde_json::to_value(PolarReceipt::Delivered {
+        app: order.app(),
         release_id: order.release_id().into(),
         source_commit: order.source_commit().into(),
         marketing_version: "0.1.0".into(),
@@ -408,7 +413,12 @@ async fn controls_block_disabled_automation_and_outdated_nick_agent(app: Applica
     .await
     .expect("reconcile");
     assert_eq!(out, PolarReconcileOutcome::Idle);
-    assert!(open_polar_operation().await.expect("open").is_none());
+    assert!(
+        open_polar_operation(ApprovedPolarApp::Commander)
+            .await
+            .expect("open")
+            .is_none()
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -694,6 +704,7 @@ async fn restart_recovery_reuses_prepared_step_and_uncertain_replay_keeps_stable
 
     // Pre-seed durable `prepared` step as if Gateway restarted after prepare succeeded.
     let prepared = PreparedStepRecord {
+        app: input.app,
         release_id: input.release_id.clone(),
         source_commit: input.source_commit.clone(),
         marketing_version: "0.1.0".into(),
@@ -716,6 +727,7 @@ async fn restart_recovery_reuses_prepared_step_and_uncertain_replay_keeps_stable
     // crash/restart after nick finished `deliver-0` before the Gateway persisted its receipt.
     let stable_order_id = format!("{}.macos.polar-release.deliver-0", op.id);
     let dummy_deliver = PolarOrder::Deliver {
+        app: input.app,
         release_id: input.release_id.clone(),
         source_commit: input.source_commit.clone(),
         ci_run_id: input.ci_run_id,
@@ -908,6 +920,7 @@ async fn uncertain_timeout_replays_exact_same_stable_order_id_without_advancing_
     .expect("record");
 
     let prepared = PreparedStepRecord {
+        app: input.app,
         release_id: input.release_id.clone(),
         source_commit: input.source_commit.clone(),
         marketing_version: "0.1.0".into(),
@@ -990,6 +1003,7 @@ async fn malformed_receipt_with_app_launched_true_fails_permanently(app: Applica
         match &order {
             PolarOrder::Prepare { .. } => Ok(ok_prepare_receipt(&order, "151")),
             PolarOrder::Deliver { .. } => Ok(serde_json::to_value(PolarReceipt::Delivered {
+                app: order.app(),
                 release_id: order.release_id().into(),
                 source_commit: order.source_commit().into(),
                 marketing_version: "0.1.0".into(),
@@ -1386,6 +1400,7 @@ async fn agent_interrupted_deliver_recovers_via_worker_ledger_and_refuses_ambigu
         .await
         .expect("record");
         let prepared = PreparedStepRecord {
+            app: input.app,
             release_id: input.release_id.clone(),
             source_commit: input.source_commit.clone(),
             marketing_version: "0.1.0".into(),
@@ -1638,7 +1653,10 @@ async fn burst_debounce_coalesces_commits_caps_max_wait_and_skips_15m_cooldown_o
         PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(6 * 60))
     );
     assert!(
-        open_polar_operation().await.expect("open").is_none(),
+        open_polar_operation(ApprovedPolarApp::Commander)
+            .await
+            .expect("open")
+            .is_none(),
         "no Polar build may start during burst debounce"
     );
 
@@ -1748,7 +1766,12 @@ async fn post_delivery_15m_cooldown_defers_and_delivers_latest_commit_after_expi
         out3,
         PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(15 * 60))
     );
-    assert!(open_polar_operation().await.expect("open").is_none());
+    assert!(
+        open_polar_operation(ApprovedPolarApp::Commander)
+            .await
+            .expect("open")
+            .is_none()
+    );
 
     // t = 15m: Cooldown expires -> admits ONLY latest green commit C3 immediately!
     let out_admit = reconcile_with_options(
@@ -2840,4 +2863,637 @@ async fn artifact_download_integrity_and_bad_outer_zip_fail_closed_while_unavail
         assert_eq!(agent.wire_orders().len(), 2);
         assert_eq!(agent.stored_object_count(), 0);
     }
+}
+
+fn make_inner_operator_ios_zip() -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default();
+    writer
+        .start_file("Operator.app/Info.plist", opts)
+        .expect("start outer plist");
+    writer.write_all(b"<plist/>").expect("write outer plist");
+    writer
+        .start_file(
+            "Operator.app/PlugIns/OperatorKeyboard.appex/Info.plist",
+            opts,
+        )
+        .expect("start keyboard plist");
+    writer.write_all(b"<plist/>").expect("write keyboard plist");
+    writer
+        .start_file(
+            "Operator.app/PlugIns/OperatorRecording.appex/Info.plist",
+            opts,
+        )
+        .expect("start recording plist");
+    writer
+        .write_all(b"<plist/>")
+        .expect("write recording plist");
+    writer
+        .finish()
+        .expect("finish inner operator zip")
+        .into_inner()
+}
+
+fn make_outer_operator_ios_zip(
+    inner_name: &str,
+    inner_bytes: &[u8],
+    sidecar_override: Option<(&str, String)>,
+) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_644);
+    writer.start_file(inner_name, opts).expect("start inner");
+    writer.write_all(inner_bytes).expect("write inner");
+    let (sidecar_name, sidecar_body) = match sidecar_override {
+        Some((name, body)) => (name.to_owned(), body),
+        None => {
+            let digest = sha256_of(inner_bytes);
+            (
+                format!("{inner_name}.sha256"),
+                format!("{}  {inner_name}\n", digest.as_str()),
+            )
+        }
+    };
+    writer
+        .start_file(&sidecar_name, opts)
+        .expect("start sidecar");
+    writer
+        .write_all(sidecar_body.as_bytes())
+        .expect("write sidecar");
+    writer
+        .finish()
+        .expect("finish outer operator zip")
+        .into_inner()
+}
+
+fn default_outer_operator_ios_zip() -> Vec<u8> {
+    make_outer_operator_ios_zip(
+        "operator-0.1.0-ios-arm64-unsigned.zip",
+        &make_inner_operator_ios_zip(),
+        None,
+    )
+}
+
+fn verified_operator_candidate(
+    commit: &str,
+    run_id: u64,
+    run_attempt: u32,
+) -> VerifiedCiSigningInput {
+    let outer = default_outer_operator_ios_zip();
+    let now = Utc::now();
+    VerifiedCiSigningInput {
+        product: SigningProduct::OperatorIos,
+        repository: OPERATOR_REPOSITORY.into(),
+        repository_id: 99,
+        source_commit: commit.into(),
+        workflow_path: SIGNING_WORKFLOW_PATH.into(),
+        run_id: run_id as i64,
+        run_number: (run_id / 10) as i64,
+        run_attempt,
+        producer_job_id: 3001,
+        producer_job_name: "Apple signing inputs / Build Operator iOS unsigned (ios-arm64)".into(),
+        attest_job_id: 3002,
+        attest_job_name: "Apple signing inputs / Attest Operator iOS unsigned provenance".into(),
+        verify_job_id: 3003,
+        verify_job_name: "Apple signing inputs / Verify Operator iOS unsigned provenance".into(),
+        checks_verdict_job_id: 4001,
+        required_checks_job_id: 4002,
+        artifact_id: 6000 + run_id as i64,
+        artifact_name: format!("apple-signing-verified-operator-ios-arm64-{run_id}-{run_attempt}"),
+        artifact_size_bytes: outer.len() as u64,
+        artifact_digest_sha256: sha256_of(&outer),
+        artifact_created_at: now - TimeDelta::seconds(30),
+        artifact_updated_at: now - TimeDelta::seconds(29),
+    }
+}
+
+fn operator_inspection_for(
+    commits: &[&str],
+    candidate: VerifiedCiSigningInput,
+) -> Box<SigningInspection> {
+    Box::new(SigningInspection {
+        branch_head: commits[0].into(),
+        main_commits: commits.iter().map(|s| (*s).to_owned()).collect(),
+        agent_station: ProductDiscovery::None,
+        darwin_technician: ProductDiscovery::None,
+        commander: ProductDiscovery::None,
+        orbit_app: ProductDiscovery::None,
+        remote_control: ProductDiscovery::None,
+        commander_ios: ProductDiscovery::None,
+        annotator: ProductDiscovery::None,
+        operator: ProductDiscovery::None,
+        operator_ios: ProductDiscovery::Candidate(candidate),
+    })
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn operator_ios_prepare_and_deliver_verifies_two_entry_outer_zip_and_rejects_bad_sidecar(
+    app: Application,
+) {
+    record_serving().await;
+    change(Change::Enable).await.expect("enable");
+
+    let inner_zip = make_inner_operator_ios_zip();
+    let expected_inner_sha = sha256_of(&inner_zip);
+    let outer_zip =
+        make_outer_operator_ios_zip("operator-0.1.0-ios-arm64-unsigned.zip", &inner_zip, None);
+
+    // 1. Happy path: exact 2-entry outer ZIP (.zip + .sha256) prepares, stages, delivers, and cleans up.
+    {
+        let raw_params_seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let raw_params_cb = Arc::clone(&raw_params_seen);
+        let agent = Agent::new(move |kind, params| {
+            assert_eq!(kind, action::MACOS_POLAR_RELEASE);
+            raw_params_cb.lock().expect("lock").push(params.clone());
+            let order: PolarOrder =
+                serde_json::from_value(params.clone()).expect("valid PolarOrder");
+            order.validate().expect("order invariants");
+            assert_eq!(order.app(), ApprovedPolarApp::Operator);
+            match &order {
+                PolarOrder::Prepare {
+                    release_id, input, ..
+                } => {
+                    assert_eq!(release_id, &format!("polar-operator-{COMMIT_NEW}"));
+                    assert_eq!(input.sha256, expected_inner_sha);
+                    Ok(ok_prepare_receipt(&order, "46"))
+                }
+                PolarOrder::Deliver { build_number, .. } => {
+                    assert_eq!(build_number, "46");
+                    Ok(ok_deliver_receipt(&order, "46", DeliveryStatus::Installed))
+                }
+            }
+        });
+        let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+        setup_nick(
+            &gateway,
+            &agent,
+            true,
+            Some(AGENT_FRESH),
+            Some(AGENT_FRESH),
+            Some(AGENT_FRESH),
+        )
+        .await;
+        set_nick_capabilities(
+            &gateway,
+            vec![
+                POLAR_CI_ARTIFACT_CAPABILITY.into(),
+                POLAR_MULTI_APP_CAPABILITY.into(),
+            ],
+        );
+
+        let candidate = verified_operator_candidate(COMMIT_NEW, 970, 1);
+        let inspection = operator_inspection_for(&[COMMIT_NEW, COMMIT_OLD], candidate.clone());
+        let input = PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into()))
+            .expect("operator input");
+        assert_eq!(input.app, ApprovedPolarApp::Operator);
+        assert_eq!(input.release_id, format!("polar-operator-{COMMIT_NEW}"));
+
+        let op = operations::record(
+            POLAR_HOST,
+            kinds::MACOS_POLAR_RELEASE,
+            serde_json::to_value(&input).expect("json"),
+        )
+        .await
+        .expect("record op");
+        let hub = hub_caller(&gateway).await.expect("hub");
+        idb::store(
+            &NewRecord {
+                caller: &hub.idempotency_scope,
+                scope: action::MACOS_POLAR_RELEASE,
+                key: &idempotency_key_for(ApprovedPolarApp::Operator, COMMIT_NEW),
+                fingerprint: &format!("polar:operator:{COMMIT_NEW}"),
+                secret_verifier: None,
+                operation_id: op.id,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("store key");
+
+        let insp = inspection.clone();
+        let cand = candidate.clone();
+        let outer = outer_zip.clone();
+        let finished = operations::run_and_wait(&gateway, op.clone(), move |state| {
+            run_polar_operation(
+                state,
+                op.id,
+                input,
+                fast_backoff(),
+                || async { Ok(true) },
+                move |_, _, _, _| {
+                    let insp = insp.clone();
+                    let cand = cand.clone();
+                    async move { Ok(eligible_revalidation(&insp, &cand)) }
+                },
+                move |_| {
+                    let outer = outer.clone();
+                    async move { Ok(write_downloaded_outer_zip(&outer)) }
+                },
+            )
+        })
+        .await
+        .expect("join");
+
+        assert_eq!(finished.status, Status::Succeeded, "{finished:?}");
+        let delivered: DeliveredStepRecord =
+            serde_json::from_value(finished.result.expect("result")).expect("delivered record");
+        assert_eq!(delivered.app, ApprovedPolarApp::Operator);
+        assert_eq!(delivered.build_number, "46");
+        assert_eq!(delivered.status, DeliveryStatus::Installed);
+        assert!(!delivered.app_launched);
+        assert_eq!(agent.stored_object_count(), 0);
+        assert!(!gateway.locks.held(&polar_lock_key()));
+
+        {
+            let seen = raw_params_seen.lock().expect("lock");
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0]["app"], "operator");
+            assert_eq!(seen[1]["app"], "operator");
+        }
+
+        // Reconciling the same or older Operator commit returns Idle.
+        let again = reconcile_app(
+            &gateway,
+            ApprovedPolarApp::Operator,
+            Some(AGENT_FRESH),
+            &inspection,
+            false,
+            || async { Ok(true) },
+        )
+        .await
+        .expect("reconcile same");
+        assert_eq!(again, PolarReconcileOutcome::Idle);
+    }
+
+    // 2. Negative path: mismatched `.sha256` sidecar digest fails closed with zero orders dispatched.
+    {
+        let agent = Agent::new(|_, _| panic!("must not dispatch on bad operator sidecar"));
+        let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+        rebind_nick_agent(&gateway, &agent, Some(AGENT_FRESH)).await;
+        set_nick_capabilities(
+            &gateway,
+            vec![
+                POLAR_CI_ARTIFACT_CAPABILITY.into(),
+                POLAR_MULTI_APP_CAPABILITY.into(),
+            ],
+        );
+
+        let bad_outer = make_outer_operator_ios_zip(
+            "operator-0.1.0-ios-arm64-unsigned.zip",
+            &inner_zip,
+            Some((
+                "operator-0.1.0-ios-arm64-unsigned.zip.sha256",
+                format!(
+                    "{}  operator-0.1.0-ios-arm64-unsigned.zip\n",
+                    "0".repeat(64)
+                ),
+            )),
+        );
+        let candidate = verified_operator_candidate(COMMIT_OLD, 971, 1);
+        let inspection = operator_inspection_for(&[COMMIT_OLD], candidate.clone());
+        let input = PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into()))
+            .expect("input");
+        let op = operations::record(
+            POLAR_HOST,
+            kinds::MACOS_POLAR_RELEASE,
+            serde_json::to_value(&input).expect("json"),
+        )
+        .await
+        .expect("record");
+
+        let op_id = op.id;
+        let finished = operations::run_and_wait(&gateway, op, move |state| {
+            run_polar_operation(
+                state,
+                op_id,
+                input,
+                fast_backoff(),
+                || async { Ok(true) },
+                move |_, _, _, _| {
+                    let insp = inspection.clone();
+                    let cand = candidate.clone();
+                    async move { Ok(eligible_revalidation(&insp, &cand)) }
+                },
+                move |_| {
+                    let bad_outer = bad_outer.clone();
+                    async move { Ok(write_downloaded_outer_zip(&bad_outer)) }
+                },
+            )
+        })
+        .await
+        .expect("join");
+
+        assert_eq!(finished.status, Status::Failed);
+        assert_eq!(
+            finished.error_code.as_deref(),
+            Some(error_code::EVIDENCE_INVALID)
+        );
+        assert!(agent.wire_orders().is_empty());
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn operator_and_commander_have_independent_cooldown_debounce_watermarks_and_legacy_rows(
+    app: Application,
+) {
+    record_serving().await;
+    let agent = Agent::new(|_, _| panic!("admission test must not dispatch to agent"));
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+    setup_nick(
+        &gateway,
+        &agent,
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+    )
+    .await;
+    set_nick_capabilities(
+        &gateway,
+        vec![
+            POLAR_CI_ARTIFACT_CAPABILITY.into(),
+            POLAR_MULTI_APP_CAPABILITY.into(),
+        ],
+    );
+
+    let t0_utc = Utc::now();
+    let t0 = tokio::time::Instant::now();
+
+    // Seed a legacy Commander DB row whose `params` JSON has NO `app` key (pre-PR-2 schema).
+    let legacy_params = json!({
+        "release_id": format!("polar-{COMMIT_OLD}"),
+        "source_commit": COMMIT_OLD,
+        "ci_run_id": 800,
+        "ci_run_attempt": 1,
+        "artifact_id": 4800,
+        "artifact_name": "apple-signing-verified-commander-ios-arm64-800-1",
+        "artifact_size_bytes": 1234,
+        "artifact_digest_sha256": UNSIGNED_SHA,
+        "target_agent_sha": AGENT_FRESH,
+    });
+    let mut legacy_op = operations::record(POLAR_HOST, kinds::MACOS_POLAR_RELEASE, legacy_params)
+        .await
+        .expect("record legacy op");
+    legacy_op.status = Status::Succeeded;
+    legacy_op.finished_at = Some(t0_utc);
+    db::finish_operation(&legacy_op)
+        .await
+        .expect("finish legacy op");
+
+    // Legacy row counts as Commander's watermark, NOT Operator's.
+    assert_eq!(
+        settled_watermark_for(ApprovedPolarApp::Commander)
+            .await
+            .expect("commander watermark")
+            .map(|w| w.source_commit),
+        Some(COMMIT_OLD.to_owned())
+    );
+    assert_eq!(
+        settled_watermark_for(ApprovedPolarApp::Operator)
+            .await
+            .expect("operator watermark"),
+        None
+    );
+
+    let debounce = Mutex::new(PolarDebounceState::default());
+    let opts_at = |elapsed_secs: u64| PolarReconcileOptions {
+        timing: PolarDeliveryTiming::default(), // 15m cooldown + 2m burst debounce
+        force: false,
+        now_utc: Some(t0_utc + TimeDelta::seconds(elapsed_secs as i64)),
+        now_instant: Some(t0 + Duration::from_secs(elapsed_secs)),
+        debounce_state: Some(&debounce),
+    };
+
+    // At t=0: Commander has a new commit -> blocked by its 15m post-delivery cooldown.
+    let cmd_insp = inspection_for(
+        &[COMMIT_NEW, COMMIT_OLD],
+        verified_candidate(COMMIT_NEW, 980, 1),
+    );
+    let cmd_out = reconcile_app_with_options(
+        &gateway,
+        ApprovedPolarApp::Commander,
+        Some(AGENT_FRESH),
+        &cmd_insp,
+        &opts_at(0),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("commander reconcile");
+    assert_eq!(
+        cmd_out,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(15 * 60)),
+        "Commander must respect its 15m post-delivery cooldown"
+    );
+
+    // At t=0: Operator has its first-ever commit -> NOT blocked by Commander's 15m cooldown,
+    // only waits its own 2m burst debounce!
+    let op_insp = operator_inspection_for(
+        &[COMMIT_NEW],
+        verified_operator_candidate(COMMIT_NEW, 981, 1),
+    );
+    let op_out_0 = reconcile_app_with_options(
+        &gateway,
+        ApprovedPolarApp::Operator,
+        Some(AGENT_FRESH),
+        &op_insp,
+        &opts_at(0),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("operator reconcile t=0");
+    assert_eq!(
+        op_out_0,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(2 * 60)),
+        "Operator first install must skip Commander's 15m cooldown and only wait 2m debounce"
+    );
+
+    // At t=120s: Operator admits while Commander is still deep inside its 15m cooldown.
+    let op_out_120 = reconcile_app_with_options(
+        &gateway,
+        ApprovedPolarApp::Operator,
+        Some(AGENT_FRESH),
+        &op_insp,
+        &opts_at(120),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("operator reconcile t=120");
+    let operator_op_id = match op_out_120 {
+        PolarReconcileOutcome::Started(id) => id,
+        other => panic!("expected Operator Started at t=120s, got {other:?}"),
+    };
+    assert!(
+        open_polar_operation(ApprovedPolarApp::Operator)
+            .await
+            .expect("open operator")
+            .is_some_and(|id| id == operator_op_id)
+    );
+    assert!(
+        open_polar_operation(ApprovedPolarApp::Commander)
+            .await
+            .expect("open commander")
+            .is_none(),
+        "open Operator operation must not mask Commander's per-app open-operation lookup"
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn operator_requires_multi_app_capability_while_commander_stays_compatible_with_ci_artifact_only(
+    app: Application,
+) {
+    record_serving().await;
+    let agent = Agent::new(|_, _| panic!("capability gate test must not dispatch"));
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+    setup_nick(
+        &gateway,
+        &agent,
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+    )
+    .await;
+
+    // Older nick agent advertising only `macos.polar_release.ci_artifact`:
+    set_nick_capabilities(&gateway, vec![POLAR_CI_ARTIFACT_CAPABILITY.into()]);
+    assert_eq!(
+        check_polar_host_ready_for(&gateway, ApprovedPolarApp::Commander, Some(AGENT_FRESH))
+            .await
+            .expect("commander readiness"),
+        PolarHostReadiness::Ready
+    );
+    match check_polar_host_ready_for(&gateway, ApprovedPolarApp::Operator, Some(AGENT_FRESH))
+        .await
+        .expect("operator readiness")
+    {
+        PolarHostReadiness::AgentOutdated(msg) => {
+            assert!(
+                msg.contains(POLAR_MULTI_APP_CAPABILITY),
+                "expected {POLAR_MULTI_APP_CAPABILITY} in message, got {msg:?}"
+            );
+        }
+        other => panic!("expected AgentOutdated for Operator, got {other:?}"),
+    }
+
+    // Reconcile for Operator returns Idle without recording an operation while nick lacks multi_app,
+    // whereas Commander admits cleanly with only `ci_artifact`.
+    let op_insp = operator_inspection_for(
+        &[COMMIT_NEW],
+        verified_operator_candidate(COMMIT_NEW, 985, 1),
+    );
+    let out = reconcile_app(
+        &gateway,
+        ApprovedPolarApp::Operator,
+        Some(AGENT_FRESH),
+        &op_insp,
+        true,
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile operator gated");
+    assert_eq!(out, PolarReconcileOutcome::Idle);
+    assert!(
+        open_polar_operation(ApprovedPolarApp::Operator)
+            .await
+            .expect("open")
+            .is_none()
+    );
+
+    let cmd_insp = inspection_for(&[COMMIT_NEW], verified_candidate(COMMIT_NEW, 984, 1));
+    let cmd_out = reconcile_app(
+        &gateway,
+        ApprovedPolarApp::Commander,
+        Some(AGENT_FRESH),
+        &cmd_insp,
+        true,
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile commander compatible");
+    assert!(
+        matches!(cmd_out, PolarReconcileOutcome::Started(_)),
+        "Commander must admit with ci_artifact capability only, got {cmd_out:?}"
+    );
+
+    // Upgraded nick agent advertising both capabilities becomes Ready and admits Operator.
+    set_nick_capabilities(
+        &gateway,
+        vec![
+            POLAR_CI_ARTIFACT_CAPABILITY.into(),
+            POLAR_MULTI_APP_CAPABILITY.into(),
+        ],
+    );
+    assert_eq!(
+        check_polar_host_ready_for(&gateway, ApprovedPolarApp::Operator, Some(AGENT_FRESH))
+            .await
+            .expect("operator readiness upgraded"),
+        PolarHostReadiness::Ready
+    );
+    let op_upgraded_out = reconcile_app(
+        &gateway,
+        ApprovedPolarApp::Operator,
+        Some(AGENT_FRESH),
+        &op_insp,
+        true,
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile operator upgraded");
+    assert!(
+        matches!(op_upgraded_out, PolarReconcileOutcome::Started(_)),
+        "Operator must admit once nick advertises multi_app capability, got {op_upgraded_out:?}"
+    );
+
+    // Commander wire order omits `app` for rolling-upgrade compatibility with older nick agents;
+    // Operator wire order always includes `"app": "operator"`.
+    let cmd_order = PolarOrder::Deliver {
+        app: ApprovedPolarApp::Commander,
+        release_id: format!("polar-{COMMIT_NEW}"),
+        source_commit: COMMIT_NEW.into(),
+        ci_run_id: 1,
+        ci_run_attempt: 1,
+        build_number: "145".into(),
+        unsigned_sha256: sha(UNSIGNED_SHA),
+        evidence_sha256: sha(EVIDENCE_SHA),
+    };
+    let cmd_json = serde_json::to_value(&cmd_order).expect("cmd json");
+    assert!(
+        cmd_json.get("app").is_none(),
+        "Commander wire order must omit `app` for backwards compatibility: {cmd_json}"
+    );
+    let op_order = PolarOrder::Deliver {
+        app: ApprovedPolarApp::Operator,
+        release_id: format!("polar-operator-{COMMIT_NEW}"),
+        source_commit: COMMIT_NEW.into(),
+        ci_run_id: 2,
+        ci_run_attempt: 1,
+        build_number: "46".into(),
+        unsigned_sha256: sha(UNSIGNED_SHA),
+        evidence_sha256: sha(EVIDENCE_SHA),
+    };
+    let op_json = serde_json::to_value(&op_order).expect("op json");
+    assert_eq!(op_json["app"], "operator");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn polar_reconcile_futures_stay_stack_compact(app: Application) {
+    let gateway = (*state(&app).await).clone();
+    let op_insp = operator_inspection_for(
+        &[COMMIT_NEW],
+        verified_operator_candidate(COMMIT_NEW, 990, 1),
+    );
+    let opts = PolarReconcileOptions::default();
+    let fut = reconcile_app_with_options(
+        &gateway,
+        ApprovedPolarApp::Operator,
+        Some(AGENT_FRESH),
+        &op_insp,
+        &opts,
+        || async { Ok(false) },
+    );
+    let size = std::mem::size_of_val(&fut);
+    assert!(
+        size < 1024,
+        "reconcile_app_with_options future grew too large for small worker stacks: {size} bytes"
+    );
+    drop(fut);
 }

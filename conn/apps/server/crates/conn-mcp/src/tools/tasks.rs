@@ -371,9 +371,12 @@ pub(super) async fn delegate(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .is_some();
     // T3 `resolveTargetRechecking`, shared with `create_threads`: driver and instance
     // resolution, project enablement, the health check, the model and its options.
-    let selection =
-        super::create_threads::resolve_target_rechecking(cx, parent_thread, &target, retried)
-            .await?;
+    let child = format!("thread:delegated-task:{command_id}");
+    let selection = if retried {
+        cx.projection(&child).await?["thread"]["modelSelection"].clone()
+    } else {
+        super::create_threads::resolve_target_rechecking(cx, &parent, &target).await?
+    };
     let runtime_mode = super::create_threads::runtime_mode_for(
         cx,
         parent_thread,
@@ -399,7 +402,6 @@ pub(super) async fn delegate(cx: &Cx<'_>, args: &Args) -> ToolResult {
     }
     let parent_run = active.cloned().unwrap_or_default();
     let task_id = format!("{TASK_PREFIX}{command_id}");
-    let child = format!("thread:delegated-task:{command_id}");
     let isolated = if str_arg(args, "isolation") == Some("worktree") && !retried {
         Some(worktree_base(cx, parent_thread).await?)
     } else {

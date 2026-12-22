@@ -182,9 +182,17 @@ pub const DNS_CONVERGE_CAPABILITY: &str = "dns.converge";
 /// `macos.polar_release` (`phase = "prepare"`).
 pub use polar_release::POLAR_CI_ARTIFACT_CAPABILITY;
 
+/// The agent supports multi-app Polar iOS delivery (`app != commander`, per-app ledgers/config
+/// directories, and nested `.appex` extensions).
+pub use polar_release::POLAR_MULTI_APP_CAPABILITY;
+
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
-pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY, POLAR_CI_ARTIFACT_CAPABILITY];
+pub const CAPABILITIES: &[&str] = &[
+    DNS_CONVERGE_CAPABILITY,
+    POLAR_CI_ARTIFACT_CAPABILITY,
+    POLAR_MULTI_APP_CAPABILITY,
+];
 
 pub const ROLES: &[&str] = &[
     "gateway",

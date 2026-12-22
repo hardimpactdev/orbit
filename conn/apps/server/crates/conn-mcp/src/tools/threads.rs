@@ -859,6 +859,7 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
         Some(key) => cx.hashed_id("mcp:launch:", key),
         None => format!("mcp:launch:{}", conn_support::uuid_v4()),
     };
+    let mut saved_selection = None;
     if str_arg(args, "clientRequestId").is_some() {
         match cx.projection(&command_id).await {
             Ok(launched)
@@ -870,8 +871,8 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
                     "A launch retry must use the original project.",
                 ));
             }
-            Ok(_)
-            | Err(ToolError::Failure {
+            Ok(launched) => saved_selection = Some(launched["thread"]["modelSelection"].clone()),
+            Err(ToolError::Failure {
                 code: "thread_not_found",
                 ..
             }) => {}
@@ -910,7 +911,8 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let model_selection = args
         .get("modelSelection")
         .cloned()
-        .or_else(|| own.as_ref().map(|p| p["thread"]["modelSelection"].clone()))
+        .or_else(|| saved_selection.clone())
+        .or_else(|| own.as_ref().map(crate::view::inherited_selection).cloned())
         .or_else(|| projects::default_model_selection(cx))
         .ok_or_else(|| {
             fail(
@@ -927,23 +929,32 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
     // launch that was accepted.
     if args.get("modelSelection").is_some() {
         let exact = take_exact(&mut model_selection)?;
-        if exact || model_selection.get("effort").is_some() {
-            if starts_new_work(cx, &command_id, str_arg(args, "message").is_some()).await? {
-                resolve_task_selection(cx, &mut model_selection)?;
-            } else if let Some(map) = model_selection.as_object_mut() {
-                map.remove("effort");
+        if starts_new_work(cx, &command_id, str_arg(args, "message").is_some()).await? {
+            let task = exact || model_selection.get("effort").is_some();
+            // The first prompt may follow a separate, accepted idle launch.
+            // That launch already resolved the family and the task's effort.
+            if let Some(saved) = saved_selection
+                && conn_provider::manifest::is_family(&model_selection)
+                && saved["instanceId"] == model_selection["instanceId"]
+            {
+                model_selection = saved;
             }
+            if task {
+                resolve_task_selection(cx, &mut model_selection)?;
+            } else if conn_provider::manifest::is_family(&model_selection) {
+                // Forwarded launches reach this point on the executing node.
+                conn_provider::manifest::pin_selection(
+                    &(cx.config().providers)(),
+                    &mut model_selection,
+                )
+                .map_err(|why| fail("model_unavailable", why))?;
+            }
+            if !args.get("delegatedFrom").is_some_and(Value::is_object) {
+                check_claude_unranked_effort(cx, &model_selection)?;
+            }
+        } else if let Some(map) = model_selection.as_object_mut() {
+            map.remove("effort");
         }
-    }
-    // The engine's provider admission hook checks the selection against the listing before
-    // anything is made ([`launch_refusal`] words its refusal). It leaves a Claude effort without
-    // a rank to the provider; a caller's own launch still needs one the model lists. Another
-    // environment's delegate launch meets only the engine's hook.
-    if args.get("modelSelection").is_some()
-        && !args.get("delegatedFrom").is_some_and(Value::is_object)
-        && starts_new_work(cx, &command_id, str_arg(args, "message").is_some()).await?
-    {
-        check_claude_unranked_effort(cx, &model_selection)?;
     }
     let runtime_mode = resolve_runtime_mode(&limits.runtime_mode, str_arg(args, "runtimeMode"))?;
     let interaction_mode =
@@ -1228,6 +1239,9 @@ fn effort_descriptor<'a>(driver: &str, model: &'a Value) -> Option<&'a Value> {
 /// request.
 pub(super) fn resolve_task_selection(cx: &Cx<'_>, selection: &mut Value) -> Result<(), ToolError> {
     let refused = |kind, message: String| fail("invalid_request", message).task_refusal(kind);
+    let providers = (cx.config().providers)();
+    conn_provider::manifest::pin_selection(&providers, selection)
+        .map_err(|why| refused(TaskRefusal::Model, why.to_owned()))?;
     let Some(map) = selection.as_object_mut() else {
         return Err(fail(
             "invalid_request",
@@ -1244,7 +1258,6 @@ pub(super) fn resolve_task_selection(cx: &Cx<'_>, selection: &mut Value) -> Resu
             "A task's selection needs an instanceId and a model.",
         ));
     };
-    let providers = (cx.config().providers)();
     let provider = providers
         .iter()
         .find(|p| p["instanceId"] == instance && p["enabled"] != false)

@@ -11,6 +11,7 @@ pub mod lan_peers;
 mod metrics;
 pub mod nats;
 pub(crate) mod polar_release;
+pub(super) mod proxy_job;
 // Native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
 pub(crate) mod scaleset;
 pub mod sync;
@@ -48,6 +49,13 @@ const CONN_ROUTE_VALIDATE_INTERVAL_SECS: u64 = 10;
 enum RefreshRequest {
     Observe(host::ScanMode),
     PolicyAndObserve(host::ScanMode),
+}
+
+fn state_dir() -> String {
+    std::env::var("ORBIT_STATE_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_state_dir)
 }
 
 pub fn default_state_dir() -> String {
@@ -181,10 +189,7 @@ async fn run() -> anyhow::Result<()> {
     // arriving during restore, enrollment, or NATS connect is never missed.
     let shutdown = install_shutdown_token();
 
-    let state_dir = std::env::var("ORBIT_STATE_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(default_state_dir);
+    let state_dir = state_dir();
     let socket_path = std::env::var("ORBIT_IPC_SOCKET")
         .ok()
         .filter(|s| !s.is_empty())
@@ -746,6 +751,7 @@ async fn serve(
                     }
                 },
                 refresh_network: move |mut report: orbit_proto::state::NodeState| {
+                    ai_forwarder::wake();
                     let ctx_run = Arc::clone(&ctx_net);
                     async move {
                         let fallback = report.clone();
@@ -851,6 +857,7 @@ async fn serve(
     }
     let user = ctx.primary_user.clone();
     let _ai_forwarder = AbortOnDrop(tokio::spawn(ai_forwarder::run(ai_forwarder::Settings {
+        state: PathBuf::from(&state_dir),
         address: Arc::new(move |id| nats::clone_address(user.as_deref(), id)),
         seed: zeroize::Zeroizing::new(credentials::nats_seed(&config::nats_key_path(&state_dir))?),
         node: node.clone(),

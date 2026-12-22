@@ -111,6 +111,19 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             _ => None,
         })
         .collect();
+    for darwin in [
+        pins::CLAUDE_CODE_DARWIN_ARM64,
+        pins::CODEX_DARWIN_ARM64,
+        pins::AGY_DARWIN_ARM64,
+        pins::GROK_DARWIN_ARM64,
+    ] {
+        assert!(!fetched.contains(&darwin.url));
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, Step::Fetch { sha256, .. } if sha256 == darwin.sha256))
+        );
+    }
     let php = pins::php(pins::PHP_DEFAULT).unwrap();
     assert_eq!(
         fetched,
@@ -171,7 +184,7 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
         (AgentCli::Grok, pins::GROK_VERSION),
     ] {
         let unpack = position(&|st| {
-            matches!(st, Step::RuntimeAgentCli { cli: c, root, version: v, archive }
+            matches!(st, Step::RuntimeAgentCli { cli: c, root, version: v, archive, .. }
                 if *c == cli && root == "/opt/orbit-runtime" && v == version
                     && archive.starts_with("/var/cache/orbit/runtime-parts/"))
         });
@@ -1115,16 +1128,20 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
 }
 
 #[test]
-fn runtime_prune_fails_closed_when_proc_or_incus_inspection_fails() {
+fn provider_cli_install_runtime_prune_fails_closed_when_proc_or_incus_inspection_fails() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("opt/orbit-runtime");
     let cache_dir = dir.path().join("runtime-parts");
-    dirs(&root, &["php/8.5.13", "php/8.4.10", "ccccccccccc3"]);
+    dirs(
+        &root,
+        &["php/8.5.13", "php/8.4.10", "ccccccccccc3", "claude/1.2.3"],
+    );
     symlink("8.4.10", root.join("php/8.4")).unwrap();
     fs::create_dir_all(&cache_dir).unwrap();
     fs::write(cache_dir.join("stale"), b"old").unwrap();
     let keep = layout(&[("8.5", "8.5.13")], &[]);
     let untouched = |why: &str| {
+        assert!(root.join("claude/1.2.3").is_dir(), "{why}");
         assert!(root.join("php/8.4.10").is_dir(), "{why}");
         assert!(root.join("php/8.4").is_symlink(), "{why}");
         assert!(root.join("ccccccccccc3").is_dir(), "{why}");
@@ -1476,12 +1493,38 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
+// A native fixture exercises the same platform checks as the downloaded CLI.
+pub(crate) fn native_stub(path: &Path, script: &str) {
+    compile_stub(
+        path,
+        &format!(r#"execl("/bin/sh","sh","-c",{script:?},argv[0],argv[1],(char*)0);return 1;"#),
+    );
+}
+
+fn compile_stub(path: &Path, body: &str) {
+    use std::io::Write as _;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut cc = Command::new("cc")
+        .args(["-x", "c", "-", "-o"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        cc.stdin.take().unwrap(),
+        "#include <unistd.h>\nint main(int argc,char **argv){{{body}}}"
+    )
+    .unwrap();
+    assert!(cc.wait().unwrap().success());
+}
+
 fn agent_cli_step(cli: AgentCli, root: &Path, version: &str, archive: &Path) -> Step {
     Step::RuntimeAgentCli {
         cli,
         root: root.to_str().unwrap().to_owned(),
         version: version.to_owned(),
         archive: archive.to_str().unwrap().to_owned(),
+        sha256: sha256(archive),
     }
 }
 
@@ -1500,7 +1543,8 @@ fn run_agent_cli(
 /// live release, and refusals of a wrong version, an incomplete or unsafe archive and a publish that cannot land, each
 /// of which leaves the live release, `current` and the staging name as they were.
 #[test]
-fn claude_code_installs_once_upgrades_beside_the_live_release_and_refuses_bad_archives() {
+fn provider_cli_install_claude_code_installs_once_upgrades_beside_the_live_release_and_refuses_bad_archives()
+ {
     let _serial = stub_runs();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
@@ -1508,11 +1552,17 @@ fn claude_code_installs_once_upgrades_beside_the_live_release_and_refuses_bad_ar
     let env_log = dir.join("claude.env");
     let archive = |name: &str, line: &str, build: &dyn Fn(&Path)| {
         let src = dir.join(format!("{name}.src"));
-        write_exec(
+        native_stub(
             &src.join("package/claude"),
             &cli_stub(&env_log, &["CLAUDE_CONFIG_DIR"], line),
         );
-        fs::write(src.join("package/package.json"), "{}").unwrap();
+        let version = match name {
+            "v1.tgz" => "2.1.337",
+            "v2.tgz" => "2.1.338",
+            "v4.tgz" => "2.1.340",
+            _ => "2.1.339",
+        };
+        fs::write(src.join("package/package.json"),serde_json::json!({"version":version,"os":["linux"],"cpu":["x64"],"name":"@anthropic-ai/claude-code-linux-x64"}).to_string()).unwrap();
         build(&src);
         let path = dir.join(name);
         tar(&["-czf"], &path, &src, "package");
@@ -1571,8 +1621,8 @@ fn claude_code_installs_once_upgrades_beside_the_live_release_and_refuses_bad_ar
         fs::remove_file(src.join("package/claude")).unwrap();
     });
     let refused = [
-        (wrong.as_path(), "holds 2.1.336 (Claude Code)"),
-        (silent.as_path(), "holds "),
+        (wrong.as_path(), "different version"),
+        (silent.as_path(), "different version"),
         (unsafe_link.as_path(), "does not unpack"),
         (missing.as_path(), "has no package/claude"),
     ];
@@ -1612,7 +1662,8 @@ fn claude_code_installs_once_upgrades_beside_the_live_release_and_refuses_bad_ar
 /// published again, an upgrade lands beside the live release, and an incomplete, duplicated, unsafe or wrong package or
 /// a publish that cannot land leaves the live install usable.
 #[test]
-fn codex_installs_the_whole_package_replaces_a_bare_install_and_keeps_the_live_one_on_failure() {
+fn provider_cli_install_codex_installs_the_whole_package_replaces_a_bare_install_and_keeps_the_live_one_on_failure()
+ {
     let _serial = stub_runs();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
@@ -1620,18 +1671,18 @@ fn codex_installs_the_whole_package_replaces_a_bare_install_and_keeps_the_live_o
     let env_log = dir.join("codex.env");
     let archive = |name: &str, line: &str, build: &dyn Fn(&Path)| {
         let src = dir.join(format!("{name}.src"));
-        write_exec(
+        native_stub(
             &src.join("bin/codex"),
             &cli_stub(&env_log, &["CODEX_HOME"], line),
         );
-        write_exec(
+        native_stub(
             &src.join("bin/codex-code-mode-host"),
             "#!/bin/sh\necho host\n",
         );
-        write_exec(&src.join("bin/codex-exec-server"), "#!/bin/sh\necho exec\n");
-        write_exec(&src.join("codex-path/rg"), "#!/bin/sh\necho rg\n");
+        native_stub(&src.join("bin/codex-exec-server"), "#!/bin/sh\necho exec\n");
+        native_stub(&src.join("codex-path/rg"), "#!/bin/sh\necho rg\n");
         fs::set_permissions(src.join("codex-path/rg"), fs::Permissions::from_mode(0o700)).unwrap();
-        write_exec(
+        native_stub(
             &src.join("codex-resources/bwrap"),
             "#!/bin/sh\necho bwrap\n",
         );
@@ -1641,7 +1692,24 @@ fn codex_installs_the_whole_package_replaces_a_bare_install_and_keeps_the_live_o
             fs::Permissions::from_mode(0o600),
         )
         .unwrap();
-        fs::write(src.join("codex-package.json"), "{\"layoutVersion\":1}\n").unwrap();
+        native_stub(
+            &src.join("codex-resources/voice/bin/codex-voice-host"),
+            "exit 0",
+        );
+        let version = if name == "next.tgz" {
+            "0.178.0"
+        } else if name == "blocked.tgz" {
+            "0.179.0"
+        } else {
+            "0.177.1"
+        };
+        let target = "x86_64-unknown-linux-musl";
+        fs::write(
+            src.join("codex-resources/voice/manifest.json"),
+            serde_json::json!({"appVersion":version,"appTarget":target}).to_string(),
+        )
+        .unwrap();
+        fs::write(src.join("codex-package.json"),serde_json::json!({"version":version,"target":target,"entrypoint":"bin/codex","execServer":"bin/codex-exec-server","pathDir":"codex-path","resourcesDir":"codex-resources"}).to_string()).unwrap();
         build(&src);
         let path = dir.join(name);
         tar(&["-czf"], &path, &src, ".");
@@ -1689,7 +1757,7 @@ fn codex_installs_the_whole_package_replaces_a_bare_install_and_keeps_the_live_o
         ),
         (
             archive("wrong.tgz", "codex-cli 0.176.0", &none),
-            "holds codex-cli 0.176.0",
+            "different version",
         ),
     ];
     for ((bad, _), why) in &refused_while_bare {
@@ -1795,7 +1863,8 @@ fn codex_installs_the_whole_package_replaces_a_bare_install_and_keeps_the_live_o
 /// in a scratch home with auto-update disabled, is idempotent on repeat, upgrades beside the live release, and refuses
 /// bad, incomplete or symlinked archives without disturbing `current`.
 #[test]
-fn agy_installs_once_upgrades_beside_the_live_release_and_refuses_bad_archives() {
+fn provider_cli_install_agy_installs_once_upgrades_beside_the_live_release_and_refuses_bad_archives()
+ {
     let _serial = stub_runs();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
@@ -1803,7 +1872,7 @@ fn agy_installs_once_upgrades_beside_the_live_release_and_refuses_bad_archives()
     let env_log = dir.join("agy.env");
     let archive = |name: &str, line: &str, build: &dyn Fn(&Path)| {
         let src = dir.join(format!("{name}.src"));
-        write_exec(
+        native_stub(
             &src.join("antigravity"),
             &format!(
                 "#!/bin/sh\n[ \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = true ] || exit 8\n{}",
@@ -1854,8 +1923,8 @@ fn agy_installs_once_upgrades_beside_the_live_release_and_refuses_bad_archives()
         fs::remove_file(src.join("antigravity")).unwrap();
     });
     for (bad, why) in [
-        (wrong.as_path(), "holds 1.5.13"),
-        (silent.as_path(), "holds "),
+        (wrong.as_path(), "different version"),
+        (silent.as_path(), "different version"),
         (unsafe_link.as_path(), "does not unpack"),
         (missing.as_path(), "has no antigravity"),
     ] {
@@ -1875,7 +1944,8 @@ fn agy_installs_once_upgrades_beside_the_live_release_and_refuses_bad_archives()
 /// scratch home with auto-update disabled, accepts the unified build suffix while refusing prefix collisions or wrong
 /// versions, is idempotent on repeat, upgrades beside the live release, and refuses non-file downloads.
 #[test]
-fn grok_installs_once_upgrades_beside_the_live_release_and_refuses_bad_downloads() {
+fn provider_cli_install_grok_installs_once_upgrades_beside_the_live_release_and_refuses_bad_downloads()
+ {
     let _serial = stub_runs();
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
@@ -1883,7 +1953,7 @@ fn grok_installs_once_upgrades_beside_the_live_release_and_refuses_bad_downloads
     let env_log = dir.join("grok.env");
     let download = |name: &str, line: &str| {
         let path = dir.join(name);
-        write_exec(
+        native_stub(
             &path,
             &format!(
                 "#!/bin/sh\n[ \"$GROK_DISABLE_AUTOUPDATER\" = 1 ] || exit 8\n{}",
@@ -1929,9 +1999,9 @@ fn grok_installs_once_upgrades_beside_the_live_release_and_refuses_bad_downloads
     let link = dir.join("grok-link");
     symlink(&v1, &link).unwrap();
     for (bad, why) in [
-        (wrong.as_path(), "holds grok 2.0.20"),
-        (prefix_collision.as_path(), "holds grok 2.0.230"),
-        (silent.as_path(), "holds "),
+        (wrong.as_path(), "different version"),
+        (prefix_collision.as_path(), "different version"),
+        (silent.as_path(), "different version"),
         (link.as_path(), "not a regular file"),
     ] {
         let error = grok("2.0.23", bad).unwrap_err();
@@ -2048,14 +2118,20 @@ fn real_pinned_agent_clis_install_as_root_through_the_runner() {
     for part in [
         "bin/codex",
         "bin/codex-code-mode-host",
+        "bin/codex-exec-server",
         "codex-path/rg",
         "codex-resources/bwrap",
+        "codex-resources/voice/bin/codex-voice-host",
     ] {
         assert_eq!(mode(&codex.join(part)) & 0o111, 0o111, "{part} runs");
     }
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(codex.join("codex-package.json")).unwrap()).unwrap();
     assert_eq!(manifest["version"], pins::CODEX_VERSION);
+    assert_eq!(manifest["target"], "x86_64-unknown-linux-musl");
+    assert_eq!(manifest["entrypoint"], "bin/codex");
+    assert_eq!(manifest["execServer"], "bin/codex-exec-server");
+    assert!(codex.join("codex-resources/voice/manifest.json").is_file());
     // Each live link resolves to the pinned version, run the way a container's PATH runs it.
     for (cli, expected_prefix) in [
         (
@@ -3120,4 +3196,99 @@ fn chrome_headless_shell_unpacks_once_and_refuses_a_binary_that_is_no_elf() {
             .join("chrome-headless-shell/.157.0.8103.79.stage")
             .exists()
     );
+}
+
+#[test]
+fn provider_cli_install_native_targets_digest_repair_and_live_references() {
+    use orbit_agent::provider_cli::{self, Target};
+    use std::{io::Write as _, process::Stdio};
+    for (linux, mac) in Target::LinuxX64
+        .pins()
+        .into_iter()
+        .zip(Target::DarwinArm64.pins())
+    {
+        assert_eq!((linux.cli, linux.version), (mac.cli, mac.version));
+        assert_ne!(linux.artifact.sha256, mac.artifact.sha256);
+        assert!(mac.artifact.url.contains("darwin") || mac.artifact.url.contains("mac"));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("runtime");
+    let grok = root.join("grok");
+    let source = dir.path().join("download");
+    let install =
+        |v: &str, hash: &str| provider_cli::install(AgentCli::Grok, &root, v, hash, &source);
+    let switch = |v: &str| provider_cli::switch(&grok.join("current"), v, AgentCli::Grok).unwrap();
+    let launch = root.join("bin/grok");
+    compile_stub(
+        &source,
+        r#"
+        if (argc > 1) return write(1, "grok 1.0.0", 10) != 10;
+        char b;
+        while (read(0, &b, 1) == 1) if (write(1, &b, 1) != 1) return 1;
+        return 0;
+    "#,
+    );
+    assert_eq!(install("1.0.0", &sha256(&source)), Ok(true));
+    assert!(switch("1.0.0"));
+    provider_cli::switch(&launch, &AgentCli::Grok.bin_target(), AgentCli::Grok).unwrap();
+    let mut child = Command::new(&launch)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for version in ["1.1.0", "1.2.0"] {
+        native_stub(&source, &format!("echo grok {version}"));
+        let hash = sha256(&source);
+        assert!(install(version, "bad hash").is_err());
+        assert_eq!(install(version, &hash), Ok(true));
+        assert!(switch(version));
+        provider_cli::switch(&launch, &AgentCli::Grok.bin_target(), AgentCli::Grok).unwrap();
+    }
+    assert_eq!(
+        fs::read_link(grok.join("previous")).unwrap(),
+        Path::new("1.1.0")
+    );
+    let hash = sha256(&source);
+    let current = grok.join("1.2.0/grok");
+    fs::write(&current, b"corrupt").unwrap();
+    assert!(!provider_cli::installed(
+        &root,
+        AgentCli::Grok,
+        "1.2.0",
+        &hash
+    ));
+    assert_eq!(install("1.2.0", &hash), Ok(true));
+    assert_eq!(sha256(&launch), hash);
+    assert_eq!(install("1.2.0", &hash), Ok(false));
+    let mut wrong = fs::read(&source).unwrap();
+    wrong[18] = 183;
+    fs::write(&source, wrong).unwrap();
+    assert!(
+        install("1.3.0", &sha256(&source))
+            .unwrap_err()
+            .contains("native target")
+    );
+    assert_eq!(sha256(&launch), hash);
+
+    // Keep an old executable mapped through two further activations and a
+    // separate Incus disk reference. Only the unreferenced release is stale.
+    let old = grok.join("1.0.0/grok");
+    let exe = fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
+    assert_eq!(exe, old);
+    let mut refs = refs_from_processes(&root, &[exe.display().to_string()]);
+    dirs(&root, &["grok/0.8.0", "grok/0.9.0"]);
+    refs.extend(refs_from_instances_json(&root,&[serde_json::json!({"expanded_devices":{"pinned":{"type":"disk","source":grok.join("0.9.0")}}})]));
+    let keep = Layout::of(&NodeRuntimes::default());
+    assert!(prune_runtime_tree(&root, &keep, &refs));
+    assert!(!grok.join("0.8.0").exists());
+    for name in ["0.9.0", "1.0.0", "1.1.0", "1.2.0"] {
+        assert!(grok.join(name).is_dir())
+    }
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"still running")
+        .unwrap();
+    assert_eq!(child.wait_with_output().unwrap().stdout, b"still running");
 }

@@ -95,6 +95,8 @@ pub(super) async fn agent_for(
         AgentScope::PerTaskGroup => task,
     };
     let project = crate::tasks::find(task).await?.project_id;
+    // A queued agent can still be waiting for a wake. Its provisional choice
+    // becomes a concrete launch selection only when roles::freeze records the request.
     let (selection, _) = crate::roles::effective(task, project, role).await?;
     sql("INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'idle', ?8)

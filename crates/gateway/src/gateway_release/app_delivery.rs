@@ -102,6 +102,7 @@ const MANAGED_APPS: &[ApprovedMacApp] = &[
     ApprovedMacApp::Station,
     ApprovedMacApp::Orbit,
     ApprovedMacApp::Annotator,
+    ApprovedMacApp::Operator,
 ];
 
 /// Error code settled when an agent returns a malformed or mismatched `AppInstallReceipt`.
@@ -113,6 +114,7 @@ const fn artifact_key_for(app: ApprovedMacApp) -> ArtifactKey {
         ApprovedMacApp::Station => ArtifactKey::MacosStation,
         ApprovedMacApp::Orbit => ArtifactKey::MacosOrbit,
         ApprovedMacApp::Annotator => ArtifactKey::MacosAnnotator,
+        ApprovedMacApp::Operator => ArtifactKey::MacosOperator,
     }
 }
 
@@ -122,6 +124,7 @@ const fn signing_bundle_wire_for(app: ApprovedMacApp) -> &'static str {
         ApprovedMacApp::Station => "station",
         ApprovedMacApp::Orbit => "orbit",
         ApprovedMacApp::Annotator => "annotator",
+        ApprovedMacApp::Operator => "operator",
     }
 }
 

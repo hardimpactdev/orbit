@@ -42,11 +42,16 @@ The default home is `~/.t3`, the T3 server's. To try the server next to a runnin
 always pass `--base-dir` or `--state-dir` with a folder of its own.
 
 At start it takes the home's ownership lock (exit 78 when another server holds it), prints the
-address, the environment id and the method coverage, and writes
-`server-runtime.json` and `model-manifest.json` (the bundled model manifest, which Orbit reads;
-the server fetches none). SIGTERM or SIGINT stops it cleanly. A turn that was running when the
-server stopped continues on the next start in the same provider thread (at most 3 restarts in
-a row within 5 minutes).
+address, the environment id and the method coverage, and writes `server-runtime.json`.
+Before provider discovery, it restores the Hub catalog and revision from `model-manifest.json`
+and updates the file's adapter manifest to match this build. The Orbit Agent delivers
+authenticated revisions to `POST /api/orbit/model-catalog`. The server saves each revision
+and publishes the models supported by each local CLI. Until the first delivery, the server
+uses bundled family metadata and Grok's CLI default.
+
+SIGTERM or SIGINT stops the server cleanly. A turn that was running when the server stopped
+continues on the next start in the same provider thread (at most 3 restarts in a row within
+5 minutes).
 
 ## Connect a client
 

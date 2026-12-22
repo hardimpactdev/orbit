@@ -98,8 +98,10 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             (r.clone(), state)
         })
         .collect();
-    let (station, station_observation) =
+    let (station, mut station_observation) =
         observe_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref());
+    station_observation.provider_cli_pending =
+        crate::executor::providers::Host::live(s).needs_work();
     NodeState {
         apt_auto_upgrades_disabled: Some(crate::host_maintenance::apt_auto_upgrades_disabled()),
         fleet_root_ca_sha256: Some(fleet_root_ca::observed_sha256(&Files::system(), &s.prefix)),
@@ -335,6 +337,7 @@ fn observe_station_at(
     (
         digest,
         StationObservation {
+            provider_cli_pending: false,
             install,
             active,
             instances: BTreeMap::new(),

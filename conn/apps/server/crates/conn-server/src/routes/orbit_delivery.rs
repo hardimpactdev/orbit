@@ -1,4 +1,4 @@
-//! Post Hub deliveries through the same message intake as the composer.
+//! Authenticate Agent deliveries of the public model catalog and Hub annotations.
 use std::sync::Arc;
 
 use axum::{
@@ -47,18 +47,61 @@ impl IntoResponse for Failure {
     }
 }
 
+async fn authorize_agent(
+    state: &AppState,
+    headers: &HeaderMap,
+    environment_id: &str,
+) -> Result<(), Response> {
+    let principal = super::principal(state, headers, "orchestration:operate").await?;
+    if principal.subject != "orbit-agent-conn-prompt" {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
+    if state.descriptor.borrow()["environmentId"] != environment_id {
+        return Err(Failure::Environment.into_response());
+    }
+    Ok(())
+}
+
+pub(super) async fn catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<
+        Json<conn_contract::OrbitModelCatalogDelivery>,
+        axum::extract::rejection::JsonRejection,
+    >,
+) -> Result<Json<conn_contract::OrbitModelCatalogAck>, Response> {
+    use crate::model_manifest::ApplyError;
+    let Json(request) = body.map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
+    authorize_agent(&state, &headers, &request.environment_id).await?;
+    let deps = state.deps;
+    // Finish the shared refresh even if the relay drops its connection.
+    tokio::spawn(async move {
+        let writer = deps.clone();
+        let ack = tokio::task::spawn_blocking(move || {
+            crate::model_manifest::apply(&writer, request.catalog)
+        })
+        .await
+        .map_err(|_| ApplyError::Storage)??;
+        if ack.applied {
+            crate::methods::provider::refresh_all(&deps).await;
+        }
+        Ok(Json(ack))
+    })
+    .await
+    .unwrap_or(Err(ApplyError::Storage))
+    .map_err(|err| match err {
+        ApplyError::Invalid => StatusCode::BAD_REQUEST.into_response(),
+        ApplyError::Conflict => StatusCode::CONFLICT.into_response(),
+        ApplyError::Storage => crate::http::internal_reason("model_catalog_write_failed"),
+    })
+}
+
 pub(super) async fn deliver(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<Delivery>,
 ) -> Result<Json<Value>, Response> {
-    let principal = super::principal(&state, &headers, "orchestration:operate").await?;
-    if principal.subject != "orbit-agent-conn-prompt" {
-        return Err(StatusCode::FORBIDDEN.into_response());
-    }
-    if state.descriptor.borrow()["environmentId"] != request.environment_id {
-        return Err(Failure::Environment.into_response());
-    }
+    authorize_agent(&state, &headers, &request.environment_id).await?;
     let engine = super::engine(&state)?;
     let posted = request
         .post(&state, engine.as_ref())

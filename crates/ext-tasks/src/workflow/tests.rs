@@ -1358,10 +1358,17 @@ async fn running_task(title: &'static str) -> i64 {
 
 async fn freeze(task: i64, agent: i64, request: Uuid) -> TaskTurnTarget {
     let agent = store::agent(agent).await.unwrap();
-    crate::roles::freeze(task, 1, &agent, "Fix checkout".into(), request)
-        .await
-        .unwrap()
-        .0
+    crate::roles::freeze(
+        &wake_tests::Fake::default(),
+        task,
+        1,
+        &agent,
+        "Fix checkout".into(),
+        request,
+    )
+    .await
+    .unwrap()
+    .target
 }
 
 async fn settle_turn(agent: i64, request: Uuid, state: crate::roles::TurnState) {
@@ -1381,6 +1388,56 @@ async fn accept_thread(agent: i64, thread: &str) {
     .unwrap();
 }
 
+#[laravel::test(app = wake_tests::app)]
+async fn task_family_existing_thread_replay_can_correct_a_refused_effort(_app: Application) {
+    let task = wake_tests::interactive_idle().await.id;
+    let Step::InteractiveIdle { agent_id, .. } = store::workflow(task).await.unwrap().unwrap().step
+    else {
+        panic!("expected an idle interactive thread");
+    };
+    accept_thread(agent_id, "existing").await;
+    let fake = wake_tests::fake("awake").await;
+    let host = fake.host();
+    let request = Uuid::new_v4();
+    for (code, state) in [
+        ("conn.unavailable", "pending"),
+        (rpc::TASK_EFFORT_REFUSED, "refused"),
+    ] {
+        *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(422, code, "Send failed."));
+        let error = interactive_turn(&host, task, wake_tests::edit(request))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code);
+        assert_eq!(
+            crate::roles::turns(agent_id).await.unwrap()[0]["state"],
+            state
+        );
+    }
+
+    set_role(task, Role::Implementer, json!({
+        "provider_instance_id":"claudeAgent", "model":"claude-opus-5-5", "effort":"low", "expected_revision":0
+    })).await;
+    *fake.turn_refusal.lock().unwrap() = None;
+    interactive_turn(&host, task, wake_tests::edit(request))
+        .await
+        .unwrap();
+    assert_eq!(*fake.request_ids.lock().unwrap(), [request; 3]);
+    let existing = TaskTurnTarget::Existing {
+        thread_id: "existing".into(),
+    };
+    assert_eq!(
+        *fake.targets.lock().unwrap(),
+        [
+            existing.clone(),
+            existing,
+            TaskTurnTarget::Configure {
+                thread_id: "existing".into(),
+                model: turn_model("claudeAgent", "claude-opus-5-5", Some("low")),
+            }
+        ]
+    );
+}
+
 /// Without a task override or Project default, a role runs the former fixed profile: the base behavior.
 #[laravel::test(app = app)]
 async fn a_role_without_a_choice_runs_the_builtin_default(_app: Application) {
@@ -1397,7 +1454,9 @@ async fn a_role_without_a_choice_runs_the_builtin_default(_app: Application) {
         }
     );
     assert_eq!(
-        crate::roles::required_models(id, 1).await.unwrap(),
+        crate::roles::required_models(&wake_tests::Fake::default(), id, 1)
+            .await
+            .unwrap(),
         vec!["claude-opus-5-5"]
     );
 }
@@ -1445,7 +1504,9 @@ async fn a_task_override_beats_the_project_default_on_the_next_request(_app: App
         selection("codex-work", "gemini-3-pro-high", None)
     );
     assert_eq!(
-        crate::roles::required_models(id, 1).await.unwrap(),
+        crate::roles::required_models(&wake_tests::Fake::default(), id, 1)
+            .await
+            .unwrap(),
         vec!["gemini-3-pro-high", "claude-opus-5-5"]
     );
 }
@@ -2435,28 +2496,32 @@ async fn hub_task_models_precedence_and_frozen_turns(_app: Application) {
     let first = Uuid::new_v4();
     let frozen = freeze(id, agent, first).await;
     assert_eq!(
-        roles::required_models(id, 1).await.unwrap(),
+        roles::required_models(&wake_tests::Fake::default(), id, 1)
+            .await
+            .unwrap(),
         ["claude-opus-5-5"]
     );
-    roles::set_hub(&json!({"implementer":{"provider_instance_id":"codex","model":"hub"}}))
+    roles::set_hub(&json!({"implementer":{"provider_instance_id":"codex","model":"gpt-hub"}}))
         .await
         .unwrap();
     assert_eq!(freeze(id, agent, first).await, frozen);
     assert_eq!(
-        roles::required_models(id, 1).await.unwrap(),
-        ["hub", "claude-opus-5-5"]
+        roles::required_models(&wake_tests::Fake::default(), id, 1)
+            .await
+            .unwrap(),
+        ["gpt-hub", "claude-opus-5-5"]
     );
     assert_eq!(
         roles::effective(id, 1, Role::Implementer).await.unwrap().1,
         roles::Source::Default
     );
-    for model in ["hub", "project", "task"] {
+    for model in ["gpt-hub", "gpt-project", "gpt-task"] {
         let choice = json!({"provider_instance_id":"codex","model":model});
         match model {
-            "project" => roles::set_project(1, &json!({"implementer":choice}))
+            "gpt-project" => roles::set_project(1, &json!({"implementer":choice}))
                 .await
                 .unwrap(),
-            "task" => {
+            "gpt-task" => {
                 let mut input = choice;
                 input["expected_revision"] = json!(0);
                 set_role(id, Role::Implementer, input).await;
@@ -2464,7 +2529,9 @@ async fn hub_task_models_precedence_and_frozen_turns(_app: Application) {
             _ => {}
         }
         assert_eq!(
-            roles::required_models(id, 1).await.unwrap(),
+            roles::required_models(&wake_tests::Fake::default(), id, 1)
+                .await
+                .unwrap(),
             [model, "claude-opus-5-5"]
         );
         assert_eq!(
@@ -2475,4 +2542,81 @@ async fn hub_task_models_precedence_and_frozen_turns(_app: Application) {
             }
         );
     }
+}
+
+#[laravel::test(app = wake_tests::app)]
+async fn task_family_inheritance_binds_both_roles_and_keeps_agy_effort(_app: Application) {
+    use crate::roles;
+    project().await;
+    let id = running_task("Families").await;
+    let fake = wake_tests::fake("awake").await;
+    roles::set_hub(&json!({
+        "implementer":{"provider_instance_id":"codex","model":"astra"},
+        "reviewer":{"provider_instance_id":"claudeAgent","model":"opus","effort":"high"}
+    }))
+    .await
+    .unwrap();
+    let neon = json!({"provider_instance_id":"antigravity","model":"neon","effort":"high"});
+    roles::set_project(1, &json!({"implementer":neon,"reviewer":neon}))
+        .await
+        .unwrap();
+    roles::set_project(1, &json!({"reviewer":null}))
+        .await
+        .unwrap();
+    let project = roles::project_view(1).await.unwrap();
+    assert_eq!(project["reviewer"]["source"], "default");
+    assert_eq!(project["reviewer"]["model"], "opus");
+    assert_eq!(project["implementer"]["source"], "project");
+    assert_eq!(project["implementer"]["model"], "neon");
+    assert!(
+        roles::required_models(&*fake, id, 1)
+            .await
+            .unwrap_err()
+            .message
+            .contains("catalog")
+    );
+    wake_tests::catalog("list").await;
+    let required = roles::required_models(&*fake, id, 1).await.unwrap();
+    assert_eq!(required, ["gemini-4-neon", "claude-opus-5-5"]);
+    for (role, expected) in [
+        (
+            Role::Implementer,
+            turn_model("antigravity", &required[0], Some("high")),
+        ),
+        (
+            Role::Reviewer,
+            turn_model("claudeAgent", &required[1], Some("high")),
+        ),
+    ] {
+        let agent_id = store::agent_for(id, id, role, AgentScope::PerTaskGroup)
+            .await
+            .unwrap();
+        let agent = store::agent(agent_id).await.unwrap();
+        let frozen = roles::freeze(&*fake, id, 1, &agent, "Fix".into(), Uuid::new_v4())
+            .await
+            .unwrap();
+        assert_eq!(frozen.selection.turn_model(), expected);
+        assert!(matches!(frozen.target, TaskTurnTarget::New { model, .. } if model == expected));
+        assert_eq!(
+            store::agent(agent_id).await.unwrap().launch_selection(),
+            frozen.selection
+        );
+        assert_eq!(
+            roles::turns(agent_id).await.unwrap()[0]["model"],
+            expected.model
+        );
+    }
+    roles::set_project(1, &Value::Null).await.unwrap();
+    let saved = set_role(
+        id,
+        Role::Reviewer,
+        json!({"provider_instance_id":"grok","model":"grok","expected_revision":0}),
+    )
+    .await;
+    assert_eq!(saved["source"], "task");
+    assert_eq!(saved["model"], "grok");
+    assert_eq!(
+        roles::required_models(&*fake, id, 1).await.unwrap(),
+        ["gpt-6.10-astra", "grok-4.7"]
+    );
 }

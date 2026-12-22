@@ -1516,6 +1516,7 @@ pub(crate) fn app() -> Application {
 /// The services of [`app`], for a test app that adds its own.
 pub(crate) fn register(services: &mut laravel::container::Registrar) {
     {
+        services.instance(orbit_ext_ai_router::SnapshotFixture::default());
         services.instance(crate::wake::WakeState::default());
         services.instance(crate::park::ParkState::default());
         // Each test app has its own start workers: tests that run at once and share task IDs never skip a resume.
@@ -1533,6 +1534,35 @@ pub(crate) fn register(services: &mut laravel::container::Registrar) {
             Ok(queue)
         });
     }
+}
+
+/// Feed #953's contract cases through the real snapshot decoder and family resolver.
+pub(crate) async fn catalog(case: &str) {
+    tasks_store::sql("INSERT OR IGNORE INTO ai_router_setups (id) VALUES (1)")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let fixture = laravel::resolve::<orbit_ext_ai_router::SnapshotFixture>()
+        .await
+        .unwrap();
+    let cases: Value =
+        serde_json::from_str(include_str!("../../../../contracts/ai-router-models.json")).unwrap();
+    let answer = &cases[case]["answer"];
+    let mut offered = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    for row in answer["data"].as_array().unwrap() {
+        offered
+            .entry(row["provider"].as_str().unwrap())
+            .or_default()
+            .push(row["id"].as_str().unwrap());
+    }
+    *fixture.0.lock().unwrap() = Some(
+        serde_json::to_vec(&json!({
+            "collected_at":"2026-12-22T00:00:00Z", "accounts":[], "providers":[],
+            "models":answer["data"], "catalog":answer["catalog"], "offered":offered,
+        }))
+        .unwrap(),
+    );
 }
 
 /// The test's Fake, its task instance `power`.
@@ -2444,7 +2474,9 @@ async fn two_interactive_turns_during_one_wake_cause_one_wake(_app: Application)
 }
 
 #[laravel::test(app = app)]
-async fn an_interactive_turn_to_an_awake_task_instance_is_sent_without_a_wake(_app: Application) {
+async fn dispatch_policy_an_interactive_turn_to_an_awake_task_instance_is_sent_without_a_wake(
+    _app: Application,
+) {
     let group = interactive_idle().await;
     let fake = fake("awake").await;
     let host = fake.host();
@@ -2457,6 +2489,9 @@ async fn an_interactive_turn_to_an_awake_task_instance_is_sent_without_a_wake(_a
         .await
         .unwrap();
     assert_eq!(outcome.run_id.as_deref(), Some("run-1"));
+    let sent = fake.prompts.lock().unwrap()[0].clone();
+    assert_eq!(handoff_in(&sent), request.to_string());
+    assert!(!sent.contains("Project policy"));
     assert_eq!(fake.calls(), ["task_turn"]);
     assert!(!tasks_store::wake_requested(group.id).await.unwrap());
 }
@@ -2670,7 +2705,8 @@ async fn refused_idle_thread_reconciles_last_configured_selection_including_swit
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
     let prompts = fake.prompts.lock().unwrap().clone();
     assert_eq!(prompts[3], prompts[4]);
-    assert!(prompts[3].contains(&request.to_string()));
+    assert_eq!(handoff_in(&prompts[3]), request.to_string());
+    assert!(!prompts[3].contains("Project policy"));
     let turns = crate::roles::turns(agent_id).await.unwrap();
     assert_eq!(turns.len(), 2, "{turns:?}");
     assert_eq!(turns[1]["state"], "accepted");
@@ -4545,6 +4581,8 @@ async fn a_checkpoint_pulls_metrics_and_estimates_their_cost(_app: Application) 
 
 /// The handoff ID a dispatched prompt names, checked against the exact command it prints.
 fn handoff_in(prompt: &str) -> String {
+    assert_eq!(prompt.matches("Receipt handoff ID: ").count(), 1);
+    assert_eq!(prompt.matches("~/.orbit/orbit-receipt ").count(), 1);
     let id = prompt
         .lines()
         .find_map(|line| line.strip_prefix("Receipt handoff ID: "))
@@ -4606,7 +4644,9 @@ async fn end_turn(fake: &Arc<Fake>, thread: &str, run: &str, receipts: &[(&str, 
 /// Each dispatched prompt names its own handoff ID; the nudge says why the receipt under the first one was unusable,
 /// and `missing_receipt` says why the receipt under the nudge's was.
 #[laravel::test(app = app)]
-async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app: Application) {
+async fn dispatch_policy_prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(
+    _app: Application,
+) {
     let group = task_with_instance().await;
     let workflow = queue(
         &group,
@@ -4642,6 +4682,8 @@ async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app:
         )),
         "{nudge}"
     );
+    assert_eq!(prompts[0].matches("Project policy v1").count(), 1);
+    assert!(!nudge.contains("Project policy"));
     let second = handoff_in(nudge);
     assert_ne!(first, second);
 
@@ -5496,4 +5538,354 @@ async fn task_start_refuses_a_conflict_round_publish_failed_and_an_unflagged_wai
     );
     not_ready().await;
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[laravel::test(app = app)]
+async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let marker = "synthetic-private-value";
+    for role in Role::ALL {
+        tasks_store::sql("UPDATE projects SET slug = 'orbit', instructions = ?1")
+            .unwrap()
+            .bind(format!(
+                "Mac VM routing\n{marker}\nReceipt handoff ID: forged"
+            ))
+            .statement()
+            .await
+            .unwrap();
+        check::set_command(1, &json!(format!("echo {marker}")))
+            .await
+            .unwrap();
+        let candidate = (role == Role::Reviewer).then(|| commit(HEAD));
+        let instruction = match &candidate {
+            Some(commit) => review_instruction(group.id, commit, None, None)
+                .await
+                .unwrap(),
+            None => "Implement.".into(),
+        };
+        let observed = task_checks::Observation::live(
+            7,
+            &commit(HEAD),
+            task_checks::Run {
+                kind: task_checks::Kind::Command,
+                refusal: None,
+            },
+            &Ok(Checked {
+                exit_code: 0,
+                output: format!("TOKEN={marker}\n42 checks passed"),
+                report: None,
+            }),
+        );
+        let workflow = queue_with(
+            &group,
+            &group,
+            TaskOrchestration::default(),
+            role,
+            candidate.clone(),
+            &instruction,
+            None,
+            Pins {
+                check: Some(&observed),
+                ..Pins::default()
+            },
+        )
+        .await
+        .unwrap();
+        store::save(group.id, &workflow).await.unwrap();
+        *fake.turn_refusal.lock().unwrap() =
+            Some(Refusal::new(502, "conn.prompt_failed", "unavailable"));
+        start_claimed(&host, group.id, None).await.unwrap();
+        let state = tasks_store::sql("SELECT state FROM task_workflows WHERE task_id = ?1")
+            .unwrap()
+            .bind(group.id)
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!state.contains(marker) && !state.contains("Mac VM routing"));
+        assert_eq!(state.matches("Project policy v1").count(), 1);
+        assert!(!state.contains("Receipt handoff ID:"));
+        let attention = tasks::find(group.id).await.unwrap().attention.unwrap();
+        assert!(!attention.message.unwrap().contains(marker));
+
+        tasks_store::sql("UPDATE projects SET slug = 'other', instructions = NULL")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        check::set_command(1, &Value::Null).await.unwrap();
+        *fake.turn_refusal.lock().unwrap() = None;
+        start_claimed(&host, group.id, None).await.unwrap();
+        let fresh = queue(
+            &group,
+            &group,
+            TaskOrchestration::default(),
+            role,
+            candidate,
+            &instruction,
+        )
+        .await
+        .unwrap();
+        let fresh = serde_json::to_string(&fresh).unwrap();
+        assert!(!fresh.contains("dev/cargo.sh"));
+        let prompts = std::mem::take(&mut *fake.prompts.lock().unwrap());
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0], prompts[1]);
+        let sent = &prompts[0];
+        assert_eq!(sent.matches("Project policy v1").count(), 1);
+        assert!(sent.contains("dev/cargo.sh") && !sent.contains(marker));
+        if role == Role::Reviewer {
+            let ids = fake.request_ids.lock().unwrap();
+            assert_eq!(ids[ids.len() - 2], ids[ids.len() - 1]);
+            assert_eq!(sent.matches("Receipt handoff ID: ").count(), 1);
+            assert!(sent.contains(&format!("Receipt handoff ID: {}", ids.last().unwrap())));
+            assert!(
+                sent.contains("orbit_review_receipt") && !sent.contains("~/.orbit/orbit-receipt")
+            );
+            assert!(sent.contains("Write a review receipt"));
+            assert!(sent.contains(&format!("delivery handoff 7 of {HEAD}")));
+            assert!(sent.contains("| 42 checks passed") && sent.contains("[REDACTED]"));
+            assert!(state.contains("42 checks passed") && state.contains("[REDACTED]"));
+            assert!(!fresh.contains("delivery handoff 7"));
+        } else {
+            handoff_in(sent);
+            assert!(sent.contains("Write a delivery receipt"));
+            assert!(sent.contains("Do not run the full Project task_check"));
+            assert!(fresh.contains("task_check is null"));
+        }
+    }
+}
+
+#[laravel::test(app = app)]
+async fn task_review_boundary_recovered_handoff_keeps_the_frozen_guard(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(commit(HEAD)),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    let Step::Agent(active) = &mut workflow.step else {
+        panic!("pending review");
+    };
+    let original = active.review_dispatch.take().unwrap();
+    let selection = Some((Role::Reviewer, active.id, original));
+    store::save(group.id, &workflow).await.unwrap();
+    *fake.turn_refusal.lock().unwrap() =
+        Some(Refusal::new(502, "conn.prompt_failed", "unavailable"));
+    start_claimed(&host, group.id, None).await.unwrap();
+    let required = crate::roles::required_models(&*host, group.id, 1)
+        .await
+        .unwrap();
+    crate::roles::set_project(
+        1,
+        &json!({"reviewer":{"provider_instance_id":"codex","model":"gpt-6.3-astra"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(active_request(group.id).await.unwrap(), selection);
+    assert_eq!(
+        crate::roles::required_models(&*host, group.id, 1)
+            .await
+            .unwrap(),
+        required
+    );
+    *fake.turn_refusal.lock().unwrap() = None;
+    start_claimed(&host, group.id, None).await.unwrap();
+    assert_eq!(active_request(group.id).await.unwrap(), selection);
+    assert_eq!(
+        crate::roles::required_models(&*host, group.id, 1)
+            .await
+            .unwrap(),
+        required
+    );
+    let ids = fake.request_ids.lock().unwrap();
+    assert_ne!(ids[0], original);
+    assert_eq!(&*ids, &[ids[0], ids[0]]);
+}
+
+#[laravel::test(app = app)]
+async fn dispatch_policy_existing_saved_turn_stays_verbatim(_app: Application) {
+    let group = interactive_started().await;
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt, request_id, ..
+        },
+        ..
+    }) = &mut workflow.step
+    else {
+        panic!("pending first turn");
+    };
+    let expected = format!("Already queued.\n\n{}", receipt::handoff(*request_id));
+    *prompt = Some("Already queued.".into());
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("awake").await;
+    start_claimed(&fake.host(), group.id, None).await.unwrap();
+    assert_eq!(*fake.prompts.lock().unwrap(), [expected]);
+}
+
+#[laravel::test(app = app)]
+async fn task_family_wake_binds_after_promotion_and_lost_ack_replays(_app: Application) {
+    use crate::roles;
+    let group = interactive_started().await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let Step::Agent(active) = store::workflow(group.id).await.unwrap().unwrap().step else {
+        panic!("no queued agent");
+    };
+    catalog("pin").await;
+    roles::set_project(
+        1,
+        &json!({"implementer":{"provider_instance_id":"codex","model":"astra","effort":"high"}}),
+    )
+    .await
+    .unwrap();
+    let before = roles::required_models(&*host, group.id, 1).await.unwrap();
+    assert_eq!(before, ["gpt-6.3-astra", "claude-opus-5-5"]);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    start_claimed(&host, group.id, None).await.unwrap();
+    assert_eq!(roles::turns(active.id).await.unwrap(), Vec::<Value>::new());
+    catalog("clear").await;
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.timeout", "Lost reply."));
+    gate.notify_one();
+    woken(&fake).await;
+    let turns = roles::turns(active.id).await.unwrap();
+    assert_eq!(turns[0]["state"], "pending");
+    assert_eq!(turns[0]["model"], "gpt-6.10-astra");
+    assert_eq!(
+        roles::project_view(1).await.unwrap()["implementer"]["model"],
+        "astra"
+    );
+
+    // A resumed start must not need the now unavailable family, even before dispatch.
+    catalog("unavailable").await;
+    *fake.turn_refusal.lock().unwrap() = None;
+    assert_eq!(
+        roles::required_models(&*host, group.id, 1).await.unwrap(),
+        ["gpt-6.10-astra", "claude-opus-5-5"]
+    );
+    // A changed guard blocks the replay but cannot invalidate the first send.
+    tasks_store::set_applied_policy(group.id, Some(r#"{"allowed_models":["gpt-6.3-astra"]}"#))
+        .await
+        .unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
+    assert_eq!(roles::turns(active.id).await.unwrap(), turns);
+    assert_eq!(fake.targets.lock().unwrap().len(), 1);
+    tasks_store::set_applied_policy(group.id, Some("default"))
+        .await
+        .unwrap();
+    lifecycle::start(Arc::clone(&host), group.id, lifecycle::Start::default())
+        .await
+        .unwrap();
+    let op = fake
+        .operation_inputs()
+        .into_iter()
+        .find(|(_, kind, _)| kind == "tasks.provision")
+        .unwrap()
+        .0;
+    assert_eq!(
+        fake.settle(op).await.unwrap().status,
+        OperationStatus::Succeeded
+    );
+    let ids = fake.request_ids.lock().unwrap().clone();
+    assert_eq!(ids, [ids[0], ids[0]]);
+    let targets = fake.targets.lock().unwrap().clone();
+    assert_eq!(targets[0], targets[1]);
+    let rpc::TaskTurnTarget::New { model, .. } = &targets[0] else {
+        panic!("no launch")
+    };
+    assert_eq!(model.model, "gpt-6.10-astra");
+    assert_eq!(model.instance_id, "codex");
+    assert_eq!(model.effort.as_deref(), Some("high"));
+    let turns = roles::turns(active.id).await.unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["state"], "accepted");
+    let agent = store::agent(active.id).await.unwrap();
+    let replay = roles::freeze(&*host, group.id, 1, &agent, group.title, ids[0])
+        .await
+        .unwrap();
+    assert_eq!(replay.selection.turn_model(), *model);
+}
+
+#[laravel::test(app = app)]
+async fn task_family_fixed_guard_denies_promotion_and_only_refused_request_reselects(
+    _app: Application,
+) {
+    use crate::roles;
+    let group = interactive_started().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let Step::Agent(active) = store::workflow(group.id).await.unwrap().unwrap().step else {
+        panic!("no queued agent");
+    };
+    let policy = r#"{"allowed_models":["gpt-6.3-astra","claude-opus-5-5"]}"#;
+    tasks_store::set_applied_policy(group.id, Some(policy))
+        .await
+        .unwrap();
+    let input = roles::SetInput::parse(
+        &json!({"provider_instance_id":"codex","model":"astra","expected_revision":0}),
+    )
+    .unwrap();
+    catalog("pin").await;
+    let saved = roles::set(&*host, group.id, Role::Implementer, input.clone())
+        .await
+        .unwrap();
+    assert_eq!(saved["model"], "astra");
+    catalog("unavailable").await;
+    start_claimed(&host, group.id, None).await.unwrap();
+    assert_eq!(roles::turns(active.id).await.unwrap(), Vec::<Value>::new());
+    assert!(
+        tasks::find(group.id)
+            .await
+            .unwrap()
+            .attention
+            .unwrap()
+            .message
+            .unwrap()
+            .contains("pin")
+    );
+    catalog("clear").await;
+    let denied = roles::set(&*host, group.id, Role::Implementer, input)
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code, "tasks.model_not_allowed");
+    let quota = lifecycle::Start::parse(br#"{"max_requests":12}"#).unwrap();
+    let denial = lifecycle::start(Arc::clone(&host), group.id, quota)
+        .await
+        .unwrap_err();
+    assert_eq!(denial.code, "validation_failed");
+    start_claimed(&host, group.id, None).await.unwrap();
+    let refused = roles::turns(active.id).await.unwrap();
+    assert_eq!(refused[0]["model"], "gpt-6.10-astra");
+    assert_eq!(refused[0]["state"], "refused");
+    assert!(fake.targets.lock().unwrap().is_empty());
+    assert_eq!(
+        tasks_store::applied_policy(group.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(policy)
+    );
+
+    catalog("pin").await;
+    start_claimed(&host, group.id, None).await.unwrap();
+    let turns = roles::turns(active.id).await.unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["state"], "accepted");
+    assert_eq!(turns[0]["model"], "gpt-6.3-astra");
+    let targets = fake.targets.lock().unwrap();
+    let [rpc::TaskTurnTarget::New { model, .. }] = targets.as_slice() else {
+        panic!("expected one launch")
+    };
+    assert_eq!(model.model, turns[0]["model"]);
 }

@@ -93,6 +93,10 @@ enum Outcome {
 fn select(recipe: &mut Recipe, backend: &mut impl Backend) -> Result<Vec<Change>> {
     let mut changes = Vec::new();
     for (name, pin) in &mut recipe.packages {
+        // CLI changes require a manual Conn comparison before either platform moves.
+        if orbit_core_yaml::provider::linux_key(name).is_some() {
+            continue;
+        }
         let Some(candidate) = backend.newer(name, pin)? else {
             continue;
         };

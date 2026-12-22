@@ -476,11 +476,13 @@ mod tests {
         let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
         assert!(known.supports(crate::DNS_CONVERGE_CAPABILITY));
         assert!(known.supports(crate::POLAR_CI_ARTIFACT_CAPABILITY));
+        assert!(known.supports(crate::POLAR_MULTI_APP_CAPABILITY));
         let mut legacy = report;
         legacy.as_object_mut().unwrap().remove("capabilities");
         let known: KnownRoles = serde_json::from_value(legacy).unwrap();
         assert!(!known.supports(crate::DNS_CONVERGE_CAPABILITY));
         assert!(!known.supports(crate::POLAR_CI_ARTIFACT_CAPABILITY));
+        assert!(!known.supports(crate::POLAR_MULTI_APP_CAPABILITY));
         assert!(known.knows("dns"), "roles and capabilities are read apart");
     }
 
@@ -653,6 +655,7 @@ mod tests {
 
         let mut s = state();
         s.station_observation = Some(StationObservation {
+            provider_cli_pending: false,
             install: StationInstall::Mismatched,
             active: Some("0.7.7".into()),
             instances: BTreeMap::from([

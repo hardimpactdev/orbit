@@ -93,8 +93,10 @@ whose events did not change, so `git diff` shows only real changes. The catalog 
 without `--check` refresh the Codex, Antigravity and Claude catalogs. Merge the T3 server's
 `model-manifest.json` into `crates/conn-server/src/model_manifest/bundled.json`; never copy it
 over, because Conn keeps its own `grok` entry, which T3 no longer has.
-The `cargo test` replays then hold them in CI. New models reach users with a Conn Server
-release.
+The `cargo test` replays then hold them in CI. A Conn Server release updates the adapter
+manifest, including profiles, options and CLI compatibility ranges. Keep
+`crates/conn-provider/src/offline_families.json` in sync with the bundled models for cold
+starts. The Hub can publish new releases independently when the local CLI supports them.
 
 ### When an audit tool is red
 
