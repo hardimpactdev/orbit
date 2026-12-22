@@ -1,4 +1,4 @@
-use super::{Owned, Settings, Step, egress};
+use super::{Settings, Step};
 
 /// The Gateway's desired state for the forwarder and its container configuration.
 #[derive(Clone, Copy)]
@@ -11,41 +11,8 @@ fn unit(s: &Settings) -> String {
     format!("{}-ai-forwarder.service", s.prefix)
 }
 
-pub(super) fn install(s: &Settings) -> [Step; 2] {
-    let unit = unit(s);
-    let binary = egress::binary(s);
-    let environment = format!("{}/agent.env", s.etc());
-    [
-        Step::File {
-            owned: Owned::root(format!("/etc/systemd/system/{unit}"), 0o644),
-            content: format!(
-                "# Managed by Orbit.\n[Unit]\nDescription=Orbit model forwarder\n\
-                 After=network-online.target incus.service\nWants=network-online.target\nStartLimitIntervalSec=0\n\
-                 [Service]\nEnvironmentFile={environment}\nExecStart={binary} ai-forwarder\n\
-                 Restart=on-failure\nRestartSec=2\nNoNewPrivileges=yes\nProtectSystem=strict\n\
-                 ProtectHome=yes\nPrivateTmp=yes\nCapabilityBoundingSet=\n\
-                 [Install]\nWantedBy=multi-user.target\n"
-            ),
-            check: None,
-        },
-        Step::Service {
-            unit,
-            restart_when: vec![binary, environment],
-            reload_when: vec![],
-        },
-    ]
-}
-
 pub(super) fn uninstall(s: &Settings) -> [Step; 1] {
     [Step::RemoveUnit { unit: unit(s) }]
-}
-
-pub(super) fn steps(s: &Settings) -> Vec<Step> {
-    if enabled(s) {
-        install(s).into()
-    } else {
-        uninstall(s).into()
-    }
 }
 
 fn marker(s: &Settings) -> String {
@@ -85,7 +52,7 @@ pub(crate) fn reconcile(ctx: &super::super::Context, activation: Activation) -> 
         }
         save(s, activation)?;
         firewall::sync(s, None)?;
-        super::run(&steps(s))?;
+
         let Some(gateway) = access::bridge_gateway(s)? else {
             return Ok(());
         };

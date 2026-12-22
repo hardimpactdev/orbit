@@ -348,12 +348,35 @@ fn is_obsolete_provider(provider: &Item) -> bool {
         })
 }
 
+/// Keep the same Instance credential and services URL without configuring
+/// any model provider or overriding personal provider credentials.
+pub fn annotation_files(gateway: Ipv4Addr, token: &str) -> [(&'static str, Option<String>); 3] {
+    [
+        (
+            MODEL_ENV,
+            Some(format!(
+                "ORBIT_MODEL_KEY={token}\n{}",
+                services_url(gateway)
+            )),
+        ),
+        (
+            MODEL_DROP_IN,
+            Some(format!("[Service]\nEnvironmentFile=-{MODEL_ENV}\n")),
+        ),
+        (CODEX_CONFIG, None),
+    ]
+}
+
+fn services_url(gateway: Ipv4Addr) -> String {
+    format!("ORBIT_SERVICES_URL=http://{gateway}:{}\n", crate::PORT)
+}
+
 /// Desired files for Conn model routing. Absent contents remove the file, including from copied seeds.
 pub fn model_files(config: Option<(Ipv4Addr, &str)>) -> [(&'static str, Option<String>); 3] {
     [
         (
             MODEL_ENV,
-            config.map(|(gateway, token)| crate::container_environment(gateway, token)),
+            config.map(|(gateway, token)| format!("{}{}", crate::container_environment(gateway, token), services_url(gateway))),
         ),
         (
             MODEL_DROP_IN,

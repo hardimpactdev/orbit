@@ -6,6 +6,11 @@
 //! A Mac should request a fresh snapshot at VM provisioning, since the first clone can arrive
 //! after the forwarder starts. Each request rechecks the authenticated node and the Instance, including after teardown.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use axum::{
     body::{Body, Bytes},
     http::{HeaderValue, Response, StatusCode, Uri, header},
@@ -165,6 +170,8 @@ fn upstream_failed() -> Refusal {
 #[derive(Default)]
 pub(crate) struct GuardResponder {
     worker: tokio::sync::Mutex<Option<Worker>>,
+    credentials: tokio::sync::OnceCell<()>,
+    models_enabled: Arc<AtomicBool>,
 }
 
 struct Worker {
@@ -177,6 +184,12 @@ impl GuardResponder {
         let mut worker = self.worker.lock().await;
         let enabled = host.extension_enabled(crate::SLUG).await? && configured(&*host).await?;
         let nats = host.nats()?;
+        self.models_enabled.store(enabled, Ordering::Release);
+        self.credentials
+            .get_or_try_init(|| {
+                start_credentials(host.clone(), &nats, Arc::clone(&self.models_enabled))
+            })
+            .await?;
         if enabled {
             if !worker.as_mut().is_some_and(|worker| {
                 matches!(
@@ -211,11 +224,47 @@ pub(crate) async fn configured(host: &dyn Host) -> HostResult<bool> {
         .is_some())
 }
 
+// Linux annotations use the same issued credentials even when there is no
+// model configuration. Keep the responder independent of the model worker.
+async fn start_credentials(
+    host: Inject<dyn Host>,
+    nats: &async_nats::Client,
+    models_enabled: Arc<AtomicBool>,
+) -> HostResult<()> {
+    use laravel::context::Context;
+    use laravel_core::context::Internals as _;
+    let mut credentials = NodeRequests::subscribe(
+        nats,
+        orbit_ai_forwarder::credential_subject(host.subject_prefix(), "*"),
+    )
+    .await
+    .map_err(|_| guard_unavailable())?;
+    nats.flush().await.map_err(|_| guard_unavailable())?;
+    let shutting_down = Context::current().ok_or_else(guard_unavailable)?.shutdown();
+    laravel::task::background(async move {
+        tokio::select! {
+            biased;
+            () = shutting_down => (),
+            () = credentials.serve(64, |request| {
+                let scope = if models_enabled.load(Ordering::Acquire) {
+                    CredentialScope::All
+                } else {
+                    CredentialScope::LinuxOnly
+                };
+                answer_credential(&*host, request, scope)
+            }) =>
+                orbit_gateway_core::ready::fail("AI Router credential subscription", "the subscription ended"),
+        }
+        Ok(())
+    }).map_err(|_| guard_unavailable())?;
+    Ok(())
+}
+
 async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> HostResult<Worker> {
     use laravel::context::Context;
     use laravel_core::context::Internals as _;
     use orbit_ai_forwarder::{
-        GuardStore, activation_subject, credential_subject, snapshot_subject, task_guard_subject,
+        GuardStore, activation_subject, snapshot_subject, task_guard_subject,
     };
 
     let prefix = host.subject_prefix();
@@ -229,9 +278,6 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
         .await
         .map_err(|_| guard_unavailable())?;
     let mut tasks = NodeRequests::subscribe(nats, task_guard_subject(prefix, "*"))
-        .await
-        .map_err(|_| guard_unavailable())?;
-    let mut credentials = NodeRequests::subscribe(nats, credential_subject(prefix, "*"))
         .await
         .map_err(|_| guard_unavailable())?;
     nats.flush().await.map_err(|_| guard_unavailable())?;
@@ -253,8 +299,6 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
             }
         };
         let task_admissions = tasks.serve(64, |request| answer_task(&*host, &store, request));
-        let credential_requests =
-            credentials.serve(64, |request| answer_credential(&*host, request));
         tokio::select! {
             biased;
             _ = &mut cancel => (),
@@ -268,15 +312,10 @@ async fn start_responder(host: Inject<dyn Host>, nats: &async_nats::Client) -> H
                 "AI Router task guard subscription",
                 "the subscription ended",
             ),
-            () = credential_requests => orbit_gateway_core::ready::fail(
-                "AI Router credential subscription",
-                "the subscription ended",
-            ),
         }
         let _ = guards.unsubscribe().await;
         let _ = activation.unsubscribe().await;
         let _ = tasks.unsubscribe().await;
-        let _ = credentials.unsubscribe().await;
         let _ = nats.flush().await;
         let _ = finished.send(());
         Ok(())
@@ -311,8 +350,18 @@ async fn answer_task(
         .map_err(|_| guard_unavailable())
 }
 
-async fn answer_credential(host: &dyn Host, request: NodeRequest) -> HostResult<()> {
-    let decision = credential_decision(host, &request.node, &request.payload).await;
+#[derive(Clone, Copy)]
+pub(super) enum CredentialScope {
+    LinuxOnly,
+    All,
+}
+
+async fn answer_credential(
+    host: &dyn Host,
+    request: NodeRequest,
+    scope: CredentialScope,
+) -> HostResult<()> {
+    let decision = credential_decision(host, &request.node, &request.payload, scope).await;
     request
         .reply
         .json(&decision)
@@ -325,10 +374,16 @@ pub(super) async fn credential_decision(
     host: &dyn Host,
     node: &str,
     payload: &[u8],
+    scope: CredentialScope,
 ) -> CredentialDecision {
     use crate::credentials::InstanceCredentials;
 
     let result = match host.node(node).await {
+        Ok(Some(facts))
+            if facts.platform == "macos" && matches!(scope, CredentialScope::LinuxOnly) =>
+        {
+            Ok(CredentialDecision::Unavailable)
+        }
         Ok(Some(facts)) => match admitted_request(&facts, payload) {
             Some(CredentialRequest::Fetch { instance_id }) => {
                 InstanceCredentials::fetch(host, node, instance_id).await

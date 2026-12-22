@@ -141,6 +141,19 @@ async fn teardown(id: i64) {
 
 #[tokio::test]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_proxy_merge_disabled_models_keep_linux_credentials() {
+    let (live, app, keys) = hub().await;
+    app.scope(async || {
+        let ([node, _], (id, _, _)) = fleet(&live, &keys).await;
+        let (key, _) = issued(&node, id).await;
+        crate::api::extensions::disable("ai-router").await.unwrap();
+        assert_eq!(issued(&node, id).await.0, key);
+        assert!(matches!(node.check(&key).await, CredentialDecision::Verified {instance_id, ..} if instance_id == id));
+    }).await;
+}
+
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_ai_router_credentials_are_random_per_instance_and_revocation_is_durable() {
     let (live, app, keys) = hub().await;
     app.scope(async || {

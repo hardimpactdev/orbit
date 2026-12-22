@@ -210,6 +210,16 @@ impl Host for System {
         quiet("systemctl", &["restart", unit])
     }
 
+    fn replace_proxy(&mut self, unit: &str) -> bool {
+        // ExecReload signals the current main process. It keeps both listeners
+        // until its successor has bound and answered its own readiness probe.
+        if self.active(unit) {
+            quiet("systemctl", &["reload", unit])
+        } else {
+            self.restart(unit)
+        }
+    }
+
     fn main_pid(&mut self, unit: &str) -> Option<u32> {
         output(
             "systemctl",

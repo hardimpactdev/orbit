@@ -361,11 +361,18 @@ const SHOW: &str = "--property=Id,UnitFileState,ActiveState,NeedDaemonReload,Exe
 
 /// What `systemctl show` reports for `units`.
 fn read_units(units: &[&str]) -> BTreeMap<String, Unit> {
+    read_units_with_timeout(units, std::time::Duration::from_secs(30))
+}
+
+pub(super) fn read_unit_with_timeout(unit: &str, timeout: std::time::Duration) -> Option<Unit> {
+    read_units_with_timeout(&[unit], timeout).remove(unit)
+}
+
+fn read_units_with_timeout(units: &[&str], timeout: std::time::Duration) -> BTreeMap<String, Unit> {
     if units.is_empty() {
         return BTreeMap::new();
     }
-    let mut command =
-        orbit_command::BoundedCommand::new("systemctl", std::time::Duration::from_secs(30));
+    let mut command = orbit_command::BoundedCommand::new("systemctl", timeout);
     command
         .args(["show", SHOW, "--"])
         .args(units)

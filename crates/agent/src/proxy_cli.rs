@@ -1,10 +1,185 @@
-//! Argument parsing for `orbit-agent proxy --listen <addr:port> [--cidr <ipv4/prefix>] [--upstream-proxy <url>]`.
+//! Linux listeners and process handover for `orbit-agent proxy --listen <addr:port> [--cidr <ipv4/prefix>] [--upstream-proxy <url>]`.
 
 use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
+use orbit_agent_tools::agent_install::swap;
 use orbit_proxy::{Config, Ipv4Cidr, UpstreamProxy};
+use tokio::net::{TcpListener, TcpSocket};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+
+fn bind(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.set_reuseport(true)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
+}
+
+pub(crate) async fn serve(args: &[OsString]) -> anyhow::Result<()> {
+    let config = parse(args)?;
+    let address = config.listen;
+    let services = match std::env::var("ORBIT_PROXY_SERVICES") {
+        Ok(value) => value.parse::<SocketAddr>()?,
+        Err(_) => swap::services_addr(address),
+    };
+    anyhow::ensure!(
+        address.ip() == services.ip(),
+        "both listeners must use the bridge gateway"
+    );
+    let mut reload = signal(SignalKind::hangup())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let (retire, shutdown) = watch::channel(());
+    let internet = bind(address)?;
+    let servers = async {
+        match bind(services) {
+            Ok(listener) => serve_pair(config, internet, listener, shutdown).await,
+            // The *previous* updater runs from the previous release. It may
+            // launch this binary under the split unit before role convergence.
+            // Only the old forwarder can own 8319 during that interval.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse && awaiting_cutover(&config) =>
+            {
+                tracing::info!(
+                    "old forwarder still owns the services listener until role convergence"
+                );
+                let mut shutdown = shutdown;
+                orbit_proxy::serve_listener(
+                    internet,
+                    config,
+                    Arc::new(orbit_proxy::SystemDialer),
+                    async {
+                        let _ = shutdown.changed().await;
+                    },
+                )
+                .await?;
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    };
+    tokio::pin!(servers);
+    let replacement = async {
+        while reload.recv().await.is_some() {
+            match tokio::task::spawn_blocking(move || replace(address, services)).await {
+                Ok(Ok(())) => break,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "proxy replacement failed, keeping current listeners")
+                }
+                Err(error) => tracing::warn!(%error, "proxy replacement task failed"),
+            }
+        }
+    };
+    tokio::select! {
+        result = &mut servers => { result?; return Ok(()); }
+        // An explicit stop (including a failed cutover) must release both
+        // addresses promptly. Only a successful HUP retires into a drain.
+        _ = terminate.recv() => return Ok(()),
+        _ = tokio::signal::ctrl_c() => return Ok(()),
+        () = replacement => {}
+    }
+    retire.send_replace(());
+    servers.await?;
+    Ok(())
+}
+
+fn awaiting_cutover(config: &Config) -> bool {
+    if std::env::var_os("ORBIT_PROXY_SERVICES").is_some()
+        || std::env::var_os("INVOCATION_ID").is_none()
+    {
+        return false;
+    }
+    let Some(prefix) = config
+        .owner_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|user| user.strip_suffix("-proxy"))
+    else {
+        return false;
+    };
+    let unit = format!("{prefix}-ai-forwarder.service");
+    std::path::Path::new("/etc/systemd/system")
+        .join(&unit)
+        .is_file()
+        && crate::executor::roles::check::read_unit(&unit).is_some_and(|u| u.main_pid.is_some())
+}
+
+async fn serve_pair(
+    config: Config,
+    internet: TcpListener,
+    listener: TcpListener,
+    mut shutdown: watch::Receiver<()>,
+) -> anyhow::Result<()> {
+    let door = crate::ai_forwarder::services(&config)?;
+    let address = config.listen;
+    let subnet = config.client_cidr;
+    let mut other = shutdown.clone();
+    tokio::try_join!(
+        orbit_proxy::serve_listener(
+            internet,
+            config,
+            Arc::new(orbit_proxy::SystemDialer),
+            async {
+                let _ = shutdown.changed().await;
+            }
+        ),
+        door.serve_until(
+            listener,
+            move |peer| subnet.contains(peer),
+            Some(address.ip()),
+            async {
+                let _ = other.changed().await;
+            }
+        ),
+    )?;
+    Ok(())
+}
+
+// The supervisor tracks only the accepting process. systemd-notify waits for
+// the manager's barrier before we close either listener or leave the unit.
+fn replace(internet: SocketAddr, services: SocketAddr) -> anyhow::Result<()> {
+    let mut args = std::env::args_os();
+    let binary = args.next().context("missing stable agent path")?;
+    let mut candidate = std::process::Command::new(binary);
+    candidate
+        .args(args)
+        .env("ORBIT_PROXY_SERVICES", services.to_string());
+    let mut child = candidate.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            bail!("proxy candidate exited with {status}");
+        }
+        if swap::services_ready(services, child.id())
+            && std::net::TcpStream::connect_timeout(&internet, Duration::from_millis(500)).is_ok()
+        {
+            let mut notify =
+                orbit_command::BoundedCommand::new("systemd-notify", Duration::from_secs(3));
+            // The pre-merge unit did not request notification access. After
+            // daemon-reload it has access but its environment predates the unit.
+            if std::env::var_os("NOTIFY_SOCKET").is_none() {
+                notify.env("NOTIFY_SOCKET", "/run/systemd/notify");
+            }
+            notify.args([format!("--pid={}", child.id())]);
+            if notify.run().is_ok_and(|out| out.success()) {
+                return Ok(());
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    bail!("candidate did not take over both listeners")
+}
 
 /// Parses the arguments after `orbit-agent proxy` into an [`orbit_proxy::Config`].
 ///
@@ -166,3 +341,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod merge_tests;

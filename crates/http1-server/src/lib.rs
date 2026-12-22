@@ -45,6 +45,8 @@ pub struct Limits {
     pub keep_alive: bool,
     /// Whether a response may upgrade the connection (`CONNECT` tunnels, websockets).
     pub upgrades: bool,
+    /// Wait for all admitted connections, including upgraded tunnels, on shutdown.
+    pub drain: Option<Duration>,
 }
 
 impl Limits {
@@ -57,6 +59,7 @@ impl Limits {
             connection_timeout: None,
             keep_alive: true,
             upgrades: false,
+            drain: None,
         }
     }
 
@@ -79,6 +82,14 @@ impl Limits {
     #[must_use]
     pub const fn with_upgrades(mut self) -> Self {
         self.upgrades = true;
+        self
+    }
+
+    /// Both bridge listeners retire together. The process exits when the last
+    /// slot is released or the fifteen minute drain budget expires.
+    #[must_use]
+    pub const fn drain_on_replacement(mut self) -> Self {
+        self.drain = Some(Duration::from_mins(15));
         self
     }
 
@@ -371,7 +382,8 @@ where
     tokio::pin!(shutdown);
     loop {
         let accepted = tokio::select! {
-            () = &mut shutdown => return Ok(()),
+            biased;
+            () = &mut shutdown => break,
             accepted = listener.accept() => accepted,
         };
         let (stream, addr) = match accepted {
@@ -389,7 +401,8 @@ where
                     let wait = backoff.next_wait();
                     tracing::warn!(%error, ?wait, "accept failed; backing off");
                     tokio::select! {
-                        () = &mut shutdown => return Ok(()),
+                        biased;
+                        () = &mut shutdown => break,
                         () = tokio::time::sleep(wait) => continue,
                     }
                 }
@@ -400,7 +413,8 @@ where
             continue;
         };
         let permit = tokio::select! {
-            () = &mut shutdown => return Ok(()),
+            biased;
+            () = &mut shutdown => break,
             permit = Arc::clone(&slots).acquire_owned() => permit,
         };
         let Ok(permit) = permit else {
@@ -416,6 +430,17 @@ where
             }
         });
     }
+    drop(listener);
+    if let Some(budget) = limits.drain {
+        let count = u32::try_from(limits.max_connections).map_err(io::Error::other)?;
+        if tokio::time::timeout(budget, slots.acquire_many(count))
+            .await
+            .is_err()
+        {
+            tracing::warn!("proxy drain limit reached");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

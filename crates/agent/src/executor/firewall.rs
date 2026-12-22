@@ -181,9 +181,7 @@ pub fn host_policy_for(
     } else {
         Vec::new()
     };
-    if roles::ai_forwarder::enabled(&effective)
-        && installed_roles.iter().any(|role| role == "app-dev")
-    {
+    if installed_roles.iter().any(|role| role == "app-dev") {
         bridge_input_ports.push(orbit_ai_forwarder::PORT);
     }
     let mut role_ports = Vec::new();
@@ -2250,7 +2248,7 @@ Port invalid
         assert_eq!(policy.wireguard_interface.as_deref(), Some("orbit"));
         assert_eq!(policy.wireguard_ports, vec![51821]);
         assert_eq!(policy.incus_bridge.as_deref(), Some("orbitinst0"));
-        assert_eq!(policy.bridge_input_ports, vec![3128, 1125, 8443]);
+        assert_eq!(policy.bridge_input_ports, vec![3128, 1125, 8443, 8319]);
         assert_eq!(
             policy.role_ports,
             vec![

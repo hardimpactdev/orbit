@@ -6,7 +6,7 @@
 //!
 //! - the guard ACL [`guard_acl`], in the default profile: egress ONLY to the node's bridge gateway
 //!   on the explicit bridge service ports (the `orbit-proxy` egress proxy on port 3128, and on `app-dev`
-//!   Mailpit's SMTP port), and ingress ONLY from the node over the bridge (Caddy and the agent).
+//!   the services door and Mailpit's SMTP port), and ingress ONLY from the node over the bridge (Caddy and the agent).
 //!   Containers get no raw internet, no LAN, no WireGuard, and no direct access to the node's
 //!   PostgreSQL or Reverb servers.
 //! - the Instance's own ACL [`instance_acl`], on its NIC from its create ([`instance_nic`]): egress
@@ -41,15 +41,13 @@ pub fn instance_nic(s: &Settings, instance_id: u64) -> BTreeMap<String, String> 
 }
 
 /// The TCP ports on the Instance bridge's gateway address that every container of `flavor` may
-/// reach: the egress proxy on 3128, plus Mailpit SMTP and the model forwarder for development Instances.
+/// reach: the egress proxy on 3128, plus Mailpit SMTP and the services door for development Instances.
 pub fn bridge_ports(s: &Settings, flavor: Flavor) -> BTreeSet<u16> {
     let s = s.effective();
     let mut ports = BTreeSet::from([egress::PORT]);
     if flavor == Flavor::Development {
         ports.insert(s.mailpit_smtp_port);
-        if super::ai_forwarder::enabled(&s) {
-            ports.insert(orbit_ai_forwarder::PORT);
-        }
+        ports.insert(orbit_ai_forwarder::PORT);
     }
     ports
 }
@@ -225,7 +223,7 @@ mod tests {
         s.mailpit_smtp_port = 1125;
         assert_eq!(
             bridge_ports(&s, Flavor::Development),
-            BTreeSet::from([1125, 3128])
+            BTreeSet::from([1125, 3128, orbit_ai_forwarder::PORT])
         );
         super::super::ai_forwarder::save(&s, super::super::ai_forwarder::Activation::Enabled)
             .unwrap();

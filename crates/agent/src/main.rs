@@ -226,13 +226,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
         // run in its own `<prefix>-proxy.service` unit for process isolation across agent upgrades.
         cli::LinuxAction::Proxy(tail) => {
             init_service_tracing();
-            let config = proxy_cli::parse(&tail)?;
-            tokio::runtime::Runtime::new()?.block_on(orbit_proxy::serve(config))?;
-            Ok(std::process::ExitCode::SUCCESS)
-        }
-        cli::LinuxAction::AiForwarder => {
-            init_service_tracing();
-            tokio::runtime::Runtime::new()?.block_on(ai_forwarder::serve())?;
+            tokio::runtime::Runtime::new()?.block_on(proxy_cli::serve(&tail))?;
             Ok(std::process::ExitCode::SUCCESS)
         }
         // The agent Tool's swap and node.remove finish run this binary in their own transient units.
@@ -611,7 +605,7 @@ async fn serve() -> anyhow::Result<()> {
         connected.clone(),
         egress_policy::directory(&executor::roles::egress::user(&ctx.roles)),
     ));
-    let model_forwarding = tokio::spawn(ai_forwarder::watch_activation(
+    let model_forwarding = tokio::spawn(ai_forwarder::run(
         client.clone(),
         std::sync::Arc::clone(&ctx),
         connected,
