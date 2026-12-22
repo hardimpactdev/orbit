@@ -20,6 +20,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
+/// Spawns may overlap each other, but not a unit test checking last-close flock release.
+#[cfg(test)]
+pub(crate) static TEST_SPAWNS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// A concurrent spawn can temporarily own even a close-on-exec descriptor until exec.
+/// Exclude just the spawn syscall while dropping a lock whose release we check immediately.
+#[cfg(test)]
+pub(crate) fn drop_lock<T>(lock: T) {
+    let _guard = TEST_SPAWNS.write().expect("spawn barrier");
+    drop(lock);
+}
+
 /// `POSIX_SPAWN_SETSID` from `<spawn.h>` (not in `libc`).
 const POSIX_SPAWN_SETSID: libc::c_int = 0x0400;
 
@@ -242,6 +254,8 @@ pub fn spawn_detached(
     }
 
     let mut pid: libc::pid_t = 0;
+    #[cfg(test)]
+    let spawn = TEST_SPAWNS.read().expect("spawn barrier");
     // SAFETY: every pointer is valid for the call: the path and argv strings live in
     // `argv_owned`, `argv` is NULL-terminated, `environ` is this process's NULL-terminated
     // environment, and `actions` and `attr` are initialized.
@@ -256,6 +270,8 @@ pub fn spawn_detached(
             envp.cast_const(),
         )
     };
+    #[cfg(test)]
+    drop(spawn);
     check(rc, "posix_spawn")?;
     // The child has its copies now; these ends close here.
     drop((out_write, err_write, inherited));

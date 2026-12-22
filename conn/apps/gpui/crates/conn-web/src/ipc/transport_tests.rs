@@ -140,7 +140,7 @@ fn the_lock_holder_writes_its_pid_and_probes_read_it() {
         matches!(HostLock::acquire(&dir), Err(IpcError::AlreadyRunning)),
         "a second holder is refused"
     );
-    drop(lock);
+    crate::spawn::drop_lock(lock);
     assert!(!host_lock_is_held(&dir).expect("probe"), "released");
     assert_eq!(host_lock_holder_pid(&dir).expect("pid"), None, "nobody");
     // A stale pid left in the file says nothing once the lock is free.

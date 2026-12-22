@@ -9,7 +9,7 @@
 //! with no client. Flags tune them: `--fake-archive-other` (another build's `HELLO`),
 //! `--fake-no-profile`, `--fake-lock-delay-ms`, `--fake-linger-ms` (stay alive after letting go
 //! of everything on `Replaced`), `--fake-marker-dir` (one file per spawn) and
-//! `--fake-grace-ms`.
+//! `--fake-grace-ms`. `--fake-adopt-staging` records descriptor flags across adoption.
 //!
 //! The tests run one at a time (`harness = false`), like `ipc_shm`, so no child inherits another
 //! test's socket. Every host a test starts is shut down or exits on its own grace before the next
@@ -40,6 +40,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const FAKE: &str = "--fake-host";
+// A lock probe briefly holds LOCK_EX. Bound retries well below the 400 ms for which
+// a_lock_held_with_no_winner_is_waited_out_then_launched_again simulates a real rival.
+const LOCK_RETRY_LIMIT: Duration = Duration::from_millis(100);
+const LOCK_RETRY_POLL: Duration = Duration::from_millis(2);
 const STALL: Duration = Duration::from_millis(600);
 
 const TESTS: &[(&str, fn())] = &[
@@ -122,6 +126,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_lock_held_with_no_winner_is_waited_out_then_launched_again",
         a_lock_held_with_no_winner_is_waited_out_then_launched_again,
+    ),
+    (
+        "a_staged_host_adopts_the_inherited_lock",
+        a_staged_host_adopts_the_inherited_lock,
     ),
     (
         "a_staged_copy_in_use_is_waited_out",
@@ -303,10 +311,27 @@ fn hold_profile(profile: &Path) -> std::fs::File {
         .truncate(false)
         .open(profile.join("conn-app.lock"))
         .expect("profile lock");
-    file.try_lock().expect("the profile is free");
+    // A concurrent profile proof briefly takes LOCK_EX when the file is free.
+    let deadline = Instant::now() + LOCK_RETRY_LIMIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(LOCK_RETRY_POLL);
+            }
+            Err(err) => panic!("the profile must be free: {err}"),
+        }
+    }
     file.set_len(0).expect("truncate");
     write!(file, "{}", std::process::id()).expect("pid");
     file
+}
+
+fn descriptor_flags(fd: i32) -> i32 {
+    // SAFETY: F_GETFD only queries the descriptor and fails for an invalid number.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(flags >= 0, "F_GETFD: {}", std::io::Error::last_os_error());
+    flags
 }
 
 /// A host like the real one where `connect_or_start` looks (see the module docs).
@@ -324,13 +349,31 @@ fn persistent_host(args: &[String], dir: &Path, archive: &str, channel: &str) ->
         .expect("marker");
     }
     std::thread::sleep(Duration::from_millis(millis("--fake-lock-delay-ms", 0)));
-    let lock = match HostLock::acquire(dir) {
-        Ok(lock) => lock,
-        Err(IpcError::AlreadyRunning) => {
-            eprintln!("fake host: another host holds {}", dir.display());
-            std::process::exit(i32::from(EXIT_ALREADY_RUNNING));
+    let _staging = flag("--fake-adopt-staging").then(|| {
+        let fd = value_of(args, "--staging-lock-fd")
+            .expect("inherited fd")
+            .parse()
+            .expect("fd");
+        let before = descriptor_flags(fd);
+        let lock = conn_web::host_staging::AdoptedStagingLock::adopt(fd).expect("adopt");
+        let after = descriptor_flags(fd);
+        std::fs::write(dir.join("staging-flags"), format!("{before} {after}")).expect("flags");
+        lock
+    });
+    // host_lock_is_held briefly takes LOCK_EX too. A real winner still gets the directory.
+    let deadline = Instant::now() + LOCK_RETRY_LIMIT;
+    let lock = loop {
+        match HostLock::acquire(dir) {
+            Ok(lock) => break lock,
+            Err(IpcError::AlreadyRunning) if Instant::now() < deadline => {
+                std::thread::sleep(LOCK_RETRY_POLL);
+            }
+            Err(IpcError::AlreadyRunning) => {
+                eprintln!("fake host: another host holds {}", dir.display());
+                std::process::exit(i32::from(EXIT_ALREADY_RUNNING));
+            }
+            Err(err) => panic!("lock: {err}"),
         }
-        Err(err) => panic!("lock: {err}"),
     };
     let profile = PathBuf::from(value_of(args, "--profile-dir").expect("--profile-dir"));
     let profile_lock = (!flag("--fake-no-profile")).then(|| hold_profile(&profile));
@@ -1054,6 +1097,42 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).expect("canonical")
 }
 
+fn a_staged_host_adopts_the_inherited_lock() {
+    let fx = fixture();
+    let (command, _, stage_dir) = bundled_command(fx.root.path());
+    let mut options = fx.persist(&["--fake-adopt-staging"]);
+    options.stage_dir = Some(stage_dir.clone());
+    let session = HostSession::start(&command, &options).expect("staged host");
+    let pid = session.pid();
+    assert_eq!(
+        process_path(pid).map(|path| canonical(&path)),
+        Some(canonical(&staged_exe(&stage_dir))),
+        "running the staged host"
+    );
+    let flags = std::fs::read_to_string(options.socket_dir.join("staging-flags")).expect("flags");
+    let (before, after) = flags.split_once(' ').expect("two descriptor flags");
+    assert_eq!(
+        before.parse::<i32>().expect("before") & libc::FD_CLOEXEC,
+        0,
+        "inherited across exec"
+    );
+    assert_ne!(
+        after.parse::<i32>().expect("after") & libc::FD_CLOEXEC,
+        0,
+        "adoption restores close-on-exec"
+    );
+    assert!(
+        !conn_web::host_staging::staging_lock_is_free(&stage_dir).expect("held"),
+        "host holds the staging lock"
+    );
+    session.shutdown();
+    wait_reaped(pid, Duration::from_secs(5));
+    assert!(
+        conn_web::host_staging::staging_lock_is_free(&stage_dir).expect("released"),
+        "host exit releases the staging lock"
+    );
+}
+
 fn a_staged_copy_in_use_is_waited_out() {
     let fx = fixture();
     let (command, _bundle, stage_dir) = bundled_command(fx.root.path());
@@ -1280,7 +1359,13 @@ fn a_matching_successor_is_attached_during_the_mismatch_wait() {
         let fx = Arc::clone(&fx);
         std::thread::spawn(move || {
             let started = Instant::now();
-            let session = connect(&fx.command, &fx.persist(&[])).expect("attached");
+            let session = connect(&fx.command, &fx.persist(&[])).unwrap_or_else(|err| {
+                panic!(
+                    "waiter failed after {:?} (old={old}, test={}): {err:?}",
+                    started.elapsed(),
+                    std::process::id()
+                )
+            });
             (session, started.elapsed())
         })
     };
@@ -1293,7 +1378,13 @@ fn a_matching_successor_is_attached_during_the_mismatch_wait() {
     }
     assert!(alive(old), "it lingers");
     let successor = HostSession::start(&fx.command, &options).expect("successor");
-    let (session, took) = waiter.join().expect("waiter");
+    let (session, took) = waiter.join().unwrap_or_else(|_| {
+        panic!(
+            "waiter failed (old={old}, test={}, successor={})",
+            std::process::id(),
+            successor.pid()
+        )
+    });
     assert!(session.is_attached(), "the waiting Commander attached");
     assert_eq!(session.pid(), successor.pid(), "to the successor");
     assert!(

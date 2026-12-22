@@ -21,6 +21,22 @@ pub(crate) const LOCK_FILE: &str = "conn-app.lock";
 /// The most bytes [`held_by`] reads from a lock file: a process id is far shorter.
 const MAX_HOLDER_BYTES: u64 = 32;
 
+#[cfg(target_os = "macos")]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ProfileError {
+    #[error("nobody holds {}", .0.display())]
+    Unheld(std::path::PathBuf),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+#[cfg(target_os = "macos")]
+impl From<String> for ProfileError {
+    fn from(reason: String) -> Self {
+        Self::Invalid(reason)
+    }
+}
+
 /// Whether process `pid` holds the profile lock of `profile_dir`, checked without creating,
 /// changing or blocking on anything: one `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC` open of
 /// `conn-app.lock` that must be a regular file (never a symlink or a FIFO) owned by this user;
@@ -31,7 +47,7 @@ const MAX_HOLDER_BYTES: u64 = 32;
 ///
 /// Why the check failed, for diagnosis; every failure means "not held by `pid`".
 #[cfg(target_os = "macos")]
-pub(crate) fn held_by(profile_dir: &Path, pid: u32) -> Result<(), String> {
+pub(crate) fn held_by(profile_dir: &Path, pid: u32) -> Result<(), ProfileError> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let path = profile_dir.join(LOCK_FILE);
     let mut file = std::fs::OpenOptions::new()
@@ -43,20 +59,23 @@ pub(crate) fn held_by(profile_dir: &Path, pid: u32) -> Result<(), String> {
         .metadata()
         .map_err(|err| format!("cannot inspect {}: {err}", path.display()))?;
     if !meta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        return Err(ProfileError::Invalid(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
     }
     let euid = crate::ipc::own_euid();
     if meta.uid() != euid {
-        return Err(format!(
+        return Err(ProfileError::Invalid(format!(
             "{} is owned by uid {}, not {euid}",
             path.display(),
             meta.uid()
-        ));
+        )));
     }
     if !is_locked_elsewhere(&file)
         .map_err(|err| format!("cannot probe {}: {err}", path.display()))?
     {
-        return Err(format!("nobody holds {}", path.display()));
+        return Err(ProfileError::Unheld(path));
     }
     let mut holder = Vec::new();
     (&mut file)
@@ -66,10 +85,10 @@ pub(crate) fn held_by(profile_dir: &Path, pid: u32) -> Result<(), String> {
     let holder = parse_pid(&holder)
         .ok_or_else(|| format!("{} holds no valid process id", path.display()))?;
     if holder != pid {
-        return Err(format!(
+        return Err(ProfileError::Invalid(format!(
             "{} is held by process {holder}, not {pid}",
             path.display()
-        ));
+        )));
     }
     Ok(())
 }
@@ -154,6 +173,10 @@ pub(crate) fn acquire(profile_dir: &Path) -> Result<File, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use crate::spawn::drop_lock;
+    #[cfg(not(target_os = "macos"))]
+    use std::mem::drop as drop_lock;
 
     #[test]
     fn a_second_holder_is_refused_with_the_first_ones_process_id_until_it_lets_go() {
@@ -171,7 +194,7 @@ mod tests {
             refused.contains(&format!("process {}", std::process::id())),
             "{refused}"
         );
-        drop(first);
+        drop_lock(first);
         assert!(acquire(&dir).is_ok(), "the lock frees with its holder");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -194,11 +217,11 @@ mod tests {
         held_by(&dir, me).expect("held by this process");
         // Another pid is not the holder.
         let why = held_by(&dir, me + 1).expect_err("wrong pid");
-        assert!(why.contains("not"), "{why}");
-        drop(held);
+        assert!(why.to_string().contains("not"), "{why}");
+        drop_lock(held);
         // The same file, not held: refused.
         let why = held_by(&dir, me).expect_err("free");
-        assert!(why.contains("nobody"), "{why}");
+        assert!(matches!(why, ProfileError::Unheld(_)), "{why}");
         // Malformed contents, even held.
         for bad in [
             &b""[..],
@@ -214,7 +237,7 @@ mod tests {
             let file = std::fs::File::open(dir.join(LOCK_FILE)).expect("open");
             file.try_lock().expect("hold");
             assert!(held_by(&dir, me).is_err(), "{bad:?} is refused");
-            drop(file);
+            drop_lock(file);
         }
         // A symlink to a held lock file is never followed.
         let real = tmp.path().join("real");
@@ -224,7 +247,7 @@ mod tests {
         std::os::unix::fs::symlink(real.join(LOCK_FILE), dir.join(LOCK_FILE)).expect("ln");
         assert!(held_by(&real, me).is_ok());
         let why = held_by(&dir, me).expect_err("symlink");
-        assert!(why.contains("cannot open"), "{why}");
+        assert!(why.to_string().contains("cannot open"), "{why}");
         drop(target);
         // A FIFO is refused without blocking on its open.
         std::fs::remove_file(dir.join(LOCK_FILE)).expect("rm");
@@ -236,7 +259,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
         let started = std::time::Instant::now();
         let why = held_by(&dir, me).expect_err("fifo");
-        assert!(why.contains("regular"), "{why}");
+        assert!(why.to_string().contains("regular"), "{why}");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "never blocked"

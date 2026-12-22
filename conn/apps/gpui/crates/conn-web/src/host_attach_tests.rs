@@ -64,7 +64,7 @@ fn a_development_peer_at_any_other_path_is_refused() {
 #[test]
 fn a_development_peer_without_the_profile_lock_is_refused() {
     let refused = DevFacts {
-        profile: Err("held by process 7, not 42".into()),
+        profile: Err(ProfileError::Invalid("held by process 7, not 42".into())),
         ..facts()
     };
     let why = refused.verdict().expect_err("refused");
@@ -211,7 +211,7 @@ fn a_release_peer_of_another_build_is_a_mismatch_and_the_pinned_one_a_match() {
     };
     match authenticate_with(&command, &options, None, &other_build) {
         Ok(Some(Auth::Mismatch(..))) => {}
-        Ok(Some(Auth::Match(_))) => panic!("another build must not match"),
+        Ok(Some(Auth::Match(_) | Auth::Busy(_))) => panic!("another build must mismatch"),
         Ok(None) => panic!("the host is there"),
         Err(err) => panic!("not an imposter: {err}"),
     }
@@ -277,4 +277,140 @@ fn a_leaving_host_that_fails_a_proof_is_absent_and_anyone_else_an_imposter() {
     };
     assert!(matches!(err.error(), WebError::Integrity(_)), "{err}");
     drop(server);
+}
+
+#[cfg(not(conn_web_official_release))]
+fn listen(dir: &Path) -> std::os::unix::net::UnixListener {
+    ipc::ensure_private_dir(dir).expect("private socket directory");
+    std::os::unix::net::UnixListener::bind(dir.join(ipc::SOCKET_FILE)).expect("listen")
+}
+
+// A closed client may no longer have a LOCAL_PEERTOKEN. Inspect the bytes directly.
+#[cfg(not(conn_web_official_release))]
+fn assert_no_frame(server: &std::os::unix::net::UnixListener) {
+    use std::io::Read as _;
+    fn wait<T>(mut op: impl FnMut() -> std::io::Result<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match op() {
+                Ok(value) => return value,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                Err(err) => panic!("waiting for the client to disconnect: {err}"),
+            }
+        }
+    }
+    server.set_nonblocking(true).expect("nonblocking");
+    let (mut stream, _) = wait(|| server.accept());
+    stream.set_nonblocking(true).expect("nonblocking");
+    assert_eq!(wait(|| stream.read(&mut [0])), 0, "no HELLO or Replaced");
+}
+
+#[cfg(not(conn_web_official_release))]
+#[test]
+fn an_unheld_profile_retries_until_the_peer_holds_it() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let command = HostCommand::development(std::env::current_exe().expect("exe"));
+    let mut options = HostOptions::new(root.path().join("ns"), root.path().join("profile"));
+    options.contention_budget = Duration::from_secs(5);
+    let server = listen(&options.socket_dir);
+    let lock = ipc::HostLock::acquire(&options.socket_dir).expect("host lock");
+    let profile = hold_profile(&options.profile_dir, std::process::id());
+    profile.unlock().expect("unheld");
+    let hello = command.hello.clone();
+    let holder = std::thread::spawn(move || {
+        assert_no_frame(&server);
+        drop(server);
+        profile.lock().expect("take profile after the first probe");
+        let server = IpcServer::bind_with_lock(&lock, PeerRequirement::SameUser).expect("bind");
+        let mut conn = server
+            .accept_timeout(Duration::from_secs(5))
+            .expect("retry");
+        assert!(matches!(
+            conn.accept_preamble(&hello, Duration::from_secs(2)),
+            Ok(ipc::FirstFrame::Hello)
+        ));
+        (server, profile, conn, lock)
+    });
+    let session = connect_or_start(&command, &options, &mut |_| {}).expect("attached on retry");
+    assert!(session.is_attached());
+    assert_eq!(session.pid(), std::process::id());
+    let _holder = holder.join().expect("holder");
+}
+
+#[cfg(not(conn_web_official_release))]
+#[test]
+fn an_unheld_profile_times_out_and_never_authorizes_replacement() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let command = HostCommand::development(std::env::current_exe().expect("exe"));
+    let mut options = HostOptions::new(root.path().join("ns"), root.path().join("profile"));
+    let server = listen(&options.socket_dir);
+    let profile = hold_profile(&options.profile_dir, std::process::id());
+    profile.unlock().expect("unheld");
+    options.contention_budget = Duration::ZERO;
+    let err = connect_or_start(&command, &options, &mut |_| {}).expect_err("budget exhausted");
+    assert!(matches!(err.error(), WebError::Runtime(_)), "{err}");
+    assert_eq!(err.pid(), None);
+    assert_no_frame(&server);
+    let pid = i32::try_from(std::process::id()).expect("pid");
+    assert!(matches!(
+        reboot(&command, &options, pid, Instant::now()),
+        Ok(Reboot::Busy(_))
+    ));
+    assert_no_frame(&server);
+}
+
+#[cfg(not(conn_web_official_release))]
+#[test]
+fn only_a_verified_holder_can_be_a_build_mismatch() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let dir = root.path().join("ns");
+    let server = listen(&dir);
+    let authenticate = |facts: DevFacts| {
+        let conn = ipc::connect(&dir, &PeerRequirement::SameUser).expect("connect");
+        facts.authenticate(conn, None)
+    };
+    let unheld = || DevFacts {
+        profile: Err(ProfileError::Unheld("conn-app.lock".into())),
+        ..facts()
+    };
+    for refused in [
+        DevFacts {
+            running: Some("/wrong".into()),
+            ..unheld()
+        },
+        DevFacts {
+            peer_cdhash: None,
+            ..unheld()
+        },
+        DevFacts {
+            expected_cdhash: None,
+            ..unheld()
+        },
+        DevFacts {
+            expected_cdhash: hash(2),
+            ..unheld()
+        },
+        DevFacts {
+            profile: Err(ProfileError::Invalid("another pid".into())),
+            ..facts()
+        },
+    ] {
+        let Err(err) = authenticate(refused) else {
+            panic!("must fail closed")
+        };
+        assert!(matches!(err.error(), WebError::Integrity(_)), "{err}");
+        assert_no_frame(&server);
+    }
+    assert!(matches!(
+        authenticate(DevFacts {
+            expected_cdhash: hash(2),
+            ..facts()
+        }),
+        Ok(Some(Auth::Mismatch(..)))
+    ));
 }

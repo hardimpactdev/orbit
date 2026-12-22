@@ -1,6 +1,6 @@
 use super::*;
 use crate::official::tests::{MockVerifier, host_plist, release_pins, write_nested_commander};
-use crate::spawn::{InheritFd, spawn_detached};
+use crate::spawn::{InheritFd, drop_lock, spawn_detached};
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
 
@@ -93,13 +93,13 @@ fn a_development_bundle_is_cloned_reused_and_swapped() {
     verify_dev_copy(&source, &final_bundle).expect("exact copy");
     assert!(stage_entries(&stage).is_empty(), "no copy left under way");
     let first = host_ino(&final_bundle);
-    drop(staged);
+    drop_lock(staged);
 
     // Unchanged: reused as it is, shared lock and all.
     let staged = stage_dev(&source, &stage).expect("reuse");
     assert_eq!(host_ino(&final_bundle), first, "reused without a new copy");
     assert!(!staging_lock_is_free(&stage).expect("probe"), "held shared");
-    drop(staged);
+    drop_lock(staged);
     assert!(staging_lock_is_free(&stage).expect("probe"), "released");
 
     // A changed source replaces the staged copy, pruning stale copies first.
@@ -123,7 +123,7 @@ fn a_development_bundle_is_cloned_reused_and_swapped() {
         "stale and swapped-out copies are gone"
     );
     assert_single_links(&final_bundle);
-    drop(staged);
+    drop_lock(staged);
 
     // A tampered staged copy is replaced too.
     fs::write(final_bundle.join("Contents/Info.plist"), b"tampered").expect("tamper");
@@ -180,7 +180,7 @@ fn a_held_lock_blocks_replacement_without_touching_anything() {
     assert!(stale.is_dir(), "nothing is pruned");
     assert!(!staging_lock_is_free(&stage).expect("probe"), "still held");
 
-    drop(held);
+    drop_lock(held);
     drop(stage_dev(&source, &stage).expect("free now"));
     assert_ne!(host_ino(&final_bundle), before, "replaced");
     assert!(!stale.exists(), "pruned");
@@ -261,7 +261,7 @@ fn a_cross_volume_clone_copies_into_single_link_files() {
     assert_single_links(&staged.bundle);
     verify_dev_copy(&source, &staged.bundle).expect("exact copy");
     assert!(!staged.bundle.join("partial").exists(), "no partial clone");
-    drop(staged);
+    drop_lock(staged);
 
     // Only EXDEV falls back to copying.
     fs::write(source.join("Contents/Info.plist"), b"<plist>v4</plist>").expect("edit");
@@ -402,10 +402,10 @@ fn a_release_bundle_stages_only_a_verified_pinned_copy() {
         .expect("final path verifies");
     assert_single_links(&staged.bundle);
     let first = host_ino(&staged.bundle);
-    drop(staged);
+    drop_lock(staged);
     let staged = stage_host_bundle(&source, &stage, &check, None).expect("reuse");
     assert_eq!(host_ino(&staged.bundle), first, "reused");
-    drop(staged);
+    drop_lock(staged);
 
     // A tampered staged copy is replaced by a fresh clone of the verified source.
     let final_host = stage
@@ -556,23 +556,21 @@ fn an_adopted_lock_must_be_the_staged_one_and_is_close_on_exec() {
     assert!(other_file.metadata().is_ok(), "still open");
     // An unlocked open of the right file is refused: it holds nothing.
     let unlocked = open_lock(&stage).expect("open");
-    drop(staged);
+    drop_lock(staged);
     let holder = open_lock(&stage).expect("open");
     flock(holder.as_raw_fd(), libc::LOCK_EX).expect("exclusive");
     assert!(
         AdoptedStagingLock::adopt_checked(unlocked.as_raw_fd(), &lock_path).is_err(),
         "a descriptor without the lock"
     );
-    drop(holder);
+    drop_lock(holder);
     drop(unlocked);
 
     // The inherited shared lock is adopted and marked close-on-exec.
     let staged = stage_dev(&source, &stage).expect("stage");
     let inherited = staged.lock.as_fd().try_clone_to_owned().expect("dup");
-    let raw = inherited.as_raw_fd();
-    // Simulate inheritance: the child's copy is not close-on-exec.
-    // SAFETY: `raw` is open and owned by `inherited`, handed to the adopter below.
-    unsafe { libc::fcntl(raw, libc::F_SETFD, 0) };
+    // Keep the duplicate close-on-exec in this parallel binary. The serial host_session
+    // suite checks the transition on a descriptor inherited through a real launch.
     drop(staged);
     let raw = std::os::fd::IntoRawFd::into_raw_fd(inherited);
     let adopted = AdoptedStagingLock::adopt_checked(raw, &lock_path).expect("adopt");
@@ -586,7 +584,7 @@ fn an_adopted_lock_must_be_the_staged_one_and_is_close_on_exec() {
         AdoptedStagingLock::adopt_checked(raw, &lock_path).is_err(),
         "adopted only once"
     );
-    drop(adopted);
+    drop_lock(adopted);
     assert!(
         staging_lock_is_free(&stage).expect("probe"),
         "released on drop"
@@ -613,7 +611,7 @@ fn the_free_probe_is_read_only_and_a_missing_lock_is_free() {
     let held = open_lock(&stage).expect("open");
     flock(held.as_raw_fd(), libc::LOCK_SH).expect("share");
     assert!(!staging_lock_is_free(&stage).expect("held"));
-    drop(held);
+    drop_lock(held);
     assert!(staging_lock_is_free(&stage).expect("released"));
     fs::remove_file(stage.join(STAGING_LOCK_FILE)).expect("rm");
     std::os::unix::fs::symlink(tmp.path().join("elsewhere"), stage.join(STAGING_LOCK_FILE))
@@ -639,7 +637,7 @@ fn the_staged_copy_is_compared_with_its_source_read_only() {
     assert!(staged_bundle_matches_source(&source, &stage).expect("fresh"));
     // Shared with a running host's lock: the check still reads.
     assert!(staged_bundle_matches_source(&source, &stage).expect("shared"));
-    drop(staged);
+    drop_lock(staged);
     let before = stage_entries(&stage);
     // The source moves on: its plist, or its executable.
     fs::write(source.join("Contents/Info.plist"), b"<plist>newer</plist>").expect("plist");
@@ -655,7 +653,7 @@ fn the_staged_copy_is_compared_with_its_source_read_only() {
     flock(exclusive.as_raw_fd(), libc::LOCK_EX).expect("exclusive");
     fs::write(&exe, b"#!/bin/sh\nexit 0\n").expect("exe");
     assert!(!staged_bundle_matches_source(&source, &stage).expect("exclusive"));
-    drop(exclusive);
+    drop_lock(exclusive);
     assert!(staged_bundle_matches_source(&source, &stage).expect("settled"));
     // A hardlinked staged file is not a match.
     let staged_exe = stage
