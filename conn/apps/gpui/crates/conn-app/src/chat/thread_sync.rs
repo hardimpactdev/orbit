@@ -74,6 +74,7 @@ impl ChatView {
                 c.set_can_resume(false, cx);
                 c.set_plan_follow_up(None, cx);
                 c.set_context_window(None, cx);
+                c.set_executed_model(None, cx);
                 c.clear_edit_queued_if_missing(&[], cx);
             });
             cx.notify();
@@ -286,6 +287,7 @@ impl ChatView {
             c.set_can_resume(can_resume, cx);
             c.set_plan_follow_up(plan_follow_up, cx);
             c.set_context_window(context_window, cx);
+            c.set_executed_model(thread.active_executed_model(), cx);
         });
     }
 

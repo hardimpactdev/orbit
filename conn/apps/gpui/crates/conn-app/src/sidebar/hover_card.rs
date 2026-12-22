@@ -194,6 +194,7 @@ pub(crate) fn render_thread_hover_card(
     project: ThreadProject<'_>,
     environment_label: Option<&str>,
     environment_icon: &'static str,
+    executed_model: Option<&str>,
     catalog: &ModelCatalog,
     rect: &RowRectCell,
     app: WeakEntity<ConnApp>,
@@ -302,14 +303,20 @@ pub(crate) fn render_thread_hover_card(
         ICON_PX,
         hsla_alpha(tokens.foreground, 0.60),
     );
-    let model_label = if model.model.is_empty() {
-        model.provider.clone()
+    let (model_title, model_label) = if let Some(id) = executed_model {
+        let running = format!("Running {id}");
+        (running.clone(), running)
     } else {
-        model.model.clone()
+        let label = if model.model.is_empty() {
+            &model.provider
+        } else {
+            &model.model
+        };
+        (format!("Model {label}"), label.clone())
     };
     rows = rows.child(detail_row(
         "model",
-        format!("Model {model_label}"),
+        model_title,
         div()
             .flex()
             .flex_shrink_0()

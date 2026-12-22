@@ -1404,6 +1404,7 @@ mod tests {
             driver: "codex".to_owned(),
             provider_display_name: "Codex".to_owned(),
             slug: "gpt".to_owned(),
+            family: None,
             name: "GPT".to_owned(),
             short_name: None,
             aliases: Vec::new(),

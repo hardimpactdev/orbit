@@ -571,6 +571,7 @@ pub(crate) fn render_thread_sidebar(
             unsent_draft: drafts.unsent_threads.contains(&thread.id),
             rename_input,
             hover_open: hover.open_for == Some(thread.id.as_str()),
+            executed_model: hover.executed_model,
             hover_rect: hover.rect,
             environment_label: hover.environment_label,
             catalog: hover.catalog,
@@ -655,6 +656,7 @@ pub(crate) fn render_thread_sidebar(
                 highlighted: highlighted_id == Some(thread.id.as_str()),
                 now_secs,
                 hover_open: hover.open_for == Some(thread.id.as_str()),
+                executed_model: hover.executed_model,
                 hover_rect: hover.rect,
                 environment_label: hover.environment_label,
                 catalog: hover.catalog,
@@ -1236,6 +1238,7 @@ struct RowCtx<'a> {
     hover_rect: &'a RowRectCell,
     /// This thread's hover flyout is open.
     hover_open: bool,
+    executed_model: Option<&'a str>,
     environment_label: Option<&'a str>,
     catalog: &'a conn_state::providers::ModelCatalog,
     /// The machine icon of the environment the thread lives on, for its hover card.
@@ -1281,6 +1284,7 @@ pub(crate) struct ThreadHoverView<'a> {
     /// Painted bounds of the open row.
     pub(crate) rect: &'a RowRectCell,
     pub(crate) open_for: Option<&'a str>,
+    pub(crate) executed_model: Option<&'a str>,
     pub(crate) environment_label: Option<&'a str>,
     /// The provider catalog, for the model's name on the card.
     pub(crate) catalog: &'a conn_state::providers::ModelCatalog,
@@ -1406,6 +1410,7 @@ fn attach_row_interactions(
                 ctx.project,
                 ctx.environment_label,
                 ctx.environment_icon,
+                ctx.executed_model,
                 ctx.catalog,
                 ctx.hover_rect,
                 cx.entity().downgrade(),
@@ -2765,6 +2770,7 @@ struct SearchResultRow<'a> {
     highlighted: bool,
     now_secs: i64,
     hover_open: bool,
+    executed_model: Option<&'a str>,
     hover_rect: &'a RowRectCell,
     environment_label: Option<&'a str>,
     environment_icon: &'static str,
@@ -2950,6 +2956,7 @@ fn render_search_result_row(
             row.project,
             row.environment_label,
             row.environment_icon,
+            row.executed_model,
             row.catalog,
             row.hover_rect,
             cx.entity().downgrade(),

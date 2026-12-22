@@ -189,7 +189,6 @@ impl Render for Composer {
             1 => Some("Attachment still uploading".to_owned()),
             _ => Some("Attachments still uploading".to_owned()),
         };
-        let (model_label, driver) = self.display_model_and_driver();
         let tokens = self.tokens.clone();
 
         let (card_bg, card_border) = composer_surface_colors(&tokens);
@@ -203,20 +202,32 @@ impl Render for Composer {
             .as_ref()
             .map(|m| m.effort_summary(self.selected_options.as_ref()))
             .unwrap_or_default();
-        let full_label = selected_model
+        let driver = selected_model
             .as_ref()
-            .map_or_else(|| model_label.clone(), ModelOption::display_label);
-        let trigger_aria = [Some(full_label.clone()), effort.detail.clone()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(", ");
-        let trigger_tooltip = [Some(full_label), effort.detail.clone()]
-            .into_iter()
-            .flatten()
-            .chain(std::iter::once(MODEL_PICKER_SHORTCUT_LABEL.to_owned()))
-            .collect::<Vec<_>>()
-            .join(" · ");
+            .map(|m| m.driver.as_str())
+            .or(self.selected_driver.as_deref());
+        let presentation = selected_model.as_ref().map(ModelOption::presentation);
+        let model_label = selected_model
+            .as_ref()
+            .map_or_else(|| self.selected_model.clone(), ModelOption::trigger_title);
+        let full_label = presentation
+            .as_ref()
+            .map_or_else(|| model_label.clone(), |p| p.full_label());
+        let running = self
+            .executed_model
+            .as_ref()
+            .map(|id| format!("Running {id}"));
+        let details = [
+            Some(full_label),
+            running,
+            presentation.as_ref().and_then(|p| p.update_hint.clone()),
+            effort.detail.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let trigger_aria = details.join(", ");
+        let trigger_tooltip = format!("{} · {MODEL_PICKER_SHORTCUT_LABEL}", details.join(" · "));
         let picker_open = self.model_picker_open;
         let suffix_color = if picker_open { fg } else { muted };
         let mut suffix = div()
@@ -290,6 +301,9 @@ impl Render for Composer {
                     .truncate()
                     .child(model_label),
             )
+            .when_some(presentation.and_then(|p| p.version), |el, version| {
+                el.child(model_picker::version_label(version, &tokens))
+            })
             .when(has_suffix, |el| el.child(suffix));
 
         // Footer mode block: conditional permissions chip + Plan / Build toggle.
