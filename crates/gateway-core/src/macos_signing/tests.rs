@@ -437,6 +437,84 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
         )
         .is_err()
     );
+
+    let operator = ReleaseTarget::Operator.policy();
+    assert_eq!(operator.id, "operator");
+    assert_eq!(operator.repository, "hardimpactdev/operator");
+    assert_eq!(operator.signing_node, "mini");
+    assert_eq!(operator.team_id, "9SVJ4SYB9B");
+    assert_eq!(operator.bundle, ApprovedBundle::Operator);
+    assert_eq!(operator.bundle_name(), "Operator.app");
+    assert_eq!(operator.bundle_id(), "com.nckrtl.operator");
+    assert_eq!(operator.executable_name(), "operator");
+    assert_eq!(operator.source_commit_plist_key(), "OperatorCommit");
+    assert_eq!(operator.helper_layouts, &[OPERATOR_HELPERS]);
+    assert_eq!(operator.allowed_entitlements(), &[AUDIO_INPUT_ENTITLEMENT]);
+    assert_eq!(
+        ApprovedHelper::OperatorNative.allowed_entitlements(),
+        &[AUDIO_INPUT_ENTITLEMENT]
+    );
+    assert!(
+        ApprovedHelper::OperatorStt
+            .allowed_entitlements()
+            .is_empty()
+    );
+    assert_eq!(
+        ApprovedHelper::OperatorStt.identifier(),
+        "com.nckrtl.operator.whisper"
+    );
+    assert!(operator.is_release_signing_enabled());
+    assert!(!operator.requires_signed_cef_runtime());
+    assert!(operator.cef_distribution_plist_keys().is_none());
+    operator
+        .verify_requirements()
+        .expect("operator policy valid");
+    let operator_release = ApprovedRelease::new(
+        ReleaseTarget::Operator,
+        OPERATOR_REPOSITORY,
+        "0.1.0",
+        "0123456789abcdef0123456789abcdef01234567",
+        Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap(),
+    )
+    .expect("valid Operator release binding");
+    assert_eq!(operator_release.target(), ReleaseTarget::Operator);
+    assert_eq!(operator_release.repository(), "hardimpactdev/operator");
+    assert_eq!(operator_release.helpers(), OPERATOR_HELPERS);
+    // Reject cross-repo mismatch: Orbit or Annotator repo cannot bind Operator, and Operator repo cannot bind Orbit.
+    assert!(
+        ApprovedRelease::new(
+            ReleaseTarget::Operator,
+            APPROVED_REPOSITORY,
+            "0.1.0",
+            "0123456789abcdef0123456789abcdef01234567",
+            Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap(),
+        )
+        .is_err()
+    );
+    assert!(
+        ApprovedRelease::new(
+            ReleaseTarget::Operator,
+            ANNOTATOR_REPOSITORY,
+            "0.1.0",
+            "0123456789abcdef0123456789abcdef01234567",
+            Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap(),
+        )
+        .is_err()
+    );
+    assert!(
+        ApprovedRelease::new(
+            ReleaseTarget::OrbitApp,
+            OPERATOR_REPOSITORY,
+            "0.1.0",
+            "0123456789abcdef0123456789abcdef01234567",
+            Sha256Hex::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .unwrap(),
+        )
+        .is_err()
+    );
     assert_eq!(
         COMMANDER_CEF_PLIST_KEYS.archive_bytes,
         "OrbitCefArchiveBytes"

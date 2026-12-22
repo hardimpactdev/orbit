@@ -2945,4 +2945,121 @@ mod tests {
             .unwrap()
         );
     }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn external_operator_webhook_wakes_signing_only_for_green_main_checks(_app: Application) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("orbit.sqlite");
+        let settings =
+            super::super::Settings::from_config(db_path.to_str().unwrap(), "127.0.0.1:0", 3)
+                .unwrap();
+        let service = super::super::Service {
+            settings,
+            source: github::release::Settings::new(
+                "hardimpactdev/orbit",
+                REQUIRED_CHECKS_JOB_NAME.into(),
+            )
+            .unwrap(),
+            wake: Arc::new(Notify::new()),
+        };
+
+        change(Change::Enable).await.unwrap();
+
+        let mk = |repo: &str, event: GitHubWebhookEvent| GitHubWebhookSignal {
+            repository: repo.to_owned(),
+            event,
+        };
+
+        // Green CheckSuite and gate CheckRuns on hardimpactdev/operator main wake signing.
+        assert!(
+            webhook(
+                &service,
+                &mk(
+                    "hardimpactdev/operator",
+                    GitHubWebhookEvent::CheckSuite {
+                        branch: Some("main".into()),
+                        sha: GREEN.into(),
+                        conclusion: "success".into(),
+                    }
+                )
+            )
+            .await
+            .unwrap()
+        );
+        for check_name in [CHECKS_VERDICT_JOB_NAME, REQUIRED_CHECKS_JOB_NAME] {
+            assert!(
+                webhook(
+                    &service,
+                    &mk(
+                        "hardimpactdev/operator",
+                        GitHubWebhookEvent::CheckRun {
+                            name: check_name.into(),
+                            branch: Some("main".into()),
+                            sha: GREEN.into(),
+                            conclusion: "success".into(),
+                        }
+                    )
+                )
+                .await
+                .unwrap(),
+                "{check_name} on operator main must wake"
+            );
+        }
+
+        // Unrelated check run, non-main branch, failed suite, and Release event are ignored.
+        for (label, ignored) in [
+            (
+                "unrelated check run",
+                mk(
+                    "hardimpactdev/operator",
+                    GitHubWebhookEvent::CheckRun {
+                        name: "Lint".into(),
+                        branch: Some("main".into()),
+                        sha: GREEN.into(),
+                        conclusion: "success".into(),
+                    },
+                ),
+            ),
+            (
+                "non-main branch",
+                mk(
+                    "hardimpactdev/operator",
+                    GitHubWebhookEvent::CheckSuite {
+                        branch: Some("feature".into()),
+                        sha: GREEN.into(),
+                        conclusion: "success".into(),
+                    },
+                ),
+            ),
+            (
+                "failed check suite",
+                mk(
+                    "hardimpactdev/operator",
+                    GitHubWebhookEvent::CheckSuite {
+                        branch: Some("main".into()),
+                        sha: GREEN.into(),
+                        conclusion: "failure".into(),
+                    },
+                ),
+            ),
+            (
+                "external release tag",
+                mk(
+                    "hardimpactdev/operator",
+                    GitHubWebhookEvent::Release {
+                        tag: BUILDS_TAG.into(),
+                    },
+                ),
+            ),
+        ] {
+            assert!(
+                !webhook(&service, &ignored).await.unwrap(),
+                "expected ignored signal: {label}"
+            );
+        }
+
+        // Verify external_signing_groups discovers both annotator and operator independently.
+        let groups = macos_auto::external_signing_groups();
+        assert!(groups.contains(&("hardimpactdev/operator", vec![SigningProduct::Operator])));
+    }
 }

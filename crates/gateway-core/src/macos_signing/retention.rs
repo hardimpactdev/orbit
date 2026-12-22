@@ -59,6 +59,7 @@ pub(super) enum RetainedTarget {
     OrbitApp,
     RemoteControl,
     Annotator,
+    Operator,
     DarwinTechnician,
     ChromiumCefArm64,
 }
@@ -606,7 +607,8 @@ fn validate_binding_receipt_keys(
             | ApprovedBundle::Station
             | ApprovedBundle::OrbitAgent
             | ApprovedBundle::Orbit
-            | ApprovedBundle::Annotator => APP_RECEIPT_FIELDS,
+            | ApprovedBundle::Annotator
+            | ApprovedBundle::Operator => APP_RECEIPT_FIELDS,
             ApprovedBundle::ConnGpui => COMMANDER_APP_RECEIPT_FIELDS,
         },
         SignReceipt::Binary(_) => BINARY_RECEIPT_FIELDS,
@@ -1145,6 +1147,7 @@ impl RetainedBinding {
             RetainedTarget::RemoteControl => "macos/remote-control",
             RetainedTarget::OrbitApp => "macos/orbit",
             RetainedTarget::Annotator => "macos/annotator",
+            RetainedTarget::Operator => "macos/operator",
             RetainedTarget::DarwinTechnician => "macos/technician",
             RetainedTarget::ChromiumCefArm64 => "macos/chromium",
         }
@@ -1161,6 +1164,7 @@ impl RetainedBinding {
             | RetainedTarget::RemoteControl
             | RetainedTarget::OrbitApp
             | RetainedTarget::Annotator
+            | RetainedTarget::Operator
             | RetainedTarget::DarwinTechnician => self.source_commit.clone(),
         }
     }

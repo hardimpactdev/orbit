@@ -1176,7 +1176,7 @@ fn validate_signed_cef_tree(
                             format!("unexpected _CodeSignature directory in signed CEF: {rel}"),
                         ));
                     }
-                    if is_disallowed_nested_bundle_dir(fw_inner) {
+                    if is_disallowed_nested_bundle_dir(fw_inner, &BTreeSet::new()) {
                         return Err(ActionError::coded(
                             error_code::POLICY_VIOLATION,
                             format!(
@@ -1185,6 +1185,15 @@ fn validate_signed_cef_tree(
                             ),
                         ));
                     }
+                }
+                EntryKind::Symlink { .. } => {
+                    return Err(ActionError::coded(
+                        error_code::ARCHIVE_INVALID,
+                        format!(
+                            "{}: symlinks are not permitted in CEF framework",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
                 }
                 EntryKind::File {
                     size,
@@ -1533,7 +1542,7 @@ pub(super) fn run_chromium_sign_body(
         )?;
     }
 
-    let verified_on_disk = scan_user_extracted_bundle(scratch, "verify", pkg_root)?;
+    let verified_on_disk = scan_user_extracted_bundle(scratch, "verify", None, pkg_root)?;
     if verified_on_disk != inspected.tree {
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,

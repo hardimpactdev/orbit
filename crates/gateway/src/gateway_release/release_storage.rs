@@ -59,6 +59,10 @@ pub(crate) fn product_artifact(
             ArtifactKey::MacosAnnotator,
             "annotator-macos-arm64.zip".to_owned(),
         )),
+        SigningProduct::Operator => Some((
+            ArtifactKey::MacosOperator,
+            "operator-macos-arm64.zip".to_owned(),
+        )),
         SigningProduct::CommanderIos => None,
     }
 }
