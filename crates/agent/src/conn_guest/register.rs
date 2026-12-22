@@ -72,6 +72,9 @@ pub struct Registration {
     pub environment_id: String,
     pub label: String,
     pub url: String,
+    /// A new host release can support deliveries that the previous server refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
     /// When the admin session Hub holds ends, as Hub reported it.
     pub admin_session_expires_at: Option<DateTime<Utc>>,
     /// When Hub accepted it.
@@ -112,6 +115,7 @@ impl Registration {
         self.environment_id == target.environment_id
             && self.label == target.label
             && self.url == target.url
+            && self.server_version == target.server_version
     }
 }
 
@@ -119,6 +123,7 @@ impl Registration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub station: HostStation,
+    pub server_version: Option<String>,
     pub environment_id: String,
     pub label: String,
     /// `http://<WireGuard address>:<Station port>`: the address Hub reaches the Station at, never a loopback one.
@@ -175,6 +180,7 @@ pub fn plan(
         .ok_or_else(|| format!("conn.unready: the server at {at} names no label"))?;
     let target = Target {
         environment_id: document.id,
+        server_version: document.version,
         label: label.trim().to_owned(),
         url: format!("http://{at}"),
         station,
@@ -362,6 +368,7 @@ pub async fn register(
     match hub.register(&target, &issued.token).await {
         HubAnswer::Registered { expires_at } => Ok(Outcome::Registered(Registration {
             environment_id: target.environment_id,
+            server_version: target.server_version,
             label: target.label,
             url: target.url,
             admin_session_expires_at: expires_at,
@@ -406,6 +413,7 @@ pub struct Registrar {
     pub wireguard_ip: Ipv4Addr,
     pub hub: Hub,
     failures: u32,
+    station_unavailable: bool,
 }
 
 impl Registrar {
@@ -416,6 +424,7 @@ impl Registrar {
             wireguard_ip,
             hub,
             failures: 0,
+            station_unavailable: false,
         }
     }
 
@@ -428,7 +437,13 @@ impl Registrar {
         fetch: &dyn Fn(SocketAddrV4) -> Result<Environment, String>,
         now: DateTime<Utc>,
     ) -> (Result<Outcome, String>, Duration) {
-        let last = Registration::load(&self.state_path);
+        // The same Station can come back with its old registration intact after missing a
+        // delivery. Its first successful readiness check must reach Hub again.
+        let last = if self.station_unavailable {
+            None
+        } else {
+            Registration::load(&self.state_path)
+        };
         let mut result = register(
             host,
             run,
@@ -447,17 +462,26 @@ impl Registrar {
         }
         match &result {
             Ok(Outcome::Absent) => {
+                self.station_unavailable = true;
                 tracing::debug!("no host Conn Server is installed; nothing to register");
             }
             Ok(Outcome::Current) => {}
-            Ok(Outcome::Registered(r)) => tracing::info!(
-                environment_id = %r.environment_id,
-                label = %r.label,
-                url = %r.url,
-                expires_at = ?r.admin_session_expires_at,
-                "registered the host Conn Server with Hub"
-            ),
-            Err(error) => tracing::warn!(%error, "host Conn Server registration failed"),
+            Ok(Outcome::Registered(r)) => {
+                self.station_unavailable = false;
+                tracing::info!(
+                    environment_id = %r.environment_id,
+                    label = %r.label,
+                    url = %r.url,
+                    expires_at = ?r.admin_session_expires_at,
+                    "registered the host Conn Server with Hub"
+                );
+            }
+            Err(error) => {
+                if error.starts_with("conn.unready:") {
+                    self.station_unavailable = true;
+                }
+                tracing::warn!(%error, "host Conn Server registration failed");
+            }
         }
         self.failures = if result.is_ok() {
             0

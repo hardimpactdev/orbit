@@ -86,7 +86,7 @@ pub fn parse_environment(status: u16, body: &str) -> Result<Environment, String>
         .ok_or_else(|| "conn.unready: the server named no environment".to_owned())?;
     Ok(Environment {
         id,
-        version: short(&doc["version"]),
+        version: short(&doc["serverVersion"]).or_else(|| short(&doc["version"])),
         label: short(&doc["label"]),
     })
 }

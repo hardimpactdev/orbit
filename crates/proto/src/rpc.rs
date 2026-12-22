@@ -397,6 +397,68 @@ impl Call for WebsocketHealth {
     type Reply = bool;
 }
 
+/// Only the public AI Router catalog projection crosses the relay boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCatalog {
+    schema_version: u8,
+    pub revision: u64,
+    families: Vec<CatalogFamily>,
+    models: Vec<CatalogModel>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogFamily {
+    provider: String,
+    family: String,
+    label: String,
+    // A missing pin must never turn into an explicit instruction to clear one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    latest: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    effective: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pin: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogModel {
+    provider: String,
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    legacy: bool,
+}
+
+/// A missing Instance selects the node's own Conn Server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCatalogDeliver {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<u64>,
+    pub environment_id: String,
+    pub catalog: ModelCatalog,
+}
+
+/// Conn acknowledges the same revision on both first delivery and replay.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCatalogReply {
+    pub revision: u64,
+    pub applied: bool,
+}
+
+impl Call for ModelCatalogDeliver {
+    const KIND: &'static str = kind::MODEL_CATALOG_DELIVER;
+    type Reply = ModelCatalogReply;
+}
+
 /// Identifies a capture for the owning Factory without forwarding its contents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnnotationDeliver {
@@ -650,6 +712,7 @@ pub const FRANKENPHP_METRICS_PORT: u16 = 19180;
 
 /// The call kinds.
 pub mod kind {
+    pub const MODEL_CATALOG_DELIVER: &str = "model_catalog.deliver";
     pub const ANNOTATION_DELIVER: &str = "annotation.deliver";
     pub const TASK_TURN: &str = "task:turn";
     pub const TASK_METRICS: &str = "task.metrics";
@@ -671,6 +734,7 @@ pub mod kind {
 
     /// Every call kind.
     pub const ALL: &[&str] = &[
+        MODEL_CATALOG_DELIVER,
         ANNOTATION_DELIVER,
         TASK_TURN,
         TASK_METRICS,
@@ -694,6 +758,15 @@ pub mod kind {
 
 /// What the agent does for each call. Synchronous methods run on a blocking thread.
 pub trait Handler: Send + Sync + 'static {
+    fn model_catalog_deliver(
+        &self,
+        _: ModelCatalogDeliver,
+    ) -> impl Future<Output = Result<ModelCatalogReply, String>> + Send {
+        std::future::ready(Err(
+            "rpc.unsupported: no model_catalog.deliver handler".into()
+        ))
+    }
+
     fn annotation_deliver(
         &self,
         _: AnnotationDeliver,
@@ -852,6 +925,12 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         };
     }
     match order.kind.as_str() {
+        kind::MODEL_CATALOG_DELIVER => {
+            let Ok(call) = serde_json::from_value(params) else {
+                return refused("validation.failed: invalid model catalog delivery");
+            };
+            encode(&Answer::from(handler.model_catalog_deliver(call).await))
+        }
         kind::ANNOTATION_DELIVER => {
             let call = decode!(AnnotationDeliver);
             encode(&Answer::from(handler.annotation_deliver(call).await))
@@ -957,6 +1036,52 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn model_family_relay_seals_only_public_metadata_and_round_trips_the_ack() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../../contracts/ai-router-models.json")).unwrap();
+        let key = SealKey::generate();
+        assert!(kind::ALL.contains(&ModelCatalogDeliver::KIND));
+        for (case, instance_id) in [("list", None), ("pin", Some(7)), ("unavailable", Some(8))] {
+            let catalog = &cases[case]["answer"]["catalog"];
+            let call = ModelCatalogDeliver {
+                environment_id: "env".into(),
+                instance_id,
+                catalog: serde_json::from_value(catalog.clone()).unwrap(),
+            };
+            let order = request(
+                &call,
+                "node",
+                &key.public(),
+                Utc::now() + chrono::Duration::minutes(1),
+            )
+            .unwrap();
+            assert_eq!(order.kind, ModelCatalogDeliver::KIND);
+            assert!(order.open("other", &key).is_err());
+            let params = order.open("node", &key).unwrap();
+            assert_eq!(&params["catalog"], catalog);
+            assert_eq!(
+                serde_json::from_value::<ModelCatalogDeliver>(params).unwrap(),
+                call
+            );
+            let payload = serde_json::to_vec(&order).unwrap();
+            let reply = answer("node", &key, Arc::new(CatalogHandler), &payload).await;
+            let answer: Answer<ModelCatalogReply> = serde_json::from_slice(&reply).unwrap();
+            assert_eq!(
+                serde_json::to_value(&answer).unwrap(),
+                json!({"ok":{"revision":catalog["revision"],"applied":false}})
+            );
+            assert_eq!(
+                answer.into_result().unwrap().revision,
+                call.catalog.revision
+            );
+        }
+        let mut extra = cases["list"]["answer"]["catalog"].clone();
+        extra["models"][0]["token"] = json!("synthetic-private");
+        assert!(serde_json::from_value::<ModelCatalog>(extra).is_err());
+        assert!(serde_json::from_value::<ModelCatalog>(cases["list"]["answer"].clone()).is_err());
+    }
+
     fn delivery() -> AnnotationDeliver {
         AnnotationDeliver {
             instance_id: None,
@@ -992,31 +1117,42 @@ mod tests {
         assert!(kind::ALL.contains(&AnnotationDeliver::KIND));
     }
 
+    struct CatalogHandler;
+    impl Handler for CatalogHandler {
+        async fn model_catalog_deliver(
+            &self,
+            call: ModelCatalogDeliver,
+        ) -> Result<ModelCatalogReply, String> {
+            Ok(ModelCatalogReply {
+                revision: call.catalog.revision,
+                applied: false,
+            })
+        }
+
+        fn process_logs(&self, _: ProcessLogs) -> Result<ProcessLogsReply, String> {
+            unreachable!()
+        }
+        fn schedule_logs(&self, _: ScheduleLogs) -> Result<ScheduleLogsReply, String> {
+            unreachable!()
+        }
+        fn tool_scan(&self, _: ToolScan) -> Result<ToolScanReply, String> {
+            unreachable!()
+        }
+        fn database_tables(&self, _: DatabaseTables) -> Result<TableNames, String> {
+            unreachable!()
+        }
+        fn database_schema(&self, _: DatabaseSchema) -> Result<SchemaTables, String> {
+            unreachable!()
+        }
+        fn database_query(&self, _: DatabaseQuery) -> Result<QueryRows, String> {
+            unreachable!()
+        }
+    }
+
     #[tokio::test]
     async fn annotation_deliver_handler_default_is_unsupported() {
-        struct DefaultHandler;
-        impl Handler for DefaultHandler {
-            fn process_logs(&self, _: ProcessLogs) -> Result<ProcessLogsReply, String> {
-                unreachable!()
-            }
-            fn schedule_logs(&self, _: ScheduleLogs) -> Result<ScheduleLogsReply, String> {
-                unreachable!()
-            }
-            fn tool_scan(&self, _: ToolScan) -> Result<ToolScanReply, String> {
-                unreachable!()
-            }
-            fn database_tables(&self, _: DatabaseTables) -> Result<TableNames, String> {
-                unreachable!()
-            }
-            fn database_schema(&self, _: DatabaseSchema) -> Result<SchemaTables, String> {
-                unreachable!()
-            }
-            fn database_query(&self, _: DatabaseQuery) -> Result<QueryRows, String> {
-                unreachable!()
-            }
-        }
         assert!(
-            DefaultHandler
+            CatalogHandler
                 .annotation_deliver(delivery())
                 .await
                 .unwrap_err()

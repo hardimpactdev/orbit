@@ -4,8 +4,8 @@ use std::time::Duration;
 use futures::{Stream, TryStreamExt as _};
 use orbit_proto::conn::{LineDiff, MAX_WORK_BYTES, ThreadActivity, Usage, Work};
 use orbit_proto::rpc::{
-    AnnotationDeliver, AnnotationDeliverReply, TaskMetricsReply, TaskTurn, TaskTurnModel,
-    TaskTurnReply, TaskTurnTarget,
+    AnnotationDeliver, AnnotationDeliverReply, ModelCatalogDeliver, ModelCatalogReply,
+    TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
@@ -52,33 +52,84 @@ impl Session {
             .header("accept", "application/json")
     }
 
-    pub(super) async fn deliver(
+    pub(super) async fn verify_environment(
         &self,
         http: &Client,
-        call: &AnnotationDeliver,
-    ) -> Result<AnnotationDeliverReply, &'static str> {
-        use super::{DELIVERY_UNAVAILABLE, ENVIRONMENT_MISMATCH};
+        expected: &str,
+        unavailable: &'static str,
+    ) -> Result<(), &'static str> {
         use crate::conn_guest::{self, ENVIRONMENT_PATH};
-
-        const MAX_REPLY: usize = 64 * 1024;
 
         // Check the live server before sending it either the session or the delivery.
         let document = http
             .get(format!("{}{ENVIRONMENT_PATH}", self.origin))
             .send()
             .await
-            .map_err(|_| DELIVERY_UNAVAILABLE)?;
+            .map_err(|_| unavailable)?;
         let status = document.status().as_u16();
         let body = orbit_http::read_bounded_bytes(document, conn_guest::MAX_ANSWER as usize)
             .await
-            .map_err(|_| DELIVERY_UNAVAILABLE)?;
-        let document = std::str::from_utf8(&body).map_err(|_| DELIVERY_UNAVAILABLE)?;
+            .map_err(|_| unavailable)?;
+        let document = std::str::from_utf8(&body).map_err(|_| unavailable)?;
         let environment =
-            conn_guest::parse_environment(status, document).map_err(|_| DELIVERY_UNAVAILABLE)?;
-        if environment.id != call.environment_id {
-            return Err(ENVIRONMENT_MISMATCH);
+            conn_guest::parse_environment(status, document).map_err(|_| unavailable)?;
+        if environment.id != expected {
+            return Err(super::ENVIRONMENT_MISMATCH);
         }
 
+        Ok(())
+    }
+
+    pub(super) async fn model_catalog(
+        &self,
+        http: &Client,
+        call: &ModelCatalogDeliver,
+    ) -> Result<ModelCatalogReply, &'static str> {
+        use super::CATALOG_UNAVAILABLE;
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Delivery<'a> {
+            environment_id: &'a str,
+            revision: u64,
+            catalog: &'a orbit_proto::rpc::ModelCatalog,
+        }
+        let response = http
+            .post(format!("{}/api/orbit/model-catalog", self.origin))
+            .bearer_auth(self.token.as_str())
+            .json(&Delivery {
+                environment_id: &call.environment_id,
+                revision: call.catalog.revision,
+                catalog: &call.catalog,
+            })
+            .send()
+            .await
+            .map_err(|_| CATALOG_UNAVAILABLE)?;
+        // Never forward a receiver's error page, credentials or other untrusted text.
+        if response.status() != StatusCode::OK {
+            return Err(CATALOG_UNAVAILABLE);
+        }
+        let body = orbit_http::read_bounded_bytes(response, 1024)
+            .await
+            .map_err(|_| CATALOG_UNAVAILABLE)?;
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(CATALOG_UNAVAILABLE);
+        }
+        let ack: ModelCatalogReply =
+            serde_json::from_slice(&body).map_err(|_| CATALOG_UNAVAILABLE)?;
+        if ack.revision != call.catalog.revision {
+            return Err(CATALOG_UNAVAILABLE);
+        }
+        Ok(ack)
+    }
+
+    pub(super) async fn deliver(
+        &self,
+        http: &Client,
+        call: &AnnotationDeliver,
+    ) -> Result<AnnotationDeliverReply, &'static str> {
+        use super::{DELIVERY_UNAVAILABLE, ENVIRONMENT_MISMATCH};
+        const MAX_REPLY: usize = 64 * 1024;
         let response = http
             .post(format!("{}/api/orbit/annotations/deliver", self.origin))
             .bearer_auth(self.token.as_str())
