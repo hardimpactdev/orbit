@@ -1,14 +1,10 @@
-//! Starts the persistent CEF host the first time something needs it: a Browser tab, an agent's
-//! page or an embedded document. Commander links no Chromium; it launches `conn-cef-host`
-//! (`Commander CEF Host.app` inside an official bundle) and drives its pages over an
-//! authenticated socket ([`HostRuntime`]). Until the first use no host process runs.
+//! Keeps Commander CEF Host warm while Commander owns the browser profile. A handover guest
+//! can only observe until takeover. The exclusive owner reuses a promoted session or starts
+//! one on a background thread through [`commander_launcher`]. The host installs CEF if needed.
 //!
-//! The launch runs on a background thread (`HostSession::connect_or_start`, through [`commander_launcher`]): Commander first
-//! attaches to a host that already serves its profile (one an earlier Commander left running),
-//! replaces one of another build, and only then launches one, which downloads and verifies CEF
-//! itself on first run (`--install-if-missing`) and reports its progress. A host that dies fails
-//! its pages, and the next use starts a clean one; a host that left on its idle exit is simply
-//! started again on the next use. Tests and `CONN_GPUI_NO_CEF=1` never start it.
+//! New hosts keep running with no pages. An inherited host may still exit on its old idle
+//! timer, so a clean exit with no views requests a bounded restart. A failed launch or lost
+//! host waits for a surface to retry. Tests and `CONN_GPUI_NO_CEF` never start Chromium.
 //!
 //! How the process leaves its host when it quits is [`HostQuitMode`]: an explicit quit (Quit,
 //! `Cmd+Q`, the last window, a refused or cancelled handover) shuts it down ([`shutdown`]); an
@@ -17,17 +13,42 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use conn_web::host_runtime::{HostRuntime, QuitMode, commander_launch, commander_launcher};
+use conn_web::host_runtime::{HostRuntime, QuitMode, commander_launcher};
 use conn_web::{WebError, WebRuntimeState};
 use gpui_kit::{App, AsyncApp};
 
-static BEGUN: AtomicBool = AtomicBool::new(false);
-/// Set while another Conn still holds the browser profile (an update handover): a start waits
-/// for [`release_hold`] instead of failing on the profile lock.
-static HELD: AtomicBool = AtomicBool::new(false);
-/// A start was asked for while [`HELD`].
-static WANTED: AtomicBool = AtomicBool::new(false);
+/// Limit automatic recovery if a replacement host also exits immediately.
+const REWARM_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct Warmup {
+    held: AtomicBool,
+    begun: AtomicBool,
+    settled: tokio::sync::Notify,
+}
+
+impl Warmup {
+    fn try_begin(&self, runtime: &HostRuntime) -> bool {
+        !self.held.load(Ordering::Acquire)
+            && !runtime.is_quitting()
+            && runtime.state() != WebRuntimeState::Running
+            && !self.begun.swap(true, Ordering::AcqRel)
+    }
+
+    fn finish(&self) {
+        self.begun.store(false, Ordering::Release);
+        self.settled.notify_waiters();
+    }
+}
+
+static WARMUP: Warmup = Warmup {
+    held: AtomicBool::new(false),
+    begun: AtomicBool::new(false),
+    settled: tokio::sync::Notify::const_new(),
+};
+
 thread_local! {
     /// Called on the main thread each time a start settles: CEF runs, or the start failed.
     static SETTLED: std::cell::RefCell<Vec<Box<dyn Fn(&mut App)>>> =
@@ -86,7 +107,7 @@ fn notify_settled(cx: &mut AsyncApp) {
 /// Whether a warm-up is under way (download, helpers, framework, or the start itself).
 #[must_use]
 pub fn active() -> bool {
-    BEGUN.load(Ordering::Acquire)
+    WARMUP.begun.load(Ordering::Acquire)
 }
 
 /// How many times something on this thread asked for Chromium so far.
@@ -96,38 +117,55 @@ pub fn requests() -> usize {
     REQUESTS.with(std::cell::Cell::get)
 }
 
-/// After launch, checks on a background thread which host this Commander would launch, so a
-/// bundle whose host does not verify is known before the first use. Starts no process.
-pub fn prepare_after_launch() {
-    // A web-panel service an earlier Commander left running is looked for (never started).
-    crate::panel_service::prepare_after_launch();
-    if disabled() {
+/// Called once after the first window opens or the handover guest becomes exclusive.
+/// The regular start already verifies the bundled host, including on an attach.
+pub fn start_exclusive(cx: &mut App, exclusive: fn() -> bool) {
+    if !exclusive() {
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("conn-web-prepare".into())
-        .spawn(|| match launch_config() {
-            Err(WebError::Integrity(why)) => {
-                INTEGRITY_FAILED.store(true, Ordering::Release);
-                log::error!("the bundled CEF host does not verify: {why}");
+    crate::panel_service::prepare_after_launch();
+    if !disabled() {
+        let runtime = HostRuntime::global();
+        runtime.claim_exclusive(idle_wakeup(cx, runtime, exclusive));
+    }
+    begin(cx);
+}
+
+/// Bridge the pump to GPUI. Only one wakeup needs to be queued at a time.
+fn idle_wakeup(
+    cx: &mut App,
+    runtime: &'static HostRuntime,
+    exclusive: fn() -> bool,
+) -> impl Fn() + Send + Sync + 'static + use<> {
+    let (wake, mut idle) = tokio::sync::mpsc::channel(1);
+    cx.spawn(async move |cx| {
+        let mut last = None;
+        while idle.recv().await.is_some() {
+            // A host can say goodbye just before the UI receives its launch result.
+            // Both the check and finish run on the UI thread.
+            if active() && runtime.is_idle() {
+                WARMUP.settled.notified().await;
             }
-            Err(err) => log::debug!("the CEF host is not available yet: {err}"),
-            Ok(_) => {}
-        });
-    if let Err(err) = spawned {
-        log::debug!("could not start the CEF host check thread: {err}");
+            if exclusive() && should_rewarm(runtime, &mut last, Instant::now()) {
+                cx.update(begin);
+            }
+        }
+    })
+    .detach();
+    move || {
+        let _ = wake.try_send(());
     }
 }
 
-fn launch_config() -> Result<
-    (
-        conn_web::host_client::HostCommand,
-        conn_web::host_client::HostOptions,
-    ),
-    WebError,
-> {
-    let exe = std::env::current_exe()?;
-    commander_launch(&exe)
+fn should_rewarm(runtime: &HostRuntime, last: &mut Option<Instant>, now: Instant) -> bool {
+    if runtime.is_quitting()
+        || !runtime.is_idle()
+        || last.is_some_and(|at| now.duration_since(at) < REWARM_COOLDOWN)
+    {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 /// How this process leaves its browser host when it quits.
@@ -187,42 +225,25 @@ pub fn quit_mode() -> Option<HostQuitMode> {
     })
 }
 
-/// Starts Chromium for its first user: a Browser tab, an agent's page or an embedded document.
-/// Does nothing while a start is under way or CEF is up, and tries again after a failure.
-pub fn begin(cx: &mut App) {
-    #[cfg(any(test, feature = "test-support"))]
-    REQUESTS.with(|requests| requests.set(requests.get() + 1));
-    if disabled() {
-        return;
-    }
-    if HELD.load(Ordering::Acquire) {
-        WANTED.store(true, Ordering::Release);
-        return;
-    }
-    begin_inner(cx);
-}
-
-/// Holds every start until [`release_hold`], while another process still holds the browser
-/// profile. Surfaces that asked meanwhile keep waiting, and start once it is released.
+/// Holds all starts during handover, including requests from the first render.
 pub fn hold() {
-    HELD.store(true, Ordering::Release);
+    WARMUP.held.store(true, Ordering::Release);
     crate::panel_service::hold();
 }
 
-/// Ends [`hold`], and makes the start asked for meanwhile.
-pub fn release_hold(cx: &mut App) {
+/// Ends the guest hold. [`start_exclusive`] covers all requests made while held.
+pub fn release_hold() {
     crate::panel_service::release_hold();
-    if HELD.swap(false, Ordering::AcqRel) && WANTED.swap(false, Ordering::AcqRel) && !disabled() {
-        begin_inner(cx);
-    }
+    WARMUP.held.store(false, Ordering::Release);
 }
 
-fn begin_inner(cx: &mut App) {
+/// Starts Chromium asynchronously or coalesces with a running host or pending start.
+/// A later request from a surface can retry a failed launch.
+pub fn begin(cx: &mut App) {
+    #[cfg(any(test, feature = "test-support"))]
+    REQUESTS.with(|requests| requests.set(requests.get() + 1));
     let runtime = HostRuntime::global();
-    if runtime.is_running() || runtime.is_quitting() {
-        return;
-    }
-    if BEGUN.swap(true, Ordering::AcqRel) {
+    if disabled() || !WARMUP.try_begin(runtime) {
         return;
     }
     if let Ok(mut failure) = FAILURE.lock() {
@@ -232,7 +253,7 @@ fn begin_inner(cx: &mut App) {
     let spawned = std::thread::Builder::new()
         .name("conn-web-warmup".into())
         .spawn(move || {
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let result = match std::env::current_exe() {
                 Ok(exe) => runtime.start(commander_launcher(exe)),
                 Err(err) => Err(WebError::Io(err)),
@@ -248,7 +269,7 @@ fn begin_inner(cx: &mut App) {
     }
     cx.spawn(async move |cx| {
         match rx.await {
-            Ok(Ok(_generation)) => BEGUN.store(false, Ordering::Release),
+            Ok(Ok(_generation)) => WARMUP.finish(),
             Ok(Err(err)) => {
                 if matches!(err, WebError::Integrity(_)) {
                     INTEGRITY_FAILED.store(true, Ordering::Release);
@@ -274,7 +295,7 @@ fn fail(why: &str) {
     if let Ok(mut failure) = FAILURE.lock() {
         *failure = Some(why.to_owned());
     }
-    BEGUN.store(false, Ordering::Release);
+    WARMUP.finish();
 }
 
 #[cfg(test)]
@@ -287,20 +308,71 @@ mod tests {
         assert!(disabled());
         // Not even a direct call starts a warm-up, so nothing downloads or starts CEF in tests.
         cx.update(begin);
-        prepare_after_launch();
+        let before = requests();
+        cx.update(|cx| start_exclusive(cx, || false));
+        assert_eq!(requests(), before, "a guest cannot start Chromium");
+        cx.update(|cx| start_exclusive(cx, || true));
+        assert_eq!(requests(), before + 1);
         assert!(!active());
         assert_eq!(failure(), None);
         assert!(!HostRuntime::global().is_starting());
     }
 
     #[test]
-    fn the_launch_preparation_never_asks_for_chromium() {
+    fn exclusive_start_coalesces_surface_requests_and_holds_them_before_takeover() {
+        let warmup = Warmup::default();
+        let runtime = HostRuntime::new();
+        warmup.held.store(true, Ordering::Release);
+        assert!(!warmup.try_begin(&runtime));
+        warmup.held.store(false, Ordering::Release);
+        assert!(warmup.try_begin(&runtime));
+        assert!(!warmup.try_begin(&runtime));
+    }
+
+    #[gpui_kit::test]
+    fn a_clean_exit_wakes_gpui_once_and_a_failed_restart_stays_failed(cx: &mut TestAppContext) {
+        let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+        let wake = cx.update(|cx| idle_wakeup(cx, runtime, || true));
         let before = requests();
-        prepare_after_launch();
-        assert_eq!(
-            requests(),
-            before,
-            "launch prepares files only; Chromium waits for its first use"
+        wake();
+        cx.run_until_parked();
+        assert_eq!(requests(), before + 1);
+        wake();
+        cx.run_until_parked();
+        assert_eq!(requests(), before + 1, "rapid exits are suppressed");
+        assert!(
+            runtime
+                .start(Box::new(|_, _| {
+                    Err(conn_web::host_client::LaunchError::cancelled_for_test())
+                }))
+                .is_err()
         );
+        assert!(
+            !should_rewarm(runtime, &mut None, Instant::now()),
+            "failure does not retry even without a cooldown"
+        );
+        cx.run_until_parked();
+        assert_eq!(requests(), before + 1);
+        assert!(!active(), "tests never launch a host");
+    }
+
+    #[test]
+    fn idle_recovery_is_immediate_but_bounded_and_stops_at_quit() {
+        let runtime = HostRuntime::new();
+        let mut last = None;
+        let now = Instant::now();
+        assert!(should_rewarm(&runtime, &mut last, now));
+        assert!(!should_rewarm(
+            &runtime,
+            &mut last,
+            now + Duration::from_secs(1)
+        ));
+        assert!(should_rewarm(&runtime, &mut last, now + REWARM_COOLDOWN));
+        runtime.shutdown();
+        assert!(!should_rewarm(
+            &runtime,
+            &mut last,
+            now + REWARM_COOLDOWN * 2
+        ));
     }
 }

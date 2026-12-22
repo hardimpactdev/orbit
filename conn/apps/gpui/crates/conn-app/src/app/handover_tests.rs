@@ -854,6 +854,78 @@ mod prewarm {
     }
 
     #[gpui_kit::test]
+    fn auto_reload_defers_prewarm_until_the_host_is_observable_or_absent(cx: &mut TestAppContext) {
+        use super::super::auto_reload::{HOST_ABSENT_FOR_TEST, host_absent};
+        use super::super::handover_flow::{HOST_FOR_TEST, WarmUse};
+
+        let _spot = Spot::on(true);
+        let _state = TestHandover::outgoing();
+        let (window, app) = mount(cx, None);
+        let now = Instant::now();
+        set_update(cx, &app, Some(B));
+        for (phase, active, idle) in [
+            ("warmup requested", true, true),
+            ("starting", true, false),
+            ("failed", false, false),
+            ("running without incarnation", false, false),
+        ] {
+            HOST_ABSENT_FOR_TEST.set(Some(host_absent(active, idle, 0)));
+            reconcile(cx, window, &app, true, now);
+            assert_eq!(launches(cx, &app), 0, "{phase}");
+            assert!(warm(cx, &app).is_none(), "{phase}");
+            assert!(
+                cx.update(|cx| app.update(cx, |app, cx| matches!(
+                    app.take_usable_prewarm(cx),
+                    WarmUse::Cold
+                ))),
+                "manual update during {phase}"
+            );
+        }
+
+        let host = cutover::HostIncarnation {
+            pid: 7,
+            start_time_us: 42,
+        };
+        HOST_FOR_TEST.set(Some(host));
+        reconcile(cx, window, &app, true, now);
+        assert_eq!(launches(cx, &app), 1, "no retry backoff");
+        let (_, dir) = warm(cx, &app).expect("observable host");
+        let offer = handover::read_message::<cutover::Offer>(&dir, cutover::OFFER).expect("offer");
+        assert_eq!(offer.cef_host_incarnation, Some(host));
+        assert!(offer.pages.is_empty());
+        assert!(cx.read(|cx| {
+            app.read(cx)
+                .handover
+                .prewarm
+                .as_ref()
+                .expect("warm")
+                .offered_cef_host
+        }));
+
+        // A superseding commit retires the old guest even when the new launch must wait.
+        HOST_FOR_TEST.set(None);
+        set_update(cx, &app, Some(C));
+        reconcile(cx, window, &app, true, now);
+        assert!(warm(cx, &app).is_none());
+        assert_eq!(launches(cx, &app), 1);
+        HOST_ABSENT_FOR_TEST.set(None);
+        reconcile(cx, window, &app, true, now);
+        assert_eq!(launches(cx, &app), 2);
+        let (_, dir) = warm(cx, &app).expect("absent host");
+        let offer = handover::read_message::<cutover::Offer>(&dir, cutover::OFFER).expect("offer");
+        assert_eq!(offer.cef_host_incarnation, None);
+        assert!(!cx.read(|cx| {
+            app.read(cx)
+                .handover
+                .prewarm
+                .as_ref()
+                .expect("warm")
+                .offered_cef_host
+        }));
+        cx.update(|cx| app.update(cx, |app, _| app.retire_prewarm_on_quit()));
+    }
+
+    #[gpui_kit::test]
     fn a_warm_guest_retires_on_a_newer_commit_rollback_expiry_ineligibility_and_quit(
         cx: &mut TestAppContext,
     ) {
@@ -1053,6 +1125,7 @@ mod prewarm {
     #[gpui_kit::test]
     fn a_prewarmed_guest_defers_deep_links_and_is_promoted_by_go(cx: &mut TestAppContext) {
         let _state = TestHandover::prewarmed();
+        let before = crate::runtime_warmup::requests();
         let (window, app) = mount(cx, None);
         let link = "conn://open?thread=thread-1".to_owned();
         let handled =
@@ -1077,7 +1150,17 @@ mod prewarm {
             cx.read(|cx| app.read(cx).deferred_deep_links_for_test().len()),
             2
         );
+        assert_eq!(
+            crate::runtime_warmup::requests(),
+            before,
+            "Observer only until exclusive"
+        );
         outgoing_gone(cx, &app);
+        assert_eq!(
+            crate::runtime_warmup::requests(),
+            before + 1,
+            "one exclusive warmup"
+        );
         assert!(
             cx.read(|cx| app.read(cx).deferred_deep_links_for_test().is_empty()),
             "handled once it owns the app"

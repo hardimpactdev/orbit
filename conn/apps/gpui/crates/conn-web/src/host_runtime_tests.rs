@@ -605,6 +605,8 @@ fn a_shutdown_during_a_start_cancels_it() {
     });
     entered.recv().expect("start entered");
     assert!(runtime.is_starting());
+    assert!(!runtime.is_idle());
+    assert_eq!(runtime.incarnation(), None);
     runtime.shutdown();
     assert!(!runtime.is_starting(), "shutdown waited for the start");
     assert!(start.join().expect("start").is_err());
@@ -616,7 +618,7 @@ fn a_shutdown_during_a_start_cancels_it() {
 }
 
 #[test]
-fn commander_launch_keeps_the_hosts_idle_exit_and_a_stable_socket() {
+fn commander_launch_disables_idle_exit_and_keeps_a_stable_socket() {
     if std::env::var_os(crate::host_client::HOST_BIN_ENV).is_some() {
         // The override names another host; the sibling below would not be the one found.
         return;
@@ -630,9 +632,9 @@ fn commander_launch_keeps_the_hosts_idle_exit_and_a_stable_socket() {
             .expect("chmod");
     }
     let (_command, options) = commander_launch(&commander).expect("launch");
-    assert_eq!(options.idle_exit_ms, None, "the host's idle exit is on");
+    assert_eq!(options.idle_exit_ms, Some(0));
     assert_eq!(options.disconnect_grace_ms, None, "the host's grace");
-    assert!(options.timer_args().is_empty(), "the host's defaults");
+    assert_eq!(options.timer_args(), ["--idle-exit-ms", "0"]);
     let (_again, again) = commander_launch(&commander).expect("again");
     assert_eq!(
         options.socket_dir, again.socket_dir,
@@ -828,6 +830,8 @@ fn a_clean_idle_exit_tells_the_session_ended_hook_outside_the_lock() {
     });
     let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
     let ended = reporting_hook(runtime);
+    let (wake, idle) = mpsc::channel();
+    runtime.claim_exclusive(move || wake.send(runtime.is_idle()).expect("idle wakeup"));
     let generation = runtime
         .start(Box::new(move |_, _| Ok(session)))
         .expect("start");
@@ -846,6 +850,8 @@ fn a_clean_idle_exit_tells_the_session_ended_hook_outside_the_lock() {
         }
     );
     assert_eq!(state, WebRuntimeState::NotInstalled, "already idle");
+    assert!(idle.try_recv().expect("exclusive owner was notified"));
+    assert!(idle.try_recv().is_err(), "only one wakeup per exit");
     assert!(ended.try_recv().is_err(), "once per session");
 }
 
@@ -854,6 +860,7 @@ fn a_lost_host_with_a_view_tells_the_hook_it_failed() {
     let mut fx = fixture(7);
     let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
     let ended = reporting_hook(runtime);
+    runtime.claim_exclusive(|| panic!("a failed session must not request a re-warm"));
     {
         let mut state = lock(&runtime.state);
         state.phase = Phase::Running(Arc::clone(&fx.live));
@@ -923,6 +930,20 @@ fn a_host_that_drops_the_connection_is_a_failure() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(matches!(runtime.state(), WebRuntimeState::Failed(_)));
+    assert!(!runtime.is_idle());
+    assert_eq!(runtime.incarnation(), None);
+}
+
+#[test]
+fn an_unknown_incarnation_is_neither_absent_nor_observable() {
+    let runtime = HostRuntime::new();
+    let mut fx = fixture(1);
+    Arc::get_mut(&mut fx.live).expect("only owner").incarnation = None;
+    lock(&runtime.state).phase = Phase::Running(Arc::clone(&fx.live));
+    assert!(runtime.is_running());
+    assert!(!runtime.is_idle());
+    assert_eq!(runtime.incarnation(), None);
+    runtime.detach();
 }
 
 #[test]
@@ -1078,6 +1099,87 @@ fn read_only_connect_never_spawns_replaces_or_shuts_down() {
         "nothing but the read-only switch: {seen:?}"
     );
     host.join().expect("host");
+}
+
+#[test]
+fn exclusive_takeover_rejects_an_observer_that_finishes_after_the_writable_start() {
+    let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+    let root = tempfile::tempdir().expect("tempdir");
+    let (pending, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let (observer_host, observer) = scripted_session(root.path(), move |conn| {
+        let ClientToHost::SetConnectionReadOnly {
+            request,
+            read_only: true,
+        } = recv(conn)
+        else {
+            panic!("expected Observer handshake");
+        };
+        pending.send(()).expect("pending");
+        resume.recv().expect("resume");
+        push(
+            conn,
+            &HostToClient::ConnectionReadOnlySet {
+                request,
+                read_only: true,
+            },
+        );
+        assert!(record_until_eof(conn).is_empty());
+    });
+    let connecting = std::thread::spawn(move || {
+        runtime.try_connect_existing_read_only(Box::new(move || Ok(Some(observer))))
+    });
+    ready
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Observer pending");
+    runtime.claim_exclusive(|| {});
+    assert!(runtime.is_idle());
+    let writable = tempfile::tempdir().expect("tempdir");
+    let (host, session) = scripted_session(writable.path(), |conn| {
+        let _ = record_until_eof(conn);
+    });
+    let generation = runtime
+        .start(Box::new(move |_, _| Ok(session)))
+        .expect("start");
+    release.send(()).expect("release");
+    assert!(matches!(
+        connecting.join().expect("connect"),
+        Err(WebError::NotRunning)
+    ));
+    observer_host.join().expect("observer host");
+    assert_eq!(runtime.generation(), Some(generation));
+    assert!(!runtime.is_read_only());
+    runtime.detach();
+    host.join().expect("host");
+}
+
+#[test]
+fn exclusive_takeover_discards_only_unpromoted_observers() {
+    for promoted in [false, true] {
+        let runtime: &'static HostRuntime = Box::leak(Box::new(HostRuntime::new()));
+        let fx = fixture(1);
+        fx.live.read_only.store(!promoted, Ordering::Release);
+        lock(&runtime.state).phase = Phase::Running(Arc::clone(&fx.live));
+        assert_eq!(runtime.state() == WebRuntimeState::Running, promoted);
+        runtime.claim_exclusive(|| {});
+        assert_eq!(runtime.is_idle(), !promoted);
+        assert!(!runtime.is_read_only());
+        if promoted {
+            assert_eq!(
+                runtime
+                    .start(Box::new(|_, _| panic!("already promoted")))
+                    .expect("reuse"),
+                1
+            );
+        } else {
+            assert!(
+                runtime
+                    .try_connect_existing_read_only(Box::new(|| panic!("already exclusive")))
+                    .is_err()
+            );
+        }
+        runtime.detach();
+    }
 }
 
 #[test]
