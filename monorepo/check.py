@@ -463,6 +463,13 @@ def step_failure_class(argv: list[str], rc: int, cwd: str = ".") -> str:
     return "check"
 
 
+# Only repeat known check names from the timings file in the task log.
+CONN_RUST_LOG_LABELS = {
+    "timeout wrapper", "toolchain pin", "cargo fmt --check", "cargo clippy", "cargo test",
+    "decode check", "gateway-api --check", "cargo deny", "sealed-run", "release tools", "canary",
+}
+
+
 def conn_timings(path: Path, rc: int) -> list[dict]:
     """Only use a complete check.sh run whose timings agree with its exit status."""
     steps = []
@@ -640,6 +647,10 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
             rc = result.get("exit_code")
             suffix = f" (exit {rc})" if rc is not None else ""
             print(f"  [{result['group']}] {result['step']}{suffix}")
+            for index, step in enumerate(result.get("substeps", ()), 1):
+                if step["result"] == "failed":
+                    label = step["step"] if step["step"] in CONN_RUST_LOG_LABELS else f"substep {index}"
+                    print(f"    {label} ({step['failure']})")
     else:
         print(f"\n{len(results) - len(failed)} of {len(results)} steps passed or skipped; {len(failed)} failed")
     code = write_report(report, results, task_check)
