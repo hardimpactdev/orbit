@@ -787,6 +787,8 @@ pub trait Host: Transactions {
         project: i64,
         name: &'a str,
     ) -> BoxFuture<'a, HostResult<Option<InstanceFacts>>>;
+    /// Whether this Instance's latest create ended in a rolled-back VM capacity refusal.
+    fn vm_create_refused(&self, id: i64) -> BoxFuture<'_, HostResult<bool>>;
     /// Reads the lockfiles on the node owning an Instance through Core NATS.
     fn instance_dependencies<'a>(
         &'a self,

@@ -1235,7 +1235,7 @@ async fn mac_waiters() -> Result<Vec<(i64, String, Option<Runner>)>> {
         .collect()
 }
 
-/// Only an absent copy may give up a stale preclaim. Count this claim against
+/// Only an unused claim may be surrendered. Count this claim against
 /// the current limit, keeping its FIFO place if it needs to move.
 pub(crate) async fn revalidate_claim(
     task: i64,

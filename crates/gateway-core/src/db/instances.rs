@@ -647,6 +647,16 @@ pub async fn vm_template(id: i64) -> Result<Option<String>> {
         .await
 }
 
+/// A failed Instance alone is insufficient: a failed rollback can leave its VM running.
+/// Only the latest create's completed capacity refusal permits a fresh placement.
+pub async fn vm_create_refused(id: i64) -> Result<bool> {
+    let create = super::latest_instance_operation(id, crate::operations::instances::CREATE).await?;
+    Ok(create.is_some_and(|op| {
+        op.status == super::Status::Failed
+            && op.error_code.as_deref() == Some(orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED)
+    }))
+}
+
 /// A task runner gets its `VMPal` clone record at admission, before the VM boots.
 pub async fn task_vm_count(node: &str) -> Result<usize> {
     let count: i64 = sql(

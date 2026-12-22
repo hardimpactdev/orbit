@@ -653,6 +653,10 @@ impl Host for Fake {
         Box::pin(async { Ok(None) })
     }
 
+    fn vm_create_refused(&self, _id: i64) -> BoxFuture<'_, HostResult<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn instance_dependencies<'a>(
         &'a self,
         instance: &'a InstanceFacts,

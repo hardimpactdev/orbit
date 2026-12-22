@@ -804,6 +804,10 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
+    fn vm_create_refused(&self, id: i64) -> BoxFuture<'_, HostResult<bool>> {
+        Box::pin(async move { instances::vm_create_refused(id).await.map_err(db_error) })
+    }
+
     fn instance_dependencies<'a>(
         &'a self,
         instance: &'a InstanceFacts,

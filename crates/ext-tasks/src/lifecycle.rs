@@ -1945,8 +1945,8 @@ pub(crate) const RESERVED_UNAVAILABLE: &str = "tasks.reserved_instance_unavailab
 /// What a start found under its unbound reserved name before admitting a fresh copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reserved {
-    /// No Instance has the name: the start admits and clones a new copy.
-    Absent,
+    /// No VM occupies the claim, including after a completed capacity refusal.
+    Unmaterialized,
     /// The authenticated, matching active Linux copy an interrupted attempt made: the start binds it with no clone.
     Active(i64),
     /// A matching copy whose create is running or failed, or a macOS VM: the clone replays its existing `instance.create`
@@ -1965,14 +1965,20 @@ async fn probe(
     target: &Target,
 ) -> HostResult<Reserved> {
     let Some(copy) = host.instance_named(task.project_id, &binding.name).await? else {
-        return Ok(Reserved::Absent);
+        return Ok(Reserved::Unmaterialized);
     };
     let runner = target.runner();
-    // A previous clone failure can leave a rolled-back core record on another
-    // Mac. Core checks its create outcome before allowing the name to move.
+    // A capacity refusal leaves a failed record under the reserved name, even
+    // across a spillover or a Project template change. Core rechecks this evidence
+    // before replacing it. Other failures retain the template identity check.
     let mut identity = binding.clone();
-    if copy.status == "failed"
-        && runner.is_some_and(|r| copy.vm_template.as_ref() == Some(&r.vm_template))
+    let refused = copy.status == "failed"
+        && runner.is_some()
+        && copy.vm_template.is_some()
+        && host.vm_create_refused(copy.id).await?;
+    if refused
+        || (copy.status == "failed"
+            && runner.is_some_and(|r| copy.vm_template.as_ref() == Some(&r.vm_template)))
     {
         identity.host = None;
     }
@@ -1993,6 +1999,7 @@ async fn probe(
             }
         }
         "active" | "creating" => Ok(Reserved::Existing { holds_slot: awake }),
+        "failed" if refused => Ok(Reserved::Unmaterialized),
         "failed" => Ok(Reserved::Existing { holds_slot: false }),
         "destroying" => Err(Refusal::new(
             503,
@@ -2207,7 +2214,7 @@ async fn admit_slot(
             Err(error) => return Err(error),
         };
         let now = Utc::now();
-        let freed = if reserved == Reserved::Absent
+        let freed = if reserved == Reserved::Unmaterialized
             && binding.slot_held
             && let Some(node) = &binding.host
         {

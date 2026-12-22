@@ -675,6 +675,81 @@ async fn correcting_inherited_template_drains_without_another_start(app: Applica
     assert_eq!(creates(&s)[0].params["vm_template"]["name"], "base");
 }
 
+async fn correct_refused_template(app: &Application, expected: &str) {
+    let (s, project) = pool(app).await;
+    if expected == MAC {
+        // Both Macs refuse the first template, but only nick can run the correction.
+        report(&s, "studio", &["mac-limit"]).await;
+    }
+    assert_eq!(
+        set_project_runner(&s, json!({"vm_template":"mac-limit"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    crate::extensions::settle_background().await;
+    let task = todo(&s, project, json!({})).await;
+    begin(app, &s, &task).await;
+    queued_at(&s, &task, 1).await;
+    assert_eq!(slots().await, 0);
+    assert_eq!(creates(&s).len(), 2);
+    assert_eq!(creates(&s)[1].node, MAC);
+
+    // The failed restricted record on nick still owns the reserved name.
+    assert_eq!(
+        set_project_runner(&s, json!({"vm_template":"base"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    created(&s, 3).await;
+    assert_eq!(creates(&s)[2].node, expected);
+    assert_eq!(creates(&s)[2].params["vm_template"]["name"], "base");
+    assert_eq!(ordered(&s, 2), ordered(&s, 1));
+    assert_eq!(slots().await, 1);
+}
+
+#[laravel::test(app = mac_app)]
+async fn corrected_template_replaces_a_refused_copy_on_the_same_mac(app: Application) {
+    correct_refused_template(&app, MAC).await;
+}
+
+#[laravel::test(app = mac_app)]
+async fn corrected_template_replaces_a_refused_copy_on_another_mac(app: Application) {
+    correct_refused_template(&app, "studio").await;
+}
+
+#[laravel::test(app = mac_app)]
+async fn restart_revalidates_spillover_while_the_refused_copy_still_exists(app: Application) {
+    let (s, project) = pool(&app).await;
+    report(&s, MAC, &["base"]).await;
+    let task = todo(&s, project, json!({"runner":{"vm_template":"spill"}})).await;
+    begin(&app, &s, &task).await;
+    queued_at(&s, &task, 1).await;
+    assert_eq!(creates(&s)[0].node, "studio");
+    report(&s, "studio", &["base"]).await;
+
+    // Restore the exact point after spillover claimed nick but before its create.
+    // Neither Mac advertises the template at restart. Studio retains the failed copy.
+    db::sql(
+        "UPDATE task_instances SET host = 'nick', slot_taken_at = queued_at,
+             waiting_code = NULL, waiting_message = NULL, waiting_since = NULL WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(task["id"].as_i64().unwrap())
+    .statement()
+    .await
+    .unwrap();
+    crate::extensions::reconcile_runtime("tasks").await;
+    queued_at(&s, &task, 1).await;
+    assert_eq!(slots().await, 0);
+    assert_eq!(creates(&s).len(), 1);
+    report(&s, MAC, &["spill"]).await;
+    created(&s, 2).await;
+    assert_eq!(creates(&s)[1].node, MAC);
+    assert_eq!(slots().await, 1);
+}
+
 #[laravel::test(app = mac_app)]
 async fn restart_moves_an_unmaterialized_claim_to_a_matching_mac(app: Application) {
     let (s, project) = pool(&app).await;

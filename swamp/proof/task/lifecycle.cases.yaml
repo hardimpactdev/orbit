@@ -625,10 +625,14 @@ cases:
                 json:
                   - {path: data.status, equals: cancelled}
 
+  # This fleet has no Mac. Gateway tests in tasks_vm_queue_tests.rs exercise the same
+  # correction after both Macs refuse, on the previous host and a different host,
+  # and restart with an unused spillover claim and a failed restricted copy.
   - id: macos-runner-target-is-validated-when-configured
     batch: enrolled-nodes
     exclusive: true
     covers:
+      - "A Project can correct its template without supplying a node hint"
       - "PATCH /projects/{project} task_runner refuses an unknown node with 422 validation.failed"
       - "PATCH /projects/{project} task_runner refuses a Linux node (no macOS platform) with 422 validation.failed and details.node"
       - "PATCH /projects/{project} task_runner refuses a vm_template that is empty, longer than 64 characters, a path, or . and .. with 422 validation.failed"
@@ -654,6 +658,16 @@ cases:
                 request: none
                 json:
                   - {path: data.task_runner.vm_template, equals: mac-base}
+                  - {path: data.task_runner.node, is_null: true}
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_runner: {vm_template: mac-corrected}}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_runner.vm_template, equals: mac-corrected}
                   - {path: data.task_runner.node, is_null: true}
           - api:
               method: PATCH
@@ -782,7 +796,7 @@ cases:
       - "a refused cap changes nothing: no Operation is recorded and no task start is queued or woken"
       - "a Linux task has no VM queue: task:show answers start_waiting null and no slot is held"
     summary: >-
-      The per-host VM queue belongs to macOS runner nodes. A fleet with Linux nodes only refuses every
+      The shared VM queue serves macOS runner nodes. A fleet with Linux nodes only refuses every
       `max_concurrent_vms` value, and a task without a macOS runner shows no queue wait.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
