@@ -630,6 +630,46 @@ fn an_error_excerpt_is_bounded_after_redaction_even_without_a_final_newline() {
 }
 
 #[test]
+fn an_error_with_a_multiline_credential_hides_the_entire_value_and_cleanup() {
+    let mut tail = JobLogTail::new(4096);
+    let log = b"test failed\n##[error]TOKEN=\"synthetic first\nsecond\"\npost-job cleanup\n";
+    for chunk in log.chunks(4) {
+        tail.push(chunk);
+    }
+    let excerpt = tail.finish();
+    assert!(!excerpt.contains("first"));
+    assert!(!excerpt.contains("second"));
+    assert!(!excerpt.contains("cleanup"));
+    assert_eq!(excerpt, "test failed\n##[error]TOKEN=[REDACTED]\n");
+
+    let mut incomplete = JobLogTail::new(4096);
+    incomplete.push(b"##[error]TOKEN='synthetic unfinished");
+    assert_eq!(incomplete.finish(), "##[error]TOKEN=[REDACTED]");
+}
+
+#[test]
+fn an_error_with_a_long_credential_keeps_the_redacted_line() {
+    for max in [32, 4096] {
+        let mut tail = JobLogTail::new(max);
+        let log = format!("##[error]TOKEN={}\ncleanup\n", "x".repeat(2 * max));
+        for chunk in log.as_bytes().chunks(4) {
+            tail.push(chunk);
+        }
+        assert_eq!(tail.finish(), "##[error]TOKEN=[REDACTED]\n");
+    }
+
+    for token in [
+        "a-b_!".repeat(8192),
+        format!("\"{}\"", "several words ".repeat(1024)),
+    ] {
+        let mut tail = JobLogTail::new(64);
+        let log = format!("failed\n##[error]TOKEN={token} exit 1\ncleanup\n");
+        tail.push(log.as_bytes());
+        assert_eq!(tail.finish(), "failed\n##[error]TOKEN=[REDACTED] exit 1\n");
+    }
+}
+
+#[test]
 fn an_error_line_must_fit_whole_after_redaction() {
     let expected = "##[error]TOKEN=[REDACTED]\n";
     let log = b"diagnostic\n##[error]TOKEN=synthetic_value_for_testing\ncleanup\n";
@@ -640,6 +680,10 @@ fn an_error_line_must_fit_whole_after_redaction() {
     let mut short = JobLogTail::new(expected.len() - 1);
     short.push(log);
     assert!(short.finish().is_empty());
+
+    let mut oversized = JobLogTail::new(64);
+    oversized.push(format!("##[error]{}\ncleanup\n", "long diagnostic ".repeat(100)).as_bytes());
+    assert!(oversized.finish().is_empty());
 }
 
 #[test]

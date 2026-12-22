@@ -518,8 +518,7 @@ struct JobLogTail {
     max: usize,
     read: usize,
     kept: Vec<u8>,
-    last_error: Vec<u8>,
-    in_error_line: bool,
+    last_error: Option<ErrorExcerpt>,
 }
 
 impl JobLogTail {
@@ -528,22 +527,15 @@ impl JobLogTail {
             max: max_bytes.min(MAX_LOG_TAIL),
             read: 0,
             kept: Vec::new(),
-            last_error: Vec::new(),
-            in_error_line: false,
+            last_error: None,
         }
-    }
-
-    /// Allow for lines that shrink during credential redaction.
-    fn raw_limit(&self) -> usize {
-        2 * self.max
     }
 
     fn push(&mut self, chunk: &[u8]) {
         const ERROR: &[u8] = b"##[error]";
         let take = chunk.len().min(LOG_DOWNLOAD_LIMIT - self.read);
         self.read += take;
-        // Keep the byte before the window to recognize an exact line boundary.
-        let window = (self.raw_limit() + 1).max(ERROR.len());
+        let window = (2 * self.max + 1).max(ERROR.len());
         for block in chunk[..take].chunks(window) {
             let previous = self.kept.len();
             self.kept.extend_from_slice(block);
@@ -551,17 +543,15 @@ impl JobLogTail {
             let from = previous.saturating_sub(ERROR.len() - 1);
             let marker = self.kept[from..]
                 .windows(ERROR.len())
-                .rposition(|bytes| bytes == ERROR)
-                .map(|offset| from + offset);
-            if let Some(start) = marker.or(self.in_error_line.then_some(previous)) {
-                let newline = self.kept[start..].iter().position(|&byte| byte == b'\n');
-                self.in_error_line = newline.is_none();
-                if let Some(offset) = newline {
-                    let end = start + offset + 1;
-                    self.last_error.clear();
-                    self.last_error
-                        .extend_from_slice(&self.kept[end.saturating_sub(window)..end]);
-                }
+                .rposition(|bytes| bytes == ERROR);
+            if let Some(offset) = marker {
+                let end = from + offset + ERROR.len();
+                let start = whole_line_start(&self.kept[..end], 2 * self.max);
+                let error = self.last_error.get_or_insert_default();
+                error.reset(&self.kept[start..end]);
+                error.extend(&block[end - previous..], self.max);
+            } else if let Some(error) = &mut self.last_error {
+                error.extend(block, self.max);
             }
             if self.kept.len() > 2 * window {
                 self.kept.drain(..self.kept.len() - window);
@@ -570,16 +560,94 @@ impl JobLogTail {
     }
 
     fn finish(self) -> String {
-        let error = if self.in_error_line {
-            &self.kept
-        } else if !self.last_error.is_empty() {
-            &self.last_error
-        } else {
+        let Some(error) = self.last_error else {
             return log_tail(&self.kept, self.max, self.read);
         };
-        let text = redact_log(&error[whole_line_start(error, self.raw_limit())..]);
+        let text = redact_error(&error.bytes);
         text[whole_line_start(text.as_bytes(), self.max)..].to_owned()
     }
+}
+
+/// Context through the marker followed by the rest of its line. An empty
+/// excerpt means the line could not fit, so cleanup must still be excluded.
+#[derive(Default)]
+struct ErrorExcerpt {
+    bytes: Vec<u8>,
+    field_len: usize,
+    quote: Option<u8>,
+}
+
+impl ErrorExcerpt {
+    fn reset(&mut self, context: &[u8]) {
+        self.bytes.clear();
+        self.bytes.extend_from_slice(context);
+        self.field_len = 0;
+        self.quote = None;
+    }
+
+    fn extend(&mut self, block: &[u8], max: usize) {
+        if self.bytes.is_empty() || self.bytes.ends_with(b"\n") {
+            return;
+        }
+        // A token longer than the budget can only fit if redacted. Keep its
+        // prefix and all delimiters so the redactor still sees the assignment
+        // and any following diagnostics. Never shorten a hex run to exactly 64.
+        let field_limit = (max + 1).max(65);
+        for &byte in block {
+            let delimiter = match self.quote {
+                Some(quote) if byte == quote => {
+                    self.quote = None;
+                    true
+                }
+                Some(_) => matches!(byte, b'\r' | b'\n'),
+                None if self.field_len == 0 && matches!(byte, b'\'' | b'"') => {
+                    self.quote = Some(byte);
+                    true
+                }
+                None => byte.is_ascii_whitespace() || b"=:&#".contains(&byte),
+            };
+            if delimiter {
+                self.field_len = 0;
+            } else if self.field_len == field_limit {
+                continue;
+            } else {
+                self.field_len += 1;
+            }
+            // Up to two windows of context, one of diagnostics and one long token.
+            if self.bytes.len() >= 3 * max + field_limit {
+                self.bytes.clear();
+                break;
+            }
+            self.bytes.push(byte);
+            if byte == b'\n' {
+                break;
+            }
+        }
+    }
+}
+
+/// A quoted credential may close on a later line or beyond the download limit.
+/// Supply both possible closing quotes across the cut so the redactor masks the
+/// whole value without needing to keep any of the post-job output.
+fn redact_error(bytes: &[u8]) -> String {
+    let mut raw = String::from_utf8_lossy(bytes).into_owned();
+    let newline = if raw.ends_with("\r\n") {
+        "\r\n"
+    } else if raw.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    raw.truncate(raw.len() - newline.len());
+    raw.push_str("\n\"\n'");
+    let mut text = orbit_redact::redact_credentials(&raw);
+    for suffix in ["\n'", "\n\""] {
+        if text.ends_with(suffix) {
+            text.truncate(text.len() - suffix.len());
+        }
+    }
+    text.push_str(newline);
+    text
 }
 
 /// Include a line that fits exactly. If even the error line is too long, omit it instead of exposing a fragment.
