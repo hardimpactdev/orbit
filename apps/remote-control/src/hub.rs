@@ -80,6 +80,8 @@ pub struct Hub {
     /// Held while a viewer joins, so two viewers never both dial the helper: it serves one
     /// connection at a time and would drop the first for the second.
     dial: tokio::sync::Mutex<()>,
+    /// A viewer dial or an unexpected disconnect can reveal a change without a file event.
+    pub(crate) helper_changed: Notify,
     /// The files' snapshot: the switch-off signal for a live link.
     snapshot: watch::Receiver<Snapshot>,
 }
@@ -139,8 +141,31 @@ impl Hub {
         Arc::new(Self {
             state: Mutex::new(HubState::default()),
             dial: tokio::sync::Mutex::new(()),
+            helper_changed: Notify::new(),
             snapshot,
         })
+    }
+
+    /// Serialize a connect-only readiness check with viewer admission. A second connection
+    /// would evict a live viewer, whose own helper connection already answers the question.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) async fn helper_answers(&self, socket: &Path) -> bool {
+        let dialing = self.dial.lock().await;
+        if self.lock().link.is_some() {
+            // An unlinked socket can keep serving the existing stream while new dials fail.
+            use std::os::unix::fs::FileTypeExt as _;
+            drop(dialing);
+            let path = socket.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                path.metadata().is_ok_and(|m| m.file_type().is_socket())
+            })
+            .await
+            .unwrap_or(false);
+        }
+        matches!(
+            tokio::time::timeout(Duration::from_millis(250), UnixStream::connect(socket)).await,
+            Ok(Ok(_))
+        )
     }
 
     /// Makes a new viewer the only one: it replaces the current viewer, or the hub dials the
@@ -153,6 +178,7 @@ impl Hub {
         let dialed = if self.lock().link.is_some() {
             None
         } else {
+            self.helper_changed.notify_one();
             let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(socket))
                 .await
                 .map_err(|_| {
@@ -714,6 +740,7 @@ async fn upstream(
             "the helper disconnected",
             false,
         );
+        hub.helper_changed.notify_one();
         return;
     }
     // The viewer goes first, so no input follows; then the socket closes. No `release_all` is

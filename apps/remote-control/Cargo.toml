@@ -14,7 +14,7 @@ name = "remote-control"
 path = "src/main.rs"
 
 [dependencies]
-# The Hub token verifier and claims (Remote Control 1).
+# Hub tokens and the VM state link wire protocol.
 orbit-proto = { path = "../../crates/proto" }
 # The HTTP and WebSocket server. Same version and features as Conn Server's screen route.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
@@ -29,7 +29,13 @@ base64 = "0.23"
 # `getuid` for `install` (already in the tree through tokio).
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.9"
+system-configuration = "0.6"
+socket2 = "0.6"
+
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 # Signs test tokens with the Hub's algorithm.
 ed25519-dalek = { version = "2", default-features = false }
 # The test WebSocket client; the version axum's `ws` feature already brings in.

@@ -189,7 +189,7 @@ pub fn spawn(paths: Paths) -> std::io::Result<(watch::Receiver<Snapshot>, WatchG
 
 /// Whether two paths name the same entry, allowing for FSEvents reporting `/private/var/...`
 /// for `/var/...` and similar symlinked prefixes.
-fn same_file(watched: &Path, event: &Path) -> bool {
+pub(crate) fn same_file(watched: &Path, event: &Path) -> bool {
     if watched == event {
         return true;
     }
