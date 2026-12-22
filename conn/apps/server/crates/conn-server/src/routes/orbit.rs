@@ -1,4 +1,4 @@
-//! Orbit sidecar routes. The Technician's prompt session can deliver a Hub annotation with
+//! Orbit sidecar routes. The Agent's prompt session can deliver a catalog or annotation with
 //! `orchestration:operate`. The read routes follow `docs/orbit-sidecar.md`.
 //!
 //! - `GET /api/orbit/events`: thread and turn events as server-sent events
@@ -61,6 +61,7 @@ const MAX_CHECKOUTS: usize = 32;
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/orbit/model-catalog", post(delivery::catalog))
         .route("/api/orbit/annotations/deliver", post(delivery::deliver))
         .route("/api/orbit/events", get(events))
         .route("/api/orbit/threads/{thread_id}/usage", get(usage))

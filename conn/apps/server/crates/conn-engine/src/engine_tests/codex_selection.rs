@@ -699,3 +699,110 @@ async fn codex_selection_refusal_names_its_cause() {
     };
     assert!(error.get("cause").is_none(), "{error}");
 }
+
+#[tokio::test]
+async fn model_family_freezes_create_turn_and_replay_before_admission() {
+    let station = Station::new("family");
+    let listing = |slug: &str| {
+        let mut entry = codex_entry(WORK, &["high"]);
+        entry["models"][0]["slug"] = json!(slug);
+        entry["models"][0]["capabilities"]["family"] = json!({"key":"astra","label":"Astra"});
+        vec![entry]
+    };
+    station.set_listing(listing("gpt-6.3-astra"));
+    let family = json!({"instanceId":WORK,"model":"astra","options":{"reasoningEffort":"high"}});
+    let create = with_selection(create("family", "family-create"), family.clone());
+    assert!(!station.send(create.clone()).await.unwrap());
+    let saved = station.thread("family").await.unwrap()["modelSelection"].clone();
+    assert_eq!(saved["model"], "gpt-6.3-astra");
+    assert_eq!(saved["options"], effort("high").unwrap());
+
+    station.set_listing(listing("gpt-6.10-astra"));
+    station
+        .send(message("family", "first", "first"))
+        .await
+        .unwrap();
+    let first = run_to_end(&station.engine, "family", "run:family:1").await;
+    assert_eq!(first["runs"][0]["modelSelection"], saved);
+    station
+        .send(with_selection(
+            message("family", "next", "second"),
+            family.clone(),
+        ))
+        .await
+        .unwrap();
+    let next = run_to_end(&station.engine, "family", "run:family:2").await;
+    assert_eq!(next["runs"][1]["modelSelection"]["model"], "gpt-6.10-astra");
+    assert_eq!(next["runs"][0]["modelSelection"], saved);
+    let mut invalid = family.clone();
+    invalid["options"]["reasoningEffort"] = json!("low");
+    assert!(
+        station
+            .refused(model_set("family", "bad", invalid))
+            .await
+            .contains("gpt-6.10-astra")
+    );
+    station.set_listing(vec![]);
+    assert!(station.send(create).await.unwrap());
+    assert!(
+        station
+            .refused(model_set("family", "missing", family))
+            .await
+            .contains("unavailable")
+    );
+    assert_eq!(station.provider_work().0, 2);
+}
+
+#[tokio::test]
+async fn model_family_restart_continuation_keeps_original_provider_thread_and_model() {
+    let db = TempDb::new("family-restart");
+    let start = |id: &str| {
+        let host = Arc::new(SelectionHost::default());
+        let mut entry = codex_entry(CODEX, &["high"]);
+        entry["models"][0]["slug"] = json!(id);
+        entry["models"][0]["capabilities"]["family"] = json!({"key":"astra","label":"Astra"});
+        *host.listing.lock().unwrap() = vec![entry];
+        let mut config = EngineConfig::new(db.path());
+        config.projects = vec![ProjectConfig {
+            title: "Project".into(),
+            workspace_root: ROOT.into(),
+        }];
+        config.providers = vec![Arc::new(FakeProvider::new(CODEX).with_driver("codex"))];
+        config.host = Some(host);
+        SqliteEngine::open(config).unwrap()
+    };
+    {
+        let engine = start("gpt-6.3-astra");
+        dispatch(
+            &engine,
+            with_selection(
+                create("t1", "create"),
+                json!({"instanceId":CODEX,"model":"astra"}),
+            ),
+        )
+        .await;
+        let mut thread = engine
+            .subscribe_thread(from_json(json!({"threadId":"t1"})).unwrap())
+            .await
+            .unwrap();
+        next(&mut thread).await;
+        dispatch(&engine, message("t1", "first", "hang")).await;
+        until_provider_turn(&mut thread).await;
+        settled_statuses(&db, "provider-turn.start").await;
+    }
+    let engine = start("gpt-6.10-astra");
+    let resumed = run_to_end(&engine, "t1", "run:t1:2").await;
+    assert_eq!(resumed["runs"][1]["restartContinuationOfRunId"], "run:t1:1");
+    assert_eq!(
+        resumed["runs"][1]["providerThreadId"],
+        resumed["runs"][0]["providerThreadId"]
+    );
+    assert_eq!(
+        resumed["runs"][1]["modelSelection"]["model"],
+        "gpt-6.3-astra"
+    );
+    assert_eq!(
+        resumed["thread"]["modelSelection"]["model"],
+        "gpt-6.3-astra"
+    );
+}

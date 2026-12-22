@@ -757,13 +757,13 @@ impl Provider for AntigravityProvider {
 
     fn server_provider_entry(&self, checked_at: &str) -> Option<Value> {
         let observed = lock(&self.observed).clone();
-        Some(antigravity::entry(
+        Some(self.config.model_manifest.classify(antigravity::entry(
             self.instance_id.as_str(),
             &self.settings,
             &observed,
             checked_at,
             antigravity::catalog(&self.config.model_manifest).as_ref(),
-        ))
+        )))
     }
 
     fn refresh_status(&self, _instance: Option<Value>) -> BoxFuture<'_, ()> {
@@ -935,6 +935,37 @@ impl Provider for AntigravityProvider {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn model_family_antigravity_selects_only_cli_offers() {
+        use conn_provider::manifest::resolve_family;
+        let live = conn_provider::LiveManifest::default();
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../../../contracts/ai-router-models.json"
+        ))
+        .unwrap();
+        live.replace(
+            json!({"providers":{}}),
+            Some(serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap()),
+        );
+        let setup = json!([{"id":"model","type":"select","currentValue":"gemini-4-argon",
+            "options":[{"value":"gemini-4-argon","name":"Argon"},{"value":"gemini-4-neon","name":"Neon"}]}]);
+        let (provider, _scripts, dir, _) = provider_with(vec![handshake(setup)], live);
+        provider.refresh_models().unwrap().await.unwrap();
+        let entry = entry_of(&provider);
+        assert_eq!(resolve_family(&entry, "neon").unwrap(), "gemini-4-neon");
+        assert!(resolve_family(&entry, "helium").is_err());
+        assert_eq!(
+            entry["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["isLegacy"] != true)
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use std::collections::VecDeque;
     use std::sync::Mutex;
 

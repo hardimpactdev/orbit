@@ -1144,7 +1144,9 @@ pub(crate) async fn delegate(
     }
     // The provider and model inherit as for a task here. Another provider there has no model
     // to inherit, so the caller names one.
-    let inherited = &thread["modelSelection"];
+    // Inherit what this attempt launched with. Leave an explicit family
+    // untouched for delegate_task_launch on the destination.
+    let inherited = &parent_run["modelSelection"];
     let inherited_instance = inherited["instanceId"].as_str().unwrap_or_default();
     let instance = match target["driverKind"].as_str() {
         None => target["providerInstanceId"]
