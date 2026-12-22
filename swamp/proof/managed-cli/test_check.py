@@ -7,8 +7,10 @@ import tarfile
 import tempfile
 import unittest
 import urllib.request
+from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check as mc  # noqa: E402
@@ -31,14 +33,69 @@ def _make_tgz(path: Path, entries: list[tuple[str, bytes | str, int]]) -> None:
                 tf.addfile(info, io.BytesIO(payload))
 
 
+CORE = REPO_ROOT / 'crates/core-yaml/core.yaml'
+HEADERS = {
+    'linux-x64': bytes.fromhex('7f454c4602010100000000000000000003003e0001000000').ljust(64, b'\0'),
+    'darwin-arm64': bytes.fromhex('cffaedfe0c0000010000000002000000').ljust(32, b'\0'),
+}
+
+
+def _fixtures(root, platform):
+    """Build small independent vendor layouts, using only the versions from the recipe."""
+    pins = mc.load_pins(CORE, platform)
+    archives = {name: root / name for name in pins}
+    binary = HEADERS[platform]
+    system, cpu = platform.split('-')
+    npm = {'name': f'@anthropic-ai/claude-code-{platform}', 'version': pins['claude-code'].version,
+           'os': [system], 'cpu': [cpu]}
+    _make_tgz(archives['claude-code'], [('package/claude', binary, 0o755),
+                                        ('package/package.json', json.dumps(npm).encode(), 0o644)])
+    _make_tgz(archives['agy'], [('antigravity', binary, 0o755)])
+    archives['grok'].write_bytes(binary)
+    target = 'x86_64-unknown-linux-musl' if system == 'linux' else 'aarch64-apple-darwin'
+    version = pins['codex'].version
+    package = {'version': version, 'target': target, 'entrypoint': 'bin/codex',
+               'execServer': 'bin/codex-exec-server', 'pathDir': 'codex-path', 'resourcesDir': 'codex-resources'}
+    entries = [('codex-package.json', json.dumps(package).encode(), 0o644),
+               ('codex-resources/voice/manifest.json',
+                json.dumps({'appTarget': target, 'appVersion': version}).encode(), 0o644)]
+    for rel in ('bin/codex', 'bin/codex-code-mode-host', 'bin/codex-exec-server', 'codex-path/rg',
+                'codex-resources/voice/bin/codex-voice-host'):
+        entries.append((rel, binary, 0o755))
+    if system == 'linux':
+        entries.append(('codex-resources/bwrap', binary, 0o755))
+    _make_tgz(archives['codex'], entries)
+    return {name: replace(pin, sha256=mc.sha256_file(archives[name])) for name, pin in pins.items()}, archives
+
+
 class ManagedCliCheckTests(unittest.TestCase):
     def test_loads_pins_from_core_yaml_without_hardcoding(self):
-        pins = mc.load_pins(REPO_ROOT / 'crates/core-yaml/core.yaml')
-        self.assertEqual(set(pins.keys()), {'claude-code', 'codex'})
-        for pin in pins.values():
-            self.assertRegex(pin.version, mc.PLAIN_NAME_RE)
-            self.assertRegex(pin.sha256, mc.SHA256_RE)
-            self.assertIn(pin.version, pin.url)
+        linux = mc.load_pins(CORE)
+        mac = mc.load_pins(CORE, mc.DARWIN)
+        self.assertEqual(set(linux), {'claude-code', 'codex', 'agy', 'grok'})
+        for name, pin in linux.items():
+            self.assertEqual(pin.version, mac[name].version)
+            self.assertNotEqual(pin.sha256, mac[name].sha256)
+            for artifact in (pin, mac[name]):
+                self.assertRegex(artifact.version, mc.VERSION_RE)
+                self.assertRegex(artifact.sha256, mc.SHA256_RE)
+                self.assertIn(pin.version, artifact.url)
+
+    def test_rejects_incomplete_or_mismatched_pairs_without_logging_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            core = Path(tmp) / 'core.yaml'
+            recipe = yaml.safe_load(CORE.read_text())
+            artifacts = recipe['packages']['agy']['artifacts']
+            mac = artifacts.pop('AGY_DARWIN_ARM64')
+            core.write_text(yaml.safe_dump(recipe))
+            with self.assertRaisesRegex(mc.CheckError, 'agy: expected Linux x64 and Darwin arm64 pair'):
+                mc.load_pins(core)
+            artifacts['AGY_DARWIN_ARM64'] = mac
+            mac['url'] = artifacts['AGY']['url'] + '?key=synthetic-secret'
+            core.write_text(yaml.safe_dump(recipe))
+            with self.assertRaisesRegex(mc.CheckError, 'unexpected darwin-arm64 URL') as failure:
+                mc.load_pins(core)
+            self.assertNotIn('synthetic-secret', str(failure.exception))
 
     def test_loads_all_three_swamp_cases_and_extracts_steps(self):
         cases = mc.load_swamp_cases(REPO_ROOT)
@@ -90,51 +147,83 @@ class ManagedCliCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(mc.ProofFailure, 'cannot be safely unpacked'):
                 mc.validate_tarball_members(corrupt, allow_in_root_symlinks=True)
 
-    def test_package_helper_and_symlink_validators(self):
+    def test_both_vendor_layouts_reject_wrong_platform_stale_manifest_and_missing_helper(self):
+        for platform, wrong in ((mc.LINUX, mc.DARWIN), (mc.DARWIN, mc.LINUX)):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                rt = root / 'orbit-runtime'
+                pins, archives = _fixtures(root, platform)
+                mc.install_managed_clis(rt, pins, archives)
+                self.assertEqual(mc.validate_layout(rt, pins), [])
+                for cli in ('claude', 'codex', 'agy', 'grok'):
+                    name = 'claude-code' if cli == 'claude' else cli
+                    entry = 'bin/codex' if cli == 'codex' else cli
+                    binary = rt / cli / pins[name].version / entry
+                    self.assertEqual((rt / 'current/bin' / cli).resolve(strict=True), binary)
+                    self.assertEqual(binary.read_bytes(), HEADERS[platform])
+                    binary.write_bytes(HEADERS[wrong])
+                    self.assertEqual(mc.validate_layout(rt, pins),
+                                     [f'{cli}:{entry}: expected {platform} executable'])
+                    binary.write_bytes(HEADERS[platform])
+
+                codex = rt / 'codex' / pins['codex'].version
+                manifest = codex / 'codex-package.json'
+                original = manifest.read_bytes()
+                for key, value in (('version', '0.0.0-stale'), ('target', mc.CODEX_TARGET[wrong]),
+                                   ('entrypoint', 'bin/other')):
+                    manifest.write_text(json.dumps({**json.loads(original), key: value}))
+                    self.assertEqual(mc.validate_layout(rt, pins), [f'codex-manifest: wrong {key}'])
+                    manifest.write_bytes(original)
+
+                helper = codex / 'bin/codex-code-mode-host'
+                helper.unlink()
+                self.assertEqual(mc.validate_layout(rt, pins),
+                                 [f'codex:bin/codex-code-mode-host: missing {helper}'])
+                helper.mkdir(mode=0o755)
+                self.assertIn('found directory', mc.validate_layout(rt, pins)[0])
+                helper.rmdir()
+                helper.write_bytes(HEADERS[platform])
+                helper.chmod(0o644)
+                self.assertIn('expected executable', mc.validate_layout(rt, pins)[0])
+                helper.chmod(0o755)
+                self.assertEqual(mc.validate_layout(rt, pins), [])
+                mc._atomic_symlink(rt / 'agy/current', '0.0.0-wrong')
+                self.assertTrue(any('agy/current' in err for err in mc.validate_runtime_symlinks(rt, pins)))
+
+    def test_digest_failure_precedes_any_extraction_and_missing_agy_entry_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            rt = Path(tmp) / 'orbit-runtime'
-            c_ver, x_ver = '9.9.1', '8.8.2'
-            claude_bin = rt / 'claude' / c_ver / 'claude'
-            claude_bin.parent.mkdir(parents=True)
-            claude_bin.write_bytes(b'#!/bin/sh\necho ok\n')
-            os.chmod(claude_bin, 0o755)
+            root = Path(tmp)
+            rt = root / 'runtime'
+            pins, archives = _fixtures(root, mc.LINUX)
+            archives['grok'].write_bytes(HEADERS[mc.DARWIN])
+            with self.assertRaisesRegex(mc.CheckError, 'grok: sha256 mismatch'):
+                mc.install_managed_clis(rt, pins, archives)
+            self.assertFalse(rt.exists())
+            archives['grok'].write_bytes(HEADERS[mc.LINUX])
+            _make_tgz(archives['agy'], [('agy', HEADERS[mc.LINUX], 0o755)])
+            pins['agy'] = replace(pins['agy'], sha256=mc.sha256_file(archives['agy']))
+            with self.assertRaisesRegex(mc.ProofFailure, 'agy: missing .*antigravity'):
+                mc.install_managed_clis(rt, pins, archives)
 
-            codex_dir = rt / 'codex' / x_ver
-            (codex_dir / 'bin').mkdir(parents=True)
-            (codex_dir / 'codex-package.json').write_text(json.dumps({'version': x_ver}), encoding='utf-8')
-            for rel in ('bin/codex', 'bin/codex-code-mode-host'):
-                p = codex_dir / rel
-                p.write_bytes(b'#!/bin/sh\necho ok\n')
-                os.chmod(p, 0o755)
-            mc.install_runtime_symlinks(rt, c_ver, x_ver)
-
-            self.assertEqual(mc.validate_installed_packages(rt, c_ver, x_ver), [])
-            self.assertEqual(mc.validate_runtime_symlinks(rt, c_ver, x_ver), [])
-
-            # Helper replaced with executable directory (mode 0755) must fail.
-            helper = codex_dir / 'bin' / 'codex-code-mode-host'
-            helper.unlink()
-            helper.mkdir(mode=0o755)
-            os.chmod(helper, 0o755)
-            errs = mc.validate_installed_packages(rt, c_ver, x_ver)
-            self.assertTrue(any('directory' in e for e in errs), errs)
-
-            # Helper removed must fail.
-            helper.rmdir()
-            errs = mc.validate_installed_packages(rt, c_ver, x_ver)
-            self.assertTrue(any('missing' in e for e in errs), errs)
-
-            # Non-executable helper must fail.
-            helper.write_bytes(b'not-exec')
-            os.chmod(helper, 0o644)
-            errs = mc.validate_installed_packages(rt, c_ver, x_ver)
-            self.assertTrue(any('executable' in e for e in errs), errs)
-            os.chmod(helper, 0o755)
-
-            # Broken symlink must fail.
-            mc._atomic_symlink(rt / 'claude' / 'current', '0.0.0-wrong')
-            sym_errs = mc.validate_runtime_symlinks(rt, c_ver, x_ver)
-            self.assertTrue(sym_errs)
+    def test_acp_version_probes_reject_stale_versions_without_logging_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pins, archives = _fixtures(root, mc.LINUX)
+            rt = root / 'runtime'
+            mc.install_managed_clis(rt, pins, archives)
+            for name in ('agy', 'grok'):
+                output = pins[name].version if name == 'agy' else f'grok {pins[name].version} (build)'
+                (rt / 'bin' / name).write_text(f"#!/bin/sh\necho '{output}'\n")
+            mc.check_acp_versions(rt, pins)
+            for name in ('agy', 'grok'):
+                path = rt / 'bin' / name
+                original = path.read_text()
+                stale = original.replace(pins[name].version, pins[name].version + '0')
+                path.write_text(stale + 'echo synthetic-secret >&2\n')
+                with self.assertRaisesRegex(mc.ProofFailure, f'{name}: expected version') as failure:
+                    mc.check_acp_versions(rt, pins)
+                self.assertNotIn('synthetic-secret', str(failure.exception))
+                path.write_text(original)
 
     def test_adapt_unprivileged_contains_preserves_mode_and_versioned_path(self):
         adapted, skipped = mc.adapt_unprivileged_contains([
@@ -172,41 +261,33 @@ class ManagedCliCheckTests(unittest.TestCase):
                 stdin_text=reqs,
             )
             self.assertTrue(stale_fails)
-
+            with opener.open(f'http://127.0.0.1:{stub.port}/?key={mc.SYNTHETIC_TOKEN}', timeout=5):
+                pass
+            self.assertEqual(stub.recorded[-1]['path'], '/?key=[REDACTED]')
 
     def test_node_sh_timeout_classifies_hang_and_redacts_token(self):
         fails, stdout = mc.run_node_sh_assertions(
             {'on': 'app-dev', 'contains': ['never-printed']},
-            f'printf "%s\n" "{mc.SYNTHETIC_TOKEN}"; (sleep 30) & wait',
+            'printf "%s\n" "$ROUTER_TOKEN"; (sleep 30) & wait',
+            env={'ROUTER_TOKEN': mc.SYNTHETIC_TOKEN, 'PATH': '/usr/bin:/bin'},
             timeout_override=1,
         )
         self.assertTrue(any('exit 124' in f and 'command timed out after 1s' in f for f in fails), fails)
+        self.assertIn('[REDACTED]', stdout)
         self.assertNotIn(mc.SYNTHETIC_TOKEN, stdout)
         self.assertNotIn(mc.SYNTHETIC_TOKEN, ' '.join(fails))
 
     def test_negative_controls_establish_unmutated_baseline_and_exact_mutation_causes(self):
-        c_ver, x_ver = '9.9.1', '8.8.2'
-        claude_pin = mc.Pin('claude-code', c_ver, 'https://example.invalid/claude.tgz', '0' * 64)
-        codex_pin = mc.Pin('codex', x_ver, 'https://example.invalid/codex.tar.gz', '1' * 64)
-
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             rt = root / 'orbit-runtime'
             cfg = root / 'etc-codex' / 'config.toml'
-
+            pins, archives = _fixtures(root, mc.LINUX)
+            mc.install_managed_clis(rt, pins, archives)
+            c_ver, x_ver = pins['claude-code'].version, pins['codex'].version
             claude_bin = rt / 'claude' / c_ver / 'claude'
-            claude_bin.parent.mkdir(parents=True)
             claude_bin.write_text(f'#!/bin/sh\necho "{c_ver} (Claude Code)"\n', encoding='utf-8')
-            os.chmod(claude_bin, 0o755)
-
-            codex_dir = rt / 'codex' / x_ver
-            (codex_dir / 'bin').mkdir(parents=True)
-            (codex_dir / 'codex-package.json').write_text(json.dumps({'version': x_ver}), encoding='utf-8')
-            helper_bin = codex_dir / 'bin' / 'codex-code-mode-host'
-            helper_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
-            os.chmod(helper_bin, 0o755)
-
-            codex_bin = codex_dir / 'bin' / 'codex'
+            codex_bin = rt / 'codex' / x_ver / 'bin/codex'
             codex_script = (
                 f'#!/usr/bin/env python3\n'
                 f'import json, os, re, sys, urllib.request\n'
@@ -226,138 +307,31 @@ class ManagedCliCheckTests(unittest.TestCase):
             )
             codex_bin.write_text(codex_script, encoding='utf-8')
             os.chmod(codex_bin, 0o755)
-            mc.install_runtime_symlinks(rt, c_ver, x_ver)
-
-            # Build lightweight case objects with the same Swamp step layout, pointed at `rt`.
-            codex_stdin = (
-                "sh -c '\n"
-                'p=$(command -v codex) && echo "codex-resolved=$(readlink -f "$p")" || echo codex-missing\n'
-                '[ -x "$(dirname "$(readlink -f "$p")")/codex-code-mode-host" ] && echo code-mode-host=present || echo code-mode-host=missing\n'
-                'echo "codex-version=$(codex --version)"\n'
-                "'\n"
-                'printf \'%s\\n\' "$models" | grep -o \'"slug":"proof-codex-model"\' | head -n 1\n'
-            )
-            claude_stdin = (
-                "INNER='\n"
-                'check() {\n'
-                '  p=$(command -v claude) || { echo "$1-missing"; return; }\n'
-                '  echo "$1-resolved=$(readlink -f "$p")"\n'
-                '  echo "$1-version=$(claude --version)"\n'
-                '}\n'
-                'check conn\n'
-                f'(PATH={rt}/bin:/usr/bin:/bin; check bin)\n'
-                f'(PATH={rt}/current/bin:/usr/bin:/bin; check current)\n'
-                'echo local-claude=absent\n'
-                "'\n"
-            )
-            nested_cmd = (
-                "sh -c '\n"
-                'for t in claude codex; do\n'
-                '  p=$(command -v $t) && echo "$t-resolved=$(readlink -f "$p")" || echo $t-missing\n'
-                'done\n'
-                'codex=$(readlink -f "$(command -v codex)")\n'
-                f'[ "$codex" = {rt}/codex/{x_ver}/bin/codex ] || echo codex-wrong-path\n'
-                '[ -x "$(dirname "$codex")/codex-code-mode-host" ] && echo code-mode-host=present || echo code-mode-host=missing\n'
-                'echo "codex-version=$(codex --version)"\n'
-                "'\nGUEST\n"
-            )
-
-            cases = {
-                'codex_catalog': SimpleNamespace(
-                    id='fake-codex-catalog',
-                    setup=[SimpleNamespace(name='http_stub', args={
-                        'as': 'cliproxy',
-                        'routes': {
-                            f'GET /v1/models?client_version={x_ver}': {
-                                'status': 200,
-                                'body': {'models': [{'slug': 'proof-codex-model'}]},
-                            },
-                            '*': {'status': 200, 'body': {}},
-                        },
-                    })],
-                    stages=[SimpleNamespace(
-                        act=[SimpleNamespace(name='node_sh', args={
-                            'on': 'app-dev',
-                            'stdin': codex_stdin,
-                            'contains': [
-                                f'codex-resolved={rt}/codex/{x_ver}/bin/codex',
-                                'code-mode-host=present',
-                                f'codex-version=codex-cli {x_ver}',
-                                '"slug":"proof-codex-model"',
-                            ],
-                            'lacks': ['codex-missing', 'codex-models-failed', 'code-mode-host=missing'],
-                        })],
-                        expect=[
-                            SimpleNamespace(name='node_sh', args={
-                                'on': 'app-dev',
-                                'contains': ['root 644', 'model_provider = "orbit"', '[model_providers.orbit.auth]', ':8319/v1'],
-                                'lacks': ['env_key'],
-                            }),
-                            SimpleNamespace(name='node_sh', args={
-                                'on': 'gateway',
-                                'contains': [f'/v1/models?client_version={x_ver}'],
-                            }),
-                        ],
-                    )],
-                ),
-                'claude_copy': SimpleNamespace(
-                    id='fake-claude-copy',
-                    stages=[SimpleNamespace(
-                        act=[SimpleNamespace(name='node_sh', args={
-                            'on': 'app-dev',
-                            'stdin': claude_stdin,
-                            'contains': [
-                                f'conn-resolved={rt}/claude/{c_ver}/claude',
-                                f'conn-version={c_ver} (Claude Code)',
-                                f'bin-resolved={rt}/claude/{c_ver}/claude',
-                                f'bin-version={c_ver} (Claude Code)',
-                                f'current-resolved={rt}/claude/{c_ver}/claude',
-                                f'current-version={c_ver} (Claude Code)',
-                                'local-claude=absent',
-                            ],
-                            'lacks': ['-missing'],
-                        })],
-                        expect=[SimpleNamespace(name='node_sh', args={
-                            'on': 'app-dev',
-                            'cmd': f'stat -c "%U %a %n" {rt}/claude/{c_ver}/claude; readlink {rt}/claude/current {rt}/bin/claude',
-                            'contains': [f'root 755 {rt}/claude/{c_ver}/claude', c_ver, '../claude/current/claude'],
-                        })],
-                    )],
-                ),
-                'nested_guests': SimpleNamespace(
-                    id='fake-nested-guests',
-                    stages=[SimpleNamespace(
-                        act=[SimpleNamespace(name='node_sh', args={
-                            'on': 'app-dev',
-                            'cmd': nested_cmd,
-                            'contains': [
-                                f'claude-resolved={rt}/claude/{c_ver}/claude',
-                                f'codex-resolved={rt}/codex/{x_ver}/bin/codex',
-                                'code-mode-host=present',
-                                f'codex-version=codex-cli {x_ver}',
-                            ],
-                            'lacks': ['-missing', 'codex-wrong-path', 'code-mode-host=missing'],
-                        })],
-                    )],
-                ),
-            }
+            # Use the shipped Swamp scripts, routes and assertions with a private runtime.
+            cases = mc.load_swamp_cases(REPO_ROOT)
+            for case in cases.values():
+                for step in case.stages[0].act + case.stages[0].expect:
+                    if step.name == 'node_sh':
+                        text = json.dumps(step.args).replace('/opt/orbit-runtime', str(rt))
+                        step.args = json.loads(text.replace('/usr/local/bin/claude', str(root / 'local/claude')))
 
             # 1. With working fake CLIs, unmutated baseline and all negative controls must pass.
-            neg_ok = mc.run_negative_controls(cases, claude_pin, codex_pin, rt, cfg, port=0)
+            neg_ok = mc.run_negative_controls(cases, pins, rt, cfg, port=0)
             self.assertTrue(neg_ok['unmutated_baseline']['passed'], neg_ok)
+            for required in ('wrong_stub_route_version', 'stale_case_version_expectation', 'helper_removed',
+                             'helper_not_executable', 'helper_is_directory', 'symlink_claude_current_wrong'):
+                self.assertIn(required, neg_ok)
             for name, res in neg_ok.items():
                 self.assertTrue(res['passed'], f'{name} failed: {res}')
 
-            # 2. If codex omits the proof-model slug, baseline, stale-version, and helper-removed must FAIL
-            # (proving those controls cannot pass due to an omitted proof-codex-model slug).
+            # A broken baseline must stop before any mutation can claim success.
             broken_codex = codex_script.replace('print(json.dumps(json.loads(body), separators=(",", ":")))', 'print("{}")')
             codex_bin.write_text(broken_codex, encoding='utf-8')
             os.chmod(codex_bin, 0o755)
-            neg_broken = mc.run_negative_controls(cases, claude_pin, codex_pin, rt, cfg, port=0)
+            neg_broken = mc.run_negative_controls(cases, pins, rt, cfg, port=0)
             self.assertFalse(neg_broken['unmutated_baseline']['passed'], neg_broken)
-            self.assertFalse(neg_broken['stale_case_version_expectation']['passed'], neg_broken)
-            self.assertFalse(neg_broken['helper_removed']['passed'], neg_broken)
-            self.assertFalse(neg_broken['helper_not_executable']['passed'], neg_broken)
+            self.assertEqual(set(neg_broken), {'unmutated_baseline'})
+
 
 if __name__ == '__main__':
     unittest.main()

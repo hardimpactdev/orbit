@@ -6,6 +6,8 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+pub mod provider;
+
 /// The machine recipe embedded in builds.
 pub const SOURCE: &str = include_str!("../core.yaml");
 
@@ -190,6 +192,10 @@ impl Recipe {
         ensure!(!recipe.packages.is_empty(), "Core YAML has no packages");
         for (name, package) in &recipe.packages {
             ensure!(!package.proofs.is_empty(), "{name} has no targeted proofs");
+            if let Some(key) = provider::linux_key(name) {
+                provider::validate(name, key, package)
+                    .with_context(|| format!("invalid {name} platform pair"))?;
+            }
             for (artifact, pin) in &package.artifacts {
                 ensure!(
                     pinned(&pin.url, &pin.sha256),

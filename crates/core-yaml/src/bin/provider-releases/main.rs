@@ -49,6 +49,10 @@ fn cross_digest_pin_and_vendor(provider: Provider, pin: &Release, vendor: &Relea
 
 impl Observation {
     fn validate(&self, provider: Provider) -> Result<()> {
+        ensure!(
+            self.last_good.darwin_arm64.is_some() == self.seen.darwin_arm64.is_some(),
+            "incomplete platform history"
+        );
         provider.validate(&self.last_good, Source::Baseline)?;
         provider.validate(&self.seen, Source::Vendor)?;
         // Claude Code and Antigravity recipes hash archives with SHA-256 while vendor feeds
@@ -79,10 +83,18 @@ impl Observation {
     }
 }
 
+// Enrich a Linux-only observation exactly once. Never drop or replace an
+// already observed Darwin digest at the same version.
+fn same_identity(previous: &Release, next: &Release) -> bool {
+    previous.url == next.url
+        && previous.integrity == next.integrity
+        && (previous.darwin_arm64.is_none() || previous.darwin_arm64 == next.darwin_arm64)
+}
+
 fn check_progress(previous: &Release, next: &Release) -> Result<()> {
     ensure!(next.version >= previous.version, "version downgrade");
     ensure!(
-        next.version != previous.version || next == previous,
+        next.version != previous.version || same_identity(previous, next),
         "integrity or URL changed at same version"
     );
     Ok(())
@@ -102,7 +114,10 @@ fn check_baseline_progress(provider: Provider, previous: &Release, next: &Releas
                 "integrity or URL changed at same version"
             );
         } else {
-            ensure!(next == previous, "integrity or URL changed at same version");
+            ensure!(
+                same_identity(previous, next),
+                "integrity or URL changed at same version"
+            );
         }
     }
     Ok(())
@@ -169,8 +184,12 @@ impl State {
     }
 
     fn observe(&mut self, provider: Provider, pin: Release, seen: Release) -> Result<bool> {
+        ensure!(
+            provider == Provider::ClaudeAgentSdk
+                || (pin.darwin_arm64.is_some() && seen.darwin_arm64.is_some()),
+            "incomplete Linux x64 and Darwin arm64 pair"
+        );
         provider.validate(&pin, Source::Pin)?;
-        provider.validate(&seen, Source::Vendor)?;
         let slot = self
             .linux_x86_64
             .get_mut(&provider)

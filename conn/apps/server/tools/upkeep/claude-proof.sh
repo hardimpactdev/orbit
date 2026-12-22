@@ -100,6 +100,7 @@ fi
 cd "$server"
 /usr/bin/cp --parents --no-dereference \
   tools/upkeep/claude-proof.mjs \
+  tools/project-id.mjs \
   tools/sealed-env.mjs \
   crates/conn-mcp/tools/mcp-client.mjs \
   helpers/sdk-host/index.mjs \
