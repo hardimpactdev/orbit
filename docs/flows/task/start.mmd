@@ -211,7 +211,7 @@ sequenceDiagram
                 S-->>G: Accepted<br/>thread_id · run_id
                 G-->>C: Operation succeeded<br/>result.instance_id
                 %%> Result:
-                %%> - the slot stays held for the whole task, through its open pull request (see `task/publish-and-merge`); it returns only when the VM is destroyed
+                %%> - the running VM holds its slot until it parks or is destroyed (see `task/slot-release`). A parked VM keeps its pinned `host` and reclaims a slot there on wake (see `task/park-and-wake`)
               end
             end
           end
