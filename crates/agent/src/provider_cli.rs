@@ -131,12 +131,24 @@ impl AgentCli {
 // A proof binds the verified archive to every entry of the sealed tree. A chmod,
 // replacement or in-place write changes ctime even if mtime and size are restored.
 // The observer can check this without reading gigabytes or executing host files.
+// Btrfs can assign a new device number to a cloned or remounted subvolume.
+// Require every entry to share the root's device without hashing that number.
 fn stamp(dir: &Path, digest: &str) -> io::Result<String> {
+    let root_dev = fs::symlink_metadata(dir)?.dev();
+    stamp_with_device(dir, digest, root_dev, |m| m.dev())
+}
+
+fn stamp_with_device(
+    dir: &Path,
+    digest: &str,
+    root_dev: u64,
+    device: impl Fn(&fs::Metadata) -> u64,
+) -> io::Result<String> {
     let mut hash = Sha256::new();
     let mut todo = vec![dir.to_owned()];
     while let Some(path) = todo.pop() {
         let m = fs::symlink_metadata(&path)?;
-        if path == dir && !m.is_dir() {
+        if device(&m) != root_dev || (path == dir && !m.is_dir()) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         hash.update(
@@ -147,7 +159,6 @@ fn stamp(dir: &Path, digest: &str) -> io::Result<String> {
         );
         // Publishing changes only the top directory's ctime.
         for n in [
-            m.dev(),
             m.ino(),
             m.mode() as u64,
             m.uid() as u64,
@@ -436,4 +447,26 @@ pub fn switch(path: &Path, target: &str, cli: AgentCli) -> Result<bool, String> 
     }
     publish(path, target)?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamp_survives_a_device_change_for_the_whole_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("cli"), b"binary").unwrap();
+        let on_device = |dev| stamp_with_device(dir.path(), "digest", dev, |_| dev).unwrap();
+        assert_eq!(on_device(1), on_device(2));
+    }
+
+    #[test]
+    fn stamp_rejects_an_entry_on_another_device() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("cli"), b"binary").unwrap();
+        let err = stamp_with_device(dir.path(), "digest", 1, |m| if m.is_dir() { 1 } else { 2 })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
 }
