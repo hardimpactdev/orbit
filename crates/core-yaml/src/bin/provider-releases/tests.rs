@@ -26,11 +26,34 @@ fn fixture(provider: Provider, patch: u64) -> Release {
         Antigravity => format!("sha512:{}", "a".repeat(128)),
         _ => format!("sha256:{}", "b".repeat(64)),
     };
+    let darwin_arm64 = match provider {
+        ClaudeAgentSdk => None,
+        _ => Some(feeds::Download {
+            url: url
+                .replace("linux-x64/cli_linux_x64", "darwin-arm/cli_mac_arm64")
+                .replace("linux-x64", "darwin-arm64")
+                .replace("linux-x86_64", "macos-aarch64")
+                .replace("x86_64-unknown-linux-musl", "aarch64-apple-darwin"),
+            integrity: match provider {
+                ClaudeCode => format!("sha512-{}", BASE64_STANDARD.encode([3; 64])),
+                Antigravity => format!("sha512:{}", "d".repeat(128)),
+                _ => format!("sha256:{}", "e".repeat(64)),
+            },
+        }),
+    };
     Release {
         version,
         url,
         integrity,
+        darwin_arm64,
     }
+}
+
+fn other_build(mut release: Release, build: &str) -> Release {
+    release.url = release.url.replace("-123/", &format!("-{build}/"));
+    let mac = release.darwin_arm64.as_mut().unwrap();
+    mac.url = mac.url.replace("-123/", &format!("-{build}/"));
+    release
 }
 
 fn pin(provider: Provider) -> Release {
@@ -38,13 +61,18 @@ fn pin(provider: Provider) -> Release {
 }
 
 fn pin_at(provider: Provider, patch: u64) -> Release {
-    match provider {
-        ClaudeCode | Antigravity => Release {
-            integrity: fixture(Codex, patch).integrity,
-            ..fixture(provider, patch)
-        },
-        _ => fixture(provider, patch),
+    let mut release = fixture(provider, patch);
+    if matches!(provider, ClaudeCode | Antigravity) {
+        release.integrity = format!("sha256:{}", "b".repeat(64));
+        release.darwin_arm64.as_mut().unwrap().integrity = format!("sha256:{}", "e".repeat(64));
     }
+    release
+}
+
+fn linux_only(mut history: Observation) -> Observation {
+    history.last_good.darwin_arm64 = None;
+    history.seen.darwin_arm64 = None;
+    history
 }
 
 fn write_state(path: &Path, observations: BTreeMap<Provider, Option<Observation>>) {
@@ -63,12 +91,21 @@ fn metadata(url: &str) -> Result<Vec<u8>> {
         "https://api.github.com/repos/openai/codex/releases/latest" => json!({
             "tag_name":"rust-v1.0.1", "draft":false, "prerelease":false,
             "assets":[{"name":"codex-package-x86_64-unknown-linux-musl.tar.gz",
-                       "browser_download_url":fixture(Codex,1).url,"digest":fixture(Codex,1).integrity}]
+                       "browser_download_url":fixture(Codex,1).url,"digest":fixture(Codex,1).integrity},
+                      {"name":"codex-package-aarch64-apple-darwin.tar.gz",
+                       "browser_download_url":fixture(Codex,1).darwin_arm64.unwrap().url,
+                       "digest":format!("sha256:{}", "e".repeat(64))}]
         }),
         "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/latest" => json!({
             "name":"@anthropic-ai/claude-code-linux-x64", "version":"1.0.1",
             "os":["linux"], "cpu":["x64"], "libc":["glibc"],
             "dist":{"tarball":fixture(ClaudeCode,1).url,"integrity":fixture(ClaudeCode,1).integrity}
+        }),
+        "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/latest" => json!({
+            "name":"@anthropic-ai/claude-code-darwin-arm64", "version":"1.0.1",
+            "os":["darwin"], "cpu":["arm64"],
+            "dist":{"tarball":fixture(ClaudeCode,1).darwin_arm64.unwrap().url,
+                "integrity":fixture(ClaudeCode,1).darwin_arm64.unwrap().integrity}
         }),
         "https://registry.npmjs.org/@anthropic-ai/claude-agent-sdk/latest" => json!({
             "name":"@anthropic-ai/claude-agent-sdk", "version":"1.0.1",
@@ -77,6 +114,17 @@ fn metadata(url: &str) -> Result<Vec<u8>> {
         "https://x.ai/cli/unified/latest" => return Ok(b"1.0.1\n".to_vec()),
         "https://x.ai/cli/unified/agent-host-1.0.1-linux-x86_64.sha256" => {
             return Ok(format!("{}  agent-host-1.0.1-linux-x86_64\n", "b".repeat(64)).into_bytes());
+        }
+        "https://x.ai/cli/unified/agent-host-1.0.1-macos-aarch64.sha256" => {
+            return Ok(
+                format!("{}  agent-host-1.0.1-macos-aarch64\n", "e".repeat(64)).into_bytes(),
+            );
+        }
+        "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json" =>
+        {
+            json!({
+                "version":"1.0.1","url":fixture(Antigravity,1).darwin_arm64.unwrap().url,"sha512":"d".repeat(128)
+            })
         }
         "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json" =>
         {
@@ -118,26 +166,26 @@ fn checked_in_pins_validate_for_all_providers() {
         provider.validate(&current, Source::Pin).unwrap();
         provider.validate(&current, Source::Baseline).unwrap();
     }
-    let grok = GrokUnified.pin().unwrap();
-    let grok_pkg = &recipe.packages["grok"];
-    assert_eq!(
-        grok.version.to_string(),
-        grok_pkg.version.as_deref().unwrap()
-    );
-    assert_eq!(grok.url, grok_pkg.artifacts["GROK"].url);
-    assert_eq!(
-        grok.integrity,
-        format!("sha256:{}", grok_pkg.artifacts["GROK"].sha256)
-    );
-
-    let agy = Antigravity.pin().unwrap();
-    let agy_pkg = &recipe.packages["agy"];
-    assert_eq!(agy.version.to_string(), agy_pkg.version.as_deref().unwrap());
-    assert_eq!(agy.url, agy_pkg.artifacts["AGY"].url);
-    assert_eq!(
-        agy.integrity,
-        format!("sha256:{}", agy_pkg.artifacts["AGY"].sha256)
-    );
+    for (provider, name, key) in [
+        (ClaudeCode, "claude-code", "CLAUDE_CODE"),
+        (Codex, "codex", "CODEX"),
+        (GrokUnified, "grok", "GROK"),
+        (Antigravity, "agy", "AGY"),
+    ] {
+        let pin = provider.pin().unwrap();
+        let package = &recipe.packages[name];
+        assert_eq!(pin.version.to_string(), package.version.as_deref().unwrap());
+        let mac = pin.darwin_arm64.unwrap();
+        for (key, url, integrity) in [
+            (key.to_owned(), pin.url, pin.integrity),
+            (format!("{key}_DARWIN_ARM64"), mac.url, mac.integrity),
+        ] {
+            let artifact = &package.artifacts[&key];
+            assert_eq!(url, artifact.url);
+            assert_eq!(integrity, format!("sha256:{}", artifact.sha256));
+        }
+    }
+    assert!(ClaudeAgentSdk.pin().unwrap().darwin_arm64.is_none());
 
     // Strict source-specific digest validation: recipe pin is SHA-256, vendor manifest is SHA-512.
     assert!(
@@ -252,13 +300,7 @@ async fn first_scan_no_change_and_negative_controls_for_grok_and_antigravity() {
         // Vendor behind recipe pin.
         GrokUnified => Ok((pin_at(p, 1), fixture(p, 0))),
         // Same-version Antigravity build URL mismatch (SHA-256 pin vs SHA-512 vendor).
-        Antigravity => Ok((
-            pin(p),
-            Release {
-                url: fixture(p, 0).url.replace("1.0.0-123", "1.0.0-456"),
-                ..fixture(p, 0)
-            },
-        )),
+        Antigravity => Ok((pin(p), other_build(fixture(p, 0), "456"))),
         _ => Ok((pin(p), fixture(p, 0))),
     })
     .await
@@ -318,10 +360,10 @@ async fn migration_from_unpinned_state_preserves_invariants() {
         PROVIDERS
             .map(|p| {
                 let obs = match p {
-                    GrokUnified | Antigravity => Observation {
+                    GrokUnified | Antigravity => linux_only(Observation {
                         last_good: fixture(p, 0),
                         seen: fixture(p, 0),
-                    },
+                    }),
                     _ => Observation {
                         last_good: pin(p),
                         seen: fixture(p, 0),
@@ -376,10 +418,10 @@ async fn migration_from_unpinned_state_preserves_invariants() {
         PROVIDERS
             .map(|p| {
                 let obs = match p {
-                    GrokUnified | Antigravity => Observation {
+                    GrokUnified | Antigravity => linux_only(Observation {
                         last_good: fixture(p, 0),
                         seen: fixture(p, 0),
-                    },
+                    }),
                     _ => Observation {
                         last_good: pin(p),
                         seen: fixture(p, 0),
@@ -415,10 +457,10 @@ async fn migration_from_unpinned_state_preserves_invariants() {
         PROVIDERS
             .map(|p| {
                 let obs = match p {
-                    GrokUnified | Antigravity => Observation {
+                    GrokUnified | Antigravity => linux_only(Observation {
                         last_good: fixture(p, 0),
                         seen: fixture(p, 1),
-                    },
+                    }),
                     _ => Observation {
                         last_good: pin(p),
                         seen: fixture(p, 0),
@@ -430,7 +472,10 @@ async fn migration_from_unpinned_state_preserves_invariants() {
     );
     assert_eq!(
         rerun(&pending_path, Antigravity).unwrap().releases[&Antigravity].last_good,
-        fixture(Antigravity, 0)
+        Release {
+            darwin_arm64: None,
+            ..fixture(Antigravity, 0)
+        }
     );
     let still_pending = scan(&pending_path, async |p| match p {
         GrokUnified | Antigravity => Ok((pin(p), fixture(p, 1))),
@@ -460,13 +505,7 @@ async fn migration_from_unpinned_state_preserves_invariants() {
     fs::copy(&pending_path, &catchup_path).unwrap();
     let before_catchup = fs::read(&catchup_path).unwrap();
     let wrong_build = scan(&catchup_path, async |p| match p {
-        Antigravity => Ok((
-            Release {
-                url: pin_at(p, 1).url.replace("1.0.1-123", "1.0.1-999"),
-                ..pin_at(p, 1)
-            },
-            fixture(p, 2),
-        )),
+        Antigravity => Ok((other_build(pin_at(p, 1), "999"), fixture(p, 2))),
         GrokUnified => Ok((pin_at(p, 1), fixture(p, 1))),
         _ => Ok((pin(p), fixture(p, 0))),
     })
@@ -500,10 +539,10 @@ async fn migration_from_unpinned_state_preserves_invariants() {
         PROVIDERS
             .map(|p| {
                 let obs = match p {
-                    GrokUnified | Antigravity => Observation {
+                    GrokUnified | Antigravity => linux_only(Observation {
                         last_good: fixture(p, 0),
                         seen: fixture(p, 0),
-                    },
+                    }),
                     _ => Observation {
                         last_good: pin(p),
                         seen: fixture(p, 0),
@@ -529,10 +568,10 @@ async fn migration_from_unpinned_state_preserves_invariants() {
         PROVIDERS
             .map(|p| {
                 let obs = match p {
-                    GrokUnified | Antigravity => Observation {
+                    GrokUnified | Antigravity => linux_only(Observation {
                         last_good: fixture(p, 0),
                         seen: fixture(p, 0),
-                    },
+                    }),
                     _ => Observation {
                         last_good: pin(p),
                         seen: fixture(p, 0),
@@ -567,10 +606,10 @@ async fn migration_from_unpinned_state_preserves_invariants() {
         PROVIDERS
             .map(|p| {
                 let obs = match p {
-                    GrokUnified | Antigravity => Observation {
+                    GrokUnified | Antigravity => linux_only(Observation {
                         last_good: fixture(p, 0),
                         seen: fixture(p, 2),
-                    },
+                    }),
                     _ => Observation {
                         last_good: pin(p),
                         seen: fixture(p, 0),
@@ -604,10 +643,10 @@ async fn migration_from_unpinned_state_preserves_invariants() {
         PROVIDERS
             .map(|p| {
                 let obs = match p {
-                    GrokUnified | Antigravity => Observation {
+                    GrokUnified | Antigravity => linux_only(Observation {
                         last_good: fixture(p, 1),
                         seen: fixture(p, 1),
-                    },
+                    }),
                     _ => Observation {
                         last_good: pin(p),
                         seen: fixture(p, 0),
@@ -635,10 +674,10 @@ async fn migration_from_unpinned_state_preserves_invariants() {
         PROVIDERS
             .map(|p| {
                 let obs = match p {
-                    Antigravity => Observation {
+                    Antigravity => linux_only(Observation {
                         last_good: fixture(p, 0),
                         seen: fixture(p, 0),
-                    },
+                    }),
                     _ => Observation {
                         last_good: pin(p),
                         seen: fixture(p, 0),
@@ -650,13 +689,7 @@ async fn migration_from_unpinned_state_preserves_invariants() {
     );
     let before_bad_url = fs::read(&bad_url_mig_path).unwrap();
     let bad_url_mig = scan(&bad_url_mig_path, async |p| match p {
-        Antigravity => Ok((
-            Release {
-                url: pin(p).url.replace("1.0.0-123", "1.0.0-999"),
-                ..pin(p)
-            },
-            fixture(p, 1),
-        )),
+        Antigravity => Ok((other_build(pin(p), "999"), fixture(p, 1))),
         _ => Ok((pin(p), fixture(p, 0))),
     })
     .await
@@ -673,13 +706,13 @@ async fn migration_from_unpinned_state_preserves_invariants() {
         PROVIDERS
             .map(|p| {
                 let obs = match p {
-                    Antigravity => Observation {
+                    Antigravity => linux_only(Observation {
                         last_good: fixture(p, 0),
                         seen: Release {
                             integrity: format!("sha512:{}", "c".repeat(128)),
                             ..fixture(p, 0)
                         },
-                    },
+                    }),
                     _ => Observation {
                         last_good: pin(p),
                         seen: fixture(p, 0),
@@ -785,5 +818,171 @@ async fn corrupt_state_stops_before_lookup_or_replacement() {
         );
         assert!(!called);
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
+    }
+}
+
+#[tokio::test]
+async fn incomplete_pairs_leave_linux_history_replayable_and_do_not_block_the_sdk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    write_state(
+        &path,
+        PROVIDERS
+            .map(|p| {
+                (
+                    p,
+                    Some(linux_only(Observation {
+                        last_good: pin(p),
+                        seen: fixture(p, u64::from(p != ClaudeAgentSdk)),
+                    })),
+                )
+            })
+            .into(),
+    );
+    let saved = State::load(&path).unwrap();
+    let partial = scan(&path, async |p| {
+        let latest = p
+            .latest(async |url| {
+                if url.contains("claude-code-darwin") {
+                    anyhow::bail!("synthetic-secret");
+                }
+                if url.ends_with("macos-aarch64.sha256") {
+                    return metadata(
+                        "https://x.ai/cli/unified/agent-host-1.0.1-linux-x86_64.sha256",
+                    );
+                }
+                let bytes = metadata(url)?;
+                if url.contains("github.com") || url.ends_with("darwin_arm64.json") {
+                    let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
+                    if url.contains("github.com") {
+                        value["assets"].as_array_mut().unwrap().pop();
+                    } else {
+                        value["version"] = "1.0.2".into();
+                    }
+                    return Ok(serde_json::to_vec(&value)?);
+                }
+                Ok(bytes)
+            })
+            .await?;
+        Ok((pin(p), latest))
+    })
+    .await
+    .unwrap();
+    assert_eq!(partial.errors.len(), 4);
+    assert_eq!(
+        partial.releases.keys().copied().collect::<Vec<_>>(),
+        [ClaudeAgentSdk]
+    );
+    let mut output = Vec::new();
+    partial.deliver(&mut output).unwrap();
+    assert!(
+        !String::from_utf8(output)
+            .unwrap()
+            .contains("synthetic-secret")
+    );
+    for (p, error) in partial.errors {
+        assert!(error.contains("Darwin"), "{p:?}: {error}");
+        let replay = rerun(&path, p).unwrap();
+        assert_eq!(Some(&replay.releases[&p]), saved.linux_x86_64[&p].as_ref());
+        assert!(replay.releases[&p].seen.darwin_arm64.is_none());
+    }
+
+    // The first complete observation enriches the existing pending comparison silently.
+    let complete = scan(&path, async |p| {
+        Ok((pin(p), p.latest(async |url| metadata(url)).await?))
+    })
+    .await
+    .unwrap();
+    let mut output = Vec::new();
+    complete.deliver(&mut output).unwrap();
+    assert_eq!(output, Vec::<u8>::new());
+    for p in PROVIDERS {
+        let replay = rerun(&path, p).unwrap();
+        assert_eq!(
+            replay.releases[&p],
+            Observation {
+                last_good: pin(p),
+                seen: fixture(p, 1)
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn darwin_integrity_changes_and_malformed_pairs_cannot_advance_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    scan(&path, async |p| Ok((pin(p), fixture(p, 1))))
+        .await
+        .unwrap();
+    let before = fs::read(&path).unwrap();
+    let report = scan(&path, async |p| {
+        let mut baseline = pin(p);
+        let mut seen = fixture(p, 1);
+        match p {
+            Codex => {
+                seen.darwin_arm64.as_mut().unwrap().integrity =
+                    format!("sha256:{}", "9".repeat(64));
+            }
+            ClaudeCode => {
+                seen.darwin_arm64.as_mut().unwrap().integrity =
+                    format!("sha256:{}", "e".repeat(64));
+            }
+            Antigravity => {
+                seen.darwin_arm64.as_mut().unwrap().url =
+                    other_build(fixture(p, 1), "987").darwin_arm64.unwrap().url;
+            }
+            GrokUnified => {
+                baseline.darwin_arm64.as_mut().unwrap().integrity =
+                    format!("sha256:{}", "1".repeat(64));
+            }
+            ClaudeAgentSdk => return Ok((baseline, seen)),
+        }
+        Ok((baseline, seen))
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.errors.len(), 4);
+    assert!(report.releases.is_empty());
+    assert_eq!(before, fs::read(&path).unwrap());
+}
+
+#[tokio::test]
+async fn reject_wrong_npm_target_and_duplicate_or_redirected_codex_assets() {
+    for case in ["cpu", "libc", "digest", "duplicate", "redirect"] {
+        let provider = if matches!(case, "cpu" | "libc") {
+            ClaudeCode
+        } else {
+            Codex
+        };
+        let result = provider
+            .latest(async |url| {
+                let bytes = metadata(url)?;
+                if url.contains("linux-x64") {
+                    return Ok(bytes);
+                }
+                let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
+                match case {
+                    "cpu" => value["cpu"] = serde_json::json!(["x64"]),
+                    "libc" => value["libc"] = serde_json::json!(["glibc"]),
+                    "digest" => {
+                        value["assets"][1]["digest"] = fixture(Antigravity, 1).integrity.into();
+                    }
+                    "duplicate" => {
+                        let assets = value["assets"].as_array_mut().unwrap();
+                        assets.push(assets[1].clone());
+                    }
+                    _ => {
+                        value["assets"][1]["browser_download_url"] =
+                            "https://example.invalid/?key=synthetic-secret".into();
+                    }
+                }
+                Ok(serde_json::to_vec(&value)?)
+            })
+            .await;
+        assert!(
+            !result.unwrap_err().to_string().contains("synthetic-secret"),
+            "{case}"
+        );
     }
 }

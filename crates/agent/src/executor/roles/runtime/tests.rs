@@ -111,6 +111,19 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
             _ => None,
         })
         .collect();
+    for darwin in [
+        pins::CLAUDE_CODE_DARWIN_ARM64,
+        pins::CODEX_DARWIN_ARM64,
+        pins::AGY_DARWIN_ARM64,
+        pins::GROK_DARWIN_ARM64,
+    ] {
+        assert!(!fetched.contains(&darwin.url));
+        assert!(
+            !steps
+                .iter()
+                .any(|step| matches!(step, Step::Fetch { sha256, .. } if sha256 == darwin.sha256))
+        );
+    }
     let php = pins::php(pins::PHP_DEFAULT).unwrap();
     assert_eq!(
         fetched,
@@ -2048,14 +2061,20 @@ fn real_pinned_agent_clis_install_as_root_through_the_runner() {
     for part in [
         "bin/codex",
         "bin/codex-code-mode-host",
+        "bin/codex-exec-server",
         "codex-path/rg",
         "codex-resources/bwrap",
+        "codex-resources/voice/bin/codex-voice-host",
     ] {
         assert_eq!(mode(&codex.join(part)) & 0o111, 0o111, "{part} runs");
     }
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(codex.join("codex-package.json")).unwrap()).unwrap();
     assert_eq!(manifest["version"], pins::CODEX_VERSION);
+    assert_eq!(manifest["target"], "x86_64-unknown-linux-musl");
+    assert_eq!(manifest["entrypoint"], "bin/codex");
+    assert_eq!(manifest["execServer"], "bin/codex-exec-server");
+    assert!(codex.join("codex-resources/voice/manifest.json").is_file());
     // Each live link resolves to the pinned version, run the way a container's PATH runs it.
     for (cli, expected_prefix) in [
         (

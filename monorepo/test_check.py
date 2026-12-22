@@ -1428,7 +1428,8 @@ class SelectorOnRealGraphs(unittest.TestCase):
                          {("orbit-core-yaml-nightly", "clippy"), ("orbit-core-yaml-nightly", "test"),
                           ("remote-control", "fmt"), ("remote-control", "clippy"), ("remote-control", "test")})
         steps = [s for s in steps if s.group == "orbit-core-yaml-nightly"]
-        self.assertTrue(all("--features" in s.argv and "core-yaml-nightly" in s.argv and "run" not in s.argv for s in steps))
+        self.assertTrue(all({"--features", "nightly,provider-releases", "core-yaml-nightly", "provider-releases"}
+                            <= set(s.argv) and "run" not in s.argv for s in steps))
         orbit, selection = check.ci_plan.plan_paths(ROOT, {"crates/core-yaml/src/bin/nightly/main.rs"})
         out = check.ci_plan.outputs(orbit, selection)
         self.assertEqual((json.loads(out["selected"]), out["releases"], out["nats_packages"], out["macos_agent"],

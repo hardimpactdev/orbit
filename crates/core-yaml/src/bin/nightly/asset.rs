@@ -4,10 +4,6 @@ use anyhow::{Context, Result, ensure};
 use semver::Version;
 use serde::Deserialize;
 
-pub(super) const CODEX_REPO: &str = "openai/codex";
-pub(super) const CODEX_TAG: &str = "rust-v";
-pub(super) const CODEX_ASSET: &str = "codex-package-x86_64-unknown-linux-musl.tar.gz";
-
 #[derive(Deserialize)]
 pub(super) struct GitHubRelease {
     pub(super) tag_name: String,
@@ -25,14 +21,14 @@ pub(super) struct GitHubAsset {
 
 impl GitHubRelease {
     pub(super) fn asset(
-        self,
+        &self,
         repository: &str,
         version: &Version,
         name: &str,
     ) -> Result<(String, String)> {
         let asset = self
             .assets
-            .into_iter()
+            .iter()
             .find(|asset| asset.name == name)
             .with_context(|| format!("{repository} {version} is missing {name}"))?;
         let expected = format!(
@@ -41,14 +37,13 @@ impl GitHubRelease {
         );
         ensure!(
             asset.browser_download_url == expected,
-            "{repository} {version} serves {name} from {}, not {expected}",
-            asset.browser_download_url
+            "unexpected asset URL for {name}, expected {expected}"
         );
         let digest = asset
             .digest
             .as_deref()
             .and_then(|digest| digest.strip_prefix("sha256:"))
             .with_context(|| format!("{repository} {version} is missing the SHA-256 for {name}"))?;
-        Ok((asset.browser_download_url, digest.into()))
+        Ok((expected, digest.into()))
     }
 }
