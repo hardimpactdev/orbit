@@ -6,6 +6,8 @@ it with every merged step.
 
 The GPUI desktop and SwiftUI iOS clients use Conn Server. Earlier rollout and parity results appear below.
 
+The generated Gateway client includes the Hub's Remote Control token operation for Commander. The guest Conn Server's screen routes remain available to existing clients.
+
 Conn Server accepts model catalogs from the authenticated Orbit Agent, restores the cached
 revision at startup and updates subscribed clients. Upgrades refresh the adapter manifest
 from the running build while retaining the Hub policy and its fetch time. Before the first

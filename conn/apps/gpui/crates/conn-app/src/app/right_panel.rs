@@ -304,7 +304,7 @@ impl ConnApp {
         self.pending_restore_right_panel = None;
         self.layout.right_panel_open = !self.layout.right_panel_open;
         self.sync_browser_visibility(cx);
-        self.sync_device_screen_discovery(cx);
+        self.sync_screen_candidates(cx);
         self.save_thread_panels(cx);
         self.schedule_session_state_save(cx);
         cx.notify();
@@ -948,7 +948,7 @@ impl ConnApp {
         self.layout.right_panel_open = true;
         self.sync_chat(cx);
         self.sync_browser_visibility(cx);
-        self.sync_device_screen_discovery(cx);
+        self.sync_screen_candidates(cx);
         self.save_thread_panels(cx);
         self.schedule_session_state_save(cx);
         cx.notify();

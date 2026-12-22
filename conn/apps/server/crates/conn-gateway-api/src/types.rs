@@ -920,6 +920,21 @@ pub struct RealtimeInfoSubjects {
 pub struct RealtimeShowResponse {
     pub data: RealtimeInfo,
 }
+///A Remote Control connect token, as `remote-control:token` answers it. The token's format and claims are `orbit_proto::remote_control`'s.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RemoteControlToken {
+    ///When the token expires, Unix seconds: 60 seconds after it was issued.
+    pub expires_at: i64,
+    ///The signed connect token: `base64url(claims JSON).base64url(ed25519 signature)`, unpadded. Single use.
+    pub token: ::std::string::String,
+    ///Where the viewer connects: the private route on the Instance's node, `http://<node private address>:<Remote Control port>`.
+    pub url: ::std::string::String,
+}
+///`RemoteControlTokenResponse`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RemoteControlTokenResponse {
+    pub data: RemoteControlToken,
+}
 ///How Orbit authenticates to private GitHub repositories.
 #[derive(
     ::serde::Deserialize,

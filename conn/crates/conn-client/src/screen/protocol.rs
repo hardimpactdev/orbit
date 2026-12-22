@@ -1,4 +1,4 @@
-//! The screen protocol as a client speaks it on `GET /api/screen/ws`: video arrives as binary
+//! The screen protocol as a client speaks it on `GET /screen/ws`: video arrives as binary
 //! messages (`[u8 tag][payload]`, see [`split_tagged`]) and control messages as JSON text
 //! ([`ScreenServerMessage`]); the client sends [`ScreenClientMessage`] as JSON text.
 
@@ -10,7 +10,7 @@ pub use conn_ws::screen::{
     encode_ws_binary, mods, parse_uds_length, split_tagged,
 };
 
-/// One message from `/api/screen/ws`, decoded.
+/// One message from `/screen/ws`, decoded.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScreenEvent<'a> {
     Control(ScreenServerMessage),
@@ -33,7 +33,7 @@ pub enum ScreenDecodeError {
     BinaryJson,
 }
 
-/// Decodes a text message from `/api/screen/ws`.
+/// Decodes a text message from `/screen/ws`.
 ///
 /// # Errors
 /// [`ScreenDecodeError::Json`] when it is not a [`ScreenServerMessage`].
@@ -41,7 +41,7 @@ pub fn decode_text(text: &str) -> Result<ScreenEvent<'static>, ScreenDecodeError
     Ok(ScreenEvent::Control(serde_json::from_str(text)?))
 }
 
-/// Decodes a binary message from `/api/screen/ws`.
+/// Decodes a binary message from `/screen/ws`.
 ///
 /// # Errors
 /// A [`ScreenDecodeError`] for an empty, oversized, unknown or JSON-tagged message.

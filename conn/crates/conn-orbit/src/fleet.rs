@@ -288,6 +288,9 @@ pub struct OrbitFleetInstance {
     /// The Hub's lifecycle `status` (`active`, `provisioning`, `failed`, …).
     pub status: String,
     pub power_state: Option<PowerState>,
+    /// Only an explicit ready report from the Hub permits screen discovery.
+    #[serde(default)]
+    pub remote_control_ready: bool,
     /// The Conn environment ID of its Station, when the Hub lists one.
     pub environment_id: Option<String>,
     pub availability: OrbitInstanceAvailability,
@@ -464,39 +467,19 @@ impl OrbitFleet {
         })
     }
 
-    /// Awake registered Instances that may serve a Mac VM screen: hosted on a granted node in
-    /// [`Self::nodes`], narrowed to `platform == "macos"` whenever [`Self::registry_nodes`]
-    /// exposes node platform data. Never includes sleeping Instances.
-    #[must_use]
-    pub fn screen_discovery_instances(&self) -> Vec<&OrbitServerTarget> {
-        let has_platform_info = self
-            .registry_nodes
-            .iter()
-            .any(|node| node.platform.is_some());
-        self.instances
-            .iter()
-            .filter(|target| {
-                if !target.is_instance()
-                    || target.cleanup_pending
-                    || target.status != OrbitTargetStatus::Registered
-                    || !target.is_awake()
-                {
-                    return false;
-                }
-                let Some(node_name) = target.node_name() else {
-                    return false;
-                };
-                if !self.has_granted_node(node_name) {
-                    return false;
-                }
-                if has_platform_info {
-                    self.node_platform(node_name)
-                        .is_some_and(|platform| platform.eq_ignore_ascii_case("macos"))
-                } else {
-                    true
-                }
-            })
-            .collect()
+    /// Running Mac VMs accepting viewers, independent of any Factory registration.
+    /// A stopped VM can still carry the previous readiness observation.
+    pub fn screen_discovery_instances(&self) -> impl Iterator<Item = &OrbitFleetInstance> {
+        self.inventory.iter().filter(|vm| {
+            vm.status == "active"
+                && vm.power_state == Some(PowerState::Running)
+                && vm.remote_control_ready
+                && vm
+                    .node_name
+                    .as_deref()
+                    .and_then(|node| self.node_platform(node))
+                    .is_some_and(|platform| platform.eq_ignore_ascii_case("macos"))
+        })
     }
 
     /// Number of running Instances.
@@ -681,6 +664,33 @@ impl std::fmt::Debug for EnvironmentConnectPlan {
     }
 }
 
+/// A single-use Remote Control grant. Never log the token or cache it between attempts.
+pub struct RemoteControlGrant {
+    pub url: url::Url,
+    pub token: String,
+}
+
+impl std::fmt::Debug for RemoteControlGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteControlGrant")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A Hub refusal ends automatic attempts. Transport failures can be retried.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RemoteControlError {
+    #[error("access removed")]
+    AccessRemoved,
+    #[error("not available")]
+    Unavailable,
+    #[error("could not reach the Hub")]
+    Retry,
+    #[error("invalid Remote Control grant")]
+    InvalidGrant,
+}
+
 /// Client for Orbit Node & Instance discovery, pairing, and waking.
 #[derive(Clone)]
 pub struct OrbitFleetClient {
@@ -768,6 +778,42 @@ impl OrbitFleetClient {
     /// Every row of the Node registry (`GET /nodes`).
     async fn node_rows(&self) -> ProfileResult<Vec<Value>> {
         list_rows(&*self.transport, GatewayRequest::get("/nodes").at_root()).await
+    }
+
+    /// Asks the Hub for one connection to this VM. The response never enters the session store.
+    pub async fn remote_control_token(
+        &self,
+        instance: i64,
+    ) -> Result<RemoteControlGrant, RemoteControlError> {
+        use conn_gateway_api::{GatewayOperation, ops::RemoteControlToken};
+        let request =
+            GatewayRequest::post(format!("/instances/{instance}/remote-control/token")).at_root();
+        let reply = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|_| RemoteControlError::Retry)?;
+        match reply.status {
+            403 => return Err(RemoteControlError::AccessRemoved),
+            404 => return Err(RemoteControlError::Unavailable),
+            409 if serde_json::from_str::<Value>(&reply.body)
+                .is_ok_and(|v| v["error"]["code"] == "remote_control.unavailable") =>
+            {
+                return Err(RemoteControlError::Unavailable);
+            }
+            200 => {}
+            _ => return Err(RemoteControlError::Retry),
+        }
+        let grant = RemoteControlToken::decode_success(reply.status, reply.body.as_bytes())
+            .map_err(|_| RemoteControlError::InvalidGrant)?
+            .data;
+        let url = server_url(&grant.url)
+            .filter(|url| url.path() == "/" && !grant.token.trim().is_empty())
+            .ok_or(RemoteControlError::InvalidGrant)?;
+        Ok(RemoteControlGrant {
+            url,
+            token: grant.token,
+        })
     }
 
     /// Retained for callers with pre-cutover pairing state.
@@ -1117,6 +1163,7 @@ pub(crate) fn decode_instance_record(
         node_name: row["node"].as_str().map(str::to_owned),
         status,
         power_state,
+        remote_control_ready: row["remote_control"] == "ready",
         environment_id,
         availability,
     })
@@ -1709,94 +1756,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn screen_discovery_instances_picks_awake_instances_on_granted_macos_nodes() {
-        let transport = MockGateway::new(|request| {
-            let data = match request.path.as_str() {
-                "/nodes" => serde_json::json!([
-                    {
-                        "name": "studio",
-                        "host": "10.44.0.18",
-                        "wireguard_ip": "10.44.0.18",
-                        "online": true,
-                        "platform": "macos",
-                        "roles": [],
-                        "conn": {
-                            "environment_id": "env-studio",
-                            "label": "studio",
-                            "url": "http://10.44.0.18:3773",
-                            "is_primary_agent": false
-                        }
-                    },
-                    {
-                        "name": "ungranted-mac",
-                        "host": "10.44.0.19",
-                        "wireguard_ip": "10.44.0.19",
-                        "online": true,
-                        "platform": "macos",
-                        "roles": [],
-                        "conn": null
-                    },
-                    {
-                        "name": "beast",
-                        "host": "10.44.0.7",
-                        "wireguard_ip": "10.44.0.7",
-                        "online": true,
-                        "platform": "linux",
-                        "roles": [],
-                        "conn": {
-                            "environment_id": "env-beast",
-                            "label": "beast",
-                            "url": "http://10.44.0.7:3773",
-                            "is_primary_agent": false
-                        }
-                    }
-                ]),
-                "/instances" => serde_json::json!([
-                    {
-                        "id": 538, "project_id": 7, "project": "orbit", "node": "studio",
-                        "name": "task-538", "status": "active", "power": "awake",
-                        "conn": {"environment_id": "env-mac-awake", "url": "http://10.44.0.18:3801"}
-                    },
-                    {
-                        "id": 539, "project_id": 7, "project": "orbit", "node": "studio",
-                        "name": "task-539", "status": "active", "power": "asleep",
-                        "conn": {"environment_id": "env-mac-asleep", "url": "http://10.44.0.18:3802"}
-                    },
-                    {
-                        "id": 540, "project_id": 7, "project": "orbit", "node": "ungranted-mac",
-                        "name": "task-540", "status": "active", "power": "awake",
-                        "conn": {"environment_id": "env-ungranted", "url": "http://10.44.0.19:3801"}
-                    },
-                    {
-                        "id": 541, "project_id": 7, "project": "orbit", "node": "beast",
-                        "name": "task-541", "status": "active", "power": "awake",
-                        "conn": {"environment_id": "env-linux-awake", "url": "http://10.44.0.7:3801"}
-                    }
-                ]),
-                "/projects" => serde_json::json!([{"id": 7, "name": "Orbit"}]),
-                other => panic!("unexpected path: {other}"),
-            };
-            Ok(GatewayResponse {
-                status: 200,
-                body: serde_json::json!({"data": data}).to_string(),
-            })
+    async fn screen_discovery_requires_running_and_ready_without_factory() {
+        let mut stopped = false;
+        let transport = MockGateway::new(move |request| match request.path.as_str() {
+            "/nodes" => rows(serde_json::json!([
+                {"name":"studio","host":"studio","platform":"macos","online":true,"wireguard_ip":"10.44.0.18"},
+                {"name":"other","host":"other","platform":"linux","online":true,"wireguard_ip":"10.44.0.19"}
+            ])),
+            "/projects" => rows(serde_json::json!([])),
+            "/instances" => {
+                let power = if stopped { "asleep" } else { "awake" };
+                stopped = true;
+                rows(serde_json::json!([
+                    {"id":1,"name":"vm","node":"studio","status":"active","power":power,"remote_control":"ready"},
+                    {"id":2,"name":"off","node":"studio","status":"active","power":"awake","remote_control":"not_ready"},
+                    {"id":3,"name":"old","node":"studio","status":"active","power":"awake","remote_control":"stale"},
+                    {"id":4,"name":"other","node":"other","status":"active","power":"awake","remote_control":"ready"},
+                    {"id":5,"name":"unknown","node":"studio","status":"active","remote_control":"ready"},
+                    {"id":6,"name":"gone","node":"studio","status":"destroying","power":"awake","remote_control":"ready"}
+                ]))
+            }
+            path => panic!("unexpected discovery request {path}"),
         });
-        let fleet = OrbitFleetClient::new(transport)
-            .list_fleet(None)
-            .await
-            .expect("fleet");
-        assert_eq!(fleet.node_platform("studio"), Some("macos"));
-        assert_eq!(fleet.node_platform("beast"), Some("linux"));
-        let discovered: Vec<&str> = fleet
-            .screen_discovery_instances()
-            .into_iter()
-            .map(|t| t.server_id.as_str())
-            .collect();
+        let client = OrbitFleetClient::new(transport);
+        let fleet = client.list_fleet(None).await.unwrap();
+        assert!(fleet.instances.is_empty());
         assert_eq!(
-            discovered,
-            vec!["env-mac-awake"],
-            "only awake instances on granted macOS nodes"
+            fleet
+                .screen_discovery_instances()
+                .map(|vm| vm.instance_id)
+                .collect::<Vec<_>>(),
+            [1]
         );
+        let updated = client.list_fleet(None).await.unwrap();
+        assert!(updated.screen_discovery_instances().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn remote_control_token_classifies_only_hub_denials_as_terminal() {
+        for (status, code, error) in [
+            (
+                403,
+                "node_access.required",
+                RemoteControlError::AccessRemoved,
+            ),
+            (404, "not_found", RemoteControlError::Unavailable),
+            (
+                409,
+                "remote_control.unavailable",
+                RemoteControlError::Unavailable,
+            ),
+            (409, "other", RemoteControlError::Retry),
+            (503, "busy", RemoteControlError::Retry),
+        ] {
+            let client = OrbitFleetClient::new(MockGateway::new(move |request| {
+                assert_eq!(
+                    request,
+                    GatewayRequest::post("/instances/12/remote-control/token").at_root()
+                );
+                refusal(status, code)
+            }));
+            assert_eq!(client.remote_control_token(12).await.unwrap_err(), error);
+        }
     }
 
     #[test]

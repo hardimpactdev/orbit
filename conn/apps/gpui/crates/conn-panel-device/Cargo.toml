@@ -11,6 +11,7 @@ rust-version.workspace = true
 conn-annotations.workspace = true
 conn-client.workspace = true
 conn-contract.workspace = true
+conn-orbit.workspace = true
 conn-state.workspace = true
 conn-theme.workspace = true
 conn-ui.workspace = true

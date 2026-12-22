@@ -216,24 +216,44 @@ impl ConnApp {
         // Tests count the request instead: the Gateway is not there, and a Tokio task finishing
         // after a `#[gpui::test]` trips the next test's `TestScheduler`.
         #[cfg(test)]
-        if conn_ui::in_test() {
+        if conn_ui::in_test() && self.orbit.fleet_client.is_none() {
             self.orbit.fleet_refreshes_for_test += 1;
             return;
         }
+        let Some(client) = self.orbit.fleet_client() else {
+            return;
+        };
+        self.orbit.fleet_generation += 1;
+        let generation = self.orbit.fleet_generation;
         let local_node = self.orbit.node.as_ref().map(|n| n.name.clone());
         cx.spawn(async move |this, cx| {
-            let task = crate::live::RT.spawn(crate::orbit_sync::fetch_orbit_fleet(local_node));
+            let task = crate::live::RT
+                .spawn(async move { client.list_fleet(local_node.as_deref()).await });
             if let Ok(Ok(fleet)) = task.await {
                 let _ = this.update(cx, |app, cx| {
+                    // A slower, older response must not restore a stopped VM.
+                    if app.orbit.fleet_generation != generation {
+                        return;
+                    }
                     app.orbit.apply_fleet(fleet);
                     app.sync_linked_environments(cx);
-                    app.sync_screen_candidates(cx);
                     app.refresh_settings_orbit_info(cx);
                     cx.notify();
                 });
             }
         })
         .detach();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn follow_fleet_for_test(
+        &mut self,
+        hub: conn_desktop::orbit::OrbitFleetClient,
+        events: tokio::sync::broadcast::Receiver<conn_desktop::orbit::OrbitRealtimeEvent>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.orbit.fleet_client = Some(hub);
+        Self::pump_orbit_realtime(events, cx);
     }
 
     /// How many fleet re-reads the app requested in this test.
@@ -365,14 +385,20 @@ impl ConnApp {
         clears_notice: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        let fleet_generation = self.orbit.fleet_generation;
         cx.spawn(async move |this, cx| {
-            let outcome = match crate::live::RT.spawn(read).await {
+            let mut outcome = match crate::live::RT.spawn(read).await {
                 Ok(res) => res,
                 Err(err) => Err(conn_desktop::orbit::ProfileError::Unreachable(
                     err.to_string(),
                 )),
             };
             let _ = this.update(cx, |app, cx| {
+                if fleet_generation != app.orbit.fleet_generation
+                    && let Ok(result) = &mut outcome
+                {
+                    result.fleet = None;
+                }
                 if clears_notice {
                     app.orbit.notice = None;
                 }
@@ -432,6 +458,12 @@ impl ConnApp {
                     self.adopt_confirmed_account(&who, cx);
                 }
                 if replaced {
+                    self.orbit.fleet_generation += 1;
+                    self.orbit.fleet_client = None;
+                    if result.fleet.is_none() {
+                        self.orbit.fleet = Default::default();
+                        self.refresh_orbit_fleet(cx);
+                    }
                     self.refresh_project_sync(cx);
                 }
                 if let Some(read) = result.project_sync.take() {

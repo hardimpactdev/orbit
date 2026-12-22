@@ -808,6 +808,7 @@ mod tests {
     fn nats_realtime_event_uses_the_existing_classifier() {
         for (name, expected) in [
             ("node.updated", Some(OrbitRealtimeEvent::FleetChanged)),
+            ("instance.updated", Some(OrbitRealtimeEvent::FleetChanged)),
             (
                 "deployment.finished",
                 Some(OrbitRealtimeEvent::FleetChanged),
