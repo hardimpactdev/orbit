@@ -43,6 +43,14 @@ The service watches all three files with FSEvents and polls nothing. A change ta
 including a write to a temporary file that is then renamed over the old one. When `hub.pub` or `instance.json` is
 missing or invalid, every WebSocket is refused with `401`.
 
+### VM state link
+
+Once the viewer listener is bound and `instance.json` holds a valid ID, the macOS service connects to the host Technician on vsock CID 2, port 5780. The viewer can connect while the host link is down. Removing or invalidating the file closes the link. A new ID starts a fresh connection.
+
+The guest sends `hello` with the Instance ID and protocol version, then `status` with the primary IPv4 address (or `null`) and `remote_control_ready`. It only repeats `status` on a change or reconnect. SCDynamicStore reports network changes. The service watches the helper socket and checks whether it accepts connections. A live viewer’s helper connection supplies that check without a second dial.
+
+Both ends answer pings. The guest pings every 5 seconds and closes after 15 seconds without a pong. It retries after 1, 2, 5 and then 10 seconds, staying at 10 seconds until the host answers. The [wire protocol](../../crates/proto/src/vm_link.rs) carries only state.
+
 ### Admission
 
 | Status | `error` | When |
@@ -146,4 +154,4 @@ apps/remote-control/tools/build-app.sh --adhoc --test-frame
 ```
 
 The crate is its own Cargo workspace with a committed `Cargo.lock`. It depends on `crates/proto` by path for the
-token verifier.
+token verifier and VM state link.

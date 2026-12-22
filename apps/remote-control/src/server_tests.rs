@@ -187,7 +187,10 @@ impl FakeHelper {
     /// Listens at `path`; the first connection gets `hello`, `config`, the decoder record and a
     /// keyframe. Later connections are counted and held open, unserved.
     fn listen(path: &Path) -> Self {
-        let listener = UnixListener::bind(path).unwrap();
+        Self::serve(UnixListener::bind(path).unwrap())
+    }
+
+    fn serve(listener: UnixListener) -> Self {
         let (to_server, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
         let (incoming, from_server) = mpsc::unbounded_channel();
         for frame in [
@@ -426,6 +429,59 @@ async fn connections_not_from_the_gateway_are_closed_unanswered() {
         "no WebSocket either"
     );
     assert!(!server.hub().linked(), "the helper was never dialed");
+}
+
+#[tokio::test]
+async fn viewer_streams_during_startup_link_backoff_before_the_first_connection() {
+    use crate::link;
+    use orbit_proto::vm_link::{self, Message};
+    use tokio::time;
+
+    let server = start(READY).await;
+    let listener = UnixListener::bind(server.socket_path()).unwrap();
+    let (attempts, mut attempts_rx) = mpsc::unbounded_channel();
+    let (online, mut online_rx) = mpsc::channel(1);
+    tokio::spawn(link::serve(server.service.clone(), async move || {
+        attempts.send(time::Instant::now()).unwrap();
+        online_rx
+            .try_recv()
+            .map_err(|_| std::io::ErrorKind::ConnectionRefused.into())
+    }));
+
+    // Consume the startup readiness connection, which sends no viewer input.
+    let (mut probe, _) = listener.accept().await.unwrap();
+    assert_eq!(probe.read(&mut [0]).await.unwrap(), 0);
+    let helper = FakeHelper::serve(listener);
+    let first = attempts_rx.recv().await.unwrap();
+    time::pause();
+    let second = attempts_rx.recv().await.unwrap();
+    assert!(second.duration_since(first) >= Duration::from_secs(1));
+    time::resume();
+    let mut viewer = server.viewer().await;
+    expect_start(&mut viewer).await;
+
+    let (guest, mut host) = tokio::io::duplex(1024);
+    online.send(guest).await.unwrap();
+    time::pause();
+    assert!(matches!(
+        vm_link::read(&mut host).await.unwrap(),
+        Message::Hello {
+            instance_id: INSTANCE,
+            ..
+        }
+    ));
+    assert!(matches!(
+        vm_link::read(&mut host).await.unwrap(),
+        Message::Status {
+            remote_control_ready: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        helper.accepts.load(Ordering::SeqCst),
+        1,
+        "readiness must not replace the viewer"
+    );
 }
 
 // ----- Tokens -----

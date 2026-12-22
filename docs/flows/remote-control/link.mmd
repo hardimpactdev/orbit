@@ -1,0 +1,37 @@
+sequenceDiagram
+  autonumber
+  participant M as macOS guest
+  participant R as Remote Control
+  participant T as Host Technician
+  Note over R: Serve viewers on TCP 3780 independently of the state link
+  M-->>R: Read instance.json and watch for changes
+  opt Missing or invalid Instance ID
+    Note over R: Wait for a valid file without opening a link
+  end
+  M-->>R: Watch the primary IPv4 address and helper socket
+  loop While serving the same Instance
+    R->>T: Connect over vsock to CID 2, port 5780
+    alt Connected
+      R->>T: hello with Instance ID and version 1
+      Note over T: Accept the matching Instance and mark it running
+      R->>T: status with IPv4 address or null and helper readiness
+      loop While connected
+        opt Address appears, changes or disappears, or helper readiness changes
+          M-->>R: Network or helper event
+          R->>T: status with the current address and readiness
+        end
+        R->>T: ping every 5 seconds
+        T-->>R: pong
+        opt Technician sends a ping
+          T->>R: ping
+          R-->>T: pong
+        end
+      end
+      R--xT: Close on failure, invalid frame, 15 seconds without pong, stop or Instance change
+      Note over T: Mark the VM stopped when its current link closes
+    else Connection failed
+      Note over R: Keep serving viewers
+    end
+    Note over R: Retry after 1, 2, 5 then 10 seconds, capped at 10
+  end
+  Note over R: A changed or removed ID cancels the link and retries immediately with the next valid ID
