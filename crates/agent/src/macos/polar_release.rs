@@ -40,10 +40,9 @@ use chrono::{DateTime, Utc};
 use orbit_proto::ActionError;
 use orbit_proto::macos_signing::Sha256Hex;
 use orbit_proto::polar_release::{
-    APPROVED_REF, APPROVED_REPOSITORY, CLEANUP_MARGIN, DeliveryStatus, MAX_EVIDENCE_BYTES,
-    MAX_UNSIGNED_ARCHIVE_BYTES, POLAR_BASELINE_BUILD_NUMBER, POLAR_BUNDLE_ID, POLAR_HOST,
-    PolarObjectInput, PolarOrder, PolarReceipt, error_code, is_valid_marketing_version,
-    is_valid_release_id, parse_build_number,
+    APPROVED_REF, ApprovedPolarApp, CLEANUP_MARGIN, DeliveryStatus, MAX_EVIDENCE_BYTES,
+    MAX_UNSIGNED_ARCHIVE_BYTES, POLAR_HOST, PolarObjectInput, PolarOrder, PolarReceipt, error_code,
+    is_valid_marketing_version, parse_build_number, plist_validation,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,8 +59,7 @@ use app_sign::{
     CHMOD_PATH, CP_PATH, DITTO_PATH, LAUNCHCTL_PATH, MKDIR_PATH, ObjectChannel, PLUTIL_PATH,
     RunControls, SigningScratch, SigningUser, ToolOutput, ToolRunError, ToolRunner, bounded_label,
     build_tool_argv, check_not_fenced, current_effective_uid, hex_digest, is_arm64_macho,
-    is_keychain_interaction_refused, is_macho_header, parse_top_level_plist_strings,
-    sanitize_error, u32_le,
+    is_keychain_interaction_refused, is_macho_header, sanitize_error, u32_le,
 };
 
 /// Fixed system tool paths on `nick`. No `PATH` lookup, no shell, no caller override.
@@ -86,11 +84,7 @@ const MAX_CENTRAL_DIR_BYTES: u64 = 8 * 1024 * 1024;
 const LEDGER_SCHEMA_VERSION: u32 = 1;
 const EVIDENCE_SCHEMA: &str = "conn-ios-unsigned-release-evidence/2";
 const RESULT_SCHEMA: &str = "conn-ios-polar-release-result/1";
-const BUNDLE_NAME: &str = "Conn.app";
-const EXECUTABLE_NAME: &str = "Conn";
-const MAIN_EXEC_REL: &str = "Conn";
 const INFO_PLIST_REL: &str = "Info.plist";
-const INFO_PLIST_BUNDLE_PATH: &str = "Conn.app/Info.plist";
 
 /// Process-wide non-blocking lock: at most one `macos.polar_release` order runs on `nick` at once.
 static POLAR_LOCK: Mutex<()> = Mutex::new(());
@@ -361,11 +355,11 @@ struct PolarLedger {
     releases: BTreeMap<String, ReleaseRecord>,
 }
 
-impl Default for PolarLedger {
-    fn default() -> Self {
+impl PolarLedger {
+    fn new_for(app: ApprovedPolarApp) -> Self {
         Self {
             schema: LEDGER_SCHEMA_VERSION,
-            high_water_build: POLAR_BASELINE_BUILD_NUMBER,
+            high_water_build: app.baseline_build_number(),
             releases: BTreeMap::new(),
         }
     }
@@ -440,9 +434,13 @@ impl Drop for PolarOwnerLock {
     }
 }
 
-/// Private root-owned storage under `<state_dir>/polar-release/` holding the monotonic build
-/// ledger, cross-process owner lock, and immutable per-release `unsigned.zip` + `evidence.json`.
+/// Private root-owned storage under `<state_dir>/polar-release/` holding the shared cross-process
+/// owner lock and per-app monotonic build ledger + immutable `unsigned.zip` + `evidence.json`.
+///
+/// `Commander` preserves the exact legacy `<state_dir>/polar-release/{ledger.json,releases/}`
+/// layout; non-`Commander` apps live under `<state_dir>/polar-release/apps/<slug>/`.
 struct PolarStore {
+    app: ApprovedPolarApp,
     root: PathBuf,
     releases_dir: PathBuf,
     ledger_path: PathBuf,
@@ -450,14 +448,26 @@ struct PolarStore {
 }
 
 impl PolarStore {
-    fn open(state_dir: &Path) -> Result<Self, ActionError> {
-        let root = state_dir.join("polar-release");
+    fn open(state_dir: &Path, app: ApprovedPolarApp) -> Result<Self, ActionError> {
+        let shared_root = state_dir.join("polar-release");
+        ensure_private_dir(&shared_root, error_code::PREPARE_FAILED)?;
+        let owner_lock_path = shared_root.join("owner.lock");
+
+        let root = match app {
+            ApprovedPolarApp::Commander => shared_root,
+            _ => {
+                let apps_dir = shared_root.join("apps");
+                ensure_private_dir(&apps_dir, error_code::PREPARE_FAILED)?;
+                let app_root = apps_dir.join(app.slug());
+                ensure_private_dir(&app_root, error_code::PREPARE_FAILED)?;
+                app_root
+            }
+        };
         let releases_dir = root.join("releases");
         let ledger_path = root.join("ledger.json");
-        let owner_lock_path = root.join("owner.lock");
-        ensure_private_dir(&root, error_code::PREPARE_FAILED)?;
         ensure_private_dir(&releases_dir, error_code::PREPARE_FAILED)?;
         Ok(Self {
+            app,
             root,
             releases_dir,
             ledger_path,
@@ -518,6 +528,7 @@ impl PolarStore {
     }
 
     fn load_ledger(&self, err_code: &'static str) -> Result<PolarLedger, ActionError> {
+        let baseline = self.app.baseline_build_number();
         match open_regular_nofollow(&self.ledger_path, 4 * 1024 * 1024) {
             Ok(bytes) => {
                 let mut ledger: PolarLedger = serde_json::from_slice(&bytes).map_err(|_| {
@@ -529,12 +540,12 @@ impl PolarStore {
                         "polar release ledger schema version is unsupported",
                     ));
                 }
-                if ledger.high_water_build < POLAR_BASELINE_BUILD_NUMBER {
-                    ledger.high_water_build = POLAR_BASELINE_BUILD_NUMBER;
+                if ledger.high_water_build < baseline {
+                    ledger.high_water_build = baseline;
                 }
                 Ok(ledger)
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PolarLedger::default()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PolarLedger::new_for(self.app)),
             Err(_) => Err(ActionError::coded(
                 err_code,
                 "failed to read polar release ledger safely",
@@ -550,7 +561,7 @@ impl PolarStore {
     }
 
     fn release_dir(&self, release_id: &str) -> Result<PathBuf, ActionError> {
-        if !is_valid_release_id(release_id) {
+        if !self.app.is_valid_release_id(release_id) {
             return Err(ActionError::coded(
                 error_code::VALIDATION_FAILED,
                 "invalid release_id for retention path",
@@ -694,37 +705,68 @@ fn write_atomic_file(dir: &Path, dest: &Path, data: &[u8], mode: u32) -> io::Res
     Ok(())
 }
 
-/// Verifies `Conn.app` is a real directory (not a symlink) and `Conn.app/Info.plist` is a real
-/// single-link regular file (not a symlink) inside `work_dir`.
-fn verify_extracted_plist_path(work_dir: &Path) -> Result<(PathBuf, PathBuf), ActionError> {
-    let app_dir = work_dir.join(BUNDLE_NAME);
-    let app_meta = fs::symlink_metadata(&app_dir).map_err(|_| {
-        ActionError::coded(
-            error_code::PREPARE_FAILED,
-            "extracted unsigned archive is missing Conn.app directory",
-        )
-    })?;
-    if app_meta.file_type().is_symlink() || !app_meta.is_dir() {
-        return Err(ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            "refused symlinked or non-directory Conn.app in prepare workdir",
-        ));
-    }
+/// Verifies `<App>.app` and all declared `PlugIns/<Name>.appex` directories are real directories
+/// (not symlinks) and their `Info.plist` files are real single-link regular files inside `work_dir`.
+fn verify_extracted_plist_paths(
+    work_dir: &Path,
+    app: ApprovedPolarApp,
+) -> Result<(PathBuf, Vec<PathBuf>), ActionError> {
+    let verify_real_dir = |path: &Path, label: &str| -> Result<(), ActionError> {
+        let meta = fs::symlink_metadata(path).map_err(|_| {
+            ActionError::coded(
+                error_code::PREPARE_FAILED,
+                format!("extracted unsigned archive is missing {label} directory"),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!("refused symlinked or non-directory {label} in prepare workdir"),
+            ));
+        }
+        Ok(())
+    };
+    let verify_real_file = |path: &Path, label: &str| -> Result<(), ActionError> {
+        let meta = fs::symlink_metadata(path).map_err(|_| {
+            ActionError::coded(
+                error_code::PREPARE_FAILED,
+                format!("extracted bundle is missing {label}"),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() != 1 {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!("refused symlinked or non-regular {label} in prepare workdir"),
+            ));
+        }
+        Ok(())
+    };
 
-    let plist_path = app_dir.join(INFO_PLIST_REL);
-    let plist_meta = fs::symlink_metadata(&plist_path).map_err(|_| {
-        ActionError::coded(
-            error_code::PREPARE_FAILED,
-            "extracted Conn.app is missing Info.plist",
-        )
-    })?;
-    if plist_meta.file_type().is_symlink() || !plist_meta.is_file() || plist_meta.nlink() != 1 {
-        return Err(ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            "refused symlinked or non-regular Conn.app/Info.plist in prepare workdir",
-        ));
+    let app_dir = work_dir.join(app.bundle_name());
+    verify_real_dir(&app_dir, app.bundle_name())?;
+
+    let outer_plist = app_dir.join(INFO_PLIST_REL);
+    verify_real_file(
+        &outer_plist,
+        &format!("{}/{INFO_PLIST_REL}", app.bundle_name()),
+    )?;
+
+    let mut plists = vec![outer_plist];
+    if !app.extensions().is_empty() {
+        let plugins_dir = app_dir.join("PlugIns");
+        verify_real_dir(&plugins_dir, &format!("{}/PlugIns", app.bundle_name()))?;
+        for ext in app.extensions() {
+            let ext_dir = app_dir.join(ext.bundle_rel_path);
+            verify_real_dir(&ext_dir, ext.bundle_rel_path)?;
+            let ext_plist = ext_dir.join(INFO_PLIST_REL);
+            verify_real_file(
+                &ext_plist,
+                &format!("{}/{INFO_PLIST_REL}", ext.bundle_rel_path),
+            )?;
+            plists.push(ext_plist);
+        }
     }
-    Ok((app_dir, plist_path))
+    Ok((app_dir, plists))
 }
 
 // ---- Embedded `ios_release.py` invocation & output parsing ------------------
@@ -760,11 +802,12 @@ fn stage_embedded_ios_release_py(
 fn run_ios_release_status(
     tools: ToolContext<'_>,
     script_path: &Path,
+    app: ApprovedPolarApp,
 ) -> Result<PolarStatusSnapshot, ActionError> {
     let script_str = path_str(script_path, error_code::PREPARE_FAILED)?;
     let out = tools.run_raw(
         PYTHON3_PATH,
-        &["-I", script_str, "status"],
+        &["-I", script_str, "status", "--app", app.slug()],
         STATUS_TIMEOUT,
         error_code::UNAVAILABLE,
         "ios_release.py status",
@@ -787,6 +830,14 @@ fn run_ios_release_status(
         return Err(ActionError::coded(
             error_code::UNAVAILABLE,
             "ios_release.py status did not report ok",
+        ));
+    }
+    if let Some(bid) = parsed.get("bundle_id").and_then(Value::as_str)
+        && bid != app.bundle_id()
+    {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "ios_release.py status bundle_id does not match approved Polar app",
         ));
     }
     let installed_version = parsed
@@ -934,7 +985,15 @@ fn classify_ios_release_failure(out: &ToolOutput, default_code: &'static str) ->
             | "checks_refused"
             | "artifact_refused"
             | "entitlements_refused"
+            | "entitlements_missing"
+            | "entitlements_invalid"
             | "profile_refused"
+            | "profile_missing"
+            | "profile_invalid"
+            | "profile_expired"
+            | "profile_ineligible"
+            | "profile_entitlements_refused"
+            | "config_missing"
             | "nested_code_refused"),
         ) => ActionError::coded(
             error_code::POLICY_VIOLATION,
@@ -993,7 +1052,15 @@ fn is_guaranteed_pre_sign_refusal(out: &ToolOutput, mapped_code: &str) -> bool {
                 | "checks_refused"
                 | "artifact_refused"
                 | "profile_refused"
+                | "profile_missing"
+                | "profile_invalid"
+                | "profile_expired"
+                | "profile_ineligible"
+                | "profile_entitlements_refused"
+                | "config_missing"
                 | "entitlements_refused"
+                | "entitlements_missing"
+                | "entitlements_invalid"
                 | "nested_code_refused"
                 | "lock_busy"
                 | "polar_not_found"
@@ -1093,13 +1160,13 @@ fn is_arm64_ios_execute(bytes: &[u8]) -> bool {
 
 /// Strictly inspects an immutable root-owned unsigned iOS ZIP in `scratch.in_dir` directly from
 /// ZIP bytes (matching `ios_release.py` containment rules), captures immutable `Info.plist` and
-/// `Conn` executable into `scratch.in_dir`, and returns the deterministic `artifact.files`
-/// inventory.
+/// executable files for both the outer app and every declared `.appex` into `scratch.in_dir`, and
+/// returns the deterministic `artifact.files` inventory.
 fn inspect_unsigned_ios_zip(
     scratch: &SigningScratch,
+    app: ApprovedPolarApp,
     zip_in_name: &str,
-    plist_capture_name: &str,
-    exec_capture_name: &str,
+    capture_prefix: &str,
 ) -> Result<InspectedIosArchive, ActionError> {
     const FORBIDDEN_TOP_DIRS: &[&str] = &[
         "plugins",
@@ -1125,11 +1192,14 @@ fn inspect_unsigned_ios_zip(
         ".dext",
         ".xpc",
         ".pluginkit",
+        ".plugin",
         ".qlgenerator",
         ".prefpane",
+        ".mdimporter",
     ];
     const FORBIDDEN_FILE_SUFFIXES: &[&str] = &[
         ".mobileprovision",
+        ".provisionprofile",
         ".xcent",
         ".entitlements",
         ".sh",
@@ -1146,6 +1216,11 @@ fn inspect_unsigned_ios_zip(
         ".o",
         ".a",
         ".tbd",
+        ".dylib",
+        ".so",
+        ".node",
+        ".exe",
+        ".dll",
     ];
 
     let (file, st) = scratch.open_in_file(zip_in_name).map_err(|_| {
@@ -1197,12 +1272,17 @@ fn inspect_unsigned_ios_zip(
         ));
     }
 
-    let bundle_prefix = format!("{BUNDLE_NAME}/");
+    let bundle_name = app.bundle_name();
+    let bundle_prefix = format!("{bundle_name}/");
+    let main_exec_rel = app.executable_name();
+    let extensions = app.extensions();
     let mut seen_lower = BTreeSet::new();
     let mut total_uncompressed = 0u64;
     let mut files_map: BTreeMap<String, EvidenceFileEntry> = BTreeMap::new();
     let mut has_plist = false;
     let mut has_main_exec = false;
+    let mut ext_has_plist = vec![false; extensions.len()];
+    let mut ext_has_exec = vec![false; extensions.len()];
 
     for idx in 0..entry_count {
         let (raw_name, is_dir, perm, declared_size) = {
@@ -1300,14 +1380,14 @@ fn inspect_unsigned_ios_zip(
             ));
         }
         let segments: Vec<&str> = trimmed.split('/').collect();
-        if segments.first().copied() != Some(BUNDLE_NAME)
-            || segments
-                .iter()
-                .any(|seg| matches!(*seg, "" | "." | ".." | "__MACOSX") || seg.starts_with("._"))
+        if segments.first().copied() != Some(bundle_name)
+            || segments.iter().any(|seg| {
+                matches!(*seg, "" | "." | ".." | "__MACOSX" | ".DS_Store") || seg.starts_with("._")
+            })
         {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                "entry outside Conn.app or AppleDouble member refused",
+                format!("entry outside {bundle_name} or AppleDouble member refused"),
             ));
         }
         if !seen_lower.insert(trimmed.to_ascii_lowercase()) {
@@ -1326,11 +1406,11 @@ fn inspect_unsigned_ios_zip(
                 )
             })?;
 
-        if trimmed == BUNDLE_NAME {
+        if trimmed == bundle_name {
             if !is_dir {
                 return Err(ActionError::coded(
                     error_code::POLICY_VIOLATION,
-                    "Conn.app root must be a directory",
+                    format!("{bundle_name} root must be a directory"),
                 ));
             }
             continue;
@@ -1339,55 +1419,154 @@ fn inspect_unsigned_ios_zip(
         let Some(rel) = trimmed.strip_prefix(&bundle_prefix) else {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                "entry sits outside Conn.app/",
+                format!("entry sits outside {bundle_name}/"),
             ));
         };
-        let top_seg = rel.split('/').next().unwrap_or(rel).to_ascii_lowercase();
-        if FORBIDDEN_TOP_DIRS.contains(&top_seg.as_str()) {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "forbidden directory inside Conn.app",
-            ));
-        }
-        for seg in rel.split('/') {
-            let lower = seg.to_ascii_lowercase();
-            if FORBIDDEN_BUNDLE_SUFFIXES
+        let rel_segs: Vec<&str> = rel.split('/').collect();
+        let top_seg_raw = rel_segs[0];
+        let top_seg = top_seg_raw.to_ascii_lowercase();
+
+        // Distinguish allowed declared `PlugIns/<Name>.appex` subtrees from outer bundle paths.
+        let mut allowed_exec_path = false;
+        let mut capture_name: Option<String> = None;
+
+        if top_seg == "plugins" {
+            if extensions.is_empty() || top_seg_raw != "PlugIns" {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!("forbidden PlugIns directory inside {bundle_name}"),
+                ));
+            }
+            if rel_segs.len() == 1 {
+                if !is_dir {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "PlugIns must be a directory",
+                    ));
+                }
+                continue;
+            }
+            let Some((ext_idx, ext)) = extensions
                 .iter()
-                .any(|suf| lower.ends_with(suf))
+                .enumerate()
+                .find(|(_, e)| e.bundle_name == rel_segs[1])
+            else {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!("undeclared extension inside {bundle_name}/PlugIns"),
+                ));
+            };
+            if rel_segs.len() == 2 {
+                if !is_dir {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!("declared extension {} must be a directory", ext.bundle_name),
+                    ));
+                }
+                continue;
+            }
+            let ext_rel_segs = &rel_segs[2..];
+            let ext_top = ext_rel_segs[0].to_ascii_lowercase();
+            if FORBIDDEN_TOP_DIRS.contains(&ext_top.as_str()) {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!("forbidden directory inside {}", ext.bundle_name),
+                ));
+            }
+            for seg in ext_rel_segs {
+                let lower = seg.to_ascii_lowercase();
+                if lower.ends_with(".bundle")
+                    || FORBIDDEN_BUNDLE_SUFFIXES
+                        .iter()
+                        .any(|suf| lower.ends_with(suf))
+                {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!("nested bundle refused inside {}", ext.bundle_name),
+                    ));
+                }
+            }
+            if is_dir {
+                continue;
+            }
+            let lower_rel = rel.to_ascii_lowercase();
+            if FORBIDDEN_FILE_SUFFIXES
+                .iter()
+                .any(|suf| lower_rel.ends_with(suf))
             {
                 return Err(ActionError::coded(
                     error_code::POLICY_VIOLATION,
-                    "nested code bundle refused inside Conn.app",
+                    format!("forbidden file suffix inside {}", ext.bundle_name),
                 ));
             }
-        }
-        if is_dir {
-            continue;
-        }
-
-        let lower_rel = rel.to_ascii_lowercase();
-        if FORBIDDEN_FILE_SUFFIXES
-            .iter()
-            .any(|suf| lower_rel.ends_with(suf))
-        {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "forbidden file suffix inside Conn.app",
-            ));
-        }
-
-        let capture_name = match rel {
-            INFO_PLIST_REL => {
+            if ext_rel_segs.len() == 1 && ext_rel_segs[0] == INFO_PLIST_REL {
+                ext_has_plist[ext_idx] = true;
+                capture_name = Some(format!("{capture_prefix}-ext{ext_idx}-Info.plist"));
+            } else if ext_rel_segs.len() == 1 && ext_rel_segs[0] == ext.executable_name {
+                ext_has_exec[ext_idx] = true;
+                allowed_exec_path = true;
+                capture_name = Some(format!("{capture_prefix}-ext{ext_idx}-exec"));
+            }
+        } else {
+            if FORBIDDEN_TOP_DIRS.contains(&top_seg.as_str()) {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!("forbidden directory inside {bundle_name}"),
+                ));
+            }
+            let dir_depth = if is_dir {
+                rel_segs.len()
+            } else {
+                rel_segs.len().saturating_sub(1)
+            };
+            for (seg_idx, seg) in rel_segs.iter().enumerate() {
+                let lower = seg.to_ascii_lowercase();
+                if lower == "_codesignature" {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!("unexpected _CodeSignature inside unsigned {bundle_name}"),
+                    ));
+                }
+                if lower.ends_with(".bundle") && !(seg_idx == 0 && seg_idx < dir_depth) {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!("disallowed .bundle location inside {bundle_name}"),
+                    ));
+                }
+                if FORBIDDEN_BUNDLE_SUFFIXES
+                    .iter()
+                    .any(|suf| lower.ends_with(suf))
+                {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        format!("nested code bundle refused inside {bundle_name}"),
+                    ));
+                }
+            }
+            if is_dir {
+                continue;
+            }
+            let lower_rel = rel.to_ascii_lowercase();
+            if FORBIDDEN_FILE_SUFFIXES
+                .iter()
+                .any(|suf| lower_rel.ends_with(suf))
+            {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!("forbidden file suffix inside {bundle_name}"),
+                ));
+            }
+            if rel == INFO_PLIST_REL {
                 has_plist = true;
-                Some(plist_capture_name)
-            }
-            MAIN_EXEC_REL => {
+                capture_name = Some(format!("{capture_prefix}-outer-Info.plist"));
+            } else if rel == main_exec_rel {
                 has_main_exec = true;
-                Some(exec_capture_name)
+                allowed_exec_path = true;
+                capture_name = Some(format!("{capture_prefix}-outer-exec"));
             }
-            _ => None,
-        };
-        let mut capture = match capture_name {
+        }
+
+        let mut capture = match capture_name.as_deref() {
             Some(name) => Some(
                 scratch
                     .create_in_file(name)
@@ -1448,17 +1627,17 @@ fn inspect_unsigned_ios_zip(
         let is_elf_or_script = head_slice.starts_with(b"\x7fELF")
             || head_slice.starts_with(b"!<arch>\n")
             || head_slice.starts_with(b"#!");
-        if rel == MAIN_EXEC_REL {
+        if allowed_exec_path {
             if (perm & 0o777) != 0o755 {
                 return Err(ActionError::coded(
                     error_code::POLICY_VIOLATION,
-                    "Conn.app/Conn executable must have mode 0755",
+                    format!("{trimmed} executable must have mode 0755"),
                 ));
             }
         } else if (perm & 0o111) != 0 || is_macho_header(head_slice) || is_elf_or_script {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                "unexpected executable or binary payload inside Conn.app",
+                format!("unexpected executable or binary payload inside {bundle_name}"),
             ));
         }
 
@@ -1476,23 +1655,56 @@ fn inspect_unsigned_ios_zip(
     if !has_plist || !has_main_exec {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
-            "Conn.app is missing required Info.plist or Conn executable",
+            format!("{bundle_name} is missing required Info.plist or {main_exec_rel} executable"),
         ));
     }
+    for (ext_idx, ext) in extensions.iter().enumerate() {
+        if !ext_has_plist[ext_idx] || !ext_has_exec[ext_idx] {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "{bundle_name} is missing required {} Info.plist or {} executable",
+                    ext.bundle_rel_path, ext.executable_name
+                ),
+            ));
+        }
+    }
 
+    let outer_exec_name = format!("{capture_prefix}-outer-exec");
     let main_bytes = scratch
-        .read_in_file(exec_capture_name, MAX_UNSIGNED_EXTRACTED_BYTES)
+        .read_in_file(&outer_exec_name, MAX_UNSIGNED_EXTRACTED_BYTES)
         .map_err(|_| {
             ActionError::coded(
                 error_code::PREPARE_FAILED,
-                "failed to read captured Conn executable",
+                format!("failed to read captured {main_exec_rel} executable"),
             )
         })?;
     if !is_arm64_ios_execute(&main_bytes) {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
-            "Conn.app/Conn is not a thin arm64 iOS MH_EXECUTE binary",
+            format!("{bundle_name}/{main_exec_rel} is not a thin arm64 iOS MH_EXECUTE binary"),
         ));
+    }
+
+    for (ext_idx, ext) in extensions.iter().enumerate() {
+        let ext_exec_name = format!("{capture_prefix}-ext{ext_idx}-exec");
+        let ext_bytes = scratch
+            .read_in_file(&ext_exec_name, MAX_UNSIGNED_EXTRACTED_BYTES)
+            .map_err(|_| {
+                ActionError::coded(
+                    error_code::PREPARE_FAILED,
+                    format!("failed to read captured {} executable", ext.executable_name),
+                )
+            })?;
+        if !is_arm64_ios_execute(&ext_bytes) {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "{bundle_name}/{}/{} is not a thin arm64 iOS MH_EXECUTE binary",
+                    ext.bundle_rel_path, ext.executable_name
+                ),
+            ));
+        }
     }
 
     Ok(InspectedIosArchive {
@@ -1500,30 +1712,50 @@ fn inspect_unsigned_ios_zip(
     })
 }
 
-/// Verifies every non-`Info.plist` file in the stamped archive matches the CI archive byte-for-byte
-/// (same file set, SHA-256, byte size, and Unix permissions).
-fn verify_only_info_plist_changed(
+/// Verifies every file outside the declared `Info.plist` paths (outer app + declared `.appex`s)
+/// matches the verified CI archive byte-for-byte (same file set, SHA-256, byte size, and mode).
+fn verify_only_declared_plists_changed(
     before: &[EvidenceFileEntry],
     after: &[EvidenceFileEntry],
+    app: ApprovedPolarApp,
 ) -> Result<(), ActionError> {
+    let mut allowed_plist_paths: BTreeSet<String> = BTreeSet::new();
+    allowed_plist_paths.insert(format!("{}/{INFO_PLIST_REL}", app.bundle_name()));
+    for ext in app.extensions() {
+        allowed_plist_paths.insert(format!(
+            "{}/{}/{INFO_PLIST_REL}",
+            app.bundle_name(),
+            ext.bundle_rel_path
+        ));
+    }
+
     if before.len() != after.len() {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
-            "repacked Conn.app file count differs from verified CI archive",
+            format!(
+                "repacked {} file count differs from verified CI archive",
+                app.bundle_name()
+            ),
         ));
     }
     for (orig, stamped) in before.iter().zip(after.iter()) {
         if orig.path != stamped.path {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                "repacked Conn.app file list differs from verified CI archive",
+                format!(
+                    "repacked {} file list differs from verified CI archive",
+                    app.bundle_name()
+                ),
             ));
         }
-        if orig.path == INFO_PLIST_BUNDLE_PATH {
+        if allowed_plist_paths.contains(&orig.path) {
             if orig.mode != stamped.mode {
                 return Err(ActionError::coded(
                     error_code::POLICY_VIOLATION,
-                    "repacked Conn.app/Info.plist permissions changed during version stamping",
+                    format!(
+                        "repacked {} permissions changed during version stamping",
+                        orig.path
+                    ),
                 ));
             }
             continue;
@@ -1531,54 +1763,40 @@ fn verify_only_info_plist_changed(
         if orig != stamped {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                "repacked Conn.app altered a non-Info.plist file during version stamping",
+                format!(
+                    "repacked {} altered a non-Info.plist file during version stamping",
+                    app.bundle_name()
+                ),
             ));
         }
     }
     Ok(())
 }
 
-/// Validates required `Conn.app/Info.plist` keys (including `OrbitAppCommit == expected_commit`
-/// and optional `CFBundleVersion`) and returns `(marketing_version, parsed_top_level_strings)`.
-fn validate_ios_info_plist(
-    xml: &str,
-    expected_source_commit: &str,
-    expected_build_number: Option<u64>,
-) -> Result<(String, BTreeMap<String, String>), ActionError> {
-    let plist = parse_top_level_plist_strings(xml)
-        .map_err(|err| err.with_code(error_code::POLICY_VIOLATION))?;
-    let check = |key: &str, want: &str| -> Result<(), ActionError> {
-        match plist.get(key).map(String::as_str) {
-            Some(actual) if actual == want => Ok(()),
-            _ => Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                format!("Info.plist {key} does not match expected Conn iOS release policy"),
-            )),
-        }
-    };
-    check("CFBundleIdentifier", POLAR_BUNDLE_ID)?;
-    check("CFBundleExecutable", EXECUTABLE_NAME)?;
-    check("CFBundlePackageType", "APPL")?;
-    check("OrbitAppCommit", expected_source_commit)?;
-    if let Some(build_number) = expected_build_number {
-        let want_build = build_number.to_string();
-        check("CFBundleVersion", &want_build)?;
-    }
-    let marketing = plist
-        .get("CFBundleShortVersionString")
-        .filter(|v| is_valid_marketing_version(v))
-        .ok_or_else(|| {
-            ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "Info.plist CFBundleShortVersionString is missing or invalid",
-            )
-        })?
-        .clone();
-    Ok((marketing, plist))
+/// Converts a captured `Info.plist` in `scratch.in_dir` via `/usr/bin/plutil -convert xml1 -o -`
+/// and parses it into a structured Apple property list dictionary.
+fn read_captured_plist_dict(
+    tools: ToolContext<'_>,
+    scratch: &SigningScratch,
+    in_name: &str,
+    label: &str,
+) -> Result<plist_validation::PlistDictionary, ActionError> {
+    let plist_path = scratch.in_file_path(in_name);
+    let plist_str = path_str(&plist_path, error_code::POLICY_VIOLATION)?;
+    let xml = tools.run(
+        PLUTIL_PATH,
+        &["-convert", "xml1", "-o", "-", plist_str],
+        QUICK_TOOL_TIMEOUT,
+        error_code::POLICY_VIOLATION,
+        label,
+    )?;
+    plist_validation::parse_plist_dict(xml.stdout.as_bytes())
+        .map_err(|msg| ActionError::coded(error_code::POLICY_VIOLATION, msg))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_evidence_json(
+    app: ApprovedPolarApp,
     release_id: &str,
     source_commit: &str,
     ci_run_id: u64,
@@ -1592,18 +1810,22 @@ fn build_evidence_json(
     unsigned_bytes: u64,
     files: &[EvidenceFileEntry],
 ) -> Result<Vec<u8>, ActionError> {
-    let filename = format!("Conn-{marketing_version}-{build_number}-unsigned.zip");
+    let filename = format!(
+        "{}-{marketing_version}-{build_number}-unsigned.zip",
+        app.executable_name()
+    );
     let doc = json!({
         "schema": EVIDENCE_SCHEMA,
+        "app": app.slug(),
         "release_id": release_id,
         "created_at": Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "source": {
-            "repository": APPROVED_REPOSITORY,
+            "repository": app.repository(),
             "ref": APPROVED_REF,
             "commit": source_commit,
-            "scheme": "Conn",
+            "scheme": app.scheme(),
             "configuration": "Release",
-            "project_path": "conn/apps/ios/Conn.xcodeproj",
+            "project_path": app.project_path(),
             "ci_artifact_id": ci_artifact_id,
             "ci_unsigned_sha256": ci_unsigned_sha256,
             "build_host": build_host,
@@ -1619,8 +1841,8 @@ fn build_evidence_json(
         },
         "artifact": {
             "filename": filename,
-            "bundle_name": BUNDLE_NAME,
-            "bundle_id": POLAR_BUNDLE_ID,
+            "bundle_name": app.bundle_name(),
+            "bundle_id": app.bundle_id(),
             "marketing_version": marketing_version,
             "build_number": build_number.to_string(),
             "sha256": unsigned_sha256,
@@ -1714,11 +1936,13 @@ fn run_with_controls_inner(
 
     verify_physical_nick(tools)?;
 
-    let store = PolarStore::open(state_dir)?;
+    let app = order.app();
+    let store = PolarStore::open(state_dir, app)?;
     let _owner_lock = store.try_acquire_owner_lock()?;
 
     match order {
         PolarOrder::Prepare {
+            app,
             release_id,
             source_commit,
             ci_run_id,
@@ -1737,6 +1961,7 @@ fn run_with_controls_inner(
                 &scratch,
                 &store,
                 objects,
+                app,
                 release_id,
                 source_commit,
                 ci_run_id,
@@ -1746,6 +1971,7 @@ fn run_with_controls_inner(
             )
         }
         PolarOrder::Deliver {
+            app,
             release_id,
             source_commit,
             ci_run_id,
@@ -1757,6 +1983,7 @@ fn run_with_controls_inner(
             tools,
             &scratch,
             &store,
+            app,
             release_id,
             source_commit,
             ci_run_id,
@@ -1774,6 +2001,7 @@ fn run_prepare(
     scratch: &SigningScratch,
     store: &PolarStore,
     objects: &dyn ObjectChannel,
+    app: ApprovedPolarApp,
     release_id: String,
     source_commit: String,
     ci_run_id: u64,
@@ -1781,14 +2009,15 @@ fn run_prepare(
     ci_artifact_id: u64,
     input: PolarObjectInput,
 ) -> Result<Value, ActionError> {
-    // 1. Load ledger and query live Polar installed version/build + signing ledger high-water
-    //    BEFORE downloading or allocating a build number.
+    // 1. Load per-app ledger and query live Polar installed version/build + signing ledger
+    //    high-water BEFORE downloading or allocating a build number.
     let mut ledger = store.load_ledger(error_code::PREPARE_FAILED)?;
 
     let ios_script = stage_embedded_ios_release_py(scratch, error_code::PREPARE_FAILED)?;
-    let status = run_ios_release_status(tools, &ios_script)?;
+    let status = run_ios_release_status(tools, &ios_script, app)?;
 
-    let status_floor = POLAR_BASELINE_BUILD_NUMBER
+    let status_floor = app
+        .baseline_build_number()
         .max(status.installed_build)
         .max(status.ledger_high_water_build.unwrap_or(0))
         .max(status.last_verified_install_build.unwrap_or(0))
@@ -1835,6 +2064,7 @@ fn run_prepare(
             .is_ok()
     {
         let receipt = PolarReceipt::Prepared {
+            app,
             release_id,
             source_commit,
             marketing_version: prep.marketing_version.clone(),
@@ -1887,22 +2117,38 @@ fn run_prepare(
         .map_err(|err| ActionError::coded(error_code::PREPARE_FAILED, err))?;
 
     // 5. Inspect immutable `in/input.zip` directly from ZIP bytes (containment, thin arm64 iOS
-    //    Mach-O, and Info.plist including `OrbitAppCommit == source_commit`) BEFORE extracting or
-    //    allocating a build number.
-    let ci_inspected = inspect_unsigned_ios_zip(scratch, "input.zip", "ci-Info.plist", "ci-Conn")?;
-    let ci_plist_path = scratch.in_file_path("ci-Info.plist");
-    let ci_plist_str = path_str(&ci_plist_path, error_code::POLICY_VIOLATION)?;
-    let ci_plist_xml = tools.run(
-        PLUTIL_PATH,
-        &["-convert", "xml1", "-o", "-", ci_plist_str],
-        QUICK_TOOL_TIMEOUT,
-        error_code::POLICY_VIOLATION,
-        "plutil convert CI Conn.app Info.plist",
+    //    Mach-O on outer + declared `.appex`s, and Info.plists including commit binding) BEFORE
+    //    extracting or allocating a build number.
+    let ci_inspected = inspect_unsigned_ios_zip(scratch, app, "input.zip", "ci")?;
+    let ci_outer_plist = read_captured_plist_dict(
+        tools,
+        scratch,
+        "ci-outer-Info.plist",
+        "plutil convert CI outer Info.plist",
     )?;
-    let (ci_marketing_version, mut ci_plist_strings) =
-        validate_ios_info_plist(&ci_plist_xml.stdout, &source_commit, None)?;
+    let ci_marketing_version =
+        plist_validation::validate_outer_ios_info_plist(&ci_outer_plist, app, &source_commit, None)
+            .map_err(|msg| ActionError::coded(error_code::POLICY_VIOLATION, msg))?;
 
-    // 6. Allocate and persist strictly monotonic build number (> installed Polar, > 144,
+    let mut ci_ext_plists = Vec::with_capacity(app.extensions().len());
+    for (ext_idx, ext) in app.extensions().iter().enumerate() {
+        let ext_plist = read_captured_plist_dict(
+            tools,
+            scratch,
+            &format!("ci-ext{ext_idx}-Info.plist"),
+            "plutil convert CI extension Info.plist",
+        )?;
+        plist_validation::validate_extension_ios_info_plist(
+            &ext_plist,
+            ext,
+            &ci_marketing_version,
+            None,
+        )
+        .map_err(|msg| ActionError::coded(error_code::POLICY_VIOLATION, msg))?;
+        ci_ext_plists.push(ext_plist);
+    }
+
+    // 6. Allocate and persist strictly monotonic build number (> installed Polar, > baseline,
     //    > high-water), reusing an interrupted prepare's build_number under a new numbered step
     //    without burning build allocations.
     let floor = status_floor.max(ledger.high_water_build);
@@ -1954,8 +2200,9 @@ fn run_prepare(
     store.save_ledger(&ledger, error_code::PREPARE_FAILED)?;
 
     // 7. Create isolated `0700` work/out directories as `primary_user`, extract CI unsigned ZIP
-    //    via `/usr/bin/ditto`, stamp ONLY `CFBundleVersion` via `/usr/bin/plutil`, and repack via
-    //    `/usr/bin/ditto`.
+    //    via `/usr/bin/ditto`, stamp ONLY `CFBundleVersion` via `/usr/bin/plutil` on both outer
+    //    `<App>.app/Info.plist` and every declared `PlugIns/<Name>.appex/Info.plist`, and repack
+    //    via `/usr/bin/ditto`.
     let work_dir_str = path_str(&scratch.work_dir, error_code::PREPARE_FAILED)?;
     let out_dir_str = path_str(&scratch.out_dir, error_code::PREPARE_FAILED)?;
     tools.run(
@@ -1980,26 +2227,28 @@ fn run_prepare(
         ],
         DITTO_TIMEOUT,
         error_code::PREPARE_FAILED,
-        "ditto extract CI unsigned Conn.app",
+        "ditto extract CI unsigned iOS app",
     )?;
 
-    let (app_dir, extracted_plist_path) = verify_extracted_plist_path(&scratch.work_dir)?;
-    let extracted_plist_str = path_str(&extracted_plist_path, error_code::PREPARE_FAILED)?;
+    let (app_dir, extracted_plists) = verify_extracted_plist_paths(&scratch.work_dir, app)?;
     let build_num_str = build_number.to_string();
-    tools.run(
-        PLUTIL_PATH,
-        &[
-            "-replace",
-            "CFBundleVersion",
-            "-string",
-            &build_num_str,
-            extracted_plist_str,
-        ],
-        QUICK_TOOL_TIMEOUT,
-        error_code::PREPARE_FAILED,
-        "plutil stamp CFBundleVersion",
-    )?;
-    verify_extracted_plist_path(&scratch.work_dir)?;
+    for extracted_plist_path in &extracted_plists {
+        let extracted_plist_str = path_str(extracted_plist_path, error_code::PREPARE_FAILED)?;
+        tools.run(
+            PLUTIL_PATH,
+            &[
+                "-replace",
+                "CFBundleVersion",
+                "-string",
+                &build_num_str,
+                extracted_plist_str,
+            ],
+            QUICK_TOOL_TIMEOUT,
+            error_code::PREPARE_FAILED,
+            "plutil stamp CFBundleVersion",
+        )?;
+    }
+    verify_extracted_plist_paths(&scratch.work_dir, app)?;
 
     let out_zip = scratch.out_dir.join("unsigned.zip");
     let app_dir_str = path_str(&app_dir, error_code::PREPARE_FAILED)?;
@@ -2018,11 +2267,12 @@ fn run_prepare(
         ],
         DITTO_TIMEOUT,
         error_code::PREPARE_FAILED,
-        "ditto repack stamped Conn.app",
+        "ditto repack stamped iOS app",
     )?;
 
     // 8. Seal repacked `user/out/unsigned.zip` into root-owned immutable `in/unsigned.zip`,
-    //    re-inspect ZIP + Mach-O + Info.plist, and prove ONLY `CFBundleVersion` changed.
+    //    re-inspect ZIP + Mach-O + Info.plists, and prove ONLY `CFBundleVersion` changed on the
+    //    declared outer + `.appex` Info.plists.
     let (unsigned_bytes, unsigned_sha) = scratch
         .seal_user_file_to_in(
             &["out", "unsigned.zip"],
@@ -2031,43 +2281,61 @@ fn run_prepare(
         )
         .map_err(|err| ActionError::coded(error_code::PREPARE_FAILED, err))?;
 
-    let inspected = inspect_unsigned_ios_zip(
-        scratch,
-        "unsigned.zip",
-        "baseline-Info.plist",
-        "baseline-Conn",
-    )?;
-    verify_only_info_plist_changed(&ci_inspected.files, &inspected.files)?;
+    let inspected = inspect_unsigned_ios_zip(scratch, app, "unsigned.zip", "stamped")?;
+    verify_only_declared_plists_changed(&ci_inspected.files, &inspected.files, app)?;
 
-    let plist_path = scratch.in_file_path("baseline-Info.plist");
-    let plist_str = path_str(&plist_path, error_code::POLICY_VIOLATION)?;
-    let plist_xml = tools.run(
-        PLUTIL_PATH,
-        &["-convert", "xml1", "-o", "-", plist_str],
-        QUICK_TOOL_TIMEOUT,
-        error_code::POLICY_VIOLATION,
-        "plutil convert stamped Conn.app Info.plist",
+    let stamped_outer_plist = read_captured_plist_dict(
+        tools,
+        scratch,
+        "stamped-outer-Info.plist",
+        "plutil convert stamped outer Info.plist",
     )?;
-    let (marketing_version, mut stamped_plist_strings) =
-        validate_ios_info_plist(&plist_xml.stdout, &source_commit, Some(build_number))?;
+    let marketing_version = plist_validation::validate_outer_ios_info_plist(
+        &stamped_outer_plist,
+        app,
+        &source_commit,
+        Some(build_number),
+    )
+    .map_err(|msg| ActionError::coded(error_code::POLICY_VIOLATION, msg))?;
     if marketing_version != ci_marketing_version {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
-            "stamped Conn.app Info.plist marketing version differs from verified CI archive",
+            "stamped iOS Info.plist marketing version differs from verified CI archive",
         ));
     }
-    ci_plist_strings.remove("CFBundleVersion");
-    stamped_plist_strings.remove("CFBundleVersion");
-    if ci_plist_strings != stamped_plist_strings {
-        return Err(ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            "stamping CFBundleVersion unexpectedly altered other Info.plist keys",
-        ));
+    plist_validation::verify_only_bundle_version_changed(
+        &ci_outer_plist,
+        &stamped_outer_plist,
+        &format!("{}/{INFO_PLIST_REL}", app.bundle_name()),
+    )
+    .map_err(|msg| ActionError::coded(error_code::POLICY_VIOLATION, msg))?;
+
+    for (ext_idx, ext) in app.extensions().iter().enumerate() {
+        let stamped_ext_plist = read_captured_plist_dict(
+            tools,
+            scratch,
+            &format!("stamped-ext{ext_idx}-Info.plist"),
+            "plutil convert stamped extension Info.plist",
+        )?;
+        plist_validation::validate_extension_ios_info_plist(
+            &stamped_ext_plist,
+            ext,
+            &marketing_version,
+            Some(build_number),
+        )
+        .map_err(|msg| ActionError::coded(error_code::POLICY_VIOLATION, msg))?;
+        plist_validation::verify_only_bundle_version_changed(
+            &ci_ext_plists[ext_idx],
+            &stamped_ext_plist,
+            &format!("{}/{INFO_PLIST_REL}", ext.bundle_rel_path),
+        )
+        .map_err(|msg| ActionError::coded(error_code::POLICY_VIOLATION, msg))?;
     }
 
     // 9. Assemble immutable v2 `evidence.json`, privately retain both, and persist ledger.
     let build_host = format!("ci-run-{ci_run_id}-attempt-{ci_run_attempt}");
     let evidence_bytes_vec = build_evidence_json(
+        app,
         &release_id,
         &source_commit,
         ci_run_id,
@@ -2115,6 +2383,7 @@ fn run_prepare(
     store.save_ledger(&ledger, error_code::PREPARE_FAILED)?;
 
     let receipt = PolarReceipt::Prepared {
+        app,
         release_id,
         source_commit,
         marketing_version,
@@ -2146,6 +2415,7 @@ fn run_deliver(
     tools: ToolContext<'_>,
     scratch: &SigningScratch,
     store: &PolarStore,
+    app: ApprovedPolarApp,
     release_id: String,
     source_commit: String,
     ci_run_id: u64,
@@ -2252,6 +2522,7 @@ fn run_deliver(
                 }
             };
             let receipt = PolarReceipt::Delivered {
+                app,
                 release_id,
                 source_commit,
                 marketing_version: marketing_version.clone(),
@@ -2286,7 +2557,7 @@ fn run_deliver(
             // Ambiguous prior delivery: inspect Polar read-only via `status`. Proceed to
             // `ios_release.py release` ONLY when Polar ALREADY reports this exact build installed
             // matching our artifact (guaranteed idempotent recovery with ZERO fresh signing).
-            let live = run_ios_release_status(tools, &ios_script)?;
+            let live = run_ios_release_status(tools, &ios_script, app)?;
             let polar_has_exact_build = live.installed_build == build_number
                 && live.installed_version == prep.marketing_version;
             let matches_retained_artifact = live.last_verified_install_unsigned_sha.as_deref()
@@ -2372,7 +2643,7 @@ fn run_deliver(
         "lock permissions on staged delivery inputs",
     )?;
 
-    // 5. Execute embedded `ios_release.py release` under `/usr/local/bin/python3 -I` as `primary_user`.
+    // 5. Execute embedded `ios_release.py release --app <slug>` under `/usr/local/bin/python3 -I` as `primary_user`.
     let script_str = path_str(&ios_script, error_code::DELIVER_FAILED)?;
     let release_budget = tools.remaining_budget()?;
     let out = tools.run_raw(
@@ -2381,6 +2652,8 @@ fn run_deliver(
             "-I",
             script_str,
             "release",
+            "--app",
+            app.slug(),
             "--artifact",
             user_zip_str,
             "--evidence",
@@ -2436,7 +2709,7 @@ fn run_deliver(
             "ios_release.py release did not confirm app_launched=false",
         ));
     }
-    if parsed.get("bundle_id").and_then(Value::as_str) != Some(POLAR_BUNDLE_ID)
+    if parsed.get("bundle_id").and_then(Value::as_str) != Some(app.bundle_id())
         || parsed.get("version").and_then(Value::as_str) != Some(prep.marketing_version.as_str())
         || parsed.get("build_number").and_then(Value::as_str) != Some(build_number_str.as_str())
         || parsed.get("release_id").and_then(Value::as_str) != Some(release_id.as_str())
@@ -2496,6 +2769,7 @@ fn run_deliver(
     store.save_ledger(&ledger, error_code::DELIVER_FAILED)?;
 
     let receipt = PolarReceipt::Delivered {
+        app,
         release_id,
         source_commit,
         marketing_version: prep.marketing_version,
@@ -2525,7 +2799,7 @@ mod tests {
     use std::io::Cursor;
 
     use orbit_proto::macos_signing::ObjectKey;
-    use orbit_proto::polar_release::release_id_for_commit;
+    use orbit_proto::polar_release::{POLAR_BUNDLE_ID, release_id_for_commit};
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
 
@@ -2591,8 +2865,174 @@ mod tests {
   <key>CFBundleDisplayName</key><string>Conn</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
   <key>CFBundleVersion</key><string>{build}</string>
+  <key>DTPlatformName</key><string>iphoneos</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 {commit_entry}</dict></plist>"#
         )
+    }
+
+    fn operator_outer_info_plist(version: &str, build: &str, commit: Option<&str>) -> String {
+        let commit_entry = commit
+            .map(|sha| format!("  <key>OperatorCommit</key><string>{sha}</string>\n"))
+            .unwrap_or_default();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.operator.ios</string>
+  <key>CFBundleExecutable</key><string>Operator</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleDisplayName</key><string>Operator</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{build}</string>
+  <key>DTPlatformName</key><string>iphoneos</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+{commit_entry}</dict></plist>"#
+        )
+    }
+
+    fn operator_ext_info_plist(
+        bundle_id: &str,
+        exec_name: &str,
+        ext_point: &str,
+        version: &str,
+        build: &str,
+    ) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>{bundle_id}</string>
+  <key>CFBundleExecutable</key><string>{exec_name}</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleDisplayName</key><string>Operator</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{build}</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>{ext_point}</string>
+  </dict>
+</dict></plist>"#
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_unsigned_operator_ios_zip(
+        version: &str,
+        build: &str,
+        commit: Option<&str>,
+        platform: u32,
+        include_recording: bool,
+        kb_ext_point: &str,
+        extra_files: &[(&str, &[u8], u32)],
+    ) -> Vec<u8> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = ZipWriter::new(&mut cursor);
+            let dir_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o755);
+            let file_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o644);
+            let exec_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o755);
+
+            writer.add_directory("Operator.app/", dir_opts).unwrap();
+            writer
+                .start_file("Operator.app/Info.plist", file_opts)
+                .unwrap();
+            writer
+                .write_all(operator_outer_info_plist(version, build, commit).as_bytes())
+                .unwrap();
+            writer
+                .start_file("Operator.app/Operator", exec_opts)
+                .unwrap();
+            writer.write_all(&build_arm64_ios_macho(platform)).unwrap();
+            writer
+                .add_directory("Operator.app/DesignKit_DesignKit.bundle/", dir_opts)
+                .unwrap();
+            writer
+                .start_file(
+                    "Operator.app/DesignKit_DesignKit.bundle/tokens.json",
+                    file_opts,
+                )
+                .unwrap();
+            writer.write_all(br#"{"theme":"dark"}"#).unwrap();
+
+            writer
+                .add_directory("Operator.app/PlugIns/", dir_opts)
+                .unwrap();
+            writer
+                .add_directory("Operator.app/PlugIns/OperatorKeyboard.appex/", dir_opts)
+                .unwrap();
+            writer
+                .start_file(
+                    "Operator.app/PlugIns/OperatorKeyboard.appex/Info.plist",
+                    file_opts,
+                )
+                .unwrap();
+            writer
+                .write_all(
+                    operator_ext_info_plist(
+                        "com.nckrtl.operator.ios.keyboard",
+                        "OperatorKeyboard",
+                        kb_ext_point,
+                        version,
+                        build,
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            writer
+                .start_file(
+                    "Operator.app/PlugIns/OperatorKeyboard.appex/OperatorKeyboard",
+                    exec_opts,
+                )
+                .unwrap();
+            writer.write_all(&build_arm64_ios_macho(platform)).unwrap();
+
+            if include_recording {
+                writer
+                    .add_directory("Operator.app/PlugIns/OperatorRecording.appex/", dir_opts)
+                    .unwrap();
+                writer
+                    .start_file(
+                        "Operator.app/PlugIns/OperatorRecording.appex/Info.plist",
+                        file_opts,
+                    )
+                    .unwrap();
+                writer
+                    .write_all(
+                        operator_ext_info_plist(
+                            "com.nckrtl.operator.ios.recording",
+                            "OperatorRecording",
+                            "com.apple.widgetkit-extension",
+                            version,
+                            build,
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                writer
+                    .start_file(
+                        "Operator.app/PlugIns/OperatorRecording.appex/OperatorRecording",
+                        exec_opts,
+                    )
+                    .unwrap();
+                writer.write_all(&build_arm64_ios_macho(platform)).unwrap();
+            }
+
+            for &(path, bytes, mode) in extra_files {
+                let opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .unix_permissions(mode);
+                writer.start_file(path, opts).unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
     }
 
     fn build_unsigned_ios_zip(
@@ -2684,7 +3124,8 @@ mod tests {
         }
     }
 
-    fn prepare_order_for(
+    fn prepare_order_for_app(
+        app: ApprovedPolarApp,
         commit: &str,
         ci_run_id: u64,
         ci_run_attempt: u32,
@@ -2693,7 +3134,8 @@ mod tests {
     ) -> PolarOrder {
         let sha = Sha256Hex::parse(&hex_digest(&Sha256::digest(zip_bytes))).unwrap();
         PolarOrder::Prepare {
-            release_id: release_id_for_commit(commit).unwrap(),
+            app,
+            release_id: app.release_id_for_commit(commit).unwrap(),
             source_commit: commit.into(),
             ci_run_id,
             ci_run_attempt,
@@ -2704,6 +3146,23 @@ mod tests {
                 bytes: zip_bytes.len() as u64,
             },
         }
+    }
+
+    fn prepare_order_for(
+        commit: &str,
+        ci_run_id: u64,
+        ci_run_attempt: u32,
+        object_key: &str,
+        zip_bytes: &[u8],
+    ) -> PolarOrder {
+        prepare_order_for_app(
+            ApprovedPolarApp::Commander,
+            commit,
+            ci_run_id,
+            ci_run_attempt,
+            object_key,
+            zip_bytes,
+        )
     }
 
     #[derive(Default)]
@@ -2933,11 +3392,21 @@ mod tests {
                             if let Some(ov) = &self.faults.status_override {
                                 return Ok(ov.clone());
                             }
+                            let app_slug = args
+                                .iter()
+                                .position(|a| a == "--app")
+                                .and_then(|i| args.get(i + 1))
+                                .map(String::as_str)
+                                .unwrap_or("commander");
+                            let (bundle_id, default_build) = match app_slug {
+                                "operator" => ("com.nckrtl.operator.ios", "45"),
+                                _ => (POLAR_BUNDLE_ID, "144"),
+                            };
                             let build = self
                                 .faults
                                 .polar_installed_build
                                 .as_deref()
-                                .unwrap_or("144");
+                                .unwrap_or(default_build);
                             let pending =
                                 self.faults
                                     .pending_install_unsigned_sha
@@ -2951,8 +3420,9 @@ mod tests {
                             ok(json!({
                                 "schema": RESULT_SCHEMA,
                                 "status": "ok",
+                                "app": app_slug,
                                 "host": POLAR_HOST,
-                                "bundle_id": POLAR_BUNDLE_ID,
+                                "bundle_id": bundle_id,
                                 "device_name": "Polar",
                                 "polar_installed_version": "0.1.0",
                                 "polar_installed_build": build,
@@ -2990,7 +3460,7 @@ mod tests {
                                 "skipped": false,
                                 "idempotent_replay": false,
                                 "app_launched": false,
-                                "bundle_id": POLAR_BUNDLE_ID,
+                                "bundle_id": ev["artifact"]["bundle_id"],
                                 "device_name": "Polar",
                                 "version": ev["artifact"]["marketing_version"],
                                 "build_number": ev["artifact"]["build_number"],
@@ -3103,6 +3573,7 @@ mod tests {
 
         // Deliver phase succeeds without needing an object channel.
         let deliver_order = PolarOrder::Deliver {
+            app: ApprovedPolarApp::Commander,
             release_id,
             source_commit: SAMPLE_COMMIT.into(),
             ci_run_id: 9001,
@@ -3350,7 +3821,7 @@ mod tests {
         )
         .unwrap();
 
-        let store = PolarStore::open(&state_dir).unwrap();
+        let store = PolarStore::open(&state_dir, ApprovedPolarApp::Commander).unwrap();
         let loaded = store.load_ledger(error_code::PREPARE_FAILED).unwrap();
         assert_eq!(loaded.high_water_build, 196);
         assert!(
@@ -3388,7 +3859,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().join("state");
         fs::create_dir_all(&state_dir).unwrap();
-        let store = PolarStore::open(&state_dir).unwrap();
+        let store = PolarStore::open(&state_dir, ApprovedPolarApp::Commander).unwrap();
 
         let guard1 = store
             .try_acquire_owner_lock()
@@ -3467,6 +3938,7 @@ mod tests {
 
         // 2. First deliver hits Polar equal-build Case C (`skipped_equal`, no signed_archive_sha256).
         let deliver_order = PolarOrder::Deliver {
+            app: ApprovedPolarApp::Commander,
             release_id: release_id.clone(),
             source_commit: SAMPLE_COMMIT.into(),
             ci_run_id: 801,
@@ -3529,7 +4001,7 @@ mod tests {
             }
         ));
 
-        let store = PolarStore::open(&state_dir).unwrap();
+        let store = PolarStore::open(&state_dir, ApprovedPolarApp::Commander).unwrap();
         let ledger_after_first = store.load_ledger(error_code::DELIVER_FAILED).unwrap();
         assert_eq!(ledger_after_first.high_water_build, 145);
 
@@ -3606,5 +4078,253 @@ mod tests {
         )
         .expect_err("unverifiable equal install under InProgress must fail closed");
         assert_eq!(err.code(), error_code::DELIVER_FAILED);
+    }
+
+    #[test]
+    fn operator_prepare_stamps_outer_and_appex_plists_isolates_ledger_and_delivers() {
+        let _serial = serial_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let host = nick_root_host(home_dir);
+        let ci_zip = build_unsigned_operator_ios_zip(
+            "0.1.0",
+            "45",
+            Some(SAMPLE_COMMIT),
+            2,
+            true,
+            "com.apple.keyboard-service",
+            &[],
+        );
+        let obj_key = "polar-in-operator-0123456789ab-test000001-a0";
+        let objects = FakeObjectChannel::with_object(obj_key, ci_zip.clone());
+        let prep_order = prepare_order_for_app(
+            ApprovedPolarApp::Operator,
+            SAMPLE_COMMIT,
+            4201,
+            1,
+            obj_key,
+            &ci_zip,
+        );
+        let tools = FakePolarTools::new(ToolFaults {
+            polar_installed_build: Some("45".into()),
+            ..ToolFaults::default()
+        });
+
+        let prep_val = run_with_controls(
+            &host,
+            &state_dir,
+            Some(&objects),
+            &tools,
+            &serde_json::to_value(&prep_order).unwrap(),
+            &RunControls::default(),
+        )
+        .expect("operator prepare must succeed");
+        let prep_receipt: PolarReceipt = serde_json::from_value(prep_val).unwrap();
+        prep_receipt
+            .validate_against(&prep_order)
+            .expect("operator prepared receipt valid");
+        let PolarReceipt::Prepared {
+            app,
+            release_id,
+            build_number,
+            unsigned_sha256,
+            evidence_sha256,
+            ..
+        } = prep_receipt
+        else {
+            panic!("expected Prepared receipt");
+        };
+        assert_eq!(app, ApprovedPolarApp::Operator);
+        assert_eq!(release_id, format!("polar-operator-{SAMPLE_COMMIT}"));
+        assert_eq!(
+            build_number, "46",
+            "first auto build above baseline 45 must be 46"
+        );
+
+        // Verify isolated per-app directory under `<state_dir>/polar-release/apps/operator/`
+        // and Commander legacy ledger untouched.
+        assert!(!state_dir.join("polar-release/ledger.json").exists());
+        let op_ev_path = state_dir
+            .join("polar-release/apps/operator/releases")
+            .join(&release_id)
+            .join("evidence.json");
+        let ev: Value = serde_json::from_slice(&fs::read(&op_ev_path).unwrap()).unwrap();
+        assert_eq!(ev["app"], "operator");
+        assert_eq!(ev["source"]["repository"], "hardimpactdev/operator");
+        assert_eq!(ev["artifact"]["bundle_name"], "Operator.app");
+        assert_eq!(ev["artifact"]["bundle_id"], "com.nckrtl.operator.ios");
+        assert_eq!(ev["artifact"]["build_number"], "46");
+        let ev_files: BTreeSet<&str> = ev["artifact"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["path"].as_str().unwrap())
+            .collect();
+        assert!(ev_files.contains("Operator.app/Info.plist"));
+        assert!(ev_files.contains("Operator.app/PlugIns/OperatorKeyboard.appex/Info.plist"));
+        assert!(ev_files.contains("Operator.app/PlugIns/OperatorRecording.appex/Info.plist"));
+        assert!(ev_files.contains("Operator.app/DesignKit_DesignKit.bundle/tokens.json"));
+
+        // Verify ALL 3 plists inside retained unsigned.zip carry CFBundleVersion == "46".
+        let retained_zip_path = state_dir
+            .join("polar-release/apps/operator/releases")
+            .join(&release_id)
+            .join("unsigned.zip");
+        let mut zf = ZipArchive::new(fs::File::open(&retained_zip_path).unwrap()).unwrap();
+        for plist_rel in [
+            "Operator.app/Info.plist",
+            "Operator.app/PlugIns/OperatorKeyboard.appex/Info.plist",
+            "Operator.app/PlugIns/OperatorRecording.appex/Info.plist",
+        ] {
+            let mut bytes = Vec::new();
+            zf.by_name(plist_rel)
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            let dict = plist_validation::parse_plist_dict(&bytes).unwrap();
+            assert_eq!(
+                dict.get("CFBundleVersion")
+                    .and_then(plist_validation::PlistValue::as_string),
+                Some("46"),
+                "{plist_rel} must be stamped with CFBundleVersion=46"
+            );
+        }
+
+        // Verify shared owner.lock blocks Operator when Commander holds it.
+        let cmd_store = PolarStore::open(&state_dir, ApprovedPolarApp::Commander).unwrap();
+        let op_store = PolarStore::open(&state_dir, ApprovedPolarApp::Operator).unwrap();
+        let cmd_guard = cmd_store.try_acquire_owner_lock().expect("commander lock");
+        let busy_err = op_store
+            .try_acquire_owner_lock()
+            .err()
+            .expect("shared polar owner lock must block operator while commander holds it");
+        assert_eq!(busy_err.code(), error_code::BUSY);
+        drop(cmd_guard);
+
+        // Deliver Operator cleanly with `--app operator`.
+        let deliver_order = PolarOrder::Deliver {
+            app: ApprovedPolarApp::Operator,
+            release_id,
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 4201,
+            ci_run_attempt: 1,
+            build_number: "46".into(),
+            unsigned_sha256,
+            evidence_sha256,
+        };
+        let deliv_val = run_with_controls(
+            &host,
+            &state_dir,
+            None,
+            &tools,
+            &serde_json::to_value(&deliver_order).unwrap(),
+            &RunControls::default(),
+        )
+        .expect("operator deliver must succeed");
+        let deliv_receipt: PolarReceipt = serde_json::from_value(deliv_val).unwrap();
+        deliv_receipt
+            .validate_against(&deliver_order)
+            .expect("operator delivered receipt valid");
+        assert_eq!(deliv_receipt.app(), ApprovedPolarApp::Operator);
+    }
+
+    #[test]
+    fn operator_prepare_rejects_undeclared_appex_missing_appex_bad_point_and_smuggled_macho() {
+        let _serial = serial_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let home_dir = tmp.path().join("home");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        let host = nick_root_host(home_dir);
+        let obj_key = "polar-in-operator-0123456789ab-neg00001-a0";
+
+        let macho = build_arm64_ios_macho(2);
+        let cases: [(&str, Vec<u8>); 4] = [
+            (
+                "missing OperatorRecording.appex",
+                build_unsigned_operator_ios_zip(
+                    "0.1.0",
+                    "45",
+                    Some(SAMPLE_COMMIT),
+                    2,
+                    false,
+                    "com.apple.keyboard-service",
+                    &[],
+                ),
+            ),
+            (
+                "wrong NSExtensionPointIdentifier",
+                build_unsigned_operator_ios_zip(
+                    "0.1.0",
+                    "45",
+                    Some(SAMPLE_COMMIT),
+                    2,
+                    true,
+                    "com.apple.share-services",
+                    &[],
+                ),
+            ),
+            (
+                "undeclared PlugIns/Evil.appex",
+                build_unsigned_operator_ios_zip(
+                    "0.1.0",
+                    "45",
+                    Some(SAMPLE_COMMIT),
+                    2,
+                    true,
+                    "com.apple.keyboard-service",
+                    &[("Operator.app/PlugIns/Evil.appex/Info.plist", b"x", 0o644)],
+                ),
+            ),
+            (
+                "Mach-O inside DesignKit_DesignKit.bundle",
+                build_unsigned_operator_ios_zip(
+                    "0.1.0",
+                    "45",
+                    Some(SAMPLE_COMMIT),
+                    2,
+                    true,
+                    "com.apple.keyboard-service",
+                    &[(
+                        "Operator.app/DesignKit_DesignKit.bundle/smuggled",
+                        &macho,
+                        0o644,
+                    )],
+                ),
+            ),
+        ];
+
+        for (label, bad_zip) in cases {
+            let order = prepare_order_for_app(
+                ApprovedPolarApp::Operator,
+                SAMPLE_COMMIT,
+                4202,
+                1,
+                obj_key,
+                &bad_zip,
+            );
+            let err = run_with_controls(
+                &host,
+                &state_dir,
+                Some(&FakeObjectChannel::with_object(obj_key, bad_zip)),
+                &FakePolarTools::new(ToolFaults {
+                    polar_installed_build: Some("45".into()),
+                    ..ToolFaults::default()
+                }),
+                &serde_json::to_value(&order).unwrap(),
+                &RunControls::default(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.code(),
+                error_code::POLICY_VIOLATION,
+                "{label} must fail with POLICY_VIOLATION, got {err:?}"
+            );
+        }
     }
 }

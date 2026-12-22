@@ -63,7 +63,7 @@ pub(crate) fn product_artifact(
             ArtifactKey::MacosOperator,
             "operator-macos-arm64.zip".to_owned(),
         )),
-        SigningProduct::CommanderIos => None,
+        SigningProduct::CommanderIos | SigningProduct::OperatorIos => None,
     }
 }
 
