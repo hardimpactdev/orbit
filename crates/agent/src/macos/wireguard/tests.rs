@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use boringtun::x25519::{PublicKey, StaticSecret};
+use libc::qos_class_t::{self, QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INTERACTIVE};
 use tokio::sync::mpsc;
 
 use super::config::tests::{KEY_A, KEY_B, KEY_C, safe};
@@ -65,6 +66,88 @@ fn network(address: &str) -> String {
         "[Interface]\nPrivateKey = {KEY_A}\nAddress = {address}/32\nDNS = 10.44.0.1, orbit\n\
          [Peer]\nPublicKey = {KEY_B}\nAllowedIPs = 10.44.0.0/16\nEndpoint = 203.0.113.7:51820\n"
     )
+}
+
+#[derive(Clone, Default)]
+pub(super) struct EngineHooks {
+    pub(super) set_qos: Option<fn(qos_class_t, i32) -> i32>,
+    pub(super) dispatch: Option<tracing::Dispatch>,
+    pub(super) report_qos: Option<std::sync::mpsc::Sender<qos_class_t>>,
+}
+
+pub(super) fn current_qos() -> qos_class_t {
+    let mut class = QOS_CLASS_UNSPECIFIED;
+    // SAFETY: The calling thread is live, class is writable and the priority output is optional.
+    let error = unsafe {
+        libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, std::ptr::null_mut())
+    };
+    assert_eq!(error, 0, "could not read the current thread's QoS");
+    class
+}
+
+#[test]
+fn engine_thread_qos_is_user_interactive() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut wg, _ends) = mock_manager(dir.path(), Arc::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    wg.engine_hooks.report_qos = Some(tx);
+    wg.import("home", None, &network("10.44.0.6")).unwrap();
+    wg.connect("home").unwrap();
+    let class = rx.recv_timeout(ENGINE_CMD_TIMEOUT).expect("engine QoS");
+    wg.disconnect().unwrap();
+    assert!(matches!(class, QOS_CLASS_USER_INTERACTIVE), "{class:?}");
+}
+
+#[test]
+fn engine_thread_qos_control_thread_is_not_user_interactive() {
+    let class = std::thread::Builder::new()
+        .name("orbit-wg-utun40".into())
+        .spawn(current_qos)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(!matches!(class, QOS_CLASS_USER_INTERACTIVE), "{class:?}");
+}
+
+#[tokio::test]
+async fn engine_thread_qos_refused_request_keeps_tunnel_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut wg, ends) = mock_manager(dir.path(), Arc::default());
+    let log = dir.path().join("engine.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(fs::File::create(&log).unwrap())
+        .finish();
+    wg.engine_hooks.dispatch = Some(tracing::Dispatch::new(subscriber));
+    wg.engine_hooks.set_qos = Some(|_, _| libc::EPERM);
+
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = udp.local_addr().unwrap();
+    let hub_cfg = format!(
+        "[Interface]\nPrivateKey = {KEY_B}\nAddress = 10.44.0.1/32\n\
+         [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.6/32\n",
+        public_of(KEY_A)
+    );
+    let mut hub = spawn_side(&hub_cfg, None, udp);
+    let cfg = format!(
+        "[Interface]\nPrivateKey = {KEY_A}\nAddress = 10.44.0.6/32\n\
+         [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.1/32\nEndpoint = {endpoint}\n",
+        public_of(KEY_B)
+    );
+    wg.import("home", None, &cfg).unwrap();
+    wg.connect("home").unwrap();
+    let (input, _output) = ends.lock().unwrap().pop().unwrap();
+    let packet = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 1], b"still running");
+    input.send(packet.clone()).await.unwrap();
+    assert_eq!(&next(&mut hub).await[4..], packet.as_slice());
+    wg.disconnect().unwrap();
+    hub.cancel.cancel();
+    hub.task.await.unwrap().unwrap();
+
+    let events = fs::read_to_string(log).unwrap();
+    assert_eq!(events.lines().count(), 1);
+    assert!(events.contains("WARN") && events.contains("QoS"));
 }
 
 #[test]
