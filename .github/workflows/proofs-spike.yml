@@ -61,7 +61,7 @@ jobs:
           sudo usermod -aG incus-admin "$USER"
           sudo systemctl enable --now incus
           sg incus-admin -c 'incus admin init --minimal'
-      - run: time sg incus-admin -c 'bun proofs/world.ts up'
+      - run: time sg incus-admin -c 'bun proofs/world.ts up --topology firewall'
         env:
           WORLD_RUNNER_FORWARDING: "1"
       - run: time sg incus-admin -c 'bun proofs/world.ts reset'
@@ -71,7 +71,7 @@ jobs:
         run: time sg incus-admin -c 'bun test proofs/firewall-rule/create.test.ts'
       - name: Compare receipt to chart
         if: always() && steps.proof.outcome != 'skipped'
-        run: time bun proofs/diff.ts
+        run: time sg incus-admin -c 'bun proofs/diff.ts'
       - name: Tear down world
         if: always()
         run: |
@@ -90,14 +90,13 @@ jobs:
           {
             echo "WORLD_STATE=/tmp/release-world.json"
             echo "WORLD_RECEIPT=/tmp/release-receipt.json"
-            echo "WORLD_RELEASE=1"
           } >> "$GITHUB_ENV"
       - name: Provision release world
         id: release_world
         timeout-minutes: 25
         env:
           WORLD_RUNNER_FORWARDING: "1"
-        run: time sg incus-admin -c 'bun proofs/world.ts up'
+        run: time sg incus-admin -c 'bun proofs/world.ts up --topology release'
       - run: time sg incus-admin -c 'bun proofs/world.ts attest'
       - name: Exercise Gateway deploy and recovery
         id: release
@@ -105,7 +104,7 @@ jobs:
         run: time sg incus-admin -c 'bun test ./proofs/gateway/release-deploy.test.ts --timeout 720000'
       - name: Compare release receipt to chart
         if: always() && steps.release.outcome != 'skipped'
-        run: time bun proofs/diff.ts
+        run: time sg incus-admin -c 'bun proofs/diff.ts'
       - name: Tear down release world including partial setup
         if: always()
         run: |
@@ -161,9 +160,8 @@ jobs:
         id: deploy_world
         timeout-minutes: 45
         env:
-          WORLD_DEPLOY: "1"
           WORLD_RUNNER_FORWARDING: "1"
-        run: time sg incus-admin -c 'bun proofs/world.ts up'
+        run: time sg incus-admin -c 'bun proofs/world.ts up --topology deploy'
       - &attest
         name: Attest running Gateway and Agents and measure guest memory
         timeout-minutes: 3
@@ -175,8 +173,6 @@ jobs:
       - name: Verify deploy receipt against the chart and running world
         if: always() && steps.deploy.outcome != 'skipped'
         timeout-minutes: 3
-        env:
-          WORLD_DEPLOY: "1"
         run: time sg incus-admin -c 'bun proofs/diff.ts'
       - name: Tear down deploy world including partial setup and loop pool
         if: always()
@@ -220,9 +216,8 @@ jobs:
         id: transfer_world
         timeout-minutes: 48
         env:
-          WORLD_TRANSFER: "1"
           WORLD_RUNNER_FORWARDING: "1"
-        run: time sg incus-admin -c 'bun proofs/world.ts up'
+        run: time sg incus-admin -c 'bun proofs/world.ts up --topology transfer'
       - *attest
       - name: Exercise development, production abort and clean retry
         id: transfer
@@ -231,8 +226,6 @@ jobs:
       - name: Verify the transfer chart, peer traces and surviving guests
         if: always() && steps.transfer.outcome != 'skipped'
         timeout-minutes: 5
-        env:
-          WORLD_TRANSFER: "1"
         run: time sg incus-admin -c 'bun proofs/diff.ts'
       - name: Tear down partial or complete transfer world
         if: always()

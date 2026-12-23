@@ -205,7 +205,9 @@ fn empty_summary() -> Value {
     json!({
         "tasks": 0, "completed": 0, "merged": 0, "tokens": null, "tokens_per_merged_pr": null,
         "lead_time_ms": null, "delivery_time_ms": null, "deploy_wait_ms": null, "pr_merge_wait_ms": null,
-        "pr_first_pass": null, "wasted_share": null, "review_rounds": null, "touchless_share": null
+        "pr_first_pass": null, "wasted_share": null, "review_rounds": null, "touchless_share": null,
+        "failed_deploys": 0, "settled_deploys": 0, "failed_deploy_share": null,
+        "maintenance_tasks": 0, "maintenance_share": null
     })
 }
 
@@ -536,7 +538,9 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
             "pr_first_pass": 0.5,
             "wasted_share": 1000.0 / 4500.0,
             "review_rounds": 4.0 / 3.0,
-            "touchless_share": 0.5
+            "touchless_share": 0.5,
+            "failed_deploys": 0, "settled_deploys": 0, "failed_deploy_share": null,
+            "maintenance_tasks": 0, "maintenance_share": 0.0
         })
     );
     assert_eq!(
@@ -545,7 +549,9 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
             "tasks": 1, "completed": 1, "merged": 1, "tokens": 800, "tokens_per_merged_pr": 800,
             "lead_time_ms": 200_000, "delivery_time_ms": null, "deploy_wait_ms": null,
             "pr_merge_wait_ms": null, "pr_first_pass": 1.0, "wasted_share": 0.0, "review_rounds": null,
-            "touchless_share": 1.0
+            "touchless_share": 1.0,
+            "failed_deploys": 0, "settled_deploys": 0, "failed_deploy_share": null,
+            "maintenance_tasks": 0, "maintenance_share": 0.0
         })
     );
     assert_eq!(
@@ -658,6 +664,7 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
     let beta_only = report(&s, &format!("period=24h&project_id={beta}")).await;
     let mut cancelled = empty_summary();
     cancelled["tasks"] = json!(1);
+    cancelled["maintenance_share"] = json!(0.0);
     assert_eq!(beta_only["current"], cancelled);
     assert_eq!(beta_only["previous"], empty_summary());
     assert_eq!(beta_only["breakdowns"]["model"][0]["label"], "Unknown");
@@ -708,6 +715,108 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
         assert_eq!(code(&body), "validation_failed");
     }
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn factory_insights_count_deploys_and_distinct_project_maintenance(app: Application) {
+    let s = state(&app).await;
+    enable_factory(&s).await;
+    let alpha = project(&s, "alpha").await;
+    let beta = project(&s, "beta").await;
+    let query = format!("period=24h&project_id={alpha}");
+    let from = report(&s, &query).await["from"]
+        .as_str()
+        .unwrap()
+        .parse::<DateTime<Utc>>()
+        .unwrap();
+    let before = from - TimeDelta::milliseconds(1);
+    // All tasks end in the current window. The previous merge deployed after the boundary.
+    let ended = from + TimeDelta::minutes(10);
+    let insert = async |merged, outcome: &str| {
+        let id = task(alpha, None, "completed", None, Some(ended), merged, None).await;
+        db::sql("UPDATE tasks SET deploy_outcome = ?2, deployed_at = CASE WHEN ?2 = 'verified' THEN ?3 END WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .bind(outcome.to_owned())
+            .bind(db::ts(ended))
+            .statement()
+            .await
+            .unwrap();
+        id
+    };
+    insert(Some(before), "verified").await;
+    let dependency = insert(Some(from), "failed").await;
+    let both = insert(Some(from), "rolled_back").await;
+    let ordinary = insert(Some(from), "verified").await;
+    let repair = insert(None, "failed").await;
+    let child = task(
+        alpha,
+        Some(dependency),
+        "completed",
+        None,
+        Some(ended),
+        None,
+        None,
+    )
+    .await;
+    let other = task(beta, None, "completed", None, Some(ended), None, None).await;
+
+    // Only integer IDs in the task's own Project count, even in a finished round.
+    db::sql(
+        "INSERT INTO factory_maintenance_rounds (project_id, week, task_ids, finished_at)
+         VALUES (?1, '2026-W01', ?2, ?3), (?4, '2026-W02', ?5, NULL)",
+    )
+    .unwrap()
+    .bind(alpha)
+    .bind(json!([dependency, dependency, both, child, ordinary.to_string()]).to_string())
+    .bind(db::ts(ended))
+    .bind(beta)
+    .bind(json!([ordinary, other]).to_string())
+    .statement()
+    .await
+    .unwrap();
+    db::sql(
+        "INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
+         VALUES (?1, 'main', 'base', 'build', ?2, ?3), (?1, 'main', 'base', 'test', ?4, ?3),
+                (?5, 'main', 'base', 'build', ?6, ?3)",
+    )
+    .unwrap()
+    .bind(alpha)
+    .bind(both)
+    .bind(db::ts(ended))
+    .bind(repair)
+    .bind(beta)
+    .bind(ordinary)
+    .statement()
+    .await
+    .unwrap();
+
+    let data = report(&s, &query).await;
+    let previous = &data["previous"];
+    assert_eq!(previous["tasks"], 1);
+    assert_eq!(previous["settled_deploys"], 1);
+    assert_eq!(previous["failed_deploys"], 0);
+    assert_eq!(previous["failed_deploy_share"], 0.0);
+    assert_eq!(previous["maintenance_share"], 0.0);
+    for numbers in [&data["current"], &data["hourly"][0]] {
+        assert_eq!(numbers["tasks"], 4);
+        assert_eq!(numbers["merged"], 3);
+        assert_eq!(numbers["failed_deploys"], 2);
+        assert_eq!(numbers["settled_deploys"], 3);
+        assert_eq!(numbers["failed_deploy_share"], 2.0 / 3.0);
+        assert_eq!(numbers["maintenance_tasks"], 3);
+        assert_eq!(numbers["maintenance_share"], 0.75);
+    }
+    let all = report(&s, "period=24h").await;
+    assert_eq!(all["current"]["tasks"], 5);
+    assert_eq!(all["current"]["maintenance_tasks"], 4);
+    assert_eq!(all["current"]["maintenance_share"], 0.8);
+    let week = report(&s, &format!("period=7d&project_id={alpha}")).await;
+    let (daily, _) = bucket(&week["daily"], "date", &day(from));
+    assert_eq!(daily["failed_deploys"], 2);
+    assert_eq!(daily["maintenance_tasks"], 3);
+    assert_eq!(week["current"]["failed_deploy_share"], 0.5);
+    assert_eq!(week["current"]["maintenance_share"], 0.6);
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]

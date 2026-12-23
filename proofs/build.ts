@@ -9,6 +9,7 @@ import {
   target,
   testStamp,
 } from "./lib/candidates";
+import { scrub } from "./lib/diagnostics";
 import { command } from "./lib/incus";
 
 const RELEASE_PACKAGES = {
@@ -40,9 +41,10 @@ function build(commit: string, binaries: Binary[]) {
       env: { ...process.env, CARGO_INCREMENTAL: "0", ORBIT_GATEWAY_BUILD_COMMIT: commit },
       stdout: "pipe",
       maxBuffer: 32 * 1024 * 1024,
-      stderr: "inherit",
+      stderr: "pipe",
     },
   );
+  process.stderr.write(scrub(result.stderr.toString()));
   if (!result.success) throw Error("locked candidate build failed");
   return result.stdout.toString();
 }

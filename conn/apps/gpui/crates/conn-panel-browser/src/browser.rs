@@ -47,11 +47,10 @@ use super::browser_inline_logins::{
     self as inline, InlineEvent, InlineLogins, KeyOutcome, PickerActions, RowAction,
 };
 use super::browser_passkeys::{self as passkeys, PasskeyGate, PasskeyMessage, PasskeyOp};
+use super::declarative_browser::icon_asset;
 use crate::preview_host::{BrowserHandle, PageFacts};
-use conn_annotations::{
-    AnnotationAction, AnnotationSubject, AnnotationUiState, MoveTargets, QueuePopoverAnchor,
-    QueuePopoverCallbacks, render_queue_popover,
-};
+use conn_annotations::{AnnotationAction, AnnotationSubject, AnnotationUiState, MoveTargets};
+use conn_panel_proto::{ColorScheme, IconName, opens_in_system_browser};
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar::{WebToolbar, host_script};
 use conn_ui::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
@@ -215,14 +214,13 @@ enum RuntimePhase {
 
 static NEXT_ANNOTATOR_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Lightweight fingerprint of toolbar-owned host chrome state (`Annotations` + `Vault`)
+/// Lightweight fingerprint of the Vault controls
 /// so [`super::declarative_browser::DeclarativeBrowserPanel`] only repaints its toolbar
 /// when toolbar-visible state changes, never on 60fps CEF page frames.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BrowserChromeSnapshot {
-    pub queue_open: bool,
-    pub project_ready: bool,
-    pub confirming_remove: bool,
+    /// Lets visibility tests count annotation syncs without repainting production toolbars.
+    #[cfg(any(test, feature = "test-support"))]
     pub annotations_revision: u64,
     pub vault_open: bool,
     pub passkey_active: bool,
@@ -239,7 +237,7 @@ pub struct BrowserPanel {
     hide_toolbar: bool,
     /// Persisted color-scheme emulation applied via CDP `Emulation.setEmulatedMedia`.
     color_scheme: conn_panel_proto::ColorScheme,
-    /// Incremented whenever `sync_annotations` updates the project annotation queue.
+    #[cfg(any(test, feature = "test-support"))]
     annotations_revision: u64,
     url_input: Entity<InputState>,
     url: String,
@@ -302,8 +300,6 @@ pub struct BrowserPanel {
     /// The Laravel debug bar under the page (`x-toolbar` headers and `__LARAVEL_TOOLBAR_DATA__`).
     #[cfg(feature = "panel-web-toolbar")]
     laravel_toolbar: Entity<WebToolbar>,
-    /// The toolbar's overflow menu (`PreviewMoreMenu`) is open.
-    more_menu_open: bool,
     /// A task follows the runtime warm-up and updates `phase`.
     polling_runtime: bool,
     /// The page's right-click menu while it is open. Dropping it cancels it.
@@ -455,6 +451,7 @@ impl BrowserPanel {
             project_id: None,
             hide_toolbar: false,
             color_scheme: conn_panel_proto::ColorScheme::System,
+            #[cfg(any(test, feature = "test-support"))]
             annotations_revision: 0,
             url_input,
             shown_url: initial_url.clone(),
@@ -496,7 +493,6 @@ impl BrowserPanel {
             passkey_replies: RefCell::new(Vec::new()),
             #[cfg(feature = "panel-web-toolbar")]
             laravel_toolbar,
-            more_menu_open: false,
             polling_runtime: false,
             context_menu: None,
             user_load: false,
@@ -836,30 +832,11 @@ impl BrowserPanel {
         cx.notify();
     }
 
-    /// Dismisses host-rendered toolbar popovers (annotations queue and Vault logins).
-    pub fn dismiss_chrome_popovers(&mut self, cx: &mut Context<'_, Self>) {
-        let mut changed = false;
-        if self.annotations.queue_open || self.annotations.confirming_remove {
-            self.annotations.queue_open = false;
-            self.annotations.confirming_remove = false;
-            changed = true;
-        }
-        if self.vault_logins.open {
-            self.vault_logins.open = false;
-            changed = true;
-        }
-        if changed {
-            cx.notify();
-        }
-    }
-
     /// Snapshot of toolbar-visible host chrome state for declarative host change detection.
     #[must_use]
     pub fn chrome_snapshot(&self) -> BrowserChromeSnapshot {
         BrowserChromeSnapshot {
-            queue_open: self.annotations.queue_open,
-            project_ready: self.annotations.project_ready,
-            confirming_remove: self.annotations.confirming_remove,
+            #[cfg(any(test, feature = "test-support"))]
             annotations_revision: self.annotations_revision,
             vault_open: self.vault_logins.open,
             passkey_active: self.passkeys.is_active(),
@@ -963,7 +940,10 @@ impl BrowserPanel {
         }
         self.annotations
             .sync(annotations, claimers, project_ready, moves);
-        self.annotations_revision = self.annotations_revision.wrapping_add(1);
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.annotations_revision = self.annotations_revision.wrapping_add(1);
+        }
         cx.notify();
     }
 
@@ -1375,7 +1355,6 @@ impl BrowserPanel {
         self.vault_logins.loading = true;
         self.vault_logins.error = None;
         self.vault_logins.feedback = None;
-        self.annotations.queue_open = false;
         // One Vault card at a time: the picker under a field gives way to the toolbar's.
         self.inline_logins.close();
         cx.notify();
@@ -2783,11 +2762,6 @@ impl crate::web_pointer::WebPointer for BrowserPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.annotations.queue_open {
-            self.annotations.queue_open = false;
-            self.annotations.confirming_remove = false;
-            cx.notify();
-        }
         window.focus(&self.focus_handle, cx);
         self.user_load = true;
         let Some((x, y)) = self.local_coords(event.position) else {
@@ -3305,104 +3279,6 @@ impl BrowserPanel {
         )
     }
 
-    /// The overflow menu (`PreviewMoreMenu`), below the right edge of the toolbar. It lists only
-    /// what the embedded browser can do today; see the report for the items still missing.
-    fn render_more_menu(&self, cx: &mut Context<'_, Self>) -> gpui_kit::AnyElement {
-        let tokens = &self.tokens;
-        let hover = to_hsla(tokens.shell_highlight);
-        let text_color = to_hsla(tokens.popover_foreground);
-        let muted = to_hsla(tokens.muted_foreground);
-        let page = self.shown_url.clone();
-        let can_open_external = page.starts_with("http://") || page.starts_with("https://");
-
-        // Web's `PreviewMoreMenu` has one DevTools item, "Open DevTools": it opens Chrome's
-        // DevTools in a separate window, or focuses it when it is already open.
-        let has_view = self.view.borrow().is_some();
-        let dev_tools = div()
-            .id("browser-more-devtools")
-            .a11y_button("browser.more.devtools", "Open DevTools")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .min_h(px(28.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(8.0))
-            .text_size(px(UI_TEXT_PX))
-            .line_height(px(UI_LINE_HEIGHT_PX))
-            .text_color(text_color)
-            .when(has_view, |el| {
-                el.cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(view) = this.view.borrow().as_ref() {
-                            view.show_dev_tools(None);
-                        }
-                        this.more_menu_open = false;
-                        cx.notify();
-                    }))
-            })
-            .when(!has_view, |el| el.opacity(0.5))
-            .child(superhero_icon("superhero/code.svg", 14.0, muted))
-            .child("Open DevTools");
-
-        let open_external = div()
-            .id("browser-more-open-external")
-            .a11y_button("browser.more.open-external", "Open in system browser")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .min_h(px(28.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(8.0))
-            .text_size(px(UI_TEXT_PX))
-            .line_height(px(UI_LINE_HEIGHT_PX))
-            .text_color(text_color)
-            .when(can_open_external, |el| {
-                el.cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.open_url(&page);
-                        this.more_menu_open = false;
-                        cx.notify();
-                    }))
-            })
-            .when(!can_open_external, |el| el.opacity(0.5))
-            .child(superhero_icon("superhero/external-link.svg", 14.0, muted))
-            .child("Open in system browser");
-
-        let menu = v_flex()
-            .id("browser-more-menu-popup")
-            .a11y(gpui_kit::Role::Menu, "browser.more.menu", "Browser menu")
-            .min_w(px(200.0))
-            .p(px(4.0))
-            .rounded(px(12.0))
-            .bg(to_hsla(tokens.popover))
-            .border_1()
-            .border_color(to_hsla(tokens.foreground.with_alpha(0.08)))
-            .shadow(vec![conn_ui::chrome::dropdown_glass_shadow(tokens)])
-            .floating_surface()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.more_menu_open = false;
-                cx.notify();
-            }))
-            .child(dev_tools)
-            .child(open_external);
-
-        conn_ui::overlay::deferred(
-            div()
-                .absolute()
-                .top(px(TOOLBAR_HEIGHT_PX + 6.0))
-                .right(px(0.0))
-                .child(menu),
-        )
-        .with_priority(3)
-        .into_any_element()
-    }
-
     /// Renders the address-bar trailing Vault controls (passkey waiting status + HTTPS Vault button).
     pub fn render_vault_slot(&self, cx: &mut Context<'_, Self>) -> Option<gpui_kit::AnyElement> {
         let passkey_active = self.passkeys.is_active();
@@ -3455,196 +3331,84 @@ impl BrowserPanel {
         )
     }
 
-    /// Renders the toolbar Annotations button (comment icon and waiting badge).
-    pub fn render_annotations_button(&self, cx: &mut Context<'_, Self>) -> gpui_kit::AnyElement {
-        let fg = to_hsla(self.tokens.foreground);
-        let hover_bg = to_hsla(self.tokens.shell_highlight);
-        let primary = to_hsla(self.tokens.primary);
-        let primary_fg = to_hsla(self.tokens.primary_foreground);
-
-        let counts = self.annotations.counts();
-        let annotations_open = self.annotations.queue_open;
-        let annotations_label = if counts.waiting > 0 {
-            format!("Annotations ({} waiting)", counts.waiting)
-        } else {
-            "Annotations".to_owned()
-        };
-
-        div()
-            .id("browser-annotations-queue")
-            .test_support()
-            .a11y_button("browser.annotations.queue", annotations_label.clone())
-            .h(px(TOOLBAR_BUTTON_SIZE_PX))
-            .min_w(px(TOOLBAR_BUTTON_SIZE_PX))
-            .when(counts.waiting > 0, |el| el.px(px(6.0)))
-            .rounded(px(9999.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(4.0))
-            .cursor_pointer()
-            .when(annotations_open, |el| el.bg(hover_bg))
-            .hover(move |s| s.bg(hover_bg))
-            .conn_tooltip(annotations_label, &self.tokens)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.annotations.toggle_queue();
-                cx.notify();
-            }))
-            .child(superhero_icon(
-                "superhero/comment-text.svg",
-                NAV_ICON_SIZE_PX,
-                fg,
-            ))
-            .when(counts.waiting > 0, |el| {
-                el.child(
-                    div()
-                        .min_w(px(16.0))
-                        .h(px(16.0))
-                        .px(px(4.0))
-                        .rounded(px(9999.0))
-                        .bg(primary)
-                        .text_color(primary_fg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(counts.waiting.to_string()),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// Renders the floating Annotation Queue popover when open, anchored below-right of the right pill.
-    pub fn render_annotations_popover(
-        &self,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<gpui_kit::AnyElement> {
-        if !self.annotations.queue_open {
-            return None;
-        }
-        let entity = cx.entity();
-        let callbacks = QueuePopoverCallbacks {
-            on_toggle_annotating: None,
-            on_remove_ids: {
-                let entity = entity.clone();
-                Rc::new(move |ids, _, cx| {
-                    entity.update(cx, |this, cx| {
-                        this.annotations.confirming_remove = false;
-                        cx.emit(AnnotationAction::Remove { ids });
-                        cx.notify();
-                    });
-                })
-            },
-            on_change_claim: {
-                let entity = entity.clone();
-                Rc::new(move |id, change, _, cx| {
-                    entity.update(cx, |_this, cx| {
-                        cx.emit(AnnotationAction::ChangeClaim { id, change });
-                        cx.notify();
-                    });
-                })
-            },
-            on_toggle_move: {
-                let entity = entity.clone();
-                Rc::new(move |moving, _, cx| {
-                    entity.update(cx, |this, cx| {
-                        this.annotations.moving = moving;
-                        cx.notify();
-                    });
-                })
-            },
-            on_reassign: {
-                let entity = entity.clone();
-                Rc::new(move |action, _, cx| {
-                    entity.update(cx, |this, cx| {
-                        this.annotations.moving = None;
-                        cx.emit(action);
-                        cx.notify();
-                    });
-                })
-            },
-            on_set_confirming_remove: {
-                let entity = entity.clone();
-                Rc::new(move |confirming, _, cx| {
-                    entity.update(cx, |this, cx| {
-                        this.annotations.confirming_remove = confirming;
-                        cx.notify();
-                    });
-                })
-            },
-            on_close: Rc::new(move |_, cx| {
-                entity.update(cx, |this, cx| {
-                    this.annotations.queue_open = false;
-                    this.annotations.confirming_remove = false;
-                    cx.notify();
-                });
-            }),
-        };
-        Some(render_queue_popover(
-            &self.annotations,
-            &self.tokens,
-            QueuePopoverAnchor::BelowRight,
-            callbacks,
-        ))
-    }
-
-    fn render_annotations_toolbar_group(&self, cx: &mut Context<'_, Self>) -> gpui_kit::Div {
-        let fg = to_hsla(self.tokens.foreground);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let hover_bg = to_hsla(self.tokens.shell_highlight);
-        let control_bg = to_hsla(self.tokens.shell_control);
-        let border = to_hsla(self.tokens.shell_divider_header);
-
-        let annotations_btn = self.render_annotations_button(cx);
-
-        let more_open = self.more_menu_open;
-        let more_btn = div()
-            .id("browser-more-menu")
-            .a11y_button("browser.more", "Browser menu")
-            .size(px(TOOLBAR_BUTTON_SIZE_PX))
-            .rounded(px(9999.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .when(more_open, |el| el.bg(hover_bg))
-            .hover(move |s| s.bg(hover_bg))
-            .conn_tooltip("More", &self.tokens)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.more_menu_open = !this.more_menu_open;
-                cx.notify();
-            }))
-            .child(superhero_icon(
-                "superhero/more-vertical.svg",
-                NAV_ICON_SIZE_PX,
-                if more_open { fg } else { muted },
-            ));
-
-        let mut anchor = div().relative().flex_shrink_0().child(
-            h_flex()
-                .h(px(TOOLBAR_HEIGHT_PX))
-                .px(px(TOOLBAR_INNER_PADDING_PX))
-                .gap(px(2.0))
-                .items_center()
+    fn action_buttons(&self, cx: &mut Context<'_, Self>) -> [impl gpui_kit::Element; 3] {
+        let hover = to_hsla(self.tokens.shell_highlight);
+        let button = |id: &'static str, icon, tooltip: &'static str, enabled: bool| {
+            let color = if enabled {
+                self.tokens.foreground
+            } else {
+                self.tokens.muted_foreground
+            };
+            div()
+                .id(id)
+                .test_support()
+                .a11y_button(id, tooltip)
+                .size(px(TOOLBAR_BUTTON_SIZE_PX))
                 .rounded(px(9999.0))
-                .bg(control_bg)
-                .border_1()
-                .border_color(border)
-                .child(annotations_btn)
-                .child(more_btn),
-        );
+                .flex()
+                .items_center()
+                .justify_center()
+                .conn_tooltip(tooltip, &self.tokens)
+                .when(enabled, |el| {
+                    el.cursor_pointer().hover(move |s| s.bg(hover))
+                })
+                .when(!enabled, |el| {
+                    el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                })
+                .child(superhero_icon(
+                    icon_asset(icon),
+                    NAV_ICON_SIZE_PX,
+                    to_hsla(color),
+                ))
+        };
+        let (icon, tooltip) = self.color_scheme.toggle_presentation();
+        let appearance = button("browser.appearance.toggle", icon, tooltip, true)
+            .when(self.color_scheme != ColorScheme::System, |el| {
+                el.bg(conn_ui::chrome::alpha(self.tokens.primary, 0.16))
+            })
+            .on_click(
+                cx.listener(|this, _, _, cx| this.set_color_scheme(this.color_scheme.next(), cx)),
+            );
+        let has_view = self.view.borrow().is_some();
+        let devtools = button(
+            "browser.nav.devtools",
+            IconName::Code,
+            "Open DevTools",
+            has_view,
+        )
+        .when(has_view, |el| {
+            el.on_click(cx.listener(|this, _, _, _| this.open_dev_tools()))
+        });
+        let can_open = opens_in_system_browser(&self.shown_url);
+        let external = button(
+            "browser.nav.external",
+            IconName::ExternalLink,
+            "Open in system browser",
+            can_open,
+        )
+        .when(can_open, |el| {
+            el.on_click(cx.listener(|this, _, _, cx| {
+                let url = this.current_url();
+                if opens_in_system_browser(&url) {
+                    cx.open_url(&url);
+                }
+            }))
+        });
+        [appearance, devtools, external]
+    }
 
-        if more_open {
-            anchor = anchor.child(self.render_more_menu(cx));
-        }
-
-        if let Some(popover) = self.render_annotations_popover(cx) {
-            anchor = anchor.child(popover);
-        }
-
-        anchor
+    fn render_actions_toolbar_group(&self, cx: &mut Context<'_, Self>) -> gpui_kit::Div {
+        h_flex()
+            .flex_shrink_0()
+            .h(px(TOOLBAR_HEIGHT_PX))
+            .px(px(TOOLBAR_INNER_PADDING_PX))
+            .gap(px(2.0))
+            .items_center()
+            .rounded(px(9999.0))
+            .bg(to_hsla(self.tokens.shell_control))
+            .border_1()
+            .border_color(to_hsla(self.tokens.shell_divider_header))
+            .children(self.action_buttons(cx))
     }
 }
 
@@ -3981,7 +3745,7 @@ impl Render for BrowserPanel {
                             )
                             .children(vault_slot),
                     )
-                    .child(self.render_annotations_toolbar_group(cx)),
+                    .child(self.render_actions_toolbar_group(cx)),
             )
             .child(div().w_full().h(px(1.0)).bg(divider))
             .child(body)
@@ -4293,6 +4057,76 @@ mod surface_tests {
     use super::*;
     use gpui_kit::{Modifiers as GpuiModifiers, point};
     use std::time::Instant;
+
+    #[gpui_kit::test]
+    fn legacy_toolbar_exposes_only_inline_actions_and_gates_clicks(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{Element as _, accesskit};
+
+        let (window, panel) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let tokens = crate::shots::tokens_for("dark-ocean");
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                cx.new(|cx| BrowserPanel::new(tokens, Default::default(), window, cx))
+            })
+            .expect("legacy Browser window")
+        });
+        for (url, can_open) in [
+            ("about:blank", false),
+            ("file:///tmp/report.html", false),
+            ("https://example.com/", true),
+        ] {
+            cx.update_window(window, |_, window, cx| {
+                panel.update(cx, |page, cx| {
+                    page.commit_url_for_test(url, cx);
+                    cx.notify();
+                });
+                window.render_frame(cx);
+                let actions = panel.update(cx, |page, cx| {
+                    page.action_buttons(cx).map(|button| {
+                        let mut node =
+                            accesskit::Node::new(button.a11y_role().expect("button role"));
+                        button.write_a11y_info(&mut node);
+                        (
+                            node.author_id().expect("action id").to_owned(),
+                            node.supports_action(accesskit::Action::Click),
+                        )
+                    })
+                });
+                assert_eq!(
+                    actions,
+                    [
+                        ("browser.appearance.toggle".into(), true),
+                        ("browser.nav.devtools".into(), false),
+                        ("browser.nav.external".into(), can_open),
+                    ],
+                    "only these three controls belong in the actions pill at {url}"
+                );
+                assert_eq!(
+                    window.find("browser.nav.devtools").label(),
+                    Some("Open DevTools")
+                );
+                assert_eq!(
+                    window.find("browser.nav.external").label(),
+                    Some("Open in system browser")
+                );
+                assert!(window.try_find("browser-more-menu").is_none());
+                assert!(window.try_find("browser-annotations-queue").is_none());
+                window.click("browser.nav.external", cx);
+            })
+            .expect("render and click legacy toolbar");
+            assert_eq!(cx.opened_url().as_deref(), can_open.then_some(url));
+        }
+        cx.update_window(window, |_, w, cx| w.click("browser.appearance.toggle", cx))
+            .expect("click appearance");
+        assert_eq!(
+            cx.read(|cx| panel.read(cx).color_scheme()),
+            ColorScheme::Dark
+        );
+    }
 
     fn pixels(dy: f32, phase: TouchPhase) -> ScrollEvent {
         ScrollEvent {

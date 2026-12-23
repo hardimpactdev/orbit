@@ -1291,6 +1291,35 @@ def _contains_bare_wildcard(value: Any) -> bool:
     return False
 
 
+def _profile_app_id_covers(
+    profile_app_id: str,
+    expected_app_id: str,
+    team_id: str,
+    allow_scoped_prefix_wildcard: bool,
+) -> bool:
+    """Return True if a provisioning profile's application-identifier covers expected_app_id.
+
+    Exact match always succeeds. When allow_scoped_prefix_wildcard is True (only for
+    entitlement-free targets without app groups or AutoFill), also accept a team-scoped
+    reverse-DNS prefix wildcard such as `<TEAM>.<prefix>.*` while rejecting bare `*`,
+    team-wide `<TEAM>.*`, foreign-team wildcards, and empty/wildcarded middle labels.
+    """
+    if profile_app_id == expected_app_id:
+        return True
+    if not allow_scoped_prefix_wildcard:
+        return False
+    team_prefix = f"{team_id}."
+    if not profile_app_id.startswith(team_prefix) or not profile_app_id.endswith(".*"):
+        return False
+    mid = profile_app_id[len(team_prefix) : -2]
+    if not mid or "*" in mid:
+        return False
+    if not all(label for label in mid.split(".")):
+        return False
+    prefix_with_dot = profile_app_id[:-1]
+    return expected_app_id.startswith(prefix_with_dot) and len(expected_app_id) > len(prefix_with_dot)
+
+
 def _normalize_kag_entry(entry: str, team_id: str) -> str:
     if entry.startswith("$(AppIdentifierPrefix)"):
         return f"{team_id}.{entry[len('$(AppIdentifierPrefix)'):]}"
@@ -1553,7 +1582,16 @@ def decode_and_validate_profile(
                 f"provisioning profile entitlement {key} contains forbidden bare wildcard '*'",
             )
 
-    if p_ent.get(APP_ID_ENTITLEMENT_KEY) != app_identifier:
+    allow_scoped_prefix_wildcard = (
+        not required_app_groups and not requires_autofill_credential_provider
+    )
+    p_app_id = p_ent.get(APP_ID_ENTITLEMENT_KEY)
+    if not isinstance(p_app_id, str) or not _profile_app_id_covers(
+        p_app_id,
+        app_identifier,
+        team_id,
+        allow_scoped_prefix_wildcard,
+    ):
         raise ReleaseError("profile_entitlements_refused", "provisioning profile application-identifier mismatch")
     if p_ent.get(TEAM_ID_ENTITLEMENT_KEY) != team_id:
         raise ReleaseError("profile_entitlements_refused", "provisioning profile team-identifier mismatch")

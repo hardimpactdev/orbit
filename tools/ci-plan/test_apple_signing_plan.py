@@ -922,6 +922,14 @@ class SelectionTests(unittest.TestCase):
                 selected, uncertainties = asp.select_targets(ROOT, [conn_script], base="HEAD")
                 self.assertEqual(uncertainties, [])
                 self.assertEqual(selected, asp.empty_outputs())
+                orbit, sel = plan.plan_paths(ROOT, {conn_script}, base="HEAD")
+                self.assertEqual(sel.unknown, [])
+                self.assertEqual(set(json.loads(plan.outputs(orbit, sel)["selected"])), {"conn-ios", "lint", "tooling"})
+                self.assertEqual(orbit.releases, [])
+                conn_release = rs.select(ROOT, [conn_script], base="HEAD")
+                self.assertEqual(conn_release["uncertainties"], [])
+                self.assertEqual(conn_release["artifacts"], {})
+                self.assertEqual(conn_release["current_releases"], [])
 
         agent_jobs = {"lint", "macos-agent", "nats", "rust", "rust-clippy"}
         script_jobs = {
@@ -935,6 +943,7 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(uncertainties, [])
                 self.assertEqual(selected, asp.empty_outputs() | {"apple_sign_technician": True})
             with self.subTest(embedded_agent_script=path):
+                self.assertIn(path, includes)
                 orbit, sel = plan.plan_paths(ROOT, {path}, base="HEAD")
                 out = plan.outputs(orbit, sel)
                 self.assertEqual(sel.unknown, [])
