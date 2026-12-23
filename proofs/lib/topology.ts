@@ -5,18 +5,16 @@ const nested = {
   roles: { "app-a": "app-dev", "app-b": "app-dev" },
 };
 export const topologies = {
-  firewall: { ...single, chart: "firewall-rule/create" },
-  release: { ...single, chart: "gateway/release-deploy", managed: true },
+  firewall: single,
+  release: { ...single, managed: true },
   deploy: {
     ...nested,
-    chart: "instance/deploy-production",
     poolGiB: 18,
     roles: { "app-a": "app-dev", "app-b": "app-prod" },
     pools: { "app-a": ["instance-pool"], "app-b": ["release-pool"] },
   },
   transfer: {
     ...nested,
-    chart: "instance/transfer",
     poolGiB: 32,
     pools: { "app-a": ["instance-pool", "release-pool"], "app-b": ["instance-pool", "release-pool"] },
   },
@@ -31,7 +29,6 @@ export function topology(value: string): Topology {
   return value as Topology;
 }
 export function spec(w: { topology: Topology }): {
-  chart: string;
   memory: Partial<Record<Guest, number>>;
   roles: Partial<Record<Node, string>>;
   managed?: boolean;

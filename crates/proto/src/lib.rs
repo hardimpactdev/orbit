@@ -32,6 +32,7 @@ pub use development_mail::DevelopmentMail;
 pub mod firewall;
 pub mod github_credentials;
 pub mod health_check;
+pub mod host_link;
 pub mod hub_switch;
 pub mod instance;
 pub mod instance_check;
@@ -631,10 +632,10 @@ pub mod action {
     /// closes their sockets at once. Answers `{"revoked", "absent"}`.
     pub const CONN_SESSION_REVOKE: &str = "conn.session_revoke";
     /// Params `{"instance_id"?, "peer_ip"}`, macOS hosts only. Closes every live Remote Control connection from
-    /// WireGuard address `peer_ip` to Instance `instance_id`, or to every Instance on the host when `instance_id` is
+    /// WireGuard address `peer_ip` to Instance `instance_id`, or to the host app and every Instance when `instance_id` is
     /// absent, and refuses that peer's new Remote Control connections there for
     /// [`crate::remote_control::DROP_REFUSAL_SECS`]. Conn Server routes and other peers are untouched. Answers
-    /// `{"dropped"}`, the number of connections closed.
+    /// `{"dropped"}`, the number of VM route connections closed.
     pub const REMOTE_CONTROL_DROP_PEER: &str = "remote_control.drop_peer";
     /// Adds an allow or confirms that the node's floor already provides it.
     /// Uses [`crate::firewall::Mutation<crate::firewall::RuleInput>`].

@@ -3,7 +3,8 @@
 //! - `~/.orbit/remote-control/hub.pub`: the Hub's ed25519 public key. Technician writes it.
 //! - `~/.orbit/remote-control/instance.json`: `{"instance_id": n}`, the Instance this VM is.
 //!   Technician writes it.
-//! - `~/.conn/screen.json`: the screen view's switch, `{"enabled": true}`, shared with Factory's
+//! - On a host, Technician writes `node.json` beside `hub.pub`. The switch and helper sockets live there too.
+//! - In a VM, `~/.conn/screen.json`: the screen view's switch, `{"enabled": true}`, shared with Factory's
 //!   copy. Off when missing. `socket_path` names another helper socket.
 //!
 //! Each loader is blocking: call it off the runtime thread. A file that is missing, too large or
@@ -15,6 +16,7 @@ use std::{
 };
 
 use base64::Engine as _;
+use orbit_proto::host_link::Node;
 use serde::Deserialize;
 
 /// The largest file any loader reads; anything bigger is not ours.
@@ -27,9 +29,10 @@ pub struct Paths {
     pub hub_key: PathBuf,
     /// `~/.orbit/remote-control/instance.json`.
     pub instance: PathBuf,
-    /// `~/.conn/screen.json`.
+    pub node: Option<PathBuf>,
+    /// The switch for this mode.
     pub screen: PathBuf,
-    /// `~/.conn/run/screen.sock`, the helper's socket when `screen.json` names none.
+    /// Only VM mode accepts a socket override.
     pub default_socket: PathBuf,
 }
 
@@ -41,9 +44,21 @@ impl Paths {
         let conn = home.join(".conn");
         Self {
             hub_key: orbit.join("hub.pub"),
+            node: None,
             instance: orbit.join("instance.json"),
             screen: conn.join("screen.json"),
             default_socket: conn.join("run").join("screen.sock"),
+        }
+    }
+
+    /// All host files, including the switch and both helper sockets, are private to Orbit.
+    pub fn host(home: &Path) -> Self {
+        let dir = home.join(".orbit/remote-control");
+        Self {
+            node: Some(dir.join("node.json")),
+            screen: dir.join("screen.json"),
+            default_socket: dir.join("screen.sock"),
+            ..Self::under(home)
         }
     }
 
@@ -65,6 +80,9 @@ impl Paths {
 /// Reads a small file whole. Missing, oversized and unreadable files are errors.
 fn read_small(path: &Path) -> io::Result<Vec<u8>> {
     let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     if meta.len() > MAX_FILE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -72,6 +90,29 @@ fn read_small(path: &Path) -> io::Result<Vec<u8>> {
         ));
     }
     std::fs::read(path)
+}
+
+/// Reject ambiguous, malformed or wildcard node identities before attempting a bind.
+pub fn load_node(path: &Path) -> Result<Node, String> {
+    let bytes = read_small(path).map_err(|e| e.to_string())?;
+    let node: Node = serde_json::from_slice(&bytes).map_err(|_| "invalid node.json")?;
+    let net: ipnet::Ipv4Net = node
+        .wireguard_network
+        .parse()
+        .map_err(|_| "invalid WireGuard network")?;
+    if node.node.is_empty()
+        || node.node.len() > 63
+        || !node
+            .node
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || net.prefix_len() == 0
+        || net != net.trunc()
+        || !crate::gateway::host_address(net, node.wireguard_ip)
+    {
+        return Err("invalid host identity".into());
+    }
+    Ok(node)
 }
 
 /// Reads the Hub's public key: 32 bytes as base64 (standard or URL-safe, padded or not) or as 64

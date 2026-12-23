@@ -145,7 +145,7 @@ pub(super) fn lead(item: &VirtualItem, rows: &[CachedRow], light: bool) -> Optio
         },
         // A paragraph, the "Worked for" and the "Working for" labels start on a body text line.
         VirtualItem::Assistant { .. }
-        | VirtualItem::Working
+        | VirtualItem::Working { .. }
         | VirtualItem::WorkGroup {
             has_active: false, ..
         } => block(BODY_INK_TOP_PX),

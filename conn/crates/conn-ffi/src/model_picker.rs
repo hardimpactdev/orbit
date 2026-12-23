@@ -156,8 +156,6 @@ impl FfiModelPicker {
 pub(crate) struct PickerThread {
     pub instance_id: Option<String>,
     pub model: Option<String>,
-    /// A started thread keeps its provider and continuation group.
-    pub started: bool,
     pub options: OptionMap,
     pub project_id: Option<String>,
     /// The worktree, else the project's root (`useSelectedThreadWorktree`).
@@ -172,20 +170,18 @@ impl PickerThread {
             &thread.provider_instance_id,
             &thread.project_id,
             thread.worktree_path.as_deref(),
-            thread.latest_run_id.is_some(),
         )
     }
 
     /// From the thread's detail projection, for a thread the shell does not list (opened by link,
     /// or an older settled one): it carries the project and worktree, so the project's provider
     /// switches still apply.
-    pub(crate) fn from_projection(thread: &OrchestrationV2AppThread, started: bool) -> Self {
+    pub(crate) fn from_projection(thread: &OrchestrationV2AppThread) -> Self {
         Self::from_parts(
             &thread.model_selection,
             &thread.provider_instance_id,
             &thread.project_id,
             thread.worktree_path.as_deref(),
-            started,
         )
     }
 
@@ -194,13 +190,11 @@ impl PickerThread {
         provider_instance_id: &str,
         project_id: &str,
         worktree_path: Option<&str>,
-        started: bool,
     ) -> Self {
         let non_empty = |value: &str| Some(value.to_owned()).filter(|value| !value.is_empty());
         Self {
             instance_id: selection_instance(selection, provider_instance_id),
             model: selection.model.as_str().and_then(non_empty),
-            started,
             options: selection
                 .options
                 .as_ref()
@@ -229,10 +223,8 @@ impl PickerThread {
         ThreadModelScope {
             project_id: self.project_id.as_deref(),
             cwd: self.cwd.as_deref(),
-            locked_instance_id: self
-                .started
-                .then_some(self.instance_id.as_deref())
-                .flatten(),
+            // The server handles history handoff and rejects switches during an active turn.
+            locked_instance_id: None,
         }
     }
 
@@ -584,7 +576,6 @@ mod tests {
 
         let mut state = ServerConfigState::new();
         let mut selected = thread("claude-work", "opus");
-        selected.started = true;
         selected.options.insert("fastMode".into(), json!(true));
         let refresh = |state: &mut ServerConfigState, models| {
             let item = provider("claude-work", "claudeAgent", "Claude", models);
@@ -928,28 +919,70 @@ mod tests {
     }
 
     #[test]
-    fn the_scope_locks_a_started_thread_to_its_provider() {
-        let started = PickerThread {
-            started: true,
-            project_id: Some("p".to_owned()),
-            cwd: Some("/w".to_owned()),
-            ..thread("codex", "gpt")
+    fn picker_lists_ready_instances_before_the_first_run_and_after_a_completed_turn() {
+        let instance = |id, driver, slug| {
+            provider(
+                id,
+                driver,
+                id,
+                json!([{ "slug": slug, "name": slug, "isCustom": false }]),
+            )
+            .expect("provider")
         };
-        let scope = started.scope();
-        assert_eq!(
-            scope.locked_instance_id,
-            Some("codex"),
-            "a started thread is locked"
+        let mut disabled = instance("codex-off", "codex", "gpt");
+        disabled.enabled = false;
+        let mut config = conn_state::providers::ServerConfigState::new();
+        config.apply(
+            serde_json::from_value(json!({
+                "version": 1, "type": "providerStatuses", "payload": { "providers": [
+                    instance("claude-work", "claudeAgent", "sonnet"),
+                    instance("codex-work", "codex", "gpt"),
+                    instance("ag-work", "antigravity", "gemini"),
+                    disabled
+                ]}
+            }))
+            .expect("provider statuses"),
         );
-        assert_eq!(
-            (scope.project_id, scope.cwd),
-            (Some("p"), Some("/w")),
-            "project and cwd pass through"
-        );
-        assert_eq!(
-            thread("codex", "gpt").scope().locked_instance_id,
-            None,
-            "a new thread may switch"
-        );
+
+        let updates: Value = serde_json::from_str(include_str!(
+            "../../conn-state/tests/fixtures/shell_thread_updates.json"
+        ))
+        .expect("shell updates");
+        let mut new = updates[0]["thread"].clone();
+        new["providerInstanceId"] = json!("ag-work");
+        new["modelSelection"] = json!({"instanceId":"ag-work", "model":"gemini"});
+        new["projectId"] = json!("p");
+        new["worktreePath"] = json!("/w");
+        let mut completed = new.clone();
+        let now = "2026-11-24T00:00:00Z";
+        completed["status"] = json!("completed");
+        completed["latestRunId"] = json!("run-ag");
+        completed["latestRunCompletedAt"] = json!(now);
+        completed["latestUserMessageAt"] = json!(now);
+        completed["latestVisibleMessage"] = json!({
+            "id": "reply", "role": "assistant", "text": "Done", "updatedAt": now
+        });
+        completed["itemCount"] = json!(2);
+        completed["visibleItemCount"] = json!(2);
+
+        for shell in [new, completed] {
+            let shell: ThreadShell = serde_json::from_value(shell).expect("shell thread");
+            let thread = PickerThread::from_shell(&shell);
+            let scope = thread.scope();
+            assert_eq!((scope.project_id, scope.cwd), (Some("p"), Some("/w")));
+            let catalog = config.thread_catalog(&scope);
+            let picker = build_model_picker(&catalog, true, &thread, &PickerInput::default());
+            let ids: Vec<_> = picker
+                .sections
+                .iter()
+                .map(|section| section.instance_id.as_str())
+                .collect();
+            assert_eq!(
+                ids,
+                ["claude-work", "codex-work", "ag-work"],
+                "status {:?}",
+                shell.status
+            );
+        }
     }
 }

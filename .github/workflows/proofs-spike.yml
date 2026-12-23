@@ -26,6 +26,7 @@ on:
       - docs/openapi.json
       - proofs/**
       - docs/flows/firewall-rule/create.mmd
+      - docs/flows/firewall-rule/destroy.mmd
       - docs/flows/gateway/release-deploy.mmd
       - docs/flows/instance/deploy-production.mmd
       - docs/flows/instance/transfer.mmd
@@ -95,16 +96,17 @@ jobs:
 
   image:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     outputs:
       fingerprint: ${{ steps.export.outputs.fingerprint }}
     steps:
       - *checkout
       - &incus
         name: Install Incus
-        timeout-minutes: 6
+        # At 70 kB/s the Ubuntu indexes and Incus packages alone take about 11 minutes.
+        timeout-minutes: &incus-install-minutes 15
         run: |
-          sudo apt-get update
+          sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y incus incus-client
           sudo usermod -aG incus-admin "$USER"
           sudo systemctl enable --now incus
@@ -188,26 +190,45 @@ jobs:
       - run: time sg incus-admin -c 'bun proofs/world.ts up --topology firewall'
         env:
           WORLD_RUNNER_FORWARDING: "1"
-      - run: time sg incus-admin -c 'bun proofs/world.ts reset'
       - run: time sg incus-admin -c 'bun proofs/world.ts attest'
       - name: Exercise firewall
         id: proof
         run: time sg incus-admin -c 'bun test proofs/firewall-rule/create.test.ts'
       - name: Compare receipt to chart
         if: always() && steps.proof.outcome != 'skipped'
-        run: time sg incus-admin -c 'bun proofs/diff.ts'
-      - name: Tear down world
-        if: always()
-        run: |
-          if test -f "$WORLD_STATE"; then
-            time sg incus-admin -c 'bun proofs/world.ts down'
-          fi
+        run: time sg incus-admin -c 'bun proofs/diff.ts --chart firewall-rule/create'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: firewall-receipt-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.WORLD_RECEIPT }}
           if-no-files-found: error
+      - name: Reset the firewall world for destroy
+        env: &destroy
+          WORLD_RECEIPT: /tmp/firewall-destroy-receipt.json
+        run: time sg incus-admin -c 'bun proofs/world.ts reset'
+      - name: Attest the restored firewall world
+        env: *destroy
+        run: time sg incus-admin -c 'bun proofs/world.ts attest'
+      - name: Exercise firewall rule removal
+        env: *destroy
+        run: time sg incus-admin -c 'bun test proofs/firewall-rule/destroy.test.ts'
+      - name: Compare destroy receipt to chart
+        env: *destroy
+        run: time sg incus-admin -c 'bun proofs/diff.ts --chart firewall-rule/destroy'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        env: *destroy
+        with:
+          name: firewall-destroy-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.WORLD_RECEIPT }}
+          if-no-files-found: ignore
+      - name: Tear down world
+        if: always()
+        run: |
+          if test -f "$WORLD_STATE"; then
+            time sg incus-admin -c 'bun proofs/world.ts down'
+          fi
 
       - name: Select a separate managed Gateway world
         run: |
@@ -228,7 +249,7 @@ jobs:
         run: time sg incus-admin -c 'bun test ./proofs/gateway/release-deploy.test.ts --timeout 720000'
       - name: Compare release receipt to chart
         if: always() && steps.release.outcome != 'skipped'
-        run: time sg incus-admin -c 'bun proofs/diff.ts'
+        run: time sg incus-admin -c 'bun proofs/diff.ts --chart gateway/release-deploy'
       - name: Tear down release world including partial setup
         if: always()
         run: |
@@ -256,11 +277,11 @@ jobs:
       - *nats
       - &nested
         name: Install Incus with nested container support
-        timeout-minutes: 6
+        timeout-minutes: *incus-install-minutes
         run: |
           # Reclaim the unused Android SDK on this disposable hosted runner.
           sudo rm -rf /usr/local/lib/android/sdk
-          sudo apt-get update
+          sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y incus incus-client btrfs-progs uidmap
           sudo modprobe btrfs
           sudo usermod -aG incus-admin "$USER"
@@ -292,7 +313,7 @@ jobs:
       - name: Verify deploy receipt against the chart and running world
         if: always() && steps.deploy.outcome != 'skipped'
         timeout-minutes: 3
-        run: time sg incus-admin -c 'bun proofs/diff.ts'
+        run: time sg incus-admin -c 'bun proofs/diff.ts --chart instance/deploy-production'
       - name: Tear down deploy world including partial setup and loop pool
         if: always()
         timeout-minutes: 6
@@ -343,7 +364,7 @@ jobs:
       - name: Verify the transfer chart, peer traces and surviving guests
         if: always() && steps.transfer.outcome != 'skipped'
         timeout-minutes: 5
-        run: time sg incus-admin -c 'bun proofs/diff.ts'
+        run: time sg incus-admin -c 'bun proofs/diff.ts --chart instance/transfer'
       - name: Tear down partial or complete transfer world
         if: always()
         timeout-minutes: 8

@@ -1115,6 +1115,9 @@ mod tests {
         crate::presence::test_heartbeat("mini", Utc::now())
             .await
             .unwrap();
+        db::vpn::set_wireguard_ip("mini", Some("10.44.0.9".parse().unwrap()))
+            .await
+            .unwrap();
         report(&state, "mini", &[]).await;
         for (index, enabled) in [true, true, false].into_iter().enumerate() {
             let settings = orbit_proto::RoleSettings {
@@ -1132,13 +1135,17 @@ mod tests {
             assert_eq!(runs.len(), [1, 1, 2][index]);
             let order = runs.last().unwrap();
             assert_eq!(order.kind, orbit_proto::action::NODE_CONVERGE);
-            assert_eq!(
-                order.params,
-                json!({
-                    "roles": [], "full": false, "settings": settings,
-                    "transport_ports": state.firewall_ports.transport()
-                })
-            );
+            let mut expected = json!({
+                "roles": [], "full": false, "settings": settings,
+                "transport_ports": state.firewall_ports.transport()
+            });
+            if enabled {
+                expected["host_identity"] = json!({
+                    "target": {"node":"mini","wireguard_ip":"10.44.0.9","wireguard_network":"10.44.0.0/24"},
+                    "hub_key": state.nats_keys.remote_control_public_key(),
+                });
+            }
+            assert_eq!(order.params, expected);
             let mut observed = state.node_states.latest("mini").unwrap();
             observed.role_settings = Some(settings.digest());
             observed.observed_at = Utc::now();
