@@ -6,6 +6,11 @@
 # optional jobs run or fail, and hosted evidence from the required job of an active run. The ext-tasks test
 # only_required_checks_decide_admission_draft_readiness_and_repairs also covers the all-checks fallback.
 #
+# The proof fleet cannot deliver GitHub checks on a draft. In orbit-ext-tasks,
+# draft_rejection_returns_findings_immediately_and_ignores_late_ci covers immediate repair and the review limit.
+# publication_tests_join_both_orders_once_and_stop_after_two_repairs covers approval waiting for CI and a single
+# combined repair when CI fails before the reviewer requests changes.
+#
 # A merged pull request ends its task (`task/publish-and-merge`, `task/complete`) only after a real GitHub merge and its
 # signed `pull_request` `closed` delivery, which a clean proof fleet cannot produce. The Gateway tests in
 # crates/gateway/src/api/tasks_merged_tests.rs prove it over the signed webhook with a fake node: the end whoever merged

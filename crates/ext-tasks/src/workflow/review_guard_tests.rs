@@ -895,15 +895,14 @@ async fn task_objective_hosted_review_waits_for_exact_evidence_even_when_red(_ap
 }
 
 #[laravel::test(app = super::wake_tests::app)]
-async fn publication_tests_join_both_orders_once_and_stop_after_two_repairs(_app: Application) {
+async fn draft_rejection_returns_findings_immediately_and_ignores_late_ci(_app: Application) {
     let task = group_task().await.id;
     for n in 1..=3 {
         let head = publish_checked(task, n).await;
-        assert!(dispatch_pending(task).await.unwrap());
-        let red = Some("CI regression");
-        if n == 1 {
-            observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
-            assert!(!join(task, &head, red).await.unwrap());
+        if n == 2 {
+            observe_ci(task, &head, CiOutcome::Green, None)
+                .await
+                .unwrap();
         }
         review(
             task,
@@ -911,16 +910,66 @@ async fn publication_tests_join_both_orders_once_and_stop_after_two_repairs(_app
             &changes_on(&head, "missing validation"),
         )
         .await;
-        if n != 1 {
-            assert!(!join(task, &head, red).await.unwrap());
+        let repair = store::workflow(task).await.unwrap().unwrap();
+        assert!(repair.review.draft.is_none() && repair.review.delivery.is_none());
+        assert_eq!(repair.review.rejected.as_ref(), Some(&head));
+        assert_eq!(repair.review.count, n);
+        assert!(
+            implementer_prompt(task)
+                .await
+                .contains("missing validation")
+        );
+        assert_eq!(dispatch_pending(task).await.unwrap(), n < 3);
+
+        for (outcome, brief) in [
+            (CiOutcome::Green, None),
+            (CiOutcome::Red, Some("late failure")),
+        ] {
+            observe_ci(task, &head, outcome, None).await.unwrap();
+            assert!(!join(task, &head, brief).await.unwrap());
+        }
+        assert_eq!(
+            json!(store::workflow(task).await.unwrap().unwrap()),
+            json!(repair)
+        );
+        if n < 3 {
+            assert!(flagged(task).await.is_none());
+        }
+    }
+    assert_review_limit(flagged(task).await, "missing validation");
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 0);
+}
+
+#[laravel::test(app = super::wake_tests::app)]
+async fn publication_tests_join_both_orders_once_and_stop_after_two_repairs(_app: Application) {
+    let task = group_task().await.id;
+    for n in 1..=3 {
+        let head = publish_checked(task, n).await;
+        assert!(dispatch_pending(task).await.unwrap());
+        let red = Some("CI regression");
+        if n == 2 {
+            review(task, "approval", &approval_of(&head)).await;
+            assert!(approved_review(task).await.unwrap().is_none());
+            assert!(!dispatch_pending(task).await.unwrap());
+            assert!(!join(task, &head, None).await.unwrap());
             observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+        } else {
+            observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+            assert!(!join(task, &head, red).await.unwrap());
+            review(
+                task,
+                &format!("review-{n}"),
+                &changes_on(&head, "missing validation"),
+            )
+            .await;
         }
         assert!(!join(task, &sha(99), red).await.unwrap());
         assert_eq!(join(task, &head, red).await.unwrap(), n < 3);
         assert!(!join(task, &head, red).await.unwrap());
         if n < 3 {
             let prompt = implementer_prompt(task).await;
-            assert!(prompt.contains("CI regression") && prompt.contains("missing validation"));
+            assert!(prompt.contains("CI regression"));
+            assert_eq!(prompt.contains("missing validation"), n != 2);
         }
     }
     assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
