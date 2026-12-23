@@ -22,8 +22,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-DEFAULT_LEASE_URL = "https://orbit-hooks.nckrtl.com/api/v1/ci/runner-lease"
 DEFAULT_AUDIENCE = "orbit-ci-lease"
+LEASE_URL_ENV_VARS = ("ORBIT_RUNNER_LEASE_URL", "ORBIT_CI_LEASE_URL")
 POOL = "orbit-linux"
 HOSTED_FALLBACK = "ubuntu-24.04"
 ALLOWED_RUNNERS = frozenset({POOL, HOSTED_FALLBACK})
@@ -213,6 +213,15 @@ def resolve_outputs(
     if not jobs:
         return outputs
 
+    if not (lease_url or "").strip():
+        _warn_fallback(
+            "orbit-linux lease: lease URL is not configured (set --url/--lease-url or ORBIT_RUNNER_LEASE_URL); "
+            f"falling back to {HOSTED_FALLBACK}",
+            log=log,
+            summary_path=summary_path,
+        )
+        return outputs
+
     if not oidc_request_url or not oidc_request_token:
         _warn_fallback(
             "orbit-linux lease: OIDC request env unavailable; falling back to ubuntu-24.04",
@@ -296,7 +305,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--conn-ios", default="false")
     parser.add_argument("--proved", default="false")
     parser.add_argument("--enabled", default="false")
-    parser.add_argument("--lease-url", default="")
+    parser.add_argument(
+        "--url",
+        "--lease-url",
+        dest="lease_url",
+        default="",
+        help="Gateway runner-lease HTTPS URL (or set ORBIT_RUNNER_LEASE_URL).",
+    )
     parser.add_argument("--audience", default=DEFAULT_AUDIENCE)
     args = parser.parse_args(argv)
 
@@ -306,7 +321,13 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         selected = set()
 
-    lease_url = (args.lease_url or "").strip() or DEFAULT_LEASE_URL
+    lease_url = (args.lease_url or "").strip()
+    if not lease_url:
+        for env_key in LEASE_URL_ENV_VARS:
+            candidate = (os.environ.get(env_key) or "").strip()
+            if candidate:
+                lease_url = candidate
+                break
     outputs = resolve_outputs(
         selected,
         conn_gpui_core=_truthy(args.conn_gpui_core),

@@ -1,7 +1,7 @@
 //! Shared protocol types, constants, and policy for the `macos.app_sign` action.
 //!
-//! Supports three closed release signing target families on `mini` over the shared JetStream
-//! object channels:
+//! Supports three closed release signing target families on a configured signing Mac over the
+//! shared JetStream object channels:
 //!
 //! 1. **macOS `.app` bundles** ([`AppSignOrder`] -> [`AppSignReceipt`]): an unsigned `.app` ZIP
 //!    naming a closed [`ApprovedBundle`], its exact [`ApprovedHelper`] set, input digest/size,
@@ -20,9 +20,10 @@
 //!    `Chromium Embedded Framework.framework/` and `notices/{LICENSE.txt,CREDITS.html,README.txt}`,
 //!    independent of Conn/Orbit changes.
 //!
-//! All targets enforce team `9SVJ4SYB9B` Developer ID Application signing (hardened runtime +
-//! secure timestamp, macOS Library Validation kept enabled everywhere), strict designated
-//! requirements, fresh re-extraction, and original-vs-stripped thin arm64 Mach-O verification.
+//! All targets enforce Developer ID Application signing (hardened runtime + secure timestamp,
+//! macOS Library Validation kept enabled everywhere) using the signing node's configured Apple
+//! Team ID, strict designated requirements, fresh re-extraction, and original-vs-stripped thin
+//! arm64 Mach-O verification.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -32,11 +33,22 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::object;
 
-/// The sole Orbit node permitted to execute `macos.app_sign`.
-pub const SIGNING_HOST: &str = "mini";
+/// Node capability advertised by a macOS agent with a valid root-owned `apple-signing.toml`.
+pub const MACOS_APP_SIGN_CAPABILITY: &str = "macos.app_sign";
 
-/// The sole Apple Developer TeamIdentifier permitted for signing and verification.
-pub const TRUSTED_TEAM_ID: &str = "9SVJ4SYB9B";
+/// Node capability advertised by a macOS agent with a valid root-owned `app-install.toml`
+/// (or a verified Developer ID self-signature Team ID during rolling upgrade).
+pub const MACOS_APP_INSTALL_CAPABILITY: &str = "macos.app_install";
+
+/// Validates an Apple Developer TeamIdentifier (strictly 10 ASCII uppercase alphanumeric
+/// characters, `[A-Z0-9]{10}`).
+#[must_use]
+pub fn is_valid_apple_team_id(team_id: &str) -> bool {
+    team_id.len() == 10
+        && team_id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
 
 /// Apple Developer ID Certification Authority intermediate OID.
 pub const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
@@ -160,7 +172,7 @@ pub const CEF_FRAMEWORK_NATIVE_IDENTIFIERS: &[&str] = &[
 /// Maximum compressed `.tar.bz2` size accepted for pinned CEF upstream input (256 MiB).
 pub const MAX_CEF_UPSTREAM_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Minimum compressed signed CEF runtime ZIP size enforced by the Mini signing script (140 MB).
+/// Minimum compressed signed CEF runtime ZIP size enforced by the Chromium signing script (140 MB).
 pub const MIN_CEF_SIGNED_ZIP_BYTES: u64 = 140_000_000;
 
 /// Maximum compressed signed CEF runtime ZIP size accepted for output (256 MiB).
@@ -172,13 +184,13 @@ pub const MAX_CEF_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum number of archive entries allowed in the signed CEF runtime ZIP.
 pub const MAX_CEF_ARCHIVE_ENTRIES: usize = 2_048;
 
-/// Repository path of the trusted embedded Mini signing script executed under `python3 -I`.
+/// Repository path of the trusted embedded Chromium signing script executed under `python3 -I`.
 pub const CEF_SIGN_SCRIPT_REL_PATH: &str = "conn/apps/gpui/scripts/mini_sign_chromium_runtime.py";
 
-/// Root-owned Apple Command Line Tools Python 3 interpreter required on `mini` (`python3 -I`).
+/// Root-owned Apple Command Line Tools Python 3 interpreter required on the signing Mac (`python3 -I`).
 pub const CEF_PYTHON_EXECUTABLE: &str = "/Library/Developer/CommandLineTools/usr/bin/python3";
 
-/// Exact expected version string of [`CEF_PYTHON_EXECUTABLE`] on `mini`.
+/// Exact expected version string of [`CEF_PYTHON_EXECUTABLE`] on the signing Mac.
 pub const CEF_PYTHON_EXPECTED_VERSION: &str = "3.9.6";
 
 /// Exact JSON field names permitted on [`ChromiumSignReceipt`].
@@ -219,11 +231,11 @@ pub const ACTION_TIMEOUT: Duration = Duration::from_secs(600);
 pub mod error_code {
     /// Order JSON or static policy validation failed before touching host tools or object storage.
     pub const VALIDATION_FAILED: &str = "validation.failed";
-    /// Action arrived on a node other than [`super::SIGNING_HOST`] or non-macOS host.
+    /// Action arrived on a non-macOS host or a node without a valid root-owned `apple-signing.toml`.
     pub const HOST_REFUSED: &str = "macos_signing.host_refused";
     /// Configured `primary_user` is missing, root, or not the active logged-in GUI console user.
     pub const SESSION_UNAVAILABLE: &str = "macos_signing.session_unavailable";
-    /// No unambiguous valid Developer ID Application identity for team `9SVJ4SYB9B` is available.
+    /// No unambiguous valid Developer ID Application identity for the configured Team ID is available.
     pub const IDENTITY_UNAVAILABLE: &str = "macos_signing.identity_unavailable";
     /// Input archive could not be read from the node's in-bucket.
     pub const INPUT_UNAVAILABLE: &str = "macos_signing.input_unavailable";
@@ -698,10 +710,10 @@ impl ApprovedHelper {
         }
     }
 
-    /// Strict Apple Developer ID designated requirement for this helper.
+    /// Strict Apple Developer ID designated requirement for this helper and `team_id`.
     #[must_use]
-    pub fn designated_requirement(self) -> String {
-        designated_requirement_for(self.identifier())
+    pub fn designated_requirement(self, team_id: &str) -> String {
+        designated_requirement_for(self.identifier(), team_id)
     }
 }
 
@@ -1235,14 +1247,14 @@ impl ApprovedBundle {
         )
     }
 
-    /// Strict Apple Developer ID designated requirement for this bundle.
+    /// Strict Apple Developer ID designated requirement for this bundle and `team_id`.
     #[must_use]
-    pub fn designated_requirement(self) -> String {
-        designated_requirement_for(self.bundle_id())
+    pub fn designated_requirement(self, team_id: &str) -> String {
+        designated_requirement_for(self.bundle_id(), team_id)
     }
 }
 
-/// Closed set of approved standalone macOS arm64 executables for signing on `mini`.
+/// Closed set of approved standalone macOS arm64 executables for signing on a configured signing Mac.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedBinary {
@@ -1287,16 +1299,16 @@ impl ApprovedBinary {
         }
     }
 
-    /// Strict Apple Developer ID designated requirement for this standalone executable.
+    /// Strict Apple Developer ID designated requirement for this standalone executable and `team_id`.
     #[must_use]
-    pub fn designated_requirement(self) -> String {
-        designated_requirement_for(self.identifier())
+    pub fn designated_requirement(self, team_id: &str) -> String {
+        designated_requirement_for(self.identifier(), team_id)
     }
 }
 
 /// Closed set of approved standalone macOS Chromium (CEF) runtime frameworks for signing on
-/// `mini`, independent of Conn/Orbit application releases and separate from Commander `.app`
-/// activation.
+/// a configured signing Mac, independent of Conn/Orbit application releases and separate from
+/// Commander `.app` activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedChromium {
@@ -1445,10 +1457,10 @@ impl ApprovedChromium {
         }
     }
 
-    /// Strict Apple Developer ID designated requirement for the outer framework bundle.
+    /// Strict Apple Developer ID designated requirement for the outer framework bundle and `team_id`.
     #[must_use]
-    pub fn designated_requirement(self) -> String {
-        designated_requirement_for(self.identifier())
+    pub fn designated_requirement(self, team_id: &str) -> String {
+        designated_requirement_for(self.identifier(), team_id)
     }
 }
 
@@ -1518,12 +1530,12 @@ pub fn is_valid_source_commit(commit: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Builds the strict Apple Developer ID designated requirement for `identifier` and
-/// [`TRUSTED_TEAM_ID`], matching Station's `conn/apps/server/tools/release/release-lib.mjs`.
+/// Builds the strict Apple Developer ID designated requirement for `identifier` and `team_id`,
+/// matching Station's `conn/apps/server/tools/release/release-lib.mjs`.
 #[must_use]
-pub fn designated_requirement_for(identifier: &str) -> String {
+pub fn designated_requirement_for(identifier: &str, team_id: &str) -> String {
     format!(
-        r#"anchor apple generic and identifier "{identifier}" and certificate 1[field.{DEVELOPER_ID_CA_OID}] exists and certificate leaf[field.{DEVELOPER_ID_APPLICATION_OID}] exists and certificate leaf[subject.OU] = "{TRUSTED_TEAM_ID}""#
+        r#"anchor apple generic and identifier "{identifier}" and certificate 1[field.{DEVELOPER_ID_CA_OID}] exists and certificate leaf[field.{DEVELOPER_ID_APPLICATION_OID}] exists and certificate leaf[subject.OU] = "{team_id}""#
     )
 }
 
@@ -1635,7 +1647,7 @@ pub struct AppSignReceipt {
     pub bundle: ApprovedBundle,
     /// Verified `CFBundleIdentifier` and signed CodeDirectory identifier.
     pub bundle_id: String,
-    /// Verified Apple Developer ID TeamIdentifier (`9SVJ4SYB9B`).
+    /// Verified Apple Developer ID TeamIdentifier (`[A-Z0-9]{10}`).
     pub team_id: String,
     /// Nested helpers signed and verified, in deterministic signing order.
     pub signed_helpers: Vec<ApprovedHelper>,
@@ -1663,6 +1675,7 @@ impl AppSignReceipt {
         &self,
         order: &AppSignOrder,
         expected_out_bucket: &str,
+        expected_team_id: Option<&str>,
     ) -> Result<(), String> {
         if self.bundle != order.bundle {
             return Err(format!(
@@ -1675,9 +1688,17 @@ impl AppSignReceipt {
         {
             return Err("receipt bundle_id does not match the ordered app identity".into());
         }
-        if self.team_id != TRUSTED_TEAM_ID {
+        if !is_valid_apple_team_id(&self.team_id) {
             return Err(format!(
-                "receipt team_id {:?} does not match trusted team {TRUSTED_TEAM_ID:?}",
+                "receipt team_id {:?} is not a valid 10-character Apple Team ID",
+                self.team_id
+            ));
+        }
+        if let Some(want_team) = expected_team_id
+            && (!is_valid_apple_team_id(want_team) || self.team_id != want_team)
+        {
+            return Err(format!(
+                "receipt team_id {:?} does not match trusted team {want_team:?}",
                 self.team_id
             ));
         }
@@ -1809,7 +1830,7 @@ pub struct BinarySignReceipt {
     pub binary_name: String,
     /// Verified signed CodeDirectory identifier (`"dev.hardimpact.orbit-agent"`).
     pub identifier: String,
-    /// Verified Apple Developer ID TeamIdentifier (`"9SVJ4SYB9B"`).
+    /// Verified Apple Developer ID TeamIdentifier (`[A-Z0-9]{10}`).
     pub team_id: String,
     /// Immutable 40-character lowercase Git commit SHA bound by the signing order.
     pub source_commit: String,
@@ -1836,6 +1857,7 @@ impl BinarySignReceipt {
         &self,
         order: &BinarySignOrder,
         expected_out_bucket: &str,
+        expected_team_id: Option<&str>,
     ) -> Result<(), String> {
         if self.binary != order.binary {
             return Err(format!(
@@ -1858,9 +1880,17 @@ impl BinarySignReceipt {
         {
             return Err("receipt identifier does not match the ordered binary identity".into());
         }
-        if self.team_id != TRUSTED_TEAM_ID {
+        if !is_valid_apple_team_id(&self.team_id) {
             return Err(format!(
-                "receipt team_id {:?} does not match trusted team {TRUSTED_TEAM_ID:?}",
+                "receipt team_id {:?} is not a valid 10-character Apple Team ID",
+                self.team_id
+            ));
+        }
+        if let Some(want_team) = expected_team_id
+            && (!is_valid_apple_team_id(want_team) || self.team_id != want_team)
+        {
+            return Err(format!(
+                "receipt team_id {:?} does not match trusted team {want_team:?}",
                 self.team_id
             ));
         }
@@ -1900,7 +1930,7 @@ impl BinarySignReceipt {
 /// framework `.tar.bz2` -> signed `.zip` over [`crate::action::MACOS_APP_SIGN`].
 ///
 /// Rejects unknown fields so callers cannot inject URLs, scripts, entitlements, helper lists, or
-/// signing flags. On `mini`, the agent runs only its trusted embedded script from
+/// signing flags. On the signing Mac, the agent runs only its trusted embedded script from
 /// `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` under `python3 -I` via root-owned
 /// [`CEF_PYTHON_EXECUTABLE`] (`3.9.6`) as `primary_user`, keeping library validation enabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2020,7 +2050,7 @@ pub struct ChromiumSignReceipt {
     pub framework_name: String,
     /// Verified outer signed CodeDirectory identifier (`"org.cef.framework"`).
     pub identifier: String,
-    /// Verified Apple Developer ID TeamIdentifier (`"9SVJ4SYB9B"`).
+    /// Verified Apple Developer ID TeamIdentifier (`[A-Z0-9]{10}`).
     pub team_id: String,
     /// Verified signed native Mach-O identifiers inside the framework, in deterministic inside-out
     /// signing order.
@@ -2046,11 +2076,13 @@ impl ChromiumSignReceipt {
         &self,
         order: &ChromiumSignOrder,
         expected_out_bucket: &str,
+        expected_team_id: Option<&str>,
     ) -> Result<(), String> {
         self.validate_against_with_upstream(
             order,
             expected_out_bucket,
             order.chromium.upstream_sha256(),
+            expected_team_id,
         )
     }
 
@@ -2065,6 +2097,7 @@ impl ChromiumSignReceipt {
         order: &ChromiumSignOrder,
         expected_out_bucket: &str,
         expected_upstream_sha256: &str,
+        expected_team_id: Option<&str>,
     ) -> Result<(), String> {
         if self.chromium != order.chromium {
             return Err(format!(
@@ -2107,9 +2140,17 @@ impl ChromiumSignReceipt {
                 order.chromium.identifier()
             ));
         }
-        if self.team_id != TRUSTED_TEAM_ID {
+        if !is_valid_apple_team_id(&self.team_id) {
             return Err(format!(
-                "receipt team_id {:?} does not match trusted team {TRUSTED_TEAM_ID:?}",
+                "receipt team_id {:?} is not a valid 10-character Apple Team ID",
+                self.team_id
+            ));
+        }
+        if let Some(want_team) = expected_team_id
+            && (!is_valid_apple_team_id(want_team) || self.team_id != want_team)
+        {
+            return Err(format!(
+                "receipt team_id {:?} does not match trusted team {want_team:?}",
                 self.team_id
             ));
         }
@@ -2278,6 +2319,7 @@ mod tests {
 
     const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const SAMPLE_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    const TEST_TEAM_ID: &str = "TEAMID1234";
 
     fn sample_signed_cef_binding() -> SignedCefRuntimeBinding {
         SignedCefRuntimeBinding::for_pinned(
@@ -2521,8 +2563,8 @@ mod tests {
     #[test]
     fn station_and_commander_packaging_inventory_match_contract() {
         assert_eq!(
-            ApprovedBundle::Station.designated_requirement(),
-            r#"anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+            ApprovedBundle::Station.designated_requirement(TEST_TEAM_ID),
+            r#"anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
         );
         assert_eq!(
             ApprovedBundle::Station.source_commit_plist_key(),
@@ -2614,8 +2656,8 @@ mod tests {
             serde_json::json!("orbit")
         );
         assert_eq!(
-            ApprovedBundle::Orbit.designated_requirement(),
-            r#"anchor apple generic and identifier "dev.hardimpact.orbit" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+            ApprovedBundle::Orbit.designated_requirement(TEST_TEAM_ID),
+            r#"anchor apple generic and identifier "dev.hardimpact.orbit" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
         );
 
         let orbit_order = AppSignOrder {
@@ -2639,18 +2681,18 @@ mod tests {
         let orbit_receipt = AppSignReceipt {
             bundle: ApprovedBundle::Orbit,
             bundle_id: "dev.hardimpact.orbit".into(),
-            team_id: TRUSTED_TEAM_ID.into(),
+            team_id: TEST_TEAM_ID.into(),
             signed_helpers: Vec::new(),
             signed_cef_runtime: None,
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("valid sha"),
             bytes: 2_000_000,
             output: OutputObjectRef {
-                bucket: "orbit-out-mini".into(),
+                bucket: "orbit-out-signer-mac".into(),
                 object: orbit_order.output_object.clone(),
             },
         };
         orbit_receipt
-            .validate_against(&orbit_order, "orbit-out-mini")
+            .validate_against(&orbit_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .expect("valid orbit signing receipt");
 
         assert!(ApprovedBundle::Station.is_release_signing_enabled());
@@ -2748,8 +2790,8 @@ mod tests {
         );
         assert!(!ApprovedHelper::ConnPanelService.is_launchd_helper_bundle());
         assert_eq!(
-            ApprovedHelper::ConnPanelService.designated_requirement(),
-            designated_requirement_for("com.nckrtl.conn.panel-service")
+            ApprovedHelper::ConnPanelService.designated_requirement(TEST_TEAM_ID),
+            designated_requirement_for("com.nckrtl.conn.panel-service", TEST_TEAM_ID)
         );
         assert!(ApprovedHelper::ConnCefRenderer < ApprovedHelper::ConnPanelService);
         assert!(ApprovedHelper::ConnPanelService < ApprovedHelper::ConnCefHostHelper);
@@ -3298,18 +3340,18 @@ mod tests {
         let receipt = AppSignReceipt {
             bundle: ApprovedBundle::Station,
             bundle_id: "com.nckrtl.conn-server".into(),
-            team_id: TRUSTED_TEAM_ID.into(),
+            team_id: TEST_TEAM_ID.into(),
             signed_helpers: vec![ApprovedHelper::FactoryPortal],
             signed_cef_runtime: None,
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
             bytes: 123_456,
             output: OutputObjectRef {
-                bucket: "orbit-out-mini".into(),
+                bucket: "orbit-out-signer-mac".into(),
                 object: ObjectKey::parse("sign-out-0000001").expect("key"),
             },
         };
         receipt
-            .validate_against(&order, "orbit-out-mini")
+            .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .expect("station receipt validates");
         let wire = serde_json::to_value(&receipt).expect("serialize");
         assert!(
@@ -3334,7 +3376,7 @@ mod tests {
         bad_station_receipt.signed_cef_runtime = Some(sample_signed_cef_binding());
         assert!(
             bad_station_receipt
-                .validate_against(&order, "orbit-out-mini")
+                .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
 
@@ -3343,18 +3385,18 @@ mod tests {
         let cmd_receipt = AppSignReceipt {
             bundle: ApprovedBundle::ConnGpui,
             bundle_id: "com.nckrtl.conn".into(),
-            team_id: TRUSTED_TEAM_ID.into(),
+            team_id: TEST_TEAM_ID.into(),
             signed_helpers: commander_helpers(),
             signed_cef_runtime: Some(sample_signed_cef_binding()),
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
             bytes: 234_567,
             output: OutputObjectRef {
-                bucket: "orbit-out-mini".into(),
+                bucket: "orbit-out-signer-mac".into(),
                 object: cmd_order.output_object.clone(),
             },
         };
         cmd_receipt
-            .validate_against(&cmd_order, "orbit-out-mini")
+            .validate_against(&cmd_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .expect("commander receipt validates");
         let cmd_wire = serde_json::to_value(&cmd_receipt).expect("serialize commander receipt");
         let cmd_keys: BTreeSet<&str> = cmd_wire
@@ -3384,16 +3426,16 @@ mod tests {
             ..cmd_receipt.clone()
         };
         nested_receipt
-            .validate_against(&nested_order, "orbit-out-mini")
+            .validate_against(&nested_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .expect("nested CEF host receipt validates");
         assert!(
             nested_receipt
-                .validate_against(&cmd_order, "orbit-out-mini")
+                .validate_against(&cmd_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
         assert!(
             cmd_receipt
-                .validate_against(&nested_order, "orbit-out-mini")
+                .validate_against(&nested_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
         // Receipts bind exactly one of the four Commander layouts: each validates only against an
@@ -3410,7 +3452,9 @@ mod tests {
                     ..cmd_receipt.clone()
                 };
                 assert_eq!(
-                    receipt.validate_against(&order, "orbit-out-mini").is_ok(),
+                    receipt
+                        .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+                        .is_ok(),
                     order_layout == receipt_layout,
                     "receipt {receipt_layout:?} against order {order_layout:?}"
                 );
@@ -3426,7 +3470,7 @@ mod tests {
         missing_cmd_cef.signed_cef_runtime = None;
         assert!(
             missing_cmd_cef
-                .validate_against(&cmd_order, "orbit-out-mini")
+                .validate_against(&cmd_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
 
@@ -3443,7 +3487,7 @@ mod tests {
         );
         assert!(
             wrong_cmd_cef
-                .validate_against(&cmd_order, "orbit-out-mini")
+                .validate_against(&cmd_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
     }
@@ -3490,8 +3534,8 @@ mod tests {
         );
         assert!(ApprovedBinary::DarwinTechnician.is_release_signing_enabled());
         assert_eq!(
-            ApprovedBinary::DarwinTechnician.designated_requirement(),
-            r#"anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+            ApprovedBinary::DarwinTechnician.designated_requirement(TEST_TEAM_ID),
+            r#"anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
         );
     }
 
@@ -3539,8 +3583,8 @@ mod tests {
             "Commander activation stays gated on a Hub-verified signed CEF runtime binding"
         );
         assert_eq!(
-            target.designated_requirement(),
-            r#"anchor apple generic and identifier "org.cef.framework" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+            target.designated_requirement(TEST_TEAM_ID),
+            r#"anchor apple generic and identifier "org.cef.framework" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
         );
         assert_eq!(
             cef_signed_release_url(APPROVED_SIGNING_REPOSITORY, CEF_VERSION, CEF_PLATFORM),
@@ -3741,19 +3785,19 @@ mod tests {
             binary: ApprovedBinary::DarwinTechnician,
             binary_name: ORBIT_AGENT_BINARY_NAME.into(),
             identifier: ORBIT_AGENT_IDENTIFIER.into(),
-            team_id: TRUSTED_TEAM_ID.into(),
+            team_id: TEST_TEAM_ID.into(),
             source_commit: SAMPLE_COMMIT.into(),
             binary_sha256: Sha256Hex::parse(bin_sha).expect("bin sha"),
             binary_bytes: 20_000,
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("archive sha"),
             bytes: 9_000,
             output: OutputObjectRef {
-                bucket: "orbit-out-mini".into(),
+                bucket: "orbit-out-signer-mac".into(),
                 object: order.output_object.clone(),
             },
         };
         receipt
-            .validate_against(&order, "orbit-out-mini")
+            .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .expect("valid binary receipt");
         let harmonized = BinarySignOrder {
             expected_identifier: "dev.hardimpact.orbit.agent".into(),
@@ -3765,14 +3809,18 @@ mod tests {
             ..receipt.clone()
         };
         signed
-            .validate_against(&harmonized, "orbit-out-mini")
+            .validate_against(&harmonized, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .unwrap();
         assert!(
             receipt
-                .validate_against(&harmonized, "orbit-out-mini")
+                .validate_against(&harmonized, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
-        assert!(signed.validate_against(&order, "orbit-out-mini").is_err());
+        assert!(
+            signed
+                .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+                .is_err()
+        );
 
         let wire = serde_json::to_value(SignReceipt::Binary(receipt.clone())).expect("serialize");
         let obj = wire.as_object().expect("receipt object");
@@ -3795,7 +3843,13 @@ mod tests {
         wrong_team.team_id = "XXXXXXXXXX".into();
         assert!(
             wrong_team
-                .validate_against(&order, "orbit-out-mini")
+                .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+                .is_err()
+        );
+        wrong_team.team_id = "bad-team".into();
+        assert!(
+            wrong_team
+                .validate_against(&order, "orbit-out-signer-mac", None)
                 .is_err()
         );
 
@@ -3803,7 +3857,7 @@ mod tests {
         wrong_commit.source_commit = "ffffffffffffffffffffffffffffffffffffffff".into();
         assert!(
             wrong_commit
-                .validate_against(&order, "orbit-out-mini")
+                .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
 
@@ -3811,13 +3865,17 @@ mod tests {
         wrong_bucket.output.bucket = "orbit-out-other".into();
         assert!(
             wrong_bucket
-                .validate_against(&order, "orbit-out-mini")
+                .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
 
         let mut zero_bin = receipt;
         zero_bin.binary_bytes = 0;
-        assert!(zero_bin.validate_against(&order, "orbit-out-mini").is_err());
+        assert!(
+            zero_bin
+                .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+                .is_err()
+        );
 
         // Chromium receipt round-trip, field set, and tamper validation.
         let cef_order = chromium_order();
@@ -3828,7 +3886,7 @@ mod tests {
             package_root_name: CEF_PACKAGE_ROOT_NAME.into(),
             framework_name: CEF_FRAMEWORK_NAME.into(),
             identifier: CEF_FRAMEWORK_IDENTIFIER.into(),
-            team_id: TRUSTED_TEAM_ID.into(),
+            team_id: TEST_TEAM_ID.into(),
             signed_identifiers: CEF_FRAMEWORK_NATIVE_IDENTIFIERS
                 .iter()
                 .map(|s| (*s).to_owned())
@@ -3837,12 +3895,12 @@ mod tests {
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("signed zip sha"),
             bytes: 148_000_000,
             output: OutputObjectRef {
-                bucket: "orbit-out-mini".into(),
+                bucket: "orbit-out-signer-mac".into(),
                 object: cef_order.output_object.clone(),
             },
         };
         cef_receipt
-            .validate_against(&cef_order, "orbit-out-mini")
+            .validate_against(&cef_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .expect("valid chromium receipt");
 
         let cef_wire =
@@ -3864,7 +3922,7 @@ mod tests {
         bad_ids.signed_identifiers.pop();
         assert!(
             bad_ids
-                .validate_against(&cef_order, "orbit-out-mini")
+                .validate_against(&cef_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
 
@@ -3872,7 +3930,7 @@ mod tests {
         bad_upstream.upstream_sha256 = Sha256Hex::parse(SAMPLE_SHA).expect("sha");
         assert!(
             bad_upstream
-                .validate_against(&cef_order, "orbit-out-mini")
+                .validate_against(&cef_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
 
@@ -3880,7 +3938,7 @@ mod tests {
         bad_cef_team.team_id = "EVILTEAM00".into();
         assert!(
             bad_cef_team
-                .validate_against(&cef_order, "orbit-out-mini")
+                .validate_against(&cef_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
 
@@ -3888,7 +3946,7 @@ mod tests {
         bad_cef_root.package_root_name = "Conn Web.bundle".into();
         assert!(
             bad_cef_root
-                .validate_against(&cef_order, "orbit-out-mini")
+                .validate_against(&cef_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
 
@@ -3896,7 +3954,7 @@ mod tests {
         bad_cef_bytes.bytes = MAX_CEF_SIGNED_ZIP_BYTES + 1;
         assert!(
             bad_cef_bytes
-                .validate_against(&cef_order, "orbit-out-mini")
+                .validate_against(&cef_order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
     }
@@ -3942,8 +4000,8 @@ mod tests {
         assert!(!bundle.requires_signed_cef_runtime());
         assert!(bundle.is_release_signing_enabled());
         assert_eq!(
-            bundle.designated_requirement(),
-            r#"anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+            bundle.designated_requirement(TEST_TEAM_ID),
+            r#"anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TEAMID1234""#
         );
 
         let order = orbit_agent_order();
@@ -3974,18 +4032,18 @@ mod tests {
         let receipt = AppSignReceipt {
             bundle: ApprovedBundle::OrbitAgent,
             bundle_id: ORBIT_AGENT_IDENTIFIER.into(),
-            team_id: TRUSTED_TEAM_ID.into(),
+            team_id: TEST_TEAM_ID.into(),
             signed_helpers: Vec::new(),
             signed_cef_runtime: None,
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
             bytes: 123_456,
             output: OutputObjectRef {
-                bucket: "orbit-out-mini".into(),
+                bucket: "orbit-out-signer-mac".into(),
                 object: order.output_object.clone(),
             },
         };
         receipt
-            .validate_against(&order, "orbit-out-mini")
+            .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .expect("orbit_agent receipt valid");
         let harmonized = AppSignOrder {
             expected_bundle_id: "dev.hardimpact.orbit.agent".into(),
@@ -3997,14 +4055,18 @@ mod tests {
             ..receipt.clone()
         };
         signed
-            .validate_against(&harmonized, "orbit-out-mini")
+            .validate_against(&harmonized, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
             .unwrap();
         assert!(
             receipt
-                .validate_against(&harmonized, "orbit-out-mini")
+                .validate_against(&harmonized, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
-        assert!(signed.validate_against(&order, "orbit-out-mini").is_err());
+        assert!(
+            signed
+                .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
+                .is_err()
+        );
 
         let receipt_wire = serde_json::to_value(&receipt).expect("serialize receipt");
         assert_eq!(receipt_wire["bundle"], json!("orbit_agent"));
@@ -4023,7 +4085,7 @@ mod tests {
         bad_receipt.signed_cef_runtime = Some(sample_signed_cef_binding());
         assert!(
             bad_receipt
-                .validate_against(&order, "orbit-out-mini")
+                .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
     }

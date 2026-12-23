@@ -24,9 +24,11 @@ use super::host::{
     SpawnSpec, SpawnedProcess,
 };
 use super::policy::{
-    ALLOWED_NATIVE_NODE, HostArch, HostOs, HostProfile, HostTrust, NativeExecution,
-    NativeRunnerConfig, RunnerAccount, RunnerSessionState, SessionMode,
+    HostArch, HostOs, HostProfile, HostTrust, NativeExecution, NativeRunnerConfig, RunnerAccount,
+    RunnerSessionState, SessionMode,
 };
+
+const TEST_NATIVE_NODE: &str = "workstation-mac";
 use super::runtime::NativeRunner;
 use super::state::{DurableStore, LedgerRecord, SlotRecord};
 use super::system::{
@@ -1039,7 +1041,7 @@ fn test_config(root: &Path, script: PathBuf, source_dir: PathBuf) -> NativeRunne
     NativeRunnerConfig {
         execution: NativeExecution::Enabled,
         trust: HostTrust::Trusted,
-        node: Some(ALLOWED_NATIVE_NODE.into()),
+        node: Some(TEST_NATIVE_NODE.into()),
         primary_user: Some("nick".into()),
         runner_entrypoint: script,
         runner_source_dir: source_dir,
@@ -6231,8 +6233,8 @@ fn active_personal_desktop_policy_allows_nick_console_and_refuses_runner_gui_or_
         assert_eq!(err.code(), "ci.macos_runner_account_invalid");
     }
 
-    // 6. Explicit opt-in on any node other than `nick` (or None) is refused.
-    for denied_node in [None, Some("mini".to_owned()), Some("studio".to_owned())] {
+    // 6. Missing or invalid enrolled node name is refused.
+    for denied_node in [None, Some(String::new()), Some("bad node!".to_owned())] {
         let mut cfg = test_config(&root, script.clone(), source.clone());
         cfg.node = denied_node;
         let r = NativeRunner::with_host(
@@ -6810,7 +6812,7 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
     let wrong_key = SealKey::generate();
     let receipts = MemReceipts::default();
     let consumer = Arc::new(OrderConsumer {
-        node: ALLOWED_NATIVE_NODE.into(),
+        node: TEST_NATIVE_NODE.into(),
         journal: journal.clone(),
         seal: Arc::clone(&key),
         receipts: receipts.clone(),
@@ -6831,7 +6833,7 @@ async fn sealed_order_consumer_pipeline_enforces_auth_expiry_journal_overlap_cap
         Order::sealed(
             order_id.into(),
             action::CI_SCALESET_RUN.into(),
-            ALLOWED_NATIVE_NODE,
+            TEST_NATIVE_NODE,
             &params,
             expires_at,
             pub_key,

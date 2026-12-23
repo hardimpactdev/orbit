@@ -140,6 +140,7 @@ fn upgraded(s: &TestState, node: &str) {
                 .iter()
                 .map(|&c| c.to_owned())
                 .collect(),
+            apple_signing_team_id: None,
         },
     );
 }
@@ -383,6 +384,7 @@ async fn admission_refuses_without_a_pin_a_capable_technician_or_an_online_peer(
         orbit_proto::state::KnownRoles {
             known_roles: Some(orbit_proto::ROLES.iter().map(|&r| r.to_owned()).collect()),
             capabilities: vec![],
+            apple_signing_team_id: None,
         },
     );
     let (status, reply) = relocate(&s).await;

@@ -168,6 +168,14 @@ pub struct NodeState {
     /// Monotonic counter starting at 1 and incrementing on every [`NodeState`] put within one boot.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub seq: u64,
+    /// Policy-gated capabilities advertised dynamically by this node (merged into the serialized
+    /// `capabilities` array alongside [`crate::CAPABILITIES`]).
+    #[serde(skip)]
+    pub extra_capabilities: Vec<String>,
+    /// Apple Developer TeamIdentifier configured in this node's root-owned `apple-signing.toml`,
+    /// when `macos.app_sign` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple_signing_team_id: Option<String>,
 }
 
 /// Facts about the running agent itself, matching [`crate::Heartbeat`] so Hub can read them from
@@ -203,12 +211,18 @@ impl Serialize for NodeState {
             #[serde(flatten, serialize_with = "fields")]
             state: &'a NodeState,
             known_roles: &'static [&'static str],
-            capabilities: &'static [&'static str],
+            capabilities: Vec<&'a str>,
+        }
+        let mut capabilities: Vec<&str> = crate::CAPABILITIES.to_vec();
+        for cap in &self.extra_capabilities {
+            if !capabilities.contains(&cap.as_str()) {
+                capabilities.push(cap.as_str());
+            }
         }
         Report {
             state: self,
             known_roles: crate::ROLES,
-            capabilities: crate::CAPABILITIES,
+            capabilities,
         }
         .serialize(serializer)
     }
@@ -226,9 +240,13 @@ impl<'de> Deserialize<'de> for NodeState {
 pub struct KnownRoles {
     #[serde(default)]
     pub known_roles: Option<Vec<String>>,
-    /// The agent's [`crate::CAPABILITIES`]; empty for an agent built before reports carried them.
+    /// The agent's [`crate::CAPABILITIES`] plus any policy-gated dynamic node capabilities; empty
+    /// for an agent built before reports carried them.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Apple Developer TeamIdentifier advertised by a macOS node with `macos.app_sign` enabled.
+    #[serde(default)]
+    pub apple_signing_team_id: Option<String>,
 }
 
 impl KnownRoles {
@@ -384,6 +402,8 @@ mod tests {
             agent: None,
             boot_id: None,
             seq: 0,
+            extra_capabilities: Vec::new(),
+            apple_signing_team_id: None,
         }
     }
 
@@ -472,15 +492,32 @@ mod tests {
 
     #[test]
     fn reports_announce_dns_converge_and_an_older_agent_does_not() {
-        let report = serde_json::to_value(state()).unwrap();
+        let mut s = state();
+        s.extra_capabilities = vec![
+            crate::MACOS_APP_SIGN_CAPABILITY.into(),
+            crate::MACOS_APP_INSTALL_CAPABILITY.into(),
+            crate::MACOS_IOS_DELIVERY_CAPABILITY.into(),
+        ];
+        s.apple_signing_team_id = Some("TEAMID1234".into());
+        let report = serde_json::to_value(s).unwrap();
         let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
         assert!(known.supports(crate::DNS_CONVERGE_CAPABILITY));
         assert!(known.supports(crate::POLAR_CI_ARTIFACT_CAPABILITY));
+        assert!(known.supports(crate::MACOS_APP_SIGN_CAPABILITY));
+        assert!(known.supports(crate::MACOS_APP_INSTALL_CAPABILITY));
+        assert!(known.supports(crate::MACOS_IOS_DELIVERY_CAPABILITY));
+        assert_eq!(known.apple_signing_team_id.as_deref(), Some("TEAMID1234"));
         let mut legacy = report;
         legacy.as_object_mut().unwrap().remove("capabilities");
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("apple_signing_team_id");
         let known: KnownRoles = serde_json::from_value(legacy).unwrap();
         assert!(!known.supports(crate::DNS_CONVERGE_CAPABILITY));
         assert!(!known.supports(crate::POLAR_CI_ARTIFACT_CAPABILITY));
+        assert!(!known.supports(crate::MACOS_APP_SIGN_CAPABILITY));
+        assert_eq!(known.apple_signing_team_id, None);
         assert!(known.knows("dns"), "roles and capabilities are read apart");
     }
 

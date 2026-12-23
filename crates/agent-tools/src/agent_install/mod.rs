@@ -26,7 +26,7 @@
 #[cfg(target_os = "macos")]
 pub mod launchd;
 #[cfg(any(target_os = "macos", test))]
-mod macos_signature;
+pub mod macos_signature;
 pub mod runtime;
 pub mod swap;
 #[cfg(target_os = "linux")]

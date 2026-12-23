@@ -17,8 +17,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::macos_signing::{
-    ApprovedBundle, ApprovedHelper, SignedCefRuntimeBinding, TRUSTED_TEAM_ID,
-    designated_requirement_for, is_valid_source_commit,
+    ApprovedBundle, ApprovedHelper, SignedCefRuntimeBinding, designated_requirement_for,
+    is_valid_apple_team_id, is_valid_source_commit,
 };
 
 /// Maximum compressed `.app` ZIP archive size accepted by `macos.app_install` (1 GiB).
@@ -103,13 +103,13 @@ pub mod error_code {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedMacApp {
-    /// Commander desktop app (`Commander.app`, `com.nckrtl.conn`, team `9SVJ4SYB9B`). Receivers
-    /// also accept the legacy `Conn GPUI.app` name during the rename transition release; see
+    /// Commander desktop app (`Commander.app`, `com.nckrtl.conn`). Receivers also accept the
+    /// legacy `Conn GPUI.app` name during the rename transition release; see
     /// [`ApprovedMacApp::transition_legacy_app_names`].
     Commander,
-    /// Conn Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`, team `9SVJ4SYB9B`).
+    /// Conn Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`).
     Station,
-    /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, team `9SVJ4SYB9B`).
+    /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`).
     Orbit,
 }
 
@@ -160,14 +160,6 @@ impl ApprovedMacApp {
     #[must_use]
     pub const fn transition_legacy_app_names(self) -> &'static [&'static str] {
         self.bundle().transition_legacy_bundle_names()
-    }
-
-    /// Exact Apple Developer TeamIdentifier required on every signed target in this app.
-    #[must_use]
-    pub const fn team_id(self) -> &'static str {
-        match self {
-            Self::Commander | Self::Station | Self::Orbit => TRUSTED_TEAM_ID,
-        }
     }
 
     /// Exact `CFBundleExecutable` value expected in `Contents/Info.plist`.
@@ -287,10 +279,10 @@ impl ApprovedMacApp {
         }
     }
 
-    /// Strict Apple Developer ID designated requirement for the outer `.app` bundle.
+    /// Strict Apple Developer ID designated requirement for the outer `.app` bundle and `team_id`.
     #[must_use]
-    pub fn designated_requirement(self) -> String {
-        designated_requirement_for(self.bundle_id())
+    pub fn designated_requirement(self, team_id: &str) -> String {
+        designated_requirement_for(self.bundle_id(), team_id)
     }
 }
 
@@ -551,7 +543,7 @@ pub struct AppInstallOrder {
     pub expected_archive_bytes: u64,
     /// Expected `CFBundleIdentifier` and signed CodeDirectory identifier (must match one approved app identity).
     pub expected_bundle_id: String,
-    /// Expected Apple Developer TeamIdentifier (must match `9SVJ4SYB9B`).
+    /// Expected Apple Developer TeamIdentifier (`[A-Z0-9]{10}`).
     pub expected_team_id: String,
     /// Optional pinned signed CEF runtime metadata verified against `Contents/Info.plist`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -629,10 +621,9 @@ impl AppInstallOrder {
                 self.app
             ));
         }
-        let want_team_id = self.app.team_id();
-        if self.expected_team_id != want_team_id {
+        if !is_valid_apple_team_id(&self.expected_team_id) {
             return Err(format!(
-                "expected_team_id {:?} does not match trusted team {want_team_id:?}",
+                "expected_team_id {:?} must be a 10-character uppercase alphanumeric Apple Team ID",
                 self.expected_team_id
             ));
         }
@@ -786,7 +777,7 @@ mod tests {
             expected_archive_sha256: SAMPLE_SHA.into(),
             expected_archive_bytes: 42_000_000,
             expected_bundle_id: "com.nckrtl.conn".into(),
-            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_team_id: "TEAMID1234".into(),
             expected_cef_runtime: Some(
                 SignedCefRuntimeBinding::new(
                     CEF_VERSION,
@@ -899,7 +890,7 @@ mod tests {
         assert!(bad_bundle.validate().is_err());
 
         let mut bad_team = sample_order();
-        bad_team.expected_team_id = "EVILTEAM01".into();
+        bad_team.expected_team_id = "bad-team".into();
         assert!(bad_team.validate().is_err());
 
         // Commander must never allow restart_if_running = true.
@@ -919,7 +910,7 @@ mod tests {
             "https://[::1]/app.zip",
             "https://localhost/app.zip",
             "https://sub.localhost/app.zip",
-            "https://mini.local/app.zip",
+            "https://workstation.local/app.zip",
             "https://service.internal/app.zip",
             "https://user:pass@orbit-releases.eu-central.upcloudobjects.com/app.zip",
             "https://orbit-releases.eu-central.upcloudobjects.com/app.zip#frag",
@@ -942,7 +933,7 @@ mod tests {
         for bad_host in [
             "127.0.0.1",
             "localhost",
-            "mini.local",
+            "workstation.local",
             "*.example.com",
             "singlelabel",
         ] {
@@ -1053,7 +1044,6 @@ mod tests {
         assert_eq!(app.bundle_id(), "com.nckrtl.conn");
         assert_eq!(app.app_name(), "Commander.app");
         assert_eq!(app.transition_legacy_app_names(), &["Conn GPUI.app"]);
-        assert_eq!(app.team_id(), "9SVJ4SYB9B");
         assert_eq!(app.executable_name(), "conn-app");
         assert_eq!(app.main_executable_path(), "Contents/MacOS/conn-app");
         assert_eq!(app.icon_name(), "Conn");
@@ -1119,7 +1109,6 @@ mod tests {
         assert_eq!(app.bundle_id(), "com.nckrtl.conn-server");
         assert_eq!(app.app_name(), "Conn Server.app");
         assert!(app.transition_legacy_app_names().is_empty());
-        assert_eq!(app.team_id(), "9SVJ4SYB9B");
         assert_eq!(app.executable_name(), "conn-server");
         assert_eq!(app.main_executable_path(), "Contents/MacOS/conn-server");
         assert_eq!(app.icon_name(), "AppIcon");
@@ -1149,7 +1138,6 @@ mod tests {
         assert_eq!(app.bundle(), ApprovedBundle::Orbit);
         assert_eq!(app.bundle_id(), "dev.hardimpact.orbit");
         assert_eq!(app.app_name(), "Orbit.app");
-        assert_eq!(app.team_id(), "9SVJ4SYB9B");
         assert_eq!(app.executable_name(), "OrbitApp");
         assert_eq!(app.main_executable_path(), "Contents/MacOS/OrbitApp");
         assert_eq!(app.icon_name(), "Orbit");
@@ -1173,7 +1161,7 @@ mod tests {
             expected_archive_sha256: SAMPLE_SHA.into(),
             expected_archive_bytes: 3_500_000,
             expected_bundle_id: "dev.hardimpact.orbit".into(),
-            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_team_id: "TEAMID1234".into(),
             expected_cef_runtime: None,
             install_scope: MacAppInstallScope::Applications,
             restart_if_running: false,
@@ -1206,7 +1194,7 @@ mod tests {
             expected_archive_sha256: SAMPLE_SHA.into(),
             expected_archive_bytes: 18_500_000,
             expected_bundle_id: "com.nckrtl.conn-server".into(),
-            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_team_id: "TEAMID1234".into(),
             expected_cef_runtime: None,
             install_scope: MacAppInstallScope::Applications,
             restart_if_running: false,
@@ -1269,7 +1257,7 @@ mod tests {
         }
 
         let user_receipt = AppInstallReceipt {
-            install_path: "/Users/nick/Applications/Conn Server.app".into(),
+            install_path: "/Users/operator/Applications/Conn Server.app".into(),
             ..receipt
         };
         user_receipt

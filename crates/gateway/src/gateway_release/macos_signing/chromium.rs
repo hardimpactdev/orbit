@@ -42,14 +42,15 @@ use orbit_gateway_core::db::{
 use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::macos_signing::{
     ApprovedArtifact, ApprovedChromiumRelease, ChromiumTarget, RetainedOutcome,
-    SignArtifactRequest, SignError, SignedCefRuntimeBinding, SigningTimeouts, error_code,
-    hub_caller, sign_artifact_retained_with_timeouts,
+    SignArtifactRequest, SignError, SignedCefRuntimeBinding, SigningTimeouts,
+    configured_apple_team_id, error_code, hub_caller, resolve_signing_node_name,
+    sign_artifact_retained_with_timeouts, signing_node_hint,
 };
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
     ApprovedChromium, CEF_ASSET_NAME, CEF_FRAMEWORK_IDENTIFIER, CEF_FRAMEWORK_NAME, CEF_PLATFORM,
     CEF_RELEASE_TAG, CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA256, CEF_VERSION, ChromiumSignReceipt,
-    MAX_CEF_SIGNED_ZIP_BYTES, SIGNING_HOST, Sha256Hex, TRUSTED_TEAM_ID, is_valid_source_commit,
+    MAX_CEF_SIGNED_ZIP_BYTES, Sha256Hex, is_valid_apple_team_id, is_valid_source_commit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -557,38 +558,52 @@ pub(crate) async fn check_chromium_mini_ready(
     inspection: &ChromiumInspection,
     marker_commit: &str,
 ) -> db::Result<SigningFleetReadiness> {
-    let Some(node) = db::get_node(SIGNING_HOST).await? else {
+    let signing_node = match resolve_signing_node_name(gateway).await {
+        Ok(name) => name,
+        Err(err) => {
+            let code = match err {
+                SignError::NodeUnavailable { code, .. } => code,
+                SignError::PolicyViolation(_) => error_code::POLICY_VIOLATION,
+                _ => error_code::HOST_REFUSED,
+            };
+            return Ok(SigningFleetReadiness::NotConfigured {
+                code,
+                message: err.to_string(),
+            });
+        }
+    };
+    let Some(node) = db::get_node(&signing_node).await? else {
         return Ok(SigningFleetReadiness::NotConfigured {
             code: "node.not_found",
-            message: format!("approved signing node {SIGNING_HOST} is not registered"),
+            message: format!("approved signing node {signing_node} is not registered"),
         });
     };
     if node.platform != "macos" || !node.agent {
         return Ok(SigningFleetReadiness::NotConfigured {
             code: error_code::HOST_REFUSED,
-            message: format!("signing node {SIGNING_HOST} is not a managed macOS agent node"),
+            message: format!("signing node {signing_node} is not a managed macOS agent node"),
         });
     }
     if node.seal_key.is_none() {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "node.offline",
-            message: format!("signing node {SIGNING_HOST} has no recorded seal key yet"),
+            message: format!("signing node {signing_node} has no recorded seal key yet"),
         });
     }
-    let Some(hb) = gateway.presence.online_agent(SIGNING_HOST) else {
+    let Some(hb) = gateway.presence.online_agent(&signing_node) else {
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "node.offline",
-            message: format!("signing node {SIGNING_HOST} is offline or has no fresh heartbeat"),
+            message: format!("signing node {signing_node} is offline or has no fresh heartbeat"),
         });
     };
-    if gateway.locks.has_exclusive_node(SIGNING_HOST, None)
-        || db::has_running_node_operation(SIGNING_HOST).await?
+    if gateway.locks.has_exclusive_node(&signing_node, None)
+        || db::has_running_node_operation(&signing_node).await?
     {
         return Ok(SigningFleetReadiness::BusyNode);
     }
     if gateway
         .locks
-        .held(&Key::new(ResourceKind::MacosSigning, SIGNING_HOST))
+        .held(&Key::new(ResourceKind::MacosSigning, signing_node.as_str()))
     {
         return Ok(SigningFleetReadiness::BusySigning);
     }
@@ -600,7 +615,7 @@ pub(crate) async fn check_chromium_mini_ready(
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_updating",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} to finish active Technician swap"
+                "waiting for signing node {signing_node} to finish active Technician swap"
             ),
         });
     }
@@ -609,7 +624,7 @@ pub(crate) async fn check_chromium_mini_ready(
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_outdated",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} to report fresh Technician runtime_version with Chromium policy (version={:?})",
+                "waiting for signing node {signing_node} to report fresh Technician runtime_version with Chromium policy (version={:?})",
                 hb.version
             ),
         });
@@ -618,7 +633,7 @@ pub(crate) async fn check_chromium_mini_ready(
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_outdated",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} to report a 40-char commit runtime_version (got {running_sha:?})"
+                "waiting for signing node {signing_node} to report a 40-char commit runtime_version (got {running_sha:?})"
             ),
         });
     }
@@ -626,7 +641,7 @@ pub(crate) async fn check_chromium_mini_ready(
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_outdated",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} to run deployed Chromium policy {marker_commit} or safe descendant on main (running={running_sha})"
+                "waiting for signing node {signing_node} to run deployed Chromium policy {marker_commit} or safe descendant on main (running={running_sha})"
             ),
         });
     }
@@ -638,19 +653,19 @@ pub(crate) async fn check_chromium_mini_ready(
         return Ok(SigningFleetReadiness::WaitForPresence {
             code: "macos_signing.signer_outdated",
             message: format!(
-                "waiting for signing node {SIGNING_HOST} to finish updating Technician to green release {target_sha} (running={running_sha})"
+                "waiting for signing node {signing_node} to finish updating Technician to green release {target_sha} (running={running_sha})"
             ),
         });
     }
 
     if let Some(tool) =
-        tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+        tools::find(&signing_node, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
     {
         if matches!(tool.status.as_str(), "updating" | "installing") {
             return Ok(SigningFleetReadiness::WaitForPresence {
                 code: "macos_signing.signer_updating",
                 message: format!(
-                    "waiting for signing node {SIGNING_HOST} agent Tool status {:?} to finish",
+                    "waiting for signing node {signing_node} agent Tool status {:?} to finish",
                     tool.status
                 ),
             });
@@ -666,7 +681,7 @@ pub(crate) async fn check_chromium_mini_ready(
                 return Ok(SigningFleetReadiness::WaitForPresence {
                     code: "macos_signing.signer_outdated",
                     message: format!(
-                        "waiting for signing node {SIGNING_HOST} running binary digest to match confirmed Technician pin"
+                        "waiting for signing node {signing_node} running binary digest to match confirmed Technician pin"
                     ),
                 });
             }
@@ -926,12 +941,14 @@ where
     V: FnOnce(Sha256Hex, u64) -> VF + Send,
     VF: Future<Output = Result<(), ChromiumPublishError>> + Send,
 {
+    let target_node = signing_node_hint(gateway);
     if !gate_open().await? {
         return Ok(ReconcileOutcome::Idle);
     }
 
     if let Err(msg) = policy.validate() {
         record_audit_if_new(
+            target_node.as_deref(),
             policy,
             &policy.idempotency_key(),
             None,
@@ -951,6 +968,7 @@ where
         Ok(caller) => caller,
         Err(err) => {
             record_audit_if_new(
+                target_node.as_deref(),
                 policy,
                 &pin_key,
                 None,
@@ -993,6 +1011,7 @@ where
                 deadline,
             } => {
                 record_recoverable_if_new(
+                    target_node.as_deref(),
                     policy,
                     &last_key,
                     last_attempt,
@@ -1000,8 +1019,9 @@ where
                     last_operation_id,
                     &code,
                     &format!(
-                        "waiting until {} to retry Chromium signing after {code} on {SIGNING_HOST}",
-                        next_retry_at.to_rfc3339()
+                        "waiting until {} to retry Chromium signing after {code} on {}",
+                        next_retry_at.to_rfc3339(),
+                        target_node.as_deref().unwrap_or("signing node")
                     ),
                     next_retry_at,
                     None,
@@ -1018,6 +1038,7 @@ where
                 error_code: code,
             } => {
                 record_recovery_exhausted(
+                    target_node.as_deref(),
                     policy,
                     &last_key,
                     recovery.max_recovery_attempts,
@@ -1034,6 +1055,7 @@ where
                 error_code: code,
             } => {
                 record_audit_if_new(
+                    target_node.as_deref(),
                     policy,
                     &key,
                     None,
@@ -1067,6 +1089,7 @@ where
                     Ok((bytes, sha256, commit)) => (key, operation.id, bytes, sha256, commit, None),
                     Err(err) => {
                         record_audit_if_new(
+                            target_node.as_deref(),
                             policy,
                             &key,
                             None,
@@ -1085,12 +1108,13 @@ where
             ChromiumSlotState::InterruptedRetained { key, source_commit } => {
                 // Core's `recover_interrupted_retained` path: stage verified upstream tarball and
                 // call `sign_artifact_retained_with_timeouts` with the SAME key so core promotes
-                // the committed retained output without re-dispatching to `mini`.
+                // the committed retained output without re-dispatching to the signing node.
                 let (storage_root, staging_root) =
                     match prepare_private_roots(database_path).await? {
                         Ok(roots) => roots,
                         Err(err) => {
                             record_audit_if_new(
+                                target_node.as_deref(),
                                 policy,
                                 &key,
                                 None,
@@ -1120,6 +1144,7 @@ where
                     }
                     Err(UpstreamDownloadError::Integrity { code, message }) => {
                         record_audit_if_new(
+                            target_node.as_deref(),
                             policy,
                             &key,
                             None,
@@ -1140,6 +1165,7 @@ where
                     Ok(req) => req,
                     Err(err) => {
                         record_audit_if_new(
+                            target_node.as_deref(),
                             policy,
                             &key,
                             None,
@@ -1199,6 +1225,7 @@ where
                     }
                     Err(err) => {
                         record_audit_if_new(
+                            target_node.as_deref(),
                             policy,
                             &key,
                             None,
@@ -1233,13 +1260,13 @@ where
                 let candidate = match &inspection.discovery {
                     ChromiumDiscovery::None => return Ok(ReconcileOutcome::Idle),
                     ChromiumDiscovery::Rejected(err) => {
-                        record_rejection_if_new(policy, err).await?;
+                        record_rejection_if_new(target_node.as_deref(), policy, err).await?;
                         return Ok(ReconcileOutcome::Idle);
                     }
                     ChromiumDiscovery::Candidate(cand) => cand.clone(),
                 };
 
-                // Check fresh-heartbeat `mini` readiness BEFORE downloading 135 MiB upstream or
+                // Check fresh-heartbeat signing node readiness BEFORE downloading 135 MiB upstream or
                 // spending a signing key!
                 let presence = snapshot_mini_presence(gateway);
                 match check_chromium_mini_ready(
@@ -1263,9 +1290,10 @@ where
                             commit = %candidate.source_commit,
                             error_code = code,
                             %message,
-                            "deferring automatic Chromium signing until mini runs deployed policy"
+                            "deferring automatic Chromium signing until signing node runs deployed policy"
                         );
                         record_audit_if_new(
+                            target_node.as_deref(),
                             policy,
                             &key,
                             Some(&candidate),
@@ -1281,6 +1309,7 @@ where
                     }
                     SigningFleetReadiness::NotConfigured { code, message } => {
                         record_audit_if_new(
+                            target_node.as_deref(),
                             policy,
                             &key,
                             Some(&candidate),
@@ -1302,6 +1331,7 @@ where
                         Ok(roots) => roots,
                         Err(err) => {
                             record_audit_if_new(
+                                target_node.as_deref(),
                                 policy,
                                 &key,
                                 Some(&candidate),
@@ -1327,6 +1357,7 @@ where
                             "transient failure downloading pinned upstream CEF archive"
                         );
                         record_audit_if_new(
+                            target_node.as_deref(),
                             policy,
                             &key,
                             Some(&candidate),
@@ -1345,6 +1376,7 @@ where
                     }
                     Err(UpstreamDownloadError::Integrity { code, message }) => {
                         record_audit_if_new(
+                            target_node.as_deref(),
                             policy,
                             &key,
                             Some(&candidate),
@@ -1371,6 +1403,7 @@ where
                     Ok(req) => req,
                     Err(err) => {
                         record_audit_if_new(
+                            target_node.as_deref(),
                             policy,
                             &key,
                             Some(&candidate),
@@ -1423,6 +1456,7 @@ where
                             });
                         if !receipt_ok {
                             record_audit_if_new(
+                                Some(retained.signed.operation.node.as_str()),
                                 policy,
                                 &key,
                                 Some(&candidate),
@@ -1444,6 +1478,7 @@ where
                         let bytes_len = retained.signed.bytes();
                         let op_id = retained.signed.operation.id;
                         record_signed_event(
+                            Some(retained.signed.operation.node.as_str()),
                             policy,
                             &key,
                             Some(&candidate),
@@ -1486,6 +1521,7 @@ where
                     Err(err @ SignError::NodeUnavailable { .. }) => {
                         let presence = snapshot_mini_presence(gateway);
                         record_audit_if_new(
+                            target_node.as_deref(),
                             policy,
                             &key,
                             Some(&candidate),
@@ -1513,6 +1549,7 @@ where
                                 .to_std()
                                 .unwrap_or(Duration::from_millis(1));
                             record_recoverable_if_new(
+                                Some(operation.node.as_str()),
                                 policy,
                                 &key,
                                 attempt,
@@ -1530,6 +1567,7 @@ where
                             });
                         }
                         record_recovery_exhausted(
+                            Some(operation.node.as_str()),
                             policy,
                             &key,
                             recovery.max_recovery_attempts,
@@ -1552,6 +1590,7 @@ where
                             _ => None,
                         };
                         record_audit_if_new(
+                            target_node.as_deref(),
                             policy,
                             &key,
                             Some(&candidate),
@@ -1590,6 +1629,7 @@ where
                 "Chromium release asset {asset_id} is in fresh starter state (possible concurrent upload); scheduling transient retry"
             );
             record_audit_if_new(
+                target_node.as_deref(),
                 policy,
                 &signing_key,
                 ci_evidence.as_ref(),
@@ -1608,6 +1648,7 @@ where
         }
         Err(ChromiumPublishError::Unavailable(msg)) => {
             record_audit_if_new(
+                target_node.as_deref(),
                 policy,
                 &signing_key,
                 ci_evidence.as_ref(),
@@ -1626,6 +1667,7 @@ where
         }
         Err(err) => {
             record_audit_if_new(
+                target_node.as_deref(),
                 policy,
                 &signing_key,
                 ci_evidence.as_ref(),
@@ -1652,6 +1694,7 @@ where
                     "transient error publishing signed Chromium runtime; will recover from retained bytes"
                 );
                 record_audit_if_new(
+                    target_node.as_deref(),
                     policy,
                     &signing_key,
                     ci_evidence.as_ref(),
@@ -1670,6 +1713,7 @@ where
             }
             Err(err) => {
                 record_audit_if_new(
+                    target_node.as_deref(),
                     policy,
                     &signing_key,
                     ci_evidence.as_ref(),
@@ -1692,6 +1736,7 @@ where
         Ok(()) => {}
         Err(ChromiumPublishError::Unavailable(msg)) => {
             record_audit_if_new(
+                target_node.as_deref(),
                 policy,
                 &signing_key,
                 ci_evidence.as_ref(),
@@ -1719,6 +1764,7 @@ where
                 "public Chromium release download failed verification; failing closed"
             );
             record_audit_if_new(
+                target_node.as_deref(),
                 policy,
                 &signing_key,
                 ci_evidence.as_ref(),
@@ -1763,6 +1809,7 @@ where
         Ok(path) => path,
         Err(err) => {
             record_audit_if_new(
+                target_node.as_deref(),
                 policy,
                 &signing_key,
                 ci_evidence.as_ref(),
@@ -1779,6 +1826,7 @@ where
     };
 
     record_published_success(
+        target_node.as_deref(),
         policy,
         &signing_key,
         ci_evidence.as_ref(),
@@ -1840,7 +1888,7 @@ pub(crate) enum PublishedCefRuntime {
 ///    download verification succeeded for that exact `(operation_id, signed_sha256, signed_bytes)`.
 /// 3. Settled `Status::Succeeded` retained Chromium `Operation` referenced by a valid
 ///    `auto:chromium:<pin_hash>` (or `:r{k}`) idempotency slot under `caller_scope`, whose
-///    `ChromiumSignReceipt` matches `version`, `platform`, `team_id == 9SVJ4SYB9B`, input
+///    `ChromiumSignReceipt` matches `version`, `platform`, configured `team_id`, input
 ///    `upstream_sha256`/`upstream_bytes`, and output `sha256`/`bytes`.
 pub(crate) async fn resolve_verified_published_cef_binding(
     database_path: &Path,
@@ -2055,13 +2103,29 @@ pub(crate) async fn resolve_verified_published_cef_binding(
         }
     };
 
+    let env_team_id = match configured_apple_team_id() {
+        Ok(team_id) => team_id,
+        Err(message) => {
+            return Ok(PublishedCefRuntime::Invalid {
+                code: error_code::POLICY_VIOLATION,
+                message,
+            });
+        }
+    };
+    let input_team_id = op.input.get("team_id").and_then(Value::as_str);
+    let team_id_ok = is_valid_apple_team_id(&receipt.team_id)
+        && env_team_id
+            .as_deref()
+            .is_none_or(|expected| receipt.team_id == expected)
+        && input_team_id.is_none_or(|expected| receipt.team_id == expected);
+
     let expected_package_root = format!("conn-cef-{}-{}", policy.cef_version, policy.platform);
     let receipt_ok = receipt.chromium == ApprovedChromium::CefFrameworkArm64
         && receipt.cef_version == policy.cef_version
         && receipt.cef_version == meta.cef_version
         && receipt.platform == policy.platform
         && receipt.platform == meta.platform
-        && receipt.team_id == TRUSTED_TEAM_ID
+        && team_id_ok
         && receipt.package_root_name == expected_package_root
         && receipt.framework_name == CEF_FRAMEWORK_NAME
         && receipt.identifier == CEF_FRAMEWORK_IDENTIFIER
@@ -2227,6 +2291,7 @@ fn chromium_properties(
     reason = "internal Chromium audit helper recording signing completion"
 )]
 async fn record_signed_event(
+    target_node: Option<&str>,
     policy: &ChromiumPinPolicy,
     key: &str,
     ci: Option<&VerifiedChromiumRelease>,
@@ -2260,7 +2325,7 @@ async fn record_signed_event(
         message: None,
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(policy.idempotency_key()),
         operation_id: Some(operation_id.to_string()),
@@ -2273,6 +2338,7 @@ async fn record_signed_event(
 }
 
 async fn record_published_success(
+    target_node: Option<&str>,
     policy: &ChromiumPinPolicy,
     key: &str,
     ci: Option<&VerifiedChromiumRelease>,
@@ -2314,7 +2380,7 @@ async fn record_published_success(
         message: None,
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(policy.idempotency_key()),
         operation_id: Some(metadata.operation_id.to_string()),
@@ -2327,6 +2393,7 @@ async fn record_published_success(
 }
 
 async fn record_rejection_if_new(
+    target_node: Option<&str>,
     policy: &ChromiumPinPolicy,
     error: &ChromiumVerificationError,
 ) -> db::Result<()> {
@@ -2363,7 +2430,7 @@ async fn record_rejection_if_new(
         message: Some(orbit_redact::redact_credentials(&error.message)),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(target_id),
         operation_id: None,
@@ -2388,6 +2455,7 @@ async fn record_rejection_if_new(
     reason = "internal Chromium recoverable environmental refusal audit helper"
 )]
 async fn record_recoverable_if_new(
+    target_node: Option<&str>,
     policy: &ChromiumPinPolicy,
     key: &str,
     attempt: u32,
@@ -2440,7 +2508,7 @@ async fn record_recoverable_if_new(
         message: Some(orbit_redact::redact_credentials(message)),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(target_id),
         operation_id: Some(op_str),
@@ -2453,6 +2521,7 @@ async fn record_recoverable_if_new(
 }
 
 async fn record_recovery_exhausted(
+    target_node: Option<&str>,
     policy: &ChromiumPinPolicy,
     key: &str,
     max_recovery_attempts: u32,
@@ -2479,8 +2548,9 @@ async fn record_recovery_exhausted(
     if existing.is_some() {
         return Ok(());
     }
+    let node_label = target_node.unwrap_or("signing node");
     let msg = format!(
-        "exhausted {max_recovery_attempts} automatic Chromium signing recovery retries on {SIGNING_HOST} after {code}"
+        "exhausted {max_recovery_attempts} automatic Chromium signing recovery retries on {node_label} after {code}"
     );
     let mut props = chromium_properties(policy, key, ci, "failed", None);
     if let Some(map) = props.as_object_mut() {
@@ -2501,7 +2571,7 @@ async fn record_recovery_exhausted(
         message: Some(orbit_redact::redact_credentials(&msg)),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(target_id),
         operation_id: Some(op_str),
@@ -2518,6 +2588,7 @@ async fn record_recovery_exhausted(
     reason = "internal Chromium audit deduplication helper"
 )]
 async fn record_audit_if_new(
+    target_node: Option<&str>,
     policy: &ChromiumPinPolicy,
     key: &str,
     ci: Option<&VerifiedChromiumRelease>,
@@ -2558,7 +2629,7 @@ async fn record_audit_if_new(
         message: message.map(orbit_redact::redact_credentials),
         caller_node: None,
         caller_ip: None,
-        target_node: Some(SIGNING_HOST.into()),
+        target_node: target_node.map(str::to_owned),
         target_type: Some("macos_signing".into()),
         target_id: Some(target_id),
         operation_id: operation_id.map(|id| id.to_string()),

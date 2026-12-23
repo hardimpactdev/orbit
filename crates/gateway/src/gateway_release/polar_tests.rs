@@ -14,9 +14,12 @@ use orbit_gateway_core::operations;
 use orbit_proto::action;
 use orbit_proto::macos_signing::Sha256Hex;
 use orbit_proto::polar_release::{
-    APPROVED_REPOSITORY, DeliveryStatus, POLAR_CI_ARTIFACT_CAPABILITY, POLAR_HOST, PolarOrder,
-    PolarReceipt, error_code,
+    APPROVED_REPOSITORY, DeliveryStatus, POLAR_CI_ARTIFACT_CAPABILITY, PolarOrder, PolarReceipt,
+    error_code,
 };
+
+const POLAR_HOST: &str = "workstation-mac";
+const SIGNING_HOST: &str = "signer-mac";
 use orbit_proto::state::KnownRoles;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -147,6 +150,7 @@ fn set_nick_capabilities(gateway: &AppState, capabilities: Vec<String>) {
         KnownRoles {
             known_roles: None,
             capabilities,
+            apple_signing_team_id: None,
         },
     );
 }
@@ -336,7 +340,7 @@ async fn happy_path_prepare_and_deliver_binds_idempotency_and_replays_without_re
     assert_eq!(delivered.build_number, "145");
     assert_eq!(delivered.status, DeliveryStatus::Installed);
     assert!(!delivered.app_launched);
-    assert!(!gateway.locks.held(&polar_lock_key()));
+    assert!(!gateway.locks.held(&polar_lock_key(POLAR_HOST)));
 
     // Verify exact order IDs and wire sealing.
     let wire = agent.wire_orders();
@@ -391,7 +395,7 @@ async fn controls_block_disabled_automation_and_outdated_nick_agent(app: Applica
     .await;
 
     // 1. Outdated nick agent build is rejected before dispatch.
-    let readiness = check_polar_host_ready(&gateway, Some(AGENT_FRESH))
+    let readiness = check_polar_host_ready(&gateway, POLAR_HOST, Some(AGENT_FRESH))
         .await
         .expect("readiness");
     assert!(
@@ -583,7 +587,7 @@ async fn transient_errors_advance_fresh_steps_release_locks_and_catch_up_when_ni
     let bring_online = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(25)).await;
         // Lock MUST be released while nick is offline.
-        assert!(!gw_wake.locks.held(&polar_lock_key()));
+        assert!(!gw_wake.locks.held(&polar_lock_key(POLAR_HOST)));
         set_nick_capabilities(&gw_wake, vec![POLAR_CI_ARTIFACT_CAPABILITY.into()]);
         let mut hb = orbit_gateway_core::presence::test_beat(POLAR_HOST);
         hb.seal_key = seal_key;
@@ -649,7 +653,7 @@ async fn transient_errors_advance_fresh_steps_release_locks_and_catch_up_when_ni
     );
     // Settled transient markers were durably recorded in SQLite before finish pruned steps.
     assert!(saw_transient_steps.load(Ordering::SeqCst));
-    assert!(!gateway.locks.held(&polar_lock_key()));
+    assert!(!gateway.locks.held(&polar_lock_key(POLAR_HOST)));
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1058,7 +1062,6 @@ async fn active_phase_blocks_nick_fleet_overlap_allows_unrelated_work_and_releas
     app: Application,
 ) {
     use orbit_gateway_core::locks::{Key, ResourceKind};
-    use orbit_proto::macos_signing::SIGNING_HOST;
 
     record_serving().await;
     change(Change::Enable).await.expect("enable");
@@ -1077,8 +1080,8 @@ async fn active_phase_blocks_nick_fleet_overlap_allows_unrelated_work_and_releas
 
         // During ANY active phase dispatch, BOTH polar_lock_key and Node:nick must be held,
         // blocking fleet `tool.update` on nick while unrelated nodes and mini signing proceed.
-        assert!(locks_for_agent.held(&polar_lock_key()));
-        assert!(locks_for_agent.held(&polar_node_lock_key()));
+        assert!(locks_for_agent.held(&polar_lock_key(POLAR_HOST)));
+        assert!(locks_for_agent.held(&polar_node_lock_key(POLAR_HOST)));
         assert!(
             locks_for_agent
                 .try_claim_all(ResourceKind::Node, &[POLAR_HOST.to_owned()])
@@ -1160,7 +1163,7 @@ async fn active_phase_blocks_nick_fleet_overlap_allows_unrelated_work_and_releas
                     // Between retry attempts and between prepare -> deliver, BOTH locks must be
                     // released so fleet updates on nick can run and readiness never self-deadlocks.
                     let claim = locks_between
-                        .try_claim([polar_lock_key(), polar_node_lock_key()])
+                        .try_claim([polar_lock_key(POLAR_HOST), polar_node_lock_key(POLAR_HOST)])
                         .expect("locks must be released between attempts and phases");
                     drop(claim);
                     saw_released.store(true, Ordering::SeqCst);
@@ -1182,8 +1185,8 @@ async fn active_phase_blocks_nick_fleet_overlap_allows_unrelated_work_and_releas
     assert!(saw_locks_during_prepare.load(Ordering::SeqCst));
     assert!(saw_locks_during_deliver.load(Ordering::SeqCst));
     assert!(saw_released_between_attempts.load(Ordering::SeqCst));
-    assert!(!gateway.locks.held(&polar_lock_key()));
-    assert!(!gateway.locks.held(&polar_node_lock_key()));
+    assert!(!gateway.locks.held(&polar_lock_key(POLAR_HOST)));
+    assert!(!gateway.locks.held(&polar_node_lock_key(POLAR_HOST)));
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1272,8 +1275,8 @@ async fn agent_interrupted_prepare_advances_to_next_settled_step_and_succeeds(ap
             format!("{op_id}.macos.polar-release.deliver-0"),
         ]
     );
-    assert!(!gateway.locks.held(&polar_lock_key()));
-    assert!(!gateway.locks.held(&polar_node_lock_key()));
+    assert!(!gateway.locks.held(&polar_lock_key(POLAR_HOST)));
+    assert!(!gateway.locks.held(&polar_node_lock_key(POLAR_HOST)));
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1436,8 +1439,8 @@ async fn agent_interrupted_deliver_recovers_via_worker_ledger_and_refuses_ambigu
                 format!("{op_id}.macos.polar-release.deliver-1"),
             ]
         );
-        assert!(!gateway.locks.held(&polar_lock_key()));
-        assert!(!gateway.locks.held(&polar_node_lock_key()));
+        assert!(!gateway.locks.held(&polar_lock_key(POLAR_HOST)));
+        assert!(!gateway.locks.held(&polar_node_lock_key(POLAR_HOST)));
         assert!(!automation::is_paused().await.expect("is_paused"));
 
         match behavior {
@@ -2470,7 +2473,7 @@ async fn missing_ci_artifact_capability_blocks_dispatch_until_nick_advertises_it
     .await;
 
     set_nick_capabilities(&gateway, Vec::new());
-    let readiness = check_polar_host_ready(&gateway, Some(AGENT_FRESH))
+    let readiness = check_polar_host_ready(&gateway, POLAR_HOST, Some(AGENT_FRESH))
         .await
         .expect("readiness");
     match readiness {
@@ -2484,7 +2487,7 @@ async fn missing_ci_artifact_capability_blocks_dispatch_until_nick_advertises_it
     }
 
     set_nick_capabilities(&gateway, vec![POLAR_CI_ARTIFACT_CAPABILITY.into()]);
-    let ready = check_polar_host_ready(&gateway, Some(AGENT_FRESH))
+    let ready = check_polar_host_ready(&gateway, POLAR_HOST, Some(AGENT_FRESH))
         .await
         .expect("readiness");
     assert_eq!(ready, PolarHostReadiness::Ready);

@@ -14,8 +14,7 @@ use orbit_gateway_core::{
 };
 use orbit_proto::{
     InstallOutcome,
-    macos_signing::{SIGNING_HOST, Sha256Hex, is_valid_source_commit},
-    polar_release::POLAR_HOST,
+    macos_signing::{Sha256Hex, is_valid_source_commit},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,12 +28,9 @@ use crate::{
         self, Operation, Result,
         tools::{self, Release, Tool},
     },
-    gateway_release::{
-        macos_signing::auto::{
-            DARWIN_APP_BUNDLE_CAPABLE_COMMIT, MACOS_FIXED_PATH_AUDIT_COMMAND,
-            TRUSTED_BASELINE_SIGNER_COMMIT,
-        },
-        polar::polar_lock_key,
+    gateway_release::macos_signing::auto::{
+        DARWIN_APP_BUNDLE_CAPABLE_COMMIT, MACOS_FIXED_PATH_AUDIT_COMMAND,
+        TRUSTED_BASELINE_SIGNER_COMMIT,
     },
     github::release::Platform,
     locks::{Key, ResourceKind},
@@ -44,7 +40,44 @@ use crate::{
 use super::{Gate, Work, decode, json_error, promoted};
 
 /// Canonical canary macOS host that must be healthy, confirmed, and migrated before `mini`.
-const CANARY_MAC_HOST: &str = POLAR_HOST;
+/// Environment variable configuring comma-separated canary macOS node names that must be
+/// healthy, confirmed, and migrated before the signing node updates its Technician. Empty by
+/// default (no hardcoded canary gate).
+pub(crate) const ENV_CANARY_MAC_NODES: &str = "ORBIT_CANARY_MAC_NODES";
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_CANARY_MAC_NODES: Vec<String>;
+}
+
+#[cfg(test)]
+pub(crate) async fn with_test_canary_mac_nodes<F: std::future::Future>(
+    nodes: &[&str],
+    fut: F,
+) -> F::Output {
+    let owned = nodes.iter().map(|s| (*s).to_owned()).collect();
+    TEST_CANARY_MAC_NODES.scope(owned, fut).await
+}
+
+/// Returns the configured canary macOS nodes from [`ENV_CANARY_MAC_NODES`], or an empty list when
+/// unset.
+#[must_use]
+pub(crate) fn configured_canary_mac_nodes() -> Vec<String> {
+    #[cfg(test)]
+    if let Ok(overridden) = TEST_CANARY_MAC_NODES.try_with(Clone::clone) {
+        return overridden;
+    }
+    std::env::var(ENV_CANARY_MAC_NODES)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 
 /// Maximum bounded recovery retries per `(node, sha)` across all macOS `tool.update` attempts
 /// when interrupted by a Gateway restart, transient disconnect, unconfirmed swap, or busy helper.
@@ -932,7 +965,6 @@ async fn macos_node_busy_with(
         || gateway
             .locks
             .held(&Key::new(ResourceKind::CiScaleSet, format!("node:{node}")))
-        || (node == CANARY_MAC_HOST && gateway.locks.held(&polar_lock_key()))
     {
         return Ok(true);
     }
@@ -991,10 +1023,14 @@ async fn macos_node_busy_with(
     Ok(active_ci_set.is_some())
 }
 
-pub(crate) fn macos_node_priority(name: &str) -> (u8, &str) {
-    if name == CANARY_MAC_HOST {
+pub(crate) fn macos_node_priority<'a>(
+    name: &'a str,
+    canary_nodes: &[String],
+    signing_node: Option<&str>,
+) -> (u8, &'a str) {
+    if canary_nodes.iter().any(|c| c == name) {
         (0, name)
-    } else if name == SIGNING_HOST {
+    } else if signing_node == Some(name) {
         (2, name)
     } else {
         (1, name)
@@ -1588,9 +1624,13 @@ impl Batch {
                 batch.nodes.push(node.name);
             }
         }
-        batch
-            .macos
-            .sort_by(|a, b| macos_node_priority(&a.node).cmp(&macos_node_priority(&b.node)));
+        let canary_nodes = configured_canary_mac_nodes();
+        let signing_node = orbit_gateway_core::macos_signing::signing_node_hint(gateway);
+        batch.macos.sort_by(|a, b| {
+            macos_node_priority(&a.node, &canary_nodes, signing_node.as_deref()).cmp(
+                &macos_node_priority(&b.node, &canary_nodes, signing_node.as_deref()),
+            )
+        });
         Ok(batch)
     }
 
@@ -1715,9 +1755,20 @@ where
         return Ok(MacosWait::Idle);
     };
 
-    let canary_registered = db::get_node(CANARY_MAC_HOST)
-        .await?
-        .is_some_and(|node| node.platform == "macos" && node.agent);
+    let canary_nodes = configured_canary_mac_nodes();
+    let signing_node = orbit_gateway_core::macos_signing::signing_node_hint(gateway);
+    let mut registered_canaries: Vec<String> = Vec::new();
+    for canary in &canary_nodes {
+        if signing_node.as_deref() == Some(canary.as_str()) {
+            continue;
+        }
+        if db::get_node(canary)
+            .await?
+            .is_some_and(|node| node.platform == "macos" && node.agent)
+        {
+            registered_canaries.push(canary.clone());
+        }
+    }
 
     let mut cached_migration_eligibility: Option<MigrationEligibility> = None;
     let mut cached_app_bundle_eligibility: BTreeMap<String, MigrationEligibility> = BTreeMap::new();
@@ -1731,27 +1782,35 @@ where
     };
 
     for agent in agents {
-        if agent.node == SIGNING_HOST && canary_registered {
-            let canary_ready = macos_node_healthy_on(
-                gateway,
-                CANARY_MAC_HOST,
-                sha,
-                &pin.release.sha256,
-                expected_binary_sha256,
-            )
-            .await?
-                && has_completed_fixed_path_migration(CANARY_MAC_HOST).await?;
-            if !canary_ready {
-                tracing::info!(
-                    %sha,
-                    "deferring mini Technician update until canary nick is healthy, confirmed, and migrated"
-                );
-                if macos_node_busy(gateway, CANARY_MAC_HOST, NodeLockCheck::Include).await?
-                    && !busy_nodes.iter().any(|n| n == CANARY_MAC_HOST)
-                {
-                    busy_nodes.push(CANARY_MAC_HOST.to_owned());
+        if signing_node.as_deref() == Some(agent.node.as_str()) && !registered_canaries.is_empty() {
+            let mut deferred_by_canary = false;
+            for canary in &registered_canaries {
+                let canary_ready = macos_node_healthy_on(
+                    gateway,
+                    canary,
+                    sha,
+                    &pin.release.sha256,
+                    expected_binary_sha256,
+                )
+                .await?
+                    && has_completed_fixed_path_migration(canary).await?;
+                if !canary_ready {
+                    tracing::info!(
+                        %sha,
+                        signing_node = %agent.node,
+                        canary = %canary,
+                        "deferring signing node Technician update until configured canary is healthy, confirmed, and migrated"
+                    );
+                    if macos_node_busy(gateway, canary, NodeLockCheck::Include).await?
+                        && !busy_nodes.iter().any(|n| n == canary)
+                    {
+                        busy_nodes.push(canary.clone());
+                    }
+                    record_presence(canary);
+                    deferred_by_canary = true;
                 }
-                record_presence(CANARY_MAC_HOST);
+            }
+            if deferred_by_canary {
                 continue;
             }
         }

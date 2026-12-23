@@ -1,10 +1,10 @@
-//! Standalone Chromium (CEF) runtime signing execution on physical `mini`.
+//! Standalone Chromium (CEF) runtime signing execution on a physical signing Mac.
 //!
 //! Invokes the embedded trusted `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` staged
 //! root-owned immutable (`0400 root:wheel` + signing-user-only Darwin ACL) under `/Library/Developer/CommandLineTools/usr/bin/python3 -I`
 //! as the unprivileged active console `primary_user`, then independently inspects the sealed signed
 //! ZIP, verifies the script receipt against the sealed ZIP bytes, freshly re-extracts and runs
-//! `codesign` verification (team `9SVJ4SYB9B`, hardened runtime, secure timestamp, strict
+//! `codesign` verification (configured Apple Team ID, hardened runtime, secure timestamp, strict
 //! designated requirements, zero entitlements, library validation intact) on all 4 framework
 //! targets, and binds the re-extracted tree back to the sealed ZIP before create-once upload.
 
@@ -22,7 +22,7 @@ use orbit_proto::macos_signing::{
     CEF_FRAMEWORK_NAME, CEF_PYTHON_EXECUTABLE, CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA256,
     ChromiumSignOrder, ChromiumSignReceipt, MAX_CEF_ARCHIVE_ENTRIES, MAX_CEF_EXTRACTED_BYTES,
     MAX_CEF_SIGNED_ZIP_BYTES, MAX_CEF_UPSTREAM_BYTES, MIN_CEF_SIGNED_ZIP_BYTES, OutputObjectRef,
-    SIGNING_HOST, Sha256Hex, TRUSTED_TEAM_ID, designated_requirement_for, error_code,
+    Sha256Hex, designated_requirement_for, error_code,
 };
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -187,7 +187,7 @@ fn is_arm64_macho_dylib(bytes: &[u8]) -> bool {
 
 /// Proves execution runs on physical `mini` (never a VM, never another hostname) before touching
 /// archives or signing tools.
-pub(super) fn verify_physical_mini(tools: ToolContext<'_>) -> Result<(), ActionError> {
+pub(super) fn verify_physical_signing_host(tools: ToolContext<'_>) -> Result<(), ActionError> {
     let hv = tools.run(
         SYSCTL_PATH,
         &["-n", "kern.hv_vmm_present"],
@@ -209,10 +209,11 @@ pub(super) fn verify_physical_mini(tools: ToolContext<'_>) -> Result<(), ActionE
         error_code::HOST_REFUSED,
         "scutil LocalHostName",
     )?;
-    if local_host.stdout.trim() != SIGNING_HOST {
+    let local_name = local_host.stdout.trim();
+    if local_name.is_empty() {
         return Err(ActionError::coded(
             error_code::HOST_REFUSED,
-            format!("LocalHostName is not physical host {SIGNING_HOST}"),
+            "LocalHostName must be non-empty on physical signing host",
         ));
     }
 
@@ -223,10 +224,11 @@ pub(super) fn verify_physical_mini(tools: ToolContext<'_>) -> Result<(), ActionE
         error_code::HOST_REFUSED,
         "hostname -s",
     )?;
-    if short_host.stdout.trim() != SIGNING_HOST {
+    let short_name = short_host.stdout.trim();
+    if short_name.is_empty() || !local_name.eq_ignore_ascii_case(short_name) {
         return Err(ActionError::coded(
             error_code::HOST_REFUSED,
-            format!("hostname -s is not physical host {SIGNING_HOST}"),
+            "LocalHostName and hostname -s must be non-empty and consistent on physical signing host",
         ));
     }
     Ok(())
@@ -241,7 +243,7 @@ fn verify_python_interpreter(tools: ToolContext<'_>) -> Result<(), ActionError> 
         let meta = std::fs::metadata(PYTHON3_PATH).map_err(|_| {
             ActionError::coded(
                 error_code::HOST_REFUSED,
-                "Apple Command Line Tools python3 is unavailable on mini",
+                "Apple Command Line Tools python3 is unavailable on signing host",
             )
         })?;
         let mode = meta.mode() & 0o7777;
@@ -384,12 +386,17 @@ fn classify_chromium_script_failure(out: &ToolOutput) -> ActionError {
 
 /// Strictly validates the JSON receipt emitted by `mini_sign_chromium_runtime.py` and binds it to
 /// the order, pinned upstream digest, and sealed signed ZIP bytes/SHA-256.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validates every independent field of the Chromium signing script receipt"
+)]
 fn validate_script_receipt(
     receipt_val: &Value,
     stdout_text: &str,
     order: &ChromiumSignOrder,
     pin: UpstreamPin<'_>,
     pkg_root: &str,
+    team_id: &str,
     sealed_zip_bytes: u64,
     sealed_zip_sha: &str,
 ) -> Result<VerifiedScriptReceipt, ActionError> {
@@ -456,7 +463,7 @@ fn validate_script_receipt(
             "Chromium script receipt package_root_name mismatch",
         ));
     }
-    if req_str("team_id")? != TRUSTED_TEAM_ID {
+    if req_str("team_id")? != team_id {
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
             "Chromium script receipt team_id mismatch",
@@ -580,7 +587,7 @@ fn validate_script_receipt(
             t_obj.get("target_path").and_then(Value::as_str) == Some(expected.target_rel);
         let macho_ok = t_obj.get("macho_path").and_then(Value::as_str) == Some(expected.macho_rel);
         let id_ok = t_obj.get("identifier").and_then(Value::as_str) == Some(expected.identifier);
-        let team_ok = t_obj.get("team_id").and_then(Value::as_str) == Some(TRUSTED_TEAM_ID);
+        let team_ok = t_obj.get("team_id").and_then(Value::as_str) == Some(team_id);
         let runtime_ok = t_obj.get("hardened_runtime").and_then(Value::as_bool) == Some(true);
         let lv_ok = t_obj
             .get("library_validation_intact")
@@ -1348,18 +1355,19 @@ fn validate_signed_cef_tree(
     Ok(())
 }
 
-/// Executes one sealed standalone Chromium (CEF) runtime signing order on physical `mini`.
+/// Executes one sealed standalone Chromium (CEF) runtime signing order on a physical signing Mac.
 pub(super) fn run_chromium_sign_body(
     order: ChromiumSignOrder,
     objects: &dyn ObjectChannel,
     scratch: &SigningScratch,
     tools: ToolContext<'_>,
+    team_id: &str,
     controls: &RunControls,
     pin: UpstreamPin<'_>,
 ) -> Result<Value, ActionError> {
-    // 1. Prove physical `mini` (not a VM, exact LocalHostName and hostname -s) and root-owned
-    //    Apple Command Line Tools python3 (`-I`, Python 3.9+) before touching archives.
-    verify_physical_mini(tools)?;
+    // 1. Prove physical Mac host (not a VM, consistent LocalHostName and hostname -s) and
+    //    root-owned Apple Command Line Tools python3 (`-I`, Python 3.9+) before touching archives.
+    verify_physical_signing_host(tools)?;
     verify_python_interpreter(tools)?;
 
     // 2. Stream pinned upstream CEF `.tar.bz2` into root-owned immutable `in/cef-upstream.tar.bz2`
@@ -1423,6 +1431,8 @@ pub(super) fn run_chromium_sign_body(
         &[
             "-I",
             script_in_str,
+            "--team-id",
+            team_id,
             "--cef-archive",
             upstream_in_str,
             "--output-zip",
@@ -1482,6 +1492,7 @@ pub(super) fn run_chromium_sign_body(
         &order,
         pin,
         pkg_root,
+        team_id,
         final_bytes,
         &final_sha,
     )?;
@@ -1522,11 +1533,12 @@ pub(super) fn run_chromium_sign_body(
     let verify_pkg_root = scratch.verify_dir.join(pkg_root);
     for target in EXPECTED_CEF_TARGETS {
         let target_path = verify_pkg_root.join(target.target_rel);
-        let req = designated_requirement_for(target.identifier);
+        let req = designated_requirement_for(target.identifier, team_id);
         verify_signed_target(
             tools,
             &target_path,
             target.identifier,
+            team_id,
             &req,
             order.chromium.allowed_entitlements(),
             target.deep_verify,
@@ -1569,7 +1581,7 @@ pub(super) fn run_chromium_sign_body(
         package_root_name: pkg_root.to_owned(),
         framework_name: order.chromium.framework_name().to_owned(),
         identifier: order.chromium.identifier().to_owned(),
-        team_id: TRUSTED_TEAM_ID.to_owned(),
+        team_id: team_id.to_owned(),
         signed_identifiers: order
             .chromium
             .signed_identifiers()
@@ -1585,7 +1597,7 @@ pub(super) fn run_chromium_sign_body(
         },
     };
     receipt
-        .validate_against_with_upstream(&order, &objects.out_bucket(), pin.sha256)
+        .validate_against_with_upstream(&order, &objects.out_bucket(), pin.sha256, Some(team_id))
         .map_err(|err| ActionError::coded(error_code::VERIFY_FAILED, err))?;
 
     serde_json::to_value(receipt).map_err(|_| {
@@ -1652,9 +1664,12 @@ mod tests {
 </plist>"#
     }
 
+    const TEST_SIGNING_HOST: &str = "signer-mac";
+    const TEST_TEAM_ID: &str = "TEAMID1234";
+
     fn mini_root_host() -> HostState {
         HostState {
-            node: SIGNING_HOST.to_owned(),
+            node: TEST_SIGNING_HOST.to_owned(),
             is_macos: true,
             effective_uid: 0,
             console_uid: Some(501),
@@ -1663,6 +1678,14 @@ mod tests {
                 uid: 501,
                 gid: 20,
                 home: PathBuf::from("/Users/signer"),
+            }),
+            signing_policy: Some(super::super::policy_config::AppleSigningPolicy {
+                schema: 1,
+                identity: super::super::policy_config::AppleSigningIdentity {
+                    team_id: TEST_TEAM_ID.to_owned(),
+                    certificate_class: "Developer ID Application".to_owned(),
+                    notary_profiles: vec!["orbit-notary".to_owned()],
+                },
             }),
             simulate_unprivileged_fs: true,
         }
@@ -1912,7 +1935,7 @@ mod tests {
                         "target_path": t.target_rel,
                         "macho_path": t.macho_rel,
                         "identifier": t.identifier,
-                        "team_id": TRUSTED_TEAM_ID,
+                        "team_id": TEST_TEAM_ID,
                         "hardened_runtime": true,
                         "library_validation_intact": !self.faults.receipt_disable_lv,
                         "entitlements": if self.faults.receipt_extra_entitlement {
@@ -1942,7 +1965,7 @@ mod tests {
                 "target": EXPECTED_SCRIPT_TARGET,
                 "cache_key": format!("{CEF_VERSION}-{CEF_PLATFORM}"),
                 "package_root_name": pkg_root,
-                "team_id": TRUSTED_TEAM_ID,
+                "team_id": TEST_TEAM_ID,
                 "hardened_runtime": true,
                 "library_validation_intact": !self.faults.receipt_disable_lv,
                 "entitlements": if self.faults.receipt_extra_entitlement {
@@ -2028,7 +2051,9 @@ mod tests {
                 ),
                 SECURITY_PATH => ok(
                     self.faults.security_output.clone().unwrap_or_else(|| {
-                        "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Example Signer (9SVJ4SYB9B)\"\n     1 valid identities found\n".to_owned()
+                        format!(
+                            "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Example Signer ({TEST_TEAM_ID})\"\n     1 valid identities found\n"
+                        )
                     }),
                     String::new(),
                 ),
@@ -2048,7 +2073,7 @@ mod tests {
                         self.faults
                             .local_hostname
                             .clone()
-                            .unwrap_or_else(|| format!("{SIGNING_HOST}\n")),
+                            .unwrap_or_else(|| format!("{TEST_SIGNING_HOST}\n")),
                         String::new(),
                     )
                 }
@@ -2058,7 +2083,7 @@ mod tests {
                         self.faults
                             .short_hostname
                             .clone()
-                            .unwrap_or_else(|| format!("{SIGNING_HOST}\n")),
+                            .unwrap_or_else(|| format!("{TEST_SIGNING_HOST}\n")),
                         String::new(),
                     )
                 }
@@ -2090,8 +2115,10 @@ mod tests {
                         EMBEDDED_MINI_SIGN_CHROMIUM_PY,
                         "staged script bytes must match compiled-in mini_sign_chromium_runtime.py"
                     );
-                    assert_eq!(args.get(2).map(String::as_str), Some("--cef-archive"));
-                    let upstream_path = Path::new(&args[3]);
+                    assert_eq!(args.get(2).map(String::as_str), Some("--team-id"));
+                    assert_eq!(args.get(3).map(String::as_str), Some(TEST_TEAM_ID));
+                    assert_eq!(args.get(4).map(String::as_str), Some("--cef-archive"));
+                    let upstream_path = Path::new(&args[5]);
                     assert_eq!(
                         upstream_path
                             .parent()
@@ -2100,10 +2127,10 @@ mod tests {
                         Some("in"),
                         "upstream tar.bz2 must be staged under root-owned immutable in/"
                     );
-                    assert_eq!(args.get(4).map(String::as_str), Some("--output-zip"));
-                    let out_zip = Path::new(&args[5]);
-                    assert_eq!(args.get(6).map(String::as_str), Some("--receipt-json"));
-                    let out_receipt = Path::new(&args[7]);
+                    assert_eq!(args.get(6).map(String::as_str), Some("--output-zip"));
+                    let out_zip = Path::new(&args[7]);
+                    assert_eq!(args.get(8).map(String::as_str), Some("--receipt-json"));
+                    let out_receipt = Path::new(&args[9]);
 
                     if let Some(flag) = &self.faults.cancel_on_script {
                         flag.store(true, Ordering::Release);
@@ -2187,14 +2214,15 @@ mod tests {
                         ok(
                             String::new(),
                             format!(
-                                "Executable={}\nIdentifier={id}\nCodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1\nAuthority=Developer ID Application: Example Signer (9SVJ4SYB9B)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026 at 12:00:00 PM\nTeamIdentifier=9SVJ4SYB9B\n",
+                                "Executable={}\nIdentifier={id}\nCodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1\nAuthority=Developer ID Application: Example Signer ({TEST_TEAM_ID})\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026 at 12:00:00 PM\nTeamIdentifier={TEST_TEAM_ID}\n",
                                 target.display()
                             ),
                         )
                     } else if args.first().map(String::as_str) == Some("-d")
                         && args.get(1).map(String::as_str) == Some("-r-")
                     {
-                        let req = designated_requirement_for(id).replace("exists", "/* exists */");
+                        let req = designated_requirement_for(id, TEST_TEAM_ID)
+                            .replace("exists", "/* exists */");
                         ok(
                             format!("designated => {req}\n"),
                             format!("Executable={}\n", target.display()),
@@ -2258,7 +2286,7 @@ mod tests {
             .expect("embedded script must be UTF-8");
         assert!(src.contains(CEF_VERSION));
         assert!(src.contains(CEF_UPSTREAM_SHA256));
-        assert!(src.contains(TRUSTED_TEAM_ID));
+        assert!(src.contains("--team-id"));
         assert!(src.contains("--cef-archive"));
         assert!(src.contains("--output-zip"));
         assert!(src.contains("--receipt-json"));
@@ -2299,6 +2327,7 @@ mod tests {
             &objects,
             &scratch,
             tools,
+            TEST_TEAM_ID,
             &RunControls::default(),
             pin,
         )
@@ -2311,9 +2340,14 @@ mod tests {
             panic!("expected SignReceipt::Chromium");
         };
         receipt
-            .validate_against_with_upstream(&order, "orbit-out-mini", &upstream_sha)
+            .validate_against_with_upstream(
+                &order,
+                "orbit-out-mini",
+                &upstream_sha,
+                Some(TEST_TEAM_ID),
+            )
             .expect("receipt validates against order");
-        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert_eq!(receipt.team_id, TEST_TEAM_ID);
         assert_eq!(
             receipt.signed_identifiers,
             CEF_FRAMEWORK_NATIVE_IDENTIFIERS
@@ -2390,12 +2424,13 @@ mod tests {
             assert!(runner.calls.borrow().is_empty());
         }
 
-        // 2. Non-mini host refused before touching tools or object storage.
-        let mut wrong_host = mini_root_host();
-        wrong_host.node = "studio".to_owned();
+        // 2. Host without apple-signing.toml policy refused before touching tools or object storage.
+        let mut unconfigured_host = mini_root_host();
+        unconfigured_host.signing_policy = None;
         let objects = FakeObjects::with_input("sign-in-cef00001", Vec::new());
         let runner = FakeChromiumRunner::new(CEF_UPSTREAM_SHA256);
-        let err = run(&wrong_host, &objects, &runner, &valid_params).expect_err("non-mini host");
+        let err = run(&unconfigured_host, &objects, &runner, &valid_params)
+            .expect_err("host without signing policy");
         assert_eq!(err.code(), error_code::HOST_REFUSED);
         assert_eq!(*objects.download_calls.borrow(), 0);
         assert!(runner.calls.borrow().is_empty());
@@ -2616,6 +2651,7 @@ mod tests {
                 &objects,
                 &scratch,
                 tools,
+                TEST_TEAM_ID,
                 &RunControls::default(),
                 pin,
             )
@@ -2652,6 +2688,7 @@ mod tests {
             &objects,
             &scratch,
             tools,
+            TEST_TEAM_ID,
             &RunControls {
                 cancel: Some(cancel),
                 expires_at: None,

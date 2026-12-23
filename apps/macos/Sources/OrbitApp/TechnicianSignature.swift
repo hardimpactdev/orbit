@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Security
 
 /// Outcome of verifying a bundled `orbit-agent` executable against Orbit's closed
 /// Apple Developer ID Application signing policy (`ApprovedBinary::DarwinTechnician`).
@@ -29,18 +30,95 @@ enum CodesignRunError: Error, Equatable, Sendable {
 enum TechnicianSignatureVerifier {
     /// Exact macOS `codesign` binary path (never resolved from `PATH`).
     static let codesignPath = "/usr/bin/codesign"
-    static let trustedTeamID = "9SVJ4SYB9B"
     static let expectedIdentifier = "dev.hardimpact.orbit-agent"
     static let developerIDCAOID = "1.2.840.113635.100.6.2.6"
     static let developerIDApplicationOID = "1.2.840.113635.100.6.1.13"
-    static let expectedDesignatedRequirement =
-        "anchor apple generic and identifier \"\(expectedIdentifier)\" "
-        + "and certificate 1[field.\(developerIDCAOID)] exists "
-        + "and certificate leaf[field.\(developerIDApplicationOID)] exists "
-        + "and certificate leaf[subject.OU] = \"\(trustedTeamID)\""
+    static let infoPlistTeamIDKey = "OrbitTrustedTeamID"
 
     static let commandTimeoutSeconds: TimeInterval = 15
     static let outputLimitBytes = 64 * 1024
+
+    static func isValidTeamID(_ value: String) -> Bool {
+        let scalars = Array(value.unicodeScalars)
+        guard scalars.count == 10 else { return false }
+        return scalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A)
+        }
+    }
+
+    static func designatedRequirement(
+        identifier: String = expectedIdentifier,
+        teamID: String
+    ) -> String {
+        "anchor apple generic and identifier \"\(identifier)\" "
+            + "and certificate 1[field.\(developerIDCAOID)] exists "
+            + "and certificate leaf[field.\(developerIDApplicationOID)] exists "
+            + "and certificate leaf[subject.OU] = \"\(teamID)\""
+    }
+
+    struct TeamIDResolutionError: Error, Equatable, Sendable {
+        let message: String
+    }
+
+    /// Resolves the trusted Apple Developer Team ID from the running `Orbit.app` code signature
+    /// (`SecCodeCopySelf` -> `kSecCodeInfoTeamIdentifier`) or optional `Info.plist`
+    /// `OrbitTrustedTeamID`. Fails closed if unsigned or missing.
+    static func resolveTrustedTeamID(
+        selfTeamID: String? = currentProcessTeamID(),
+        plistTeamID: String? = Bundle.main.object(forInfoDictionaryKey: infoPlistTeamIDKey) as? String
+    ) -> Result<String, TeamIDResolutionError> {
+        if let raw = selfTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty
+        {
+            guard isValidTeamID(raw) else {
+                return .failure(TeamIDResolutionError(
+                    message: "The running Orbit.app signature reported an invalid TeamIdentifier."
+                ))
+            }
+            return .success(raw)
+        }
+        if let raw = plistTeamID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty
+        {
+            guard isValidTeamID(raw) else {
+                return .failure(TeamIDResolutionError(
+                    message: "Orbit.app Info.plist \(infoPlistTeamIDKey) is not a valid 10-character Apple Team ID."
+                ))
+            }
+            return .success(raw)
+        }
+        return .failure(TeamIDResolutionError(
+            message: "Cannot determine trusted Apple Team ID: Orbit.app is not signed with a TeamIdentifier and Info.plist \(infoPlistTeamIDKey) is unset."
+        ))
+    }
+
+    static func currentProcessTeamID() -> String? {
+        var code: SecCode?
+        guard SecCodeCopySelf(SecCSFlags(), &code) == errSecSuccess, let selfCode = code else {
+            return nil
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(selfCode, SecCSFlags(), &staticCode) == errSecSuccess,
+              let resolvedStaticCode = staticCode
+        else {
+            return nil
+        }
+        var infoRef: CFDictionary?
+        let status = SecCodeCopySigningInformation(
+            resolvedStaticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &infoRef
+        )
+        guard status == errSecSuccess,
+              let info = infoRef as? [String: Any],
+              let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String,
+              !teamID.isEmpty
+        else {
+            return nil
+        }
+        return teamID
+    }
 
     /// Verifies that `binaryPath` is a regular non-symlink file carrying a valid Apple Developer ID
     /// Application signature matching Orbit's Darwin Technician signing policy.
@@ -48,18 +126,30 @@ enum TechnicianSignatureVerifier {
         guard isRegularNonSymlinkFile(binaryPath) else {
             return .invalid("The bundled orbit-agent binary is missing or not a regular file.")
         }
-        return verify(binaryPath: binaryPath, run: runCodesign)
+        let trustedTeamID: String
+        switch resolveTrustedTeamID() {
+        case .success(let id):
+            trustedTeamID = id
+        case .failure(let error):
+            return .invalid(error.message)
+        }
+        return verify(binaryPath: binaryPath, trustedTeamID: trustedTeamID, run: runCodesign)
     }
 
     /// Runs the 4-step Developer ID Application verification sequence using `run`.
     static func verify(
         binaryPath: String,
+        trustedTeamID: String,
         run: ([String]) -> Result<CodesignOutput, CodesignRunError>
     ) -> TechnicianSignatureResult {
-        let testRequirement = "=\(expectedDesignatedRequirement)"
+        guard isValidTeamID(trustedTeamID) else {
+            return .invalid("Trusted Apple Team ID must be 10 uppercase ASCII alphanumeric characters.")
+        }
+        let expectedReq = designatedRequirement(identifier: expectedIdentifier, teamID: trustedTeamID)
+        let testRequirement = "=\(expectedReq)"
 
         // 1. Cryptographically verify signature integrity, Apple anchor, Developer ID CA
-        //    intermediate OID, Developer ID Application leaf OID, team 9SVJ4SYB9B, and identifier.
+        //    intermediate OID, Developer ID Application leaf OID, trusted team, and identifier.
         switch runChecked(
             run,
             arguments: [
@@ -89,7 +179,8 @@ enum TechnicianSignatureVerifier {
         }
         let detailsResult = verifySignatureDetails(
             "\(details.stdout)\n\(details.stderr)",
-            expectedIdentifier: expectedIdentifier
+            expectedIdentifier: expectedIdentifier,
+            trustedTeamID: trustedTeamID
         )
         if case .invalid = detailsResult {
             return detailsResult
@@ -105,7 +196,7 @@ enum TechnicianSignatureVerifier {
         }
         let requirementResult = verifyDesignatedRequirement(
             "\(requirement.stdout)\n\(requirement.stderr)",
-            expected: expectedDesignatedRequirement
+            expected: expectedReq
         )
         if case .invalid = requirementResult {
             return requirementResult
@@ -128,8 +219,12 @@ enum TechnicianSignatureVerifier {
 
     static func verifySignatureDetails(
         _ details: String,
-        expectedIdentifier: String = expectedIdentifier
+        expectedIdentifier: String = expectedIdentifier,
+        trustedTeamID: String
     ) -> TechnicianSignatureResult {
+        guard isValidTeamID(trustedTeamID) else {
+            return .invalid("Trusted Apple Team ID must be 10 uppercase ASCII alphanumeric characters.")
+        }
         var identifiers: [String] = []
         var teams: [String] = []
         var authorities: [String] = []
@@ -288,7 +383,7 @@ enum TechnicianSignatureVerifier {
 
     static func verifyDesignatedRequirement(
         _ output: String,
-        expected: String = expectedDesignatedRequirement
+        expected: String
     ) -> TechnicianSignatureResult {
         let prefix = "designated => "
         let lines = splitLines(output).compactMap { raw -> String? in

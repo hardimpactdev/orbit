@@ -1,20 +1,20 @@
-//! `macos.polar_release`: fail-closed Conn iOS artifact preparation and Polar in-place release on
-//! physical signing host `nick`.
+//! `macos.polar_release`: fail-closed Conn iOS artifact preparation and pinned-device in-place
+//! release on a configured physical macOS delivery host.
 //!
-//! Runs strictly under the root system LaunchDaemon on physical macOS host `nick`
-//! (`kern.hv_vmm_present == 0`, `LocalHostName == nick`, `hostname -s == nick`), requires a
-//! distinct non-root `primary_user` holding the active GUI Aqua console session, and drops
-//! privileges via `/bin/launchctl asuser` and `/usr/bin/sudo -n -H -u #<uid> -- /usr/bin/env -i ...`
-//! before running any Python or Apple tool.
+//! Runs strictly under the root system LaunchDaemon on a physical Mac with a valid root-owned
+//! `ios-delivery.toml` policy (`kern.hv_vmm_present == 0`, consistent `LocalHostName` and
+//! `hostname -s`), requires a distinct non-root `primary_user` holding the active GUI Aqua
+//! console session, and drops privileges via `/bin/launchctl asuser` and
+//! `/usr/bin/sudo -n -H -u #<uid> -- /usr/bin/env -i ...` before running any Python or Apple tool.
 //!
 //! - Embedded trusted `conn/apps/ios/scripts/ios_release.py` is staged into root-owned immutable
 //!   `in/ios_release.py` (`0400 root:wheel` + signing-user-only Darwin ACL) and run under
 //!   `/usr/local/bin/python3 -I`; untrusted source code is never executed on the host.
-//! - `phase = "prepare"` reads live Polar installed version/build and ledger high-water via
+//! - `phase = "prepare"` reads live device installed version/build and ledger high-water via
 //!   `ios_release.py status`, streams the Hub-staged CI-attested unsigned iOS `Conn.app` ZIP from
-//!   `nick`'s JetStream in-bucket, verifies `(sha256, bytes)`, validates ZIP containment +
-//!   `Info.plist` (`OrbitAppCommit == source_commit`) + thin arm64 iOS Mach-O, allocates and
-//!   persists a strictly monotonic decimal build number (`> max(installed_polar, 144,
+//!   the delivery host's JetStream in-bucket, verifies `(sha256, bytes)`, validates ZIP
+//!   containment + `Info.plist` (`OrbitAppCommit == source_commit`) + thin arm64 iOS Mach-O,
+//!   allocates and persists a strictly monotonic decimal build number (`> max(installed, 144,
 //!   local_high_water)`), extracts with `/usr/bin/ditto`, stamps ONLY `CFBundleVersion` via
 //!   `/usr/bin/plutil`, repacks with `/usr/bin/ditto`, verifies all non-`Info.plist` files are
 //!   byte-identical and all other `Info.plist` keys are unchanged, assembles immutable v2
@@ -22,7 +22,7 @@
 //!   with zero VMPal VMs.
 //! - `phase = "deliver"` revalidates the exact retained prepared run (all 7 order bindings plus
 //!   on-disk SHA-256 verification), refuses fresh signing after any ambiguous prior delivery, and
-//!   executes embedded `ios_release.py release` (`Conn-Release.xcent`, pinned Polar config,
+//!   executes embedded `ios_release.py release` (`Conn-Release.xcent`, pinned device config,
 //!   strictly newer build only, `app_launched: false`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,9 +41,9 @@ use orbit_proto::ActionError;
 use orbit_proto::macos_signing::Sha256Hex;
 use orbit_proto::polar_release::{
     APPROVED_REF, APPROVED_REPOSITORY, CLEANUP_MARGIN, DeliveryStatus, MAX_EVIDENCE_BYTES,
-    MAX_UNSIGNED_ARCHIVE_BYTES, POLAR_BASELINE_BUILD_NUMBER, POLAR_BUNDLE_ID, POLAR_HOST,
-    PolarObjectInput, PolarOrder, PolarReceipt, error_code, is_valid_marketing_version,
-    is_valid_release_id, parse_build_number,
+    MAX_UNSIGNED_ARCHIVE_BYTES, POLAR_BASELINE_BUILD_NUMBER, POLAR_BUNDLE_ID, PolarObjectInput,
+    PolarOrder, PolarReceipt, error_code, is_valid_marketing_version, is_valid_release_id,
+    parse_build_number,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,8 +53,12 @@ use zip::read::{ArchiveOffset, Config as ZipConfig, ZipArchive, ZipReadOptions};
 
 #[cfg(all(test, not(target_os = "macos")))]
 use crate::mac_app_sign as app_sign;
+#[cfg(all(test, not(target_os = "macos")))]
+use crate::mac_policy_config as policy_config;
 #[cfg(target_os = "macos")]
 use crate::macos::app_sign;
+#[cfg(target_os = "macos")]
+use crate::macos::policy_config;
 
 use app_sign::{
     CHMOD_PATH, CP_PATH, DITTO_PATH, LAUNCHCTL_PATH, MKDIR_PATH, ObjectChannel, PLUTIL_PATH,
@@ -64,7 +68,7 @@ use app_sign::{
     sanitize_error, u32_le,
 };
 
-/// Fixed system tool paths on `nick`. No `PATH` lookup, no shell, no caller override.
+/// Fixed system tool paths on the delivery Mac. No `PATH` lookup, no shell, no caller override.
 pub(crate) const PYTHON3_PATH: &str = "/usr/local/bin/python3";
 pub(crate) const SYSCTL_PATH: &str = "/usr/sbin/sysctl";
 pub(crate) const SCUTIL_PATH: &str = "/usr/sbin/scutil";
@@ -92,7 +96,7 @@ const MAIN_EXEC_REL: &str = "Conn";
 const INFO_PLIST_REL: &str = "Info.plist";
 const INFO_PLIST_BUNDLE_PATH: &str = "Conn.app/Info.plist";
 
-/// Process-wide non-blocking lock: at most one `macos.polar_release` order runs on `nick` at once.
+/// Process-wide non-blocking lock: at most one `macos.polar_release` order runs on the host at once.
 static POLAR_LOCK: Mutex<()> = Mutex::new(());
 
 /// Host identity and session state inspected before touching host state or Apple tools.
@@ -103,26 +107,35 @@ pub(crate) struct HostState {
     effective_uid: u32,
     console_uid: Option<u32>,
     primary_user: Option<SigningUser>,
+    delivery_policy: Option<policy_config::IosDeliveryPolicy>,
     #[cfg(test)]
     simulate_unprivileged_fs: bool,
 }
 
 impl HostState {
-    /// Snapshots and validates live host state directly from the OS (`geteuid(2)` and
-    /// `cfg!(target_os = "macos")`), enforcing actual effective UID 0 on `nick` with a distinct
-    /// active non-root `primary_user`.
+    /// Snapshots and validates live host state directly from the OS (`geteuid(2)`,
+    /// `cfg!(target_os = "macos")`, and root-owned `ios-delivery.toml`), enforcing actual
+    /// effective UID 0 with a distinct active non-root `primary_user`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn from_live_host(
         node: String,
+        state_dir: &Path,
         console_uid: Option<u32>,
         primary_user: Option<SigningUser>,
     ) -> Result<Self, ActionError> {
+        let delivery_policy = policy_config::load_ios_delivery(state_dir).map_err(|err| {
+            ActionError::coded(
+                error_code::HOST_REFUSED,
+                format!("invalid local ios-delivery.toml policy: {err}"),
+            )
+        })?;
         let state = Self {
             node,
             is_macos: cfg!(target_os = "macos"),
             effective_uid: current_effective_uid(),
             console_uid,
             primary_user,
+            delivery_policy,
             #[cfg(test)]
             simulate_unprivileged_fs: false,
         };
@@ -131,24 +144,32 @@ impl HostState {
     }
 }
 
-/// Validates host, node identity (`nick`), actual root daemon execution (`effective_uid == 0`),
-/// distinct non-root `primary_user`, and active GUI console session.
-pub(crate) fn authorize_host(state: &HostState) -> Result<&SigningUser, ActionError> {
+/// Validates host OS, root-owned `ios-delivery.toml` policy, actual root daemon execution
+/// (`effective_uid == 0`), distinct non-root `primary_user`, and active GUI console session.
+pub(crate) fn authorize_host(
+    state: &HostState,
+) -> Result<(&SigningUser, &policy_config::IosDeliveryPolicy), ActionError> {
     if !state.is_macos {
         return Err(ActionError::coded(
             error_code::HOST_REFUSED,
             "macos.polar_release runs on macOS only",
         ));
     }
-    if state.node != POLAR_HOST {
+    if state.node.trim().is_empty() {
+        return Err(ActionError::coded(
+            error_code::HOST_REFUSED,
+            "macos.polar_release requires an enrolled node name",
+        ));
+    }
+    let Some(policy) = state.delivery_policy.as_ref() else {
         return Err(ActionError::coded(
             error_code::HOST_REFUSED,
             format!(
-                "macos.polar_release is restricted to physical host {POLAR_HOST}, refusing node {}",
+                "macos.polar_release requires a root-owned ios-delivery.toml policy on node {}",
                 state.node
             ),
         ));
-    }
+    };
     #[cfg(not(test))]
     {
         let actual_euid = current_effective_uid();
@@ -173,7 +194,7 @@ pub(crate) fn authorize_host(state: &HostState) -> Result<&SigningUser, ActionEr
     let Some(user) = state.primary_user.as_ref() else {
         return Err(ActionError::coded(
             error_code::SESSION_UNAVAILABLE,
-            "configured unprivileged primary_user is required; root Polar signing is refused",
+            "configured unprivileged primary_user is required; root iOS signing is refused",
         ));
     };
     if user.uid == 0 || user.name.is_empty() || !user.home.is_absolute() {
@@ -188,7 +209,7 @@ pub(crate) fn authorize_host(state: &HostState) -> Result<&SigningUser, ActionEr
             "configured primary_user is not the active logged-in GUI console user",
         ));
     }
-    Ok(user)
+    Ok((user, policy))
 }
 
 /// Shared execution context for fixed system tools run as `primary_user` via mandatory privilege
@@ -286,9 +307,9 @@ impl ToolContext<'_> {
     }
 }
 
-/// Proves the live execution context is physical `nick` (not a VM) inside `primary_user`'s active
-/// Aqua GUI session before touching Polar state or Apple tools.
-fn verify_physical_nick(tools: ToolContext<'_>) -> Result<(), ActionError> {
+/// Proves the live execution context is a physical Mac (not a VM) inside `primary_user`'s active
+/// Aqua GUI session before touching iOS delivery state or Apple tools.
+fn verify_physical_delivery_host(tools: ToolContext<'_>) -> Result<(), ActionError> {
     let manager = tools.run(
         LAUNCHCTL_PATH,
         &["managername"],
@@ -299,7 +320,7 @@ fn verify_physical_nick(tools: ToolContext<'_>) -> Result<(), ActionError> {
     if manager.stdout.trim() != "Aqua" {
         return Err(ActionError::coded(
             error_code::SESSION_UNAVAILABLE,
-            "primary_user does not have an active Aqua GUI session on nick",
+            "primary_user does not have an active Aqua GUI session",
         ));
     }
 
@@ -324,10 +345,11 @@ fn verify_physical_nick(tools: ToolContext<'_>) -> Result<(), ActionError> {
         error_code::HOST_REFUSED,
         "scutil LocalHostName",
     )?;
-    if local_host.stdout.trim() != POLAR_HOST {
+    let local_name = local_host.stdout.trim();
+    if local_name.is_empty() {
         return Err(ActionError::coded(
             error_code::HOST_REFUSED,
-            format!("LocalHostName is not physical host {POLAR_HOST}"),
+            "LocalHostName must be non-empty on physical delivery host",
         ));
     }
 
@@ -338,10 +360,11 @@ fn verify_physical_nick(tools: ToolContext<'_>) -> Result<(), ActionError> {
         error_code::HOST_REFUSED,
         "hostname -s",
     )?;
-    if short_host.stdout.trim() != POLAR_HOST {
+    let short_name = short_host.stdout.trim();
+    if short_name.is_empty() || !local_name.eq_ignore_ascii_case(short_name) {
         return Err(ActionError::coded(
             error_code::HOST_REFUSED,
-            format!("hostname -s is not physical host {POLAR_HOST}"),
+            "LocalHostName and hostname -s must be non-empty and consistent on physical delivery host",
         ));
     }
     Ok(())
@@ -352,7 +375,7 @@ fn verify_physical_nick(tools: ToolContext<'_>) -> Result<(), ActionError> {
 /// Persistent host ledger stored under `<state_dir>/polar-release/ledger.json`.
 ///
 /// Deliberately tolerates legacy v1 fields (`active_clone`, `PreparedRecord::clone_name`) so
-/// existing state on `nick` upgrades cleanly with zero manual migration.
+/// existing host state upgrades cleanly with zero manual migration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PolarLedger {
     schema: u32,
@@ -760,11 +783,36 @@ fn stage_embedded_ios_release_py(
 fn run_ios_release_status(
     tools: ToolContext<'_>,
     script_path: &Path,
+    policy: &policy_config::IosDeliveryPolicy,
 ) -> Result<PolarStatusSnapshot, ActionError> {
     let script_str = path_str(script_path, error_code::PREPARE_FAILED)?;
+    let (_, device) = policy.primary_device().ok_or_else(|| {
+        ActionError::coded(
+            error_code::HOST_REFUSED,
+            "ios-delivery.toml defines no target device",
+        )
+    })?;
+    let team_id_arg = format!("--team-id={}", policy.identity.team_id);
+    let device_name_arg = format!("--device-name={}", device.name);
+    let config_dir_arg = format!("--config-dir={}", policy.identity.config_dir);
+    let expected_udid_arg = device
+        .udid
+        .as_deref()
+        .map(|udid| format!("--expected-udid={udid}"));
+    let mut args = vec![
+        "-I",
+        script_str,
+        "status",
+        team_id_arg.as_str(),
+        device_name_arg.as_str(),
+        config_dir_arg.as_str(),
+    ];
+    if let Some(udid_arg) = expected_udid_arg.as_deref() {
+        args.push(udid_arg);
+    }
     let out = tools.run_raw(
         PYTHON3_PATH,
-        &["-I", script_str, "status"],
+        &args,
         STATUS_TIMEOUT,
         error_code::UNAVAILABLE,
         "ios_release.py status",
@@ -908,7 +956,7 @@ fn classify_ios_release_failure(out: &ToolOutput, default_code: &'static str) ->
         Some("host_refused" | "vm_refused" | "wrong_platform" | "wrong_host") => {
             ActionError::coded(
                 error_code::HOST_REFUSED,
-                "ios_release.py refused execution host (requires physical nick)",
+                "ios_release.py refused execution host (requires physical Mac delivery host)",
             )
         }
         Some(
@@ -1681,12 +1729,12 @@ fn run_with_controls_inner(
         .validate()
         .map_err(|err| ActionError::coded(error_code::VALIDATION_FAILED, err))?;
 
-    let user = authorize_host(host)?;
+    let (user, policy) = authorize_host(host)?;
 
     let Ok(_polar_guard) = POLAR_LOCK.try_lock() else {
         return Err(ActionError::coded(
             error_code::BUSY,
-            "another macos.polar_release operation is already active on nick",
+            "another macos.polar_release operation is already active on this host",
         ));
     };
     check_not_fenced(controls)?;
@@ -1712,7 +1760,7 @@ fn run_with_controls_inner(
         controls,
     };
 
-    verify_physical_nick(tools)?;
+    verify_physical_delivery_host(tools)?;
 
     let store = PolarStore::open(state_dir)?;
     let _owner_lock = store.try_acquire_owner_lock()?;
@@ -1737,6 +1785,7 @@ fn run_with_controls_inner(
                 &scratch,
                 &store,
                 objects,
+                policy,
                 release_id,
                 source_commit,
                 ci_run_id,
@@ -1757,6 +1806,7 @@ fn run_with_controls_inner(
             tools,
             &scratch,
             &store,
+            policy,
             release_id,
             source_commit,
             ci_run_id,
@@ -1774,6 +1824,7 @@ fn run_prepare(
     scratch: &SigningScratch,
     store: &PolarStore,
     objects: &dyn ObjectChannel,
+    policy: &policy_config::IosDeliveryPolicy,
     release_id: String,
     source_commit: String,
     ci_run_id: u64,
@@ -1781,12 +1832,12 @@ fn run_prepare(
     ci_artifact_id: u64,
     input: PolarObjectInput,
 ) -> Result<Value, ActionError> {
-    // 1. Load ledger and query live Polar installed version/build + signing ledger high-water
+    // 1. Load ledger and query live target device installed version/build + signing ledger high-water
     //    BEFORE downloading or allocating a build number.
     let mut ledger = store.load_ledger(error_code::PREPARE_FAILED)?;
 
     let ios_script = stage_embedded_ios_release_py(scratch, error_code::PREPARE_FAILED)?;
-    let status = run_ios_release_status(tools, &ios_script)?;
+    let status = run_ios_release_status(tools, &ios_script, policy)?;
 
     let status_floor = POLAR_BASELINE_BUILD_NUMBER
         .max(status.installed_build)
@@ -1861,7 +1912,7 @@ fn run_prepare(
         });
     }
 
-    // 4. Stream the CI-verified unsigned ZIP from nick's JetStream in-bucket into root-owned
+    // 4. Stream the CI-verified unsigned ZIP from the host's JetStream in-bucket into root-owned
     //    immutable `in/input.zip` and verify exact `(bytes, sha256)` against the sealed order.
     check_not_fenced(tools.controls)?;
     let in_zip_path = scratch.in_file_path("input.zip");
@@ -2146,6 +2197,7 @@ fn run_deliver(
     tools: ToolContext<'_>,
     scratch: &SigningScratch,
     store: &PolarStore,
+    policy: &policy_config::IosDeliveryPolicy,
     release_id: String,
     source_commit: String,
     ci_run_id: u64,
@@ -2286,7 +2338,7 @@ fn run_deliver(
             // Ambiguous prior delivery: inspect Polar read-only via `status`. Proceed to
             // `ios_release.py release` ONLY when Polar ALREADY reports this exact build installed
             // matching our artifact (guaranteed idempotent recovery with ZERO fresh signing).
-            let live = run_ios_release_status(tools, &ios_script)?;
+            let live = run_ios_release_status(tools, &ios_script, policy)?;
             let polar_has_exact_build = live.installed_build == build_number
                 && live.installed_version == prep.marketing_version;
             let matches_retained_artifact = live.last_verified_install_unsigned_sha.as_deref()
@@ -2374,22 +2426,42 @@ fn run_deliver(
 
     // 5. Execute embedded `ios_release.py release` under `/usr/local/bin/python3 -I` as `primary_user`.
     let script_str = path_str(&ios_script, error_code::DELIVER_FAILED)?;
+    let (_, device) = policy.primary_device().ok_or_else(|| {
+        ActionError::coded(
+            error_code::HOST_REFUSED,
+            "ios-delivery.toml defines no target device",
+        )
+    })?;
     let release_budget = tools.remaining_budget()?;
+    let team_id_arg = format!("--team-id={}", policy.identity.team_id);
+    let device_name_arg = format!("--device-name={}", device.name);
+    let config_dir_arg = format!("--config-dir={}", policy.identity.config_dir);
+    let expected_udid_arg = device
+        .udid
+        .as_deref()
+        .map(|udid| format!("--expected-udid={udid}"));
+    let mut release_args = vec![
+        "-I",
+        script_str,
+        "release",
+        team_id_arg.as_str(),
+        device_name_arg.as_str(),
+        config_dir_arg.as_str(),
+        "--artifact",
+        user_zip_str,
+        "--evidence",
+        user_ev_str,
+        "--expected-sha256",
+        unsigned_sha256.as_str(),
+        "--expected-evidence-sha256",
+        evidence_sha256.as_str(),
+    ];
+    if let Some(udid_arg) = expected_udid_arg.as_deref() {
+        release_args.push(udid_arg);
+    }
     let out = tools.run_raw(
         PYTHON3_PATH,
-        &[
-            "-I",
-            script_str,
-            "release",
-            "--artifact",
-            user_zip_str,
-            "--evidence",
-            user_ev_str,
-            "--expected-sha256",
-            unsigned_sha256.as_str(),
-            "--expected-evidence-sha256",
-            evidence_sha256.as_str(),
-        ],
+        &release_args,
         release_budget,
         error_code::DELIVER_FAILED,
         "ios_release.py release",
@@ -2546,18 +2618,43 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    const TEST_DELIVERY_HOST: &str = "workstation-mac";
+    const TEST_TEAM_ID: &str = "TEAMID1234";
+    const TEST_DEVICE_NAME: &str = "dev-iphone";
+
+    fn test_ios_policy() -> policy_config::IosDeliveryPolicy {
+        let mut devices = BTreeMap::new();
+        devices.insert(
+            "primary".to_owned(),
+            policy_config::IosDeliveryDevice {
+                name: TEST_DEVICE_NAME.to_owned(),
+                udid: None,
+            },
+        );
+        policy_config::IosDeliveryPolicy {
+            schema: 1,
+            identity: policy_config::IosDeliveryIdentity {
+                team_id: TEST_TEAM_ID.to_owned(),
+                certificate_class: "Apple Development".to_owned(),
+                config_dir: "ios-signing".to_owned(),
+            },
+            devices,
+        }
+    }
+
     fn nick_root_host(home: PathBuf) -> HostState {
         HostState {
-            node: POLAR_HOST.into(),
+            node: TEST_DELIVERY_HOST.into(),
             is_macos: true,
             effective_uid: 0,
             console_uid: Some(501),
             primary_user: Some(SigningUser {
-                name: "nick".into(),
+                name: "operator".into(),
                 uid: 501,
                 gid: 20,
                 home,
             }),
+            delivery_policy: Some(test_ios_policy()),
             simulate_unprivileged_fs: true,
         }
     }
@@ -2844,8 +2941,8 @@ mod tests {
                     .faults
                     .local_host_name
                     .clone()
-                    .unwrap_or_else(|| "nick\n".into())),
-                HOSTNAME_PATH => ok("nick\n".into()),
+                    .unwrap_or_else(|| format!("{TEST_DELIVERY_HOST}\n"))),
+                HOSTNAME_PATH => ok(format!("{TEST_DELIVERY_HOST}\n")),
                 MKDIR_PATH => {
                     let dirs = if args.first().map(String::as_str) == Some("-m") {
                         &args[2..]
@@ -2951,9 +3048,9 @@ mod tests {
                             ok(json!({
                                 "schema": RESULT_SCHEMA,
                                 "status": "ok",
-                                "host": POLAR_HOST,
+                                "host": TEST_DELIVERY_HOST,
                                 "bundle_id": POLAR_BUNDLE_ID,
-                                "device_name": "Polar",
+                                "device_name": TEST_DEVICE_NAME,
                                 "polar_installed_version": "0.1.0",
                                 "polar_installed_build": build,
                                 "ledger_high_water_build": self.faults.ledger_high_water_build,
@@ -3178,11 +3275,11 @@ mod tests {
         let order = prepare_order_for(SAMPLE_COMMIT, 100, 1, obj_key, &good_zip);
         let params = serde_json::to_value(&order).unwrap();
 
-        // 1. Non-nick node refused.
-        let mut wrong_node = host.clone();
-        wrong_node.node = "mini".into();
+        // 1. Missing ios-delivery.toml policy refused.
+        let mut missing_policy = host.clone();
+        missing_policy.delivery_policy = None;
         let err = run_with_controls(
-            &wrong_node,
+            &missing_policy,
             &state_dir,
             Some(&FakeObjectChannel::with_object(obj_key, good_zip.clone())),
             &FakePolarTools::new(ToolFaults::default()),

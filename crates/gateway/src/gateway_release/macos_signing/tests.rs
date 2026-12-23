@@ -12,9 +12,14 @@ use laravel::Application;
 use orbit_gateway_core::access::TrustedProxies;
 use orbit_gateway_core::macos_signing::{APPROVED_REPOSITORY, ReleaseTarget, error_code};
 use orbit_proto::macos_signing::{
-    AppSignOrder, AppSignReceipt, OutputObjectRef, SIGNING_HOST, Sha256Hex, TRUSTED_TEAM_ID,
+    AppSignOrder, AppSignReceipt, MACOS_APP_SIGN_CAPABILITY, OutputObjectRef, Sha256Hex,
 };
+use orbit_proto::state::KnownRoles;
 use orbit_proto::{ActionError, action, object};
+
+const SIGNING_HOST: &str = "signer-mac";
+const TRUSTED_TEAM_ID: &str = "TEAMID1234";
+const OPERATOR_NODE: &str = "workstation-mac";
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tower::ServiceExt as _;
@@ -53,7 +58,8 @@ fn test_public_key_hex() -> &'static str {
 }
 
 fn sign_approval(key: &SigningKey, spec: &StationProofSpec, timestamp_unix: i64) -> String {
-    let payload = canonical_approval_bytes(spec, timestamp_unix);
+    let operator = spec.operator_node.unwrap_or(OPERATOR_NODE);
+    let payload = canonical_approval_bytes(spec, operator, TRUSTED_TEAM_ID, timestamp_unix);
     let sig = key.sign(payload.as_bytes());
     base64::engine::general_purpose::STANDARD.encode(sig.to_bytes())
 }
@@ -73,6 +79,7 @@ fn fixture_proof_spec(unsigned_bytes: &'static [u8]) -> StationProofSpec {
         .into_boxed_str(),
     );
     StationProofSpec {
+        operator_node: Some(OPERATOR_NODE),
         unsigned_bytes: unsigned_bytes.len() as u64,
         unsigned_sha256: digest,
         idempotency_key: key,
@@ -163,7 +170,7 @@ fn proof_signing_app() -> Application {
     )
 }
 
-async fn seed_mini(agent: &Agent) {
+async fn seed_mini(gateway: &AppState, agent: &Agent) {
     let seal = agent.seal_key(SIGNING_HOST);
     db::sql(
         "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, seal_key, created_at)
@@ -180,33 +187,42 @@ async fn seed_mini(agent: &Agent) {
     crate::presence::test_heartbeat(SIGNING_HOST, Utc::now())
         .await
         .expect("heartbeat mini");
+    gateway.node_states.record_known_roles(
+        SIGNING_HOST,
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+            apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+        },
+    );
 }
 
 async fn seed_nick(grant_gateway: bool, grant_mini: bool) {
     let now = Utc::now();
     db::sql(
         "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, wireguard_public_key, created_at)
-         VALUES ('nick', ?1, ?1, 'macos', 1, ?2, ?3)",
+         VALUES (?1, ?2, ?2, 'macos', 1, ?3, ?4)",
     )
-    .expect("insert nick")
+    .expect("insert operator")
+    .bind(OPERATOR_NODE)
     .bind(NICK_IP.to_string())
     .bind(NICK_WG_KEY)
     .bind(db::ts(now))
     .statement()
     .await
-    .expect("insert nick");
-    crate::presence::test_heartbeat("nick", now)
+    .expect("insert operator");
+    crate::presence::test_heartbeat(OPERATOR_NODE, now)
         .await
-        .expect("heartbeat nick");
+        .expect("heartbeat operator");
     if grant_gateway {
-        db::access::add_grant("nick", SERVING_NODE, now)
+        db::access::add_grant(OPERATOR_NODE, SERVING_NODE, now)
             .await
-            .expect("grant nick -> gateway");
+            .expect("grant operator -> gateway");
     }
     if grant_mini {
-        db::access::add_grant("nick", SIGNING_HOST, now)
+        db::access::add_grant(OPERATOR_NODE, SIGNING_HOST, now)
             .await
-            .expect("grant nick -> mini");
+            .expect("grant operator -> signer");
     }
 }
 
@@ -261,12 +277,10 @@ fn production_proof_pins_and_timeouts_are_exact_and_distinct_from_test_key() {
         spec.route,
         "/api/v1/internal/macos-signing/proof/agent-station-0.7.7"
     );
-    assert_eq!(spec.operator_node, "nick");
+    assert_eq!(spec.operator_node, None);
     assert_eq!(spec.target, ReleaseTarget::AgentStation);
     assert_eq!(spec.target.policy().bundle_name(), "Conn Server.app");
     assert_eq!(spec.target.policy().bundle_id(), "com.nckrtl.conn-server");
-    assert_eq!(spec.target.policy().team_id, "9SVJ4SYB9B");
-    assert_eq!(spec.target.policy().signing_node, "mini");
     assert_eq!(
         spec.target.policy().helper_layouts,
         &[
@@ -306,18 +320,18 @@ fn production_proof_pins_and_timeouts_are_exact_and_distinct_from_test_key() {
     );
 
     // Canonical approval payload binds the exact production route and immutable artifact pins.
-    let msg = canonical_approval_bytes(&spec, 1_797_353_200);
+    let msg = canonical_approval_bytes(&spec, OPERATOR_NODE, TRUSTED_TEAM_ID, 1_797_353_200);
     assert_eq!(
         msg,
         concat!(
             "orbit-macos-signing-proof-v1\n",
             "POST /api/v1/internal/macos-signing/proof/agent-station-0.7.7\n",
-            "caller=nick\n",
+            "caller=workstation-mac\n",
             "repository=hardimpactdev/orbit\n",
             "target=agent-station\n",
             "bundle=Conn Server.app\n",
             "bundle_id=com.nckrtl.conn-server\n",
-            "team_id=9SVJ4SYB9B\n",
+            "team_id=TEAMID1234\n",
             "version=0.7.7\n",
             "commit=a45eea0f8018a427559b236e70d9c4165bebef39\n",
             "unsigned_bytes=19667715\n",
@@ -417,7 +431,7 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
 
     // Generic `node:action` cannot dispatch `macos.app_sign`.
     let action_resp = app
-        .post("/api/v1/nodes/mini/actions")
+        .post(format!("/api/v1/nodes/{SIGNING_HOST}/actions"))
         .with_ip(SERVING_IP)
         .json(json!({"kind": action::MACOS_APP_SIGN, "params": {}}))
         .await;
@@ -436,7 +450,7 @@ async fn proof_route_https_ingress_path_binding_old_path_404_and_no_api_middlewa
 
     let s = state(&app).await;
     let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-    seed_mini(&agent).await;
+    seed_mini(&s, &agent).await;
     seed_nick(true, true).await;
 
     let spec = fixture_proof_spec(UNSIGNED_ZIP);
@@ -584,7 +598,7 @@ async fn proof_route_signs_over_https_trusted_proxy_and_enforces_durable_one_sho
 ) {
     let s = state(&app).await;
     let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-    seed_mini(&agent).await;
+    seed_mini(&s, &agent).await;
     seed_nick(true, true).await;
 
     let spec = fixture_proof_spec(UNSIGNED_ZIP);
@@ -746,7 +760,7 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
 ) {
     let s = state(&app).await;
     let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-    seed_mini(&agent).await;
+    seed_mini(&s, &agent).await;
 
     let spec = fixture_proof_spec(UNSIGNED_ZIP);
     let now = TEST_NOW;
@@ -861,7 +875,7 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
     assert_eq!(body["error"]["code"], error_code::CALLER_FORBIDDEN);
 
     // Grant only to active gateway (`hub-2`), missing `mini` grant -> refused.
-    db::access::add_grant("nick", "hub-2", Utc::now())
+    db::access::add_grant(OPERATOR_NODE, "hub-2", Utc::now())
         .await
         .expect("grant nick -> hub-2");
     let only_gw = proof_request_builder(&spec, now, &test_signing_key())
@@ -873,11 +887,12 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
     assert_eq!(body["error"]["code"], error_code::CALLER_FORBIDDEN);
 
     // Grant `mini` as well, then remove `wireguard_public_key` -> refused.
-    db::access::add_grant("nick", SIGNING_HOST, Utc::now())
+    db::access::add_grant(OPERATOR_NODE, SIGNING_HOST, Utc::now())
         .await
         .expect("grant nick -> mini");
-    db::sql("UPDATE nodes SET wireguard_public_key = NULL WHERE name = 'nick'")
+    db::sql("UPDATE nodes SET wireguard_public_key = NULL WHERE name = ?1")
         .expect("clear wg key")
+        .bind(OPERATOR_NODE)
         .update()
         .await
         .expect("clear wg key");
@@ -890,9 +905,10 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
     assert_eq!(body["error"]["code"], error_code::CALLER_FORBIDDEN);
 
     // Restore WG key, set platform to `linux` -> refused.
-    db::sql("UPDATE nodes SET wireguard_public_key = ?1, platform = 'linux' WHERE name = 'nick'")
+    db::sql("UPDATE nodes SET wireguard_public_key = ?1, platform = 'linux' WHERE name = ?2")
         .expect("set linux")
         .bind(NICK_WG_KEY)
+        .bind(OPERATOR_NODE)
         .update()
         .await
         .expect("set linux");
@@ -912,7 +928,7 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
 async fn proof_route_denies_all_browsers_and_untrusted_hosts(app: Application) {
     let s = state(&app).await;
     let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-    seed_mini(&agent).await;
+    seed_mini(&s, &agent).await;
     seed_nick(true, true).await;
 
     let spec = fixture_proof_spec(UNSIGNED_ZIP);
@@ -988,7 +1004,7 @@ async fn proof_route_enforces_ed25519_approval_freshness_expiry_and_rejects_unpi
 ) {
     let s = state(&app).await;
     let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-    seed_mini(&agent).await;
+    seed_mini(&s, &agent).await;
     seed_nick(true, true).await;
 
     let override_svc = app.resolve::<TestProofOverride>().await;
@@ -1192,7 +1208,7 @@ async fn proof_route_enforces_ed25519_approval_freshness_expiry_and_rejects_unpi
             HeaderName::from_static(PROOF_SIGNATURE_HEADER),
             HeaderValue::from_str(&sign_approval(&test_signing_key(), &spec, boundary_ts)).unwrap(),
         );
-        verify_operator_approval(&hdrs, &spec, now)
+        verify_operator_approval(&hdrs, &spec, OPERATOR_NODE, TRUSTED_TEAM_ID, now)
             .expect("boundary timestamp within window must validate");
     }
 
@@ -1255,7 +1271,7 @@ async fn proof_route_rejects_malformed_requests_wrong_length_and_wrong_digest_be
 ) {
     let s = state(&app).await;
     let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-    seed_mini(&agent).await;
+    seed_mini(&s, &agent).await;
     seed_nick(true, true).await;
 
     let spec = fixture_proof_spec(UNSIGNED_ZIP);
@@ -1523,7 +1539,7 @@ async fn proof_route_rejects_malformed_requests_wrong_length_and_wrong_digest_be
 async fn proof_route_handles_concurrent_in_flight_and_caller_disconnect_cleanly(app: Application) {
     let s = state(&app).await;
     let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-    seed_mini(&agent).await;
+    seed_mini(&s, &agent).await;
     seed_nick(true, true).await;
 
     let spec = fixture_proof_spec(UNSIGNED_ZIP);
@@ -1630,7 +1646,7 @@ async fn proof_route_failure_and_timeout_prevent_arbitrary_retries(app: Applicat
         .scope(async || {
             let s = state(&failing_app).await;
             let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-            seed_mini(&agent).await;
+            seed_mini(&s, &agent).await;
             seed_nick(true, true).await;
 
             let spec = fixture_proof_spec(UNSIGNED_ZIP);
@@ -1702,7 +1718,7 @@ async fn proof_route_failure_and_timeout_prevent_arbitrary_retries(app: Applicat
 async fn proof_route_timeout_returns_504_and_never_retries(app: Application) {
     let s = state(&app).await;
     let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-    seed_mini(&agent).await;
+    seed_mini(&s, &agent).await;
     seed_nick(true, true).await;
 
     let spec = fixture_proof_spec(UNSIGNED_ZIP);
@@ -1750,7 +1766,7 @@ async fn release_layer_signs_station_refuses_commander_and_enforces_hub_authorit
 ) {
     let s = state(&app).await;
     let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-    seed_mini(&agent).await;
+    seed_mini(&s, &agent).await;
     seed_nick(true, true).await;
 
     // Commander release execution is explicitly refused pending owner decision.
@@ -1825,7 +1841,7 @@ async fn repeated_requests_never_return_200_json_and_preserve_http_status_and_co
 ) {
     let s = state(&app).await;
     let agent = Arc::clone(s.bus.agent().expect("fake agent"));
-    seed_mini(&agent).await;
+    seed_mini(&s, &agent).await;
     let hub = hub_caller(&s).await.expect("hub caller");
 
     // 1. Original Agent Station signing succeeds with 200 application/zip.
@@ -1998,7 +2014,7 @@ async fn repeated_failed_signing_returns_original_code_and_http_status(app: Appl
     let ts = state(&app).await;
     let mut s = (*ts).clone();
     s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Arc::clone(&agent)));
-    seed_mini(&agent).await;
+    seed_mini(&s, &agent).await;
     let hub = hub_caller(&s).await.expect("hub caller");
 
     for (idx, (code, expected_status)) in [

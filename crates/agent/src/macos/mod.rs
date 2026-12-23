@@ -11,9 +11,10 @@ pub mod lan_peers;
 mod metrics;
 pub mod nats;
 pub(crate) mod polar_release;
+pub(crate) mod policy_config;
 mod providers;
 pub(super) mod proxy_job;
-// Native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
+// Native macOS CI Scale Set runner (disabled by default; explicit opt-in via host config/env).
 pub(crate) mod scaleset;
 pub mod sync;
 mod vmpal;
@@ -923,7 +924,8 @@ async fn serve(
     Ok(())
 }
 
-/// Builds the disabled-by-default [`scaleset::NativeRunnerConfig`] from persisted `config.json`.
+/// Builds the disabled-by-default [`scaleset::NativeRunnerConfig`] from persisted `config.json`
+/// and optional `ORBIT_MACOS_NATIVE_SCALESET=1` opt-in environment variable.
 fn build_scaleset_config(
     node: &str,
     primary_user: Option<String>,
@@ -934,6 +936,13 @@ fn build_scaleset_config(
         primary_user,
         ..scaleset::NativeRunnerConfig::default()
     };
+    if std::env::var(scaleset::ENV_MACOS_NATIVE_SCALESET)
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    {
+        cfg.execution = scaleset::NativeExecution::Enabled;
+        cfg.trust = scaleset::HostTrust::Trusted;
+    }
     if let Some(opt_in) = saved {
         if opt_in.enabled {
             cfg.execution = scaleset::NativeExecution::Enabled;

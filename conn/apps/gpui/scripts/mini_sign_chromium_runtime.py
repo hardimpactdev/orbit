@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Trusted standalone Mini signing executable for the pinned CEF runtime (framework + notices).
+"""Trusted standalone signing executable for the pinned CEF runtime (framework + notices).
 
-Designed to be embedded and invoked directly on `mini` under:
+Designed to be embedded and invoked directly on a configured macOS signing host under:
   /Library/Developer/CommandLineTools/usr/bin/python3 -I mini_sign_chromium_runtime.py \\
+    --team-id <10-char-apple-team-id> \\
     --cef-archive <pinned-cef-macosarm64-minimal.tar.bz2> \\
     --output-zip <signed-cef-runtime.zip> \\
     [--receipt-json <receipt.json>]
@@ -23,7 +24,7 @@ Scope & security invariants (compiled-in, immutable):
     - `Chromium Embedded Framework.framework/` (exact unmutated upstream 455 entries + sealed
       `_CodeSignature/CodeResources`)
     - `notices/{LICENSE.txt,CREDITS.html,README.txt}` (exact upstream bytes & SHA-256)
-- Strict inside-out Developer ID Application signing (team `9SVJ4SYB9B`), hardened runtime
+- Strict inside-out Developer ID Application signing (configured `--team-id`), hardened runtime
   (`--options runtime`), secure timestamp (`--timestamp`), strict Apple Developer ID designated
   requirements, ZERO entitlements (every entitlement denied on all 4 targets), and macOS
   Library Validation KEPT ENABLED:
@@ -75,8 +76,7 @@ RECEIPT_SCHEMA_VERSION = 2
 # ---------------------------------------------------------------------------
 
 APPROVED_REPOSITORY = "hardimpactdev/orbit"
-SIGNING_HOST = "mini"
-TRUSTED_TEAM_ID = "9SVJ4SYB9B"
+TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}$")
 DEVELOPER_ID_CA_OID = "1.2.840.113635.100.6.2.6"
 DEVELOPER_ID_APPLICATION_OID = "1.2.840.113635.100.6.1.13"
 COMMANDER_APP_SIGNING_ENABLED = False
@@ -331,12 +331,18 @@ def build_sign_targets(policy: _PinnedPolicy) -> tuple[SignTargetSpec, ...]:
     return tuple(targets)
 
 
-def designated_requirement_for(identifier: str) -> str:
+def validate_team_id(team_id: str) -> str:
+    if not isinstance(team_id, str) or not TEAM_ID_RE.match(team_id):
+        raise SigningError(ERR_VALIDATION_FAILED, "--team-id must be a 10-character uppercase alphanumeric Apple Team ID")
+    return team_id
+
+
+def designated_requirement_for(identifier: str, team_id: str) -> str:
     return (
         f'anchor apple generic and identifier "{identifier}" '
         f"and certificate 1[field.{DEVELOPER_ID_CA_OID}] exists "
         f"and certificate leaf[field.{DEVELOPER_ID_APPLICATION_OID}] exists "
-        f'and certificate leaf[subject.OU] = "{TRUSTED_TEAM_ID}"'
+        f'and certificate leaf[subject.OU] = "{team_id}"'
     )
 
 
@@ -431,9 +437,9 @@ def run_fixed_tool(
 # Identity, signature, requirement, and zero-entitlements verification
 # ---------------------------------------------------------------------------
 
-def resolve_signing_identity(output: str) -> str:
-    """Require exactly one valid `Developer ID Application: <org> (9SVJ4SYB9B)` identity SHA-1."""
-    suffix = f" ({TRUSTED_TEAM_ID})"
+def resolve_signing_identity(output: str, team_id: str) -> str:
+    """Require exactly one valid `Developer ID Application: <org> (<team_id>)` identity SHA-1."""
+    suffix = f" ({team_id})"
     found: set[str] = set()
     for raw_line in output.splitlines():
         line = raw_line.strip()
@@ -463,12 +469,12 @@ def resolve_signing_identity(output: str) -> str:
     if not found:
         raise SigningError(
             ERR_IDENTITY_UNAVAILABLE,
-            f"no valid Developer ID Application identity for team {TRUSTED_TEAM_ID} in active user session",
+            f"no valid Developer ID Application identity for team {team_id} in active user session",
         )
     if len(found) > 1:
         raise SigningError(
             ERR_IDENTITY_UNAVAILABLE,
-            f"found {len(found)} distinct Developer ID Application identities for team {TRUSTED_TEAM_ID}; refusing ambiguous signing",
+            f"found {len(found)} distinct Developer ID Application identities for team {team_id}; refusing ambiguous signing",
         )
     return next(iter(found))
 
@@ -490,7 +496,7 @@ def _has_hardened_runtime_flag(line: str) -> bool:
     return any(flag.strip() == "runtime" for flag in inner.split(","))
 
 
-def verify_signature_details(details: str, expected_identifier: str) -> None:
+def verify_signature_details(details: str, expected_identifier: str, team_id: str) -> None:
     identifiers: list[str] = []
     teams: list[str] = []
     authorities: list[str] = []
@@ -519,13 +525,13 @@ def verify_signature_details(details: str, expected_identifier: str) -> None:
         raise SigningError(ERR_VERIFY_FAILED, "signature is ad-hoc; Developer ID Application signature is required")
     if len(identifiers) != 1 or identifiers[0] != expected_identifier:
         raise SigningError(ERR_VERIFY_FAILED, f"signed Identifier did not match expected {expected_identifier}")
-    if len(teams) != 1 or teams[0] != TRUSTED_TEAM_ID:
-        raise SigningError(ERR_VERIFY_FAILED, f"signed TeamIdentifier did not match trusted team {TRUSTED_TEAM_ID}")
+    if len(teams) != 1 or teams[0] != team_id:
+        raise SigningError(ERR_VERIFY_FAILED, f"signed TeamIdentifier did not match trusted team {team_id}")
     if not has_runtime:
         raise SigningError(ERR_VERIFY_FAILED, f"{expected_identifier}: signature does not enable hardened runtime")
     if not has_timestamp:
         raise SigningError(ERR_VERIFY_FAILED, f"{expected_identifier}: signature does not carry a secure timestamp")
-    leaf_suffix = f" ({TRUSTED_TEAM_ID})"
+    leaf_suffix = f" ({team_id})"
     leaf_ok = (
         bool(authorities)
         and authorities[0].startswith("Developer ID Application: ")
@@ -540,7 +546,7 @@ def verify_signature_details(details: str, expected_identifier: str) -> None:
     ):
         raise SigningError(
             ERR_VERIFY_FAILED,
-            f"{expected_identifier}: unexpected Developer ID authority chain for team {TRUSTED_TEAM_ID}",
+            f"{expected_identifier}: unexpected Developer ID authority chain for team {team_id}",
         )
 
 
@@ -1315,10 +1321,12 @@ def run_signing_pipeline(
     *,
     cef_archive_path: Path,
     output_zip_path: Path,
+    team_id: str,
     receipt_json_path: Path | None = None,
     _runtime: _SigningRuntime = PRODUCTION_RUNTIME,
 ) -> dict[str, Any]:
-    """Execute the complete fail-closed Mini CEF-only signing & fresh re-extraction verify pipeline."""
+    """Execute the complete fail-closed CEF-only signing & fresh re-extraction verify pipeline."""
+    validated_team_id = validate_team_id(team_id)
     if output_zip_path.suffix != ".zip":
         raise SigningError(ERR_VALIDATION_FAILED, "output_zip must end with .zip")
     if output_zip_path.is_dir() or output_zip_path.is_symlink():
@@ -1361,7 +1369,7 @@ def run_signing_pipeline(
         for d in (tmp_dir, baseline_dir, stage_root, out_dir, verify_dir, compare_dir):
             d.mkdir(mode=0o700)
 
-        # 1. Resolve exact unambiguous Developer ID Application identity for team 9SVJ4SYB9B.
+        # 1. Resolve exact unambiguous Developer ID Application identity for configured team.
         sec_res = run_fixed_tool(
             [_runtime.security_path, "find-identity", "-v", "-p", "codesigning"],
             tmp_dir=tmp_dir,
@@ -1370,7 +1378,7 @@ def run_signing_pipeline(
         )
         if sec_res.returncode != 0:
             raise SigningError(ERR_IDENTITY_UNAVAILABLE, "security find-identity failed")
-        identity_sha1 = resolve_signing_identity(sec_res.stdout)
+        identity_sha1 = resolve_signing_identity(sec_res.stdout, validated_team_id)
 
         # 2. Extract and verify pinned upstream CEF framework + redistribution notices.
         pkg_root = stage_root / policy.package_root_name
@@ -1401,7 +1409,7 @@ def run_signing_pipeline(
 
         # 3. Strict inside-out Developer ID Application signing (3 dylibs + framework, ZERO entitlements).
         for t in targets:
-            req = designated_requirement_for(t.signing_identifier)
+            req = designated_requirement_for(t.signing_identifier, validated_team_id)
             argv = [
                 _runtime.codesign_path,
                 "--force",
@@ -1539,7 +1547,7 @@ def run_signing_pipeline(
         for t in targets:
             target_path = verify_root / t.target_rel_path
             macho_path = verify_root / t.macho_rel_path
-            req = designated_requirement_for(t.signing_identifier)
+            req = designated_requirement_for(t.signing_identifier, validated_team_id)
 
             verify_argv = [_runtime.codesign_path, "--verify", "--strict"]
             if t.kind != "macho_dylib":
@@ -1562,7 +1570,11 @@ def run_signing_pipeline(
             )
             if d_res.returncode != 0:
                 raise SigningError(ERR_VERIFY_FAILED, f"codesign -dvvv failed for {t.signing_identifier}")
-            verify_signature_details(f"{d_res.stdout}\n{d_res.stderr}", t.signing_identifier)
+            verify_signature_details(
+                f"{d_res.stdout}\n{d_res.stderr}",
+                t.signing_identifier,
+                validated_team_id,
+            )
 
             r_res = run_fixed_tool(
                 [_runtime.codesign_path, "-d", "-r", "-", str(target_path)],
@@ -1630,7 +1642,7 @@ def run_signing_pipeline(
                     "target_path": t.target_rel_path,
                     "macho_path": t.macho_rel_path,
                     "identifier": t.signing_identifier,
-                    "team_id": TRUSTED_TEAM_ID,
+                    "team_id": validated_team_id,
                     "hardened_runtime": True,
                     "library_validation_intact": True,
                     "entitlements": [],
@@ -1657,7 +1669,7 @@ def run_signing_pipeline(
             "target": "commander-cef-runtime-darwin-arm64",
             "cache_key": f"{policy.cef_version}-{CEF_PLATFORM}",
             "package_root_name": policy.package_root_name,
-            "team_id": TRUSTED_TEAM_ID,
+            "team_id": validated_team_id,
             "hardened_runtime": True,
             "library_validation_intact": True,
             "entitlements": [],
@@ -1713,6 +1725,11 @@ def main(argv: list[str] | None = None) -> int:
         ),
         allow_abbrev=False,
     )
+    parser.add_argument(
+        "--team-id",
+        required=True,
+        help="10-character uppercase alphanumeric Apple Team ID from root-owned apple-signing.toml.",
+    )
     parser.add_argument("--cef-archive", required=True, help="Local copy of pinned upstream CEF tar.bz2.")
     parser.add_argument("--output-zip", required=True, help="Destination path for verified signed CEF runtime ZIP.")
     parser.add_argument("--receipt-json", default=None, help="Optional destination path for signing receipt JSON.")
@@ -1722,6 +1739,7 @@ def main(argv: list[str] | None = None) -> int:
         receipt = run_signing_pipeline(
             cef_archive_path=Path(args.cef_archive),
             output_zip_path=Path(args.output_zip),
+            team_id=args.team_id,
             receipt_json_path=Path(args.receipt_json) if args.receipt_json else None,
             _runtime=PRODUCTION_RUNTIME,
         )
