@@ -43,6 +43,7 @@ impl FfiComposerFile {
 pub enum FfiComposerTarget {
     New {
         project_id: Option<String>,
+        selection: Option<crate::FfiDraftModel>,
     },
     Reply {
         thread_id: String,

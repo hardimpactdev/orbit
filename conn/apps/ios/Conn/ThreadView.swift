@@ -297,11 +297,11 @@ struct ThreadView: View {
         }
         .task(id: feedSignature(threadId, store.identityEpoch, store.providersRevision,
                                 snapshot?.modelInstanceId, snapshot?.modelLabel)) {
-            let result = await store.modelPicker(threadId: threadId)
+            let result = await store.modelPicker(target: .thread(threadId: threadId))
             if !Task.isCancelled { modelPicker = result }
         }
         .sheet(isPresented: $showingModelPicker) {
-            ModelPickerSheet(store: store, threadId: threadId)
+            ModelPickerSheet(store: store, destination: .thread(threadId))
                 .presentationDetents([.large])
         }
         .onDisappear {

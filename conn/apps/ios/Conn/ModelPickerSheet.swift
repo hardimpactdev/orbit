@@ -14,8 +14,13 @@ extension FfiModelPickerRow {
 
 struct ModelPickerDraft {
     var query = ""
+    var useDefault = false
     private(set) var pending: (instanceId: String, model: String)?
     private(set) var optionChanges: [String: String] = [:]
+
+    func hasChanges(in picker: FfiModelPicker?) -> Bool {
+        useDefault || (pending != nil && (picker?.hasPending == true || !optionChanges.isEmpty))
+    }
 
     mutating func choose(_ row: FfiModelPickerRow) {
         query = ""
@@ -31,9 +36,43 @@ struct ModelPickerDraft {
     }
 }
 
+@MainActor
+enum ModelPickerDestination {
+    case thread(String)
+    case new(ComposerDraft)
+
+    var target: FfiModelPickerTarget {
+        switch self {
+        case let .thread(id): .thread(threadId: id)
+        case let .new(composer): composer.pickerTarget
+        }
+    }
+
+    var canReset: Bool {
+        guard case let .new(composer) = self else { return false }
+        return composer.selection != nil && !composer.locked
+    }
+
+    func save(_ edits: ModelPickerDraft, in store: CoreStore) async -> FfiModelSave? {
+        if edits.useDefault {
+            guard case let .new(composer) = self, canReset else { return .unavailable }
+            return composer.saveModel(nil, for: target) ? .saved : .unavailable
+        }
+        guard let pending = edits.pending else { return .unchanged }
+        switch self {
+        case let .new(composer):
+            return await store.saveDraftModel(composer, instanceId: pending.instanceId,
+                                              model: pending.model, changes: edits.optionChanges)
+        case let .thread(id):
+            return await store.saveThreadModel(threadId: id, instanceId: pending.instanceId,
+                                               model: pending.model, changes: edits.optionChanges)
+        }
+    }
+}
+
 struct ModelPickerSheet: View {
     @Bindable var store: CoreStore
-    let threadId: String
+    let destination: ModelPickerDestination
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.connTheme) private var theme
@@ -48,11 +87,17 @@ struct ModelPickerSheet: View {
     @State private var loadedKey: Int?
 
     private var snapshot: FfiThreadSnapshot? {
-        store.openThread?.threadId == threadId ? store.openThread : nil
+        guard case let .thread(id) = destination, store.openThread?.threadId == id else { return nil }
+        return store.openThread
+    }
+
+    private var scanKey: Int {
+        let revision = if case .new = destination { store.draftScopeRevision } else { 0 }
+        return feedSignature(destination.target, store.identityEpoch, store.providersRevision, revision)
     }
 
     private var reloadKey: Int {
-        feedSignature(threadId, store.identityEpoch, store.providersRevision, toggled, draft.query,
+        feedSignature(scanKey, toggled, draft.query,
                       draft.pending?.instanceId, draft.pending?.model, snapshot?.modelInstanceId, snapshot?.modelLabel)
     }
 
@@ -104,20 +149,31 @@ struct ModelPickerSheet: View {
                                     }
                                 }
                             }
-                            .disabled(loadedKey != reloadKey)
+                            .disabled(draft.useDefault || loadedKey != reloadKey)
                         }
                     } else { ProgressView("Loading models…") }
-                    VStack(alignment: .leading, spacing: 8) {
+                    // A saved choice can disappear entirely. Reset remains available
+                    // even when the catalog has no editable rows.
+                    if destination.canReset {
                         PhoneSettingsGroup {
-                            Menu {
-                                Button("Steer") { steer = true }
-                                Button("Queue") { steer = false }
-                            } label: {
-                                PhoneOptionRow(title: "Follow-up messages", value: steer ? "Steer" : "Queue", disclosure: "chevron.down")
-                            }
+                            Toggle("Use default model", isOn: $draft.useDefault)
+                                .font(.system(size: 16))
+                                .accessibilityIdentifier("modelPicker.useDefault")
                         }
-                        Text(steer ? "Send follow-ups to the running turn." : "Send follow-ups after the running turn finishes.")
-                            .font(.system(size: 13)).foregroundStyle(theme.mutedForeground).padding(.horizontal, 14)
+                    }
+                    if case .thread = destination {
+                        VStack(alignment: .leading, spacing: 8) {
+                            PhoneSettingsGroup {
+                                Menu {
+                                    Button("Steer") { steer = true }
+                                    Button("Queue") { steer = false }
+                                } label: {
+                                    PhoneOptionRow(title: "Follow-up messages", value: steer ? "Steer" : "Queue", disclosure: "chevron.down")
+                                }
+                            }
+                            Text(steer ? "Send follow-ups to the running turn." : "Send follow-ups after the running turn finishes.")
+                                .font(.system(size: 13)).foregroundStyle(theme.mutedForeground).padding(.horizontal, 14)
+                        }
                     }
                 }.padding(.horizontal, 14)
             }
@@ -173,16 +229,18 @@ struct ModelPickerSheet: View {
                 }
                 .sharedBackgroundVisibility(.hidden)
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(picker?.hasPending == true || !draft.optionChanges.isEmpty || steer != store.followUpSteers(threadId) ? "Save" : "Done") { commitAndClose() }
+                    Button(draft.hasChanges(in: picker) || steer != savedSteer ? "Save" : "Done") { commitAndClose() }
                         .fontWeight(.semibold).foregroundStyle(theme.primary)
-                        .disabled(saving || (draft.pending != nil && loadedKey != reloadKey))
+                        .disabled(saving || (!draft.useDefault && draft.pending != nil && loadedKey != reloadKey))
                         .accessibilityIdentifier("modelPicker.confirm")
                 }.sharedBackgroundVisibility(.hidden)
             }
         }
         .tint(theme.foreground)
         .presentationBackground(theme.background)
-        .onAppear { steer = store.followUpSteers(threadId) }
+        .onAppear { steer = savedSteer }
+        .interactiveDismissDisabled(saving)
+        .disabled(saving)
         .alert("Model unavailable", isPresented: $showingUnavailable) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -191,16 +249,16 @@ struct ModelPickerSheet: View {
         // `ProviderWorkspaceSnapshotScan`: models only the project's own config lists.
         // Asked again whenever the provider list changes, so a sheet opened before providers
         // arrived scans once they do; a pending scan asks again when the core says to.
-        .task(id: store.providersRevision) {
+        .task(id: scanKey) {
             while !Task.isCancelled,
-                  let delay = await store.scanThreadWorkspaceModels(threadId: threadId) {
+                  let delay = await store.scanWorkspaceModels(target: destination.target) {
                 try? await Task.sleep(for: .milliseconds(max(delay, 250)))
             }
         }
         .task(id: reloadKey) {
             let key = reloadKey
             let result = await store.modelPicker(
-                threadId: threadId,
+                target: destination.target,
                 query: draft.query,
                 toggled: toggled,
                 pending: draft.pending
@@ -212,26 +270,28 @@ struct ModelPickerSheet: View {
         }
     }
 
-    /// `commitPendingModel`: the core sends the pick only while the catalog still offers it;
-    /// otherwise the sheet stays open with mobile's "Model unavailable" alert.
+    private var savedSteer: Bool {
+        guard case let .thread(id) = destination else { return false }
+        return store.followUpSteers(id)
+    }
+
+    private func finish() {
+        if case let .thread(id) = destination { store.setFollowUpSteers(steer, threadId: id) }
+        dismiss()
+    }
+
     private func commitAndClose() {
-        guard let pending = draft.pending, picker?.hasPending == true || !draft.optionChanges.isEmpty else {
-            store.setFollowUpSteers(steer, threadId: threadId)
-            dismiss()
+        guard draft.hasChanges(in: picker) else {
+            finish()
             return
         }
         saving = true
         Task {
-            let result = await store.saveThreadModel(
-                threadId: threadId,
-                instanceId: pending.instanceId,
-                model: pending.model, changes: draft.optionChanges
-            )
+            let result = await destination.save(draft, in: store)
             saving = false
             switch result {
             case .saved?, .unchanged?:
-                store.setFollowUpSteers(steer, threadId: threadId)
-                dismiss()
+                finish()
             case .unavailable?: showingUnavailable = true
             // The thread's scope is still loading; the sheet keeps its loading state.
             case .notReady?, nil: break

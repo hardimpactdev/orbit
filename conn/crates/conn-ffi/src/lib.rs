@@ -112,7 +112,8 @@ pub use crate::details::{
     FfiThreadPullRequestState, FfiVcsSummary, thread_link,
 };
 pub use crate::model_picker::{
-    FfiModelControl, FfiModelPicker, FfiModelPickerRow, FfiModelPickerSection, FfiModelSave,
+    FfiDraftModel, FfiModelControl, FfiModelPicker, FfiModelPickerRow, FfiModelPickerSection,
+    FfiModelPickerTarget, FfiModelSave, FfiModelValue,
 };
 pub use crate::offline::{FfiPromptMarker, OfflineReader};
 pub use crate::orbit::{

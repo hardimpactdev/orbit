@@ -394,6 +394,8 @@ struct ConnComposerPill<Trailing: View>: View {
 
 /// The selection and the provider's report change independently during a run.
 struct ComposerModel: Hashable {
+    static let draftDefault = ComposerModel(picker: nil, fallback: "Default", executedModel: nil)
+
     let driver: String?
     let title: String
     let version: String?
@@ -437,6 +439,7 @@ struct ModelName: View {
 /// Tap to see the running model and edit the next selection in thread settings.
 struct ConnComposerModelChip: View {
     let model: ComposerModel
+    var enabled = true
     let action: () -> Void
     @Environment(\.connTheme) private var theme
 
@@ -455,6 +458,7 @@ struct ConnComposerModelChip: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!enabled)
         .accessibilityLabel(model.accessibilityLabel)
         .accessibilityHint("Opens thread settings and model details")
         .accessibilityIdentifier("composer.modelButton")

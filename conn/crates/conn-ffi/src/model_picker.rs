@@ -4,12 +4,115 @@
 //! (`ServerConfigState::thread_catalog`) so the SwiftUI views only draw. Which models a thread
 //! may pick is conn-state's call; this module only lays them out.
 
+use std::collections::HashMap;
+
 use conn_contract::{ModelSelection, OrchestrationV2AppThread};
 use conn_state::ThreadShell;
 use conn_state::providers::{
     ModelCatalog, ModelOption, ModelOptionDescriptor, OptionMap, model_options_from_json,
+    model_options_to_json,
 };
 use conn_state::thread_models::ThreadModelScope;
+
+/// A draft has a known scope even when General has no project yet.
+#[derive(Clone, Debug, uniffi::Enum)]
+pub enum FfiModelPickerTarget {
+    Thread {
+        thread_id: String,
+    },
+    Draft {
+        project_id: Option<String>,
+        selection: Option<FfiDraftModel>,
+    },
+}
+
+/// The exact choice committed locally by the sheet. No thread exists yet.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiDraftModel {
+    pub instance_id: String,
+    pub model: String,
+    pub options: HashMap<String, FfiModelValue>,
+}
+
+impl std::fmt::Debug for FfiDraftModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiDraftModel").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiModelValue {
+    Choice { value: String },
+    Toggle { value: bool },
+}
+
+impl std::fmt::Debug for FfiModelValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FfiModelValue(..)")
+    }
+}
+
+impl FfiDraftModel {
+    pub(crate) fn from_decision(decision: SaveDecision) -> Option<Self> {
+        let SaveDecision::Send {
+            instance_id,
+            model,
+            options,
+        } = decision
+        else {
+            return None;
+        };
+        let options = options
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, value)| {
+                let value = match value {
+                    serde_json::Value::String(value) => FfiModelValue::Choice { value },
+                    serde_json::Value::Bool(value) => FfiModelValue::Toggle { value },
+                    _ => return None,
+                };
+                Some((id, value))
+            })
+            .collect::<Option<_>>()?;
+        Some(Self {
+            instance_id,
+            model,
+            options,
+        })
+    }
+
+    fn option_map(&self) -> OptionMap {
+        self.options
+            .iter()
+            .map(|(id, option)| {
+                let value = match option {
+                    FfiModelValue::Choice { value } => value.clone().into(),
+                    FfiModelValue::Toggle { value } => (*value).into(),
+                };
+                (id.clone(), value)
+            })
+            .collect()
+    }
+
+    /// Check the exact saved action, including a concrete pin, against the final workspace.
+    /// A catalog change must never silently drop an option or substitute another release.
+    pub(crate) fn validated_selection(&self, catalog: &ModelCatalog) -> Option<ModelSelection> {
+        let offered = offered_model(catalog, &self.instance_id, &self.model)?;
+        let mut options = self.option_map();
+        // UniFFI dictionaries have no iteration order. Retries with the same key
+        // must send the same ordered list of options.
+        options.sort_keys();
+        if draft_options(offered, &options) != options {
+            return None;
+        }
+        Some(ModelSelection {
+            provider: None,
+            instance_id: Some(Some(self.instance_id.clone().into())),
+            model: self.model.clone().into(),
+            options: (!options.is_empty()).then(|| Some(model_options_to_json(&options))),
+        })
+    }
+}
 
 /// Drivers whose sections start expanded (`PRIMARY_PROVIDER_DRIVERS`).
 const PRIMARY_DRIVERS: [&str; 3] = ["claudeAgent", "codex", "antigravity"];
@@ -22,6 +125,24 @@ pub struct FfiModelControl {
     pub labels: Vec<String>,
     pub current: String,
     pub toggle: bool,
+}
+
+/// Keep supported settings inherited from the project, including controls outside
+/// the sheet. A select may list prompt-only values that the picker cannot send.
+fn draft_options(model: &ModelOption, options: &OptionMap) -> OptionMap {
+    let mut supported = model.supported_options(options).unwrap_or_default();
+    for descriptor in &model.descriptors {
+        let id = descriptor.id();
+        if let Some(value) = supported.get(id).and_then(serde_json::Value::as_str)
+            && !descriptor
+                .selectable_choices()
+                .iter()
+                .any(|choice| choice.id == value)
+        {
+            supported.remove(id);
+        }
+    }
+    supported
 }
 
 fn model_controls(model: &ModelOption, selected: Option<&OptionMap>) -> Vec<FfiModelControl> {
@@ -151,9 +272,10 @@ impl FfiModelPicker {
     }
 }
 
-/// The thread a picker serves, read from its shell row.
+/// The applied selection and workspace of a draft or existing thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PickerThread {
+    is_draft: bool,
     pub instance_id: Option<String>,
     pub model: Option<String>,
     pub options: OptionMap,
@@ -163,6 +285,26 @@ pub(crate) struct PickerThread {
 }
 
 impl PickerThread {
+    pub(crate) fn draft(
+        project_id: Option<String>,
+        selection: Option<&FfiDraftModel>,
+        default: Option<&ModelSelection>,
+    ) -> Self {
+        let mut thread = match (selection, default) {
+            (Some(saved), _) => Self {
+                instance_id: Some(saved.instance_id.clone()),
+                model: Some(saved.model.clone()),
+                options: saved.option_map(),
+                ..Self::default()
+            },
+            (None, Some(default)) => Self::from_parts(default, "", "", None),
+            (None, None) => Self::default(),
+        };
+        thread.project_id = project_id;
+        thread.is_draft = true;
+        thread
+    }
+
     /// From the thread's shell row. `cwd` is the worktree; [`Self::or_project_root`] fills it.
     pub(crate) fn from_shell(thread: &ThreadShell) -> Self {
         Self::from_parts(
@@ -193,6 +335,7 @@ impl PickerThread {
     ) -> Self {
         let non_empty = |value: &str| Some(value.to_owned()).filter(|value| !value.is_empty());
         Self {
+            is_draft: false,
             instance_id: selection_instance(selection, provider_instance_id),
             model: selection.model.as_str().and_then(non_empty),
             options: selection
@@ -310,12 +453,7 @@ pub(crate) fn build_model_picker(
         }
     };
     let editing_row = editing.and_then(|(instance, action)| {
-        if !catalog.offers(instance, action) {
-            return None;
-        }
-        catalog
-            .selection_model(instance, action)
-            .map(|m| row(m, action))
+        offered_model(catalog, instance, action).map(|m| row(m, action))
     });
 
     let sections = catalog
@@ -389,6 +527,17 @@ pub(crate) fn build_model_picker(
     }
 }
 
+fn offered_model<'a>(
+    catalog: &'a ModelCatalog,
+    instance_id: &str,
+    model: &str,
+) -> Option<&'a ModelOption> {
+    if !catalog.offers(instance_id, model) {
+        return None;
+    }
+    catalog.selection_model(instance_id, model)
+}
+
 /// `commitPendingModel`: Save sends the pick only while the thread's catalog offers it.
 pub(crate) fn model_to_save(
     catalog: &ModelCatalog,
@@ -402,13 +551,14 @@ pub(crate) fn model_to_save(
     if current && changes.is_empty() {
         return SaveDecision::Unchanged;
     }
-    if !catalog.offers(instance_id, model) {
-        return SaveDecision::Unavailable;
-    }
-    let Some(offered) = catalog.selection_model(instance_id, model) else {
+    let Some(offered) = offered_model(catalog, instance_id, model) else {
         return SaveDecision::Unavailable;
     };
-    let mut options = if current {
+    // An existing thread keeps its other server settings on an effort edit. A
+    // new override inherits only supported options, even on the default model.
+    let mut options = if thread.is_draft {
+        draft_options(offered, &thread.options)
+    } else if current {
         thread.options.clone()
     } else {
         offered
