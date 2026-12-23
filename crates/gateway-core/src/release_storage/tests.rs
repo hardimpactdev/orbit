@@ -3584,3 +3584,115 @@ async fn prune_respects_per_pipeline_max_releases_and_pins_external_delivery_rev
     })
     .await;
 }
+
+#[tokio::test]
+async fn pruner_protects_desired_installed_and_previous_versions_from_orbit_app_tools() {
+    use crate::release_pipelines::{
+        NodeSelector, PipelineKind, PipelineSigning, PipelineSource, PipelineStorage,
+        ReleasePipeline, upsert_release_pipeline,
+    };
+    use orbit_proto::macos_signing::TargetId;
+
+    let app = test_app_in_memory();
+    app.scope(async || {
+        let now = Utc::now();
+        db::insert_node("mac-prune", "10.44.0.31", &[], now)
+            .await
+            .unwrap();
+
+        let prev_sha = commit_sha(0x11);
+        let inst_sha = commit_sha(0x22);
+        let des_sha = commit_sha(0x33);
+        let ext_prev_sha = commit_sha(0x44);
+        let ext_inst_sha = commit_sha(0x55);
+
+        // Built-in `commander` Orbit app tool row (NO `macos_app_deliveries` row!).
+        let cmd =
+            db::tools::ensure_orbit_app_enrolled("mac-prune", "commander", Some("Commander"), now)
+                .await
+                .unwrap();
+        db::tools::mark_orbit_app_installed(cmd.id, &prev_sha, None, false, now)
+            .await
+            .unwrap();
+        db::tools::mark_orbit_app_installed(cmd.id, &inst_sha, None, false, now)
+            .await
+            .unwrap();
+        db::tools::claim_orbit_app_delivery(cmd.id, &des_sha, false, now)
+            .await
+            .unwrap();
+
+        // External `macos_app` pipeline with custom `package` slug mapped to `macos/custom-pkg`.
+        let pipeline = ReleasePipeline {
+            id: TargetId::parse("custom-pipeline").unwrap(),
+            kind: PipelineKind::MacosApp,
+            enabled: true,
+            package: Some("custom-app".into()),
+            display_name: Some("Custom App".into()),
+            source: PipelineSource {
+                repository: "example/custom-app".into(),
+                branch: "main".into(),
+                workflow_path: ".github/workflows/release.yml".into(),
+                gate_jobs: vec![],
+                build_job: "build".into(),
+                attest_job: "attest".into(),
+                verify_job: "verify".into(),
+                verify_steps: vec!["verify".into()],
+                verified_artifact_prefix: "custom-".into(),
+                stage_artifact_prefix: None,
+                unpinned_bootstrap_step: None,
+                build_job_implies_signing_intent: true,
+                build_after_checks_verdict: true,
+                allowed_build_runner_labels: vec![],
+                max_inner_payload_bytes: None,
+            },
+            signing: Some(PipelineSigning {
+                target_id: TargetId::parse("custom-pipeline").unwrap(),
+                node_selector: NodeSelector::default(),
+                commit_plist_key: None,
+                helpers: vec![],
+                identifier: None,
+            }),
+            storage: Some(PipelineStorage {
+                artifact_key: "macos/custom-pkg".into(),
+                archive_filename: "custom-app-macos-arm64.zip".into(),
+                max_releases: Some(2),
+            }),
+            delivery: None,
+            ios_delivery: None,
+        };
+        upsert_release_pipeline(&pipeline).await.unwrap();
+
+        let ext = db::tools::ensure_orbit_app_enrolled(
+            "mac-prune",
+            "custom-app",
+            Some("Custom App"),
+            now,
+        )
+        .await
+        .unwrap();
+        db::tools::mark_orbit_app_installed(ext.id, &ext_prev_sha, None, false, now)
+            .await
+            .unwrap();
+        db::tools::mark_orbit_app_installed(ext.id, &ext_inst_sha, None, false, now)
+            .await
+            .unwrap();
+
+        let pins = super::prune::collect_protected_pins(&PruneOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            pins.scoped_revisions["macos/commander"],
+            BTreeSet::from([prev_sha.clone(), inst_sha.clone(), des_sha.clone()])
+        );
+        assert_eq!(
+            pins.scoped_revisions["macos/custom-pkg"],
+            BTreeSet::from([ext_prev_sha.clone(), ext_inst_sha.clone()])
+        );
+        // Must stay scoped per artifact key and NOT leak into global_revisions.
+        assert!(!pins.global_revisions.contains(&prev_sha));
+        assert!(!pins.global_revisions.contains(&inst_sha));
+        assert!(!pins.global_revisions.contains(&des_sha));
+        assert!(!pins.global_revisions.contains(&ext_inst_sha));
+    })
+    .await;
+}

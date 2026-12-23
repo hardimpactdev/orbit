@@ -194,6 +194,10 @@ pub use macos_signing::MACOS_APP_INSTALL_CAPABILITY;
 /// `allow_team_signed_apps = true`).
 pub use macos_signing::MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY;
 
+/// The agent populates `NodeState.tools["orbit"]` with a live on-disk `/Applications` scan of
+/// Orbit-managed `.app` bundles so the Hub can detect on-disk deletion drift safely.
+pub use macos_signing::MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY;
+
 /// The agent carries out `macos.ios_delivery` (advertised dynamically when a valid root-owned
 /// `ios-delivery.toml` is present on a macOS node).
 pub use ios_delivery::MACOS_IOS_DELIVERY_CAPABILITY;
@@ -204,6 +208,7 @@ pub const NODE_CAPABILITIES: &[&str] = &[
     MACOS_APP_SIGN_CAPABILITY,
     MACOS_APP_INSTALL_CAPABILITY,
     MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY,
+    MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY,
     MACOS_IOS_DELIVERY_CAPABILITY,
 ];
 

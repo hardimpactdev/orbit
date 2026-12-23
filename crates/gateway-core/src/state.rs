@@ -423,6 +423,9 @@ pub struct AppState {
     pub admission_signals: crate::extensions::AdmissionSignals,
     /// Hub annotation screenshots, under `<data_dir>/annotation-assets/` beside the database.
     pub screenshots: crate::objects::screenshots::Store,
+    /// Optional wake hook invoked when declarative `manager = "orbit"` macOS apps are enrolled or
+    /// manually updated (`force = true` bypasses the 15-minute coalescing cooldown).
+    pub orbit_app_delivery_wake: Option<Arc<dyn Fn(AppState, bool) + Send + Sync>>,
 }
 
 impl AppState {
@@ -430,6 +433,13 @@ impl AppState {
     #[must_use]
     pub fn is_serving_node(&self, node: &str) -> bool {
         self.serving_node.as_deref() == Some(node)
+    }
+
+    /// Wakes background macOS app delivery reconciliation when wired by the Gateway binary.
+    pub fn wake_orbit_app_delivery(&self, force: bool) {
+        if let Some(wake) = &self.orbit_app_delivery_wake {
+            wake(self.clone(), force);
+        }
     }
 
     /// Connects to NATS as the Gateway's own nkey user.
@@ -517,6 +527,7 @@ impl AppState {
             screenshots: crate::objects::screenshots::Store::beside(std::path::Path::new(
                 &config.db_path,
             )),
+            orbit_app_delivery_wake: None,
         })
     }
 }
@@ -584,6 +595,7 @@ impl AppState {
                     uuid::Uuid::new_v4().simple()
                 ),
             )),
+            orbit_app_delivery_wake: None,
         }
     }
 }

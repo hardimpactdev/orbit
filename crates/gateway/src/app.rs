@@ -558,6 +558,25 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         Arc::new(operations::conn::AccessRemoval),
         Arc::new(orbit_gateway_core::remote_control_revoke::AccessRemoval::new()),
     ]);
+    state.orbit_app_delivery_wake = Some(Arc::new(|state, force| {
+        laravel::task::spawn(async move {
+            let local_storage_root =
+                crate::gateway_release::service()
+                    .await
+                    .ok()
+                    .and_then(|release| {
+                        crate::gateway_release::macos_signing::auto::retention_storage_root(
+                            release.settings.database_path(),
+                        )
+                        .ok()
+                    });
+            crate::gateway_release::app_delivery::spawn_reconcile_with_force(
+                state,
+                local_storage_root,
+                force,
+            );
+        });
+    }));
     state
 }
 

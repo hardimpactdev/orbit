@@ -74,9 +74,15 @@ pub struct Tool {
     /// The repository's name, read with the Tool.
     pub repository: Option<String>,
     pub release: Option<Release>,
-    /// `installing`, `installed`, `updating`, `removing` or `failed`.
+    /// `pending`, `installing`, `installed`, `updating`, `removing` or `failed`.
     pub status: String,
     pub installed_version: Option<String>,
+    /// Previously installed version retained for rollback and S3 retention pruning (Orbit apps).
+    pub previous_version: Option<String>,
+    /// UTC timestamp when the current installed version was delivered (Orbit apps).
+    pub installed_at: Option<DateTime<Utc>>,
+    /// Consecutive failed delivery attempts for the current `desired_version` (Orbit apps).
+    pub delivery_attempts: i64,
     /// Newer upstream version reported by the node's Tool Manager when outdated, or `None`.
     pub available_version: Option<String>,
     /// Whether updating this Tool requires quitting a running macOS desktop app.
@@ -126,6 +132,11 @@ impl Tool {
         is_core_tool(&self.manager, &self.package)
     }
 
+    /// A non-core Orbit-delivered app Tool (`manager = "orbit"`, `package != "orbit-agent"`).
+    pub fn is_orbit_app(&self) -> bool {
+        is_orbit_or_agent_manager(&self.manager) && !self.is_core()
+    }
+
     /// Only a digest confirmed for the current pin can be used to check the running agent.
     pub fn confirmed_agent_binary(&self) -> Option<&str> {
         let intent = self.confirmed_intent.as_ref()?;
@@ -169,7 +180,8 @@ macro_rules! tool_select {
             "SELECT t.id, t.node, t.manager, t.package, t.desired_version, t.apt_repository_id, r.name, t.release,
                 t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
                 t.version_constraint, t.confirmed_intent, t.pinned, t.display_name,
-                t.available_version, t.needs_quit, t.updates_checked_at
+                t.available_version, t.needs_quit, t.updates_checked_at,
+                t.previous_version, t.installed_at, t.delivery_attempts
              FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id ",
             $rest
         )
@@ -196,6 +208,9 @@ fn tool_row(r: &Row) -> Result<Tool> {
             .map_err(|e| laravel::Error::msg(format!("stored release: {e}")))?,
         status: r.try_get(8)?,
         installed_version: r.try_get(9)?,
+        previous_version: r.try_get(22)?,
+        installed_at: opt_time(r, 23)?,
+        delivery_attempts: r.try_get(24)?,
         available_version: r.try_get(19)?,
         needs_quit: r.try_get::<i64>(20)? != 0,
         updates_checked_at: opt_time(r, 21)?,
@@ -244,6 +259,364 @@ pub async fn list(node: &str) -> Result<Vec<Tool>> {
         .iter()
         .map(tool_row)
         .collect()
+}
+
+// ---- Orbit-delivered macOS app helpers ----
+
+/// Lists all non-core `manager = 'orbit'` app rows across all nodes, ordered by `(node, package)`.
+pub async fn list_orbit_apps() -> Result<Vec<Tool>> {
+    sql(tool_select!(
+        "WHERE t.manager = ?1 AND t.package != ?2 ORDER BY t.node ASC, t.package ASC"
+    ))?
+    .bind(ORBIT_MANAGER)
+    .bind(AGENT_PACKAGE)
+    .select()
+    .await?
+    .iter()
+    .map(tool_row)
+    .collect()
+}
+
+/// Finds the non-core `manager = 'orbit'` app Tool for `(node, package)`, if enrolled.
+pub async fn find_orbit_app(node: &str, package: &str) -> Result<Option<Tool>> {
+    find(node, ORBIT_MANAGER, package).await
+}
+
+/// Idempotently ensures a `(node, 'orbit', package)` app row exists (`owned = true`, initial
+/// `status = 'pending'`), emitting `realtime::created` only when a new row is inserted and
+/// backfilling `display_name` when previously unset.
+pub async fn ensure_orbit_app_enrolled(
+    node: &str,
+    package: &str,
+    display_name: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Tool> {
+    let now_ts = ts(now);
+    let inserted = sql("INSERT OR IGNORE INTO tools
+            (node, manager, package, display_name, status, owned, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'pending', 1, ?5, ?5)")?
+    .bind(node)
+    .bind(ORBIT_MANAGER)
+    .bind(package)
+    .bind(display_name)
+    .bind(&now_ts)
+    .update()
+    .await?;
+
+    let tool = find_orbit_app(node, package)
+        .await?
+        .ok_or_else(|| laravel::Error::msg("ensured orbit app tool missing"))?;
+    if inserted > 0 {
+        realtime::created(Record::Tool(tool.id)).await?;
+        return Ok(tool);
+    }
+    if tool.display_name.is_none()
+        && let Some(name) = display_name
+    {
+        set_display_name(tool.id, Some(name)).await?;
+        return Ok(get(tool.id).await?.unwrap_or(tool));
+    }
+    Ok(tool)
+}
+
+/// Atomically claims an Orbit app Tool row for delivery of `desired_revision`, transitioning its
+/// status to `'installing'` (first install) or `'updating'` (upgrade), clearing any prior failure
+/// state, and resetting `delivery_attempts` when `desired_revision` advances.
+///
+/// Returns `true` when the claim succeeded.
+pub async fn claim_orbit_app_delivery(
+    tool_id: i64,
+    desired_revision: &str,
+    allow_reclaim_stale: bool,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let now_ts = ts(now);
+    let updated = if allow_reclaim_stale {
+        sql(
+            "UPDATE tools
+             SET delivery_attempts = CASE WHEN desired_version IS NOT ?2 THEN 0 ELSE delivery_attempts END,
+                 desired_version = ?2,
+                 status = CASE WHEN installed_version IS NULL THEN 'installing' ELSE 'updating' END,
+                 failed_operation = NULL,
+                 error_code = NULL,
+                 updated_at = ?3
+             WHERE id = ?1",
+        )?
+        .bind(tool_id)
+        .bind(desired_revision)
+        .bind(&now_ts)
+        .update()
+        .await?
+    } else {
+        sql(
+            "UPDATE tools
+             SET delivery_attempts = CASE WHEN desired_version IS NOT ?2 THEN 0 ELSE delivery_attempts END,
+                 desired_version = ?2,
+                 status = CASE WHEN installed_version IS NULL THEN 'installing' ELSE 'updating' END,
+                 failed_operation = NULL,
+                 error_code = NULL,
+                 updated_at = ?3
+             WHERE id = ?1 AND status NOT IN ('installing', 'updating')",
+        )?
+        .bind(tool_id)
+        .bind(desired_revision)
+        .bind(&now_ts)
+        .update()
+        .await?
+    };
+
+    if updated > 0 {
+        realtime::updated(Record::Tool(tool_id)).await?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Marks an Orbit app Tool as `'installed'` at `revision`, shifting the prior `installed_version`
+/// (when distinct from `revision`, or falling back to `receipt_previous_version`) into
+/// `previous_version`, clearing `available_version`/`failed_operation`/`error_code`, resetting
+/// `delivery_attempts` to `0`, and updating `installed_at` and `needs_quit`.
+///
+/// Returns `true` when `installed_version` or `previous_version` shifted (so S3 retention pruning
+/// can re-evaluate protected pins). Returns `Ok(false)` if the row was concurrently deleted.
+pub async fn mark_orbit_app_installed(
+    tool_id: i64,
+    revision: &str,
+    receipt_previous_version: Option<&str>,
+    needs_quit: bool,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let Some(existing) = get(tool_id).await? else {
+        return Ok(false);
+    };
+    let old_installed = existing.installed_version.as_deref();
+    let old_previous = existing.previous_version.as_deref();
+
+    let new_previous = match old_installed {
+        Some(prev) if prev != revision => Some(prev.to_owned()),
+        _ => match receipt_previous_version {
+            Some(prev) if prev != revision => Some(prev.to_owned()),
+            _ => old_previous.map(str::to_owned),
+        },
+    };
+    let pins_shifted = old_installed != Some(revision) || old_previous != new_previous.as_deref();
+
+    let now_ts = ts(now);
+    let updated = sql("UPDATE tools
+         SET previous_version = ?2,
+             installed_version = ?3,
+             desired_version = ?3,
+             installed_at = ?4,
+             delivery_attempts = 0,
+             available_version = NULL,
+             needs_quit = ?5,
+             status = 'installed',
+             owned = 1,
+             failed_operation = NULL,
+             error_code = NULL,
+             updated_at = ?4
+         WHERE id = ?1")?
+    .bind(tool_id)
+    .bind(new_previous.as_deref())
+    .bind(revision)
+    .bind(&now_ts)
+    .bind(i64::from(needs_quit))
+    .update()
+    .await?;
+    if updated > 0 {
+        realtime::updated(Record::Tool(tool_id)).await?;
+    }
+    Ok(pins_shifted)
+}
+
+/// Records an Orbit app delivery failure on `tools`, incrementing `delivery_attempts` when
+/// `desired_version` already matched `desired_revision` (or resetting to `1` on a new revision).
+pub async fn mark_orbit_app_failed(
+    tool_id: i64,
+    desired_revision: &str,
+    operation_verb: &str,
+    error_code: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now_ts = ts(now);
+    let updated = sql("UPDATE tools
+         SET delivery_attempts = CASE
+                 WHEN desired_version IS NOT ?2 THEN 1
+                 ELSE delivery_attempts + 1
+             END,
+             desired_version = ?2,
+             status = 'failed',
+             failed_operation = ?3,
+             error_code = ?4,
+             updated_at = ?5
+         WHERE id = ?1")?
+    .bind(tool_id)
+    .bind(desired_revision)
+    .bind(operation_verb)
+    .bind(error_code)
+    .bind(&now_ts)
+    .update()
+    .await?;
+    if updated > 0 {
+        realtime::updated(Record::Tool(tool_id)).await?;
+    }
+    Ok(())
+}
+
+/// Records an available newer revision for an Orbit app Tool (when `pinned`, inside the 15-minute
+/// coalescing cooldown, or deferred while the node is busy), emitting `realtime::updated` only
+/// when `available_version` or the first-ever `updates_checked_at` changes.
+pub async fn mark_orbit_app_available(
+    tool_id: i64,
+    available_revision: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let Some(existing) = get(tool_id).await? else {
+        return Ok(false);
+    };
+    let available_changed = existing.available_version.as_deref() != Some(available_revision);
+    let first_check = existing.updates_checked_at.is_none();
+    let visible_changed = available_changed || first_check;
+    let now_ts = ts(now);
+
+    if visible_changed {
+        let updated = sql("UPDATE tools
+             SET available_version = ?2,
+                 updates_checked_at = ?3,
+                 updated_at = ?3
+             WHERE id = ?1")?
+        .bind(tool_id)
+        .bind(available_revision)
+        .bind(&now_ts)
+        .update()
+        .await?;
+        if updated > 0 {
+            realtime::updated(Record::Tool(tool_id)).await?;
+            return Ok(true);
+        }
+    } else if existing.updates_checked_at != Some(now) {
+        sql("UPDATE tools SET updates_checked_at = ?2 WHERE id = ?1")?
+            .bind(tool_id)
+            .bind(&now_ts)
+            .update()
+            .await?;
+    }
+    Ok(false)
+}
+
+/// Clears backoff attempts, cooldown timestamp, and any failed status on an Orbit app Tool so a
+/// manual `POST /tools/{id}/update` pushes immediately without waiting on cooldown or backoff.
+pub async fn reset_orbit_app_for_force_update(tool_id: i64, now: DateTime<Utc>) -> Result<bool> {
+    let Some(existing) = get(tool_id).await? else {
+        return Ok(false);
+    };
+    let needs_change = existing.delivery_attempts != 0
+        || existing.installed_at.is_some()
+        || existing.status == "failed"
+        || existing.failed_operation.is_some()
+        || existing.error_code.is_some();
+    if !needs_change {
+        return Ok(false);
+    }
+    let now_ts = ts(now);
+    let updated = sql(
+        "UPDATE tools
+         SET delivery_attempts = 0,
+             installed_at = NULL,
+             status = CASE
+                 WHEN status = 'failed' THEN CASE WHEN installed_version IS NOT NULL THEN 'installed' ELSE 'pending' END
+                 ELSE status
+             END,
+             failed_operation = CASE WHEN status = 'failed' THEN NULL ELSE failed_operation END,
+             error_code = CASE WHEN status = 'failed' THEN NULL ELSE error_code END,
+             updated_at = ?2
+         WHERE id = ?1",
+    )?
+    .bind(tool_id)
+    .bind(&now_ts)
+    .update()
+    .await?;
+    if updated > 0 {
+        realtime::updated(Record::Tool(tool_id)).await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Releases a single non-core Orbit app Tool stuck in `'installing'` or `'updating'` after a
+/// Gateway restart back to `'installed'` (if `installed_version` is present) or `'pending'`.
+pub async fn release_interrupted_orbit_app(
+    node: &str,
+    package: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    if package == AGENT_PACKAGE {
+        return Ok(false);
+    }
+    let Some(existing) = find_orbit_app(node, package).await? else {
+        return Ok(false);
+    };
+    if !matches!(existing.status.as_str(), "installing" | "updating") {
+        return Ok(false);
+    }
+    let next_status = if existing.installed_version.is_some() {
+        "installed"
+    } else {
+        "pending"
+    };
+    let now_ts = ts(now);
+    let updated = sql("UPDATE tools
+         SET status = ?2, updated_at = ?3
+         WHERE id = ?1 AND status IN ('installing', 'updating')")?
+    .bind(existing.id)
+    .bind(next_status)
+    .bind(&now_ts)
+    .update()
+    .await?;
+    if updated > 0 {
+        realtime::updated(Record::Tool(existing.id)).await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Releases all non-core `manager = 'orbit'` Tool rows stuck in `'installing'` or `'updating'` on
+/// Gateway startup back to `'installed'` (if `installed_version IS NOT NULL`) or `'pending'`.
+pub async fn release_interrupted_orbit_apps(now: DateTime<Utc>) -> Result<usize> {
+    let stuck: Vec<(i64, bool)> = sql("SELECT id, installed_version IS NOT NULL
+         FROM tools
+         WHERE manager = ?1 AND package != ?2 AND status IN ('installing', 'updating')")?
+    .bind(ORBIT_MANAGER)
+    .bind(AGENT_PACKAGE)
+    .select()
+    .await?
+    .into_iter()
+    .map(|row| Ok((row.try_get::<i64>(0)?, row.try_get::<i64>(1)? != 0)))
+    .collect::<Result<Vec<_>>>()?;
+
+    let now_ts = ts(now);
+    let mut released = 0usize;
+    for (id, has_installed) in stuck {
+        let next_status = if has_installed {
+            "installed"
+        } else {
+            "pending"
+        };
+        let updated = sql("UPDATE tools
+             SET status = ?2, updated_at = ?3
+             WHERE id = ?1 AND status IN ('installing', 'updating')")?
+        .bind(id)
+        .bind(next_status)
+        .bind(&now_ts)
+        .update()
+        .await?;
+        if updated > 0 {
+            realtime::updated(Record::Tool(id)).await?;
+            released += 1;
+        }
+    }
+    Ok(released)
 }
 
 /// The fields a new Tool record holds.
@@ -1027,5 +1400,242 @@ mod release_tests {
         let mut unknown = value;
         unknown["extra"] = json!(1);
         assert!(serde_json::from_value::<Release>(unknown).is_err());
+    }
+}
+
+#[cfg(test)]
+mod orbit_app_tests {
+    use chrono::Utc;
+
+    use crate::db::{self, tools as tdb};
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn migration_backfills_macos_app_deliveries_into_tools_idempotently() {
+        let now = Utc::now();
+        db::insert_node("mac-mig", "10.44.0.21", &[], now)
+            .await
+            .unwrap();
+        let c1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let c2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let c3 = "cccccccccccccccccccccccccccccccccccccccc";
+        let ts = db::ts(now);
+
+        // Seed legacy `macos_app_deliveries` rows covering installed, running (upgrade), failed,
+        // and deferred_busy statuses, plus an existing tools row to prove idempotency.
+        for (app_id, desired, installed, prev, status, last_err, attempts, installed_at) in [
+            (
+                "commander",
+                c2,
+                Some(c2),
+                Some(c1),
+                "installed",
+                None,
+                0i64,
+                Some(ts.as_str()),
+            ),
+            (
+                "station",
+                c3,
+                Some(c2),
+                Some(c1),
+                "running",
+                None,
+                0i64,
+                Some(ts.as_str()),
+            ),
+            (
+                "orbit",
+                c1,
+                None,
+                None,
+                "failed",
+                Some("download_failed"),
+                2i64,
+                None,
+            ),
+            (
+                "remote-control",
+                c1,
+                None,
+                None,
+                "deferred_busy",
+                None,
+                0i64,
+                None,
+            ),
+        ] {
+            db::sql(
+                "INSERT INTO macos_app_deliveries
+                    (node_id, app_id, desired_revision, installed_revision, previous_revision,
+                     status, last_error, attempts, updated_at, installed_at)
+                 VALUES ('mac-mig', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .unwrap()
+            .bind(app_id)
+            .bind(desired)
+            .bind(installed)
+            .bind(prev)
+            .bind(status)
+            .bind(last_err)
+            .bind(attempts)
+            .bind(&ts)
+            .bind(installed_at)
+            .statement()
+            .await
+            .unwrap();
+        }
+
+        const MIGRATION: &str = "2026_12_23_130000_orbit_app_delivery_tools";
+        for _ in 0..2 {
+            db::sql("DELETE FROM migrations WHERE migration = ?1")
+                .unwrap()
+                .bind(MIGRATION)
+                .statement()
+                .await
+                .unwrap();
+            crate::app::migrate().await.unwrap();
+        }
+
+        let cmd = tdb::find_orbit_app("mac-mig", "commander")
+            .await
+            .unwrap()
+            .expect("commander backfilled");
+        assert_eq!(cmd.status, "installed");
+        assert_eq!(cmd.display_name.as_deref(), Some("Commander"));
+        assert_eq!(cmd.desired_version.as_deref(), Some(c2));
+        assert_eq!(cmd.installed_version.as_deref(), Some(c2));
+        assert_eq!(cmd.previous_version.as_deref(), Some(c1));
+        assert!(cmd.installed_at.is_some());
+        assert_eq!(cmd.delivery_attempts, 0);
+        assert!(cmd.owned);
+
+        let sta = tdb::find_orbit_app("mac-mig", "station")
+            .await
+            .unwrap()
+            .expect("station backfilled");
+        assert_eq!(sta.status, "updating");
+        assert_eq!(sta.installed_version.as_deref(), Some(c2));
+        assert_eq!(sta.previous_version.as_deref(), Some(c1));
+
+        let orb = tdb::find_orbit_app("mac-mig", "orbit")
+            .await
+            .unwrap()
+            .expect("orbit backfilled");
+        assert_eq!(orb.status, "failed");
+        assert_eq!(orb.failed_operation.as_deref(), Some("install"));
+        assert_eq!(orb.error_code.as_deref(), Some("download_failed"));
+        assert_eq!(orb.delivery_attempts, 2);
+
+        let rc = tdb::find_orbit_app("mac-mig", "remote-control")
+            .await
+            .unwrap()
+            .expect("remote-control backfilled");
+        assert_eq!(rc.status, "pending");
+        assert_eq!(rc.delivery_attempts, 0);
+
+        // Release interrupted Orbit apps resets stuck `updating` -> `installed` and `installing` -> `pending`.
+        let extra = tdb::ensure_orbit_app_enrolled("mac-mig", "sample-app", Some("Sample"), now)
+            .await
+            .unwrap();
+        assert!(
+            tdb::claim_orbit_app_delivery(extra.id, c1, false, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            tdb::get(extra.id).await.unwrap().unwrap().status,
+            "installing"
+        );
+
+        let released = tdb::release_interrupted_orbit_apps(now).await.unwrap();
+        assert_eq!(released, 2);
+        assert_eq!(tdb::get(sta.id).await.unwrap().unwrap().status, "installed");
+        assert_eq!(tdb::get(extra.id).await.unwrap().unwrap().status, "pending");
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn orbit_app_delivery_helpers_track_lifecycle_and_force_reset() {
+        let now = Utc::now();
+        db::insert_node("mac-life", "10.44.0.22", &[], now)
+            .await
+            .unwrap();
+        let c1 = "1111111111111111111111111111111111111111";
+        let c2 = "2222222222222222222222222222222222222222";
+
+        let tool =
+            tdb::ensure_orbit_app_enrolled("mac-life", "sample-app", Some("Sample App"), now)
+                .await
+                .unwrap();
+        assert_eq!(tool.status, "pending");
+        assert!(tool.owned);
+        assert!(tool.is_orbit_app());
+
+        assert!(
+            tdb::claim_orbit_app_delivery(tool.id, c1, false, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tdb::claim_orbit_app_delivery(tool.id, c1, false, now)
+                .await
+                .unwrap()
+        );
+
+        let shifted = tdb::mark_orbit_app_installed(tool.id, c1, None, true, now)
+            .await
+            .unwrap();
+        assert!(shifted);
+        let after_v1 = tdb::get(tool.id).await.unwrap().unwrap();
+        assert_eq!(after_v1.status, "installed");
+        assert_eq!(after_v1.installed_version.as_deref(), Some(c1));
+        assert!(after_v1.previous_version.is_none());
+        assert!(after_v1.needs_quit);
+        assert!(after_v1.installed_at.is_some());
+
+        // Recording available_version sets updates_checked_at and only emits on change.
+        assert!(
+            tdb::mark_orbit_app_available(tool.id, c2, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tdb::mark_orbit_app_available(tool.id, c2, now)
+                .await
+                .unwrap()
+        );
+
+        // Failure increments delivery_attempts for same commit, then resets on force update.
+        tdb::mark_orbit_app_failed(
+            tool.id,
+            c2,
+            "update",
+            "macos_app_install.download_failed",
+            now,
+        )
+        .await
+        .unwrap();
+        tdb::mark_orbit_app_failed(
+            tool.id,
+            c2,
+            "update",
+            "macos_app_install.download_failed",
+            now,
+        )
+        .await
+        .unwrap();
+        let failed = tdb::get(tool.id).await.unwrap().unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.delivery_attempts, 2);
+
+        assert!(
+            tdb::reset_orbit_app_for_force_update(tool.id, now)
+                .await
+                .unwrap()
+        );
+        let reset = tdb::get(tool.id).await.unwrap().unwrap();
+        assert_eq!(reset.status, "installed");
+        assert_eq!(reset.delivery_attempts, 0);
+        assert!(reset.installed_at.is_none());
+        assert!(reset.error_code.is_none());
     }
 }
