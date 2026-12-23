@@ -1260,6 +1260,48 @@ async fn record_pre_dispatch_failure(
     }
 }
 
+async fn settle_succeeded_idempotent_delivery(
+    node_name: &str,
+    spec: &ManagedAppSpec,
+    commit: &str,
+    previous_commit: Option<&str>,
+    running_relaunch_needed: bool,
+    now: DateTime<Utc>,
+    report: &mut AppReconcileReport,
+) -> bool {
+    let package = spec.package_name.as_str();
+    match tools::ensure_orbit_app_enrolled(node_name, package, spec.display_name.as_deref(), now)
+        .await
+    {
+        Ok(tool) => match tools::mark_orbit_app_installed(
+            tool.id,
+            commit,
+            previous_commit,
+            running_relaunch_needed,
+            now,
+        )
+        .await
+        {
+            Ok(shifted) => {
+                report.installed.push(node_name.to_owned());
+                shifted
+            }
+            Err(err) => {
+                report.errors.push(format!(
+                    "settle idempotent succeeded delivery for {node_name}/{package}: {err}"
+                ));
+                false
+            }
+        },
+        Err(err) => {
+            report.errors.push(format!(
+                "ensure orbit app tool while settling {node_name}/{package}: {err}"
+            ));
+            false
+        }
+    }
+}
+
 async fn has_open_macos_app_install(
     node_name: &str,
     app_id: &str,
@@ -1317,7 +1359,11 @@ async fn reconcile_node(
         }
     };
     let drift_observed_at = observed_on_disk_drift_at(gateway, node_name, spec);
-    let on_disk_drift = drift_observed_at.is_some();
+    let on_disk_drift = drift_observed_at.is_some_and(|obs| {
+        existing.as_ref().is_some_and(|row| {
+            row.installed_version.is_some() && row.installed_at.is_none_or(|inst| obs > inst)
+        })
+    });
 
     // 1. Skip already-converged nodes unless on-disk drift proved the `.app` was removed.
     if !on_disk_drift
@@ -1374,59 +1420,64 @@ async fn reconcile_node(
                 finished_at,
             }) => {
                 // Only short-circuit as installed when no newer on-disk drift was observed AFTER
-                // the previous install finished; otherwise use a repair key so a deleted `.app`
-                // actually gets reinstalled.
-                let drifted_after_install =
-                    drift_observed_at.is_some_and(|obs| finished_at.is_none_or(|fin| obs > fin));
+                // both the stored `installed_at` and the previous install finished; otherwise use a
+                // repair key so a deleted `.app` actually gets reinstalled.
+                let drifted_after_install = on_disk_drift
+                    && drift_observed_at.is_some_and(|obs| finished_at.is_none_or(|fin| obs > fin));
                 if !drifted_after_install {
-                    let now = options.current_time();
-                    match tools::ensure_orbit_app_enrolled(
+                    return settle_succeeded_idempotent_delivery(
                         node_name,
-                        package,
-                        spec.display_name.as_deref(),
-                        now,
+                        spec,
+                        commit,
+                        previous_commit.as_deref(),
+                        running_relaunch_needed,
+                        options.current_time(),
+                        report,
                     )
-                    .await
-                    {
-                        Ok(tool) => match tools::mark_orbit_app_installed(
-                            tool.id,
-                            commit,
-                            previous_commit.as_deref(),
-                            running_relaunch_needed,
-                            now,
-                        )
-                        .await
-                        {
-                            Ok(shifted) => {
-                                report.installed.push(node_name.to_owned());
-                                return shifted;
-                            }
-                            Err(err) => {
-                                report.errors.push(format!(
-                                    "settle idempotent succeeded delivery for {node_name}/{package}: {err}"
-                                ));
-                                return false;
-                            }
-                        },
-                        Err(err) => {
-                            report.errors.push(format!(
-                                "ensure orbit app tool while settling {node_name}/{package}: {err}"
-                            ));
-                            return false;
-                        }
-                    }
+                    .await;
                 }
                 if let Some(obs) = drift_observed_at {
                     idemp_key = format!("{base_idemp_key}:repair:{}", obs.timestamp());
-                    if let Ok(Some(repair_rec)) =
-                        idb::find(IDEMPOTENCY_CALLER, action::MACOS_APP_INSTALL, &idemp_key).await
-                        && matches!(
-                            inspect_operation_id(repair_rec.operation_id).await,
-                            Ok(OpInspect::Open)
-                        )
+                    match idb::find(IDEMPOTENCY_CALLER, action::MACOS_APP_INSTALL, &idemp_key).await
                     {
-                        report.skipped_in_flight.push(node_name.to_owned());
-                        return false;
+                        Ok(Some(repair_rec)) => {
+                            match inspect_operation_id(repair_rec.operation_id).await {
+                                Ok(OpInspect::Open) => {
+                                    report.skipped_in_flight.push(node_name.to_owned());
+                                    return false;
+                                }
+                                Ok(OpInspect::SucceededForCommit {
+                                    previous_commit: repair_prev,
+                                    running_relaunch_needed: repair_relaunch,
+                                    ..
+                                }) => {
+                                    return settle_succeeded_idempotent_delivery(
+                                        node_name,
+                                        spec,
+                                        commit,
+                                        repair_prev.as_deref(),
+                                        repair_relaunch,
+                                        options.current_time(),
+                                        report,
+                                    )
+                                    .await;
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    report.errors.push(format!(
+                                    "inspect repair idempotent operation for {node_name}/{app_id}: {err}"
+                                ));
+                                    return false;
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            report.errors.push(format!(
+                                "read repair idempotency key for {node_name}/{app_id}: {err}"
+                            ));
+                            return false;
+                        }
                     }
                 }
             }

@@ -755,7 +755,12 @@ async fn resolve_orbit_macos_app(package: &str) -> ApiResult<ResolvedOrbitMacosA
         if pipeline.kind != orbit_gateway_core::release_pipelines::PipelineKind::MacosApp {
             continue;
         }
-        let matches = pipeline.effective_package() == package || pipeline.id.as_str() == package;
+        let matches = pipeline.effective_package() == package
+            || pipeline.id.as_str() == package
+            || pipeline
+                .delivery
+                .as_ref()
+                .is_some_and(|d| d.target_id.as_str() == package);
         if !matches {
             continue;
         }
@@ -1235,9 +1240,30 @@ async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<R
     let node = require_node(&tool.node).await?;
     check_manager(&node, &tool.manager)?;
     if tool.is_orbit_app() && node.platform == "macos" {
+        if matches!(tool.status.as_str(), "installing" | "updating" | "removing") {
+            return Err(refuse(
+                "tool.state_invalid",
+                format!(
+                    "tool {} is {} and cannot remove in this state",
+                    tool.id, tool.status
+                ),
+            ));
+        }
         let id = tool.id;
         super::transaction(async || {
             let current = find_tool(&raw).await?;
+            if matches!(
+                current.status.as_str(),
+                "installing" | "updating" | "removing"
+            ) {
+                return Err(refuse(
+                    "tool.state_invalid",
+                    format!(
+                        "tool {} is {} and cannot remove in this state",
+                        current.id, current.status
+                    ),
+                ));
+            }
             let processes = tdb::dependents(current.id).await?;
             if !processes.is_empty() {
                 return Err(refuse(

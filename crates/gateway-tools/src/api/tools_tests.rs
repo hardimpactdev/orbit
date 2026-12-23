@@ -2858,7 +2858,29 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         assert_eq!(answer["error"]["code"], "tool.scope_invalid");
 
-        // DELETE /tools/{id} un-enrolls declaratively without calling NATS TOOL_REMOVE.
+        // DELETE /tools/{id} refuses with 409 tool.state_invalid while delivery is in flight (`installing`/`updating`).
+        let c2 = "cccccccccccccccccccccccccccccccccccccccc";
+        assert!(
+            tdb::claim_orbit_app_delivery(ext_id, c2, false, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(tdb::get(ext_id).await.unwrap().unwrap().status, "updating");
+        let (status, answer) = call(
+            &state,
+            Method::DELETE,
+            &format!("/api/v1/tools/{ext_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], "tool.state_invalid");
+        assert!(tdb::get(ext_id).await.unwrap().is_some());
+
+        // Once settled back to installed, DELETE /tools/{id} un-enrolls declaratively without calling NATS TOOL_REMOVE.
+        tdb::mark_orbit_app_installed(ext_id, c2, None, false, now)
+            .await
+            .unwrap();
         let (status, answer) = call(
             &state,
             Method::DELETE,
@@ -2869,6 +2891,77 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert_eq!(answer["data"]["deleted"], true);
         assert!(tdb::get(ext_id).await.unwrap().is_none());
+
+        // `resolve_orbit_macos_app` matches `delivery.target_id` aliases AND honors disabled built-in overrides.
+        use orbit_gateway_core::release_pipelines::PipelineDelivery;
+        use orbit_proto::macos_app_install::MacAppInstallScope;
+        let target_alias_pipeline = ReleasePipeline {
+            id: TargetId::parse("alias-pipe").unwrap(),
+            kind: PipelineKind::MacosApp,
+            enabled: true,
+            package: Some("canonical-pkg".into()),
+            display_name: Some("Alias App".into()),
+            source: pipeline.source.clone(),
+            signing: pipeline.signing.clone(),
+            storage: pipeline.storage.clone(),
+            delivery: Some(PipelineDelivery {
+                enabled: true,
+                target_id: TargetId::parse("alias-target").unwrap(),
+                scope: MacAppInstallScope::Applications,
+                node_selector: NodeSelector::default(),
+                restart_if_running: false,
+            }),
+            ios_delivery: None,
+        };
+        upsert_release_pipeline(&target_alias_pipeline)
+            .await
+            .unwrap();
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "mac-dev",
+                "manager": "orbit",
+                "package": "alias-target",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(answer["data"]["package"], "canonical-pkg");
+        assert_eq!(answer["data"]["display_name"], "Alias App");
+
+        // Disabled built-in override keyed via `delivery.target_id = "station"` blocks enrolling `"station"`.
+        let disabled_station = ReleasePipeline {
+            id: TargetId::parse("station-override").unwrap(),
+            kind: PipelineKind::MacosApp,
+            enabled: true,
+            package: Some("station-custom".into()),
+            display_name: None,
+            source: pipeline.source,
+            signing: pipeline.signing,
+            storage: pipeline.storage,
+            delivery: Some(PipelineDelivery {
+                enabled: false,
+                target_id: TargetId::parse("station").unwrap(),
+                scope: MacAppInstallScope::Applications,
+                node_selector: NodeSelector::default(),
+                restart_if_running: false,
+            }),
+            ios_delivery: None,
+        };
+        upsert_release_pipeline(&disabled_station).await.unwrap();
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "mac-dev",
+                "manager": "orbit",
+                "package": "station",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert_eq!(answer["error"]["code"], "tool.package_invalid");
     })
     .await;
 }

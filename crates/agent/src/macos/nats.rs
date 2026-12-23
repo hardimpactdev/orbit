@@ -160,15 +160,73 @@ impl MacContext {
         }
     }
 
-    /// Refreshes only the fast in-process network fields (`observed_at`, `lan_addresses`,
-    /// `wireguard`) on a cached [`NodeState`] so network-change events publish over NATS KV
-    /// straight away without waiting on package-manager or VMPal scans.
+    /// Refreshes the fast in-process network fields (`observed_at`, `lan_addresses`, `wireguard`)
+    /// on a cached [`NodeState`] so network-change events publish over NATS KV straight away
+    /// without waiting on package-manager or VMPal scans.
+    ///
+    /// When `report` advertises [`orbit_proto::MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY`], also
+    /// refreshes `report.tools["orbit"]` via the fast read-only `/Applications` scan so a network
+    /// event right after `macos.app_install` never publishes stale `tools["orbit"]` with a newer
+    /// `observed_at`.
     pub fn refresh_network_state(&self, report: &mut NodeState) {
+        let user_apps = self
+            .primary_user
+            .as_deref()
+            .filter(|u| !u.is_empty() && !u.contains('/') && *u != "." && *u != "..")
+            .map(|u| PathBuf::from("/Users").join(u).join("Applications"));
+        self.refresh_network_state_with_apps(
+            report,
+            Path::new("/Applications"),
+            user_apps.as_deref(),
+        );
+    }
+
+    fn refresh_network_state_with_apps(
+        &self,
+        report: &mut NodeState,
+        system_apps_dir: &Path,
+        user_apps_dir: Option<&Path>,
+    ) {
         report.observed_at = Utc::now();
         report.remote_control = self.remote_control.status();
         report.role_settings = self.remote_control.digest();
         report.lan_addresses = lan_peers::current_lan_addresses();
         report.wireguard = self.wireguard.observe();
+        if !self.awaiting_fixed_path
+            && report
+                .extra_capabilities
+                .iter()
+                .any(|cap| cap == orbit_proto::MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY)
+        {
+            let policy = super::policy_config::load_app_install(Path::new(&self.state_dir))
+                .ok()
+                .flatten();
+            let scanned = super::app_scan::scan_installed_orbit_apps_in(
+                Path::new(&self.state_dir),
+                system_apps_dir,
+                user_apps_dir,
+                policy.as_ref(),
+            );
+            let mut orbit_tools = BTreeMap::new();
+            if let Some(version) = &self.runtime_version {
+                orbit_tools.insert(agent_install::PACKAGE.into(), version.clone());
+            } else if let Some(existing_agent) = report
+                .tools
+                .get(agent_install::ORBIT_MANAGER)
+                .and_then(|m| m.get(agent_install::PACKAGE))
+                .cloned()
+            {
+                orbit_tools.insert(agent_install::PACKAGE.into(), existing_agent);
+            }
+            for (pkg, version) in scanned {
+                if pkg != agent_install::PACKAGE {
+                    orbit_tools.insert(pkg, version);
+                }
+            }
+            report
+                .tools
+                .insert(agent_install::ORBIT_MANAGER.into(), orbit_tools);
+        }
     }
 
     /// Builds a minimal in-process [`NodeState`] (without spawning package-manager or VMPal scans)
@@ -2941,6 +2999,69 @@ mod tests {
                 .and_then(|m| m.get("orbit-agent"))
                 .map(String::as_str),
             Some("1111111111111111111111111111111111111111")
+        );
+    }
+
+    #[test]
+    fn refresh_network_state_refreshes_orbit_apps_when_drift_scan_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sys_apps = tmp.path().join("Applications");
+        std::fs::create_dir_all(&sys_apps).unwrap();
+
+        let mut c = ctx();
+        c.state_dir = tmp.path().join("state").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&c.state_dir).unwrap();
+        c.runtime_version = Some("1111111111111111111111111111111111111111".into());
+        c.awaiting_fixed_path = false;
+
+        // Cached report from before a newly installed `.app` arrived, advertising drift_scan.
+        let mut report = c.fast_baseline_node_state();
+        report
+            .extra_capabilities
+            .push(orbit_proto::MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY.to_owned());
+        assert!(
+            !report
+                .tools
+                .get("orbit")
+                .is_some_and(|m| m.contains_key("commander"))
+        );
+
+        // Simulate `macos.app_install` installing Commander.app right before a network event.
+        let contents = sys_apps.join("Commander.app").join("Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "CFBundleIdentifier".into(),
+            plist::Value::String("com.example.commander".into()),
+        );
+        dict.insert(
+            "OrbitSourceCommit".into(),
+            plist::Value::String(commit.into()),
+        );
+        let mut buf = Vec::new();
+        plist::Value::Dictionary(dict)
+            .to_writer_xml(&mut buf)
+            .unwrap();
+        std::fs::write(contents.join("Info.plist"), buf).unwrap();
+
+        c.refresh_network_state_with_apps(&mut report, &sys_apps, None);
+        let orbit_map = report.tools.get("orbit").expect("orbit tools map");
+        assert_eq!(
+            orbit_map.get("orbit-agent").map(String::as_str),
+            Some("1111111111111111111111111111111111111111")
+        );
+        assert_eq!(orbit_map.get("commander").map(String::as_str), Some(commit));
+
+        // Baseline report WITHOUT drift_scan capability must not scan /Applications on refresh.
+        let mut baseline = c.fast_baseline_node_state();
+        c.refresh_network_state_with_apps(&mut baseline, &sys_apps, None);
+        assert!(
+            !baseline
+                .tools
+                .get("orbit")
+                .is_some_and(|m| m.contains_key("commander")),
+            "baseline without drift_scan should not scan /Applications"
         );
     }
 }

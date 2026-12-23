@@ -3025,3 +3025,154 @@ async fn enrolls_external_app_via_tools_with_team_anchor_and_honors_pin_and_drif
     assert_eq!(upgraded.previous_version.as_deref(), Some(COMMIT_V1));
     assert!(upgraded.available_version.is_none());
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn stale_node_state_does_not_reset_installed_at_and_succeeded_repair_key_settles_without_presign(
+    app: Application,
+) {
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let dispatches_c = Arc::clone(&dispatches);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        dispatches_c.fetch_add(1, Ordering::SeqCst);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+
+    setup_macos_node(
+        &gateway,
+        &agent,
+        DELIVERY_HOST,
+        "10.44.0.52",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    gateway.node_states.record_known_roles(
+        DELIVERY_HOST,
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec![
+                MACOS_APP_INSTALL_CAPABILITY.into(),
+                MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY.into(),
+            ],
+            apple_signing_team_id: None,
+            apple_signing_targets: vec![],
+            app_install_targets: vec!["commander".into()],
+            ios_delivery_targets: Default::default(),
+        },
+    );
+
+    // 1. Fresh install at t0 succeeds.
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert_eq!(r1.installed, vec![DELIVERY_HOST]);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+    let tool_v1 = tools::find_orbit_app(DELIVERY_HOST, "commander")
+        .await
+        .unwrap()
+        .expect("commander tool row");
+    let original_installed_at = tool_v1.installed_at.expect("installed_at recorded");
+
+    // 2. Stale pre-install NodeState (observed_at <= installed_at) omitting `commander` MUST NOT
+    //    trigger drift repair and MUST NOT overwrite `installed_at`.
+    for stale_obs in [
+        original_installed_at - TimeDelta::seconds(5),
+        original_installed_at,
+    ] {
+        let stale_state: NodeState = serde_json::from_value(json!({
+            "node": DELIVERY_HOST,
+            "observed_at": stale_obs,
+            "roles": {},
+            "tools": {"orbit": {"orbit-agent": AGENT_COMMIT}},
+            "settings": "",
+        }))
+        .unwrap();
+        gateway
+            .node_states
+            .record(stale_state, t0 + TimeDelta::minutes(1));
+
+        let r_stale =
+            reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(2))).await;
+        assert_eq!(r_stale.skipped_up_to_date, vec![DELIVERY_HOST]);
+        assert!(r_stale.installed.is_empty());
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+        let after_stale = tools::get(tool_v1.id).await.unwrap().unwrap();
+        assert_eq!(
+            after_stale.installed_at,
+            Some(original_installed_at),
+            "stale NodeState must never reset installed_at cooldown timestamp"
+        );
+    }
+
+    // 3. A newer post-install drift observation (`obs > installed_at`) whose repair key already
+    //    points to a Succeeded operation settles cleanly without locking or minting a presigned URL.
+    let drift_obs = original_installed_at + TimeDelta::minutes(3);
+    let drifted_state: NodeState = serde_json::from_value(json!({
+        "node": DELIVERY_HOST,
+        "observed_at": drift_obs,
+        "roles": {},
+        "tools": {"orbit": {"orbit-agent": AGENT_COMMIT}},
+        "settings": "",
+    }))
+    .unwrap();
+    gateway.node_states.record(drifted_state, drift_obs);
+
+    let repair_key = format!(
+        "{}:repair:{}",
+        idempotency_key(ApprovedMacApp::Commander, DELIVERY_HOST, COMMIT_V1),
+        drift_obs.timestamp()
+    );
+    let repair_op = idb::unkeyed(operations::record(
+        DELIVERY_HOST,
+        action::MACOS_APP_INSTALL,
+        json!({
+            "app": "commander",
+            "package": "commander",
+            "source_commit": COMMIT_V1,
+        }),
+    ))
+    .await
+    .unwrap();
+    let mut finished_repair = repair_op.clone();
+    finished_repair.status = Status::Succeeded;
+    finished_repair.finished_at = Some(drift_obs + TimeDelta::seconds(10));
+    finished_repair.result = Some(json!({
+        "previous_commit": null,
+        "running_relaunch_needed": false,
+    }));
+    db::finish_operation(&finished_repair).await.unwrap();
+    idb::store(
+        &orbit_gateway_core::db::idempotency::NewRecord {
+            caller: IDEMPOTENCY_CALLER,
+            scope: action::MACOS_APP_INSTALL,
+            key: &repair_key,
+            fingerprint: "repair-fp",
+            secret_verifier: None,
+            operation_id: repair_op.id,
+        },
+        drift_obs + TimeDelta::seconds(5),
+    )
+    .await
+    .unwrap();
+
+    // Hold the node lock to prove the repair settlement short-circuits BEFORE lock acquisition & presigning.
+    let _node_hold = gateway
+        .locks
+        .try_claim([Key::new(ResourceKind::Node, DELIVERY_HOST)])
+        .expect("hold node lock");
+    let settle_at = drift_obs + TimeDelta::seconds(30);
+    let r_repair = reconcile_with_options(&gateway, &test_opts(settle_at)).await;
+    assert_eq!(r_repair.installed, vec![DELIVERY_HOST]);
+    assert!(r_repair.deferred_busy.is_empty());
+    assert!(r_repair.errors.is_empty(), "errors: {:?}", r_repair.errors);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+    let settled = tools::get(tool_v1.id).await.unwrap().unwrap();
+    assert_eq!(settled.status, "installed");
+    assert_eq!(settled.installed_at, Some(settle_at));
+}
