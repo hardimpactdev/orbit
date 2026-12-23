@@ -43,9 +43,9 @@ sequenceDiagram
     %%> - records the requested start (`start_requested_at`) and the batch as `created`
     %%> - a concurrent batch that took the Project first rolls this one back (`409 tasks.reservation_taken`; retry the batch)
     D-->>G: Committed
-    G-->>C: 201 Created<br/>task_id · route: created · status: backlog
-    Note over G: Wait for task:brief-review<br/>keep the requested start through restart
-    %%> Approval of the current brief queues the start once the todo contract passes. Findings leave it in backlog.
+    Note over G: Try promotion after commit<br/>retry requested drafts on replay and restart
+    %%> Invalid tasks keep their request and show readiness issues. Brief review is optional.
+    G-->>C: 201 Created<br/>task_id · route: created · current status
   else the Project's annotator task holds it
     G->>D: Hold the batch under the task<br/>route held
     alt the task is in backlog or todo

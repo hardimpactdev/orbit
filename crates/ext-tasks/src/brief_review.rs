@@ -161,36 +161,6 @@ fn stale(task: i64, version: i64, current: Option<i64>) -> Refusal {
     .with_details(json!({"task_id": task, "version": version, "current_version": current}))
 }
 
-/// The code of every refusal for a brief that lacks an approval of its current version.
-pub(crate) const REQUIRED: &str = "tasks.brief_review_required";
-
-/// The refusal for a task whose current brief version carries no approval.
-pub(crate) fn required(task: i64, state: &State) -> Refusal {
-    let status = state.status();
-    let message = match state.version {
-        Some(version) => format!(
-            "Brief version {version} of task {task} is {status}: approve it with task:brief-review before its first turn."
-        ),
-        None => format!(
-            "Task {task} has no reviewed brief version: approve it with task:brief-review before its first turn."
-        ),
-    };
-    Refusal::conflict(REQUIRED, message)
-        .with_details(json!({"task_id": task, "version": state.version, "state": status}))
-}
-
-/// Refuses `tasks.brief_review_required` (409) unless the latest verdict on the task's current brief version approves
-/// it. An approval of any older version never counts. Read in the caller's transaction, so a check inside the
-/// transaction that queues or binds a start sees every edit committed before it.
-pub(crate) async fn require(task: i64) -> Result<(), Refusal> {
-    let state = state(task).await?;
-    if state.approved() {
-        Ok(())
-    } else {
-        Err(required(task, &state))
-    }
-}
-
 /// A verdict as a reviewer submits it.
 #[derive(Debug, Clone)]
 pub struct VerdictSubmission {
@@ -340,53 +310,9 @@ pub async fn submit(task: i64, submission: VerdictSubmission) -> HostResult<Valu
             return Err(stale(task, submission.version, current(task).await?));
         }
         crate::tasks::publish(crate::tasks::UPDATED, task).await?;
-        if submission.verdict == BriefVerdict::Approved {
-            promote_after_commit(task).await?;
-        }
         Ok(view(&state(task).await?))
     })
     .await
-}
-
-/// A refusal of the move must not undo the verdict or the reservation.
-pub(crate) async fn promote_after_commit(task: i64) -> HostResult<()> {
-    laravel::db::after_commit(move || async move {
-        promote(task).await;
-        Ok(())
-    })
-    .await
-    .map_err(crate::database_error)
-}
-
-pub(crate) async fn recover_requested() -> HostResult<()> {
-    for task in store::requested_backlog().await? {
-        promote(task).await;
-    }
-    Ok(())
-}
-
-pub(crate) async fn promote(task: i64) {
-    if let Err(error) = crate::tasks::transaction(async {
-        if let Some(row) = store::get(task).await?
-            && row.parent_id.is_none()
-            && row.status == "backlog"
-            && store::task_instance(task)
-                .await?
-                .is_some_and(|b| b.requested && b.instance_id.is_none())
-            && state(task).await?.approved()
-        {
-            crate::tasks::promote_requested(row).await?;
-        }
-        Ok(())
-    })
-    .await
-    {
-        tracing::warn!(
-            task,
-            code = error.code,
-            "Requested start remains in backlog"
-        );
-    }
 }
 
 /// One stored verdict.
@@ -729,14 +655,14 @@ mod tests {
         let row = tasks::find(task).await.unwrap();
         assert_eq!(row.status, "todo");
         assert!(
-            crate::store::task_instance(task)
+            crate::store::start_record(task)
                 .await
                 .unwrap()
                 .is_some_and(|binding| binding.requested)
         );
         crate::lifecycle::check_start(&row, None).await.unwrap();
 
-        // Any later change to the brief is a version the system approval does not cover: the first turn needs a review.
+        // Any later change to the brief is a version the system approval does not cover.
         sql("UPDATE tasks SET brief = brief || ' Also the docs.' WHERE id = ?1")
             .unwrap()
             .bind(task)
@@ -751,10 +677,9 @@ mod tests {
         );
         let edited = state(task).await.unwrap();
         assert_eq!((edited.version, edited.verdict), (Some(2), None));
-        let refused = crate::lifecycle::check_start(&tasks::find(task).await.unwrap(), None)
+        crate::lifecycle::check_start(&tasks::find(task).await.unwrap(), None)
             .await
-            .unwrap_err();
-        assert_eq!(refused.code, REQUIRED);
+            .unwrap();
         assert_eq!(
             sql("SELECT count(*) FROM task_brief_reviews WHERE task_id = ?1 AND reviewer = ?2")
                 .unwrap()
@@ -768,59 +693,46 @@ mod tests {
     }
 
     #[laravel::test(app = crate::workflow::wake_tests::app)]
-    async fn brief_review_gates_the_move_to_todo_on_the_current_version(_app: Application) {
+    async fn queued_task_edit_optional_review_keeps_verdict_history(_app: Application) {
         project().await;
-        let brief = "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes.";
-        let commands = json!([{"id": "tests", "type": "command", "description": "Tests pass.", "command": "cargo test"}]);
-        // Created in todo: version 1 has no verdict, so nothing is created.
-        let refused = tasks::create(None, &json!({"project_id": 1, "title": "t", "brief": brief, "deliverables": commands, "status": "todo"}))
-            .await
-            .unwrap_err();
-        assert_eq!((refused.status, refused.code), (409, REQUIRED));
-        let count: Option<i64> = sql("SELECT count(*) FROM tasks")
-            .unwrap()
-            .scalar()
-            .await
-            .unwrap();
-        assert_eq!(count, Some(0));
-
-        let task = create(
-            json!({"project_id": 1, "title": "t", "brief": brief, "deliverables": commands}),
-        )
-        .await;
-        let readiness = tasks::show(task).await.unwrap()["todo_readiness"].clone();
-        assert_eq!(readiness["ready"], false);
-        assert_eq!(readiness["issues"][0]["code"], REQUIRED);
-        assert_eq!(
-            tasks::update(task, &json!({"status": "todo"}))
-                .await
-                .unwrap_err()
-                .code,
-            REQUIRED
-        );
-        // Changes requested blocks the move as a missing verdict does.
-        submit(task, submission(1, BriefVerdict::ChangesRequested))
-            .await
-            .unwrap();
-        assert_eq!(
-            tasks::update(task, &json!({"status": "todo"}))
-                .await
-                .unwrap_err()
-                .code,
-            REQUIRED
-        );
-        submit(task, submission(1, BriefVerdict::Approved))
-            .await
-            .unwrap();
+        let blocker = create(json!({"project_id":1, "title":"First", "brief":"Draft"})).await;
+        let task = create(json!({
+            "project_id": 1, "title": "Fix",
+            "brief": "## Problem\n- Error\n## Expected outcome\n- Success\n## Guardrails\n- No drift",
+            "deliverables": [{"id":"tests","type":"command","description":"Run tests","command":"cargo test"}],
+            "blocked_by": [blocker]
+        })).await;
+        for verdict in [BriefVerdict::Approved, BriefVerdict::ChangesRequested] {
+            submit(task, submission(1, verdict)).await.unwrap();
+        }
         assert_eq!(
             tasks::show(task).await.unwrap()["todo_readiness"],
-            json!({"ready": true, "issues": []})
+            json!({"ready":true,"issues":[]})
         );
-        let moved = tasks::update(task, &json!({"status": "todo"}))
+        let moved = tasks::update(task, &json!({"status":"todo"}))
             .await
             .unwrap();
-        assert_eq!(moved["status"], "todo");
-        assert!(tasks::show(task).await.unwrap()["todo_readiness"].is_null());
+        assert_eq!(moved["brief_review"]["state"], "changes_requested");
+        let edited = tasks::update(task, &json!({"title":"Corrected"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            edited["brief_review"],
+            json!({"version":2,"state":"pending","verdict":null})
+        );
+        let stale = submit(task, submission(1, BriefVerdict::Approved))
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code, "tasks.brief_review_stale");
+        assert_eq!(
+            sql("SELECT count(*) FROM task_brief_reviews WHERE task_id=?1 AND version=1")
+                .unwrap()
+                .bind(task)
+                .scalar::<i64>()
+                .await
+                .unwrap(),
+            Some(2)
+        );
     }
 
     #[test]

@@ -1028,7 +1028,7 @@ mod tests {
     }
 
     /// The schema as SQLite reports it: each column with its type, `NOT NULL`, default and key, each foreign key, and
-    /// each index and trigger with its SQL.
+    /// each index, trigger and view with its SQL.
     async fn schema() -> String {
         crate::db::sql(
             "SELECT group_concat(line, char(10)) FROM (
@@ -1043,7 +1043,7 @@ mod tests {
                 WHERE m.type = 'table'
                 UNION ALL
                 SELECT type || ' ' || name || ' ' || ifnull(sql, '-') FROM sqlite_master
-                WHERE type IN ('index', 'trigger')
+                WHERE type IN ('index', 'trigger', 'view')
                 ORDER BY 1
             )",
         )
@@ -1287,6 +1287,8 @@ mod tests {
             "DROP TABLE task_handoffs".to_owned(),
             "DROP TABLE model_prices".to_owned(),
             "DROP TABLE task_agents".to_owned(),
+            "DROP VIEW task_starts".to_owned(),
+            "DROP TABLE task_start_queue".to_owned(),
             "DROP TABLE task_instances".to_owned(),
             "DROP TABLE instance_vm_templates".to_owned(),
             "DROP TABLE instance_restricted_guests".to_owned(),

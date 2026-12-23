@@ -761,9 +761,7 @@ TASK_BRIEF = ('**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It work
 def task_fixture(run, args):
     """Create a `todo` task and cancel it at cleanup, before its Project goes.
 
-    The task is created in `backlog` through POST /api/v1/tasks, its brief version 1 is approved with
-    `task:brief-review`, and it moves to `todo` with `task:update`: a task enters `todo` only under an approval of its
-    current brief version.
+    Promote a lint-clean draft without recording a brief verdict.
     """
     body = {
         'project_id': args['project_id'],
@@ -781,19 +779,12 @@ def task_fixture(run, args):
     if reply['status'] != 201 or task is None:
         return [f"task_fixture {args['as']}: HTTP {reply['status']} {redacted(reply.get('body'))}"]
     run.background.append(TaskCleanup(run, task))
-    version = (((reply.get('body') or {}).get('data') or {}).get('brief_review') or {}).get('version')
-    steps = (
-        ('task-fixture-brief-review', {
-            'method': 'POST', 'path': f'/api/v1/tasks/{task}/brief-reviews',
-            'body': {'version': version, 'verdict': 'approved', 'reviewer': 'proof-brief-reviewer'},
-        }),
-        ('task-fixture-todo', {'method': 'PATCH', 'path': f'/api/v1/tasks/{task}', 'body': {'status': 'todo'}}),
-    )
-    for label, request in steps:
-        reply = run.fleet.api(request)
-        record_evidence(run, label, request, reply)
-        if reply['status'] != 200:
-            return [f"task_fixture {args['as']}: {label} HTTP {reply['status']} {redacted(reply.get('body'))}"]
+    request = {'method': 'PATCH', 'path': f'/api/v1/tasks/{task}', 'body': {'status': 'todo'}}
+    reply = run.fleet.api(request)
+    record_evidence(run, 'task-fixture-todo', request, reply)
+    saved = (reply.get('body') or {}).get('data') or {}
+    if reply['status'] != 200 or saved.get('status') != 'todo' or (saved.get('brief_review') or {}).get('state') != 'pending':
+        return [f"task_fixture {args['as']}: expected unreviewed todo, HTTP {reply['status']} {redacted(reply.get('body'))}"]
     run.names[f"{args['as']}.id"] = task
     return []
 

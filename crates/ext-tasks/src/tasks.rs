@@ -3,8 +3,8 @@
 //!
 //! A task is prepared in `backlog`, freely. It moves to `todo` only under the todo brief contract ([`crate::brief`]):
 //! with deliverables of its own, or with two or more subtasks that each have deliverables. Entering `todo` queues the
-//! task's start in the same transaction ([`lifecycle::enter_todo`]). Once it has left `backlog`, its title and brief are
-//! fixed, and only a subtask that has not started (`todo`) still changes.
+//! task's start in the same transaction ([`lifecycle::enter_todo`]). Queued work stays editable until reservation.
+//! Subtasks keep their own lifecycle.
 
 use chrono::{DateTime, Utc};
 use orbit_extension::{
@@ -162,10 +162,11 @@ async fn task_view(
     let project = store::project(r.project_id).await?;
     let subtasks = store::subtasks(r.id).await?;
     let status = status_of(r)?;
-    let binding = store::task_instance(r.id).await?;
+    let start = store::start_record(r.id).await?;
+    let binding = start.as_ref().filter(|b| b.reserved);
     let instance = binding.as_ref().and_then(|i| i.instance_id);
     let queued = store::position(r.id).await?;
-    let waiting = binding.as_ref().and_then(|i| i.waiting.as_ref());
+    let waiting = start.as_ref().and_then(|i| i.waiting.as_ref());
     // A start that waits for its blockers names the ones that have not completed.
     let blocker_ids = match waiting {
         Some(w) if w.code == dependencies::BLOCKED => Some(dependencies::waiting_for(r.id).await?),
@@ -182,20 +183,11 @@ async fn task_view(
     });
     let review = brief_review::state(r.id).await?;
     let readiness = if status == TaskStatus::Backlog {
-        let mut readiness = brief::readiness(
+        Some(brief::readiness(
             &r.brief,
             r.deliverables.as_deref(),
             &contract_subtasks(&subtasks)?,
-        );
-        // The move to `todo` checks the approval of the current brief version last, after the brief contract.
-        if !review.approved() {
-            readiness.issues.push(brief::Issue {
-                code: brief_review::REQUIRED,
-                message: brief_review::required(r.id, &review).message,
-            });
-            readiness.ready = false;
-        }
-        Some(readiness)
+        ))
     } else {
         None
     };
@@ -222,7 +214,7 @@ async fn task_view(
         "project": project_view(project.as_ref(), r.project_id),
         "instance_id": instance,
         "start_waiting": start_waiting,
-        "start_requested_at": time(binding.as_ref().and_then(|i| i.requested_at)),
+        "start_requested_at": time(start.as_ref().and_then(|i| i.requested_at)),
         "title": r.title,
         "brief": r.brief,
         "status": status,
@@ -267,7 +259,7 @@ async fn task_view(
             view["interactive"]["preview"] = json!(preview);
         }
         let hub = if project.is_some() && !status.ended() {
-            hub_state(reader, r, status, binding.as_ref(), readiness.as_ref()).await
+            hub_state(reader, r, status, binding, readiness.as_ref()).await
         } else {
             HubTaskState::default()
         };
@@ -832,7 +824,7 @@ pub(crate) async fn create_ready(
         }]),
         subtasks: Vec::new(),
         blocked_by: Vec::new(),
-        // The Gateway authored this brief, so its own version is approved with it; any later edit needs a review.
+        // The Gateway authored this brief, so its own version is approved with it; a later edit invalidates that verdict.
         approved_by: Some(brief_review::CREATE_READY),
     })
     .await
@@ -1273,15 +1265,60 @@ pub(crate) async fn update(id: i64, body: &Value) -> Result<Value, Refusal> {
             Some(parent) => update_subtask(find(parent).await?, row, changes).await?,
         };
         publish(UPDATED, task).await?;
+        if store::start_record(task)
+            .await?
+            .is_some_and(|b| b.requested)
+            && find(task).await?.status == "backlog"
+        {
+            promote_after_commit(task).await?;
+        }
         show(updated).await
     })
     .await
 }
 
-/// Moves requested Backlog start `id` to `todo` once its current brief version is approved, in the caller's
-/// transaction, as `task:update` with `status: todo` does: the todo brief contract, then the queued start
-/// ([`lifecycle::enter_todo`]).
-pub(crate) async fn promote_requested(task: Row) -> Result<(), Refusal> {
+/// A refusal of the move must not undo the saved draft or its request.
+pub(crate) async fn promote_after_commit(task: i64) -> Result<(), Refusal> {
+    laravel::db::after_commit(move || async move {
+        promote(task).await;
+        Ok(())
+    })
+    .await
+    .map_err(crate::database_error)
+}
+
+pub(crate) async fn recover_requested() -> Result<(), Refusal> {
+    for task in store::requested_backlog().await? {
+        promote(task).await;
+    }
+    Ok(())
+}
+
+pub(crate) async fn promote(task: i64) {
+    if let Err(error) = transaction(async {
+        if let Some(row) = store::get(task).await?
+            && row.parent_id.is_none()
+            && row.status == "backlog"
+            && store::start_record(task)
+                .await?
+                .is_some_and(|b| b.requested && b.instance_id.is_none())
+        {
+            promote_requested(row).await?;
+        }
+        Ok(())
+    })
+    .await
+    {
+        tracing::warn!(
+            task,
+            code = error.code,
+            "Requested start remains in backlog"
+        );
+    }
+}
+
+/// Use the same transaction and checks as a manual move to todo.
+async fn promote_requested(task: Row) -> Result<(), Refusal> {
     let id = task.id;
     let changes = Changes {
         status: Some(TaskStatus::Todo.as_str().to_owned()),
@@ -1289,6 +1326,21 @@ pub(crate) async fn promote_requested(task: Row) -> Result<(), Refusal> {
     };
     update_task(task, changes).await?;
     publish(UPDATED, id).await
+}
+
+pub(crate) async fn check_todo(task: &Row) -> Result<(), Refusal> {
+    brief::assert_leaves_backlog(
+        &task.brief,
+        task.deliverables.as_deref(),
+        &contract_subtasks(&store::subtasks(task.id).await?)?,
+    )
+}
+
+fn provisioning() -> Refusal {
+    Refusal::conflict(
+        "tasks.provisioning",
+        "The task has reserved an Instance. Retry start or cancel the task.",
+    )
 }
 
 /// Applies `c` to a task and answers its id.
@@ -1310,21 +1362,8 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
                 .as_ref()
                 .is_some_and(|w| w.code == dependencies::BLOCKED);
         if !(c.only_blocked_by() && waits_for_blockers) {
-            return Err(Refusal::conflict(
-                "tasks.provisioning",
-                "The task has reserved an Instance. Retry start or cancel the task.",
-            ));
+            return Err(provisioning());
         }
-    }
-    // A change of only the blockers never touches the brief or its review: Orbit looks at the start again at once.
-    if c.only_blocked_by() {
-        let ids = c.blocked_by.unwrap_or_default();
-        dependencies::validate(Some(task.id), &ids).await?;
-        dependencies::set(task.id, &ids).await?;
-        if current == TaskStatus::Todo {
-            dependencies::changed_after_commit(task.id).await?;
-        }
-        return Ok(task.id);
     }
     if let Some(ids) = &c.blocked_by {
         dependencies::validate(Some(task.id), ids).await?;
@@ -1332,10 +1371,17 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
         if current == TaskStatus::Todo {
             dependencies::changed_after_commit(task.id).await?;
         }
+        if c.only_blocked_by() {
+            if current == TaskStatus::Todo {
+                check_todo(&task).await?;
+            }
+            return Ok(task.id);
+        }
     }
     let subtasks = store::subtasks(task.id).await?;
-    if (c.title.is_some() || c.brief.is_some() || c.mode.is_some_and(|m| m != task.mode))
-        && current != TaskStatus::Backlog
+    if current != TaskStatus::Backlog
+        && (c.mode.is_some_and(|m| m != task.mode)
+            || (current != TaskStatus::Todo && (c.title.is_some() || c.brief.is_some())))
     {
         return Err(not_in_backlog());
     }
@@ -1354,12 +1400,8 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
                 "This task has subtasks: each subtask holds its own deliverables.",
             ));
         }
-        match current {
-            TaskStatus::Backlog => {}
-            TaskStatus::Todo => {
-                brief::assert_subtask_deliverables(&task.brief, None, &deliverables)?;
-            }
-            _ => return Err(deliverables_locked()),
+        if !matches!(current, TaskStatus::Backlog | TaskStatus::Todo) {
+            return Err(deliverables_locked());
         }
         task.deliverables = Some(deliverables);
     }
@@ -1395,15 +1437,19 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
                 ));
             }
             if next == TaskStatus::Todo {
-                brief::assert_leaves_backlog(
-                    &task.brief,
-                    task.deliverables.as_deref(),
-                    &contract_subtasks(&subtasks)?,
-                )?;
                 task.ready_at = task.ready_at.or(Some(now));
+            } else {
+                store::dequeue(task.id).await?;
             }
             next.as_str().clone_into(&mut task.status);
         }
+    }
+    if status_of(&task)? == TaskStatus::Todo {
+        brief::assert_leaves_backlog(
+            &task.brief,
+            task.deliverables.as_deref(),
+            &contract_subtasks(&subtasks)?,
+        )?;
     }
     store::save(&task, now).await?;
     // A material change makes a new brief version, which no earlier verdict covers, before the task can queue.
@@ -1490,16 +1536,25 @@ async fn update_subtask(task: Row, mut subtask: Row, c: Changes) -> Result<i64, 
 
 // ---- destroy ----
 
-/// `task:destroy`: deletes a subtask while its task is in `backlog`; the later subtasks move up. Answers the deleted
-/// subtask.
+/// Delete an unreserved todo task or a backlog subtask and return its last view.
 pub(crate) async fn destroy(id: i64) -> Result<Value, Refusal> {
     transaction(async {
         let subtask = find(id).await?;
         let Some(parent) = subtask.parent_id else {
-            return Err(Refusal::conflict(
-                "tasks.not_a_subtask",
-                "task:destroy deletes a subtask of a backlog task. A task ends with task:cancel.",
-            ));
+            if status_of(&subtask)? != TaskStatus::Todo {
+                return Err(Refusal::conflict(
+                    "tasks.not_a_subtask",
+                    "Delete an unreserved todo task or a subtask of a backlog task.",
+                ));
+            }
+            if store::task_instance(id).await?.is_some() {
+                return Err(provisioning());
+            }
+            let gone = view(&subtask).await?;
+            dependencies::task_deleting(id).await?;
+            store::delete(id).await?;
+            publish(DELETED, id).await?;
+            return Ok(gone);
         };
         let task = find(parent).await?;
         if status_of(&task)? != TaskStatus::Backlog {

@@ -53,68 +53,75 @@ pub(crate) struct Readiness {
     pub issues: Vec<Issue>,
 }
 
-/// Refuses unless a task can leave `backlog`: its shape first, then its briefs, then its proof.
-///
-/// `own` is the task's own deliverables (`None` when it has none of its own); `subtasks` are in position order.
+/// Admission returns the first refusal with its structured details. The backlog view
+/// lists all issues from the same checks, in the same order.
+struct TodoLint<'a> {
+    shape: Result<(), Refusal>,
+    brief: Vec<String>,
+    proof: Vec<String>,
+    missing: Vec<&'a str>,
+}
+
+fn todo_lint<'a>(
+    brief: &str,
+    own: Option<&[Deliverable]>,
+    subtasks: &'a [SubtaskBrief<'_>],
+) -> TodoLint<'a> {
+    let mut lint = TodoLint {
+        shape: assert_shape(own, subtasks),
+        brief: group_brief_issues(brief),
+        proof: Vec::new(),
+        missing: Vec::new(),
+    };
+    let proof = has_proof(brief);
+    if let Some(own) = own {
+        if !proof && !own.is_empty() && !has_command(own) {
+            lint.proof.push("Task deliverables include no command deliverable and the task brief has no Proof section with a list item.".to_owned());
+        }
+    } else {
+        for subtask in subtasks.iter().filter(|s| s.open) {
+            if subtasks.len() >= 2 {
+                lint.brief
+                    .extend(subtask_brief_issues(&subtask.label, subtask.brief));
+            }
+            if !proof && !subtask.deliverables.is_empty() && !has_command(subtask.deliverables) {
+                lint.missing.push(&subtask.label);
+                lint.proof.push(format!("Subtask {} has no command deliverable and the task brief has no Proof section with a list item.", subtask.label));
+            }
+        }
+    }
+    lint
+}
+
 pub(crate) fn assert_leaves_backlog(
     brief: &str,
     own: Option<&[Deliverable]>,
     subtasks: &[SubtaskBrief<'_>],
 ) -> Result<(), Refusal> {
-    assert_shape(own, subtasks)?;
-    let open: Vec<_> = subtasks.iter().filter(|s| s.open).collect();
-    let mut issues = group_brief_issues(brief);
-    if own.is_none() {
-        for subtask in &open {
-            issues.extend(subtask_brief_issues(&subtask.label, subtask.brief));
-        }
+    let lint = todo_lint(brief, own, subtasks);
+    lint.shape?;
+    if !lint.brief.is_empty() {
+        return Err(brief_invalid(&lint.brief));
     }
-    if !issues.is_empty() {
-        return Err(brief_invalid(&issues));
+    if !lint.proof.is_empty() {
+        let message = if own.is_some() {
+            "A task leaving backlog needs at least one command deliverable, unless the task brief includes a non-empty Proof section with a list item."
+        } else {
+            "Every subtask needs at least one command deliverable before leaving backlog, unless the task brief includes a non-empty Proof section with a list item."
+        };
+        return Err(command_required(message, &lint.proof, &lint.missing));
     }
-    if has_proof(brief) {
-        return Ok(());
-    }
-    if let Some(own) = own {
-        if !has_command(own) {
-            return Err(command_required(
-                "A task leaving backlog needs at least one command deliverable, unless the task brief includes a non-empty Proof section with a list item.",
-                &[
-                    "Task deliverables include no command deliverable and the task brief has no Proof section with a list item."
-                        .to_owned(),
-                ],
-                &[],
-            ));
-        }
-        return Ok(());
-    }
-    let missing: Vec<&str> = open
-        .iter()
-        .filter(|s| !has_command(s.deliverables))
-        .map(|s| s.label.as_str())
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-    Err(command_required(
-        "Every subtask needs at least one command deliverable before leaving backlog, unless the task brief includes a non-empty Proof section with a list item.",
-        &missing
-            .iter()
-            .map(|label| format!("Subtask {label} has no command deliverable and the task brief has no Proof section with a list item."))
-            .collect::<Vec<_>>(),
-        &missing,
-    ))
+    Ok(())
 }
 
-/// Every readiness check of a `backlog` task, in the order [`assert_leaves_backlog`] runs them, so `ready` means the
-/// move to `todo` passes.
 pub(crate) fn readiness(
     brief: &str,
     own: Option<&[Deliverable]>,
     subtasks: &[SubtaskBrief<'_>],
 ) -> Readiness {
+    let lint = todo_lint(brief, own, subtasks);
     let mut issues = Vec::new();
-    if let Err(refusal) = assert_shape(own, subtasks) {
+    if let Err(refusal) = lint.shape {
         let message = match refusal
             .details
             .as_ref()
@@ -128,38 +135,11 @@ pub(crate) fn readiness(
             message,
         });
     }
-    let open: Vec<_> = subtasks.iter().filter(|s| s.open).collect();
-    let mut brief_issues = group_brief_issues(brief);
-    if own.is_none() && subtasks.len() >= 2 {
-        for subtask in &open {
-            brief_issues.extend(subtask_brief_issues(&subtask.label, subtask.brief));
-        }
-    }
-    issues.extend(brief_issues.into_iter().map(|message| Issue {
-        code: "tasks.brief_invalid",
-        message,
-    }));
-    if !has_proof(brief) {
-        match own {
-            Some(own) if !own.is_empty() && !has_command(own) => issues.push(Issue {
-                code: "tasks.command_deliverable_required",
-                message: "Task deliverables include no command deliverable and the task brief has no Proof section with a list item.".to_owned(),
-            }),
-            Some(_) => {}
-            None => {
-                for subtask in &open {
-                    if !subtask.deliverables.is_empty() && !has_command(subtask.deliverables) {
-                        issues.push(Issue {
-                            code: "tasks.command_deliverable_required",
-                            message: format!(
-                                "Subtask {} has no command deliverable and the task brief has no Proof section with a list item.",
-                                subtask.label
-                            ),
-                        });
-                    }
-                }
-            }
-        }
+    for (code, messages) in [
+        ("tasks.brief_invalid", lint.brief),
+        ("tasks.command_deliverable_required", lint.proof),
+    ] {
+        issues.extend(messages.into_iter().map(|message| Issue { code, message }));
     }
     Readiness {
         ready: issues.is_empty(),
