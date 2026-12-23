@@ -94,9 +94,6 @@ pub struct Deps {
     /// Graceful shutdown coordinator that signals active WebSockets to send Close `1012`
     /// (`"service restart"`) and lets `serve.rs` wait briefly for close frames to flush.
     pub shutdown: Option<crate::session::Shutdown>,
-    /// The screen view's helper link (`routes::screen`); without it `/api/screen/*` reports
-    /// the view unavailable.
-    pub screen: Option<Arc<crate::routes::screen::ScreenHub>>,
 }
 
 impl std::fmt::Debug for Deps {

@@ -274,9 +274,8 @@ export function layout(kind, version) {
       return {
         top: BUNDLE_NAME,
         required: ["Contents/Info.plist", "Contents/MacOS/conn-server", "Contents/Resources/AppIcon.icns", "Contents/Resources/sdk-host/index.mjs", "Contents/Resources/sdk-host/package.json", ...(kind === "macos-signed" ? ["Contents/_CodeSignature/CodeResources"] : [])],
-        executables: ["Contents/MacOS/conn-server", "Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen"],
-        forbidden: kind === "macos-unsigned" ? ["Contents/_CodeSignature", "Contents/Helpers/Factory Portal.app/Contents/_CodeSignature"] : [],
-        allowedNestedBundles: ["Contents/Helpers/Factory Portal.app"],
+        executables: ["Contents/MacOS/conn-server"],
+        forbidden: ["Contents/Helpers", ...(kind === "macos-unsigned" ? ["Contents/_CodeSignature"] : [])],
         macosBundle: true,
       };
     default:
@@ -309,12 +308,11 @@ export function isMachO(bytes) {
 }
 
 /** Problems of one archive's members against its layout; an empty list is a pass. */
-export function archiveProblems(members, { top, required, executables, forbidden, allowedNestedBundles = [], macosBundle = false }) {
+export function archiveProblems(members, { top, required, executables, forbidden, macosBundle = false }) {
   const problems = [];
   const seen = new Map();
   const seenLower = new Set();
   const allowedExecutables = new Set(executables.map((rel) => `${top}/${rel}`));
-  const allowedBundles = new Set(allowedNestedBundles);
   for (const m of members) {
     const path = m.path;
     const segments = path.split("/");
@@ -336,7 +334,7 @@ export function archiveProblems(members, { top, required, executables, forbidden
     if (macosBundle) {
       if (m.type === "dir" && path.startsWith(`${top}/`)) {
         const rel = path.slice(top.length + 1);
-        if (!allowedBundles.has(rel) && isDisallowedNestedBundleDir(rel)) {
+        if (isDisallowedNestedBundleDir(rel)) {
           problems.push(`${path}: nested code bundle outside policy`);
         }
       }

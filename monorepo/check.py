@@ -309,10 +309,8 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
                           needs=swift, kind="platform"))
     if sel.remote_control:
         steps += cargo_group("remote-control", REMOTE_CONTROL, [], True, lint=("--tests",))
-    if sel.compare_screen_helpers:
-        steps.append(Step("remote-control", "Compare screen helper copies", ".",
-                          ["python3", "monorepo/check_screen_helpers.py"]))
-    for package in sorted(sel.screen_helpers):
+    if sel.screen_helper:
+        package = surfaces.SCREEN_HELPER
         steps.append(Step("remote-control", f"Swift tests {package}", ".",
                           ["swift", "test", "--package-path", package], needs="" if IS_MAC else "macos", kind="platform"))
     if sel.static_php:

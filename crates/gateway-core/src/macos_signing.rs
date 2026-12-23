@@ -669,7 +669,7 @@ pub mod error_code {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReleaseTarget {
-    /// Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`, Factory Portal helper) — operable
+    /// Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`) — operable
     /// `.app` release target.
     AgentStation,
     /// Standalone Orbit Remote Control.app.
@@ -1040,8 +1040,8 @@ impl ApprovedPolicy {
                     | ApprovedHelper::ConnPanelService
                     | ApprovedHelper::ConnCefHostHelper
                     | ApprovedHelper::ConnCefHost
-                    | ApprovedHelper::RemoteControlHelper
-                    | ApprovedHelper::FactoryPortal => &[],
+                    | ApprovedHelper::RemoteControlHelper => &[],
+                    ApprovedHelper::FactoryPortal => return Err("retired signing helper".into()),
                 };
                 if helper.allowed_entitlements() != expected_entitlements {
                     return Err(format!(
@@ -1317,39 +1317,13 @@ impl ApprovedRelease {
                 target.policy().bundle_name(),
             )));
         }
-        let helpers = match (target, target.policy().helper_layouts) {
-            // The pinned Station proof and existing callers still request Factory Portal.
-            (ReleaseTarget::AgentStation, [primary, ..]) | (_, [primary]) => *primary,
-            _ => {
-                return Err(SignError::PolicyViolation(format!(
-                    "release target {target:?} needs an explicit helper layout"
-                )));
-            }
+        let [helpers] = target.policy().helper_layouts else {
+            return Err(SignError::PolicyViolation(format!(
+                "release target {target:?} needs an explicit helper layout"
+            )));
         };
         Self::build(
             target,
-            repository,
-            release_version,
-            source_commit,
-            expected_input_sha256,
-            None,
-            helpers,
-        )
-    }
-
-    /// Binds the exact helper layout observed in a verified Station manifest.
-    ///
-    /// # Errors
-    /// Rejects unapproved helper sets or invalid release metadata.
-    pub fn new_station(
-        repository: &str,
-        release_version: impl Into<String>,
-        source_commit: impl Into<String>,
-        expected_input_sha256: Sha256Hex,
-        helpers: &[ApprovedHelper],
-    ) -> Result<Self, SignError> {
-        Self::build(
-            ReleaseTarget::AgentStation,
             repository,
             release_version,
             source_commit,
@@ -4020,20 +3994,22 @@ pub async fn verify_retained_station_signing(
         .get("release_version")
         .and_then(Value::as_str)
         .ok_or_else(|| bad("stored Operation input.release_version is missing"))?;
-    // Historical Station Operations also carry their exact layout, including
-    // helper-free releases from before Factory Portal was introduced.
+    // Reconstruct the original layout only for verifying a retained signing operation.
     let helpers: Vec<ApprovedHelper> =
         serde_json::from_value(operation.input["helpers"].clone())
             .map_err(|_| bad("stored Station helpers are missing or invalid"))?;
-    let release = ApprovedRelease::new_station(
+    let mut release = ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
         APPROVED_REPOSITORY,
         release_version,
         source_commit,
         input_sha256.clone(),
-        &helpers,
     )?
     .with_bundle_id(operation.input["bundle_id"].as_str().unwrap_or_default())
     .map_err(|_| bad("stored Station identity is not approved"))?;
+    release.helpers = ApprovedBundle::Station
+        .artifact_helper_layout(&helpers)
+        .map_err(|_| bad("stored Station helpers are not approved"))?;
     let artifact = ApprovedArtifact::App(release);
     let expected_bucket = object::out_bucket(&state.subject_prefix, &operation.node);
     let (receipt, _) = validate_retained_operation_and_result(

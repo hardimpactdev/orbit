@@ -4,41 +4,33 @@
 #   Conn Server.app/Contents/
 #   ├── Info.plist          com.nckrtl.conn-server, LSUIElement (no Dock icon)
 #   ├── MacOS/conn-server
-#   ├── Resources/          AppIcon.icns (Conn's macOS icon), sdk-host/
-#   └── Helpers/Factory Portal.app  only with --with-screen: Factory Portal (the screen capture helper)
+#   └── Resources/          AppIcon.icns (Conn's macOS icon), sdk-host/
 #
-# Why: macOS privacy grants (Screen Recording, Files and Folders, ...) for a bare executable
+# Why: macOS privacy grants (Files and Folders) for a bare executable
 # are keyed by its path, so each new install path asks again and shows no icon. The bundle
 # gives the server a bundle id, a name and Conn's icon. Whether TCC then keys a launchd job's
 # grants by bundle id, and keeps them across a rebuild, is not yet proven (DROP-IN.md).
 # The server finds sdk-host/ in Contents/Resources (conn-provider-support, installed_helper).
 # The launchd job that runs the bundle sets AssociatedBundleIdentifiers to the bundle id.
 #
-# Usage: tools/macos-app.sh --from <release folder> --out <dir> [--build <n[.n[.n]]>] [--commit <sha>] [--unsigned] [--with-screen]
+# Usage: tools/macos-app.sh --from <release folder> --out <dir> [--build <n[.n[.n]]>] [--commit <sha>] [--unsigned]
 #   --build   CFBundleVersion: one to three dot-separated integers (default: the server version)
 #   --commit  the git commit the binary was built from, kept in ConnServerCommit
 #   --unsigned  assemble the complete bundle without signing it. The release workflow builds this
 #             on a GitHub-hosted Mac; the separate signer (tools/release/sign-macos.sh) signs it.
-#   --with-screen  build macos/ConnScreen with swift and embed it as Contents/Helpers/Factory Portal.app
-#             (com.nckrtl.conn-screen). In signed mode, the nested helper is signed before the outer
-#             bundle; in --unsigned mode, the helper is staged unsigned for macos.app_sign or
-#             tools/release/sign-macos.sh to sign inside-out.
 #   CONN_SIGN_IDENTITY  codesign identity (default: the Developer ID Application identity)
 # Prints the bundle path. Install it at ONE fixed path and replace it in place on updates.
 set -euo pipefail
 
 BUNDLE_ID="com.nckrtl.conn-server"
 NAME="Conn Server"
-SCREEN_BUNDLE_ID="com.nckrtl.conn-screen"
-SCREEN_NAME="Factory Portal"
 IDENTITY="${CONN_SIGN_IDENTITY:-Developer ID Application: Nick Retel (9SVJ4SYB9B)}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
 # The Mac and iPhone apps share one icon (apps/gpui/scripts/make-icon.sh renders it).
 icon_icns="$here/../gpui/icons/Conn.icns"
-screen_pkg="$here/macos/ConnScreen"
 
 fail() { echo "macos-app: $*" >&2; exit 1; }
-from="" out="" build="" commit="" unsigned=0 with_screen=0
+from="" out="" build="" commit="" unsigned=0
 while (($#)); do
   case "$1" in
     --from) from="${2:?}"; shift 2 ;;
@@ -46,7 +38,6 @@ while (($#)); do
     --build) build="${2:?}"; shift 2 ;;
     --commit) commit="${2:?}"; shift 2 ;;
     --unsigned) unsigned=1; shift ;;
-    --with-screen) with_screen=1; shift ;;
     *) fail "unknown argument $1" ;;
   esac
 done
@@ -55,10 +46,6 @@ done
 [[ -x "$from/conn-server" ]] || fail "no conn-server in $from"
 [[ -f "$from/sdk-host/index.mjs" ]] || fail "no sdk-host/index.mjs in $from"
 [[ -f "$icon_icns" ]] || fail "no icon at $icon_icns"
-if ((with_screen)); then
-  [[ -f "$screen_pkg/Package.swift" ]] || fail "no Factory Portal package at $screen_pkg"
-  command -v swift >/dev/null || fail "--with-screen needs swift (Xcode or the Command Line Tools)"
-fi
 
 version="$("$from/conn-server" --version | awk 'NR == 1 {print $2}')"
 if ((unsigned)); then
@@ -100,30 +87,6 @@ else
 fi
 
 cp "$icon_icns" "$app/Contents/Resources/AppIcon.icns"
-
-# The screen helper: its own bundle, so macOS keys its Screen Recording and Accessibility grants
-# to com.nckrtl.conn-screen. Built outside the source tree, in the work folder.
-helper="$app/Contents/Helpers/$SCREEN_NAME.app"
-if ((with_screen)); then
-  screen_build=(swift build -c release --arch arm64 --package-path "$screen_pkg" --scratch-path "$work/screen-build")
-  "${screen_build[@]}" >&2 || fail "swift build of Factory Portal failed"
-  screen_bin="$("${screen_build[@]}" --show-bin-path)/ConnScreen"
-  [[ -x "$screen_bin" ]] || fail "swift build made no ConnScreen binary at $screen_bin"
-  mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
-  if ((unsigned)); then
-    ditto --norsrc --noextattr --noacl "$screen_bin" "$helper/Contents/MacOS/ConnScreen"
-  else
-    ditto "$screen_bin" "$helper/Contents/MacOS/ConnScreen"
-  fi
-  sed -e "s|__VERSION__|$version|g" -e "s|__BUILD__|$build|g" \
-    "$screen_pkg/Resources/Info.plist" > "$helper/Contents/Info.plist"
-  plutil -lint "$helper/Contents/Info.plist" >/dev/null
-  if ((unsigned)); then
-    ditto --norsrc --noextattr --noacl "$screen_pkg/Resources/$SCREEN_BUNDLE_ID.plist" "$helper/Contents/Resources/$SCREEN_BUNDLE_ID.plist"
-  else
-    ditto "$screen_pkg/Resources/$SCREEN_BUNDLE_ID.plist" "$helper/Contents/Resources/$SCREEN_BUNDLE_ID.plist"
-  fi
-fi
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -177,17 +140,11 @@ if ((unsigned)); then
   # before normalizing safe Unix modes on verified non-executable resources. Never strips +x
   # from real executable content (native binaries, shared libraries, or scripts) to conceal it.
   stage_check_unsigned() {
-    /usr/bin/python3 -I - "$1" "$BUNDLE_ID" "$version" "$build" "$commit" "$with_screen" <<'PY'
+    /usr/bin/python3 -I - "$1" "$BUNDLE_ID" "$version" "$build" "$commit" <<'PY'
 import os, plistlib, stat, struct, sys
 
 app_root = sys.argv[1]
 want_bundle_id, want_version, want_build, want_commit = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-with_screen = sys.argv[6] == "1"
-
-HELPER_BUNDLE = "Contents/Helpers/Factory Portal.app"
-HELPER_EXE = f"{HELPER_BUNDLE}/Contents/MacOS/ConnScreen"
-HELPER_PLIST = f"{HELPER_BUNDLE}/Contents/Info.plist"
-HELPER_AGENT_PLIST = f"{HELPER_BUNDLE}/Contents/Resources/com.nckrtl.conn-screen.plist"
 
 FORBIDDEN_BUNDLE_SUFFIXES = (
     ".app", ".xpc", ".framework", ".appex", ".plugin", ".kext", ".qlgenerator", ".mdimporter",
@@ -208,12 +165,7 @@ REQUIRED_FILES = [
     "Contents/Resources/AppIcon.icns",
     "Contents/Resources/sdk-host/index.mjs",
 ]
-ALLOWED_EXECUTABLES = {"Contents/MacOS/conn-server"}
-ALLOWED_NESTED_BUNDLES = set()
-if with_screen:
-    REQUIRED_FILES.extend([HELPER_PLIST, HELPER_EXE, HELPER_AGENT_PLIST])
-    ALLOWED_EXECUTABLES.add(HELPER_EXE)
-    ALLOWED_NESTED_BUNDLES.add(HELPER_BUNDLE)
+EXECUTABLE = "Contents/MacOS/conn-server"
 
 def fail(msg):
     sys.stderr.write(f"macos-app: {msg}\n")
@@ -244,8 +196,6 @@ def is_pe_executable(f, hdr):
     return f.read(4) == b"PE\x00\x00"
 
 def is_disallowed_nested_bundle(rel):
-    if rel in ALLOWED_NESTED_BUNDLES:
-        return False
     last = rel.rsplit("/", 1)[-1].lower()
     if any(last.endswith(ext) for ext in FORBIDDEN_BUNDLE_SUFFIXES):
         return True
@@ -260,7 +210,6 @@ dirs = [app_root]
 non_exec_files = []
 files_seen = set()
 macos_children = []
-helper_macos_children = []
 
 def walk(dir_bytes, rel_prefix):
     for name_bytes in sorted(os.listdir(dir_bytes)):
@@ -294,22 +243,18 @@ def walk(dir_bytes, rel_prefix):
             files_seen.add(rel)
             if rel_prefix == "Contents/MacOS":
                 macos_children.append(name)
-            elif with_screen and rel_prefix == f"{HELPER_BUNDLE}/Contents/MacOS":
-                helper_macos_children.append(name)
             try:
                 f = open(full_bytes, "rb")
             except OSError as err:
                 fail(f"cannot read {rel}: {err}")
             with f:
                 hdr = f.read(4096)
-                if rel in ALLOWED_EXECUTABLES:
+                if rel == EXECUTABLE:
                     if not is_arm64_macho(hdr):
                         fail(f"{rel} is not a thin arm64 Mach-O binary")
                 else:
                     if rel.startswith("Contents/MacOS/"):
                         fail(f"unexpected file in Contents/MacOS: {rel}")
-                    if with_screen and rel.startswith(f"{HELPER_BUNDLE}/Contents/MacOS/"):
-                        fail(f"unexpected file in {HELPER_BUNDLE}/Contents/MacOS: {rel}")
                     if is_macho_header(hdr):
                         fail(f"unexpected Mach-O binary outside signing policy: {rel}")
                     if hdr[:4] == b"\x7fELF":
@@ -339,8 +284,6 @@ for required in REQUIRED_FILES:
         fail(f"required file missing from unsigned bundle: {required}")
 if macos_children != ["conn-server"]:
     fail(f"unexpected Contents/MacOS entries: {macos_children}")
-if with_screen and helper_macos_children != ["ConnScreen"]:
-    fail(f"unexpected {HELPER_BUNDLE}/Contents/MacOS entries: {helper_macos_children}")
 
 plist_path = os.path.join(app_root, "Contents/Info.plist")
 try:
@@ -354,6 +297,7 @@ expect = {
     "CFBundleExecutable": "conn-server",
     "CFBundlePackageType": "APPL",
     "CFBundleShortVersionString": want_version,
+    "CFBundleVersion": want_build,
     "ConnServerCommit": want_commit,
     "LSUIElement": True,
 }
@@ -361,32 +305,10 @@ for key, want in expect.items():
     if info.get(key) != want:
         fail(f"Info.plist {key} is {info.get(key)!r}, expected {want!r}")
 
-if with_screen:
-    helper_plist_path = os.path.join(app_root, HELPER_PLIST)
-    try:
-        with open(helper_plist_path, "rb") as f:
-            helper_info = plistlib.loads(f.read())
-    except Exception as err:
-        fail(f"invalid {HELPER_PLIST}: {err}")
-    helper_expect = {
-        "CFBundleIdentifier": "com.nckrtl.conn-screen",
-        "CFBundleDisplayName": "Factory Portal",
-        "CFBundleName": "Factory Portal",
-        "CFBundleExecutable": "ConnScreen",
-        "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": want_version,
-        "CFBundleVersion": want_build,
-        "LSUIElement": True,
-    }
-    for key, want in helper_expect.items():
-        if helper_info.get(key) != want:
-            fail(f"{HELPER_PLIST} {key} is {helper_info.get(key)!r}, expected {want!r}")
-
 # Normalize Unix modes only after every content and policy check passed.
 for d in dirs:
     os.chmod(d, 0o755)
-for exe in ALLOWED_EXECUTABLES:
-    os.chmod(os.path.join(app_root, exe), 0o755)
+os.chmod(os.path.join(app_root, EXECUTABLE), 0o755)
 for f in non_exec_files:
     os.chmod(f, 0o644)
 PY
@@ -404,12 +326,6 @@ PY
   tmp_out=""
   echo "$out/$NAME.app"
   exit 0
-fi
-# Inside out: the nested helper first, so the outer signature seals its signed bundle.
-if ((with_screen)); then
-  codesign --force --sign "$IDENTITY" --options runtime --timestamp "$helper"
-  helper_id="$(codesign -dv "$helper" 2>&1 | sed -n 's/^Identifier=//p')"
-  [[ "$helper_id" == "$SCREEN_BUNDLE_ID" ]] || fail "signed helper identifier is $helper_id, not $SCREEN_BUNDLE_ID"
 fi
 codesign --force --sign "$IDENTITY" --options runtime --timestamp "$app"
 codesign --verify --deep --strict "$app"

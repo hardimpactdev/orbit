@@ -12,7 +12,7 @@ Task reviews use the offline background Git guard for HEAD checks, committed fil
 and diffs. The review test checks that the guard overrides repository settings for
 the filesystem monitor and network transport.
 
-The generated Gateway client includes the Hub's Remote Control token operation for Commander. The guest Conn Server's screen routes remain available to existing clients.
+The generated Gateway client includes the Hub's Remote Control token operation for Commander. Orbit Remote Control now serves Mac desktops directly. Conn Server no longer serves screen routes, accepts the `screen` command or bundles a capture helper.
 
 Conn Server accepts model catalogs from the authenticated Orbit Agent, restores the cached
 revision at startup and updates subscribed clients. Upgrades refresh the adapter manifest

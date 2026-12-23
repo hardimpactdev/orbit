@@ -385,7 +385,6 @@ pub async fn serve_with_instances(
         local_servers: Some(local_servers),
         laravel_app: Some(laravel_app.clone()),
         shutdown: Some(shutdown.clone()),
-        screen: Some(crate::routes::screen::ScreenHub::from_env()),
         ..Deps::default()
     };
     deps.mcp = crate::routes::mcp::service(&deps, addr);
