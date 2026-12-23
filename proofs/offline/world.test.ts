@@ -14,12 +14,14 @@ const w = { id: "op0123456789ab", topology: "firewall" } as World;
 const guests = members(w);
 
 test("world commands use an explicit state and reject ambiguous arguments", () => {
-  for (const topology of ["firewall", "release", "deploy", "transfer"] as const)
+  for (const topology of ["firewall", "release", "deploy", "transfer"] as const) {
+    expect(spec({ topology })).not.toHaveProperty("chart");
     expect(parse(["up", "--topology", topology, "--state", "a.json"])).toEqual({
       action: "up",
       topology,
       path: "a.json",
     });
+  }
   for (const action of ["reset", "attest", "down"])
     expect(parse([action, "--state", "a.json"])).toEqual({ action, path: "a.json", topology: undefined });
   for (const invalid of [

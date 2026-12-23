@@ -1,7 +1,7 @@
 import { writeFileSync } from "node:fs";
 import { readWorld, type World } from "./incus";
 import { attest } from "./world";
-import { spec, type Topology } from "./topology";
+import type { Topology } from "./topology";
 import { diagnostic, serialize } from "./diagnostics";
 
 export type Outcome = {
@@ -15,15 +15,21 @@ export type Outcome = {
 export type Observations = { facts: unknown[]; outcomes: Outcome[] };
 export const receiptPath = process.env.WORLD_RECEIPT || "receipt.json";
 
+export function isChart(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/.test(value);
+}
+
 // Keep observations as they arrive. A release may legitimately replace a PID
 // between the enrollment snapshot and the final sample used by diff.
 export async function record(
   topology: Topology,
+  chart: string,
   run: (w: World, observations: Observations, initial: ReturnType<typeof attest>) => Promise<void>,
 ) {
+  if (!isChart(chart)) throw Error("invalid proof chart, expected family/command");
   const start = Date.now();
   const observations: Observations = { facts: [], outcomes: [] };
-  const receipt = { topology, chart: spec({ topology }).chart, ...observations, passed: false };
+  const receipt = { topology, chart, ...observations, passed: false };
   try {
     const w = readWorld();
     if (w.topology !== topology) throw Error("wrong proof topology");

@@ -195,7 +195,7 @@ jobs:
         run: time sg incus-admin -c 'bun test proofs/firewall-rule/create.test.ts'
       - name: Compare receipt to chart
         if: always() && steps.proof.outcome != 'skipped'
-        run: time sg incus-admin -c 'bun proofs/diff.ts'
+        run: time sg incus-admin -c 'bun proofs/diff.ts --chart firewall-rule/create'
       - name: Tear down world
         if: always()
         run: |
@@ -228,7 +228,7 @@ jobs:
         run: time sg incus-admin -c 'bun test ./proofs/gateway/release-deploy.test.ts --timeout 720000'
       - name: Compare release receipt to chart
         if: always() && steps.release.outcome != 'skipped'
-        run: time sg incus-admin -c 'bun proofs/diff.ts'
+        run: time sg incus-admin -c 'bun proofs/diff.ts --chart gateway/release-deploy'
       - name: Tear down release world including partial setup
         if: always()
         run: |
@@ -292,7 +292,7 @@ jobs:
       - name: Verify deploy receipt against the chart and running world
         if: always() && steps.deploy.outcome != 'skipped'
         timeout-minutes: 3
-        run: time sg incus-admin -c 'bun proofs/diff.ts'
+        run: time sg incus-admin -c 'bun proofs/diff.ts --chart instance/deploy-production'
       - name: Tear down deploy world including partial setup and loop pool
         if: always()
         timeout-minutes: 6
@@ -343,7 +343,7 @@ jobs:
       - name: Verify the transfer chart, peer traces and surviving guests
         if: always() && steps.transfer.outcome != 'skipped'
         timeout-minutes: 5
-        run: time sg incus-admin -c 'bun proofs/diff.ts'
+        run: time sg incus-admin -c 'bun proofs/diff.ts --chart instance/transfer'
       - name: Tear down partial or complete transfer world
         if: always()
         timeout-minutes: 8
