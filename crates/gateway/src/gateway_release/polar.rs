@@ -582,6 +582,27 @@ pub(crate) async fn reconcile_with_options<G, GF>(
     target_agent_sha: Option<&str>,
     inspection: &SigningInspection,
     options: &PolarReconcileOptions<'_>,
+    gate_open: G,
+) -> db::Result<PolarReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+{
+    Box::pin(reconcile_with_options_inner(
+        gateway,
+        target_agent_sha,
+        inspection,
+        options,
+        gate_open,
+    ))
+    .await
+}
+
+async fn reconcile_with_options_inner<G, GF>(
+    gateway: &AppState,
+    target_agent_sha: Option<&str>,
+    inspection: &SigningInspection,
+    options: &PolarReconcileOptions<'_>,
     mut gate_open: G,
 ) -> db::Result<PolarReconcileOutcome>
 where
@@ -772,7 +793,7 @@ where
     let fingerprint = format!("polar:{}", candidate.source_commit);
     let admit_now = options.current_utc();
 
-    let admitted = db::transaction(async |_| {
+    let admitted = Box::pin(db::transaction(async |_| {
         if idb::find(&hub.idempotency_scope, action::MACOS_POLAR_RELEASE, &key)
             .await?
             .is_some()
@@ -803,7 +824,7 @@ where
         )
         .await?;
         Ok(AdmissionOutcome::Admitted(Box::new(op)))
-    })
+    }))
     .await?;
 
     match admitted {
@@ -900,7 +921,7 @@ async fn run_polar_operation_live(
     let source_for_download = service.source.clone();
     let api_for_download = gateway.github_api.clone();
 
-    run_polar_operation(
+    Box::pin(run_polar_operation(
         gateway,
         operation_id,
         input,
@@ -948,7 +969,7 @@ async fn run_polar_operation_live(
                     .await
             }
         },
-    )
+    ))
     .await
 }
 
@@ -975,7 +996,7 @@ where
     D: FnMut(&VerifiedCiSigningInput) -> DF + Send,
     DF: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
-    run_polar_operation_with_wake(
+    Box::pin(run_polar_operation_with_wake(
         gateway,
         operation_id,
         input,
@@ -984,8 +1005,39 @@ where
         gate_open,
         revalidate,
         download_artifact,
-    )
+    ))
     .await
+}
+
+async fn resolve_operation_delivery_node(
+    gateway: &AppState,
+    operation_id: Uuid,
+    input: &mut PolarOperationInput,
+) -> Result<String, JobError> {
+    if let Some(node) = input.target_node.clone()
+        && !node.trim().is_empty()
+    {
+        return Ok(node);
+    }
+    match db::get_operation(operation_id).await {
+        Ok(Some(op)) if !op.node.trim().is_empty() => {
+            // Preserve the already-recorded target node (e.g., pre-Phase-1 operations or
+            // operations recorded while the delivery Mac is offline before reporting
+            // NodeState) so the normal readiness wait loop handles reconnects cleanly.
+            input.target_node = Some(op.node.clone());
+            Ok(op.node)
+        }
+        Ok(_) => match resolve_ios_delivery_node(gateway).await {
+            Ok(node) => {
+                input.target_node = Some(node.clone());
+                Ok(node)
+            }
+            Err(msg) => {
+                Err(fail_and_audit(operation_id, input, error_code::HOST_REFUSED, msg).await)
+            }
+        },
+        Err(err) => Err(JobError::coded("polar.db_error", err.to_string())),
+    }
 }
 
 #[expect(
@@ -1014,36 +1066,12 @@ where
         return Err(JobError::coded(error_code::VALIDATION_FAILED, msg));
     }
 
-    let delivery_node = match input.target_node.clone() {
-        Some(node) if !node.trim().is_empty() => node,
-        _ => match db::get_operation(operation_id).await {
-            Ok(Some(op)) if !op.node.trim().is_empty() => {
-                // Preserve the already-recorded target node (e.g., pre-Phase-1 operations or
-                // operations recorded while the delivery Mac is offline before reporting
-                // NodeState) so the normal readiness wait loop handles reconnects cleanly.
-                input.target_node = Some(op.node.clone());
-                op.node
-            }
-            Ok(_) => match resolve_ios_delivery_node(&gateway).await {
-                Ok(node) => {
-                    input.target_node = Some(node.clone());
-                    node
-                }
-                Err(msg) => {
-                    return Err(fail_and_audit(
-                        operation_id,
-                        &input,
-                        error_code::HOST_REFUSED,
-                        msg,
-                    )
-                    .await);
-                }
-            },
-            Err(err) => {
-                return Err(JobError::coded("polar.db_error", err.to_string()));
-            }
-        },
-    };
+    let delivery_node = Box::pin(resolve_operation_delivery_node(
+        &gateway,
+        operation_id,
+        &mut input,
+    ))
+    .await?;
 
     // If `deliver` already completed before a crash right before `finish_operation`, replay it.
     if let Some(done) = operations::load_step(STEP_DELIVERED)
@@ -1078,12 +1106,12 @@ where
                 format!("corrupt stored prepared step: {err}"),
             )
         })?,
-        None => run_prepare_phase(&mut ctx).await?,
+        None => Box::pin(run_prepare_phase(&mut ctx)).await?,
     };
 
     // Phase 2: Deliver (always revalidates GitHub eligibility, non-supersession, automation gate,
     // and nick readiness before every dispatch).
-    let delivered = run_deliver_phase(&mut ctx, &prepared).await?;
+    let delivered = Box::pin(run_deliver_phase(&mut ctx, &prepared)).await?;
 
     let result_value = serde_json::to_value(&delivered)
         .map_err(|err| JobError::coded(ERROR_BAD_RECEIPT, format!("encode Polar result: {err}")))?;
