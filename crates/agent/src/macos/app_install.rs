@@ -4095,7 +4095,11 @@ mod tests {
         let apps_dir = tmp.path().join("Applications");
         fs::create_dir_all(&apps_dir).unwrap();
         let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
+        // The policy loader rejects group-writable state even when the runner uses umask 0007.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state_dir)
+            .unwrap();
         let user_home = tmp.path().join("home");
         fs::create_dir_all(&user_home).unwrap();
         // SAFETY: `geteuid` and `getegid` are always safe to call.

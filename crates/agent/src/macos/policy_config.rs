@@ -2536,7 +2536,7 @@ trusted_team_ids = ["TEAMID1234"]
 
     #[test]
     fn apple_signing_parses_full_generic_bundles_and_binaries_and_enforces_invariants() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_dir();
         let full_toml = r#"
 schema = 1
 
@@ -2878,7 +2878,7 @@ bundle_rel_dest = "Contents/Info.plist"
 
     #[test]
     fn app_install_parses_generic_apps_rejects_invalid_and_populates_capabilities() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_dir();
         let signing_toml = r#"
 schema = 1
 [identity]
@@ -2941,6 +2941,11 @@ required = true
         assert!(caps.apple_signing_targets.contains(&"station".to_owned()));
         assert!(caps.app_install_targets.contains(&"acme-app".to_owned()));
         assert!(caps.app_install_targets.contains(&"commander".to_owned()));
+        assert!(
+            caps.app_install_targets
+                .contains(&"remote-control".to_owned())
+        );
+        assert!(advertised_install_targets(None).contains(&"remote-control".to_owned()));
 
         // Reject unknown field in app-install.toml.
         let bad_unknown = format!("{install_toml}\nunknown_key = 1\n");
