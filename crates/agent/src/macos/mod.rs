@@ -624,6 +624,22 @@ async fn serve(
     let presence_subj = kv::presence_subject(&subject_prefix, &node);
     let state_subj = kv::node_state_subject(&subject_prefix, &node);
     let node_removed = Arc::new(Notify::new());
+    let links = Arc::new(vmpal::Links::new(
+        vmpal::link_dir(Path::new(&state_dir), host::is_root()),
+        tokio::runtime::Handle::current(),
+        Arc::clone(&changed),
+    ));
+    let user = primary_user.clone();
+    let routes = vmpal::Routes::with_admitter(vmpal::tunnel_admit(
+        {
+            let wg = wg.clone();
+            move || wg.interface()
+        },
+        nats_url.clone(),
+    ))
+    .with_udp(Arc::clone(&links), move |id| {
+        nats::clone_address(user.as_deref(), id)
+    });
     let ctx = Arc::new(nats::MacContext {
         node: node.clone(),
         state_dir: state_dir.clone(),
@@ -632,18 +648,8 @@ async fn serve(
         sync: Arc::clone(&sync),
         runtime_version: agent.runtime_version.clone(),
         awaiting_fixed_path: agent.awaiting_fixed_path,
-        links: Arc::new(vmpal::Links::new(
-            vmpal::link_dir(Path::new(&state_dir), host::is_root()),
-            tokio::runtime::Handle::current(),
-            Arc::clone(&changed),
-        )),
-        routes: Arc::new(vmpal::Routes::with_admitter(vmpal::tunnel_admit(
-            {
-                let wg = wg.clone();
-                move || wg.interface()
-            },
-            nats_url.clone(),
-        ))),
+        links,
+        routes: Arc::new(routes),
         scaleset: Arc::clone(&scaleset),
         wireguard: wg.clone(),
         lan_peers_trigger: wg.tunnel_up_notify(),
