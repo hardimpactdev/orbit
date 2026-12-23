@@ -501,6 +501,9 @@ async fn resolve_conflicts_repins_a_round_whose_base_was_never_fetched() {
             "{prompt}"
         );
         assert!(!prompt.contains(BASE) && !prompt.contains(TIP), "{prompt}");
+        assert!(prompt.contains("regenerate any conflicting generated files or recorded digests"));
+        assert_eq!(prompt.matches("Do not run tests or checks.").count(), 1);
+        assert!(!prompt.contains("run the relevant checks"));
         let request: String =
             db::sql("SELECT request_id FROM task_conflict_rounds WHERE task_id = ?1")
                 .unwrap()
@@ -561,7 +564,8 @@ async fn resolve_conflicts_repins_a_round_saved_under_the_earlier_instruction() 
         .unwrap()
         .bind(task)
         .bind(
-            "Resolve the conflicts and commit the merge. When only generated files or recorded digests conflicted and no source file changed, regenerate them.",
+            "Resolve the conflicts, regenerate any conflicting generated files or recorded digests, \
+             and commit the merge.",
         )
         .bind("Resolve the conflicts, run the relevant checks, commit the merge, and write a delivery receipt for the new commit.")
         .statement()
@@ -583,7 +587,7 @@ async fn resolve_conflicts_repins_a_round_saved_under_the_earlier_instruction() 
             )) && prompt.contains("write a delivery receipt for the new commit.\n"),
             "{prompt}"
         );
-        assert!(!prompt.contains(BASE) && !prompt.contains("When only generated"), "{prompt}");
+        assert!(!prompt.contains(BASE) && !prompt.contains("regenerate any conflicting"), "{prompt}");
     })
     .await;
 }

@@ -619,6 +619,8 @@ jobs:
     name: Rust tests (${{ matrix.shard.id }})
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'rust') && needs.plan.outputs.proved != 'true'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -774,7 +776,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
-          shared-key: ci-dev-${{ matrix.shard.cache_key }}-v2
+          shared-key: ci-dev-${{ matrix.shard.cache_key }}-v3
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard.save_cache == true }}
       - name: Nextest and doctests
         # A plan with only the nightly updater lists no package (an empty list would mean all of them).
@@ -819,6 +821,8 @@ jobs:
     name: NATS integration (${{ matrix.shard.id }})
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'nats') && needs.plan.outputs.proved != 'true'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -968,7 +972,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
-          shared-key: ci-nats-${{ matrix.shard.id }}-v2
+          shared-key: ci-nats-${{ matrix.shard.id }}-v3
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install nats-server
         working-directory: ${{ runner.temp }}
@@ -1007,6 +1011,8 @@ jobs:
     name: macOS agent
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'macos-agent') && needs.plan.outputs.proved != 'true'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     # Short (~2-3m) macOS agent check runs on GitHub-hosted xcode-27 with rust-cache so the 5
     # self-hosted orbit-nick Mac slots remain available for heavy GPUI desktop and iOS builds.
     runs-on: xcode-27
@@ -1050,7 +1056,7 @@ jobs:
         with:
           # macOS 27 targets only: no cache from an older macOS or its SDK.
           prefix-key: v0-rust-macos27
-          shared-key: macos-agent-v2
+          shared-key: macos-agent-v3
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked --package orbit-agent
       # Exercises macOS Developer ID signature verification, two-pass fixed-path migration, and rollback tests natively.

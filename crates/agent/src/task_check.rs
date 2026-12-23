@@ -137,8 +137,19 @@ pub fn reports(command: &str) -> bool {
 fn command_key(command: &str, root: bool) -> &str {
     let command = command.trim();
     if root {
-        let script = command.strip_prefix("exec ").unwrap_or(command);
-        let script = script.strip_prefix("bash ").unwrap_or(script);
+        let mut words = command.split_whitespace();
+        let script = match (words.next(), words.next(), words.next()) {
+            (Some("cd"), Some("/srv/workspace"), Some("&&")) => {
+                let mut rest = command;
+                for token in ["cd", "/srv/workspace", "&&"] {
+                    rest = rest.trim_start().strip_prefix(token).unwrap_or(rest);
+                }
+                rest.trim_start()
+            }
+            _ => command,
+        };
+        let script = script.strip_prefix("exec ").map_or(script, str::trim_start);
+        let script = script.strip_prefix("bash ").map_or(script, str::trim_start);
         if REPORTING_COMMANDS.contains(&script) {
             return REPORTING_COMMANDS[0];
         }
@@ -998,10 +1009,21 @@ mod objective_tests {
         assert_eq!(root.output.trim(), local.0.path().to_str().unwrap());
         assert_eq!(again.output, "covered by root");
         assert_eq!((app.seconds, again.seconds), (0.0, 0.0));
+    }
 
+    #[test]
+    fn command_key_normalizes_root_workspace_cd_prefix() {
         let script = "monorepo/task-check.sh";
-        assert_eq!(
-            super::command_key("exec bash ./monorepo/task-check.sh", true),
+        for equivalent in [
+            "exec bash ./monorepo/task-check.sh",
+            "cd /srv/workspace && exec monorepo/task-check.sh",
+            "cd /srv/workspace && bash ./monorepo/task-check.sh",
+            "cd /srv/workspace && monorepo/task-check.sh",
+        ] {
+            assert_eq!(super::command_key(equivalent, true), script, "{equivalent}");
+        }
+        assert_ne!(
+            super::command_key("cd /srv/workspace && exec monorepo/task-check.sh", false),
             script
         );
         assert_ne!(
