@@ -956,6 +956,8 @@ fn layout(php: &[(&str, &str)], bun: &[(&str, &str)]) -> Layout {
         conn_server: None,
         nats_server: Some("2.15.2".into()),
         actionlint: Some("1.7.12".into()),
+        mold: Some("3.0.0".into()),
+        cargo_nextest: Some("0.9.154".into()),
         chrome_headless_shell: Some("157.0.8103.78".into()),
         vp_home_id: "11111111111a".into(),
         view: "aaaaaaaaaaa1".into(),
@@ -1011,6 +1013,12 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
             "nats-server/2.14.0",
             "actionlint/1.7.12",
             "actionlint/1.7.11",
+            "mold/3.0.0",
+            "mold/2.0.0",
+            "mold/2.1.0",
+            "cargo-nextest/0.9.154",
+            "cargo-nextest/0.9.153",
+            "cargo-nextest/0.9.152",
             "chrome-headless-shell/157.0.8103.78",
             "chrome-headless-shell/156.0.7999.10",
             "vite-plus/11111111111a",
@@ -1040,6 +1048,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         ("grok/current", "2.0.21"),
         ("nats-server/current", "2.15.2"),
         ("actionlint/current", "1.7.12"),
+        ("mold/current", "3.0.0"),
+        ("cargo-nextest/current", "0.9.154"),
         ("chrome-headless-shell/current", "157.0.8103.78"),
         ("vite-plus-home", "vite-plus/11111111111a"),
         ("current", "aaaaaaaaaaa1"),
@@ -1076,6 +1086,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
     refs.record_path(&root, &at("grok/2.0.20/grok"));
     // A live NATS test still runs the `nats-server` it started with.
     refs.record_path(&root, &at("nats-server/2.15.1/nats-server"));
+    refs.record_path(&root, &at("mold/2.1.0/bin/mold"));
+    refs.record_path(&root, &at("cargo-nextest/0.9.152/cargo-nextest"));
 
     let keep = layout(&[("8.5", "8.5.13")], &[("1.4", "1.4.5")]);
     assert!(prune_runtime_tree(&root, &keep, &refs));
@@ -1118,6 +1130,12 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "nats-server/2.15.1",
         "actionlint/1.7.12",
         "actionlint/current",
+        "mold/3.0.0",
+        "mold/current",
+        "mold/2.1.0",
+        "cargo-nextest/0.9.154",
+        "cargo-nextest/current",
+        "cargo-nextest/0.9.152",
         "chrome-headless-shell/157.0.8103.78",
         "chrome-headless-shell/current",
         "vite-plus/11111111111a",
@@ -1149,6 +1167,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "grok/2.0.19",
         "nats-server/2.14.0",
         "actionlint/1.7.11",
+        "mold/2.0.0",
+        "cargo-nextest/0.9.153",
         "chrome-headless-shell/156.0.7999.10",
         "vite-plus/33333333333c",
         "ccccccccccc3",
@@ -3033,6 +3053,156 @@ fn actionlint_unpacks_once_and_refuses_another_version() {
         assert!(!release("1.7.13").exists(), "{name} publishes nothing");
         assert!(!root.join("actionlint/.1.7.13.stage").exists());
     }
+}
+
+fn rust_task_tool(name: &str, version: &str, root: String, archive: Download) -> Tool {
+    let version = version.to_owned();
+    if name == "mold" {
+        Tool::Mold {
+            root,
+            version,
+            archive,
+        }
+    } else {
+        Tool::CargoNextest {
+            root,
+            version,
+            archive,
+        }
+    }
+}
+
+#[test]
+fn rust_task_tools_are_pinned_and_linked_only_on_app_dev() {
+    let s = settings("orbit");
+    let dev = install_dev(&s);
+    let prod = install(&s);
+    let Some(Step::RuntimePrune { keep, .. }) = dev.last() else {
+        panic!("the plan ends with the prune");
+    };
+    let production = Layout::of(&NodeRuntimes::default());
+    assert_eq!(production.mold, None);
+    assert_eq!(production.cargo_nextest, None);
+    assert_eq!(keep.mold.as_deref(), Some(MOLD_VERSION));
+    assert_eq!(keep.cargo_nextest.as_deref(), Some(CARGO_NEXTEST_VERSION));
+    assert_eq!(
+        MOLD.url,
+        format!(
+            "https://github.com/rui314/mold/releases/download/v{MOLD_VERSION}/mold-{MOLD_VERSION}-x86_64-linux.tar.gz"
+        )
+    );
+    assert_eq!(
+        CARGO_NEXTEST.url,
+        format!(
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-{CARGO_NEXTEST_VERSION}/cargo-nextest-{CARGO_NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+        )
+    );
+    let links = links(&dev);
+    for (name, version, pin) in [
+        ("mold", MOLD_VERSION, MOLD),
+        ("cargo-nextest", CARGO_NEXTEST_VERSION, CARGO_NEXTEST),
+    ] {
+        let root = "/opt/orbit-runtime".to_owned();
+        let archive = Download::pinned("/var/cache/orbit/runtime-parts", &pin);
+        let unpack = Step::RuntimeTool(rust_task_tool(name, version, root, archive));
+        assert!(dev.contains(&unpack));
+        assert!(!prod.contains(&unpack));
+        assert!(
+            !prod
+                .iter()
+                .any(|st| matches!(st, Step::Link { path, .. } if path.contains(name)))
+        );
+    }
+    assert_eq!(links["/opt/orbit-runtime/mold/current"], MOLD_VERSION);
+    assert_eq!(
+        links["/opt/orbit-runtime/cargo-nextest/current"],
+        CARGO_NEXTEST_VERSION
+    );
+    assert_eq!(
+        links["/opt/orbit-runtime/bin/mold"],
+        "../mold/current/bin/mold"
+    );
+    assert_eq!(
+        links["/opt/orbit-runtime/bin/ld.mold"],
+        "../mold/current/bin/ld.mold"
+    );
+    assert_eq!(
+        links["/opt/orbit-runtime/bin/cargo-nextest"],
+        "../cargo-nextest/current/cargo-nextest"
+    );
+}
+
+#[test]
+fn rust_task_archives_verify_versions_before_publishing_once() {
+    let _serial = stub_runs();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("runtime");
+    for (name, version) in [
+        ("mold", MOLD_VERSION),
+        ("cargo-nextest", CARGO_NEXTEST_VERSION),
+    ] {
+        let release = root.join(name).join(version);
+        for reported in ["0.0.0", version] {
+            let src = dir.path().join(format!("{name}-{reported}"));
+            let (entry, binary) = if name == "mold" {
+                let top = format!("mold-{version}-x86_64-linux");
+                let folder = src.join(&top);
+                dirs(&folder, &["bin", "lib/mold", "libexec/mold"]);
+                symlink("mold", folder.join("bin/ld.mold")).unwrap();
+                symlink("../../bin/mold", folder.join("libexec/mold/ld")).unwrap();
+                fs::write(folder.join("lib/mold/mold-wrapper.so"), "wrapper").unwrap();
+                (top, folder.join("bin/mold"))
+            } else {
+                (name.to_owned(), src.join(name))
+            };
+            write_exec(
+                &binary,
+                &format!(
+                    "#!/bin/sh\n[ \"$1\" = --version ] || exit 6\necho '{name} {reported} (fixture)'\n"
+                ),
+            );
+            let archive = src.with_extension("tar.gz");
+            assert!(
+                Command::new("tar")
+                    .arg("-czf")
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(&src)
+                    .arg(entry)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let root = root.display().to_string();
+            let tool = rust_task_tool(name, version, root, fixture_download(&archive));
+            if reported == "0.0.0" {
+                assert!(
+                    install_tool(&tool)
+                        .unwrap_err()
+                        .contains("does not report version")
+                );
+                assert!(!release.exists());
+            } else {
+                assert_eq!(install_tool(&tool), Ok(true));
+                assert_eq!(install_tool(&tool), Ok(false));
+            }
+        }
+    }
+    let mold = root.join("mold").join(MOLD_VERSION);
+    let binary = mold.join("bin/mold");
+    assert_eq!(mode(&binary), 0o755);
+    for link in ["bin/ld.mold", "libexec/mold/ld"] {
+        assert_eq!(mold.join(link).canonicalize().unwrap(), binary);
+    }
+    assert_eq!(
+        mode(
+            &root
+                .join("cargo-nextest")
+                .join(CARGO_NEXTEST_VERSION)
+                .join("cargo-nextest")
+        ),
+        0o755
+    );
 }
 
 /// `app-dev` fetches the pinned `chrome-headless-shell` ([`CHROME_HEADLESS_SHELL`]) into the parts cache, unpacks it,

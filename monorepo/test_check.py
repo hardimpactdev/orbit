@@ -20,6 +20,8 @@ import check_screen_helpers  # noqa: E402
 from check import ROOT, surfaces  # noqa: E402
 import gate_names  # noqa: E402  (tools/ci-plan, on sys.path through check)
 
+# A direct unittest invocation resolves the real graphs before check.main() ever runs.
+check.ensure_metadata_cargo()
 GRAPHS = check._root_graphs()
 WORKSPACE = check._root_workspace()
 SHARED_OPERATIONS = "contracts/gateway-operations"
@@ -346,6 +348,20 @@ class StrictRun(unittest.TestCase):
                     out = self.cargo_failure({"HOME": home, "PATH": home}, "plan", "--paths", path)
                     self.assertIn("cannot plan the checks: cargo metadata --locked", out)
                     self.assertIn("exited 1", out)
+
+    def test_direct_unittest_import_finds_cargo_before_loading_graphs(self):
+        with tempfile.TemporaryDirectory() as home:
+            cargo = Path(home) / ".cargo/bin/cargo"
+            cargo.parent.mkdir(parents=True)
+            cargo.write_text('#!/bin/sh\necho "$@" > "$HOME/args"\nexit 42\n')
+            cargo.chmod(0o755)
+            # Stop at the first metadata command, without loading a second set of real graphs.
+            run = subprocess.run(
+                [sys.executable, "-B", "-c", "import monorepo.test_check"], cwd=ROOT,
+                env={"HOME": home, "PATH": home}, capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertEqual((Path(home) / "args").read_text().strip(), "metadata --locked --format-version 1")
+            self.assertIn("returned non-zero exit status 42", run.stderr)
 
     def test_a_missing_cargo_fails_planning_clearly(self):
         with tempfile.TemporaryDirectory() as home:
@@ -2009,10 +2025,105 @@ class TaskCheckProfile(unittest.TestCase):
             self.cli("plan", *flags, "--paths", *paths)
             self.cli("run", *flags, "--strict", "--paths", *paths)
         steps, info = show.call_args.args
+        self.assertGreaterEqual(info.pop("plan_seconds"), 0)
         self.assertEqual(run.call_args.args[0], steps)
         if task_check:
             self.assertEqual(info["deferred"], [f"[{s.group}] {s.label}" for s in steps if s.deferred])
         return steps, info
+
+    def test_linux_nextest_is_bounded_and_only_selected_doctests_run(self):
+        packages = ["orbit-agent", "orbit-proto"]
+        with patch.object(check.shutil, "which", return_value="/tools/cargo-nextest"):
+            ordinary, docs = check.orbit_tests(packages, ["orbit-proto"])
+            self.assertEqual(ordinary.argv, ["dev/cargo.sh", "nextest", "run", "--locked", "--profile", "ci",
+                                             "--test-threads", "4", "--no-tests=pass", "-p", "orbit-agent", "-p", "orbit-proto"])
+            self.assertEqual(docs.argv, ["dev/cargo.sh", "test", "--locked", "--doc", "-p", "orbit-proto"])
+            self.assertEqual(check.orbit_tests(packages, []), [ordinary])
+            proof, = check.orbit_tests([check.ci_plan.PROOF], [])
+            self.assertIn("--ignore-default-filter", proof.argv)
+
+    def test_absent_nextest_skips_empty_doctest_pass_even_for_binary_only_packages(self):
+        with patch.object(check.shutil, "which", return_value=None):
+            agent, = check.orbit_tests(["orbit-agent"], [], WORKSPACE)
+            self.assertEqual(agent.argv, ["dev/cargo.sh", "test", "--locked", "-p", "orbit-agent",
+                                          "--lib", "--bins", "--tests"])
+            gateway, = check.orbit_tests(["orbit-gateway"], [], WORKSPACE)
+            self.assertEqual(gateway.argv, ["dev/cargo.sh", "test", "--locked", "-p", "orbit-gateway",
+                                            "--bins", "--tests"])
+            _, docs = check.orbit_tests(["orbit-agent", "orbit-proto"], ["orbit-proto"], WORKSPACE)
+            self.assertEqual(docs.argv, ["dev/cargo.sh", "test", "--locked", "--doc", "-p", "orbit-proto"])
+
+    def test_empty_nextest_runs_doctests_but_failure_stops_without_retry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cargo = Path(folder) / "cargo"
+            nextest = Path(folder) / "cargo-nextest"
+            cargo.write_text('#!/bin/sh\necho "$*" >> "$LOG"\n[ "$1" != nextest ] || exec cargo-nextest "$@"\n')
+            nextest.write_text("""#!/bin/sh
+case " $* " in
+    *" --no-tests=pass "*) exit "$TEST_STATUS" ;;
+    *) exit 4 ;;
+esac
+""")
+            for tool in (cargo, nextest):
+                tool.chmod(0o755)
+            log = Path(folder) / "invocations"
+            with patch.dict(os.environ, PATH=folder, LOG=str(log)), patch.object(check, "orbit_cargo", return_value=(str(cargo),)):
+                steps = check.orbit_tests(["orbit-proto"], ["orbit-proto"])
+                self.assertIn("--no-tests=pass", steps[0].argv)
+                for status in (0, 100):
+                    with self.subTest(status=status), patch.dict(os.environ, TEST_STATUS=str(status)):
+                        log.write_text("")
+                        code, out, document = self.strict_run(steps)
+                        self.assertEqual((code, document["steps"][-1]["exit_code"]), (int(status != 0), status), out)
+                        expected = [" ".join(steps[0].argv[1:])]
+                        if not status:
+                            expected.append("test --locked --doc -p orbit-proto")
+                        self.assertEqual(log.read_text().splitlines(), expected)
+
+    def test_conn_cargo_flags_preserve_inherited_flags_without_printing_them(self):
+        for tools in ((), ("mold",), ("mold", "ld.mold")):
+            with self.subTest(tools=tools), tempfile.TemporaryDirectory() as folder, \
+                    patch.dict(os.environ, PATH=folder, RUSTFLAGS="synthetic-private"):
+                for name in tools:
+                    (Path(folder) / name).symlink_to("/bin/true")
+                server, _ = check.plan(["conn/apps/server/src/main.rs", "conn/crates/conn-orbit/src/lib.rs"],
+                                       graphs=GRAPHS, workspace=WORKSPACE)
+                fixture, _ = check.plan(["conn/apps/server/fixtures/decode-check/src/lib.rs"],
+                                        graphs=GRAPHS, workspace=WORKSPACE)
+                ffi, _ = check.plan(["conn/crates/conn-ffi/src/lib.rs"], graphs=GRAPHS, workspace=WORKSPACE)
+                rust = [s for s in server if s.group == "conn-core" or s.argv[0] == "tools/check.sh"]
+                self.assertEqual({s.group for s in rust}, {"conn-server", "conn-core"})
+                decode, = [s for s in fixture if s.group == "conn-decode-check"]
+                bindings, = [s for s in ffi if s.label == "UniFFI bindings current"]
+                core_test, = [s for s in ffi if s.group == "conn-core" and s.label == "test"]
+                self.assertEqual(bindings.env, core_test.env)
+                rust.extend([decode, bindings, core_test])
+                for step in rust:
+                    self.assertNotIn("CARGO_PROFILE_DEV_DEBUG", step.env)
+                    self.assertNotIn("CARGO_PROFILE_TEST_DEBUG", step.env)
+                    self.assertEqual(step.env["CARGO_INCREMENTAL"], "0")
+                    if "ld.mold" in tools:
+                        self.assertEqual(step.env["RUSTFLAGS"],
+                                         f"synthetic-private -C link-arg=-fuse-ld=mold -C link-arg=-B{folder}")
+                    else:
+                        self.assertNotIn("RUSTFLAGS", step.env)
+                with patch.object(check, "run_program", return_value=(0, [])), \
+                        patch.object(check, "missing_tool", return_value=""):
+                    code, out, document = self.strict_run(rust)
+                self.assertEqual(code, 0)
+                self.assertNotIn("synthetic-private", out + json.dumps(document))
+
+    def test_planning_timing_fits_task_report_limits(self):
+        steps = [check.Step("t", "test", ".", ["true"])] * 65
+        with patch.object(check, "run_program", return_value=(0, [])):
+            code, out, report = self.strict_run(steps)
+        self.assertEqual(code, 0)
+        self.assertIn("PLAN  selected checks in", out)
+        self.assertEqual(len(report["steps"]), 64)
+        timing = report["steps"][0]
+        self.assertEqual((timing["group"], timing["step"]), ("task-check", "plan"))
+        self.assertGreaterEqual(timing["seconds"], 0)
+        self.assertLessEqual(len(json.dumps(report, indent=2)) + 1, 256 * 1024)
 
     def assert_owners(self, paths, steps, expected):
         """For this very diff, a skipped owner must fail the real pull-request gate."""
@@ -2096,8 +2207,8 @@ class TaskCheckProfile(unittest.TestCase):
                 self.assertIn("orbit-gateway", test.argv)
         mixed, _ = self.cli_steps(doc, "crates/proto/src/lib.rs")
         self.assertTrue(any(s.expected_tests for s in mixed))
-        self.assertIn(["dev/cargo.sh", "test", "--locked", "-p", "orbit-proto"],
-                      [s.argv for s in mixed if not s.deferred])
+        test, = [s for s in mixed if s.group == "orbit" and s.label == "test" and not s.deferred]
+        self.assertEqual([arg for arg in test.argv if arg.startswith("orbit-")], ["orbit-proto"])
         self.assert_owners([doc, "crates/proto/src/lib.rs"], mixed, {"rust", "rust-clippy"})
 
     def test_generated_client_runs_standalone_and_keeps_independent_consumers(self):
@@ -2184,7 +2295,11 @@ class TaskCheckProfile(unittest.TestCase):
                     if step.group == "gateway-inventory" and step.label == "unit tests":
                         step.deferred = check.DEFERRED_REASON
                 argv = ["dev/cargo.sh", "test", "--locked", *(a for n in direct for a in ("-p", n))]
-                orbit["test"].argv = argv
+                if check.shutil.which("cargo-nextest"):
+                    orbit["test"].argv = ["dev/cargo.sh", "nextest", "run", "--locked", "--profile", "ci",
+                                          "--test-threads", "4", "--no-tests=pass", *argv[3:]]
+                else:
+                    orbit["test"].argv = [*argv, "--lib", "--bins", "--tests"]
                 if live:
                     orbit["live NATS tests"].argv = [*argv, "live_nats_", "--", "--ignored", "--test-threads=4"]
                 else:
@@ -2401,7 +2516,7 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertEqual({k: document[k] for k in ("status", "exit_code", "failures")},
                          {"status": "passed", "exit_code": 0, "failures": {"check": 0, "setup": 0}})
         self.assertEqual([(r["step"], r["result"], r.get("reason")) for r in document["steps"]], [
-            ("drift", "passed", None), ("script", "skipped", check.DEFERRED_REASON), ("rust", "passed", None),
+            ("plan", "passed", None), ("drift", "passed", None), ("script", "skipped", check.DEFERRED_REASON), ("rust", "passed", None),
             ("flows", "skipped", check.DEFERRED_REASON), ("musl", "skipped", check.DEFERRED_REASON)])
         self.assertIn(f"SKIP  [conn-server] flows: {check.DEFERRED_REASON}", out)
         self.assertIn("2 passed, 0 inapplicable (platform or live), 3 deferred to hosted CI, 0 failed", out)
@@ -2424,7 +2539,7 @@ class TaskCheckProfile(unittest.TestCase):
             document = json.loads(Path(f"{directory}/r.json").read_text())
         self.assertEqual((code, document["status"], document["exit_code"]), (2, "setup_failure", 2), out.getvalue())
         self.assertEqual([(r["step"], r["result"], r.get("reason")) for r in document["steps"]], [
-            ("musl release build", "skipped", check.DEFERRED_REASON), ("executed", "failed", None)])
+            ("plan", "passed", None), ("musl release build", "skipped", check.DEFERRED_REASON), ("executed", "failed", None)])
         self.assertEqual(document["steps"][-1]["failure"], "setup")
         self.assertIn("no check step ran", out.getvalue())
         # Without --task-check the interactive run is unchanged: a skip is no failure.
@@ -2461,7 +2576,7 @@ class TaskCheckProfile(unittest.TestCase):
         code, out, document = self.strict_run([s for s in self.fake_steps() if s.label in ("script", "flows")])
         self.assertEqual((code, document["status"]), (2, "setup_failure"), out)
         self.assertEqual([(r["step"], r["result"]) for r in document["steps"]],
-                         [("script", "skipped"), ("flows", "skipped"), ("executed", "failed")])
+                         [("plan", "passed"), ("script", "skipped"), ("flows", "skipped"), ("executed", "failed")])
         self.assertIn("no check step ran", out)
 
     def test_linux_stops_at_first_failure_and_reports_it(self):
@@ -2479,7 +2594,8 @@ class TaskCheckProfile(unittest.TestCase):
                 self.assertEqual((status, document["exit_code"]), (code, code), out)
                 kind = "check" if code == 1 else "setup"
                 self.assertEqual(document["status"], f"{kind}_failure")
-                self.assertEqual([(s["step"], s["failure"]) for s in document["steps"]], [(failed.label, kind)])
+                self.assertEqual([(s["step"], s["failure"]) for s in document["steps"]],
+                                 [("plan", None), (failed.label, kind)])
                 self.assertIn(message, out)
                 self.assertIn("1 failed (", out)
                 self.assertIn(f"\n  [t] {failed.label}", out)
@@ -2489,7 +2605,7 @@ class TaskCheckProfile(unittest.TestCase):
         with patch.object(check, "LOCKFILES", ["Cargo.lock"]), patch.object(check, "digest", side_effect=["a", "b"]):
             code, out, document = self.strict_run(steps)
         self.assertEqual((code, document["exit_code"], document["failures"]), (1, 1, {"check": 1, "setup": 1}))
-        self.assertEqual([s["step"] for s in document["steps"]], ["bad", "unchanged"])
+        self.assertEqual([s["step"] for s in document["steps"]], ["plan", "bad", "unchanged"])
         self.assertIn("2 failed (1 check, 1 setup)\n  [t] bad (exit 1)\n  [lockfiles] unchanged", out)
         code, out, document = self.strict_run(steps, task_check=False)
         self.assertEqual(code, 1, out)

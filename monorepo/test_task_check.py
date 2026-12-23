@@ -85,8 +85,11 @@ class LiveNatsPlanTests(unittest.TestCase):
                 steps = self.orbit_steps(nats)
                 live = steps["live NATS tests"]
                 self.assertEqual(live.needs, "")
-                self.assertEqual(live.argv, [*steps["test"].argv, *extra, "live_nats_", "--",
-                                             "--ignored", "--test-threads=4"])
+                packages = ["-p", "orbit-proto", "-p", "orbit-gateway"]
+                self.assertEqual([arg for arg in steps["test"].argv if arg.startswith("orbit-")],
+                                 packages[1::2])
+                self.assertEqual(live.argv, [*check.orbit_cargo(), "test", "--locked", *packages, *extra,
+                                             "live_nats_", "--", "--ignored", "--test-threads=4"])
 
     def test_no_live_step_without_nats_packages(self):
         self.assertNotIn("live NATS tests", self.orbit_steps(""))
