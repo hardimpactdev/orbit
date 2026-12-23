@@ -4,6 +4,7 @@
 """
 
 import ast
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -56,6 +57,84 @@ class CheckProject(unittest.TestCase):
 
     def test_the_real_project_passes(self):
         self.assertEqual(check_project.problems(), [])
+
+
+class BuildCore(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        ios = self.root / "apps/ios"
+        self.script = ios / "scripts/build-core.sh"
+        self.output = ios / "build/ConnCore.xcframework"
+        write(ios, {
+            "project.yml": '    iOS: "27.0"\n',
+            "ConnCore/Generated/conn_ffiFFI.h": "header",
+            "ConnCore/Generated/conn_ffiFFI.modulemap": "module",
+            "scripts/build-core.sh": Path(__file__).with_name("build-core.sh").read_text(),
+        })
+        write(self.root, {
+            "target/aarch64-apple-ios/release/libconn_ffi.a": "device",
+            "target/aarch64-apple-ios-sim/release/libconn_ffi.a": "simulator",
+            "bin/rustup": """#!/bin/sh
+if [ "$1" = which ]; then command -v cargo
+else printf '%s\n' aarch64-apple-ios aarch64-apple-ios-sim
+fi
+""",
+            "bin/cargo": "#!/bin/sh\nexit 0\n",
+            # Rendezvous after both scripts have prepared their outputs. Xcode
+            # requires a fresh destination and can leave partial files on error.
+            "bin/xcodebuild": """#!/bin/sh
+set -eu
+while [ "$1" != -output ]; do shift; done
+out=$2
+echo "$out" > "$BUILD_ID.path"
+if [ "$BUILD_ID" != failed ]; then
+    for i in $(seq 1 500); do
+        if [ -f first.path ] && [ -f second.path ]; then break; fi
+        sleep 0.01
+    done
+    [ -f first.path ] && [ -f second.path ] || exit 1
+fi
+mkdir "$out" || exit 70
+echo "$BUILD_ID" > "$out/device"
+[ "$BUILD_ID" != failed ] || exit 70
+echo "$BUILD_ID" > "$out/simulator"
+""",
+        })
+        for tool in (self.root / "bin").iterdir():
+            tool.chmod(0o755)
+        if sys.platform == "linux":
+            # The Linux script-test lane spells macOS lockf <fd> as flock <fd>.
+            (self.root / "bin/lockf").symlink_to(shutil.which("flock"))
+
+    def start(self, name):
+        env = dict(os.environ, PATH=f"{self.root}/bin:{os.environ['PATH']}",
+                   CARGO_TARGET_DIR=str(self.root / "target"), BUILD_ID=name)
+        process = subprocess.Popen(["bash", self.script], cwd=self.root, env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(process.communicate)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_overlapping_packages_publish_one_complete_framework(self):
+        processes = [self.start(name) for name in ("first", "second")]
+        for process in processes:
+            output, _ = process.communicate(timeout=10)
+            self.assertEqual(process.returncode, 0, output)
+        self.assertNotEqual((self.root / "first.path").read_text(), (self.root / "second.path").read_text())
+        device = (self.output / "device").read_text()
+        self.assertIn(device.strip(), ("first", "second"))
+        self.assertEqual((self.output / "simulator").read_text(), device)
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["device", "simulator"])
+
+    def test_failed_package_preserves_previous_framework(self):
+        write(self.output, {"previous": "ok"})
+        process = self.start("failed")
+        output, _ = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 70, output)
+        self.assertEqual([p.name for p in self.output.iterdir()], ["previous"])
+        self.assertFalse(Path((self.root / "failed.path").read_text().strip()).exists())
 
 
 class NodeTests(unittest.TestCase):
