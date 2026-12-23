@@ -66,18 +66,30 @@ for lib in "$DEVICE_LIB" "$SIM_LIB"; do
   fi
 done
 
-STAGE_HEADERS="$(mktemp -d "${TMPDIR:-/tmp}/conn-ffi-headers.XXXXXX")"
-trap 'rm -rf "$STAGE_HEADERS"' EXIT
+# Overlapping checks can finish Cargo together. Give each xcodebuild a private
+# destination on the same filesystem as the published framework.
+mkdir -p "$IOS_ROOT/build"
+STAGE="$(mktemp -d "$IOS_ROOT/build/.conn-core.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+STAGE_HEADERS="$STAGE/Headers"
+mkdir "$STAGE_HEADERS"
 cp "$GENERATED_DIR/conn_ffiFFI.h" "$STAGE_HEADERS/"
 cp "$GENERATED_DIR/conn_ffiFFI.modulemap" "$STAGE_HEADERS/module.modulemap"
-
-mkdir -p "$(dirname "$OUT_XCFRAMEWORK")"
-rm -rf "$OUT_XCFRAMEWORK"
 
 echo "==> Packaging $OUT_XCFRAMEWORK"
 xcodebuild -create-xcframework \
   -library "$DEVICE_LIB" -headers "$STAGE_HEADERS" \
   -library "$SIM_LIB" -headers "$STAGE_HEADERS" \
-  -output "$OUT_XCFRAMEWORK"
+  -output "$STAGE/ConnCore.xcframework"
+
+# Only replace the previous framework after packaging succeeds. Serialize the
+# two moves so a concurrent publisher cannot nest one framework inside another.
+(
+  /usr/bin/lockf 9
+  if [[ -e "$OUT_XCFRAMEWORK" || -L "$OUT_XCFRAMEWORK" ]]; then
+    mv "$OUT_XCFRAMEWORK" "$STAGE/previous"
+  fi
+  mv "$STAGE/ConnCore.xcframework" "$OUT_XCFRAMEWORK"
+) 9>"$OUT_XCFRAMEWORK.lock"
 
 echo "==> Built $OUT_XCFRAMEWORK"
