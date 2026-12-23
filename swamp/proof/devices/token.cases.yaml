@@ -14,7 +14,8 @@ cases:
     covers: [refused, not-found, unsupported-platform, no-operation]
     summary: >-
       Gateway authority sees an unknown node and a Linux host. A caller without
-      a grant receives the same refusal for both. No Operation starts.
+      a grant receives the same refusal for both, including an operate
+      request against the registered host. No Operation starts.
     stages:
       - act:
           - api:
@@ -37,6 +38,12 @@ cases:
               method: POST
               path: nodes/app-dev/devices/token
               body: {scope: devices_read}
+              as: app-prod
+              expect: {status: 403, code: node_access.required, request: none}
+          - api:
+              method: POST
+              path: nodes/app-dev/devices/token
+              body: {scope: devices_operate}
               as: app-prod
               expect: {status: 403, code: node_access.required, request: none}
         expect:

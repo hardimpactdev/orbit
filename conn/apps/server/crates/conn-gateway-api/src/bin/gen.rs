@@ -492,8 +492,13 @@ impl Model {
         let tokens = space
             .to_stream()
             .map_err(|error| format!("typify: {error}"))?;
-        let file: syn::File =
+        let mut file: syn::File =
             syn::parse2(tokens).map_err(|error| format!("typify output: {error}"))?;
+        // Typify derives Debug on every struct. Redact the shared bearer at its
+        // source so the device, Screen and VM response wrappers are safe too.
+        if self.definitions.contains_key("RemoteControlToken") {
+            redact_connect_token(&mut file)?;
+        }
         Ok(format!(
             "{HEADER}//! Serde types for the schemas the operations in `operations.txt` use.\n\n{}",
             prettyplease::unparse(&file)
@@ -577,6 +582,36 @@ impl Model {
         }
         self.write_operation_impl(code, op);
     }
+}
+
+fn redact_connect_token(file: &mut syn::File) -> Result<()> {
+    let token = file
+        .items
+        .iter_mut()
+        .find_map(|item| match item {
+            syn::Item::Struct(s) if s.ident == "RemoteControlToken" => Some(s),
+            _ => None,
+        })
+        .ok_or("typify did not generate the RemoteControlToken struct")?;
+    for attr in &mut token.attrs {
+        if attr.path().is_ident("derive") {
+            let mut derives = attr
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                )
+                .map_err(|error| format!("RemoteControlToken derives: {error}"))?;
+            derives.retain(|path| !path.is_ident("Debug"));
+            *attr = syn::parse_quote!(#[derive(#derives)]);
+        }
+    }
+    file.items.push(syn::parse_quote! {
+        impl ::std::fmt::Debug for RemoteControlToken {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                f.write_str("RemoteControlToken(<redacted>)")
+            }
+        }
+    });
+    Ok(())
 }
 
 fn write_fields(code: &mut String, op: &Operation) {

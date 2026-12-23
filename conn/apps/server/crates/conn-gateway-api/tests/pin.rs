@@ -288,6 +288,27 @@ fn every_route_authenticates_the_wireguard_peer() {
     }
 }
 
+#[test]
+fn devices_token_response_redacts_the_decoded_bearer() {
+    let bearer = "synthetic-device-grant.signature";
+    let body = bytes(&json!({"data": {
+        "token": bearer, "expires_at": 1234567890, "url": "http://10.44.0.9:3782"
+    }}));
+    let response: types::DevicesTokenResponse =
+        DevicesToken::decode_success(200, &body).expect("decode the device grant");
+    assert!(
+        response.data.token == bearer,
+        "the viewer receives the bearer"
+    );
+    for diagnostic in [format!("{response:?}"), format!("{:#?}", response.data)] {
+        assert!(
+            diagnostic.contains("<redacted>"),
+            "missing redaction marker"
+        );
+        assert!(!diagnostic.contains(bearer), "bearer exposed in Debug");
+    }
+}
+
 /// Decodes `GET /api/v1/conn/me`'s answer with its Rust definition (`conn_me`) and encodes it again.
 fn conn_me_round_trip(answer: &Value) -> Result<Value, String> {
     match conn_me::decode(200, &bytes(answer)) {

@@ -8,7 +8,14 @@
 //! before Remote Control had its own port has no such route and is refused with `409 remote_control.unavailable`. No
 //! Operation, node contact or record: the guest verifies the token offline and enforces its single use.
 
-use axum::{Extension, extract::Path, http::StatusCode, response::Response};
+use std::net::SocketAddr;
+
+use axum::{
+    Extension,
+    extract::{ConnectInfo, Path},
+    http::StatusCode,
+    response::Response,
+};
 use laravel::container::Inject;
 use orbit_hub_operations::{
     RemoteControlToken, devices, node_remote_control_token as node_op,
@@ -20,7 +27,7 @@ use orbit_hub_operations::{
 use super::{ApiError, ApiResult, defined_answer};
 use crate::{
     AppState,
-    access::Caller,
+    access::{self, Caller},
     db::{self, instances as idb},
 };
 
@@ -117,6 +124,7 @@ async fn issue_node(
 async fn issue_device(
     state: Inject<AppState>,
     Extension(caller): Extension<Caller>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(name): Path<String>,
     body: axum::body::Bytes,
 ) -> ApiResult<Response> {
@@ -129,6 +137,21 @@ async fn issue_device(
             "Agent access requires a vouched Instance.",
         ));
     }
+    // Admission precedes body extraction. Serialize the fresh checks and signing
+    // with changes to either node's identity, grants and revocations.
+    let _claim = state
+        .locks
+        .claim_node_access([caller.node.as_str(), name.as_str()])
+        .await;
+    let viewer = peer.ip().to_canonical();
+    if access::wireguard_caller(viewer).await?.as_ref() != Some(&caller) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "peer.identity_unknown",
+            "Active WireGuard peer identity required.",
+        ));
+    }
+    super::require_access(&state, &caller, &access::Scope::Node(name.clone())).await?;
     let target = db::get_node(&name)
         .await?
         .ok_or_else(|| ApiError::not_found("No node matches this name."))?;
@@ -149,7 +172,6 @@ async fn issue_device(
                 "Devices require an online Mac with Simulators enabled and a WireGuard address.",
             )
         })?;
-    let viewer = viewer_ip(&caller.node).await?;
     let url = format!("http://{ip}:{}", orbit_proto::devices::RELAY_PORT);
     answer(
         &devices::OPERATION,
@@ -157,7 +179,7 @@ async fn issue_device(
         state.nats_keys.mint_device_token(
             &target.name,
             &caller.node,
-            &viewer,
+            &viewer.to_string(),
             request.scope,
             chrono::Utc::now().timestamp(),
         ),

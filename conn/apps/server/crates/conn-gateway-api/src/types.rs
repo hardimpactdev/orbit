@@ -1017,7 +1017,7 @@ pub struct RemoteControlNodeTokenResponse {
     pub data: RemoteControlToken,
 }
 ///A scoped connect token for Screen or a device relay. The token's format and claims are `orbit_proto::remote_control`'s.
-#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone)]
 pub struct RemoteControlToken {
     ///When the token expires, Unix seconds: 60 seconds after it was issued.
     pub expires_at: i64,
@@ -1795,5 +1795,10 @@ pub mod error {
         fn from(value: String) -> Self {
             Self(value.into())
         }
+    }
+}
+impl ::std::fmt::Debug for RemoteControlToken {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        f.write_str("RemoteControlToken(<redacted>)")
     }
 }

@@ -11,25 +11,29 @@ sequenceDiagram
   alt unknown peer, forbidden origin or no access to target
     G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
   else admitted viewer
-    G->>D: Read the target Mac and viewer identities
-    D-->>G: Node records
+    Note over G: Read the request body before claiming access
     alt invalid request
       G--xC: 422 validation.failed
     else devices_agent without an authenticated, vouched Instance
       G--xC: 403 node_access.required
-    else unknown target
-      G--xC: 404 not_found
-    else target runs another platform
-      G--xC: 409 node.unsupported_platform
-    else Simulators off, Mac offline or missing WireGuard address
-      G--xC: 409 devices.unavailable
-    else unknown viewer address
-      G--xC: 403 peer.identity_unknown
-    else database or randomness failure
-      G--xC: 500 internal
-    else online Mac with Simulators on
-      Note over G: Sign v2 claims for one device connection
-      %%> - Bind the target node, viewer node and WireGuard IP, scope, issue time, 60 second expiry and random single-use jti.
-      G-->>C: 200 no-store · token, expires_at and Mac WireGuard URL on port 3782
+    else viewer scope
+      Note over G: Hold viewer and target access claims through signing
+      G->>D: Recheck the original WireGuard peer, node access and target Mac
+      D-->>G: Current identity, grants and node records
+      alt viewer identity changed or access revoked
+        G--xC: 403 peer.identity_unknown · node_access.required
+      else unknown target
+        G--xC: 404 not_found
+      else target runs another platform
+        G--xC: 409 node.unsupported_platform
+      else Simulators off, Mac offline or missing WireGuard address
+        G--xC: 409 devices.unavailable
+      else database or randomness failure
+        G--xC: 500 internal
+      else online Mac with Simulators on
+        Note over G: Sign v2 claims for one device connection
+        %%> - Bind the target node, viewer node and WireGuard IP, scope, issue time, 60 second expiry and random single-use jti.
+        G-->>C: 200 no-store · token, expires_at and Mac WireGuard URL on port 3782
+      end
     end
   end

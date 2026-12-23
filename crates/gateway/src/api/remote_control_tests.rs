@@ -428,6 +428,110 @@ async fn node_remote_control_checks_access_platform_and_opt_in_before_minting(ap
     node_refused(&issue("mini", ADMIN_IP).await, &UNAVAILABLE);
 }
 
+fn device_revoke_app() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// Pause the body at its first poll, after the router has admitted the viewer.
+async fn pending_device_request(
+    app: &Application,
+    change: impl AsyncFnOnce(),
+    expected: &ErrorCode,
+) {
+    use axum::{body::Body, extract::ConnectInfo, http::Request};
+    use tokio::sync::oneshot;
+    use tower::ServiceExt as _;
+
+    let (reading, admitted) = oneshot::channel();
+    let (resume, changed) = oneshot::channel();
+    let body = Body::from_stream(futures::stream::once(async move {
+        reading.send(()).unwrap();
+        changed.await.unwrap();
+        Ok::<_, std::convert::Infallible>(r#"{"scope":"devices_read"}"#)
+    }));
+    let request = Request::post("/api/v1/nodes/mini/devices/token")
+        .extension(ConnectInfo(std::net::SocketAddr::from((VIEWER_IP, 40000))))
+        .body(body)
+        .unwrap();
+    let (response, ()) = tokio::join!(app.clone().into_router().oneshot(request), async {
+        admitted.await.unwrap();
+        change().await;
+        resume.send(()).unwrap();
+    });
+    let response = response.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], expected.code);
+    assert!(body.get("data").is_none());
+    assert!(body.get("token").is_none());
+}
+
+#[laravel::test(app = device_revoke_app)]
+async fn devices_pending_token_rechecks_grant_and_original_viewer(app: Application) {
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let now = Utc::now();
+    db::insert_node("mini", "host", &[], now).await.unwrap();
+    db::node_settings::set_platform("mini", "macos")
+        .await
+        .unwrap();
+    db::access::set_address("mini", Some("10.44.0.9"))
+        .await
+        .unwrap();
+    db::record_seal_key("mini", &agent.seal_key("mini"))
+        .await
+        .unwrap();
+    db::node_settings::set_settings(
+        "mini",
+        &orbit_proto::RoleSettings {
+            devices: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    state.presence.test_heartbeat("mini", now).await.unwrap();
+    peer(VIEWER, "10.44.0.42", &["mini"]).await;
+
+    pending_device_request(
+        &app,
+        async || {
+            let removed = app
+                .request(Method::DELETE, "/api/v1/nodes/mini/access/viewer")
+                .await;
+            assert_eq!(removed.status(), StatusCode::OK);
+            assert!(!db::access::has_grant(VIEWER, "mini").await.unwrap());
+            assert!(agent.runs().iter().any(|run| run.kind
+                == orbit_proto::action::REMOTE_CONTROL_DROP_PEER
+                && run.params["peer_ip"] == "10.44.0.42"));
+        },
+        &NODE_ACCESS_REQUIRED,
+    )
+    .await;
+
+    // The viewer still has a grant, but no longer owns the admitted address.
+    assert!(db::access::add_grant(VIEWER, "mini", now).await.unwrap());
+    pending_device_request(
+        &app,
+        async || {
+            let _claim = state.locks.claim_node_access([VIEWER]).await;
+            db::access::set_address(VIEWER, Some("10.44.0.44"))
+                .await
+                .unwrap();
+        },
+        &PEER_IDENTITY_UNKNOWN,
+    )
+    .await;
+}
+
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn devices_token_is_http_only_scoped_and_single_use(app: Application) {
     use orbit_hub_operations::devices::{self, DeviceScope};
