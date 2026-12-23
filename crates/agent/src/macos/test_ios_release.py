@@ -827,6 +827,205 @@ out.write_text(json.dumps(payload), encoding='utf-8')
                 )
             self.assertEqual(ctx.exception.code, "unsafe_file")
 
+    def test_scoped_prefix_wildcard_profile_for_entitlement_free_targets(self) -> None:
+        expected_bundle_id = "com.example.acme.widget"
+        expected_app_id = f"{TEAM_ID}.{expected_bundle_id}"
+
+        # Direct helper checks
+        self.assertTrue(
+            ios_release._profile_app_id_covers(
+                f"{TEAM_ID}.com.example.*", expected_app_id, TEAM_ID, True
+            )
+        )
+        self.assertFalse(
+            ios_release._profile_app_id_covers(
+                f"{TEAM_ID}.com.example.*", expected_app_id, TEAM_ID, False
+            )
+        )
+        for bad_pattern in (
+            f"{TEAM_ID}.*",
+            "*",
+            "OTHER12345.com.example.*",
+            f"{TEAM_ID}..*",
+            f"{TEAM_ID}.com..*",
+            f"{TEAM_ID}.com.*.acme.*",
+            f"{TEAM_ID}.com.exampleother.*",
+        ):
+            self.assertFalse(
+                ios_release._profile_app_id_covers(bad_pattern, expected_app_id, TEAM_ID, True),
+                msg=f"pattern {bad_pattern!r} must be rejected",
+            )
+
+        # End-to-end decode_and_validate_profile checks
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            os.chmod(root, 0o700)
+            bins = root / "bin"
+            tmpdir = root / "tmp"
+            for d in (bins, tmpdir):
+                d.mkdir(parents=True, exist_ok=True)
+                os.chmod(d, 0o700)
+
+            now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+            cert_cn = f"Apple Development: Acme Builder ({TEAM_ID})"
+            cert_der = make_test_x509_der(cert_cn, TEAM_ID, now - timedelta(days=30), now + timedelta(days=300))
+
+            write_exec_script(
+                bins / "security",
+                """
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == 'cms':
+    i = args.index('-i')
+    sys.stdout.buffer.write(Path(args[i + 1]).read_bytes())
+else:
+    sys.exit(1)
+""",
+            )
+            spec = ios_release.parse_delivery_spec(make_spec_dict(with_extensions=False), ios_release.Redactor())
+            cfg = ios_release.RuntimeConfig(
+                platform="darwin",
+                uid=os.getuid(),
+                home=root,
+                config_dir=root,
+                state_dir=root,
+                login_keychain=root / "login.keychain-db",
+                temp_parent=tmpdir,
+                codesign_bin=Path("/usr/bin/codesign"),
+                security_bin=bins / "security",
+                ditto_bin=Path("/usr/bin/ditto"),
+                xcrun_bin=Path("/usr/bin/xcrun"),
+                scutil_bin=Path("/usr/sbin/scutil"),
+                sysctl_bin=Path("/usr/sbin/sysctl"),
+                hostname_bin=Path("/bin/hostname"),
+                spec=spec,
+                now_utc=now,
+            )
+            device_pin = ios_release.DevicePin(
+                alias="primary-phone",
+                device_name="Acme Test Phone",
+                udid=DEVICE_UDID,
+                core_device_identifier=COREDEVICE_ID,
+            )
+
+            def make_profile_bytes(
+                profile_app_id: str,
+                *,
+                app_groups: list[str] | None = None,
+                autofill: bool = False,
+            ) -> bytes:
+                ent: dict = {
+                    "application-identifier": profile_app_id,
+                    "com.apple.developer.team-identifier": TEAM_ID,
+                    "keychain-access-groups": [f"{TEAM_ID}.*"],
+                }
+                if app_groups is not None:
+                    ent["com.apple.security.application-groups"] = app_groups
+                if autofill:
+                    ent[ios_release.AUTOFILL_ENTITLEMENT_KEY] = True
+                return plistlib.dumps(
+                    {
+                        "UUID": "33333333-4444-5555-6666-777777777777",
+                        "Name": "Acme Wildcard Profile",
+                        "TeamIdentifier": [TEAM_ID],
+                        "ApplicationIdentifierPrefix": [TEAM_ID],
+                        "Platform": ["iOS"],
+                        "CreationDate": now - timedelta(days=1),
+                        "ExpirationDate": now + timedelta(days=200),
+                        "ProvisionedDevices": [DEVICE_UDID],
+                        "Entitlements": ent,
+                        "DeveloperCertificates": [cert_der],
+                    }
+                )
+
+            exact_xcent = {
+                "application-identifier": expected_app_id,
+                "com.apple.developer.team-identifier": TEAM_ID,
+            }
+
+            # 1. Scoped prefix wildcard passes for an entitlement-free .appex
+            ios_release.decode_and_validate_profile(
+                make_profile_bytes(f"{TEAM_ID}.com.example.*"),
+                device_pin,
+                exact_xcent,
+                bundle_id=expected_bundle_id,
+                required_app_groups=(),
+                required_keychain_access_groups=(),
+                requires_autofill_credential_provider=False,
+                ctx=cfg,
+                tmpdir=tmpdir,
+                redactor=ios_release.Redactor(),
+            )
+
+            # 2. Rejected when required_app_groups is non-empty
+            with self.assertRaises(ios_release.ReleaseError) as ctx:
+                ios_release.decode_and_validate_profile(
+                    make_profile_bytes(
+                        f"{TEAM_ID}.com.example.*",
+                        app_groups=["group.com.example.acme.shared"],
+                    ),
+                    device_pin,
+                    exact_xcent,
+                    bundle_id=expected_bundle_id,
+                    required_app_groups=("group.com.example.acme.shared",),
+                    required_keychain_access_groups=(),
+                    requires_autofill_credential_provider=False,
+                    ctx=cfg,
+                    tmpdir=tmpdir,
+                    redactor=ios_release.Redactor(),
+                )
+            self.assertEqual(ctx.exception.code, "profile_entitlements_refused")
+
+            # 3. Rejected when requires_autofill_credential_provider is True
+            with self.assertRaises(ios_release.ReleaseError) as ctx:
+                ios_release.decode_and_validate_profile(
+                    make_profile_bytes(f"{TEAM_ID}.com.example.*", autofill=True),
+                    device_pin,
+                    exact_xcent,
+                    bundle_id=expected_bundle_id,
+                    required_app_groups=(),
+                    required_keychain_access_groups=(),
+                    requires_autofill_credential_provider=True,
+                    ctx=cfg,
+                    tmpdir=tmpdir,
+                    redactor=ios_release.Redactor(),
+                )
+            self.assertEqual(ctx.exception.code, "profile_entitlements_refused")
+
+            # 4. Rejects <TEAM>.*, bare "*", and foreign-team wildcards even when entitlement-free
+            for bad_app_id in (f"{TEAM_ID}.*", "*", "OTHER12345.com.example.*"):
+                with self.assertRaises(ios_release.ReleaseError, msg=f"bad_app_id={bad_app_id}") as ctx:
+                    ios_release.decode_and_validate_profile(
+                        make_profile_bytes(bad_app_id),
+                        device_pin,
+                        exact_xcent,
+                        bundle_id=expected_bundle_id,
+                        required_app_groups=(),
+                        required_keychain_access_groups=(),
+                        requires_autofill_credential_provider=False,
+                        ctx=cfg,
+                        tmpdir=tmpdir,
+                        redactor=ios_release.Redactor(),
+                    )
+                self.assertEqual(ctx.exception.code, "profile_entitlements_refused")
+
+            # 5. .xcent / post-sign entitlement validation STILL requires exact application-identifier
+            with self.assertRaises(ios_release.ReleaseError) as ctx:
+                ios_release.validate_target_entitlements(
+                    {
+                        "application-identifier": f"{TEAM_ID}.com.example.*",
+                        "com.apple.developer.team-identifier": TEAM_ID,
+                    },
+                    team_id=TEAM_ID,
+                    bundle_id=expected_bundle_id,
+                    required_app_groups=(),
+                    required_keychain_access_groups=(),
+                    requires_autofill_credential_provider=False,
+                    source="widget.xcent",
+                )
+            self.assertEqual(ctx.exception.code, "entitlements_refused")
+
 
 if __name__ == "__main__":
     unittest.main()
