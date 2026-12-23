@@ -155,10 +155,9 @@ pub(crate) async fn complete(task: i64, source: &str) -> HostResult<()> {
 }
 
 /// Appends a fix-up subtask for the requested change `brief`, recorded once per `source`, and returns the work its round
-/// runs on. An interactive task never has subtasks: its fix-up is recorded with no subtask, and its round runs on the task
-/// itself, which is returned.
+/// runs on. Interactive tasks and tasks with objectives keep the fix-up on the task itself.
 pub(crate) async fn append(group: &Row, source: &str, title: &str, brief: &str) -> HostResult<Row> {
-    if group.mode.is_interactive() {
+    if group.mode.is_interactive() || group.objectives.is_some() {
         store::sql(
             "INSERT INTO task_feedback_fixups (task_id, source, subtask_id, brief, completed_at)
              VALUES (?1, ?2, NULL, ?3, NULL)",
@@ -185,6 +184,7 @@ pub(crate) async fn append(group: &Row, source: &str, title: &str, brief: &str) 
     }];
     let id = store::insert(
         &New {
+            objectives: None,
             project_id: group.project_id,
             parent: Some((group.id, position)),
             title,
@@ -229,6 +229,7 @@ mod tests {
     async fn insert(parent: Option<(i64, i64)>, status: &str) -> i64 {
         store::insert(
             &New {
+                objectives: None,
                 project_id: 1,
                 parent,
                 title: "t",

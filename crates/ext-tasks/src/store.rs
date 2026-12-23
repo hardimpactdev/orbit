@@ -5,6 +5,7 @@ use crate::runner::Runner;
 use chrono::{DateTime, Utc};
 use laravel::db::{Query, Row as SqlRow};
 use orbit_extension::{NodeFacts, Refusal};
+use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 
 use crate::deliverable::Deliverable;
@@ -67,6 +68,7 @@ pub(crate) struct Row {
     pub title: String,
     pub brief: String,
     pub status: String,
+    pub objectives: Option<Vec<TaskObjective>>,
     pub deliverables: Option<Vec<Deliverable>>,
     pub issue: Option<i64>,
     /// The task's own macOS runner; none inherits its Project's.
@@ -133,6 +135,11 @@ fn row(r: &SqlRow) -> Result<Row> {
             .try_get::<Option<String>>(7)?
             .map(|text| Deliverable::from_stored(&text))
             .transpose()?,
+        objectives: r
+            .try_get::<Option<String>>(28)?
+            .as_deref()
+            .map(crate::objective::from_stored)
+            .transpose()?,
         issue: r.try_get(8)?,
         runner: crate::runner::Runner::from_columns(r.try_get(17)?, r.try_get(18)?),
         mode,
@@ -161,7 +168,7 @@ macro_rules! select {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, brief, status, deliverables, issue, \
              attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, runner_node, runner_template, mode, merged_at, admission_refusal, archived_at, \
-             merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome \
+             merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome, objectives \
              FROM tasks ",
             $tail
         ))
@@ -221,6 +228,10 @@ pub(crate) async fn list(filter: &Filter, before: Option<i64>, limit: usize) -> 
     .collect()
 }
 
+pub(crate) fn objectives_text(items: Option<&[TaskObjective]>) -> Option<String> {
+    items.map(|items| serde_json::to_string(items).expect("objectives serialize"))
+}
+
 fn deliverables_text(deliverables: Option<&[Deliverable]>) -> Option<String> {
     deliverables.map(|d| serde_json::to_string(d).expect("deliverables serialize"))
 }
@@ -233,6 +244,7 @@ pub(crate) struct New<'a> {
     pub title: &'a str,
     pub brief: &'a str,
     pub status: &'a str,
+    pub objectives: Option<&'a [TaskObjective]>,
     pub deliverables: Option<&'a [Deliverable]>,
     pub issue: Option<i64>,
     pub runner: Option<&'a crate::runner::Runner>,
@@ -250,8 +262,8 @@ fn stored_mode(mode: TaskMode) -> Option<&'static str> {
 pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     let id = sql(
         "INSERT INTO tasks (project_id, parent_id, position, title, brief, status, deliverables, issue, ready_at,
-             created_at, updated_at, runner_node, runner_template, mode)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13) RETURNING id",
+             created_at, updated_at, runner_node, runner_template, mode, objectives)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14) RETURNING id",
     )?
     .bind(new.project_id)
     .bind(new.parent.map(|(p, _)| p))
@@ -266,6 +278,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     .bind(new.runner.and_then(|r| r.hint_node.as_deref()))
     .bind(new.runner.map(|r| r.vm_template.as_str()))
     .bind(new.mode.and_then(stored_mode))
+    .bind(objectives_text(new.objectives))
     .insert_returning_id()
     .await?;
     id.ok_or_else(|| laravel::Error::msg("the task insert returned no id").into())
@@ -275,7 +288,7 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
 pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, deliverables = ?5, ready_at = ?6, updated_at = ?7,
-            runner_node = ?8, runner_template = ?9, mode = ?10
+            runner_node = ?8, runner_template = ?9, mode = ?10, objectives = ?11
          WHERE id = ?1",
     )?
     .bind(r.id)
@@ -288,6 +301,7 @@ pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     .bind(r.runner.as_ref().and_then(|r| r.hint_node.as_deref()))
     .bind(r.runner.as_ref().map(|r| r.vm_template.as_str()))
     .bind(stored_mode(r.mode))
+    .bind(objectives_text(r.objectives.as_deref()))
     .update()
     .await?;
     Ok(())

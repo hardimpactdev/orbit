@@ -67,7 +67,7 @@ sequenceDiagram
       %%> - records `request_id`, the `feedback` and its `feedback_sha256`, `head_sha` as the prior candidate, and the next correction `round`, all under the task lock
       %%> - the approval stops being current in the same transaction, so `task:complete` refuses the task (`409 tasks.not_completable`) and no publication step can use the revoked approval
       %%> - keeps the task, its Instance, branch, pull request, agents, receipts, subtasks and earlier rounds; completed subtasks stay completed and none reruns
-      %%> - the round is a new fixup subtask that carries the exact feedback, the round and the prior candidate
+      %%> - a task with objectives keeps the round on the task itself. A fixup subtask on other automated tasks carries the exact feedback, the round and the prior candidate
       G-)C: task.updated live event<br/>status running · no caller actions
       G-->>C: 202 Accepted<br/>tasks.request_changes
       %%> Result:

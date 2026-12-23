@@ -350,8 +350,18 @@ pub(super) async fn handoff(
     run: &str,
     receipt: Receipt<'_>,
 ) -> HostResult<i64> {
+    // Check the saved task again at the write boundary, including explicit recovery.
+    let mut items = crate::tasks::find(task)
+        .await?
+        .objectives
+        .unwrap_or_default();
+    match receipt {
+        Receipt::Delivery(delivery) => delivery.validate_objectives(&items),
+        Receipt::Review(review) => review.validate_objectives(&items),
+    }
+    .map_err(invalid_record)?;
     let (kind, commit, json) = receipt.encoded()?;
-    sql("INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+    let id = sql("INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) RETURNING id")?
         .bind(task)
         .bind(work)
@@ -363,7 +373,20 @@ pub(super) async fn handoff(
         .bind(ts(Utc::now()))
         .scalar::<i64>()
         .await.map_err(crate::database_error)?
-        .ok_or_else(|| invalid_record("missing handoff ID"))
+        .ok_or_else(|| invalid_record("missing handoff ID"))?;
+    if matches!(receipt, Receipt::Delivery(_)) && !items.is_empty() {
+        // Coverage was exact. Persist progress in the handoff transaction, never on a review.
+        for item in &mut items {
+            item.checked = true;
+        }
+        sql("UPDATE tasks SET objectives = ?2 WHERE id = ?1")?
+            .bind(task)
+            .bind(crate::store::objectives_text(Some(&items)))
+            .update()
+            .await
+            .map_err(crate::database_error)?;
+    }
+    Ok(id)
 }
 
 /// The latest verdict on `commit` in this piece of work: an approval or a change request. A blocked review is no

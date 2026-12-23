@@ -5,16 +5,24 @@ description: "Gateway extension that drives coding tasks from backlog to a merge
 
 **Tasks** (`tasks`) is an Orbit [extension](/concepts/extensions) (depending on [`ai-router`](/concepts/ai-router)) that runs coding tasks in isolated development Instances, from a prepared brief to a merged pull request. Agents implement and review the work inside the task's Instance, and the Gateway publishes it, keeps the task instance while the pull request is open, wakes it whenever work on it resumes, and removes it once the pull request merges or closes.
 
+## Ordered objectives
+
+Use [objectives](/api/task/create#objectives) when one change has several outcomes to check together. One implementer receives the entire checklist. A single independent reviewer assesses every criterion on the checked candidate commit. The task keeps one queue entry and one set of dependencies.
+
+Delivery and approval each require their own `objective_evidence` list. Every entry names a saved `id` and gives nonblank `evidence`. Missing, repeated or unknown IDs invalidate the receipt. A reviewer who requests changes or reports a blocker may cover a subset or omit the list.
+
+An accepted delivery marks the reported objectives `checked`. This records progress only. Orbit displays objective commands without running them. Report actual results and identify any command that did not run. [Inspect the task](/api/task/show) to see the implementer’s evidence, the Gateway’s checks and the reviewer’s assessment separately.
+
 ## Task lifecycle
 
-Move a prepared draft to `todo` with [task:update](/api/task/update) to queue its start. Save and start and annotator intake request this move automatically. Orbit keeps the request across replay and restart, checks the brief and deliverables, and respects blockers. Ordinary backlog drafts stay put.
+Move a prepared draft to `todo` with [task:update](/api/task/update) to queue its start. Save and start and annotator intake request this move automatically. Orbit keeps the request across replay and restart, checks the brief and acceptance criteria, and respects blockers. Ordinary backlog drafts stay put.
 
 For risky or ambiguous work, ask for [independent brief review](/api/task/brief-review) before requesting a start. Findings are advisory. Implementation review of the resulting commit remains mandatory.
 
 | Status | Meaning |
 | --- | --- |
-| `backlog` | Preparation. The title, brief, deliverables and subtasks change freely, and `todo_readiness` lists what stops the move to `todo`. |
-| `todo` | Queued for start. `start_waiting` describes a wait for dependencies, a slot or the Project default. Until provisioning reserves the task, you can edit its title, brief or deliverables in place, or [delete it](/api/task/destroy). |
+| `backlog` | Preparation. The title, brief, objectives, deliverables and subtasks change freely, and `todo_readiness` lists what stops the move to `todo`. |
+| `todo` | Queued for start. `start_waiting` describes a wait for dependencies, a slot or the Project default. Until provisioning reserves the task, you can edit its title, brief, objectives or deliverables in place, or [delete it](/api/task/destroy). |
 | `running` | The task has its Instance, and the implementer agent works on the current subtask, a fixup or a requested correction. |
 | `reviewing` | The Project check passed on the implementer's commit, and the reviewer agent reviews it. |
 | `waiting_for_review` | The reviewer approved the last subtask. The task keeps its task instance, awake or asleep, while it waits for the pull request to merge or close. |

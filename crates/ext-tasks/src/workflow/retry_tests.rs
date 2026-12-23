@@ -558,6 +558,7 @@ async fn waiting_start() -> i64 {
     .unwrap();
     let id = tasks_store::insert(
         &tasks_store::New {
+            objectives: None,
             project_id: 1,
             parent: None,
             title: "Work",

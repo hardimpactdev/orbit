@@ -14,7 +14,7 @@ answers, `wire::{data, data_of, decode, nullable}`).
   - `crates/gateway-instances/src/api/instances/resolve.rs`: `instance:resolve`.
   - `crates/gateway-projects/src/api/projects/destination.rs`: `project:destination:resolve`.
   - `crates/gateway/src/api/remote_control.rs`: `remote-control:token`, with `Cache-Control: no-store`.
-  - `crates/ext-tasks`: `HubTaskState` and `TaskDeliveryRevision` on the task read (`task::`).
+  - `crates/ext-tasks`: `HubTaskState`, `TaskObjective` and `TaskDeliveryRevision` on the task read (`task::`).
 - `KernelObservation` is the Linux kernel observation in `orbit_proto::state::NodeState`. The Gateway uses it in `Node`, `node.updated` and `NodeMaintenanceReceipt`. The exporter derives only this shared component for those records.
 - `TimeObservation` and `DnsObservation` are the read-only Linux time synchronization and public DNS upstream observations in `orbit_proto::state::NodeState`. The Gateway uses them in `Node` (including `doctor`) and `node.updated`, and `ext-upcloud` reads them to validate explicit `udp_returns` coverage.
 - `WireGuardHealth` and `BrokerHealth` (with `WireGuardPeerHealth`, `HealthStatus`, `HealthReason`, `WireGuardInterfaceState` and `BrokerConnectionState`) are the Hub's reading of the agent's `wireguard` and `broker` observations in `orbit_proto::state::NodeState`. The Gateway writes them in `Node` (including `doctor`) and `node.updated`. `HealthStatus` and `HealthReason` are the shared freshness and `unknown` vocabulary for every observed Node health signal.

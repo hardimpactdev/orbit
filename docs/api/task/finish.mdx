@@ -11,6 +11,8 @@ Finish an active interactive task (`mode: interactive`) once edits are ready. Th
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/finish"
 ```
 
+For a task with [objectives](/concepts/tasks#ordered-objectives), the delivery receipt must cover every ID. Explicit recovery also requires this receipt under the pending request ID for the same commit.
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).

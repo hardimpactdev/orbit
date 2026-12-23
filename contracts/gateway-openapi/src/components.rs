@@ -77,6 +77,20 @@ pub(crate) fn hub_task_state() -> Value {
     schema
 }
 
+/// Ordered checklist on top-level tasks that have objectives.
+pub(crate) fn objectives() -> Value {
+    let mut settings = SchemaSettings::draft2020_12();
+    settings.contract = Contract::Serialize;
+    settings.meta_schema = None;
+    settings.inline_subschemas = true;
+    let mut schema = settings
+        .into_generator()
+        .into_root_schema_for::<Vec<orbit_hub_operations::task::TaskObjective>>()
+        .to_value();
+    normalize(&mut schema);
+    schema
+}
+
 /// `delivery_revisions` on the task GET: a list of the inlined
 /// [`orbit_hub_operations::task::TaskDeliveryRevision`] schema, like [`hub_task_state`].
 pub(crate) fn delivery_revisions() -> Value {

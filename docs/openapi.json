@@ -24019,7 +24019,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo. Creating a valid task in todo queues it immediately after runner admission. Brief review is optional. A top-level task can also be saved as a Backlog draft with provenance (`repo`, `base_ref` with `base_commit`, `excluded_changes`, `source_link`) and a caller-scoped `submission_id`. A draft stays in backlog, even when its `todo_readiness` is not ready, and nothing starts it. A `repo` other than the Project's GitHub repository is refused `422 tasks.repository_mismatch`. A draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one. The same caller retrying a `submission_id` with the same request gets the task the first request created; the same `submission_id` with another request is refused `409 tasks.submission_conflict`. Save and start (`start: true`, which needs a `submission_id`) saves the draft and records its requested start (`start_requested_at`) in the same transaction; after commit, the Gateway moves a valid requested task to todo once and retries promotion on restart. An invalid draft retains its request and readiness issues. Save and Save and start of one `submission_id` are the same task: switching between them, or retrying either, answers it without a duplicate, and a start once requested stays requested.",
+        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide ordered objectives, task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Each objective needs a verification command, note or both. Without objectives, use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo. Creating a valid task in todo queues it immediately after runner admission. Brief review is optional. A top-level task can also be saved as a Backlog draft with provenance (`repo`, `base_ref` with `base_commit`, `excluded_changes`, `source_link`) and a caller-scoped `submission_id`. A draft stays in backlog, even when its `todo_readiness` is not ready, and nothing starts it. A `repo` other than the Project's GitHub repository is refused `422 tasks.repository_mismatch`. A draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one. The same caller retrying a `submission_id` with the same request gets the task the first request created; the same `submission_id` with another request is refused `409 tasks.submission_conflict`. Save and start (`start: true`, which needs a `submission_id`) saves the draft and records its requested start (`start_requested_at`) in the same transaction; after commit, the Gateway moves a valid requested task to todo once and retries promotion on restart. An invalid draft retains its request and readiness issues. Save and Save and start of one `submission_id` are the same task: switching between them, or retrying either, answers it without a duplicate, and a start once requested stays requested.",
         "requestBody": {
           "required": true,
           "content": {
@@ -24127,7 +24127,7 @@
                       "interactive",
                       null
                     ],
-                    "description": "Execution mode for a top-level task. Defaults to automated; interactive requires a macOS runner at start and takes its own deliverables without subtasks."
+                    "description": "Execution mode for a top-level task. Defaults to automated; interactive takes objectives or its own deliverables without subtasks."
                   },
                   "submission_id": {
                     "type": "string",
@@ -24182,6 +24182,14 @@
                       "minimum": 1
                     },
                     "description": "Top-level tasks, from any Project, that must complete before this task starts. Only a top-level task takes it, in `backlog` or `todo`; a list that names the task itself, a subtask, an unknown task, an ID twice, or a task that already waits for this one (directly or through other tasks) is refused with `422 validation_failed`. The list replaces the previous one; an empty list clears it. Changing it never changes the brief or its review."
+                  },
+                  "objectives": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "$ref": "#/components/schemas/TaskObjectiveInput"
+                    },
+                    "description": "Complete checklist for a standalone task without deliverables or subtasks. IDs and positions must each be unique. Omit on update to keep the current checklist."
                   }
                 },
                 "additionalProperties": false,
@@ -26553,7 +26561,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Edit title, brief and own deliverables in backlog or unreserved todo. The Gateway validates the complete resulting todo task atomically, including an edit combined with promotion. Omitted fields, ID, queue position, provenance and unchanged dependencies stay intact. Mode changes only in backlog. A subtask's title, brief, deliverables and position can change in backlog or while the subtask is still in todo and its task is open. Material edits record a new brief version. Brief review is optional. `blocked_by` changes in `backlog` and `todo` only (`409 tasks.blocked_by_locked` otherwise). A `todo` task whose start waits for its blockers (`start_waiting.code` `tasks.blocked`, also while flagged `blocker_ended`) still takes an update that changes only `blocked_by`; every other change of a reserved task stays refused with `409 tasks.provisioning`. Orbit looks at the start again at once: a resolved `blocker_ended` flag clears and the start goes ahead when every blocker completed.",
+        "description": "Edit title, brief, objectives or own deliverables in backlog or unreserved todo. The Gateway validates the complete resulting todo task atomically, including an edit combined with promotion. Omitted fields, ID, queue position, provenance and unchanged dependencies stay intact. Mode changes only in backlog. A subtask's title, brief, deliverables and position can change in backlog or while the subtask is still in todo and its task is open. Material edits record a new brief version. Brief review is optional. `blocked_by` changes in `backlog` and `todo` only (`409 tasks.blocked_by_locked` otherwise). A `todo` task whose start waits for its blockers (`start_waiting.code` `tasks.blocked`, also while flagged `blocker_ended`) still takes an update that changes only `blocked_by`; every other change of a reserved task stays refused with `409 tasks.provisioning`. Orbit looks at the start again at once: a resolved `blocker_ended` flag clears and the start goes ahead when every blocker completed.",
         "requestBody": {
           "required": true,
           "content": {
@@ -26618,6 +26626,14 @@
                       "minimum": 1
                     },
                     "description": "Top-level tasks, from any Project, that must complete before this task starts. Only a top-level task takes it, in `backlog` or `todo`; a list that names the task itself, a subtask, an unknown task, an ID twice, or a task that already waits for this one (directly or through other tasks) is refused with `422 validation_failed`. The list replaces the previous one; an empty list clears it. Changing it never changes the brief or its review."
+                  },
+                  "objectives": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "$ref": "#/components/schemas/TaskObjectiveInput"
+                    },
+                    "description": "Complete checklist for a standalone task without deliverables or subtasks. IDs and positions must each be unique. Omit on update to keep the current checklist."
                   }
                 },
                 "additionalProperties": false,
@@ -38223,6 +38239,67 @@
             "format": "date-time",
             "description": "When `task:archive` deleted the task's temporary conversation history; `null` until then. Orbit never archives a task by itself."
           },
+          "objectives": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "position",
+                "title",
+                "checked"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "Stable slug used in delivery and review evidence."
+                },
+                "position": {
+                  "type": "integer",
+                  "description": "Unique positive ordering key within the task."
+                },
+                "title": {
+                  "type": "string",
+                  "description": "Outcome to assess."
+                },
+                "area": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Descriptive label only."
+                },
+                "verify_command": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Suggested command. Orbit does not execute it."
+                },
+                "directory": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Repository-relative working directory for the command."
+                },
+                "verify_note": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Instructions for independent review."
+                },
+                "checked": {
+                  "type": "boolean",
+                  "description": "The implementer reported this objective in an accepted delivery. Independent review is still required."
+                }
+              },
+              "additionalProperties": false,
+              "description": "One ordered acceptance criterion for the whole task."
+            },
+            "title": "Array_of_TaskObjective"
+          },
           "hub": {
             "type": "object",
             "required": [
@@ -40832,6 +40909,12 @@
                 },
                 "created_at": {
                   "type": "string"
+                },
+                "objective_evidence": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TaskObjectiveEvidence"
+                  }
                 }
               }
             }
@@ -40912,6 +40995,12 @@
                 },
                 "created_at": {
                   "type": "string"
+                },
+                "objective_evidence": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TaskObjectiveEvidence"
+                  }
                 }
               }
             }
@@ -41750,6 +41839,88 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "TaskObjectiveInput": {
+        "type": "object",
+        "required": [
+          "id",
+          "position",
+          "title"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          },
+          "position": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "title": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "area": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "verify_command": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "directory": {
+            "type": "string",
+            "pattern": "\\S",
+            "description": "Repository-relative directory without parent segments. Requires verify_command."
+          },
+          "verify_note": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "checked": {
+            "type": "boolean",
+            "const": false
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "verify_command"
+            ]
+          },
+          {
+            "required": [
+              "verify_note"
+            ]
+          }
+        ],
+        "dependentRequired": {
+          "directory": [
+            "verify_command"
+          ]
+        }
+      },
+      "TaskObjectiveEvidence": {
+        "type": "object",
+        "required": [
+          "id",
+          "evidence"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          },
+          "evidence": {
+            "type": "string",
+            "pattern": "\\S"
           }
         }
       }

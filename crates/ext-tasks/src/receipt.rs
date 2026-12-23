@@ -1,5 +1,6 @@
 //! Typed receipts the agent writes under a handoff ID, as the node reads them.
 
+use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::conn::{MAX_RECEIPT_BYTES, ReceiptFile};
 use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -8,11 +9,64 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 pub(crate) struct Delivery {
     pub candidate_commit: Commit,
     check_results: Vec<Check>,
+    #[serde(
+        default,
+        deserialize_with = "objective_evidence",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    objective_evidence: Vec<ObjectiveEvidence>,
     #[serde(deserialize_with = "nonblank")]
     verification_summary: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ObjectiveEvidence {
+    id: String,
+    #[serde(deserialize_with = "nonblank")]
+    evidence: String,
+}
+
+fn objective_evidence<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ObjectiveEvidence>, D::Error> {
+    let reports = Vec::<ObjectiveEvidence>::deserialize(deserializer)?;
+    let mut ids = std::collections::HashSet::new();
+    for report in &reports {
+        if report.id.len() > 64
+            || !crate::deliverable::valid_id(&report.id)
+            || !ids.insert(&report.id)
+        {
+            return Err(de::Error::custom(
+                "objective_evidence requires unique objective slugs",
+            ));
+        }
+    }
+    Ok(reports)
+}
+
+fn validate_reports(
+    items: &[TaskObjective],
+    reports: &[ObjectiveEvidence],
+    complete: bool,
+) -> Result<(), String> {
+    let mut missing: std::collections::HashSet<_> = items.iter().map(|item| &item.id).collect();
+    for report in reports {
+        if !missing.remove(&report.id) {
+            return Err("objective_evidence must use only saved objective IDs".into());
+        }
+    }
+    if complete && !missing.is_empty() {
+        return Err("objective_evidence needs one entry for every objective ID".into());
+    }
+    Ok(())
+}
+
 impl Delivery {
+    pub(crate) fn validate_objectives(&self, items: &[TaskObjective]) -> Result<(), String> {
+        validate_reports(items, &self.objective_evidence, true)
+    }
+
     pub(crate) fn verification_summary(&self) -> &str {
         &self.verification_summary
     }
@@ -40,6 +94,12 @@ enum CheckStatus {
 pub(crate) enum Review {
     Approved {
         commit: Commit,
+        #[serde(
+            default,
+            deserialize_with = "objective_evidence",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        objective_evidence: Vec<ObjectiveEvidence>,
         blocking_findings: [Finding; 0],
         #[serde(deserialize_with = "nonblank")]
         title: String,
@@ -48,6 +108,12 @@ pub(crate) enum Review {
     },
     ChangesRequested {
         commit: Commit,
+        #[serde(
+            default,
+            deserialize_with = "objective_evidence",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        objective_evidence: Vec<ObjectiveEvidence>,
         #[serde(deserialize_with = "findings")]
         blocking_findings: Vec<Finding>,
     },
@@ -55,6 +121,12 @@ pub(crate) enum Review {
     /// approval nor a rejection, so it never counts as a review round.
     Blocked {
         commit: Commit,
+        #[serde(
+            default,
+            deserialize_with = "objective_evidence",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        objective_evidence: Vec<ObjectiveEvidence>,
         /// The missing capability or environment, for example `gateway_api` or `macos_runtime`.
         #[serde(deserialize_with = "trimmed")]
         capability: String,
@@ -68,6 +140,21 @@ pub(crate) enum Review {
 }
 
 impl Review {
+    pub(crate) fn validate_objectives(&self, items: &[TaskObjective]) -> Result<(), String> {
+        let reports = match self {
+            Self::Approved {
+                objective_evidence, ..
+            }
+            | Self::ChangesRequested {
+                objective_evidence, ..
+            }
+            | Self::Blocked {
+                objective_evidence, ..
+            } => objective_evidence,
+        };
+        validate_reports(items, reports, matches!(self, Self::Approved { .. }))
+    }
+
     /// The reviewed commit.
     pub(crate) fn commit(&self) -> &Commit {
         match self {
@@ -283,6 +370,33 @@ mod tests {
     /// Every review receipt case, and whether Orbit accepts it. `orbit-receipt` must agree on each.
     fn cases() -> Vec<(&'static str, Value, bool)> {
         vec![
+            (
+                "approved with evidence",
+                with(
+                    approved(),
+                    "objective_evidence",
+                    json!([{"id":"api","evidence":"Checked diff"}]),
+                ),
+                true,
+            ),
+            (
+                "duplicate evidence",
+                with(
+                    approved(),
+                    "objective_evidence",
+                    json!([{"id":"api","evidence":"One"},{"id":"api","evidence":"Two"}]),
+                ),
+                false,
+            ),
+            (
+                "blank evidence",
+                with(
+                    blocked(),
+                    "objective_evidence",
+                    json!([{"id":"api","evidence":" "}]),
+                ),
+                false,
+            ),
             ("blocked", blocked(), true),
             (
                 "blocked, uppercase commit",
@@ -453,7 +567,7 @@ mod tests {
 
     /// `orbit-receipt` refuses and accepts the same review receipts Orbit does.
     #[test]
-    fn orbit_receipt_agrees_with_orbit() {
+    fn task_objective_orbit_receipt_agrees_with_orbit() {
         let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/receipt/orbit-receipt");
         let python = ["python3", "python"]
             .into_iter()
@@ -477,7 +591,20 @@ mod tests {
         };
         git(&["init", "-q"]);
         git(&["commit", "-q", "--allow-empty", "-m", "init"]);
-        for (index, (name, receipt, valid)) in cases().into_iter().enumerate() {
+        let delivery = json!({"check_results":[],"verification_summary":"Diff inspected",
+            "objective_evidence":[{"id":"api","evidence":"Checked limits"}]});
+        let mut receipts = cases();
+        receipts.push(("delivery with evidence", delivery.clone(), true));
+        receipts.push((
+            "invalid delivery",
+            with(
+                delivery,
+                "objective_evidence",
+                json!([{"id":"api","evidence":" "}]),
+            ),
+            false,
+        ));
+        for (index, (name, receipt, valid)) in receipts.into_iter().enumerate() {
             let mut child = Command::new(python)
                 .arg(&helper)
                 .arg(format!("case-{index}"))
@@ -504,10 +631,22 @@ mod tests {
                 // What the helper wrote is what Orbit reads.
                 let path = String::from_utf8(out.stdout).unwrap();
                 let written = std::fs::read_to_string(path.lines().next().unwrap().trim()).unwrap();
-                assert!(
-                    serde_json::from_str::<Review>(&written).is_ok(),
-                    "{name}: {written}"
-                );
+                let file = ReceiptFile::Present(written);
+                if receipt.get("verdict").is_some() {
+                    let review = read::<Review>(&file).unwrap();
+                    assert_eq!(
+                        serde_json::to_value(review)
+                            .unwrap()
+                            .get("objective_evidence"),
+                        receipt.get("objective_evidence")
+                    );
+                } else {
+                    let parsed = read::<Delivery>(&file).unwrap();
+                    assert_eq!(
+                        serde_json::to_value(parsed).unwrap()["objective_evidence"],
+                        receipt["objective_evidence"]
+                    );
+                }
             }
         }
         std::fs::remove_dir_all(&checkout).unwrap();

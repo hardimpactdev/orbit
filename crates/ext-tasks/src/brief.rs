@@ -1,7 +1,7 @@
 //! The todo brief contract: the one mechanical rule for a task that leaves `backlog`, for a subtask added or changed
 //! while its task is out of `backlog`, and for the `todo_readiness` a `backlog` task shows.
 //!
-//! A task leaves `backlog` with deliverables of its own, or with two or more subtasks that each have deliverables;
+//! A task leaves `backlog` with ordered objectives (commands or notes), deliverables of its own, or with two or more subtasks that each have deliverables;
 //! never with one subtask. Its brief has `Problem`, `Expected outcome` and `Guardrails` sections (bold `**Name:**` or a
 //! Markdown heading), each with a list item, and no unresolved `<Owner:` marker. Each subtask brief has a non-empty
 //! `Slice` section and no `<Owner:` marker. A `command` deliverable on the task, or on every open subtask, proves the
@@ -12,6 +12,7 @@ pub(crate) mod draft;
 use std::collections::BTreeMap;
 
 use orbit_extension::Refusal;
+use orbit_hub_operations::task::TaskObjective;
 use serde::Serialize;
 use serde_json::json;
 
@@ -64,15 +65,25 @@ struct TodoLint<'a> {
 
 fn todo_lint<'a>(
     brief: &str,
+    objectives: Option<&[TaskObjective]>,
     own: Option<&[Deliverable]>,
     subtasks: &'a [SubtaskBrief<'_>],
 ) -> TodoLint<'a> {
+    // Creation and storage validate each objective's command or note before admission.
+    let checklist = objectives.is_some_and(|items| !items.is_empty());
     let mut lint = TodoLint {
-        shape: assert_shape(own, subtasks),
+        shape: if checklist {
+            Ok(())
+        } else {
+            assert_shape(own, subtasks)
+        },
         brief: group_brief_issues(brief),
         proof: Vec::new(),
         missing: Vec::new(),
     };
+    if checklist {
+        return lint;
+    }
     let proof = has_proof(brief);
     if let Some(own) = own {
         if !proof && !own.is_empty() && !has_command(own) {
@@ -95,10 +106,11 @@ fn todo_lint<'a>(
 
 pub(crate) fn assert_leaves_backlog(
     brief: &str,
+    objectives: Option<&[TaskObjective]>,
     own: Option<&[Deliverable]>,
     subtasks: &[SubtaskBrief<'_>],
 ) -> Result<(), Refusal> {
-    let lint = todo_lint(brief, own, subtasks);
+    let lint = todo_lint(brief, objectives, own, subtasks);
     lint.shape?;
     if !lint.brief.is_empty() {
         return Err(brief_invalid(&lint.brief));
@@ -116,10 +128,11 @@ pub(crate) fn assert_leaves_backlog(
 
 pub(crate) fn readiness(
     brief: &str,
+    objectives: Option<&[TaskObjective]>,
     own: Option<&[Deliverable]>,
     subtasks: &[SubtaskBrief<'_>],
 ) -> Readiness {
-    let lint = todo_lint(brief, own, subtasks);
+    let lint = todo_lint(brief, objectives, own, subtasks);
     let mut issues = Vec::new();
     if let Err(refusal) = lint.shape {
         let message = match refusal
@@ -560,22 +573,23 @@ mod tests {
 
     #[test]
     fn a_complete_brief_with_a_command_deliverable_leaves_backlog() {
-        assert!(assert_leaves_backlog(READY, Some(&[command()]), &[]).is_ok());
-        assert!(readiness(READY, Some(&[command()]), &[]).ready);
+        assert!(assert_leaves_backlog(READY, None, Some(&[command()]), &[]).is_ok());
+        assert!(readiness(READY, None, Some(&[command()]), &[]).ready);
     }
 
     #[test]
     fn markdown_headings_count_as_sections() {
         let brief = "## Problem\n1. Broken.\n## Expected outcome\n* Works.\n### Guardrails: hold\n- Must hold: this.";
-        assert!(assert_leaves_backlog(brief, Some(&[command()]), &[]).is_ok());
+        assert!(assert_leaves_backlog(brief, None, Some(&[command()]), &[]).is_ok());
         let bold_after = "**Problem**:\n- a\n**Expected Outcome**:\n- b\n**GUARDRAILS:**\n- c";
-        assert!(assert_leaves_backlog(bold_after, Some(&[command()]), &[]).is_ok());
+        assert!(assert_leaves_backlog(bold_after, None, Some(&[command()]), &[]).is_ok());
     }
 
     #[test]
     fn a_missing_section_or_list_item_is_a_brief_issue() {
-        let refusal = assert_leaves_backlog("**Problem:**\nJust text.", Some(&[command()]), &[])
-            .expect_err("refused");
+        let refusal =
+            assert_leaves_backlog("**Problem:**\nJust text.", None, Some(&[command()]), &[])
+                .expect_err("refused");
         assert_eq!(refusal.code, "tasks.brief_invalid");
         let issues = refusal.details.unwrap()["issues"].clone();
         assert_eq!(
@@ -592,7 +606,7 @@ mod tests {
     fn an_owner_marker_blocks_the_move() {
         let brief = format!("{READY}\n- <owner: Nick> decide this");
         assert_eq!(
-            code(assert_leaves_backlog(&brief, Some(&[command()]), &[])),
+            code(assert_leaves_backlog(&brief, None, Some(&[command()]), &[])),
             "tasks.brief_invalid"
         );
     }
@@ -601,13 +615,13 @@ mod tests {
     fn list_items_inside_a_code_fence_do_not_count() {
         let brief = "**Problem:**\n```\n- not a list item\n```\n**Expected outcome:**\n- b\n**Guardrails:**\n- c";
         assert_eq!(
-            code(assert_leaves_backlog(brief, Some(&[command()]), &[])),
+            code(assert_leaves_backlog(brief, None, Some(&[command()]), &[])),
             "tasks.brief_invalid"
         );
         // A heading inside a fence is content, not a section.
         let fenced = format!("{READY}\n~~~\n**Proof:**\n- inside\n~~~");
         assert_eq!(
-            code(assert_leaves_backlog(&fenced, Some(&[review()]), &[])),
+            code(assert_leaves_backlog(&fenced, None, Some(&[review()]), &[])),
             "tasks.command_deliverable_required"
         );
     }
@@ -615,14 +629,19 @@ mod tests {
     #[test]
     fn a_command_deliverable_is_needed_unless_a_proof_section_has_a_list_item() {
         assert_eq!(
-            code(assert_leaves_backlog(READY, Some(&[review()]), &[])),
+            code(assert_leaves_backlog(READY, None, Some(&[review()]), &[])),
             "tasks.command_deliverable_required"
         );
         let proof = format!("{READY}\n\n**Proof:**\n- Open the page and look.");
-        assert!(assert_leaves_backlog(&proof, Some(&[review()]), &[]).is_ok());
+        assert!(assert_leaves_backlog(&proof, None, Some(&[review()]), &[]).is_ok());
         let empty_proof = format!("{READY}\n\n**Proof:** open it");
         assert_eq!(
-            code(assert_leaves_backlog(&empty_proof, Some(&[review()]), &[])),
+            code(assert_leaves_backlog(
+                &empty_proof,
+                None,
+                Some(&[review()]),
+                &[]
+            )),
             "tasks.command_deliverable_required"
         );
     }
@@ -630,24 +649,24 @@ mod tests {
     #[test]
     fn the_shape_is_checked_first() {
         assert_eq!(
-            code(assert_leaves_backlog("", None, &[])),
+            code(assert_leaves_backlog("", None, None, &[])),
             "tasks.no_subtasks"
         );
         assert_eq!(
-            code(assert_leaves_backlog("", Some(&[]), &[])),
+            code(assert_leaves_backlog("", None, Some(&[]), &[])),
             "tasks.subtask_deliverables_missing"
         );
         let d = [command()];
         let one = [subtask("#1 \"a\"", "**Slice:** a", &d)];
         assert_eq!(
-            code(assert_leaves_backlog(READY, None, &one)),
+            code(assert_leaves_backlog(READY, None, None, &one)),
             "tasks.one_subtask"
         );
         let missing = [
             subtask("#1 \"a\"", "**Slice:** a", &d),
             subtask("#2 \"b\"", "**Slice:** b", &[]),
         ];
-        let refusal = assert_leaves_backlog(READY, None, &missing).expect_err("refused");
+        let refusal = assert_leaves_backlog(READY, None, None, &missing).expect_err("refused");
         assert_eq!(refusal.code, "tasks.subtask_deliverables_missing");
         assert_eq!(refusal.details.unwrap()["subtasks"], "#2 \"b\"");
     }
@@ -659,26 +678,26 @@ mod tests {
             subtask("#1 \"a\"", "**Slice:** a", &c),
             subtask("#2 \"b\"", "## Slice\nb", &c),
         ];
-        assert!(assert_leaves_backlog(READY, None, &good).is_ok());
+        assert!(assert_leaves_backlog(READY, None, None, &good).is_ok());
         let no_slice = [
             subtask("#1 \"a\"", "**Slice:** a", &c),
             subtask("#2 \"b\"", "**Slice:**", &c),
         ];
         assert_eq!(
-            code(assert_leaves_backlog(READY, None, &no_slice)),
+            code(assert_leaves_backlog(READY, None, None, &no_slice)),
             "tasks.brief_invalid"
         );
         let no_command = [
             subtask("#1 \"a\"", "**Slice:** a", &c),
             subtask("#2 \"b\"", "**Slice:** b", &r),
         ];
-        let refusal = assert_leaves_backlog(READY, None, &no_command).expect_err("refused");
+        let refusal = assert_leaves_backlog(READY, None, None, &no_command).expect_err("refused");
         assert_eq!(refusal.code, "tasks.command_deliverable_required");
         assert_eq!(refusal.details.unwrap()["subtasks"], "#2 \"b\"");
         // A completed or cancelled subtask no longer counts.
         let mut closed = no_command.clone();
         closed[1].open = false;
-        assert!(assert_leaves_backlog(READY, None, &closed).is_ok());
+        assert!(assert_leaves_backlog(READY, None, None, &closed).is_ok());
     }
 
     #[test]
@@ -688,7 +707,7 @@ mod tests {
             subtask("#1 \"a\"", "no slice", &r),
             subtask("#2 \"b\"", "**Slice:** b", &[]),
         ];
-        let readiness = readiness("**Problem:**\n- a", None, &subtasks);
+        let readiness = readiness("**Problem:**\n- a", None, None, &subtasks);
         assert!(!readiness.ready);
         let codes: Vec<_> = readiness.issues.iter().map(|i| i.code).collect();
         assert_eq!(

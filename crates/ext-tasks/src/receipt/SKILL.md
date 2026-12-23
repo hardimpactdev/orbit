@@ -36,6 +36,14 @@ Implementers include `check_results` as a list of objects with `command` and
 what they verified. `candidate_commit` is the full commit SHA; leave it out
 to use the checkout's `HEAD`.
 
+For a task with objectives, include `objective_evidence` in the delivery and
+in an approved review. Give each saved objective ID exactly once, for example
+`[{"id":"search","evidence":"The empty query test passed on the candidate."}]`.
+Describe the work and evidence for each criterion. Say which commands you did
+not run. Orbit does not execute objective commands. Reviewers assess every
+criterion independently on the checked commit. A blocked review or a request
+for changes may omit this list or report only the criteria assessed.
+
 Reviewers use `orbit_review_read` with `view` set to `files` or `diff` for
 each available scope (`task`, `round` and `repair`). Use `view` set to `file`
 with a repository-relative `path` to read a committed file. Pass each

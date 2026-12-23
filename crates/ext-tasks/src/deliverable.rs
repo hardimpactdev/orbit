@@ -290,7 +290,7 @@ fn command_paths(
 }
 
 /// Lower-case letters and digits in words joined by single dashes.
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.split('-').all(|word| {
             !word.is_empty()
@@ -301,7 +301,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 /// Not absolute and no `..` segment.
-fn safe_path(path: &str) -> bool {
+pub(crate) fn safe_path(path: &str) -> bool {
     !path.starts_with('/') && !path.split('/').any(|segment| segment == "..")
 }
 
