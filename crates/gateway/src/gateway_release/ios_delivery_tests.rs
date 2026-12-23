@@ -2024,7 +2024,7 @@ async fn tools_enrolled_multi_device_reconcile_pin_cooldown_force_and_writeback(
             .await
             .unwrap();
     assert!(
-        !wms_while_tablet_pending.contains_key("acme-ios"),
+        !wms_while_tablet_pending.watermarks.contains_key("acme-ios"),
         "watermark must not short-circuit discovery while another enrolled device still needs COMMIT_A"
     );
 
@@ -2087,6 +2087,7 @@ async fn tools_enrolled_multi_device_reconcile_pin_cooldown_force_and_writeback(
         )
         .await
         .unwrap()
+        .watermarks
         .is_empty(),
         "scoped force_tool_ids must omit watermarks for pipelines owning that tool"
     );
@@ -2094,6 +2095,7 @@ async fn tools_enrolled_multi_device_reconcile_pin_cooldown_force_and_writeback(
         settled_watermarks_for_pipelines(std::slice::from_ref(&pipeline), &BTreeSet::new(), true)
             .await
             .unwrap()
+            .watermarks
             .is_empty(),
         "force=true must omit watermarks so GitHub inspection always returns the latest commit"
     );
@@ -2677,7 +2679,7 @@ async fn scoped_force_tool_id_never_overwrites_pinned_or_up_to_date_devices(app:
             .await
             .unwrap();
     assert!(
-        !wms.contains_key("acme-ios"),
+        !wms.watermarks.contains_key("acme-ios"),
         "acme-ios watermark omitted because tablet-1 is in force_tool_ids"
     );
     assert_eq!(
