@@ -2,6 +2,34 @@ name: Firewall, Gateway and Instance proof spikes
 on:
   workflow_dispatch:
   pull_request:
+    paths:
+      - proofs/**
+      - .github/workflows/proofs-spike.yml
+      - crates/firewall/**
+      - crates/proto/src/firewall.rs
+      - crates/gateway-core/src/firewall.rs
+      - crates/gateway-core/src/db/firewall.rs
+      - crates/gateway-nodes/src/api/firewall_rules*.rs
+      - crates/gateway-nodes/src/operations/firewall.rs
+      - crates/gateway-instances/**
+      - crates/gateway-core/src/db/deployments.rs
+      - crates/agent/src/executor/firewall.rs
+      - crates/agent/src/executor/instance/release/**
+      - crates/agent/src/executor/instance/transfer.rs
+      - crates/gateway/src/api/gateway_releases.rs
+      - crates/gateway/src/gateway_release/mod.rs
+      - crates/gateway/src/gateway_release/backup.rs
+      - crates/gateway/src/gateway_release/install.rs
+      - crates/gateway/src/gateway_release/records.rs
+      - crates/gateway/src/gateway_release/swap.rs
+      - dev/fanout/**
+      - docs/flows/firewall-rule/create.mmd
+      - docs/flows/firewall-rule/destroy.mmd
+      - docs/flows/gateway/release-deploy.mmd
+      - docs/flows/instance/deploy-production.mmd
+      - docs/flows/instance/transfer.mmd
+  push:
+    branches: [main]
     paths: &inputs
       - crates/**
       - Cargo.toml
@@ -35,16 +63,13 @@ on:
       - docs/sequence-diagram.js
       - docs/flow.css
       - .github/workflows/proofs-spike.yml
-  push:
-    branches: [main]
-    paths: *inputs
 
 concurrency:
   group: proofs-spike-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  ORBIT_GATEWAY_BUILD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+  ORBIT_GATEWAY_BUILD_COMMIT: ${{ github.sha }}
   WORLD_BIN: /tmp/proof-bin
 
 permissions:
@@ -65,7 +90,7 @@ jobs:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.ORBIT_GATEWAY_BUILD_COMMIT }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - &bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
