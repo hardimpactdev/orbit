@@ -126,7 +126,7 @@ test(
         const badDigest = id === "prepare-failed";
         const target = rollback ? a : b;
         const previous = (rollback ? b : a).commit.slice(0, 12);
-        const path = rollback ? collection + "/" + previous + "/rollback" : collection;
+        const path = rollback ? `${collection}/${target.commit.slice(0, 12)}/rollback` : collection;
         if (fault)
           script(
             w,
