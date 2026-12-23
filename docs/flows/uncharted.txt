@@ -13,7 +13,6 @@ database/write.cases.yaml
 document/entries.cases.yaml
 document/storage.cases.yaml
 factory/ci-runners.cases.yaml
-factory/insights.cases.yaml
 gateway/trust-and-openapi.cases.yaml
 instance/analytics-disable.cases.yaml
 instance/mailpit-setup.cases.yaml
