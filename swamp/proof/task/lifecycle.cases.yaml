@@ -1064,3 +1064,94 @@ cases:
                   - {path: data.start_waiting.blocker_ids.0, equals: "${blocker_id}"}
                   - {path: data.brief_review.version, equals: 2}
           - unchanged: {since: act, what: [operations]}
+
+  - id: objective-commands-fail-then-pass-without-project-command
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 1800
+    covers:
+      - "A checked objective exits 7 without a Project command. The next command still runs and a note has no result."
+      - "The repair receives the failed ID. A new candidate passes both commands and keeps both checks in task evidence."
+    summary: Deliver a failing file, then correct it in response to the failed objective.
+    setup:
+      - candidate_station: {as: station}
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - model_stub:
+          as: model
+          rules:
+            - id: repair
+              when: 'Objective content: failed, exit code 7'
+              run: |
+                cd /srv/workspace
+                echo fixed > proof/result
+                git add proof/result
+                git -c user.name=Proof -c user.email=proof@orbit.test commit -qm 'Correct result'
+                printf '{"check_results":[],"verification_summary":"Corrected result","objective_evidence":[{"id":"content","evidence":"Corrected file"},{"id":"later","evidence":"File exists"},{"id":"note","evidence":"Reviewed"}]}' | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
+            - id: deliver
+              when: '(?s)PROOF-OBJECTIVE.*Write a delivery receipt'
+              run: |
+                cd /srv/workspace
+                mkdir -p proof
+                echo wrong > proof/result
+                git add proof/result
+                git -c user.name=Proof -c user.email=proof@orbit.test commit -qm 'Add result'
+                printf '{"check_results":[],"verification_summary":"Added result","objective_evidence":[{"id":"content","evidence":"Added file"},{"id":"later","evidence":"File exists"},{"id":"note","evidence":"Reviewed"}]}' | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${model.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect: {status: 200}
+      - project_fixture: {as: proj}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {task_check: null}
+          expect: {status: 200, json: [{path: data.task_check, is_null: true}]}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: true, task_slots: 1}
+          expect: {status: 200}
+      - task_fixture:
+          as: task
+          project_id: "${proj.id}"
+          title: PROOF-OBJECTIVE
+          objectives:
+            - {id: later, position: 3, title: Read file, verify_command: "cat proof/result"}
+            - {id: note, position: 2, title: Inspect, verify_note: "Read the diff"}
+            - {id: content, position: 1, title: Check result, directory: proof, verify_command: "grep -qx fixed result || exit 7"}
+    act:
+      - api:
+          method: GET
+          path: "tasks/${task.id}"
+          until_seconds: 1200
+          save: {data.evidence.checks.0.operation_id: failed_check}
+          expect:
+            status: 200
+            json:
+              - {path: data.evidence.checks, len: 2}
+              - {path: data.evidence.checks.0.status, equals: failed}
+              - {path: data.evidence.checks.0.objective_results, len: 2}
+              - {path: data.evidence.checks.0.objective_results.0.id, equals: content}
+              - {path: data.evidence.checks.0.objective_results.0.exit_code, equals: 7}
+              - {path: data.evidence.checks.0.objective_results.1.id, equals: later}
+              - {path: data.evidence.checks.0.objective_results.1.output, equals: wrong}
+              - {path: data.evidence.checks.1.status, equals: passed}
+              - {path: data.evidence.checks.1.objective_results.0.status, equals: passed}
+              - {path: data.evidence.checks.1.objective_results.1.output, equals: fixed}
+    expect:
+      - api:
+          method: GET
+          path: "operations/${failed_check}"
+          expect:
+            status: 200
+            json:
+              - {path: data.kind, equals: tasks.check}
+              - {path: data.status, equals: failed}
+              - {path: data.result.objective_results.0.status, equals: failed}
+              - {path: data.result.objective_results.1.status, equals: passed}

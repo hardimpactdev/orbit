@@ -1,8 +1,6 @@
 sequenceDiagram
   %% kind: tasks.park_and_wake
   %% internal: `tasks.park_and_wake` names the tasks extension's own reactions that put a waiting task's task instance to sleep and wake it before work resumes; it is not a public API command, HTTP endpoint or MCP tool. It uses core's `instance.sleep` and `instance.wake` Operations (see `instance/sleep` and `instance/wake`) and adds no endpoint
-  %% not built yet: `parked_at` on `task:show` and `task:list`; today they show the task instance's power
-  %% not built yet: core's task liveness guard on `instance.sleep` (listed in `instance/sleep`), so the agent's idle sweep and `instance:sleep` refuse a task instance; only this reaction puts it to sleep, under the task lock
   autonumber
   %% lane C icon=terminal pill=trigger tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -16,23 +14,28 @@ sequenceDiagram
   participant T as Task instance<br/>Conn Server · agents · checkout
   Note over G,T: Automated tasks can park<br/>freeze a Linux container · stop a macOS VM
   %%> Checks:
-  %%> - interactive tasks stay awake. A task waiting for an answer in Conn (`agent_question`, `approval`) also stays awake
+  %%> - Automatic parking excludes interactive tasks, Conn questions and approval requests.
   opt park: the task reached a point where it only waits
-    C->>G: The task may be only waiting<br/>pull request ready · round pushed · idle attention · approval held · node agent back
+    C->>G: Check for idle work<br/>published head · idle attention · Gateway startup · node agent back
     %%> What it does:
     %%> - the extension looks at parking after each step that can leave a task waiting: a publication or republication recorded or failed (see `task/publish-and-merge`), an idle human-attention flag (`check_failed`, `publish_failed`, `review_limit`, `review_blocked`, `turn_failed`, `missing_receipt`), a merge round refused because its base was already tried, and a wake whose step turned out to have nothing left to do
     %%> - at Gateway start, when a node's agent comes back and every 5 minutes, the watchdog checks the Instance, environment and Conn thread without holding the task lock. It flags a missing thread but never fails a turn on an offline or inconclusive probe
     %%> - a live run or unsettled background work stalls after 30 minutes without progress. Conn events, new runs or items, thread updates, usage and Git diff changes reset the timer. When Conn reports `lastWorkProgressAt`, the watchdog also counts new command output, growing output files, changes to durable work and progress in child threads that hold the turn open, even when usage and diff reads fail
     %%> - an accepted turn with no observable progress stalls after 25 minutes. An ended, idle turn missing its final settle stalls 15 minutes after the later of its end and its last progress
-    %%> - the first stall keeps the task awake and records one automatic `stalled_turn` retry in `task_retries`. The retry uses `task:start` to resend the prompt and wakes a sleeping Instance first. A second stall parks the task for human attention
+    %%> - the first stall keeps the task awake and records one automatic `stalled_turn` retry in `task_retries`. The retry uses `task:start` to resend the prompt and wakes a sleeping Instance first. A second stall flags turn_failed and allows parking if the automated task is idle
     %%> - an ended turn whose `WorkSettled` the Gateway missed is decided as that settle would have been, when Conn reports no live run and either its work settled or a valid receipt under the step's handoff IDs already exists while a leftover background wait keeps the settle open; without such a receipt unsettled work keeps waiting
     %%> - when the node comes online or its agent restarts, Orbit reconciles active turns and checks each open task on that node for parking again
     G->>D: Take the task lock and read the task<br/>status · approval · turns · checks · Operations
-    Note over G: Check that the task is idle<br/>waiting on PR or idle attention · nothing running
+    alt automated task with no attention flag
+      G->>D: Require waiting_for_review on the approved published head<br/>no feedback pending
+    else automated task with attention
+      G->>D: Check idle reason · check_failed, publish_failed, review_limit,<br/>review_blocked, turn_failed or missing_receipt
+    end
+    Note over G: Require an active unmerged task and idle Instance<br/>no question, approval request, wake or pending stall retry
     %%> Checks:
-    %%> - either the task is a top-level `waiting_for_review` task with an approved published pull request head and no `merged_at`, OR it is an automated task flagged with an idle human-attention reason (`check_failed`, `publish_failed`, `review_limit`, `review_blocked`, `turn_failed`, `missing_receipt`) and no `merged_at`
-    %%> - its restricted task instance is `active` and awake, with no pending or running wake
-    %%> - no agent turn is active (`Turn::Accepted { terminal: false }`) or queued for immediate dispatch, and no `agent_question` or `approval` waits for an answer in Conn
+    %%> - No other attention reason qualifies. The task must be top-level.
+    %%> - its restricted task instance is active, awake and free, with no pending or running wake
+    %%> - An accepted turn must be terminal. A pending turn qualifies only when held for review_limit or review_blocked. An unacknowledged dispatch stays awake.
     %%> - no Project check (`tasks.check`) runs, and no publication step (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`) is in flight
     %%> - for an unflagged waiting task: no round waits to start (no open fix-up subtask, no red CI round recorded and not yet run, no merge base fetched and not yet worked)
     %%> - `wake_failed`, `cleanup_failed`, `pull_request_merged`, `agent_question`, `approval`, interactive tasks, and tasks with an unspent automatic `stalled_turn` retry never park
@@ -140,7 +143,6 @@ sequenceDiagram
       end
     end
   end
-  %% not built yet: a round after a sleep that stopped the container starts a new agent thread for the same role and reads the earlier receipts in `.git/orbit/receipts`, decided on 2026-12-16; today the round's turn goes to the agent's existing Conn thread
   opt finish: the task ends while its task instance is parked
     C->>G: Pull request merged or closed<br/>task:cancel · task:complete
     alt merged and parked without a running wake, except a Mac with Project teardown steps
@@ -161,7 +163,7 @@ sequenceDiagram
       G->>D: Mark completed or cancelled<br/>as in task/complete and task/cancel
     else destroy fails
       I--xG: Operation failed<br/>including a failed wake for teardown steps
-      G->>D: Keep the status<br/>as today · see task/complete and task/cancel
+      G->>D: Keep the status · see task/complete and task/cancel
       %%> Errors:
       %%> - after a merge the task keeps `merged_at` and is flagged `cleanup_failed`, and `task:complete` retries; a failed `task:cancel` fails back to its caller, who repeats it
     end

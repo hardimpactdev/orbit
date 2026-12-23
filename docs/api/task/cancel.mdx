@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/tasks/{task}/cancel"
 description: "Cancel a task via a tasks.cancel Operation."
 ---
 
-Cancel a task from any status before `completed` and tear down its task-owned resources via a `tasks.cancel` Operation: a running Project check, a waiting or queued start, an open pull request, the task's Instance and model guard, and its macOS VM slot.
+Stop a queued or active task before merge. Cancellation first handles the task’s recorded pull request, then stops the start attempt and any running check before removing the Instance. A completed task or one with a recorded merge refuses cancellation, even with `force`.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/cancel"
@@ -16,18 +16,26 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/cancel"
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Asynchronous**: Returns HTTP `202 Accepted` with a running `tasks.cancel` Operation and `poll_after_seconds`.
-- **Any status before completed**: A task in `backlog`, `todo`, `running`, `reviewing` or `waiting_for_review` can be cancelled. A `completed` task cannot, and neither can a task whose pull request merged: finish it with [`task:complete`](/api/task/complete). While a start, complete, publication or merge step holds the task, cancel answers `409 extension.busy`. A running start holds the task while its copy is created; repeat `task:cancel` once it ends.
-- **Pull request**: Before it tears anything down, the Operation withdraws the task's open pull request from GitHub's merge queue and closes it through the Gateway's GitHub App, so no pull request outlives its task. When GitHub refuses or cannot be reached, the Operation fails with `github.unavailable` and nothing is torn down.
-- **Teardown**: The Operation cancels a running Project check, destroys the task's Instance (core's destroy removes the task's model guard with it, and the agents stop with the Instance), then in one step marks the task `cancelled`, cancels every subtask that has not ended, and removes the reservation, any `start_waiting`, the macOS queue entry and the VM slot. A waiting or queued start never resumes. A freed slot wakes the host's queue (see [`task:start`](/api/task/start)).
+- **Task lock.** If another Operation holds the task, including a start creating its copy, wait for that Operation to finish before retrying.
+- **Pull request.** Orbit dequeues the task’s open pull request if needed and closes it through the GitHub App. A temporary GitHub failure stops teardown with `github.unavailable`. If GitHub reports the merge into the default branch, Orbit records it, schedules completion and refuses cancellation with `tasks.not_cancellable`.
+- **Missing or unrelated pull request.** If the App repository is permanently unavailable, the pull request is missing or it belongs to another repository or author, Orbit warns and proceeds without closing it.
+- **Teardown.** After the [work check](#unsaved-work), Orbit destroys the Instance and its model guard, cancels open subtasks and clears reservations, waits and queue entries. A queued start cannot resume after cancellation. A merge recorded during teardown wins and the task ends completed.
+
+### After cancellation
+
+Read the Operation result to confirm teardown.
+
 - **Preview**: Destroying the Instance withdraws its own Routes, so an interactive Linux task's private preview stops answering with its copy, and `interactive.preview` becomes null. Only the Route bound to the task's Instance goes.
 - **Retry**: When the Instance cannot be destroyed, the Operation fails and the task keeps its status and its slot. Repeat `task:cancel` to retry. On a cancelled task it finds nothing left and succeeds.
-- **Closed pull request**: A pull request that closes without merging cancels its task the same way (see [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges)).
+- **Closed pull request.** A close without merge triggers cancellation after a live recheck. Reopening before that check prevents automatic cancellation. Reopening after teardown cannot restart the task.
 - **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-cancel` when `tasks` is enabled.
 
 ## Unsaved work
 
-Orbit checks for unsaved work before removing the Instance. A parked Instance gets one safety wake for the check. After a safety wake, Orbit retries failed reads for up to 30 seconds. Unsaved or unknown work keeps the Instance and flags `unsaved_work`. Send `force: true` only if you intend to discard any remaining work.
+The default request has no body or `{}`. For a busy or parked Instance, Orbit can request one safety wake. The Operation reports `tasks.instance_waking` and the wake resumes cancellation. Orbit retries failed reads for up to 30 seconds after waking. Unsaved or unknown work keeps the Instance and flags `unsaved_work`. The pull request may already be closed.
+
+Preserve any work you need before retrying. The only optional body field is the boolean `force`. Sending `{"force": true}` skips only the work check and can discard local changes, commits and stashes. The Operation records the choice and warns of possible loss.
 
 ## Flow
 
@@ -43,6 +51,6 @@ Orbit checks for unsaved work before removing the Instance. A parked Instance ge
 | `409` | `extension.busy` | Another start, cancel, complete, publication or merge step holds the task. |
 | `409` | `tasks.subtask_lifecycle` | The record is a subtask; a subtask ends with its task. |
 | `409` | `tasks.not_cancellable` | The task is completed, or its pull request merged and it awaits `task:complete`. |
-| `422` | `validation_failed` | Invalid task identifier. |
+| `422` | `validation_failed` | Invalid task identifier, unknown body field or nonboolean `force`. |
 
-The Operation fails with `github.unavailable` when GitHub cannot close the pull request, and with `tasks.instance_operation_failed` when the task's Instance cannot be destroyed.
+A failed removal reports `tasks.instance_operation_failed`. If a merge was recorded, retry cleanup with [task:complete](/api/task/complete).

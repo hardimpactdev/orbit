@@ -12,10 +12,10 @@ pub use chromium::{
     VerifiedChromiumRelease,
 };
 pub use signing::{
-    ArtifactDownloadError, CiPipelineContract, DownloadedArtifactZip, PolarRevalidation,
+    ArtifactDownloadError, CiPipelineContract, DownloadedArtifactZip, PipelineRevalidation,
     ProductContract, ProductDiscovery, SigningInspection, SigningProduct, SigningSettledWatermarks,
     SigningVerificationError, SigningWatermark, VerifiedCiSigningInput,
-    evaluate_commander_ios_revalidation,
+    evaluate_pipeline_revalidation,
 };
 
 use std::collections::{HashMap, HashSet};

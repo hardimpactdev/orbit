@@ -754,7 +754,7 @@ TASK_BRIEF = ('**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It work
     'task_fixture',
     ('setup',),
     {'as', 'project_id'},
-    {'title', 'mode', 'brief'},
+    {'title', 'mode', 'brief', 'objectives'},
     lock='global',
     binds=lambda args: (f"{args['as']}.id",),
 )
@@ -768,8 +768,11 @@ def task_fixture(run, args):
         'title': str(args.get('title') or f"Proof {args['as']}"),
         'status': 'backlog',
         'brief': str(args.get('brief') or TASK_BRIEF),
-        'deliverables': [{'id': 'tests', 'type': 'command', 'description': 'Tests pass.', 'command': 'true'}],
     }
+    if 'objectives' in args:
+        body['objectives'] = args['objectives']
+    else:
+        body['deliverables'] = [{'id': 'tests', 'type': 'command', 'description': 'Tests pass.', 'command': 'true'}]
     if args.get('mode'):
         body['mode'] = str(args['mode'])
     request = {'method': 'POST', 'path': '/api/v1/tasks', 'body': body}

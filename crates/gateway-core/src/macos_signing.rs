@@ -55,6 +55,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use data_encoding::HEXLOWER;
 use orbit_proto::action;
+use orbit_proto::ios_delivery::MACOS_IOS_DELIVERY_CAPABILITY;
 pub use orbit_proto::macos_signing::{
     ALLOW_JIT_ENTITLEMENT, APP_RECEIPT_FIELDS, CEF_ASSET_NAME, CEF_FRAMEWORK_IDENTIFIER,
     CEF_FRAMEWORK_NAME, CEF_FRAMEWORK_NATIVE_IDENTIFIERS, CEF_PACKAGE_ROOT_NAME, CEF_PLATFORM,
@@ -80,7 +81,6 @@ use orbit_proto::macos_signing::{
     is_valid_source_commit,
 };
 use orbit_proto::object;
-use orbit_proto::polar_release::{MACOS_IOS_DELIVERY_CAPABILITY, POLAR_CI_ARTIFACT_CAPABILITY};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -111,10 +111,6 @@ pub const ENV_APPLE_SIGNING_NODE: &str = "ORBIT_APPLE_SIGNING_NODE";
 
 /// Optional Gateway env var pinning the expected 10-char Apple Developer Team ID (`[A-Z0-9]{10}`).
 pub const ENV_APPLE_TEAM_ID: &str = "ORBIT_APPLE_TEAM_ID";
-
-/// Optional Gateway env var pinning the macOS iOS delivery node name when multiple nodes advertise
-/// `macos.ios_delivery`.
-pub const ENV_IOS_DELIVERY_NODE: &str = "ORBIT_IOS_DELIVERY_NODE";
 
 /// Required Apple certificate class resolved on the signing Mac (no personal certificate display
 /// name is assumed or hardcoded).
@@ -158,15 +154,6 @@ pub fn configured_apple_team_id() -> Result<Option<String>, String> {
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(_) => Err(format!("{ENV_APPLE_TEAM_ID} must be valid UTF-8")),
     }
-}
-
-/// Reads optional `ORBIT_IOS_DELIVERY_NODE` override from the Gateway environment.
-#[must_use]
-pub fn configured_ios_delivery_node() -> Option<String> {
-    std::env::var(ENV_IOS_DELIVERY_NODE)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
 }
 
 /// Resolves the active macOS signing node name from `ORBIT_APPLE_SIGNING_NODE` or capability-based
@@ -482,91 +469,90 @@ pub fn signing_node_hint(state: &AppState) -> Option<String> {
     }
 }
 
-/// Synchronous best-effort hint for the configured or uniquely discovered macOS iOS delivery node.
-#[must_use]
-pub fn ios_delivery_node_hint(state: &AppState) -> Option<String> {
-    if let Some(explicit) = configured_ios_delivery_node() {
-        return Some(explicit);
-    }
-    for cap in [MACOS_IOS_DELIVERY_CAPABILITY, POLAR_CI_ARTIFACT_CAPABILITY] {
-        let mut candidates = state.node_states.nodes_supporting(cap);
-        if candidates.len() > 1 {
-            let online: Vec<String> = candidates
-                .iter()
-                .filter(|name| state.presence.is_online(name))
-                .cloned()
-                .collect();
-            if online.len() == 1 {
-                return online.into_iter().next();
-            }
-        }
-        if candidates.len() == 1 {
-            return candidates.pop();
-        }
-    }
-    None
+/// Result of resolving a managed macOS delivery node for an `ios_device` pipeline target/device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IosDeliveryNodeResolution {
+    /// Uniquely resolved managed macOS delivery node.
+    Resolved(String),
+    /// Zero registered managed macOS nodes currently advertise `macos.ios_delivery` with
+    /// `(target_id, device_alias)` matching `selector` (e.g., delivery host hasn't staged
+    /// `ios-delivery.toml` yet or is offline).
+    NotAvailable(String),
+    /// Multiple registered managed macOS nodes match; caller must fail closed without dispatching.
+    Ambiguous(String),
 }
 
-/// Resolves the macOS iOS delivery node from `ORBIT_IOS_DELIVERY_NODE` or capability-based node
-/// discovery (`macos.ios_delivery`, with transition fallback to `macos.polar_release.ci_artifact`).
+/// Synchronous best-effort hint for the uniquely discovered macOS iOS delivery node advertising
+/// `(target_id, device_alias)` and matching `selector.names` (when set).
+#[must_use]
+pub fn ios_delivery_node_hint_for(
+    state: &AppState,
+    target_id: &str,
+    device_alias: &str,
+    selector: &crate::release_pipelines::NodeSelector,
+) -> Option<String> {
+    let mut candidates: Vec<String> = state
+        .node_states
+        .nodes_supporting(MACOS_IOS_DELIVERY_CAPABILITY)
+        .into_iter()
+        .filter(|name| {
+            let known = state.node_states.known_roles(name);
+            let advertises_pair = known
+                .ios_delivery_targets
+                .get(target_id)
+                .is_some_and(|aliases| aliases.iter().any(|alias| alias == device_alias));
+            let name_ok = selector.names.is_empty() || selector.names.iter().any(|n| n == name);
+            advertises_pair && name_ok
+        })
+        .collect();
+    if candidates.len() == 1 {
+        candidates.pop()
+    } else {
+        None
+    }
+}
+
+/// Resolves the unique registered managed macOS node advertising `macos.ios_delivery` whose
+/// `KnownRoles.ios_delivery_targets` maps `target_id` to `device_alias` and matches `selector`.
+///
+/// Fails closed with [`IosDeliveryNodeResolution::Ambiguous`] if more than one managed macOS node
+/// matches, and returns [`IosDeliveryNodeResolution::NotAvailable`] cleanly when zero nodes
+/// currently advertise the target/device pair.
 ///
 /// # Errors
-/// Fails closed if zero or multiple nodes match.
-pub async fn resolve_ios_delivery_node(state: &AppState) -> Result<String, String> {
-    let nodes = db::list_nodes(None, 1024)
-        .await
-        .map_err(|err| err.to_string())?;
-    if let Some(explicit) = configured_ios_delivery_node() {
-        let Some(node) = nodes.iter().find(|n| n.name == explicit) else {
-            return Err(format!(
-                "configured iOS delivery node {explicit} is not registered"
-            ));
-        };
-        if node.platform != "macos" || !node.agent {
-            return Err(format!(
-                "configured iOS delivery node {} must be a managed macOS agent node",
-                node.name
-            ));
-        }
-        return Ok(node.name.clone());
-    }
-
-    let select_by_cap = |cap: &str| -> Vec<String> {
-        let mut matches: Vec<String> = nodes
-            .iter()
-            .filter(|n| n.platform == "macos" && n.agent)
-            .filter(|n| state.node_states.known_roles(&n.name).supports(cap))
-            .map(|n| n.name.clone())
-            .collect();
-        if matches.len() > 1 {
-            let online: Vec<String> = matches
-                .iter()
-                .filter(|name| state.presence.is_online(name))
-                .cloned()
-                .collect();
-            if !online.is_empty() {
-                matches = online;
-            }
-        }
-        matches
-    };
-
-    let mut candidates = select_by_cap(MACOS_IOS_DELIVERY_CAPABILITY);
-    if candidates.is_empty() {
-        // Rolling-upgrade fallback while nodes transition to ios-delivery.toml.
-        candidates = select_by_cap(POLAR_CI_ARTIFACT_CAPABILITY);
-    }
+/// Returns a database error if registered nodes cannot be queried.
+pub async fn resolve_ios_delivery_node_for(
+    state: &AppState,
+    target_id: &str,
+    device_alias: &str,
+    selector: &crate::release_pipelines::NodeSelector,
+) -> db::Result<IosDeliveryNodeResolution> {
+    let nodes = db::list_nodes(None, 1024).await?;
+    let mut candidates: Vec<String> = nodes
+        .iter()
+        .filter(|node| node.platform == "macos" && node.agent)
+        .filter(|node| {
+            let known = state.node_states.known_roles(&node.name);
+            known.supports(MACOS_IOS_DELIVERY_CAPABILITY)
+                && known
+                    .ios_delivery_targets
+                    .get(target_id)
+                    .is_some_and(|aliases| aliases.iter().any(|alias| alias == device_alias))
+                && selector.matches(node, &known)
+        })
+        .map(|node| node.name.clone())
+        .collect();
     match candidates.len() {
-        0 => Err(format!(
-            "no registered macOS node advertises {MACOS_IOS_DELIVERY_CAPABILITY} (configure ios-delivery.toml or set {ENV_IOS_DELIVERY_NODE})"
-        )),
-        1 => Ok(candidates.remove(0)),
+        0 => Ok(IosDeliveryNodeResolution::NotAvailable(format!(
+            "no registered managed macOS node advertises {MACOS_IOS_DELIVERY_CAPABILITY} for target {target_id:?} device {device_alias:?} matching selector"
+        ))),
+        1 => Ok(IosDeliveryNodeResolution::Resolved(candidates.remove(0))),
         _ => {
             candidates.sort();
-            Err(format!(
-                "multiple macOS nodes advertise iOS delivery ({}); set {ENV_IOS_DELIVERY_NODE} to select one",
+            Ok(IosDeliveryNodeResolution::Ambiguous(format!(
+                "multiple managed macOS nodes advertise {MACOS_IOS_DELIVERY_CAPABILITY} for target {target_id:?} device {device_alias:?} matching selector ({}); narrow ios_delivery.node_selector",
                 candidates.join(", ")
-            ))
+            )))
         }
     }
 }

@@ -865,5 +865,25 @@ fn task_objective_inputs_and_derived_read_contract() {
         .as_object_mut()
         .unwrap()
         .shift_remove("objectives");
+    let check = &mut doc["components"]["schemas"]["TaskCheck"];
+    assert!(
+        check["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("objective_results"))
+    );
+    let results = check["properties"]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("objective_results")
+        .unwrap();
+    assert_eq!(
+        results["items"]["required"],
+        json!(["id", "status", "exit_code", "output", "seconds"])
+    );
+    assert_eq!(
+        results["items"]["properties"]["status"]["enum"],
+        json!(["passed", "failed"])
+    );
     assert!(assemble_value(&doc).unwrap().to_bytes() == DOCUMENT);
 }

@@ -913,8 +913,15 @@ class SelectionTests(unittest.TestCase):
         self.assertIn(agent_script, ios_scripts)
         self.assertIn("crates/agent/src/macos/ios_delivery.rs", includes[agent_script])
         polar = "crates/agent/src/macos/polar_release.rs"
+        conn_script = "conn/apps/ios/scripts/ios_release.py"
         if (ROOT / polar).is_file():
-            self.assertIn(polar, includes.get("conn/apps/ios/scripts/ios_release.py", set()))
+            self.assertIn(polar, includes.get(conn_script, set()))
+        else:
+            self.assertNotIn(conn_script, ios_scripts)
+            with self.subTest(path=conn_script):
+                selected, uncertainties = asp.select_targets(ROOT, [conn_script], base="HEAD")
+                self.assertEqual(uncertainties, [])
+                self.assertEqual(selected, asp.empty_outputs())
 
         agent_jobs = {"lint", "macos-agent", "nats", "rust", "rust-clippy"}
         script_jobs = {

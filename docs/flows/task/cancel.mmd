@@ -14,8 +14,8 @@ sequenceDiagram
   participant GH as GitHub<br/>pull request · merge queue
   C->>G: task:cancel<br/>POST /api/v1/tasks/{task}/cancel
   %%> Request:
-  %%> - `POST /api/v1/tasks/{task}/cancel` with no body, `{}`, or `{ "force": true }` to remove the Instance without the unsaved-work check; `force` is recorded in the Operation's input and its result warns that unsaved work was not checked, and it never skips authorization or the checks below (`422 validation_failed` for any other body)
-  %%> - MCP: `tools/call` `task-cancel` with `{ "task": <id> }`
+  %%> - Send no body, {} or an optional boolean force. Unknown fields or a nonboolean force return 422 validation_failed. Force skips only the unsaved-work check. The Operation records it and warns of possible work loss.
+  %%> - MCP: task-cancel with task and optional force.
   Note over G: Authenticate and check the task<br/>switch · top-level · task lock · not completed
   %%> Checks:
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
@@ -29,9 +29,9 @@ sequenceDiagram
     opt the task published a pull request
       G->>GH: Close the pull request<br/>withdrawn from the merge queue · Gateway's GitHub App
       %%> What it does:
-      %%> - runs first, before the start attempt, a running Project check or the Instance is touched, so no open pull request outlives its task; the pull request is withdrawn from GitHub's merge queue when it is queued, then closed; `force: true` never skips it
+      %%> - Check the recorded publication before touching the start attempt, running check or Instance. Dequeue before closing, even with force.
       %%> - a pull request GitHub already reports closed needs nothing; the closed webhook that follows waits for the task lock, finds the task cancelled, or its cancel waiting for its safety wake, and changes nothing
-      %%> - a pull request Orbit can never close (the Project has no GitHub App repository, GitHub answers `404`, or the pull request is outside the Project's repository or not opened by the Orbit GitHub App) is logged as a warning and the cancel goes on, so a task is never left uncancellable
+      %%> - If the App repository is unavailable permanently, the pull request is missing (404 or 410), outside the repository or from another author, Orbit warns and continues without closing it.
       %%> - a repeated `task:cancel` on a cancelled task asks GitHub nothing
       alt pull request closed
         GH-->>G: Closed<br/>or already closed
@@ -42,14 +42,17 @@ sequenceDiagram
         %%> What it does:
         %%> - the merge wins over the cancel: it is recorded as its webhook would record it, and the task's end is scheduled as `tasks.complete` (see `task/publish-and-merge`); a task that only waits ends completed, a task still at work keeps its merge held and flagged `pull_request_merged`
         %%> - nothing is torn down by the cancel; a merge into another branch than the default is no merge of the task, and the cancel goes on
-      else GitHub is unreachable or fails
+      else missing, permanently unavailable or unrelated
+        G->>D: Record a warning and continue without closing
+      else GitHub is temporarily unavailable
         GH--xG: Unreachable · 5xx · rate limited<br/>or merge-queue access could not be minted
         G--xC: Operation failed<br/>github.unavailable
         %%> Errors:
         %%> - nothing is torn down: the task keeps its status, its start attempt, its running Project check, its Instance and any Mac VM slot it holds, also with `force: true`; repeat `task:cancel` to retry
       end
     end
-    opt a Project check runs
+    G->>D: If cancellation can proceed, invalidate the start attempt
+    opt a candidate check runs
       G->>I: Cancel the check and wait for it to end<br/>tasks.check
     end
     G->>D: Read the task's Instance<br/>reservation · recorded ID or reserved name
@@ -62,7 +65,8 @@ sequenceDiagram
         %%> What it does:
         %%> - the Technician reads Station's snapshot with a read-only session within 20 s; it never wakes the Instance
         %%> - Station's own `state` is not taken as proof: a checkout that is not a repository (`work: null`) and an empty list both read `clean` there, so the Gateway checks that the task checkout is reported and clean, and that no other checkout holds work
-        alt the task checkout is reported and every checkout is clean
+        alt work is safe
+          %%> - A matching published HEAD accounts for commits reported as unpushed only when confined to that branch with no additional local work.
           I-->>G: Clean<br/>nothing unsaved
         else the Instance sleeps, and this verb's one safety wake is unspent
           G->>D: Record the pending teardown<br/>end · spent safety wake · wake request
@@ -77,12 +81,12 @@ sequenceDiagram
           G->>D: Keep the Instance and flag it<br/>needs_attention unsaved_work · what was found
           G--xC: Operation failed<br/>tasks.unsaved_work
           %%> Errors:
-          %%> - uncommitted, untracked, unpushed or stashed work, a checkout that is not a repository or could not be read (`not_a_repository`, `git_failed`), a truncated or unknown answer, a missing task checkout, a read that fails, or a sleeping Instance whose one safety wake already ran
-          %%> - nothing is committed, pushed, uploaded or discarded; the task keeps its status, its Instance and any Mac VM slot it holds; save or push the work and repeat `task:cancel`, or repeat it with `force: true`
+          %%> - Uncommitted, untracked, unsaved commits or stashes, missing task checkout or incomplete work information hold removal.
+          %%> - The pull request may already be closed. Preserve the work before retrying task:cancel. Use force only to discard remaining work.
         end
       end
       G->>G: Read usage and refresh history on an awake Instance<br/>keep earlier captures if a read fails
-      G->>I: Destroy the task Instance<br/>instance.destroy
+      G->>I: Once cleared, destroy the task Instance<br/>instance.destroy
       %%> What it does:
       %%> - destroying the Instance stops its agents and their Conn Server turns; core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key and model guard go with it
       %%> - core's destroy also withdraws the Instance's own Routes, so an interactive web task's private preview stops answering with its copy; only the Route bound to this Instance goes, never a Route of the default, a replica or another task
@@ -92,7 +96,7 @@ sequenceDiagram
       I--xG: Operation failed
       G--xC: Operation failed<br/>tasks.instance_operation_failed
       %%> Errors:
-      %%> - the task keeps its status, its reservation and any Mac VM slot it holds; repeat `task:cancel` to retry
+      %%> - The task keeps its status and any held slot. Retry task:cancel unless a merge has been recorded.
     else Instance gone, or none was left
       G->>D: Mark cancelled and release the task<br/>ended_at · attention cleared · reservation and slot
       %%> What it does:

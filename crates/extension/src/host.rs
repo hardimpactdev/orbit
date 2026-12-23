@@ -651,6 +651,27 @@ pub trait Transactions: Send + Sync + 'static {
     ) -> BoxFuture<'a, laravel::Result<()>>;
 }
 
+/// Commands for one candidate check. Recovery preflight uses the empty default.
+#[derive(Default)]
+pub struct CheckCommands {
+    /// The configured Project check, run in the application folder.
+    pub project: Option<String>,
+    /// Saved objective commands in position order, including checked items.
+    pub objectives: Vec<orbit_proto::instance_check::ObjectiveCommand>,
+    /// Command deliverables for the current work in declaration order.
+    pub deliverables: Vec<orbit_proto::instance_check::Command>,
+}
+
+impl fmt::Debug for CheckCommands {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckCommands")
+            .field("project_configured", &self.project.is_some())
+            .field("objectives", &self.objectives.len())
+            .field("deliverables", &self.deliverables.len())
+            .finish()
+    }
+}
+
 /// The Gateway services available through HTTP injection and MCP tool calls.
 ///
 /// Route and Process mutations run the core family's admission and start its usual Operation.
@@ -808,8 +829,7 @@ pub trait Host: Transactions {
         &self,
         instance: i64,
         candidate: orbit_proto::instance_check::Commit,
-        command: Option<String>,
-        deliverables: Vec<orbit_proto::instance_check::Command>,
+        commands: CheckCommands,
         merge_round: Option<orbit_proto::instance_check::MergeRound>,
         order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<orbit_proto::instance_check::Checked>>;

@@ -11,21 +11,36 @@ Finish an active interactive task (`mode: interactive`) once edits are ready. Th
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/finish"
 ```
 
-For a task with [objectives](/concepts/tasks#ordered-objectives), the delivery receipt must cover every ID. Explicit recovery also requires this receipt under the pending request ID for the same commit.
+Send no body or `{}` for a normal Finish. For [objectives](/concepts/tasks#ordered-objectives), the latest delivery must include evidence for every saved ID.
 
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-finish` when `tasks` is enabled.
 - **Idle with a delivery receipt**: Requires the interactive task to be `running`, idle (`interactive.phase` is `idle`), free of unanswered questions or failures, and holding a valid delivery receipt commit (`interactive.ready_to_finish` is `true`).
 - **Guards against unsafe states**: Refuses automated tasks (`409 tasks.not_interactive`), unstarted or ended tasks (`409 tasks.not_finishable`), unacknowledged dispatches (`409 tasks.dispatch_unacknowledged`), active turns (`409 tasks.turn_in_progress`), unanswered input or approval requests (`409 tasks.awaiting_input`), failed turns (`409 tasks.turn_failed`), and idle turns without a delivery receipt (`409 tasks.candidate_missing`).
-- **One guarded handoff**: Transitions the workflow permanently into `tasks.check` on the recorded `candidate_commit`, marks the implementer agent `done`, and then follows the normal check, independent reviewer, pull request (`pr_mode`), merge, and cleanup lifecycle.
-- **Latest candidate**: The candidate is the latest turn's delivery receipt commit. Once the task is finishing, [`task:turn`](/api/task/turn) refuses `409 tasks.already_finishing`, so no later edit changes the reviewed commit.
-- **Publication policy unchanged**: Finish never pushes, opens or merges on its own. Publication follows the task's `pr_mode`. With `review_before_pr`, the approved task waits in `waiting_for_review` without a pull request. With the Project's `auto_merge` off, only a person merges.
+
+### After Finish
+
+- **One guarded handoff.** Finish pins the latest delivery’s `candidate_commit` and marks the implementer done. [task:turn](/api/task/turn) then refuses further edits with `409 tasks.already_finishing`.
+- **Publication.** A passing check sends that commit to an independent read-only reviewer. Final approval triggers [publication](/concepts/tasks#while-the-pull-request-is-open). Finish has no publication option. With `auto_merge` off, a person merges.
 - **Preview after Finish**: An interactive Linux task keeps its copy and private preview through check, review and an open pull request. They go with the Instance on [`task:complete`](/api/task/complete) or [`task:cancel`](/api/task/cancel).
 - **Safe retries**: Pass `Idempotency-Key` or repeat `task:finish` after a disconnect or Gateway restart. An in-progress finish confirms the existing `candidate_commit` (`already_finishing: true`) without starting a second check, review, or publication, and resumes a check if a restart interrupted it before `tasks.check` started.
 - **Asynchronous**: Returns HTTP `202 Accepted` with a `tasks.finish` Operation. On success its result names `task_id`, `candidate_commit`, `check_operation_id`, and `already_finishing`.
-- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-finish` when `tasks` is enabled.
+
+## Optional recovery after an initial dispatch failure
+
+If the initial dispatch was never acknowledged, first try [task:start](/api/task/start) to reconcile it. Explicit recovery applies only to `interactive.phase: dispatch_failed` with zero acknowledged turns, no conversation, no prior handoffs and no unsettled activity. Supply the full candidate SHA and the current `interactive.pending_request_id` together.
+
+```json
+{
+  "candidate_commit": "0123456789abcdef0123456789abcdef01234567",
+  "pending_request_id": "6dc908c2-e436-4566-ae79-41c957328abb"
+}
+```
+
+The restricted Instance must be awake and idle on its reserved branch. Orbit verifies a clean checkout at the named commit, a strict descendant of the recorded starting commit. A task with objectives requires a matching delivery receipt under the pending request ID with evidence for every ID. This preflight runs no commands. The normal candidate check follows once. Retry with the same pair.
 
 ## Flow
 
@@ -47,4 +62,9 @@ For a task with [objectives](/concepts/tasks#ordered-objectives), the delivery r
 | `409` | `tasks.awaiting_input` | The agent has an unanswered question or approval request in Conn. |
 | `409` | `tasks.turn_failed` | The latest interactive turn failed. |
 | `409` | `tasks.candidate_missing` | The latest interactive turn ended without a valid delivery receipt. |
-| `422` | `validation_failed` | Invalid task ID. |
+| `409` | `tasks.recovery_not_applicable`, `tasks.pending_request_mismatch`, `tasks.already_finishing` | The task or request does not match the initial failure or recorded recovery. |
+| `409` | `tasks.instance_unavailable`, `tasks.instance_waking` | The Instance cannot be verified or has a pending wake. |
+| `409` | `tasks.recovery_conflict`, `tasks.recovery_empty_candidate` | The evidence conflicts, a required receipt is missing or the candidate equals the starting commit. |
+| `422` | `validation_failed` | Invalid task ID, unknown field or invalid recovery pair. |
+
+The Operation fails with `tasks.recovery_checkout_mismatch` if the checkout fails the recovery preflight.

@@ -4,16 +4,16 @@ sidebarTitle: "task:request-changes"
 description: "Send an approved task back for one fixup round on its open pull request, bound to the pull request's head."
 ---
 
-Request a specific correction on an approved task. Every final approval publishes the task's ready pull request, so the request acts only on the head of the task's open pull request. It revokes the approval at once, keeps the task, its Instance, branch, pull request and history, and runs one fixup round, exactly as trusted GitHub feedback does (see [While the pull request is open](/concepts/tasks#while-the-pull-request-is-open)). The new approval is published to the same pull request.
+Send a correction for the approved head of a task’s open pull request. Orbit revokes the approval, keeps the task, Instance, branch and history, and starts one [fixup round](/concepts/tasks#while-the-pull-request-is-open). Only a new approval can publish the correction to the same pull request.
 
-Read the task first. When the correction is possible, [`task:show`](/api/task/show) lists `request_changes` in `hub.available_actions` and names the open pull request's head in `hub.head_sha`:
+Read [task:show](/api/task/show) first. When `hub.available_actions` includes `request_changes`, copy `hub.head_sha` into the request. This example uses a synthetic SHA.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/request-changes" \
   -H 'Content-Type: application/json' \
   -d '{
-    "head_sha": "<hub.head_sha from task:show>",
-    "feedback": "Return 404, not 500, when the Project is missing.",
+    "head_sha": "0123456789abcdef0123456789abcdef01234567",
+    "feedback": "Return HTTP 404 when the Project is missing.",
     "request_id": "0b8f6c1e-6a1f-4f0e-9a52-3f5b2f7c9d10"
   }'
 ```
@@ -49,7 +49,7 @@ Then the Gateway reads the pull request from GitHub. It must still be open, read
 
 ## What stays and what changes
 
-The request revokes the approval in the same step that records it. From then on [`task:complete`](/api/task/complete) refuses the task and nothing can publish the revoked candidate again. The task moves to `running`.
+Orbit records the correction, revokes the approval and moves the task to `running` in one transaction. The revoked approval can no longer publish anything. While the round runs, [task:complete](/api/task/complete) returns `409 tasks.not_completable` unless Orbit has recorded a merge.
 
 Everything stays in place. The task keeps its Instance, branch, pull request, agents, receipts, completed subtasks and earlier rounds. Completed subtasks are not reopened or run again. Tasks with objectives and interactive tasks keep the round on the task itself. Other tasks get a fixup subtask that carries the exact feedback, the round number and the prior candidate commit.
 
@@ -58,7 +58,7 @@ Everything stays in place. The task keeps its Instance, branch, pull request, ag
 The round is the one trusted GitHub feedback starts:
 
 1. The Gateway sends the implementer turn with the exact feedback and the prior candidate commit, waking the sleeping task instance first.
-2. The [delivery check](/concepts/tasks#checks-before-review) requires a changed commit and includes the current command deliverables.
+2. The [delivery check](/concepts/tasks#checks-before-review) requires a changed commit. Orbit runs the configured Project check and ordered objective commands or applicable command deliverables.
 3. A fresh independent reviewer inspects the checked commit with read-only access. The reviewer can compare the candidate with the task base, the head before this fixup and any rejected commit in the round. Rejections and retries within this round keep that conversation and its evidence. The next fixup opens another conversation.
 4. When the reviewer approves, the task returns to `waiting_for_review`, the new commit is pushed to the same branch without force and published to the same pull request, and `hub.head_sha` names the new head.
 
@@ -68,7 +68,7 @@ A pull request that closed, was replaced or moved during the round is never repl
 
 `request_id` makes the request safe to repeat. The same `request_id` with the same `head_sha` and `feedback` returns the original Operation and result, after a lost response, a Gateway restart, a later round or a pull request that advanced since, and sends nothing again. The same `request_id` with a different `head_sha` or `feedback` returns `409 tasks.idempotency_conflict`.
 
-When the implementer turn cannot be delivered, the task keeps its round and is flagged `needs_attention` with reason `turn_failed`; [`task:start`](/api/task/start) sends it again. After a Gateway restart the round resumes from its recorded step. Recovery never approves or completes the task. [`task:cancel`](/api/task/cancel) still ends the task at any point.
+If the implementer turn cannot be delivered, the task keeps its round and flags `turn_failed`. [task:start](/api/task/start) resends it. A Gateway restart resumes saved work without granting approval. [Cancellation](/api/task/cancel) remains available before merge.
 
 ## Behavior
 

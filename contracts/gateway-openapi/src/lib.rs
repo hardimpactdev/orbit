@@ -9,6 +9,8 @@
 //! - each schema [`components()`] derives owns its `components/schemas/<name>`.
 //! - [`orbit_hub_operations::task::HubTaskState`] owns `components/schemas/Task/properties/hub`
 //!   within the otherwise hand-written task schema.
+//!   [`orbit_hub_operations::task::ObjectiveResult`] owns the items of
+//!   `components/schemas/TaskCheck/properties/objective_results`.
 //!   [`orbit_hub_operations::task::TaskObjective`] owns the items of the optional
 //!   `components/schemas/Task/properties/objectives` list and
 //!   [`orbit_hub_operations::task::TaskDeliveryRevision`] owns the items of
@@ -212,11 +214,25 @@ pub fn assemble(
         properties.shift_remove("objectives");
         properties.shift_remove("hub");
         properties.shift_remove("delivery_revisions");
-        properties.insert("objectives".into(), components::objectives());
+        properties.insert(
+            "objectives".into(),
+            components::task_list::<orbit_hub_operations::task::TaskObjective>(),
+        );
         properties.insert("hub".into(), components::hub_task_state());
         properties.insert(
             "delivery_revisions".into(),
             components::delivery_revisions(),
+        );
+    }
+
+    if let Some(properties) = schemas
+        .get_mut("TaskCheck")
+        .and_then(|check| check.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+    {
+        properties.insert(
+            "objective_results".into(),
+            components::task_list::<orbit_hub_operations::task::ObjectiveResult>(),
         );
     }
 

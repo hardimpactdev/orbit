@@ -38465,7 +38465,7 @@
                     "string",
                     "null"
                   ],
-                  "description": "Suggested command. Orbit does not execute it."
+                  "description": "Command to run in the task Instance on each candidate check."
                 },
                 "directory": {
                   "type": [
@@ -40725,7 +40725,8 @@
           "created_at",
           "failure",
           "report",
-          "deliverables"
+          "deliverables",
+          "objective_results"
         ],
         "properties": {
           "id": {
@@ -40757,7 +40758,7 @@
               "command",
               "verification"
             ],
-            "description": "A Project command or, when none is set, verification of the candidate and clean checkout. Both can include command deliverables."
+            "description": "`command` indicates a Project or objective command. `verification` indicates neither is set. Both kinds can include command deliverables."
           },
           "commit": {
             "type": "string"
@@ -40778,7 +40779,7 @@
               "integer",
               "null"
             ],
-            "description": "Overall check exit code, or null if nothing ran. A failed deliverable can fail the check after the Project command passed."
+            "description": "Overall check exit code, or null if nothing ran. A failed objective or deliverable fails the check even if the Project command passed."
           },
           "summary": {
             "type": "string",
@@ -40922,6 +40923,47 @@
                 }
               }
             }
+          },
+          "objective_results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "status",
+                "exit_code",
+                "output",
+                "seconds"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "Saved objective ID."
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "passed",
+                    "failed"
+                  ],
+                  "description": "Verdict of this command alone."
+                },
+                "exit_code": {
+                  "type": "integer",
+                  "description": "Shell exit code."
+                },
+                "output": {
+                  "type": "string",
+                  "description": "Bounded, redacted tail of combined stdout and stderr."
+                },
+                "seconds": {
+                  "type": "number",
+                  "description": "Elapsed time in seconds."
+                }
+              },
+              "description": "Evidence for one command, in objective position order."
+            },
+            "title": "Array_of_ObjectiveResult"
           }
         }
       },
