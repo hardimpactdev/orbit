@@ -174,8 +174,12 @@ private final class PickerCore: ConnCore, @unchecked Sendable {
 
     let submissions = Mutex<[Submission]>([])
     let projectDefault = "Sonnet"
-    let effort = FfiModelControl(id: "effort", label: "Effort", values: ["low", "high"],
-                                 labels: ["Low", "High"], current: "low", toggle: false)
+    let highRemoved = Mutex(false)
+    var effort: FfiModelControl {
+        let lowOnly = highRemoved.withLock { $0 }
+        return FfiModelControl(id: "effort", label: "Effort", values: lowOnly ? ["low"] : ["low", "high"],
+                               labels: lowOnly ? ["Low"] : ["Low", "High"], current: "low", toggle: false)
+    }
 
     override func composerLimits() -> FfiComposerLimits { .init(images: true, maxFileBytes: 1024) }
     override func setUploadHandlers(listener: FfiUploadListener, codec: FfiImageCodec) {}
@@ -189,7 +193,9 @@ private final class PickerCore: ConnCore, @unchecked Sendable {
         }
         let label = selection == nil ? (project == nil ? nil : projectDefault) : "Opus"
         var control = effort
-        if case let .choice(value) = selection?.options["effort"] { control.current = value }
+        if case let .choice(value) = selection?.options["effort"], control.values.contains(value) {
+            control.current = value
+        }
         let row = FfiModelPickerRow(instanceId: "claude-work", model: "opus-5-6", label: "Opus", version: "5.6",
                                     updateHint: nil, subtitle: "opus-5-6", controls: [control],
                                     isDefault: false, isLegacy: false, selected: selection != nil)
@@ -210,12 +216,12 @@ private final class PickerCore: ConnCore, @unchecked Sendable {
     override func submitComposer(target: FfiComposerTarget, key: String, text: String,
                                  files: [FfiComposerFile]) async throws -> String {
         guard case let .new(_, selection) = target else { throw FfiError.Closed }
-        let count = submissions.withLock {
+        submissions.withLock {
             $0.append(Submission(target: target, key: key, text: text, files: files,
                                  effectiveModel: selection?.model ?? projectDefault))
-            return $0.count
         }
-        if !files.isEmpty && count < 3 {
+        // The resolved project accepts only Low, even if General still offers High.
+        if selection?.options["effort"] == .choice(value: "high") {
             throw FfiError.InvalidInput(message: "Model unavailable for this project.")
         }
         return "created"
@@ -273,17 +279,91 @@ extension ComposerIdentityTests {
     }
 
     @MainActor
+    private func attachFile(to draft: ComposerDraft, in store: CoreStore) throws -> ComposerFile {
+        let source = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try Data("fixture".utf8).write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        try draft.append(ComposerFile(copying: source, name: "test.txt", type: .plainText, limits: store.composerLimits))
+        return try XCTUnwrap(draft.files.first)
+    }
+
+    @MainActor
+    func testResetStaleEffortKeepsDraftAndRetriesWithLaunchDefault() async throws {
+        for project in [nil, "p1"] {
+            let session = PickerSession(noHandle: .init())
+            let store = CoreStore(scope: "test-" + UUID().uuidString, session: session)
+            let view = newThread(store, project: project)
+            let draft = view.draft
+            draft.text = "Keep this message"
+            let file = try attachFile(to: draft, in: store)
+            let destination = view.modelPickerSheet.destination
+            XCTAssertFalse(destination.canReset)
+            XCTAssertFalse(ModelPickerDestination.thread("other").canReset)
+            let picker = await store.modelPicker(target: destination.target)
+            let row = try XCTUnwrap(picker?.sections.first?.models.first)
+            var edits = ModelPickerDraft()
+            edits.choose(row)
+            edits.set(session.client.effort, to: "high", for: row)
+            let saved = await destination.save(edits, in: store)
+            XCTAssertEqual(saved, .saved)
+            let originalKey = draft.key
+            session.client.highRemoved.withLock { $0 = true }
+            let failed = await view.submit(draft)
+            XCTAssertNil(failed)
+            XCTAssertEqual(draft.error, "Model unavailable for this project.")
+
+            let reopened = newThread(store, project: project)
+            let sheet = reopened.modelPickerSheet
+            let current = await store.modelPicker(target: sheet.destination.target)
+            let checked = try XCTUnwrap(current?.editingRow)
+            XCTAssertTrue(checked.selected)
+            XCTAssertEqual(current?.sections.first?.models.count, 1)
+            let control = try XCTUnwrap(checked.controls.first)
+            XCTAssertEqual(control.values, ["low"])
+            XCTAssertEqual(control.current, "low")
+            XCTAssertEqual(draft.selection?.options["effort"], .choice(value: "high"))
+
+            var reset = ModelPickerDraft()
+            XCTAssertFalse(reset.hasChanges(in: current))
+            draft.importing = true
+            XCTAssertFalse(sheet.destination.canReset)
+            draft.importing = false
+            XCTAssertTrue(sheet.destination.canReset)
+            reset.useDefault = true
+            XCTAssertTrue(reset.hasChanges(in: current))
+            XCTAssertTrue(reset.hasChanges(in: nil))
+            XCTAssertEqual(draft.key, originalKey, "Staging a reset must leave Cancel safe")
+            XCTAssertNotNil(draft.selection)
+            let cleared = await sheet.destination.save(reset, in: store)
+            XCTAssertEqual(cleared, .saved)
+            XCTAssertNil(draft.selection)
+            XCTAssertNotEqual(draft.key, originalKey)
+            XCTAssertEqual(draft.text, "Keep this message")
+            XCTAssertTrue(draft.files.first === file)
+            await draft.refreshModel(in: store)
+            XCTAssertEqual(reopened.composer.trailing().model.title, project == nil ? "Default" : session.client.projectDefault)
+            let retryKey = draft.key
+            let created = await reopened.submit(draft)
+            XCTAssertEqual(created, "created")
+            let attempts = session.client.submissions.withLock { $0 }
+            XCTAssertEqual(attempts.count, 2)
+            XCTAssertEqual(attempts.first?.key, originalKey)
+            let retry = try XCTUnwrap(attempts.last)
+            XCTAssertEqual(retry.target, .new(projectId: project, selection: nil))
+            XCTAssertEqual(retry.key, retryKey)
+            XCTAssertEqual(retry.files.first?.id, file.uploadId)
+            XCTAssertEqual(retry.text, "Keep this message")
+        }
+    }
+
+    @MainActor
     func testDraftChoiceSurvivesReopenFailureAndRetryUntilChanged() async throws {
         let session = PickerSession(noHandle: .init())
         let store = CoreStore(scope: "test-" + UUID().uuidString, session: session)
         let view = newThread(store, project: nil)
         let draft = view.draft
         draft.text = "First turn"
-        let source = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        try Data("fixture".utf8).write(to: source)
-        defer { try? FileManager.default.removeItem(at: source) }
-        try draft.append(ComposerFile(copying: source, name: "test.txt", type: .plainText, limits: store.composerLimits))
-        let file = try XCTUnwrap(draft.files.first)
+        let file = try attachFile(to: draft, in: store)
         let destination = view.modelPickerSheet.destination
         let picker = await store.modelPicker(target: destination.target)
         let row = try XCTUnwrap(picker?.sections.first?.models.first)

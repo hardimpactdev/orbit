@@ -64,10 +64,11 @@ final class ComposerDraft {
                               executedModel: nil)
     }
 
-    func saveModel(_ choice: FfiDraftModel, for target: FfiModelPickerTarget) -> Bool {
+    func saveModel(_ choice: FfiDraftModel?, for target: FfiModelPickerTarget) -> Bool {
         guard !locked, !discarded, pickerTarget == target else { return false }
         if selection != choice {
             selection = choice
+            if choice == nil { model = .draftDefault }
             renewKey()
         }
         return true

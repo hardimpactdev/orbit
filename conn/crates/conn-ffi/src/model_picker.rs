@@ -102,7 +102,7 @@ impl FfiDraftModel {
         // UniFFI dictionaries have no iteration order. Retries with the same key
         // must send the same ordered list of options.
         options.sort_keys();
-        if offered.supported_options(&options).unwrap_or_default() != options {
+        if draft_options(offered, &options) != options {
             return None;
         }
         Some(ModelSelection {
@@ -125,6 +125,24 @@ pub struct FfiModelControl {
     pub labels: Vec<String>,
     pub current: String,
     pub toggle: bool,
+}
+
+/// Keep supported settings inherited from the project, including controls outside
+/// the sheet. A select may list prompt-only values that the picker cannot send.
+fn draft_options(model: &ModelOption, options: &OptionMap) -> OptionMap {
+    let mut supported = model.supported_options(options).unwrap_or_default();
+    for descriptor in &model.descriptors {
+        let id = descriptor.id();
+        if let Some(value) = supported.get(id).and_then(serde_json::Value::as_str)
+            && !descriptor
+                .selectable_choices()
+                .iter()
+                .any(|choice| choice.id == value)
+        {
+            supported.remove(id);
+        }
+    }
+    supported
 }
 
 fn model_controls(model: &ModelOption, selected: Option<&OptionMap>) -> Vec<FfiModelControl> {
@@ -538,7 +556,9 @@ pub(crate) fn model_to_save(
     };
     // An existing thread keeps its other server settings on an effort edit. A
     // new override inherits only supported options, even on the default model.
-    let mut options = if current && !thread.is_draft {
+    let mut options = if thread.is_draft {
+        draft_options(offered, &thread.options)
+    } else if current {
         thread.options.clone()
     } else {
         offered

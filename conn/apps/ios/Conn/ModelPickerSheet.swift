@@ -14,8 +14,13 @@ extension FfiModelPickerRow {
 
 struct ModelPickerDraft {
     var query = ""
+    var useDefault = false
     private(set) var pending: (instanceId: String, model: String)?
     private(set) var optionChanges: [String: String] = [:]
+
+    func hasChanges(in picker: FfiModelPicker?) -> Bool {
+        useDefault || (pending != nil && (picker?.hasPending == true || !optionChanges.isEmpty))
+    }
 
     mutating func choose(_ row: FfiModelPickerRow) {
         query = ""
@@ -43,7 +48,16 @@ enum ModelPickerDestination {
         }
     }
 
+    var canReset: Bool {
+        guard case let .new(composer) = self else { return false }
+        return composer.selection != nil && !composer.locked
+    }
+
     func save(_ edits: ModelPickerDraft, in store: CoreStore) async -> FfiModelSave? {
+        if edits.useDefault {
+            guard case let .new(composer) = self, canReset else { return .unavailable }
+            return composer.saveModel(nil, for: target) ? .saved : .unavailable
+        }
         guard let pending = edits.pending else { return .unchanged }
         switch self {
         case let .new(composer):
@@ -135,9 +149,18 @@ struct ModelPickerSheet: View {
                                     }
                                 }
                             }
-                            .disabled(loadedKey != reloadKey)
+                            .disabled(draft.useDefault || loadedKey != reloadKey)
                         }
                     } else { ProgressView("Loading models…") }
+                    // A saved choice can disappear entirely. Reset remains available
+                    // even when the catalog has no editable rows.
+                    if destination.canReset {
+                        PhoneSettingsGroup {
+                            Toggle("Use default model", isOn: $draft.useDefault)
+                                .font(.system(size: 16))
+                                .accessibilityIdentifier("modelPicker.useDefault")
+                        }
+                    }
                     if case .thread = destination {
                         VStack(alignment: .leading, spacing: 8) {
                             PhoneSettingsGroup {
@@ -206,9 +229,9 @@ struct ModelPickerSheet: View {
                 }
                 .sharedBackgroundVisibility(.hidden)
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(picker?.hasPending == true || !draft.optionChanges.isEmpty || steer != savedSteer ? "Save" : "Done") { commitAndClose() }
+                    Button(draft.hasChanges(in: picker) || steer != savedSteer ? "Save" : "Done") { commitAndClose() }
                         .fontWeight(.semibold).foregroundStyle(theme.primary)
-                        .disabled(saving || (draft.pending != nil && loadedKey != reloadKey))
+                        .disabled(saving || (!draft.useDefault && draft.pending != nil && loadedKey != reloadKey))
                         .accessibilityIdentifier("modelPicker.confirm")
                 }.sharedBackgroundVisibility(.hidden)
             }
@@ -258,7 +281,7 @@ struct ModelPickerSheet: View {
     }
 
     private func commitAndClose() {
-        guard draft.pending != nil, picker?.hasPending == true || !draft.optionChanges.isEmpty else {
+        guard draft.hasChanges(in: picker) else {
             finish()
             return
         }

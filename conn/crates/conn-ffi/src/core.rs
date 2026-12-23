@@ -4804,6 +4804,55 @@ mod tests {
     }
 
     #[test]
+    fn draft_picker_rejects_effort_reserved_for_prompts_in_resolved_workspace() {
+        let private = "synthetic-reserved-effort";
+        let mut codex = provider_json("codex", json!({}));
+        codex["models"][0]["capabilities"] = json!({"optionDescriptors":[{
+            "type":"select", "id":"reasoningEffort", "label":"Effort",
+            "options":[{"id":"low","label":"Low"},{"id":private,"label":"Extra"}]
+        }]});
+        let mut local = codex["models"].clone();
+        local[0]["capabilities"]["optionDescriptors"][0]["promptInjectedValues"] = json!([private]);
+        codex["workspaceSnapshots"] = json!([{
+            "cwd":"/tmp/demo", "checkedAt":"2026-11-24T00:00:00Z",
+            "slashCommands":[], "skills":[], "models":local
+        }]);
+        let mut server = picker_server_with_accounts(codex, provider_json("codex_work", json!({})))
+            .expect("picker server");
+        assert!(server.listener.wait_for(Duration::from_secs(5), |s| {
+            s.providers_changed > 0 && s.shells.last().is_some_and(|sh| sh.synchronized)
+        }));
+        let changes = [("reasoningEffort", private)];
+        let saved = server
+            .save(None, None, "codex", "model-a", &changes)
+            .expect("effort is selectable in General");
+        let row = server
+            .browse(Some("p1"), None, "")
+            .editing_row
+            .expect("workspace model");
+        assert_eq!(row.controls[0].values, ["low"]);
+        assert!(
+            server
+                .save(Some("p1"), None, "codex", "model-a", &changes)
+                .is_none()
+        );
+        assert!(server.calls_rx.try_recv().is_err());
+
+        let error = server
+            .submit(None, Some(saved))
+            .expect_err("reserved in scratch");
+        assert!(!format!("{error:?}").contains(private));
+        assert!(
+            matches!(error, FfiError::InvalidInput { message } if message.contains("unavailable"))
+        );
+        assert_eq!(
+            server.calls_rx.try_recv().expect("resolve scratch").tag,
+            TAG_ENSURE_SCRATCH
+        );
+        assert!(server.calls_rx.try_recv().is_err(), "no launch or patch");
+    }
+
+    #[test]
     fn draft_picker_rejects_stale_options_without_exposing_values() {
         let mut server = PickerServer::for_draft();
         let private = "synthetic-private-choice";
