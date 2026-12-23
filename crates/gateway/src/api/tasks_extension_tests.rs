@@ -2352,7 +2352,6 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
 
     let live = crate::nats_auth::tests::Live::start(&[]).await;
     const NODE: &str = "tasks-dev";
-    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
     let nats = live.gateway.clone();
     static REFUSE_TURN: AtomicBool = AtomicBool::new(false);
     static PULLS: AtomicU64 = AtomicU64::new(0);
@@ -2398,7 +2397,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     "container": format!("instance-{id}"),
                     "address": "10.253.0.21",
                     "branch": params["branch"],
-                    "commit": COMMIT,
+                    "commit": C1,
                     "conn": {"environment_id": format!("env-{id}")},
                     "started": [],
                     "phases": {},
@@ -2474,8 +2473,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
         )
         .await
         .unwrap();
-        let snapshot = format!("seed-{COMMIT}");
-        db::instances::set_seed(seed.id, &snapshot, COMMIT, now)
+        let snapshot = format!("seed-{C1}");
+        db::instances::set_seed(seed.id, &snapshot, C1, now)
             .await
             .unwrap();
         db::instances::set_status(seed.id, "active", now)
@@ -2813,16 +2812,21 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             } else {
                 let failed = observation("failed", Event::TurnFailed {
                     run_id: run,
-                    error_class: Some("provider".into()),
-                    error_code: None,
+                    error_class: Some("provider_error".into()),
+                    error_code: Some("overloaded".into()),
                 });
                 crate::conn_relay::observed(NODE, &failed).await.unwrap();
-                assert_eq!(show(&s, task).await["attention"]["reason"], "turn_failed");
+                let failed_task = show(&s, task).await;
+                assert_eq!(failed_task["attention"]["reason"], "turn_failed");
+                assert_eq!(
+                    failed_task["attention"]["message"],
+                    "The agent turn failed in Conn (provider_error: overloaded)."
+                );
                 settle_refused_park(&app, instance).await;
             }
             let valid = ReceiptFile::Present(
                 json!({
-                    "candidate_commit": COMMIT,
+                    "candidate_commit": C2,
                     "check_results": [{"command": "cargo test", "status": "passed"}],
                     "verification_summary": "Checkout passed.",
                 })
@@ -2858,7 +2862,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert_eq!(review.kind, rpc::kind::TASK_TURN);
             assert_eq!(review.params["instance_id"], instance);
             assert_eq!(review.params["target"]["type"], "review");
-            assert_eq!(review.params["target"]["commit"], COMMIT);
+            assert_eq!(review.params["target"]["commit"], C2);
             assert_eq!(calls.next().unwrap().kind, rpc::kind::TASK_REVIEW_READY);
             let review_run = review.params["request_id"].as_str().unwrap();
             let mut approval = observation("review", Event::TurnFinished { run_id: review_run.into() });
@@ -2870,13 +2874,13 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 db::sql("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, ?2)")
                     .unwrap()
                     .bind(task.as_i64().unwrap())
-                    .bind(json!({"number": 1, "url": "https://github.com/acme/shop/pull/1", "commit": COMMIT}).to_string())
+                    .bind(json!({"number": 1, "url": "https://github.com/acme/shop/pull/1", "commit": C2}).to_string())
                     .statement()
                     .await
                     .unwrap();
             }
             crate::api::tests::finish_run(NODE, &approval, review_run, ReceiptFile::Present(json!({
-                "commit": COMMIT, "verdict": "approved", "blocking_findings": [],
+                "commit": C2, "verdict": "approved", "blocking_findings": [],
                 "title": "Fix checkout", "body": "The check passed."
             }).to_string())).await;
             if ending == "complete" {

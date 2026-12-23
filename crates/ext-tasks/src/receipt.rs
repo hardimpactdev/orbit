@@ -12,6 +12,12 @@ pub(crate) struct Delivery {
     verification_summary: String,
 }
 
+impl Delivery {
+    pub(crate) fn verification_summary(&self) -> &str {
+        &self.verification_summary
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Check {
     #[serde(deserialize_with = "nonblank")]
@@ -197,6 +203,8 @@ pub(crate) fn bounded(text: &str) -> String {
 pub(crate) fn clip(text: &str, max: usize) -> String {
     let line: String = text
         .chars()
+        // Each character contributes at least one byte. One extra detects truncation.
+        .take(max.saturating_add(1))
         .map(|c| {
             if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
                 ' '
