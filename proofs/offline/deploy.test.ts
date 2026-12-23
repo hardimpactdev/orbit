@@ -17,7 +17,7 @@ import {
 } from "../instance/evidence";
 import { Events, observe } from "../lib/api";
 import { revisions, station } from "../lib/apps";
-import { domain } from "../lib/https";
+import { domain, parseSamples } from "../lib/https";
 import { down } from "../lib/world";
 import type { World } from "../lib/incus";
 
@@ -211,6 +211,27 @@ function fixture() {
 }
 
 const sample = fixture();
+
+test("peer timestamps preserve leading zeros across a second boundary", () => {
+  const body = marker(world, "A");
+  const trace = parseSamples(
+    `1 1797984088.999999 1797984089.000009 0 200 ${body}\n` +
+      `2 1797984089.064864 1797984089.170830 0 200 ${body}`,
+  );
+  expect(trace.map((p) => [p.start, p.end])).toEqual([
+    [1797984088999, 1797984089000],
+    [1797984089064, 1797984089170],
+  ]);
+  expect(() => parseSamples(`1 1797984089.064 1797984089.170830 0 200 ${body}`)).toThrow(
+    "invalid peer timestamp",
+  );
+});
+
+test("the continuity check rejects overlapping requests even with valid responses", () => {
+  const cycle = structuredClone(sample);
+  cycle.trace[10].start = cycle.trace[9].end - 1;
+  expect(() => evidence(cycle)).toThrow("continuous serial HTTPS");
+});
 
 for (const delivered of [true, false]) {
   test(

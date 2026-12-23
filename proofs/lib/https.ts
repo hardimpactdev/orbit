@@ -23,17 +23,18 @@ mkdir /run/https
 cd /run/https
 cat >sample <<'SAMPLE'
 set -eu
+export LC_ALL=C
 cd /run/https
 i=0
 while true; do
   i=$((i+1))
   : >body
-  start=$(date +%s%3N)
+  start=$EPOCHREALTIME
   rc=0
   status=$(curl -q -s --noproxy '*' --resolve ${domain}:443:"$1" --cacert /run/production.crt \
     -H 'Cache-Control: no-cache' --connect-timeout 1 --max-time 2 --max-filesize 4096 \
     -o body -w '%{http_code}' https://${domain}/) || rc=$?
-  end=$(date +%s%3N)
+  end=$EPOCHREALTIME
   sha=$(sha256sum body)
   echo "$i $start $end $rc $status \${sha%% *}" >>"$2"
   if test "$2" = broken || test -f stop; then break; fi
@@ -48,15 +49,26 @@ systemd-run --unit=proof-https --property=RuntimeMaxSec=2400 /bin/bash /run/http
 }
 
 export function samples(w: World, file: "broken" | "trace"): Sample[] {
-  const content = exec(w, "allowed", ["cat", "/run/https/" + file]);
+  return parseSamples(exec(w, "allowed", ["cat", "/run/https/" + file]));
+}
+
+// Ubuntu 26.04's date +%s%3N drops leading fractional zeros before truncating.
+// Bash's EPOCHREALTIME gives six digits. Truncate to Date.now() precision.
+function milliseconds(timestamp: string) {
+  const parts = /^(\d+)\.(\d{3})\d{3}$/.exec(timestamp);
+  if (!parts) throw Error("invalid peer timestamp");
+  return Number(parts[1] + parts[2]);
+}
+
+export function parseSamples(content: string): Sample[] {
   if (!content) return [];
   return content.split("\n").map((line) => {
     const [sequence, start, end, exit, status, body_sha256] = line.split(" ");
     if (!/^[0-9a-f]{64}$/.test(body_sha256)) throw Error("invalid peer digest");
     return {
       sequence: +sequence,
-      start: +start,
-      end: +end,
+      start: milliseconds(start),
+      end: milliseconds(end),
       exit: +exit,
       status: +status,
       body_sha256,
