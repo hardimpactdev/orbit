@@ -19,6 +19,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import plistlib
 import shutil
 import subprocess
@@ -35,6 +36,7 @@ import chromium_runtime as cr  # noqa: E402
 import mini_sign_chromium_runtime as ms  # noqa: E402
 import test_chromium_runtime as tcr  # noqa: E402
 
+TEST_TEAM_ID = "TEAMID1234"
 SAMPLE_IDENTITY_SHA1 = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
 
 
@@ -64,13 +66,13 @@ if mode == "empty":
     print("     0 valid identities found")
     raise SystemExit(0)
 if mode == "revoked":
-    print('  1) {SAMPLE_IDENTITY_SHA1} "Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)" (CSSMERR_TP_CERT_REVOKED)')
+    print('  1) {SAMPLE_IDENTITY_SHA1} "Developer ID Application: Example Corp ({TEST_TEAM_ID})" (CSSMERR_TP_CERT_REVOKED)')
     raise SystemExit(0)
 if mode == "ambiguous":
-    print('  1) {SAMPLE_IDENTITY_SHA1} "Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)"')
-    print('  2) B1B2C3D4E5F60718293A4B5C6D7E8F9012345678 "Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)"')
+    print('  1) {SAMPLE_IDENTITY_SHA1} "Developer ID Application: Example Corp ({TEST_TEAM_ID})"')
+    print('  2) B1B2C3D4E5F60718293A4B5C6D7E8F9012345678 "Developer ID Application: Example Corp ({TEST_TEAM_ID})"')
     raise SystemExit(0)
-print('  1) {SAMPLE_IDENTITY_SHA1} "Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)"')
+print('  1) {SAMPLE_IDENTITY_SHA1} "Developer ID Application: Example Corp ({TEST_TEAM_ID})"')
 print("     1 valid identities found")
 """,
         encoding="utf-8",
@@ -224,12 +226,12 @@ if "--sign" in args:
 
     rec = {{
         "identifier": ident,
-        "team": "9SVJ4SYB9B",
+        "team": "{TEST_TEAM_ID}",
         "adhoc": False,
         "runtime": True,
         "timestamp": "15 Dec 2026 at 22:45:00",
         "authorities": [
-            "Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)",
+            "Developer ID Application: Example Corp ({TEST_TEAM_ID})",
             "Developer ID Certification Authority",
             "Apple Root CA",
         ],
@@ -434,7 +436,6 @@ class TestPython39AndIsolatedEmbeddability(unittest.TestCase):
 
             for bad_flag in (
                 ["--identity", "Developer ID"],
-                ["--team-id", "XXXXXXXXXX"],
                 ["--entitlements", "/tmp/evil.plist"],
                 ["--app-zip", "/tmp/app.zip"],
                 ["--source-commit", "0" * 40],
@@ -446,6 +447,8 @@ class TestPython39AndIsolatedEmbeddability(unittest.TestCase):
                         sys.executable,
                         "-I",
                         str(standalone),
+                        "--team-id",
+                        TEST_TEAM_ID,
                         "--cef-archive",
                         str(isolated_dir / "cef.tar.bz2"),
                         "--output-zip",
@@ -461,7 +464,8 @@ class TestPython39AndIsolatedEmbeddability(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertIn("unrecognized arguments", proc.stderr)
 
-            proc = subprocess.run(
+            # Missing --team-id is strictly refused
+            missing_team = subprocess.run(
                 [
                     sys.executable,
                     "-I",
@@ -477,14 +481,38 @@ class TestPython39AndIsolatedEmbeddability(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
+            self.assertNotEqual(missing_team.returncode, 0)
+            self.assertIn("--team-id", missing_team.stderr)
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(standalone),
+                    "--team-id",
+                    TEST_TEAM_ID,
+                    "--cef-archive",
+                    str(isolated_dir / "cef.tar.bz2"),
+                    "--output-zip",
+                    str(isolated_dir / "out.zip"),
+                ],
+                cwd=str(isolated_dir),
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
             self.assertEqual(proc.returncode, 1)
-            self.assertIn(ms.ERR_HOST_REFUSED, proc.stderr)
+            if sys.platform == "darwin" and platform.machine() == "arm64":
+                self.assertIn(ms.ERR_IDENTITY_UNAVAILABLE, proc.stderr)
+            else:
+                self.assertIn(ms.ERR_HOST_REFUSED, proc.stderr)
 
 
 class TestCompiledInConstantsMatchRepo(unittest.TestCase):
     def test_immutable_constants_match_conn_web_sources_and_cef_only_bounds(self) -> None:
         pin = cr.derive_cef_pin()
-        self.assertEqual(ms.TRUSTED_TEAM_ID, "9SVJ4SYB9B")
+        self.assertEqual(ms.validate_team_id(TEST_TEAM_ID), TEST_TEAM_ID)
         self.assertFalse(ms.COMMANDER_APP_SIGNING_ENABLED)
         self.assertEqual(ms.CEF_CRATE_VERSION, pin.cef_crate_version)
         self.assertEqual(ms.CEF_VERSION, pin.cef_version)
@@ -557,6 +585,7 @@ class TestMiniSigningPipelineOffline(unittest.TestCase):
         receipt = ms.run_signing_pipeline(
             cef_archive_path=tar_path,
             output_zip_path=out_zip,
+            team_id=TEST_TEAM_ID,
             receipt_json_path=receipt_p,
             _runtime=rt,
         )
@@ -568,14 +597,14 @@ class TestMiniSigningPipelineOffline(unittest.TestCase):
             receipt, out_zip, receipt_p, state_file = self._run_with_faults(work, pre_1980_mtimes=True)
             self.assertTrue(out_zip.is_file())
             self.assertTrue(receipt_p.is_file())
-            self.assertEqual(receipt["team_id"], "9SVJ4SYB9B")
+            self.assertEqual(receipt["team_id"], TEST_TEAM_ID)
             self.assertTrue(receipt["hardened_runtime"])
             self.assertTrue(receipt["library_validation_intact"])
             self.assertEqual(receipt["entitlements"], [])
             self.assertFalse(receipt["commander_app_signing_enabled"])
             self.assertEqual(len(receipt["signed_targets"]), 4)
             self.assertEqual(len(receipt["redistribution_notices"]), 3)
-            self.assertNotIn("Hard Impact", receipt_p.read_text(encoding="utf-8"))
+            self.assertNotIn("Example Corp", receipt_p.read_text(encoding="utf-8"))
 
             state = json.loads(state_file.read_text(encoding="utf-8"))
             self.assertEqual(

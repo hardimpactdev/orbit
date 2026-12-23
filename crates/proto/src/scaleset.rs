@@ -19,7 +19,7 @@ pub const RUNNER_VERSION: &str = "2.339.0";
 /// Default approved organization for the first bounded Scale Set proof.
 pub const APPROVED_ORGANIZATION: &str = "hardimpactdev";
 
-/// Verified GitHub App installation ID (`orbit-nckrtl`) on [`APPROVED_ORGANIZATION`].
+/// Verified GitHub App installation ID on [`APPROVED_ORGANIZATION`].
 pub const APPROVED_INSTALLATION_ID: i64 = 164_772_419;
 
 /// Approved repository (`owner/name`) for the first bounded Scale Set proof.

@@ -4,7 +4,8 @@
 //! `launchctl kickstart -k` ends the agent's whole process group, so the swap cannot be a child of the agent. It runs as
 //! its own one-shot LaunchDaemon `<unit>-install`, bootstrapped from a plist in the agent's state folder, from the
 //! running version's binary. The swap reads the agent's job through `launchctl print` and process binaries through
-//! `proc_pidpath`. A new binary must pass Apple Developer ID Application verification (team `9SVJ4SYB9B`,
+//! `proc_pidpath`. A new binary must pass Apple Developer ID Application verification (matching
+//! the running binary's TeamIdentifier or `ORBIT_APPLE_TEAM_ID`,
 //! approved Agent identifier, hardened runtime, secure timestamp, zero entitlements) before it is
 //! built in, so an arm64 Mac never activates an unsigned, tampered, or ad-hoc agent.
 

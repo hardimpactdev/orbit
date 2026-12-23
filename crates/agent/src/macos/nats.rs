@@ -98,6 +98,8 @@ impl MacContext {
         } else {
             self.vm_templates()
         };
+        let local_caps =
+            super::policy_config::discover_local_capabilities(Path::new(&self.state_dir));
         NodeState {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
@@ -133,6 +135,8 @@ impl MacContext {
             agent: None,
             boot_id: None,
             seq: 0,
+            extra_capabilities: local_caps.capabilities,
+            apple_signing_team_id: local_caps.apple_signing_team_id,
         }
     }
 
@@ -156,6 +160,8 @@ impl MacContext {
                 BTreeMap::from([(agent_install::PACKAGE.into(), version.clone())]),
             );
         }
+        let local_caps =
+            super::policy_config::discover_local_capabilities(Path::new(&self.state_dir));
         NodeState {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
@@ -191,6 +197,8 @@ impl MacContext {
             agent: None,
             boot_id: None,
             seq: 0,
+            extra_capabilities: local_caps.capabilities,
+            apple_signing_team_id: local_caps.apple_signing_team_id,
         }
     }
 
@@ -1159,11 +1167,17 @@ fn macos_signing_host_state(ctx: &MacContext) -> Result<app_sign::HostState, Act
                 home,
             }
         });
-    app_sign::HostState::from_live_host(ctx.node.clone(), host::console_uid(), primary_user)
+    app_sign::HostState::from_live_host(
+        ctx.node.clone(),
+        Path::new(&ctx.state_dir),
+        host::console_uid(),
+        primary_user,
+    )
 }
 
-/// Snapshots and validates physical `nick` host identity, root effective uid, active console uid,
-/// and distinct non-root `primary_user` for `macos.polar_release`.
+/// Snapshots and validates physical macOS delivery host identity, root-owned `ios-delivery.toml`,
+/// root effective uid, active console uid, and distinct non-root `primary_user` for
+/// `macos.polar_release`.
 fn macos_polar_host_state(ctx: &MacContext) -> Result<polar_release::HostState, ActionError> {
     let primary_user = ctx
         .primary_user
@@ -1178,7 +1192,12 @@ fn macos_polar_host_state(ctx: &MacContext) -> Result<polar_release::HostState, 
                 home,
             }
         });
-    polar_release::HostState::from_live_host(ctx.node.clone(), host::console_uid(), primary_user)
+    polar_release::HostState::from_live_host(
+        ctx.node.clone(),
+        Path::new(&ctx.state_dir),
+        host::console_uid(),
+        primary_user,
+    )
 }
 
 /// The uid VMPal commands run as: the `primary_user` under the root daemon, none in a developer's own run.
@@ -2409,16 +2428,17 @@ mod tests {
                 panic!("object upload must not run when host state is refused");
             }
         }
-        let mut mini_ctx = ctx();
-        mini_ctx.node = orbit_proto::macos_signing::SIGNING_HOST.into();
-        let err = macos_signing_host_state(&mini_ctx)
-            .expect_err("non-root agent must fail host state construction");
+        let mut signer_ctx = ctx();
+        signer_ctx.node = "signer-mac".into();
+        // Without apple-signing.toml present in state_dir, host state fails closed with HOST_REFUSED.
+        let err = macos_signing_host_state(&signer_ctx)
+            .expect_err("agent without apple-signing.toml must fail host state construction");
         assert_eq!(
             err.code(),
-            orbit_proto::macos_signing::error_code::SESSION_UNAVAILABLE
+            orbit_proto::macos_signing::error_code::HOST_REFUSED
         );
         let result = dispatch_order_with(
-            &mini_ctx,
+            &signer_ctx,
             action::MACOS_APP_SIGN,
             &json!({}),
             None,
@@ -2429,7 +2449,7 @@ mod tests {
         assert!(!result.ok);
         assert_eq!(
             result.error_code.as_deref(),
-            Some(orbit_proto::macos_signing::error_code::SESSION_UNAVAILABLE)
+            Some(orbit_proto::macos_signing::error_code::HOST_REFUSED)
         );
     }
 

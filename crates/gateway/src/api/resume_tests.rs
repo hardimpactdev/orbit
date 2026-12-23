@@ -423,6 +423,8 @@ async fn report(state: &TestState, installed: &[&str]) {
             agent: None,
             boot_id: None,
             seq: 0,
+            extra_capabilities: Vec::new(),
+            apple_signing_team_id: None,
             node: "n".into(),
             observed_at: Utc::now(),
             tool_names: Default::default(),

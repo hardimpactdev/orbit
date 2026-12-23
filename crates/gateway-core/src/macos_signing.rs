@@ -2,8 +2,10 @@
 //! `macos.app_sign`.
 //!
 //! This module is restricted to trusted Hub Rust release orchestration under strict control-plane
-//! authority ([`crate::access::has_control_plane_authority`]). Policy is compiled statically under
-//! `hardimpactdev/orbit`, team `9SVJ4SYB9B`, and node `mini`.
+//! authority ([`crate::access::has_control_plane_authority`]). Target signing node and Apple
+//! Developer Team ID are resolved dynamically from enrolled macOS nodes advertising
+//! `macos.app_sign` and optional Hub environment overrides (`ORBIT_APPLE_SIGNING_NODE`,
+//! `ORBIT_APPLE_TEAM_ID`).
 //!
 //! Closed release signing targets include:
 //! - **Remote Control** ([`ReleaseTarget::RemoteControl`], `Orbit Remote Control.app`,
@@ -30,8 +32,8 @@
 //! [`ApprovedRelease`], [`ApprovedBinaryRelease`], or [`ApprovedChromiumRelease`] binding an
 //! immutable `expected_input_sha256`.
 //!
-//! Artifacts travel exclusively through the existing JetStream object channels (`<prefix>-in-mini`
-//! and `<prefix>-out-mini`) with immutable byte-count and SHA-256 verification on both ends.
+//! Artifacts travel exclusively through the existing JetStream object channels (`<prefix>-in-<node>`
+//! and `<prefix>-out-<node>`) with immutable byte-count and SHA-256 verification on both ends.
 //! Sealed [`SignOrder`] payloads and SQLite `operations` records never store raw archive bytes.
 //!
 //! Two delivery modes share the exact same authorization, policy, locking, idempotency, and
@@ -42,7 +44,7 @@
 //! - **Durably retained signing** ([`sign_artifact_retained`] and variants): persists verified
 //!   signed output, `.sha256` sidecar, and authenticated `binding.json` in a caller-supplied Hub
 //!   private storage root **before** settling `succeeded`, allowing durable same-input retries to
-//!   load cryptographically verified bytes without re-dispatching to `mini`.
+//!   load cryptographically verified bytes without re-dispatching to the signing Mac.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
@@ -70,12 +72,13 @@ use orbit_proto::macos_signing::{
     AppSignOrder, AppSignReceipt, ApprovedBinary, ApprovedBundle, ApprovedChromium, ApprovedHelper,
     BINARY_RECEIPT_FIELDS, BinarySignOrder, BinarySignReceipt, CHROMIUM_RECEIPT_FIELDS,
     ChromiumSignOrder, ChromiumSignReceipt, DEVELOPER_ID_APPLICATION_OID, DEVELOPER_ID_CA_OID,
-    InputArchive, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_ARCHIVE_BYTES,
-    MAX_BINARY_EXTRACTED_BYTES, MAX_CEF_SIGNED_ZIP_BYTES, MAX_CEF_UPSTREAM_BYTES, ObjectKey,
-    SIGNING_HOST, Sha256Hex, SignOrder, SignReceipt, TRANSFER_TIMEOUT, TRUSTED_TEAM_ID,
-    is_valid_release_version, is_valid_source_commit,
+    InputArchive, MACOS_APP_SIGN_CAPABILITY, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
+    MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_CEF_SIGNED_ZIP_BYTES,
+    MAX_CEF_UPSTREAM_BYTES, ObjectKey, Sha256Hex, SignOrder, SignReceipt, TRANSFER_TIMEOUT,
+    is_valid_apple_team_id, is_valid_release_version, is_valid_source_commit,
 };
 use orbit_proto::object;
+use orbit_proto::polar_release::{MACOS_IOS_DELIVERY_CAPABILITY, POLAR_CI_ARTIFACT_CAPABILITY};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -100,15 +103,329 @@ use retention::{BINDING_SCHEMA_VERSION, RetainedBinding, RetainedTarget};
 /// The sole repository approved for Hub-dispatched macOS release signing.
 pub const APPROVED_REPOSITORY: &str = "hardimpactdev/orbit";
 
-/// The sole Apple Developer ID TeamIdentifier approved for Hub-dispatched release signing.
-pub const APPROVED_TEAM_ID: &str = TRUSTED_TEAM_ID;
+/// Optional Gateway env var pinning the macOS signing node name when multiple nodes advertise
+/// `macos.app_sign` (or during rolling upgrades before `apple-signing.toml` capability reporting).
+pub const ENV_APPLE_SIGNING_NODE: &str = "ORBIT_APPLE_SIGNING_NODE";
 
-/// The sole Orbit signing node approved for Hub-dispatched macOS release signing.
-pub const APPROVED_SIGNING_NODE: &str = SIGNING_HOST;
+/// Optional Gateway env var pinning the expected 10-char Apple Developer Team ID (`[A-Z0-9]{10}`).
+pub const ENV_APPLE_TEAM_ID: &str = "ORBIT_APPLE_TEAM_ID";
 
-/// Required Apple certificate class resolved on `mini` for [`APPROVED_TEAM_ID`] (no personal
-/// certificate display name is assumed or hardcoded).
+/// Optional Gateway env var pinning the macOS iOS delivery node name when multiple nodes advertise
+/// `macos.ios_delivery`.
+pub const ENV_IOS_DELIVERY_NODE: &str = "ORBIT_IOS_DELIVERY_NODE";
+
+/// Required Apple certificate class resolved on the signing Mac (no personal certificate display
+/// name is assumed or hardcoded).
 pub const APPROVED_CERTIFICATE_CLASS: &str = "Developer ID Application";
+
+/// Resolved macOS signing target node and verified Apple Team ID for one dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSigningTarget {
+    pub node: String,
+    pub team_id: String,
+}
+
+/// Reads optional `ORBIT_APPLE_SIGNING_NODE` override from the Gateway environment.
+#[must_use]
+pub fn configured_apple_signing_node() -> Option<String> {
+    std::env::var(ENV_APPLE_SIGNING_NODE)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Reads optional `ORBIT_APPLE_TEAM_ID` override from the Gateway environment, failing closed if
+/// set to a malformed Team ID.
+///
+/// # Errors
+/// Returns an error if `ORBIT_APPLE_TEAM_ID` is set and not a valid 10-char `[A-Z0-9]{10}` ID.
+pub fn configured_apple_team_id() -> Result<Option<String>, String> {
+    match std::env::var(ENV_APPLE_TEAM_ID) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if !is_valid_apple_team_id(trimmed) {
+                return Err(format!(
+                    "{ENV_APPLE_TEAM_ID} must be a 10-character uppercase alphanumeric Apple Team ID"
+                ));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(format!("{ENV_APPLE_TEAM_ID} must be valid UTF-8")),
+    }
+}
+
+/// Reads optional `ORBIT_IOS_DELIVERY_NODE` override from the Gateway environment.
+#[must_use]
+pub fn configured_ios_delivery_node() -> Option<String> {
+    std::env::var(ENV_IOS_DELIVERY_NODE)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves the active macOS signing node name from `ORBIT_APPLE_SIGNING_NODE` or capability-based
+/// node discovery (`macos.app_sign`), without requiring `apple_signing_team_id` to already be
+/// reported (suitable for readiness/presence checks before signing).
+///
+/// # Errors
+/// Fails closed if zero or multiple nodes match or if the selected node is not a managed macOS agent.
+pub async fn resolve_signing_node_name(state: &AppState) -> Result<String, SignError> {
+    let nodes = db::list_nodes(None, 1024)
+        .await
+        .map_err(|err| SignError::Internal(err.to_string()))?;
+
+    if let Some(explicit) = configured_apple_signing_node() {
+        let Some(node) = nodes.iter().find(|n| n.name == explicit) else {
+            return Err(SignError::NodeUnavailable {
+                code: "node.not_found",
+                message: format!("configured signing node {explicit} is not registered"),
+            });
+        };
+        if node.platform != "macos" || !node.agent {
+            return Err(SignError::NodeUnavailable {
+                code: error_code::HOST_REFUSED,
+                message: format!(
+                    "configured signing node {} must be a managed macOS agent node (platform={}, agent={})",
+                    node.name, node.platform, node.agent
+                ),
+            });
+        }
+        return Ok(node.name.clone());
+    }
+
+    let mut candidates: Vec<&crate::db::Node> = nodes
+        .iter()
+        .filter(|n| {
+            state
+                .node_states
+                .known_roles(&n.name)
+                .supports(MACOS_APP_SIGN_CAPABILITY)
+        })
+        .collect();
+    if candidates.len() > 1 {
+        let mac_online: Vec<&crate::db::Node> = candidates
+            .iter()
+            .copied()
+            .filter(|n| n.platform == "macos" && n.agent && state.presence.is_online(&n.name))
+            .collect();
+        if !mac_online.is_empty() {
+            candidates = mac_online;
+        }
+    }
+    match candidates.len() {
+        0 => Err(SignError::NodeUnavailable {
+            code: "node.not_found",
+            message: format!(
+                "no registered macOS node advertises {MACOS_APP_SIGN_CAPABILITY} (configure apple-signing.toml on your signing Mac or set {ENV_APPLE_SIGNING_NODE})"
+            ),
+        }),
+        1 => {
+            let node = candidates[0];
+            if node.platform != "macos" || !node.agent {
+                return Err(SignError::NodeUnavailable {
+                    code: error_code::HOST_REFUSED,
+                    message: format!(
+                        "signing node {} must be a managed macOS agent node (platform={}, agent={})",
+                        node.name, node.platform, node.agent
+                    ),
+                });
+            }
+            Ok(node.name.clone())
+        }
+        _ => {
+            let mut names: Vec<&str> = candidates.iter().map(|n| n.name.as_str()).collect();
+            names.sort_unstable();
+            Err(SignError::PolicyViolation(format!(
+                "multiple macOS nodes advertise {MACOS_APP_SIGN_CAPABILITY} ({}); set {ENV_APPLE_SIGNING_NODE} to select one",
+                names.join(", ")
+            )))
+        }
+    }
+}
+
+/// Resolves the active macOS signing node and its verified Apple Team ID from `ORBIT_APPLE_SIGNING_NODE`
+/// or capability-based node discovery (`macos.app_sign`), reconciling against `ORBIT_APPLE_TEAM_ID`.
+///
+/// # Errors
+/// Fails closed if zero or multiple nodes match, if `ORBIT_APPLE_TEAM_ID` is malformed or disagrees
+/// with the signing node's advertised Team ID, or if no valid Team ID can be determined.
+pub async fn resolve_signing_node(state: &AppState) -> Result<ResolvedSigningTarget, SignError> {
+    let env_team_id = configured_apple_team_id().map_err(SignError::PolicyViolation)?;
+    let selected_name = resolve_signing_node_name(state).await?;
+
+    let known = state.node_states.known_roles(&selected_name);
+    let advertised_team = match known.apple_signing_team_id.as_deref() {
+        Some(raw) => {
+            if !is_valid_apple_team_id(raw) {
+                return Err(SignError::PolicyViolation(format!(
+                    "signing node {selected_name} advertised invalid apple_signing_team_id"
+                )));
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
+
+    let team_id = match (advertised_team, env_team_id) {
+        (Some(adv), Some(env_id)) => {
+            if adv != env_id {
+                return Err(SignError::PolicyViolation(format!(
+                    "signing node {selected_name} advertised team_id {adv} which disagrees with {ENV_APPLE_TEAM_ID} ({env_id})"
+                )));
+            }
+            adv
+        }
+        (Some(adv), None) => adv,
+        (None, Some(env_id)) => env_id,
+        (None, None) => {
+            return Err(SignError::PolicyViolation(format!(
+                "signing node {selected_name} has not advertised apple_signing_team_id and {ENV_APPLE_TEAM_ID} is not set"
+            )));
+        }
+    };
+
+    Ok(ResolvedSigningTarget {
+        node: selected_name,
+        team_id,
+    })
+}
+
+/// Resolves the expected Apple Team ID for signed macOS app delivery from `ORBIT_APPLE_TEAM_ID`
+/// or the discovered signing node's advertised `apple_signing_team_id`.
+///
+/// # Errors
+/// Fails closed if `ORBIT_APPLE_TEAM_ID` is malformed or neither source provides a valid Team ID.
+pub async fn resolve_signing_team_id(state: &AppState) -> Result<String, String> {
+    if let Some(env_id) = configured_apple_team_id()? {
+        return Ok(env_id);
+    }
+    resolve_signing_node(state)
+        .await
+        .map(|target| target.team_id)
+        .map_err(|err| err.to_string())
+}
+
+/// Synchronous best-effort hint for the configured or uniquely discovered macOS signing node.
+///
+/// Prefers `ORBIT_APPLE_SIGNING_NODE`, then the unique node advertising `macos.app_sign`
+/// (narrowing to online nodes if multiple advertise the capability).
+#[must_use]
+pub fn signing_node_hint(state: &AppState) -> Option<String> {
+    if let Some(explicit) = configured_apple_signing_node() {
+        return Some(explicit);
+    }
+    let mut candidates = state
+        .node_states
+        .nodes_supporting(MACOS_APP_SIGN_CAPABILITY);
+    if candidates.len() > 1 {
+        let online: Vec<String> = candidates
+            .iter()
+            .filter(|name| state.presence.is_online(name))
+            .cloned()
+            .collect();
+        if online.len() == 1 {
+            return online.into_iter().next();
+        }
+    }
+    if candidates.len() == 1 {
+        candidates.pop()
+    } else {
+        None
+    }
+}
+
+/// Synchronous best-effort hint for the configured or uniquely discovered macOS iOS delivery node.
+#[must_use]
+pub fn ios_delivery_node_hint(state: &AppState) -> Option<String> {
+    if let Some(explicit) = configured_ios_delivery_node() {
+        return Some(explicit);
+    }
+    for cap in [MACOS_IOS_DELIVERY_CAPABILITY, POLAR_CI_ARTIFACT_CAPABILITY] {
+        let mut candidates = state.node_states.nodes_supporting(cap);
+        if candidates.len() > 1 {
+            let online: Vec<String> = candidates
+                .iter()
+                .filter(|name| state.presence.is_online(name))
+                .cloned()
+                .collect();
+            if online.len() == 1 {
+                return online.into_iter().next();
+            }
+        }
+        if candidates.len() == 1 {
+            return candidates.pop();
+        }
+    }
+    None
+}
+
+/// Resolves the macOS iOS delivery node from `ORBIT_IOS_DELIVERY_NODE` or capability-based node
+/// discovery (`macos.ios_delivery`, with transition fallback to `macos.polar_release.ci_artifact`).
+///
+/// # Errors
+/// Fails closed if zero or multiple nodes match.
+pub async fn resolve_ios_delivery_node(state: &AppState) -> Result<String, String> {
+    let nodes = db::list_nodes(None, 1024)
+        .await
+        .map_err(|err| err.to_string())?;
+    if let Some(explicit) = configured_ios_delivery_node() {
+        let Some(node) = nodes.iter().find(|n| n.name == explicit) else {
+            return Err(format!(
+                "configured iOS delivery node {explicit} is not registered"
+            ));
+        };
+        if node.platform != "macos" || !node.agent {
+            return Err(format!(
+                "configured iOS delivery node {} must be a managed macOS agent node",
+                node.name
+            ));
+        }
+        return Ok(node.name.clone());
+    }
+
+    let select_by_cap = |cap: &str| -> Vec<String> {
+        let mut matches: Vec<String> = nodes
+            .iter()
+            .filter(|n| n.platform == "macos" && n.agent)
+            .filter(|n| state.node_states.known_roles(&n.name).supports(cap))
+            .map(|n| n.name.clone())
+            .collect();
+        if matches.len() > 1 {
+            let online: Vec<String> = matches
+                .iter()
+                .filter(|name| state.presence.is_online(name))
+                .cloned()
+                .collect();
+            if !online.is_empty() {
+                matches = online;
+            }
+        }
+        matches
+    };
+
+    let mut candidates = select_by_cap(MACOS_IOS_DELIVERY_CAPABILITY);
+    if candidates.is_empty() {
+        // Rolling-upgrade fallback while nodes transition to ios-delivery.toml.
+        candidates = select_by_cap(POLAR_CI_ARTIFACT_CAPABILITY);
+    }
+    match candidates.len() {
+        0 => Err(format!(
+            "no registered macOS node advertises {MACOS_IOS_DELIVERY_CAPABILITY} (configure ios-delivery.toml or set {ENV_IOS_DELIVERY_NODE})"
+        )),
+        1 => Ok(candidates.remove(0)),
+        _ => {
+            candidates.sort();
+            Err(format!(
+                "multiple macOS nodes advertise iOS delivery ({}); set {ENV_IOS_DELIVERY_NODE} to select one",
+                candidates.join(", ")
+            ))
+        }
+    }
+}
 
 /// Required Apple Developer ID Certification Authority intermediate OID.
 pub const APPROVED_DEVELOPER_ID_CA_OID: &str = DEVELOPER_ID_CA_OID;
@@ -209,7 +526,7 @@ pub mod error_code {
     pub const CALLER_FORBIDDEN: &str = "macos_signing.caller_forbidden";
     /// Agent receipt was malformed or violated the approved Hub policy or sent order.
     pub const BAD_RECEIPT: &str = "macos_signing.bad_receipt";
-    /// Signed archive in `mini`'s out-bucket or Hub retained storage was missing or unreadable.
+    /// Signed archive in the signing node's out-bucket or Hub retained storage was missing or unreadable.
     pub const OUTPUT_UNAVAILABLE: &str = "macos_signing.output_unavailable";
     /// Signed archive bytes did not match receipt size, SHA-256, format, or security invariants.
     pub const OUTPUT_MISMATCH: &str = "macos_signing.output_mismatch";
@@ -270,12 +587,8 @@ pub struct ApprovedPolicy {
     pub id: &'static str,
     /// Sole approved source repository (`hardimpactdev/orbit`).
     pub repository: &'static str,
-    /// Sole approved signing node (`mini`).
-    pub signing_node: &'static str,
-    /// Sole approved Apple Developer TeamIdentifier (`9SVJ4SYB9B`).
-    pub team_id: &'static str,
-    /// Required Apple certificate class (`Developer ID Application`), resolved on `mini` by team
-    /// and OIDs without hardcoding a personal display name.
+    /// Required Apple certificate class (`Developer ID Application`), resolved on the signing Mac
+    /// by configured team and OIDs without hardcoding a personal display name.
     pub certificate_class: &'static str,
     /// Required Apple Developer ID CA intermediate OID.
     pub developer_id_ca_oid: &'static str,
@@ -297,10 +610,6 @@ pub struct ApprovedBinaryPolicy {
     pub id: &'static str,
     /// Sole approved source repository (`hardimpactdev/orbit`).
     pub repository: &'static str,
-    /// Sole approved signing node (`mini`).
-    pub signing_node: &'static str,
-    /// Sole approved Apple Developer TeamIdentifier (`9SVJ4SYB9B`).
-    pub team_id: &'static str,
     /// Required Apple certificate class (`Developer ID Application`).
     pub certificate_class: &'static str,
     /// Required Apple Developer ID CA intermediate OID.
@@ -320,10 +629,6 @@ pub struct ApprovedChromiumPolicy {
     pub id: &'static str,
     /// Sole approved source repository (`hardimpactdev/orbit`).
     pub repository: &'static str,
-    /// Sole approved signing node (`mini`).
-    pub signing_node: &'static str,
-    /// Sole approved Apple Developer TeamIdentifier (`9SVJ4SYB9B`).
-    pub team_id: &'static str,
     /// Required Apple certificate class (`Developer ID Application`).
     pub certificate_class: &'static str,
     /// Required Apple Developer ID CA intermediate OID.
@@ -338,8 +643,6 @@ const AGENT_STATION_POLICY: ApprovedPolicy = ApprovedPolicy {
     target: ReleaseTarget::AgentStation,
     id: "agent-station",
     repository: APPROVED_REPOSITORY,
-    signing_node: APPROVED_SIGNING_NODE,
-    team_id: APPROVED_TEAM_ID,
     certificate_class: APPROVED_CERTIFICATE_CLASS,
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
@@ -359,8 +662,6 @@ const COMMANDER_POLICY: ApprovedPolicy = ApprovedPolicy {
     target: ReleaseTarget::Commander,
     id: "commander",
     repository: APPROVED_REPOSITORY,
-    signing_node: APPROVED_SIGNING_NODE,
-    team_id: APPROVED_TEAM_ID,
     certificate_class: APPROVED_CERTIFICATE_CLASS,
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
@@ -372,8 +673,6 @@ const ORBIT_APP_POLICY: ApprovedPolicy = ApprovedPolicy {
     target: ReleaseTarget::OrbitApp,
     id: "orbit-app",
     repository: APPROVED_REPOSITORY,
-    signing_node: APPROVED_SIGNING_NODE,
-    team_id: APPROVED_TEAM_ID,
     certificate_class: APPROVED_CERTIFICATE_CLASS,
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
@@ -385,8 +684,6 @@ const ORBIT_AGENT_POLICY: ApprovedPolicy = ApprovedPolicy {
     target: ReleaseTarget::OrbitAgent,
     id: "orbit-agent",
     repository: APPROVED_REPOSITORY,
-    signing_node: APPROVED_SIGNING_NODE,
-    team_id: APPROVED_TEAM_ID,
     certificate_class: APPROVED_CERTIFICATE_CLASS,
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
@@ -398,8 +695,6 @@ const DARWIN_TECHNICIAN_POLICY: ApprovedBinaryPolicy = ApprovedBinaryPolicy {
     target: BinaryTarget::DarwinTechnician,
     id: "darwin-technician",
     repository: APPROVED_REPOSITORY,
-    signing_node: APPROVED_SIGNING_NODE,
-    team_id: APPROVED_TEAM_ID,
     certificate_class: APPROVED_CERTIFICATE_CLASS,
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
@@ -410,8 +705,6 @@ const CHROMIUM_CEF_ARM64_POLICY: ApprovedChromiumPolicy = ApprovedChromiumPolicy
     target: ChromiumTarget::CefFrameworkArm64,
     id: "chromium-cef-arm64",
     repository: APPROVED_REPOSITORY,
-    signing_node: APPROVED_SIGNING_NODE,
-    team_id: APPROVED_TEAM_ID,
     certificate_class: APPROVED_CERTIFICATE_CLASS,
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
@@ -473,7 +766,6 @@ impl ChromiumTarget {
 
 fn verify_common_policy_identity(
     certificate_class: &str,
-    team_id: &str,
     ca_oid: &str,
     app_oid: &str,
 ) -> Result<(), String> {
@@ -482,17 +774,18 @@ fn verify_common_policy_identity(
             "unexpected certificate class {certificate_class:?}"
         ));
     }
-    if team_id != APPROVED_TEAM_ID {
-        return Err(format!("unexpected team_id {team_id:?}"));
-    }
     if ca_oid != APPROVED_DEVELOPER_ID_CA_OID || app_oid != APPROVED_DEVELOPER_ID_APPLICATION_OID {
         return Err("unexpected Developer ID certificate OIDs".into());
     }
     Ok(())
 }
 
-fn verify_designated_requirement(identifier: &str, requirement: &str) -> Result<(), String> {
-    let expected = orbit_proto::macos_signing::designated_requirement_for(identifier);
+fn verify_designated_requirement(
+    identifier: &str,
+    team_id: &str,
+    requirement: &str,
+) -> Result<(), String> {
+    let expected = orbit_proto::macos_signing::designated_requirement_for(identifier, team_id);
     if requirement != expected {
         return Err(format!(
             "designated requirement for {identifier:?} does not match approved policy"
@@ -562,11 +855,11 @@ impl ApprovedPolicy {
 
     /// Strict Apple Developer ID designated requirement for this policy's outer bundle.
     #[must_use]
-    pub fn designated_requirement(&self) -> String {
-        self.bundle.designated_requirement()
+    pub fn designated_requirement(&self, team_id: &str) -> String {
+        self.bundle.designated_requirement(team_id)
     }
 
-    /// Verifies this static policy enforces the approved certificate class, team, Developer ID
+    /// Verifies this static policy enforces the approved certificate class, Developer ID
     /// OIDs, exact helper set, strict entitlements (at most `allow-jit` on `conn-cef-renderer`,
     /// zero everywhere else, library validation always enabled), and bundle/helper designated
     /// requirements.
@@ -574,13 +867,17 @@ impl ApprovedPolicy {
     /// # Errors
     /// Returns a diagnostic if any static policy invariant is inconsistent.
     pub fn verify_requirements(&self) -> Result<(), String> {
+        const SAMPLE_TEAM_ID: &str = "TEAMID1234";
         verify_common_policy_identity(
             self.certificate_class,
-            self.team_id,
             self.developer_id_ca_oid,
             self.developer_id_application_oid,
         )?;
-        verify_designated_requirement(self.bundle_id(), &self.designated_requirement())?;
+        verify_designated_requirement(
+            self.bundle_id(),
+            SAMPLE_TEAM_ID,
+            &self.designated_requirement(SAMPLE_TEAM_ID),
+        )?;
         if !self.bundle.allowed_entitlements().is_empty() {
             return Err(format!(
                 "outer bundle {:?} must have zero entitlements",
@@ -600,7 +897,8 @@ impl ApprovedPolicy {
             for &helper in layout {
                 verify_designated_requirement(
                     helper.identifier(),
-                    &helper.designated_requirement(),
+                    SAMPLE_TEAM_ID,
+                    &helper.designated_requirement(SAMPLE_TEAM_ID),
                 )?;
                 let expected_entitlements: &[&str] = match helper {
                     ApprovedHelper::ConnCefRenderer | ApprovedHelper::ConnCefHostRenderer => {
@@ -665,26 +963,30 @@ impl ApprovedBinaryPolicy {
 
     /// Strict Apple Developer ID designated requirement for this standalone executable.
     #[must_use]
-    pub fn designated_requirement(&self) -> String {
-        self.binary.designated_requirement()
+    pub fn designated_requirement(&self, team_id: &str) -> String {
+        self.binary.designated_requirement(team_id)
     }
 
-    /// Verifies this static policy enforces the approved certificate class, team, Developer ID
+    /// Verifies this static policy enforces the approved certificate class, Developer ID
     /// OIDs, and binary designated requirement.
     ///
     /// # Errors
     /// Returns a diagnostic if any static policy invariant is inconsistent.
     pub fn verify_requirements(&self) -> Result<(), String> {
+        const SAMPLE_TEAM_ID: &str = "TEAMID1234";
         verify_common_policy_identity(
             self.certificate_class,
-            self.team_id,
             self.developer_id_ca_oid,
             self.developer_id_application_oid,
         )?;
         if !self.binary.allowed_entitlements().is_empty() {
             return Err("standalone binary must have zero entitlements".into());
         }
-        verify_designated_requirement(self.identifier(), &self.designated_requirement())
+        verify_designated_requirement(
+            self.identifier(),
+            SAMPLE_TEAM_ID,
+            &self.designated_requirement(SAMPLE_TEAM_ID),
+        )
     }
 }
 
@@ -796,31 +1098,36 @@ impl ApprovedChromiumPolicy {
 
     /// Strict Apple Developer ID designated requirement for the outer framework bundle.
     #[must_use]
-    pub fn designated_requirement(&self) -> String {
-        self.chromium.designated_requirement()
+    pub fn designated_requirement(&self, team_id: &str) -> String {
+        self.chromium.designated_requirement(team_id)
     }
 
-    /// Verifies this static policy enforces the approved certificate class, team, Developer ID
+    /// Verifies this static policy enforces the approved certificate class, Developer ID
     /// OIDs, pinned upstream digest/size, zero entitlements, static GitHub release URL, and
     /// designated requirements for every signed framework Mach-O.
     ///
     /// # Errors
     /// Returns a diagnostic if any static policy invariant is inconsistent.
     pub fn verify_requirements(&self) -> Result<(), String> {
+        const SAMPLE_TEAM_ID: &str = "TEAMID1234";
         verify_common_policy_identity(
             self.certificate_class,
-            self.team_id,
             self.developer_id_ca_oid,
             self.developer_id_application_oid,
         )?;
         if !self.chromium.allowed_entitlements().is_empty() {
             return Err("standalone Chromium runtime must have zero entitlements".into());
         }
-        verify_designated_requirement(self.identifier(), &self.designated_requirement())?;
+        verify_designated_requirement(
+            self.identifier(),
+            SAMPLE_TEAM_ID,
+            &self.designated_requirement(SAMPLE_TEAM_ID),
+        )?;
         for &ident in self.signed_identifiers() {
             verify_designated_requirement(
                 ident,
-                &orbit_proto::macos_signing::designated_requirement_for(ident),
+                SAMPLE_TEAM_ID,
+                &orbit_proto::macos_signing::designated_requirement_for(ident, SAMPLE_TEAM_ID),
             )?;
         }
         if Sha256Hex::parse(self.upstream_sha256()).is_none() {
@@ -1403,16 +1710,6 @@ impl ApprovedArtifact {
         }
     }
 
-    /// Sole approved signing node (`mini`).
-    #[must_use]
-    pub const fn signing_node(&self) -> &'static str {
-        match self {
-            Self::App(release) => release.policy().signing_node,
-            Self::Binary(release) => release.policy().signing_node,
-            Self::Chromium(release) => release.policy().signing_node,
-        }
-    }
-
     /// Semantic release version for `.app` bundles, or `None` for standalone binaries / Chromium.
     #[must_use]
     pub fn release_version(&self) -> Option<&str> {
@@ -1643,7 +1940,7 @@ impl SignedArtifact {
         }
     }
 
-    /// Verified Apple Developer ID TeamIdentifier (`9SVJ4SYB9B`).
+    /// Verified Apple Developer ID TeamIdentifier (`[A-Z0-9]{10}`).
     #[must_use]
     pub fn team_id(&self) -> &str {
         match &self.receipt {
@@ -3002,7 +3299,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
             });
         }
 
-        let expected_bucket = object::out_bucket(&state.subject_prefix, app_policy.signing_node);
+        let expected_bucket = object::out_bucket(&state.subject_prefix, &op.node);
         let (receipt, stored_source_commit) = validate_retained_operation_and_result(
             &artifact,
             &op,
@@ -3147,7 +3444,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         });
     }
 
-    let expected_bucket = object::out_bucket(&state.subject_prefix, binary_policy.signing_node);
+    let expected_bucket = object::out_bucket(&state.subject_prefix, &op.node);
     let (receipt, stored_source_commit) = validate_retained_operation_and_result(
         &artifact,
         &op,
@@ -3294,7 +3591,7 @@ pub async fn verify_retained_station_signing(
     .with_bundle_id(operation.input["bundle_id"].as_str().unwrap_or_default())
     .map_err(|_| bad("stored Station identity is not approved"))?;
     let artifact = ApprovedArtifact::App(release);
-    let expected_bucket = object::out_bucket(&state.subject_prefix, artifact.signing_node());
+    let expected_bucket = object::out_bucket(&state.subject_prefix, &operation.node);
     let (receipt, _) = validate_retained_operation_and_result(
         &artifact,
         operation,
@@ -3647,12 +3944,14 @@ where
         .await;
     }
 
-    let signing_node = request.artifact.signing_node();
+    let target = resolve_signing_node(state).await?;
+    let signing_node = target.node;
+    let signing_team_id = target.team_id;
     let format = request.artifact.archive_format();
-    ensure_signing_node_ready(state, signing_node).await?;
+    ensure_signing_node_ready(state, &signing_node).await?;
 
-    // Validate/prepare the caller-supplied Hub private storage root before claiming `mini` or
-    // staging bytes into NATS so unsafe or unwritable roots fail fast without side effects.
+    // Validate/prepare the caller-supplied Hub private storage root before claiming the signing
+    // node or staging bytes into NATS so unsafe or unwritable roots fail fast without side effects.
     if let Some(root) = storage_root {
         let root_owned = root.to_path_buf();
         match tokio::time::timeout(
@@ -3679,7 +3978,7 @@ where
 
     let signing_claim = state
         .locks
-        .try_claim([Key::new(ResourceKind::MacosSigning, signing_node)])
+        .try_claim([Key::new(ResourceKind::MacosSigning, &signing_node)])
         .map_err(|_| {
             SignError::Busy(format!(
                 "signing node {signing_node} already has an active macOS release signing operation"
@@ -3690,7 +3989,7 @@ where
     let output_object = fresh_object_key("sign-out")?;
     let mut staging_guard = StagingCleanupGuard {
         state: state.clone(),
-        node: signing_node,
+        node: signing_node.clone(),
         object: Some(input_object.clone()),
         timeout: timeouts.cleanup,
     };
@@ -3703,7 +4002,7 @@ where
         let mut checked_input = sniff_archive_reader(input, format).await?;
         objects::put_verified_for_node(
             state,
-            signing_node,
+            &signing_node,
             input_object.as_str(),
             &mut checked_input,
             input_limit,
@@ -3726,7 +4025,7 @@ where
         Ok(Err(err)) => {
             delete_object_bounded(
                 state,
-                Place::In(signing_node),
+                Place::In(&signing_node),
                 input_object.as_str(),
                 timeouts.cleanup,
             )
@@ -3737,7 +4036,7 @@ where
         Err(_) => {
             delete_object_bounded(
                 state,
-                Place::In(signing_node),
+                Place::In(&signing_node),
                 input_object.as_str(),
                 timeouts.cleanup,
             )
@@ -3755,7 +4054,7 @@ where
     {
         delete_object_bounded(
             state,
-            Place::In(signing_node),
+            Place::In(&signing_node),
             input_object.as_str(),
             timeouts.cleanup,
         )
@@ -3776,7 +4075,7 @@ where
     ) {
         delete_object_bounded(
             state,
-            Place::In(signing_node),
+            Place::In(&signing_node),
             input_object.as_str(),
             timeouts.cleanup,
         )
@@ -3790,7 +4089,7 @@ where
 
     match tokio::time::timeout(
         timeouts.transfer,
-        objects::ensure_out_bucket(state, signing_node),
+        objects::ensure_out_bucket(state, &signing_node),
     )
     .await
     {
@@ -3798,7 +4097,7 @@ where
         Ok(Err(err)) => {
             delete_object_bounded(
                 state,
-                Place::In(signing_node),
+                Place::In(&signing_node),
                 input_object.as_str(),
                 timeouts.cleanup,
             )
@@ -3812,7 +4111,7 @@ where
         Err(_) => {
             delete_object_bounded(
                 state,
-                Place::In(signing_node),
+                Place::In(&signing_node),
                 input_object.as_str(),
                 timeouts.cleanup,
             )
@@ -3837,7 +4136,7 @@ where
     if let Err(err) = validate_sign_order(&request.artifact, &order) {
         delete_object_bounded(
             state,
-            Place::In(signing_node),
+            Place::In(&signing_node),
             input_object.as_str(),
             timeouts.cleanup,
         )
@@ -3854,6 +4153,7 @@ where
     let fingerprint = artifact_fingerprint(&request.artifact, input_sha256.as_str(), written.bytes);
     let op_input = build_operation_input(
         &request.artifact,
+        &signing_team_id,
         &input_object,
         &input_sha256,
         written.bytes,
@@ -3863,7 +4163,7 @@ where
 
     let op = match record_keyed_operation(
         caller,
-        signing_node,
+        &signing_node,
         &request.idempotency_key,
         fingerprint.clone(),
         op_input,
@@ -3874,7 +4174,7 @@ where
         Err(err) => {
             delete_object_bounded(
                 state,
-                Place::In(signing_node),
+                Place::In(&signing_node),
                 input_object.as_str(),
                 timeouts.cleanup,
             )
@@ -3886,8 +4186,8 @@ where
 
     // Ownership of cleanup and both claims transfers atomically to the spawned Operation task.
     // Dropping this caller future (for example on client disconnect) detaches the spawned task
-    // without releasing `mini` or the idempotency key until the operation, retention (when enabled),
-    // and cleanup settle.
+    // without releasing the signing node or the idempotency key until the operation, retention
+    // (when enabled), and cleanup settle.
     staging_guard.disarm();
     let (artifact_tx, artifact_rx) = oneshot::channel();
     let op_id = op.id;
@@ -3896,6 +4196,8 @@ where
     let job_caller_scope = caller.idempotency_scope.clone();
     let job_fingerprint = fingerprint;
     let job_retention_root = storage_root.map(Path::to_path_buf);
+    let job_signing_node = signing_node;
+    let job_signing_team_id = signing_team_id;
     let claims = (signing_claim, key_claim);
 
     let settled = operations::run_held_and_wait(state, op, claims, move |s| async move {
@@ -3904,6 +4206,8 @@ where
             execute_signing_job(
                 &s,
                 op_id,
+                &job_signing_node,
+                &job_signing_team_id,
                 &job_caller_scope,
                 &job_fingerprint,
                 &job_request,
@@ -3927,14 +4231,14 @@ where
         // Always clean up both transfer objects on success, failure, timeout, or caller disconnect.
         delete_object_bounded(
             &s,
-            Place::In(signing_node),
+            Place::In(&job_signing_node),
             order_input(&job_order).object.as_str(),
             timeouts.cleanup,
         )
         .await;
         delete_object_bounded(
             &s,
-            Place::Out(signing_node),
+            Place::Out(&job_signing_node),
             order_output_object(&job_order).as_str(),
             timeouts.cleanup,
         )
@@ -4063,6 +4367,7 @@ enum ExpectedResultState {
 
 fn build_operation_input(
     artifact: &ApprovedArtifact,
+    team_id: &str,
     input_object: &ObjectKey,
     input_sha256: &Sha256Hex,
     input_bytes: u64,
@@ -4076,7 +4381,7 @@ fn build_operation_input(
                 "policy": policy.id,
                 "bundle": policy.bundle,
                 "bundle_id": release.bundle_id(),
-                "team_id": policy.team_id,
+                "team_id": team_id,
                 "helpers": release.helpers(),
                 "repository": release.repository(),
                 "release_version": release.release_version(),
@@ -4103,7 +4408,7 @@ fn build_operation_input(
                 "binary": policy.binary,
                 "binary_name": policy.binary_name(),
                 "identifier": release.identifier,
-                "team_id": policy.team_id,
+                "team_id": team_id,
                 "repository": release.repository(),
                 "source_commit": release.source_commit(),
                 "input": {
@@ -4124,7 +4429,7 @@ fn build_operation_input(
                 "package_root_name": policy.package_root_name(),
                 "framework_name": policy.framework_name(),
                 "identifier": policy.identifier(),
-                "team_id": policy.team_id,
+                "team_id": team_id,
                 "repository": release.repository(),
                 "source_commit": release.source_commit(),
                 "input": {
@@ -4268,7 +4573,7 @@ const fn receipt_bytes(receipt: &SignReceipt) -> u64 {
 /// Deletes a staged input object if the request future drops before spawning the Operation task.
 struct StagingCleanupGuard {
     state: AppState,
-    node: &'static str,
+    node: String,
     object: Option<ObjectKey>,
     timeout: Duration,
 }
@@ -4285,11 +4590,11 @@ impl Drop for StagingCleanupGuard {
             return;
         };
         let state = self.state.clone();
-        let node = self.node;
+        let node = self.node.clone();
         let timeout = self.timeout;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                delete_object_bounded(&state, Place::In(node), object.as_str(), timeout).await;
+                delete_object_bounded(&state, Place::In(&node), object.as_str(), timeout).await;
             });
         }
     }
@@ -4482,8 +4787,7 @@ async fn handle_existing_key<R: AsyncRead + Unpin>(
                 return Err(artifact_not_retained_error(&request.artifact, operation));
             }
 
-            let expected_bucket =
-                object::out_bucket(&state.subject_prefix, request.artifact.signing_node());
+            let expected_bucket = object::out_bucket(&state.subject_prefix, &operation.node);
             let (receipt, stored_source_commit) = validate_retained_operation_and_result(
                 &request.artifact,
                 &operation,
@@ -4595,8 +4899,7 @@ async fn recover_interrupted_retained(
     SignError,
 > {
     let format = request.artifact.archive_format();
-    let expected_bucket =
-        object::out_bucket(&state.subject_prefix, request.artifact.signing_node());
+    let expected_bucket = object::out_bucket(&state.subject_prefix, &operation.node);
     let (receipt, stored_source_commit) = validate_retained_operation_and_result(
         &request.artifact,
         &operation,
@@ -4785,13 +5088,13 @@ fn validate_operation_input(
     operation: &Operation,
     input_sha256: &str,
     input_bytes: u64,
-) -> Result<(ObjectKey, String), SignError> {
+) -> Result<(ObjectKey, String, String), SignError> {
     let bad = |msg: String| SignError::TransferFailed {
         code: error_code::BAD_RECEIPT,
         message: msg,
     };
 
-    if operation.kind != action::MACOS_APP_SIGN || operation.node != artifact.signing_node() {
+    if operation.kind != action::MACOS_APP_SIGN || operation.node.trim().is_empty() {
         return Err(bad(
             "stored Operation kind or node does not match approved signing target".into(),
         ));
@@ -4809,9 +5112,19 @@ fn validate_operation_input(
             "stored Operation input policy does not match request".into()
         ));
     }
-    if inp.get("team_id").and_then(Value::as_str) != Some(APPROVED_TEAM_ID) {
+    let Some(stored_team_id) = inp.get("team_id").and_then(Value::as_str) else {
+        return Err(bad("stored Operation input team_id is missing".into()));
+    };
+    if !is_valid_apple_team_id(stored_team_id) {
         return Err(bad(
-            "stored Operation input team_id does not match approved team".into(),
+            "stored Operation input team_id is not a valid 10-character Apple Team ID".into(),
+        ));
+    }
+    if let Ok(Some(env_team_id)) = configured_apple_team_id()
+        && stored_team_id != env_team_id
+    {
+        return Err(bad(
+            "stored Operation input team_id does not match configured ORBIT_APPLE_TEAM_ID".into(),
         ));
     }
     if inp.get("repository").and_then(Value::as_str) != Some(artifact.repository()) {
@@ -4930,7 +5243,11 @@ fn validate_operation_input(
         .and_then(Value::as_str)
         .and_then(ObjectKey::parse)
         .ok_or_else(|| bad("stored Operation input missing valid output_object".into()))?;
-    Ok((output_object, stored_source_commit.to_owned()))
+    Ok((
+        output_object,
+        stored_source_commit.to_owned(),
+        stored_team_id.to_owned(),
+    ))
 }
 
 fn validate_retained_operation_and_result(
@@ -4946,7 +5263,7 @@ fn validate_retained_operation_and_result(
         message: msg,
     };
 
-    let (expected_output_object, stored_source_commit) =
+    let (expected_output_object, stored_source_commit, stored_team_id) =
         validate_operation_input(artifact, operation, input_sha256, input_bytes)?;
 
     let Some(res) = operation.result.as_ref().and_then(Value::as_object) else {
@@ -5058,6 +5375,7 @@ fn validate_retained_operation_and_result(
         artifact,
         &expected_output_object,
         expected_out_bucket,
+        Some(stored_team_id.as_str()),
         raw_receipt,
     )
     .map_err(|err| bad(err.message().to_owned()))?;
@@ -5108,18 +5426,15 @@ fn operation_failed(operation: Operation) -> SignError {
     }
 }
 
-async fn ensure_signing_node_ready(
-    state: &AppState,
-    signing_node: &'static str,
-) -> Result<(), SignError> {
+async fn ensure_signing_node_ready(state: &AppState, signing_node: &str) -> Result<(), SignError> {
     let node = db::get_node(signing_node)
         .await
         .map_err(|err| SignError::Internal(err.to_string()))?
         .ok_or_else(|| SignError::NodeUnavailable {
             code: "node.not_found",
-            message: format!("approved signing node {signing_node} is not registered"),
+            message: format!("signing node {signing_node} is not registered"),
         })?;
-    if node.name != SIGNING_HOST || node.platform != "macos" || !node.agent {
+    if node.platform != "macos" || !node.agent {
         return Err(SignError::NodeUnavailable {
             code: error_code::HOST_REFUSED,
             message: format!(
@@ -5181,6 +5496,8 @@ type ArtifactChannelItem = (SignReceipt, Vec<u8>, Option<RetainedArtifactPaths>)
 async fn execute_signing_job(
     state: &AppState,
     operation_id: Uuid,
+    signing_node: &str,
+    expected_team_id: &str,
     caller_scope: &str,
     fingerprint: &str,
     request: &SignArtifactRequest,
@@ -5189,7 +5506,6 @@ async fn execute_signing_job(
     transfer_timeout: Duration,
     artifact_tx: oneshot::Sender<ArtifactChannelItem>,
 ) -> JobResult {
-    let signing_node = request.artifact.signing_node();
     let format = request.artifact.archive_format();
     let order_json = serde_json::to_value(order)
         .map_err(|err| JobError::coded(error_code::VALIDATION_FAILED, err))?;
@@ -5197,7 +5513,13 @@ async fn execute_signing_job(
         operations::send_action(state, signing_node, action::MACOS_APP_SIGN, order_json).await?;
 
     let expected_bucket = object::out_bucket(&state.subject_prefix, signing_node);
-    let receipt = validate_receipt(&request.artifact, order, &expected_bucket, &raw_receipt)?;
+    let receipt = validate_receipt(
+        &request.artifact,
+        order,
+        &expected_bucket,
+        Some(expected_team_id),
+        &raw_receipt,
+    )?;
 
     let archive = tokio::time::timeout(
         transfer_timeout,
@@ -5335,12 +5657,14 @@ fn validate_receipt(
     artifact: &ApprovedArtifact,
     order: &SignOrder,
     expected_out_bucket: &str,
+    expected_team_id: Option<&str>,
     raw: &Value,
 ) -> Result<SignReceipt, JobError> {
     validate_receipt_fields(
         artifact,
         order_output_object(order),
         expected_out_bucket,
+        expected_team_id,
         raw,
     )
 }
@@ -5349,6 +5673,7 @@ fn validate_receipt_fields(
     artifact: &ApprovedArtifact,
     expected_output_object: &ObjectKey,
     expected_out_bucket: &str,
+    expected_team_id: Option<&str>,
     raw: &Value,
 ) -> Result<SignReceipt, JobError> {
     let bad = |msg: String| JobError::coded(error_code::BAD_RECEIPT, msg);
@@ -5408,14 +5733,8 @@ fn validate_receipt_fields(
                 output_object: expected_output_object.clone(),
             };
             receipt
-                .validate_against(&synthetic_order, expected_out_bucket)
+                .validate_against(&synthetic_order, expected_out_bucket, expected_team_id)
                 .map_err(bad)?;
-            if receipt.team_id != policy.team_id {
-                return Err(bad(format!(
-                    "receipt team_id {:?} does not match approved team {:?}",
-                    receipt.team_id, policy.team_id
-                )));
-            }
             Ok(SignReceipt::App(receipt))
         }
         ApprovedArtifact::Binary(release) => {
@@ -5435,14 +5754,8 @@ fn validate_receipt_fields(
                 output_object: expected_output_object.clone(),
             };
             receipt
-                .validate_against(&synthetic_order, expected_out_bucket)
+                .validate_against(&synthetic_order, expected_out_bucket, expected_team_id)
                 .map_err(bad)?;
-            if receipt.team_id != policy.team_id {
-                return Err(bad(format!(
-                    "receipt team_id {:?} does not match approved team {:?}",
-                    receipt.team_id, policy.team_id
-                )));
-            }
             Ok(SignReceipt::Binary(receipt))
         }
         ApprovedArtifact::Chromium(release) => {
@@ -5468,14 +5781,9 @@ fn validate_receipt_fields(
                     &synthetic_order,
                     expected_out_bucket,
                     release.expected_input_sha256().as_str(),
+                    expected_team_id,
                 )
                 .map_err(bad)?;
-            if receipt.team_id != policy.team_id {
-                return Err(bad(format!(
-                    "receipt team_id {:?} does not match approved team {:?}",
-                    receipt.team_id, policy.team_id
-                )));
-            }
             Ok(SignReceipt::Chromium(receipt))
         }
     }

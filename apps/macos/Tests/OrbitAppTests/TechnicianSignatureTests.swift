@@ -4,6 +4,9 @@ import Testing
 
 // MARK: - Fixtures
 
+private let testTeamID = "TEAMID1234"
+private let testExpectedRequirement = TechnicianSignatureVerifier.designatedRequirement(teamID: testTeamID)
+
 private func okOutput(stdout: String = "", stderr: String = "") -> Result<CodesignOutput, CodesignRunError> {
     .success(CodesignOutput(success: true, exitCode: 0, stdout: stdout, stderr: stderr))
 }
@@ -19,12 +22,12 @@ private func validDetails(binary: String) -> String {
     Format=Mach-O thin (arm64)
     CodeDirectory v=20500 size=4096 flags=0x10000(runtime) hashes=120+2 location=embedded
     Signature size=9028
-    Authority=Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)
+    Authority=Developer ID Application: Example Corp (\(testTeamID))
     Authority=Developer ID Certification Authority
     Authority=Apple Root CA
     Timestamp=Dec 15, 2026 at 12:00:00 PM
     Info.plist=not bound
-    TeamIdentifier=9SVJ4SYB9B
+    TeamIdentifier=\(testTeamID)
     Runtime Version=15.0.0
     Sealed Resources=none
     Internal requirements count=1 size=216
@@ -32,9 +35,9 @@ private func validDetails(binary: String) -> String {
 }
 
 private func validDesignatedRequirement() -> String {
-    let req = TechnicianSignatureVerifier.expectedDesignatedRequirement
+    let req = testExpectedRequirement
         .replacingOccurrences(of: "exists", with: "/* exists */")
-        .replacingOccurrences(of: "\"9SVJ4SYB9B\"", with: "9SVJ4SYB9B")
+        .replacingOccurrences(of: "\"\(testTeamID)\"", with: testTeamID)
     return "designated => \(req)\n"
 }
 
@@ -74,13 +77,26 @@ private func validRunner(
 
 // MARK: - Unit tests
 
+@Test func resolvesTrustedTeamIDFromSelfOrInfoPlistAndFailsClosed() {
+    #expect(TechnicianSignatureVerifier.resolveTrustedTeamID(selfTeamID: testTeamID, plistTeamID: nil) == .success(testTeamID))
+    #expect(TechnicianSignatureVerifier.resolveTrustedTeamID(selfTeamID: nil, plistTeamID: testTeamID) == .success(testTeamID))
+    if case .failure = TechnicianSignatureVerifier.resolveTrustedTeamID(selfTeamID: nil, plistTeamID: nil) {
+    } else {
+        Issue.record("expected missing team ID to fail closed")
+    }
+    if case .failure = TechnicianSignatureVerifier.resolveTrustedTeamID(selfTeamID: "bad-team", plistTeamID: testTeamID) {
+    } else {
+        Issue.record("expected invalid self team ID to fail closed")
+    }
+}
+
 @Test func validDeveloperIDSignaturePassesAndRunsExactChecks() {
     let binary = "/Applications/Orbit.app/Contents/MacOS/orbit-agent"
-    let expectedTestReq = "=\(TechnicianSignatureVerifier.expectedDesignatedRequirement)"
+    let expectedTestReq = "=\(testExpectedRequirement)"
     var calls: [[String]] = []
     let runner = validRunner(binary: binary)
 
-    let result = TechnicianSignatureVerifier.verify(binaryPath: binary) { args in
+    let result = TechnicianSignatureVerifier.verify(binaryPath: binary, trustedTeamID: testTeamID) { args in
         calls.append(args)
         return runner(args)
     }
@@ -116,6 +132,7 @@ private func validRunner(
         #expect(
             TechnicianSignatureVerifier.verify(
                 binaryPath: binary,
+                trustedTeamID: testTeamID,
                 run: validRunner(binary: binary, entitlementsStdout: plist)
             ) == .valid
         )
@@ -131,7 +148,7 @@ private func validRunner(
     ]
     for (label, exitCode, rawStderr) in cases {
         var calls = 0
-        let result = TechnicianSignatureVerifier.verify(binaryPath: binary) { _ in
+        let result = TechnicianSignatureVerifier.verify(binaryPath: binary, trustedTeamID: testTeamID) { _ in
             calls += 1
             return failOutput(code: exitCode, stderr: rawStderr)
         }
@@ -145,7 +162,7 @@ private func validRunner(
 
     for runError in [CodesignRunError.launchFailed, .timedOut, .outputLimitExceeded] {
         var calls = 0
-        let result = TechnicianSignatureVerifier.verify(binaryPath: binary) { _ in
+        let result = TechnicianSignatureVerifier.verify(binaryPath: binary, trustedTeamID: testTeamID) { _ in
             calls += 1
             return .failure(runError)
         }
@@ -166,7 +183,7 @@ private func validRunner(
     Signature=adhoc
     TeamIdentifier=not set
     """
-    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(adhocDetails) {
+    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(adhocDetails, trustedTeamID: testTeamID) {
         #expect(reason.contains("ad-hoc"))
     } else {
         Issue.record("expected ad-hoc signature to be rejected")
@@ -174,64 +191,64 @@ private func validRunner(
 
     let adhocRuntime = validDetails(binary: binary)
         .replacingOccurrences(of: "flags=0x10000(runtime)", with: "flags=0x10002(adhoc,runtime)")
-    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(adhocRuntime) {
+    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(adhocRuntime, trustedTeamID: testTeamID) {
         #expect(reason.contains("ad-hoc"))
     } else {
         Issue.record("expected ad-hoc+runtime signature to be rejected")
     }
 
     let cdhashReq = "designated => cdhash H\"0123456789abcdef0123456789abcdef01234567\"\n"
-    #expect(TechnicianSignatureVerifier.verifyDesignatedRequirement(cdhashReq) != .valid)
+    #expect(TechnicianSignatureVerifier.verifyDesignatedRequirement(cdhashReq, expected: testExpectedRequirement) != .valid)
 }
 
 @Test func wrongTeamAndAuthorityChainAreRejected() {
     let binary = "/Applications/Orbit.app/Contents/MacOS/orbit-agent"
     let base = validDetails(binary: binary)
 
-    let wrongTeam = base.replacingOccurrences(of: "9SVJ4SYB9B", with: "OTHER12345")
-    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(wrongTeam) {
+    let wrongTeam = base.replacingOccurrences(of: testTeamID, with: "OTHER12345")
+    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(wrongTeam, trustedTeamID: testTeamID) {
         #expect(reason.contains("TeamIdentifier"))
     } else {
         Issue.record("expected wrong team to be rejected")
     }
 
     let wrongLeafTeam = base.replacingOccurrences(
-        of: "Authority=Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)",
+        of: "Authority=Developer ID Application: Example Corp (\(testTeamID))",
         with: "Authority=Developer ID Application: Other Org (OTHER12345)"
     )
-    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(wrongLeafTeam) {
+    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(wrongLeafTeam, trustedTeamID: testTeamID) {
         #expect(reason.contains("authority chain"))
     } else {
         Issue.record("expected wrong leaf team to be rejected")
     }
 
     let devCert = base.replacingOccurrences(
-        of: "Authority=Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)",
-        with: "Authority=Apple Development: Hard Impact B.V. (9SVJ4SYB9B)"
+        of: "Authority=Developer ID Application: Example Corp (\(testTeamID))",
+        with: "Authority=Apple Development: Example Corp (\(testTeamID))"
     )
-    #expect(TechnicianSignatureVerifier.verifySignatureDetails(devCert) != .valid)
+    #expect(TechnicianSignatureVerifier.verifySignatureDetails(devCert, trustedTeamID: testTeamID) != .valid)
 
     let emptyOrg = base.replacingOccurrences(
-        of: "Authority=Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)",
-        with: "Authority=Developer ID Application:   (9SVJ4SYB9B)"
+        of: "Authority=Developer ID Application: Example Corp (\(testTeamID))",
+        with: "Authority=Developer ID Application:   (\(testTeamID))"
     )
-    #expect(TechnicianSignatureVerifier.verifySignatureDetails(emptyOrg) != .valid)
+    #expect(TechnicianSignatureVerifier.verifySignatureDetails(emptyOrg, trustedTeamID: testTeamID) != .valid)
 
     let wrongIntermediate = base.replacingOccurrences(
         of: "Authority=Developer ID Certification Authority",
         with: "Authority=Apple Worldwide Developer Relations Certification Authority"
     )
-    #expect(TechnicianSignatureVerifier.verifySignatureDetails(wrongIntermediate) != .valid)
+    #expect(TechnicianSignatureVerifier.verifySignatureDetails(wrongIntermediate, trustedTeamID: testTeamID) != .valid)
 
     let wrongRoot = base.replacingOccurrences(
         of: "Authority=Apple Root CA",
         with: "Authority=Self Signed Root"
     )
-    #expect(TechnicianSignatureVerifier.verifySignatureDetails(wrongRoot) != .valid)
+    #expect(TechnicianSignatureVerifier.verifySignatureDetails(wrongRoot, trustedTeamID: testTeamID) != .valid)
 
-    let wrongTeamReq = "designated => " + TechnicianSignatureVerifier.expectedDesignatedRequirement
-        .replacingOccurrences(of: "9SVJ4SYB9B", with: "OTHER12345") + "\n"
-    #expect(TechnicianSignatureVerifier.verifyDesignatedRequirement(wrongTeamReq) != .valid)
+    let wrongTeamReq = "designated => " + testExpectedRequirement
+        .replacingOccurrences(of: testTeamID, with: "OTHER12345") + "\n"
+    #expect(TechnicianSignatureVerifier.verifyDesignatedRequirement(wrongTeamReq, expected: testExpectedRequirement) != .valid)
 }
 
 @Test func wrongIdentifierAndDriftedDesignatedRequirementAreRejected() {
@@ -242,23 +259,23 @@ private func validRunner(
         of: "Identifier=dev.hardimpact.orbit-agent",
         with: "Identifier=dev.hardimpact.other-agent"
     )
-    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(wrongID) {
+    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(wrongID, trustedTeamID: testTeamID) {
         #expect(reason.contains("Identifier"))
     } else {
         Issue.record("expected wrong identifier to be rejected")
     }
 
     let duplicateID = base + "\nIdentifier=dev.hardimpact.orbit-agent\n"
-    #expect(TechnicianSignatureVerifier.verifySignatureDetails(duplicateID) != .valid)
+    #expect(TechnicianSignatureVerifier.verifySignatureDetails(duplicateID, trustedTeamID: testTeamID) != .valid)
 
-    let wrongIDReq = "designated => " + TechnicianSignatureVerifier.expectedDesignatedRequirement
+    let wrongIDReq = "designated => " + testExpectedRequirement
         .replacingOccurrences(of: "dev.hardimpact.orbit-agent", with: "orbit-agent") + "\n"
-    #expect(TechnicianSignatureVerifier.verifyDesignatedRequirement(wrongIDReq) != .valid)
+    #expect(TechnicianSignatureVerifier.verifyDesignatedRequirement(wrongIDReq, expected: testExpectedRequirement) != .valid)
 
-    let broadened = #"designated => anchor apple generic and identifier "dev.hardimpact.orbit-agent" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = 9SVJ4SYB9B)"#
-    #expect(TechnicianSignatureVerifier.verifyDesignatedRequirement(broadened) != .valid)
+    let broadened = "designated => anchor apple generic and identifier \"dev.hardimpact.orbit-agent\" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \(testTeamID))"
+    #expect(TechnicianSignatureVerifier.verifyDesignatedRequirement(broadened, expected: testExpectedRequirement) != .valid)
 
-    #expect(TechnicianSignatureVerifier.verifyDesignatedRequirement("Executable=\(binary)\n") != .valid)
+    #expect(TechnicianSignatureVerifier.verifyDesignatedRequirement("Executable=\(binary)\n", expected: testExpectedRequirement) != .valid)
 }
 
 @Test func missingHardenedRuntimeOrSecureTimestampIsRejected() {
@@ -269,7 +286,7 @@ private func validRunner(
         of: "flags=0x10000(runtime)",
         with: "flags=0x0(none)"
     )
-    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(noRuntime) {
+    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(noRuntime, trustedTeamID: testTeamID) {
         #expect(reason.contains("hardened runtime"))
     } else {
         Issue.record("expected missing hardened runtime to be rejected")
@@ -279,13 +296,13 @@ private func validRunner(
         of: "Executable=\(binary)",
         with: "Executable=/tmp/flags=0x10000(runtime)/orbit-agent"
     )
-    #expect(TechnicianSignatureVerifier.verifySignatureDetails(spoofedPath) != .valid)
+    #expect(TechnicianSignatureVerifier.verifySignatureDetails(spoofedPath, trustedTeamID: testTeamID) != .valid)
 
     let noTimestamp = base.replacingOccurrences(
         of: "Timestamp=Dec 15, 2026 at 12:00:00 PM",
         with: "Signed Time=Dec 15, 2026 at 12:00:00 PM"
     )
-    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(noTimestamp) {
+    if case .invalid(let reason) = TechnicianSignatureVerifier.verifySignatureDetails(noTimestamp, trustedTeamID: testTeamID) {
         #expect(reason.contains("secure timestamp"))
     } else {
         Issue.record("expected missing secure timestamp to be rejected")
@@ -295,7 +312,7 @@ private func validRunner(
         of: "Timestamp=Dec 15, 2026 at 12:00:00 PM",
         with: "Timestamp=none"
     )
-    #expect(TechnicianSignatureVerifier.verifySignatureDetails(noneTimestamp) != .valid)
+    #expect(TechnicianSignatureVerifier.verifySignatureDetails(noneTimestamp, trustedTeamID: testTeamID) != .valid)
 }
 
 @Test func extraEntitlementsAndMalformedPlistAreRejected() {
@@ -320,6 +337,7 @@ private func validRunner(
         #expect(
             TechnicianSignatureVerifier.verify(
                 binaryPath: binary,
+                trustedTeamID: testTeamID,
                 run: validRunner(binary: binary, entitlementsStdout: payload)
             ) != .valid,
             "must reject entitlements: \(payload)"

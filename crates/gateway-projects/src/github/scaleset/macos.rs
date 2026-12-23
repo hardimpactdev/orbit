@@ -4,13 +4,13 @@
 //!
 //! Enforces:
 //! - Explicit opt-in + separate private repository allowlist (`MacosNativePolicy`), never public
-//!   `hardimpactdev/orbit`, forks, or the Linux Sabre fixture
-//! - Host-wide hard cap of 2 concurrent assignments on `nick` across all projects (no VM
-//!   dependency), enforced durably via SQLite partial unique index + reactive watch wakeup (zero
-//!   polling loops) so a third assignment waits in strict host-wide FIFO order for a verified clean
-//!   slot
+//!   `hardimpactdev/orbit` or forks
+//! - Host-wide hard cap of 2 concurrent assignments on the configured native macOS node across all
+//!   projects (no VM dependency), enforced durably via SQLite partial unique index + reactive watch
+//!   wakeup (zero polling loops) so a third assignment waits in strict host-wide FIFO order for a
+//!   verified clean slot
 //! - Isolated single-job (`X-ScaleSetMaxCapacity: 1`) repository Scale Set per distinct approved
-//!   `orbit-ci-nick-*` label: real GitHub JIT configs bind to a Scale Set rather than a specific
+//!   configured label prefix: real GitHub JIT configs bind to a Scale Set rather than a specific
 //!   `runnerRequestId`, so concurrent jobs on distinct labels (same private repository or distinct
 //!   private repositories) run independent single-job Scale Sets sharing the 2 host-wide slots,
 //!   while live same-label collisions fail closed (`409 ci.scaleset_busy`)
@@ -43,8 +43,8 @@ use orbit_gateway_core::operations::{self, JobError, OrderReceiptOutcome, cancel
 use orbit_gateway_core::scaleset_macos::{
     MACOS_NATIVE_APPROVED_APP_ID, MACOS_NATIVE_APPROVED_INSTALLATION_ID,
     MACOS_NATIVE_APPROVED_ORGANIZATION, MACOS_NATIVE_APPROVED_ORGANIZATION_ID, MACOS_NATIVE_EVENT,
-    MACOS_NATIVE_HOST_SLOT_COUNT, MACOS_NATIVE_NODE, MacosNativeAllowlistEntry,
-    valid_macos_scale_set_name, validate_private_repository_identity,
+    MACOS_NATIVE_HOST_SLOT_COUNT, MacosNativeAllowlistEntry, configured_macos_native_label_prefix,
+    configured_macos_native_node, valid_macos_scale_set_name, validate_private_repository_identity,
 };
 use orbit_proto::action;
 use orbit_proto::rpc::{self, CancelOrder, CancelOrderReply};
@@ -239,7 +239,7 @@ pub async fn run_macos_assignment(
     let wait_deadline = Instant::now() + cfg.wait_timeout;
 
     // 1. If admitted in `waiting_slot` (both host-wide slots were busy), wait reactively in
-    //    strict host-wide FIFO order for a verified clean slot on `nick` without polling.
+    //    strict host-wide FIFO order for a verified clean slot on the target node without polling.
     let host_slot = match cfg.host_slot {
         Some(slot) => slot,
         None => match wait_for_verified_slot(state, operation_id, &cfg.node, wait_deadline).await {
@@ -748,7 +748,8 @@ async fn execute_single_job_assignment(
 
     // 5. Persist deterministic `runner_name` BEFORE calling `generatejitconfig`.
     let short_id = &Uuid::new_v4().simple().to_string()[..12];
-    let runner_name = format!("orbit-ci-nick-{short_id}");
+    let prefix = configured_macos_native_label_prefix();
+    let runner_name = format!("{prefix}{short_id}");
     mdb::record_generating_jit(operation_id, &runner_name, Utc::now())
         .await
         .map_err(db_job_err)?;
@@ -1460,10 +1461,15 @@ pub async fn resume_interrupted_macos_assignment(
 /// Reconciles previously quarantined native macOS Scale Set assignments and Scale Set incarnations
 /// on Gateway startup (after `operations::resume`). Never replays jobs or deletes busy runners.
 pub async fn reconcile_quarantined_macos_on_startup(state: AppState, hub: MacosScaleSetHub) {
-    if let Err(err) = reconcile_quarantined_macos_state(&state, &hub, MACOS_NATIVE_NODE, None).await
-    {
+    let Some(node) = configured_macos_native_node() else {
+        tracing::debug!(
+            "ORBIT_MACOS_NATIVE_NODE is unset; skipping startup macOS Scale Set quarantine reconciliation"
+        );
+        return;
+    };
+    if let Err(err) = reconcile_quarantined_macos_state(&state, &hub, &node, None).await {
         tracing::warn!(
-            node = MACOS_NATIVE_NODE,
+            node = %node,
             error = %err,
             "startup macOS Scale Set quarantine reconciliation encountered an error"
         );
@@ -1570,7 +1576,10 @@ async fn reconcile_assignment_record(
     }
 
     // Validate immutable durable ownership pins before touching Technician or GitHub.
-    if record.node != MACOS_NATIVE_NODE || record.runner_group_id != DEFAULT_RUNNER_GROUP_ID {
+    let approved_node = configured_macos_native_node();
+    if approved_node.as_deref() != Some(record.node.as_str())
+        || record.runner_group_id != DEFAULT_RUNNER_GROUP_ID
+    {
         let reason = format!(
             "durable native macOS assignment had unapproved node {:?} or runner_group_id {}",
             record.node, record.runner_group_id
@@ -3282,18 +3291,18 @@ mod tests {
                 organization: MACOS_NATIVE_APPROVED_ORGANIZATION.to_owned(),
                 organization_id: MACOS_NATIVE_APPROVED_ORGANIZATION_ID,
                 installation_id: MACOS_NATIVE_APPROVED_INSTALLATION_ID,
-                repository_name: "orbit-ci-nick-proof".to_owned(),
+                repository_name: "orbit-ci-macos-proof".to_owned(),
                 repository_id: 1_500_000_001,
             },
-            scale_set_name: "orbit-ci-nick-macos-proof-a".to_owned(),
-            workflow_path: ".github/workflows/orbit-nick-macos-proof.yml".to_owned(),
+            scale_set_name: "orbit-ci-macos-proof-a".to_owned(),
+            workflow_path: ".github/workflows/orbit-macos-proof.yml".to_owned(),
             git_ref: "refs/heads/main".to_owned(),
             head_sha: "1111111111111111111111111111111111111111".to_owned(),
             run_id: 920_001,
             run_attempt: 1,
             job_name: "macos-swift-a".to_owned(),
             job_id: 820_001,
-            allowed_actors: vec!["nckrtl".to_owned()],
+            allowed_actors: vec!["ci-operator".to_owned()],
         }
     }
 
@@ -3306,7 +3315,7 @@ mod tests {
         let base = || JobMessageBase {
             message_type: "JobAssigned".into(),
             runner_request_id: 0,
-            repository_name: "orbit-ci-nick-proof".into(),
+            repository_name: "orbit-ci-macos-proof".into(),
             owner_name: MACOS_NATIVE_APPROVED_ORGANIZATION.into(),
             job_id: valid_uuid.into(),
             job_display_name: "macos-swift-a".into(),
@@ -3368,9 +3377,9 @@ mod tests {
         let mut started = base();
         started.message_type = "JobStarted".into();
         started.runner_id = Some(500);
-        started.runner_name = Some("orbit-ci-nick-abc".into());
+        started.runner_name = Some("orbit-ci-macos-abc".into());
         assert!(
-            verify_macos_job_started(&approved, &identity, 500, "orbit-ci-nick-abc", &started)
+            verify_macos_job_started(&approved, &identity, 500, "orbit-ci-macos-abc", &started)
                 .is_ok()
         );
 
@@ -3378,7 +3387,7 @@ mod tests {
         completed.message_type = "JobCompleted".into();
         completed.result = Some("succeeded".into());
         assert_eq!(
-            verify_macos_job_completed(&approved, &identity, 500, "orbit-ci-nick-abc", &completed)
+            verify_macos_job_completed(&approved, &identity, 500, "orbit-ci-macos-abc", &completed)
                 .unwrap(),
             "succeeded"
         );
@@ -3387,7 +3396,7 @@ mod tests {
         let mut foreign = completed.clone();
         foreign.job_id = foreign_uuid.into();
         assert!(matches!(
-            verify_macos_job_completed(&approved, &identity, 500, "orbit-ci-nick-abc", &foreign),
+            verify_macos_job_completed(&approved, &identity, 500, "orbit-ci-macos-abc", &foreign),
             Err(ScaleSetError::UnexpectedJob(_))
         ));
 
@@ -3395,7 +3404,7 @@ mod tests {
         let mut switched = completed.clone();
         switched.runner_request_id = 777;
         assert!(matches!(
-            verify_macos_job_completed(&approved, &identity, 500, "orbit-ci-nick-abc", &switched),
+            verify_macos_job_completed(&approved, &identity, 500, "orbit-ci-macos-abc", &switched),
             Err(ScaleSetError::CorrelationMismatch(_))
         ));
     }

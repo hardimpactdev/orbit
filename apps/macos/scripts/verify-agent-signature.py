@@ -6,7 +6,7 @@ Enforces the exact signing policy from `crates/proto/src/macos_signing.rs` and
 - Regular non-symlink executable file (with optional exact SHA-256 verification)
 - `codesign --verify --strict --verbose=2 --test-requirement =<designated_requirement>`
 - `codesign -dvv` (rejects ad-hoc signatures and requires exact `Identifier`,
-  `TeamIdentifier=9SVJ4SYB9B`, hardened runtime on every code directory, secure `Timestamp`,
+  matching `TeamIdentifier`, hardened runtime on every code directory, secure `Timestamp`,
   and the 3-certificate Apple Developer ID Application authority chain)
 - `codesign -d -r-` (embedded designated requirement matches the approved canonical requirement)
 - `codesign -d --entitlements - --xml` (zero entitlements)
@@ -26,26 +26,44 @@ import threading
 from typing import Callable, List, Optional, Sequence
 
 CODESIGN_PATH = "/usr/bin/codesign"
-TRUSTED_TEAM_ID = "9SVJ4SYB9B"
 EXPECTED_IDENTIFIER = "dev.hardimpact.orbit-agent"
 DEVELOPER_ID_CA_OID = "1.2.840.113635.100.6.2.6"
 DEVELOPER_ID_APPLICATION_OID = "1.2.840.113635.100.6.1.13"
-EXPECTED_DESIGNATED_REQUIREMENT = (
-    'anchor apple generic and identifier "'
-    + EXPECTED_IDENTIFIER
-    + '" and certificate 1[field.'
-    + DEVELOPER_ID_CA_OID
-    + "] exists and certificate leaf[field."
-    + DEVELOPER_ID_APPLICATION_OID
-    + '] exists and certificate leaf[subject.OU] = "'
-    + TRUSTED_TEAM_ID
-    + '"'
-)
+TEAM_ID_ENV_VAR = "ORBIT_APPLE_TEAM_ID"
 
 COMMAND_TIMEOUT_SECS = 30.0
 OUTPUT_LIMIT_BYTES = 64 * 1024
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+TEAM_ID_RE = re.compile(r"^[A-Z0-9]{10}$")
 PLAIN_TOKEN_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+
+
+def validate_team_id(team_id: Optional[str]) -> str:
+    resolved = (team_id or "").strip()
+    if not resolved:
+        raise SignatureError(
+            f"trusted Apple Team ID is required (pass --team-id or set {TEAM_ID_ENV_VAR})"
+        )
+    if not TEAM_ID_RE.match(resolved):
+        raise SignatureError(
+            "trusted Apple Team ID must be 10 uppercase ASCII alphanumeric characters ([A-Z0-9]{10})"
+        )
+    return resolved
+
+
+def designated_requirement_for(identifier: str, team_id: str) -> str:
+    team = validate_team_id(team_id)
+    return (
+        'anchor apple generic and identifier "'
+        + identifier
+        + '" and certificate 1[field.'
+        + DEVELOPER_ID_CA_OID
+        + "] exists and certificate leaf[field."
+        + DEVELOPER_ID_APPLICATION_OID
+        + '] exists and certificate leaf[subject.OU] = "'
+        + team
+        + '"'
+    )
 
 
 class SignatureError(Exception):
@@ -214,7 +232,12 @@ def has_codesign_flag(line: str, wanted: str) -> bool:
     return any(flag.strip() == wanted for flag in inner.split(","))
 
 
-def verify_signature_details(details: str, expected_identifier: str = EXPECTED_IDENTIFIER) -> None:
+def verify_signature_details(
+    details: str,
+    expected_identifier: str = EXPECTED_IDENTIFIER,
+    trusted_team_id: Optional[str] = None,
+) -> None:
+    team_id = validate_team_id(trusted_team_id)
     identifiers: List[str] = []
     teams: List[str] = []
     authorities: List[str] = []
@@ -250,9 +273,9 @@ def verify_signature_details(details: str, expected_identifier: str = EXPECTED_I
         raise SignatureError(
             f"orbit-agent signature Identifier did not match expected {expected_identifier}"
         )
-    if len(teams) != 1 or teams[0] != TRUSTED_TEAM_ID:
+    if len(teams) != 1 or teams[0] != team_id:
         raise SignatureError(
-            f"orbit-agent signature TeamIdentifier did not match trusted team {TRUSTED_TEAM_ID}"
+            f"orbit-agent signature TeamIdentifier did not match trusted team {team_id}"
         )
     if code_directories == 0 or not all_code_directories_have_runtime:
         raise SignatureError("orbit-agent signature does not enable hardened runtime")
@@ -260,7 +283,7 @@ def verify_signature_details(details: str, expected_identifier: str = EXPECTED_I
         raise SignatureError("orbit-agent signature does not carry a secure timestamp")
 
     leaf_prefix = "Developer ID Application: "
-    leaf_suffix = f" ({TRUSTED_TEAM_ID})"
+    leaf_suffix = f" ({team_id})"
     leaf_ok = (
         len(authorities) >= 1
         and authorities[0].startswith(leaf_prefix)
@@ -275,7 +298,7 @@ def verify_signature_details(details: str, expected_identifier: str = EXPECTED_I
     ):
         raise SignatureError(
             "orbit-agent signature has an unexpected authority chain "
-            f"(expected Apple Developer ID Application chain for team {TRUSTED_TEAM_ID})"
+            f"(expected Apple Developer ID Application chain for team {team_id})"
         )
 
 
@@ -322,7 +345,7 @@ def canonical_requirement(text: str) -> str:
 
 def verify_designated_requirement(
     output: str,
-    expected: str = EXPECTED_DESIGNATED_REQUIREMENT,
+    expected: str,
 ) -> None:
     lines: List[str] = []
     for raw in output.splitlines():
@@ -370,7 +393,13 @@ def verify_binary(
     expected_sha256: Optional[str] = None,
     codesign_path: str = CODESIGN_PATH,
     runner: Optional[Runner] = None,
+    team_id: Optional[str] = None,
 ) -> str:
+    resolved_team_id = validate_team_id(
+        team_id if team_id is not None else os.environ.get(TEAM_ID_ENV_VAR)
+    )
+    expected_req = designated_requirement_for(EXPECTED_IDENTIFIER, resolved_team_id)
+
     actual_sha256 = sha256_regular_file(binary_path)
     if expected_sha256 is not None:
         normalized_expected = validate_sha256_hex(expected_sha256)
@@ -381,10 +410,10 @@ def verify_binary(
             )
 
     exec_runner: Runner = runner or (lambda args: run_codesign(args, codesign_path=codesign_path))
-    test_req = "=" + EXPECTED_DESIGNATED_REQUIREMENT
+    test_req = "=" + expected_req
 
     # 1. Cryptographically verify signature integrity, Apple anchor, Developer ID CA intermediate
-    #    OID, Developer ID Application leaf OID, team 9SVJ4SYB9B, and exact identifier.
+    #    OID, Developer ID Application leaf OID, trusted team, and exact identifier.
     _run_checked(
         exec_runner,
         [
@@ -401,11 +430,15 @@ def verify_binary(
     # 2. Inspect signature metadata: reject ad-hoc signatures and require exact Identifier,
     #    TeamIdentifier, hardened runtime, secure timestamp, and 3-cert Apple Developer ID chain.
     details = _run_checked(exec_runner, ["-dvv", binary_path], "codesign -dvv")
-    verify_signature_details(f"{details.stdout}\n{details.stderr}", EXPECTED_IDENTIFIER)
+    verify_signature_details(
+        f"{details.stdout}\n{details.stderr}",
+        EXPECTED_IDENTIFIER,
+        trusted_team_id=resolved_team_id,
+    )
 
     # 3. Verify the embedded designated requirement matches the approved canonical requirement.
     req = _run_checked(exec_runner, ["-d", "-r-", binary_path], "codesign -d -r-")
-    verify_designated_requirement(f"{req.stdout}\n{req.stderr}", EXPECTED_DESIGNATED_REQUIREMENT)
+    verify_designated_requirement(f"{req.stdout}\n{req.stderr}", expected_req)
 
     # 4. Verify zero entitlements are embedded in the binary.
     ent = _run_checked(
@@ -421,6 +454,11 @@ def verify_binary(
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Verify that a Darwin Technician orbit-agent binary satisfies Orbit's Developer ID signing policy."
+    )
+    parser.add_argument(
+        "--team-id",
+        default=None,
+        help=f"Required 10-character Apple Developer Team ID (or set {TEAM_ID_ENV_VAR}).",
     )
     parser.add_argument(
         "--expected-sha256",
@@ -442,6 +480,7 @@ def main(argv: Sequence[str]) -> int:
             binary_path=args.binary,
             expected_sha256=args.expected_sha256,
             codesign_path=args.codesign,
+            team_id=args.team_id,
         )
     except SignatureError as exc:
         print(f"verify-agent-signature: {exc}", file=sys.stderr)

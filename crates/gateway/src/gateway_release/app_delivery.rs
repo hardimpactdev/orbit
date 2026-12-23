@@ -500,6 +500,7 @@ pub(crate) async fn reconcile_with_options(
     //    publication or failure on one app never blocks delivery of the other.
     let mut http: Option<reqwest::Client> = None;
     let mut eligible_nodes: Option<Vec<String>> = None;
+    let mut expected_team_id: Option<String> = None;
     let mut shifted_artifact_keys: Vec<ArtifactKey> = Vec::new();
 
     for &app in MANAGED_APPS {
@@ -622,6 +623,34 @@ pub(crate) async fn reconcile_with_options(
             },
         };
 
+        if nodes.is_empty() {
+            report.merge_app(app, app_report);
+            continue;
+        }
+
+        // Resolve the trusted Apple Team ID BEFORE claiming locks, presigning S3 URLs, or
+        // iterating target nodes so a transient startup/restart race (before the signing Mac
+        // reports NodeState) skips cleanly without mutating delivery rows or tripping backoff.
+        let team_id = match expected_team_id.as_deref() {
+            Some(team_id) => team_id,
+            None => match orbit_gateway_core::macos_signing::resolve_signing_team_id(gateway).await
+            {
+                Ok(team_id) => expected_team_id.insert(team_id).as_str(),
+                Err(err) => {
+                    let msg =
+                        format!("macOS app delivery waiting for Apple Team ID readiness: {err}");
+                    tracing::warn!(
+                        app = app.slug(),
+                        error = %msg,
+                        "skipping macOS app auto-delivery"
+                    );
+                    app_report.errors.push(msg);
+                    report.merge_app(app, app_report);
+                    continue;
+                }
+            },
+        };
+
         let mut pins_shifted = false;
         for node_name in nodes {
             let shifted = reconcile_node(
@@ -629,6 +658,7 @@ pub(crate) async fn reconcile_with_options(
                 &storage_cfg,
                 http_ref,
                 &allowed_host,
+                team_id,
                 app,
                 node_name,
                 &latest,
@@ -877,7 +907,13 @@ async fn discover_eligible_macos_nodes(gateway: &AppState) -> db::Result<Vec<Str
         .filter(|node| is_eligible_macos_node(gateway, node))
         .map(|node| node.name)
         .collect();
-    eligible.sort_by(|a, b| fleet::macos_node_priority(a).cmp(&fleet::macos_node_priority(b)));
+    let signing_node = orbit_gateway_core::macos_signing::signing_node_hint(gateway);
+    let canary_nodes = fleet::configured_canary_mac_nodes();
+    eligible.sort_by(|a, b| {
+        fleet::macos_node_priority(a, &canary_nodes, signing_node.as_deref()).cmp(
+            &fleet::macos_node_priority(b, &canary_nodes, signing_node.as_deref()),
+        )
+    });
     Ok(eligible)
 }
 
@@ -903,6 +939,7 @@ async fn reconcile_node(
     storage_cfg: &ReleaseStorageConfig,
     http: &reqwest::Client,
     allowed_host: &str,
+    expected_team_id: &str,
     app: ApprovedMacApp,
     node_name: &str,
     latest: &PublicationRecord,
@@ -1202,7 +1239,7 @@ async fn reconcile_node(
         expected_archive_sha256: latest.archive_sha256.clone(),
         expected_archive_bytes: latest.archive_bytes,
         expected_bundle_id: meta.bundle_id.clone(),
-        expected_team_id: app.team_id().to_owned(),
+        expected_team_id: expected_team_id.to_owned(),
         expected_cef_runtime: meta.expected_cef_runtime.clone(),
         install_scope: MacAppInstallScope::Applications,
         restart_if_running: app == ApprovedMacApp::Station,

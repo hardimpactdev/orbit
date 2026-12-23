@@ -65,9 +65,9 @@ use super::correlate::{
 };
 use super::{
     PRIVATE_PROOF_GIT_REF, PRIVATE_PROOF_HEAD_SHA, PRIVATE_PROOF_INSTALLATION_ID,
-    PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_NODE, PRIVATE_PROOF_ORGANIZATION,
-    PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_RUN_ATTEMPT, PRIVATE_PROOF_SCALE_SET_NAME,
-    PRIVATE_PROOF_WORKFLOW_PATH, PrivateRepoTarget, RedactedSecret, ScaleSetError, ScaleSetScope,
+    PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_REPOSITORY,
+    PRIVATE_PROOF_RUN_ATTEMPT, PRIVATE_PROOF_SCALE_SET_NAME, PRIVATE_PROOF_WORKFLOW_PATH,
+    PrivateRepoTarget, RedactedSecret, ScaleSetError, ScaleSetScope, configured_private_proof_node,
 };
 use crate::github::Credentials;
 
@@ -502,9 +502,14 @@ pub fn validate_cleanup_target(
             orig_op.status.as_str()
         )));
     }
-    if orig_op.node != PRIVATE_PROOF_NODE {
+    let Some(pinned_node) = configured_private_proof_node() else {
+        return Err(ScaleSetError::CleanupIneligible(
+            "private repository proof node is not configured (set ORBIT_PRIVATE_PROOF_NODE)".into(),
+        ));
+    };
+    if orig_op.node != pinned_node {
         return Err(ScaleSetError::CleanupIneligible(format!(
-            "operation {} node {:?} does not match pinned private proof node {PRIVATE_PROOF_NODE:?}",
+            "operation {} node {:?} does not match pinned private proof node {pinned_node:?}",
             orig_op.id, orig_op.node
         )));
     }
@@ -513,9 +518,9 @@ pub fn validate_cleanup_target(
             "durable proof record operation_id does not match selected operation".into(),
         ));
     }
-    if record.node != PRIVATE_PROOF_NODE {
+    if record.node != pinned_node {
         return Err(ScaleSetError::CleanupIneligible(format!(
-            "durable proof node {:?} does not match pinned private proof node {PRIVATE_PROOF_NODE:?}",
+            "durable proof node {:?} does not match pinned private proof node {pinned_node:?}",
             record.node
         )));
     }
@@ -560,7 +565,7 @@ pub fn validate_cleanup_target(
     // Sabre pins and the durable record so no drifted or non-Sabre proof can be selected.
     let input = &orig_op.input;
     let input_pins_ok = input["run_id"].as_str() == Some(record.run_id.as_str())
-        && input["node"].as_str() == Some(PRIVATE_PROOF_NODE)
+        && input["node"].as_str() == Some(pinned_node.as_str())
         && input["scale_set_name"].as_str() == Some(PRIVATE_PROOF_SCALE_SET_NAME)
         && input["organization"]
             .as_str()
@@ -818,9 +823,15 @@ fn resolve_durable_target(record: &sdb::ProofRecord) -> Result<DurableTarget, Sc
         .repository
         .eq_ignore_ascii_case(PRIVATE_PROOF_REPOSITORY)
     {
-        if record.node != PRIVATE_PROOF_NODE {
+        let Some(pinned_node) = configured_private_proof_node() else {
+            return Err(ScaleSetError::NotAuthorized(
+                "private repository proof node is not configured (set ORBIT_PRIVATE_PROOF_NODE)"
+                    .into(),
+            ));
+        };
+        if record.node != pinned_node {
             return Err(ScaleSetError::NotAuthorized(format!(
-                "durable private proof node {:?} does not match pinned {PRIVATE_PROOF_NODE:?}",
+                "durable private proof node {:?} does not match pinned {pinned_node:?}",
                 record.node
             )));
         }

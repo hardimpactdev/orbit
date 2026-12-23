@@ -48,8 +48,7 @@ pub enum ScaleSetScope {
     PrivateRepository,
 }
 
-/// Approved GitHub App ID (`orbit-nckrtl`) pinned for the temporary private repository-scoped
-/// Sabre proof.
+/// Approved GitHub App ID pinned for the temporary private repository-scoped proof.
 pub const PRIVATE_PROOF_APP_ID: i64 = 5_011_494;
 
 /// Approved organization owner login for the temporary private repository-scoped Sabre proof.
@@ -72,8 +71,75 @@ pub const PRIVATE_PROOF_REPOSITORY_NAME: &str = "orbit-ci-sabre-proof-20261215";
 /// Must remain positive; a non-positive value fails closed on admission, auth, and recovery.
 pub const PRIVATE_PROOF_REPOSITORY_ID: i64 = 1_498_393_018;
 
-/// Approved Orbit Technician node name for the temporary private repository-scoped proof.
-pub const PRIVATE_PROOF_NODE: &str = "sabre";
+/// Environment variable configuring the approved Orbit Technician node name for private
+/// repository-scoped Scale Set proofs. Unset fails closed.
+pub const ENV_PRIVATE_PROOF_NODE: &str = "ORBIT_PRIVATE_PROOF_NODE";
+
+/// Environment variable configuring the approved GitHub actor login permitted to trigger
+/// private repository-scoped Scale Set proofs via `workflow_dispatch`. Unset fails closed.
+pub const ENV_PRIVATE_PROOF_ACTOR: &str = "ORBIT_PRIVATE_PROOF_ACTOR";
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PRIVATE_PROOF_NODE: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_PRIVATE_PROOF_ACTOR: std::cell::RefCell<Option<Option<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_private_proof_node<T>(node: Option<&str>, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_PRIVATE_PROOF_NODE.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    TEST_PRIVATE_PROOF_NODE.with(|cell| *cell.borrow_mut() = Some(node.map(str::to_owned)));
+    let _reset = Reset;
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_private_proof_actor<T>(actor: Option<&str>, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_PRIVATE_PROOF_ACTOR.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    TEST_PRIVATE_PROOF_ACTOR.with(|cell| *cell.borrow_mut() = Some(actor.map(str::to_owned)));
+    let _reset = Reset;
+    f()
+}
+
+/// Returns the configured private proof Technician node name from [`ENV_PRIVATE_PROOF_NODE`],
+/// or `None` (failing closed) when unset or blank.
+#[must_use]
+pub fn configured_private_proof_node() -> Option<String> {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_PRIVATE_PROOF_NODE.with(|cell| cell.borrow().clone()) {
+        return overridden;
+    }
+    std::env::var(ENV_PRIVATE_PROOF_NODE)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Returns the configured private proof GitHub actor login from [`ENV_PRIVATE_PROOF_ACTOR`],
+/// or `None` (failing closed) when unset or blank.
+#[must_use]
+pub fn configured_private_proof_actor() -> Option<String> {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_PRIVATE_PROOF_ACTOR.with(|cell| cell.borrow().clone()) {
+        return overridden;
+    }
+    std::env::var(ENV_PRIVATE_PROOF_ACTOR)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
 
 /// Approved workflow file path for the temporary private repository-scoped Sabre proof.
 pub const PRIVATE_PROOF_WORKFLOW_PATH: &str = ".github/workflows/orbit-sabre-proof.yml";
@@ -94,11 +160,7 @@ pub const PRIVATE_PROOF_SCALE_SET_NAME: &str = "orbit-ci-sabre-6ca419be";
 /// Approved GitHub Actions event trigger for the temporary private repository-scoped Sabre proof.
 pub const PRIVATE_PROOF_EVENT: &str = "workflow_dispatch";
 
-/// Approved GitHub actor login permitted to trigger the temporary private repository-scoped Sabre
-/// proof via `workflow_dispatch`.
-pub const PRIVATE_PROOF_ACTOR: &str = "nckrtl";
-
-/// Approved workflow run attempt number for the temporary private repository-scoped Sabre proof.
+/// Approved workflow run attempt number for the temporary private repository-scoped proof.
 pub const PRIVATE_PROOF_RUN_ATTEMPT: u32 = 1;
 
 /// Returns the pinned immutable positive repository ID for [`PRIVATE_PROOF_REPOSITORY`], or

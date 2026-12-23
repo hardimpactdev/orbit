@@ -43,12 +43,13 @@ use orbit_gateway_core::db::{self, Operation, Status, idempotency as idb};
 use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::macos_signing::{
     APPROVED_REPOSITORY, ApprovedRelease, ReleaseTarget, SignError, SignReleaseRequest,
-    SignedRelease, SigningTimeouts, error_code, hub_caller, sign_error_to_api, sign_release,
-    sign_release_bytes, sign_release_to_path, sign_release_with_timeouts,
+    SignedRelease, SigningTimeouts, error_code, hub_caller, resolve_signing_node,
+    sign_error_to_api, sign_release, sign_release_bytes, sign_release_to_path,
+    sign_release_with_timeouts,
 };
 use orbit_gateway_core::operations;
 use orbit_proto::action;
-use orbit_proto::macos_signing::{AppSignReceipt, SIGNING_HOST, Sha256Hex};
+use orbit_proto::macos_signing::{AppSignReceipt, Sha256Hex};
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncRead;
 use uuid::Uuid;
@@ -87,13 +88,26 @@ const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
 /// Exact length of standard RFC 4648 padded Base64 for a 64-byte Ed25519 signature.
 const ED25519_SIGNATURE_BASE64_LEN: usize = 88;
 
+/// Environment variable configuring the canonical WireGuard macOS operator node permitted to
+/// invoke the internal signing proof route when `StationProofSpec::operator_node` is not explicitly
+/// pinned in a test override. Unset fails closed.
+pub(crate) const ENV_SIGNING_PROOF_OPERATOR_NODE: &str = "ORBIT_SIGNING_PROOF_OPERATOR_NODE";
+
+fn configured_signing_proof_operator_node() -> Option<String> {
+    std::env::var(ENV_SIGNING_PROOF_OPERATOR_NODE)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// Immutable specification for a single pinned macOS signing proof artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StationProofSpec {
     /// Fixed internal HTTP route bound into the canonical operator approval payload.
     pub route: &'static str,
-    /// Exact canonical WireGuard operator node permitted to invoke the proof route.
-    pub operator_node: &'static str,
+    /// Optional explicit canonical WireGuard operator node permitted to invoke the proof route;
+    /// falls back to [`ENV_SIGNING_PROOF_OPERATOR_NODE`] (failing closed when unset).
+    pub operator_node: Option<&'static str>,
     /// Closed macOS release target (`AgentStation`).
     pub target: ReleaseTarget,
     /// Approved source repository (`hardimpactdev/orbit`).
@@ -120,7 +134,7 @@ pub(crate) struct StationProofSpec {
 /// (proof-only approval; no release attestation).
 pub(crate) const APPROVED_STATION_PROOF: StationProofSpec = StationProofSpec {
     route: STATION_PROOF_ROUTE,
-    operator_node: "nick",
+    operator_node: None,
     target: ReleaseTarget::AgentStation,
     repository: APPROVED_REPOSITORY,
     version: "0.7.7",
@@ -200,7 +214,12 @@ pub(crate) fn routes(router: &mut Router) {
 
 /// Builds the exact canonical domain-separated bytes signed by the operator with pure Ed25519
 /// (`openssl pkeyutl -sign -rawin`).
-pub(crate) fn canonical_approval_bytes(spec: &StationProofSpec, timestamp_unix: i64) -> String {
+pub(crate) fn canonical_approval_bytes(
+    spec: &StationProofSpec,
+    operator_node: &str,
+    team_id: &str,
+    timestamp_unix: i64,
+) -> String {
     let policy = spec.target.policy();
     format!(
         "{PROOF_APPROVAL_DOMAIN}\n\
@@ -217,12 +236,12 @@ pub(crate) fn canonical_approval_bytes(spec: &StationProofSpec, timestamp_unix: 
          unsigned_sha256={}\n\
          timestamp={timestamp_unix}\n",
         spec.route,
-        spec.operator_node,
+        operator_node,
         spec.repository,
         policy.id,
         policy.bundle_name(),
         policy.bundle_id(),
-        policy.team_id,
+        team_id,
         spec.version,
         spec.source_commit,
         spec.unsigned_bytes,
@@ -326,10 +345,10 @@ async fn handle_station_proof(
         ));
     }
 
-    // 3. Strict operator identity check (`nick` only, macOS, registered WG public key, active
-    //    explicit grants to both `gateway` and `mini`). No fallback to any other caller, including
-    //    control-plane nodes.
-    authorize_proof_operator(state, &caller, &spec).await?;
+    // 3. Strict operator identity check (configured macOS operator node, registered WG public key,
+    //    active explicit grants to both Gateway and the resolved signing node). No fallback to any
+    //    other caller, including control-plane nodes.
+    let (operator_node, team_id) = authorize_proof_operator(state, &caller, &spec).await?;
 
     // 4. Hard proof expiry window.
     if now_unix > spec.expires_at_unix {
@@ -343,7 +362,8 @@ async fn handle_station_proof(
     // 5. Verify detached Ed25519 operator approval signature and fresh timestamp BEFORE validating
     //    request parameters or reading any body bytes. Never log or echo header values, signature,
     //    or public key.
-    let approval_timestamp = verify_operator_approval(&parts.headers, &spec, now_unix)?;
+    let approval_timestamp =
+        verify_operator_approval(&parts.headers, &spec, &operator_node, &team_id, now_unix)?;
 
     // 6. Reject caller-supplied query parameters, Idempotency-Key, wrong Content-Type, or
     //    malformed Content-Length BEFORE reading any body bytes.
@@ -504,15 +524,24 @@ async fn authorize_proof_operator(
     state: &AppState,
     caller: &Caller,
     spec: &StationProofSpec,
-) -> Result<(), ApiError> {
+) -> Result<(String, String), ApiError> {
     let refused =
         |message: &str| ApiError::new(StatusCode::FORBIDDEN, error_code::CALLER_FORBIDDEN, message);
-    if caller.node != spec.operator_node || caller.idempotency_scope.is_empty() {
+    let operator_node = spec
+        .operator_node
+        .map(str::to_owned)
+        .or_else(configured_signing_proof_operator_node)
+        .ok_or_else(|| {
+            refused(
+                "No signing proof operator node is configured (set ORBIT_SIGNING_PROOF_OPERATOR_NODE).",
+            )
+        })?;
+    if caller.node != operator_node || caller.idempotency_scope.is_empty() {
         return Err(refused(
             "Only the approved canonical macOS operator node may invoke this signing proof.",
         ));
     }
-    let Some(node) = db::get_node(spec.operator_node).await? else {
+    let Some(node) = db::get_node(&operator_node).await? else {
         return Err(refused("Approved operator node is not registered."));
     };
     if node.platform != "macos" {
@@ -547,14 +576,17 @@ async fn authorize_proof_operator(
     let Some(gateway) = access::gateway_node(state).await? else {
         return Err(refused("No active Gateway node is configured."));
     };
-    let has_gateway_grant = db::access::has_grant(spec.operator_node, &gateway).await?;
-    let has_mini_grant = db::access::has_grant(spec.operator_node, SIGNING_HOST).await?;
-    if !has_gateway_grant || !has_mini_grant {
+    let signing_target = resolve_signing_node(state)
+        .await
+        .map_err(|_| refused("No active macOS signing node is configured."))?;
+    let has_gateway_grant = db::access::has_grant(&operator_node, &gateway).await?;
+    let has_signing_grant = db::access::has_grant(&operator_node, &signing_target.node).await?;
+    if !has_gateway_grant || !has_signing_grant {
         return Err(refused(
-            "Approved operator node must hold explicit active grants to both Gateway and mini.",
+            "Approved operator node must hold explicit active grants to both Gateway and the signing node.",
         ));
     }
-    Ok(())
+    Ok((operator_node, signing_target.team_id))
 }
 
 fn validate_zip_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
@@ -658,6 +690,8 @@ fn parse_approval_signature(raw: &str) -> Result<Signature, ()> {
 fn verify_operator_approval(
     headers: &HeaderMap,
     spec: &StationProofSpec,
+    operator_node: &str,
+    team_id: &str,
     now_unix: i64,
 ) -> Result<i64, ApiError> {
     let refused = || {
@@ -679,7 +713,7 @@ fn verify_operator_approval(
             "pinned proof verification key is invalid",
         )
     })?;
-    let message = canonical_approval_bytes(spec, timestamp);
+    let message = canonical_approval_bytes(spec, operator_node, team_id, timestamp);
     verifying_key
         .verify_strict(message.as_bytes(), &signature)
         .map_err(|_| refused())?;
