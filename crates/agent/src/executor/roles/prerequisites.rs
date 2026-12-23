@@ -87,6 +87,10 @@ pub(super) fn check_paths(steps: &[Step]) -> Result<(), ActionError> {
                 let owner = Owned::root(dest, 0o644);
                 check_path(dest, Kind::File, &owner)?;
             }
+            Step::RuntimeTool(tool) => tool.input().1.check_destination().map_err(conflict)?,
+            Step::RuntimeAgentCli { archive, .. } | Step::RuntimeRelease { archive, .. } => {
+                archive.check_destination().map_err(conflict)?;
+            }
             Step::Release {
                 prefix,
                 package,

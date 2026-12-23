@@ -250,9 +250,6 @@ impl Run {
                 Ok(changed)
             }
             Step::Fetch { url, sha256, dest } => {
-                if self.verified_providers.contains(dest) {
-                    return Ok(false);
-                }
                 let changed = fetch(url, sha256, Path::new(dest))?;
                 self.mark(dest, changed);
                 Ok(changed)
@@ -295,40 +292,46 @@ impl Run {
                     Path::new(root),
                     minor,
                     version,
-                    Path::new(archive),
+                    archive,
                     &orbit_host::NodeSystem::new(),
                 )?;
                 // A change marks the paths it names.
                 self.mark(root, changed);
-                self.mark(archive, changed);
+                self.mark(&archive.dest, changed);
                 Ok(changed)
             }
             Step::RuntimeTool(tool) => {
                 let changed = super::runtime::install_tool(tool)?;
                 // A change marks the paths it names.
-                for path in tool.paths() {
-                    self.mark(path, changed);
-                }
+                let (root, archive) = tool.input();
+                self.mark(root, changed);
+                self.mark(&archive.dest, changed);
                 Ok(changed)
             }
             Step::RuntimeAgentCli {
                 cli,
                 root,
                 version,
-                sha256,
                 archive,
             } => {
-                if self.verified_providers.contains(archive) {
+                if self.verified_providers.contains(&archive.dest) {
                     return Ok(false);
                 }
-                let changed = super::runtime::install_agent_cli(
-                    *cli,
+                let installed = orbit_agent::provider_cli::installed(
                     Path::new(root),
+                    *cli,
                     version,
-                    sha256,
-                    Path::new(archive),
-                )?;
-                self.verified_providers.insert(archive.clone());
+                    &archive.sha256,
+                );
+                let changed = !installed
+                    && super::runtime::install_agent_cli(
+                        *cli,
+                        Path::new(root),
+                        version,
+                        &archive.sha256,
+                        archive.obtain()?,
+                    )?;
+                self.verified_providers.insert(archive.dest.clone());
                 let name = cli.folder();
                 self.provider_links
                     .insert(format!("{root}/{name}/current"), *cli);
@@ -337,7 +340,7 @@ impl Run {
                 self.provider_changed |= changed;
                 // A change marks the paths it names.
                 self.mark(root, changed);
-                self.mark(archive, changed);
+                self.mark(&archive.dest, changed);
                 Ok(changed)
             }
             Step::CaddyBinary {
@@ -352,11 +355,7 @@ impl Run {
                 self.mark(deb, changed);
                 Ok(changed)
             }
-            Step::RuntimePrune {
-                root,
-                cache_dir,
-                keep,
-            } => super::runtime::prune(Path::new(root), Path::new(cache_dir), keep),
+            Step::RuntimePrune { root, keep } => super::runtime::prune(Path::new(root), keep),
             Step::CaddyPrune {
                 versions_dir,
                 keep_version,
@@ -1084,7 +1083,7 @@ pub(super) fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String
 /// Skips download if `<root>/conn-server/<id>` is already installed and valid, or if `dest`
 /// already holds the exact verified archive (`len == bytes` and `sha256` matches). Never logs
 /// or echoes `url` (or its query string) in errors.
-fn fetch_station(
+pub(super) fn fetch_station(
     root: &Path,
     id: &str,
     sha256: &str,

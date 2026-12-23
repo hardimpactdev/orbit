@@ -214,8 +214,50 @@ pub(crate) fn cache(s: &Settings) -> String {
     format!("{}/runtime-parts", s.cache())
 }
 
-fn cached(s: &Settings, sha256: &str) -> String {
-    format!("{}/{sha256}", cache(s))
+/// A pinned input shared by installers until the whole node order succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    url: String,
+    pub(super) sha256: String,
+    pub(super) dest: String,
+}
+
+impl Download {
+    fn new(cache: &str, url: &str, sha256: &str) -> Self {
+        Self {
+            url: url.into(),
+            sha256: sha256.into(),
+            dest: format!("{cache}/{sha256}"),
+        }
+    }
+
+    fn pinned(cache: &str, pin: &pins::Artifact) -> Self {
+        Self::new(cache, pin.url, pin.sha256)
+    }
+
+    pub(super) fn check_destination(&self) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt as _;
+        match fs::symlink_metadata(&self.dest) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("stat {}: {error}", self.dest)),
+            Ok(meta) if !meta.is_file() => Err(format!("{} is not a regular file", self.dest)),
+            Ok(meta)
+                if meta.uid() != rustix::process::geteuid().as_raw()
+                    || meta.gid() != rustix::process::getegid().as_raw() =>
+            {
+                Err(format!("{} is not owned by the agent", self.dest))
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+
+    /// Called only after the installer has ruled out reusing the installed release.
+    pub(super) fn obtain(&self) -> Result<&Path, String> {
+        self.check_destination()?;
+        let path = Path::new(&self.dest);
+        super::runner::fetch(&self.url, &self.sha256, path)?;
+        Ok(path)
+    }
 }
 
 /// What the runtime folder holds after a converge: the served minors with their patches and every shared tool's
@@ -251,8 +293,6 @@ pub struct Layout {
     pub chrome_headless_shell: Option<String>,
     pub vp_home_id: String,
     pub view: String,
-    /// The SHA-256 of every download the layout builds from, kept in the parts cache.
-    pub cache_files: BTreeSet<String>,
 }
 
 impl Layout {
@@ -260,21 +300,6 @@ impl Layout {
     pub fn of(runtimes: &NodeRuntimes) -> Self {
         let php: Vec<&pins::Minor> = runtimes.php.iter().filter_map(|m| pins::php(m)).collect();
         let bun: Vec<&pins::Minor> = runtimes.bun.iter().filter_map(|m| pins::bun(m)).collect();
-        let cache_files = php
-            .iter()
-            .chain(&bun)
-            .map(|m| m.artifact.sha256)
-            .chain([
-                pins::COMPOSER.sha256,
-                pins::NODE.sha256,
-                pins::VP_CLI.sha256,
-                pins::CLAUDE_CODE.sha256,
-                pins::CODEX.sha256,
-                pins::AGY.sha256,
-                pins::GROK.sha256,
-            ])
-            .map(str::to_owned)
-            .collect();
         let pairs = |minors: &[&pins::Minor]| {
             minors
                 .iter()
@@ -298,7 +323,6 @@ impl Layout {
             chrome_headless_shell: None,
             vp_home_id: vite_plus_home_id(),
             view: view(php.iter().map(|m| m.minor), pins::NODE_VERSION),
-            cache_files,
         }
     }
 
@@ -313,19 +337,10 @@ impl Layout {
         station: Option<&orbit_proto::station::StationIdentity>,
     ) -> Self {
         let mut layout = Self::of(runtimes);
-        let nats = ServerBinary::pinned();
-        layout.nats_server = Some(nats.version);
-        layout.cache_files.insert(nats.sha256);
+        layout.nats_server = Some(ServerBinary::pinned().version);
         layout.actionlint = Some(ACTIONLINT_VERSION.to_owned());
-        layout.cache_files.insert(ACTIONLINT.sha256.to_owned());
         layout.chrome_headless_shell = Some(CHROME_HEADLESS_SHELL_VERSION.to_owned());
-        layout
-            .cache_files
-            .insert(CHROME_HEADLESS_SHELL.sha256.to_owned());
-        if let Some(identity) = station {
-            layout.conn_server = Some(identity.sha256.clone());
-            layout.cache_files.insert(identity.sha256.clone());
-        }
+        layout.conn_server = station.map(|identity| identity.sha256.clone());
         layout
     }
 }
@@ -347,15 +362,12 @@ pub(crate) fn provider_steps(
         .flat_map(|pin| {
             let cli = pin.cli;
             let name = cli.folder();
-            let archive = format!("{cache}/{}", pin.artifact.sha256);
             [
-                fetch(&pin.artifact, archive.clone()),
                 Step::RuntimeAgentCli {
                     cli,
                     root: root.into(),
                     version: pin.version.into(),
-                    archive,
-                    sha256: pin.artifact.sha256.into(),
+                    archive: Download::pinned(cache, &pin.artifact),
                 },
                 link(format!("{root}/{name}/current"), pin.version),
                 link(format!("{root}/bin/{name}"), cli.bin_target()),
@@ -382,20 +394,15 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         Flavor::Production => Layout::of(&runtimes),
     };
     let cache_dir = cache(s);
-    let composer = cached(s, pins::COMPOSER.sha256);
-    let node = cached(s, pins::NODE.sha256);
-    let vp_cli = cached(s, pins::VP_CLI.sha256);
+    let node = Download::pinned(&cache_dir, &pins::NODE);
     let mut steps = vec![
         Step::Packages(vec!["ca-certificates".into(), "curl".into()]),
         Step::Dir(Owned::root(root.clone(), 0o755)),
-        fetch(&pins::COMPOSER, composer.clone()),
-        fetch(&pins::NODE, node.clone()),
-        fetch(&pins::VP_CLI, vp_cli.clone()),
         Step::Dir(Owned::root(cache_dir.clone(), 0o755)),
         Step::RuntimeTool(Tool::Composer {
             root: root.clone(),
             version: pins::COMPOSER_VERSION.into(),
-            phar: composer,
+            phar: Download::pinned(&cache_dir, &pins::COMPOSER),
         }),
         Step::RuntimeTool(Tool::Node {
             root: root.clone(),
@@ -405,7 +412,7 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         Step::RuntimeTool(Tool::Vp {
             root: root.clone(),
             version: pins::VITE_PLUS_VERSION.into(),
-            archive: vp_cli,
+            archive: Download::pinned(&cache_dir, &pins::VP_CLI),
         }),
         Step::RuntimeTool(Tool::ViteHome {
             root: root.clone(),
@@ -443,14 +450,12 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
     for (language, minors) in served {
         let folder = language.folder();
         for minor in minors {
-            let archive = cached(s, minor.artifact.sha256);
-            steps.push(fetch(&minor.artifact, archive.clone()));
             steps.push(Step::RuntimeRelease {
                 language,
                 root: root.clone(),
                 minor: minor.minor.into(),
                 version: minor.version.into(),
-                archive,
+                archive: Download::pinned(&cache_dir, &minor.artifact),
             });
             steps.push(link(
                 format!("{root}/{folder}/{}", minor.minor),
@@ -521,39 +526,29 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
             check: None,
         });
         let nats = ServerBinary::pinned();
-        let archive = cached(s, &nats.sha256);
         steps.extend([
-            Step::Fetch {
-                url: nats.url,
-                sha256: nats.sha256,
-                dest: archive.clone(),
-            },
             Step::RuntimeTool(Tool::NatsServer {
                 root: root.clone(),
                 version: nats.version.clone(),
-                archive,
+                archive: Download::new(&cache_dir, &nats.url, &nats.sha256),
             }),
             link(format!("{root}/nats-server/current"), nats.version),
             link(bin("nats-server"), "../nats-server/current/nats-server"),
         ]);
-        let actionlint = cached(s, ACTIONLINT.sha256);
         steps.extend([
-            fetch(&ACTIONLINT, actionlint.clone()),
             Step::RuntimeTool(Tool::Actionlint {
                 root: root.clone(),
                 version: ACTIONLINT_VERSION.into(),
-                archive: actionlint,
+                archive: Download::pinned(&cache_dir, &ACTIONLINT),
             }),
             link(format!("{root}/actionlint/current"), ACTIONLINT_VERSION),
             link(bin("actionlint"), "../actionlint/current/actionlint"),
         ]);
-        let chrome = cached(s, CHROME_HEADLESS_SHELL.sha256);
         steps.extend([
-            fetch(&CHROME_HEADLESS_SHELL, chrome.clone()),
             Step::RuntimeTool(Tool::ChromeHeadlessShell {
                 root: root.clone(),
                 version: CHROME_HEADLESS_SHELL_VERSION.into(),
-                archive: chrome,
+                archive: Download::pinned(&cache_dir, &CHROME_HEADLESS_SHELL),
             }),
             link(
                 format!("{root}/chrome-headless-shell/current"),
@@ -564,7 +559,7 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         // verified Hub release nothing is planned: an existing Instance keeps its active install, and a new Instance
         // fails with `conn.station_release_missing` ([`station::require_verified_station`]).
         if let Some(identity) = &s.station {
-            let archive = cached(s, &identity.sha256);
+            let archive = format!("{cache_dir}/{}", identity.sha256);
             steps.push(Step::FetchStation {
                 root: root.clone(),
                 id: identity.sha256.clone(),
@@ -586,7 +581,6 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
     }
     steps.push(Step::RuntimePrune {
         root,
-        cache_dir,
         keep: Box::new(layout),
     });
     steps
@@ -1195,47 +1189,54 @@ fn last_usable_stations(root: &Path, desired: Option<&str>) -> BTreeSet<String> 
         .collect()
 }
 
-fn prune_cache_dir(cache_dir: &Path, keep_files: &BTreeSet<String>) -> bool {
-    let entries = match fs::read_dir(cache_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
-        Err(error) => {
-            tracing::warn!(dir = %cache_dir.display(), error = %error, "failed to read runtime parts cache for pruning");
-            return false;
+/// The observer and the locked cleanup use the same definition of disposable work.
+/// Station may have no download URL on a retry, so keep its seed until publication.
+pub(crate) fn disposable_parts<'a>(
+    root: &'a Path,
+    cache: &Path,
+    stations: &'a [Option<&orbit_proto::station::StationIdentity>],
+) -> impl Iterator<Item = std::path::PathBuf> + 'a {
+    use std::os::unix::fs::MetadataExt as _;
+    let entries = fs::symlink_metadata(cache)
+        .ok()
+        .filter(|m| {
+            m.is_dir() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o022 == 0
+        })
+        .and_then(|_| fs::read_dir(cache).ok());
+    entries.into_iter().flatten().filter_map(move |entry| {
+        let entry = entry.ok()?;
+        let filename = entry.file_name();
+        let name = filename.to_str()?;
+        let temporary = name
+            .strip_prefix(".download-")
+            .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id));
+        if !(temporary || orbit_proto::station::is_valid_sha256(name))
+            || !entry.file_type().ok()?.is_file()
+            || (stations.iter().flatten().any(|pin| pin.sha256 == name)
+                && !station_installed(root, name))
+        {
+            return None;
         }
-    };
-    let mut changed = false;
-    for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(error) => {
-                tracing::warn!(dir = %cache_dir.display(), error = %error, "failed reading runtime parts cache entry");
-                continue;
-            }
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if keep_files.contains(&name) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            continue;
-        }
+        Some(entry.path())
+    })
+}
+
+/// Call once under the role lock after every consumer has succeeded. All writers
+/// take that lock, so any temporary downloads still here have been abandoned.
+pub(crate) fn reclaim_parts(
+    root: &Path,
+    cache: &Path,
+    stations: &[Option<&orbit_proto::station::StationIdentity>],
+) {
+    for path in disposable_parts(root, cache, stations) {
         match fs::remove_file(&path) {
-            Ok(()) => {
-                tracing::info!(path = %path.display(), "pruned stale runtime cache artifact");
-                changed = true;
-            }
+            Ok(()) => tracing::info!(path = %path.display(), "reclaimed runtime download"),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!(path = %path.display(), error = %error, "failed to prune stale runtime cache artifact");
+                tracing::warn!(path = %path.display(), %error, "failed to reclaim runtime download")
             }
         }
     }
-    changed
 }
 
 /// Where the node's running processes and Incus containers are read from.
@@ -1309,24 +1310,19 @@ pub(crate) fn prune_after_reconcile(s: &Settings) {
     };
     let effective = s.effective();
     let keep = Layout::of_dev(&effective.runtimes(), effective.station.as_ref());
-    if let Err(error) = prune(
-        Path::new(&root(&effective)),
-        Path::new(&cache(&effective)),
-        &keep,
-    ) {
+    if let Err(error) = prune(Path::new(&root(&effective)), &keep) {
         tracing::warn!(%error, "post-reconcile runtime prune failed");
     }
 }
 
 /// Best-effort pruning of what the runtime folder no longer serves: minor links and patches of minors the node no
-/// longer serves, superseded patches and tool versions, the earlier layout's whole versions, unreferenced Vite+ homes
-/// and stale cached downloads. Whatever a running process's executable (`/proc/<pid>/exe`) or any Incus container's
+/// longer serves, superseded patches and tool versions, the earlier layout's whole versions, and unreferenced Vite+ homes.
+/// Whatever a running process's executable (`/proc/<pid>/exe`) or any Incus container's
 /// configuration or disks name stays. Fails closed (skips pruning with a warning) if `/proc` or Incus instance
 /// references cannot be read, so a live runtime is never deleted on an inspection error. Never follows a link.
-pub(super) fn prune(root: &Path, cache_dir: &Path, keep: &Layout) -> Result<bool, String> {
+pub(super) fn prune(root: &Path, keep: &Layout) -> Result<bool, String> {
     prune_with(
         root,
-        cache_dir,
         keep,
         Path::new("/proc"),
         Path::new(orbit_incus::DEFAULT_SOCKET),
@@ -1402,7 +1398,6 @@ fn inspect_references(
 
 fn prune_with(
     root: &Path,
-    cache_dir: &Path,
     keep: &Layout,
     proc_root: &Path,
     incus_socket: &Path,
@@ -1411,9 +1406,7 @@ fn prune_with(
     let Some(refs) = inspect_references(root, proc_root, incus_socket, incus_dir) else {
         return Ok(false);
     };
-    let tree_changed = prune_runtime_tree(root, keep, &refs);
-    let cache_changed = prune_cache_dir(cache_dir, &keep.cache_files);
-    Ok(tree_changed || cache_changed)
+    Ok(prune_runtime_tree(root, keep, &refs))
 }
 
 /// Serializes the tests that write stub executables and run them. A stub a test is still writing is open for writing in

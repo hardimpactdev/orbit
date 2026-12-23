@@ -222,15 +222,17 @@ async fn project_count(f: &Fixture) -> usize {
     shell_list(f, "projects").await
 }
 
-/// The file's text once the provider has written it.
+/// The fake provider creates the file before writing its newline-terminated message.
 async fn appears(path: &Path) -> String {
     for _ in 0..500 {
-        if let Ok(body) = std::fs::read_to_string(path) {
+        if let Ok(body) = std::fs::read_to_string(path)
+            && body.ends_with('\n')
+        {
             return body;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("{} never appeared", path.display());
+    panic!("{} never received a complete message", path.display());
 }
 
 /// The policies of the provider's sessions once at least `count` have opened.

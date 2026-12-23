@@ -37,6 +37,57 @@ cases:
             operation:
               - {path: status, equals: succeeded}
               - {path: result.nodes.app-dev.status, equals: unchanged}
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -eu
+            cd /var/cache/orbit/runtime-parts
+            printf partial > .download-0ad55e8b-c547-426d-9f2d-cb3f09d5bf76
+            printf stale > "$(printf '%064d' 0)"
+      - api:
+          method: GET
+          path: nodes/app-dev/doctor
+          until_seconds: 120
+          expect:
+            status: 200
+            json:
+              - path: data.drift.items
+                contains:
+                  family: role
+                  resource: app-dev
+                  expected: in_sync
+                  observed: drifted
+                  matches: false
+                  unverifiable: false
+                  drift: [reclaim runtime downloads]
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.status, equals: converged}
+              - {path: result.nodes.app-dev.roles.app-dev.status, equals: unchanged}
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -eu
+            cd /var/cache/orbit/runtime-parts
+            test ! -e .download-0ad55e8b-c547-426d-9f2d-cb3f09d5bf76
+            test -z "$(find . -maxdepth 1 -type f -regextype posix-extended -regex './[0-9a-f]{64}' -print -quit)"
+            stat -c '%y' .
+          save_stdout: parts_mtime
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.status, equals: unchanged}
       - api:
           method: POST
           path: nodes/app-dev/converge
@@ -47,11 +98,20 @@ cases:
               - {path: data.input.full, equals: true}
             operation:
               - {path: status, equals: succeeded}
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev], full: true}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
     expect:
       - node_sh:
           on: app-dev
           cmd: |
             set -eu
+            test "$(stat -c '%y' /var/cache/orbit/runtime-parts)" = "${parts_mtime}"
+            for cli in claude codex agy grok; do
+              test -x "/opt/orbit-runtime/bin/$cli"
+            done
             unit=orbit-proxy.service
             systemctl is-active --quiet "$unit"
             test "$(systemctl show -p User --value "$unit")" = orbit-proxy

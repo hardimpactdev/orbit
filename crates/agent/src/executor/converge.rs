@@ -27,7 +27,7 @@ use super::{
     node_setup::{Files, SetupError, SystemHost, fleet_root_ca::FleetRootCa},
     role, roles,
 };
-use crate::observer::state::observe;
+use crate::observer::state::{RUNTIME_PARTS_DRIFT, observe};
 
 #[derive(Deserialize)]
 struct DatabaseServer {
@@ -211,7 +211,7 @@ pub(super) fn converge_with_hooks(
             .collect();
         database_server::sync_active(&database_server::active_servers_file(&s.state), &recorded)?;
     }
-    let before = observe_state(&plan_settings, &ctx.node, &ctx.session_key);
+    let mut before = observe_state(&plan_settings, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
     let mut app_dev_ready = false;
     let mut app_attempted = false;
@@ -229,6 +229,11 @@ pub(super) fn converge_with_hooks(
         );
     }
     for name in &p.roles {
+        // This order already reclaims downloads under the lock after all consumers
+        // succeed. Only installation drift needs to run the role's steps again.
+        if let Some(role) = before.roles.get_mut(name) {
+            role.drift.retain(|d| d != RUNTIME_PARTS_DRIFT);
+        }
         if !p.full && before.roles.get(name).is_some_and(|r| r.in_sync()) {
             if name == "app-dev" {
                 if let Some(pin) = &p.station
@@ -338,6 +343,13 @@ pub(super) fn converge_with_hooks(
         }
     }
     configure_firewall(&after, p.transport_ports)?;
+    if problem.is_none()
+        && !outcomes
+            .values()
+            .any(|outcome| outcome["status"] == "failed")
+    {
+        host.reclaim_parts(&plan_settings, &after);
+    }
     let state = crate::observer::state::with_instance_stations(
         observe_state(&after, &ctx.node, &ctx.session_key),
         &ctx.deferred_stations,
@@ -673,6 +685,160 @@ mod tests {
     }
 
     #[test]
+    fn app_only_runtime_parts_drift_requests_one_offline_cleanup_after_a_successful_mark() {
+        use std::{fs, os::unix::fs::DirBuilderExt as _};
+
+        for (name, filename) in [
+            ("app-dev", roles::pins::NODE.sha256),
+            ("app-prod", ".download-0ad55e8b-c547-426d-9f2d-cb3f09d5bf76"),
+        ] {
+            let mut ctx = ctx();
+            let dir = tempfile::tempdir().unwrap();
+            ctx.roles.state = dir.path().display().to_string();
+            let cache = dir.path().join("runtime-parts");
+            fs::DirBuilder::new().mode(0o755).create(&cache).unwrap();
+            let seed = orbit_proto::station::StationIdentity {
+                commit: "a".repeat(40),
+                sha256: orbit_proto::pki::sha256_hex(b"seed"),
+                bytes: 4,
+            };
+            if name == "app-prod" {
+                ctx.roles.save_station(&seed).unwrap();
+            }
+            let plan = roles::install(name, &ctx.roles.effective());
+            role::record_applied(&ctx.roles, name, &roles::check::plan_digest(&plan)).unwrap();
+            // Ignore only the unrelated host services and files absent from this temp root.
+            let baseline = observe(&ctx.roles, &ctx.node, &ctx.session_key);
+            let read =
+                |s: &roles::Settings, node: &str, key: &crate::observer::state::SessionKey| {
+                    let mut state = observe(s, node, key);
+                    let role = state.roles.get_mut(name).unwrap();
+                    assert_eq!(role.applied.as_ref(), Some(&role.planned));
+                    role.drift
+                        .retain(|d| !baseline.roles[name].drift.contains(d));
+                    assert!(
+                        !state
+                            .station_observation
+                            .as_ref()
+                            .unwrap()
+                            .provider_cli_pending
+                    );
+                    state
+                };
+            if name == "app-prod" {
+                fs::write(cache.join(&seed.sha256), "seed").unwrap();
+                assert!(read(&ctx.roles, &ctx.node, &ctx.session_key).roles[name].in_sync());
+            }
+            let part = cache.join(filename);
+            fs::write(&part, "left behind").unwrap();
+            let report = read(&ctx.roles, &ctx.node, &ctx.session_key);
+            let pending: Vec<_> = report
+                .roles
+                .iter()
+                .filter(|(_, r)| !r.in_sync())
+                .map(|(n, _)| n.as_str())
+                .collect();
+            assert_eq!(pending, [name]);
+            let receipt = converge_with_hooks(
+                &super::super::providers::Host::live(&ctx.roles),
+                &ctx,
+                &json!({"roles":pending}),
+                || Ok(()),
+                |_, _| unreachable!(),
+                |_, _| {
+                    assert!(part.is_file());
+                    Ok(())
+                },
+                |_, _, _, _| panic!("cleanup alone must not reinstall the role"),
+                |s, node, key| {
+                    let lock = fs::File::open(dir.path().join("roles.lock")).unwrap();
+                    assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+                    read(s, node, key)
+                },
+                |_, _, _, _| Ok(Default::default()),
+            )
+            .unwrap();
+            assert!(receipt.get("provider_cli_problem").is_none());
+            assert_eq!(receipt["roles"][name]["status"], "unchanged");
+            assert_eq!(receipt["state"]["roles"][name]["drift"], json!([]));
+            assert!(!part.exists());
+            if name == "app-prod" {
+                assert_eq!(fs::read(cache.join(&seed.sha256)).unwrap(), b"seed");
+            }
+            assert!(read(&ctx.roles, &ctx.node, &ctx.session_key).roles[name].in_sync());
+        }
+    }
+
+    #[test]
+    fn runtime_parts_survive_all_roles_and_failed_orders_then_clear_on_success_or_skip() {
+        use std::fs;
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let mut ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        ctx.roles.state = dir.path().display().to_string();
+        let cache = dir.path().join("runtime-parts");
+        // Match the role's cache mode even under the task runner's 0002 umask.
+        fs::DirBuilder::new().mode(0o755).create(&cache).unwrap();
+        let part = cache.join(roles::pins::NODE.sha256);
+        let seed = orbit_proto::station::StationIdentity {
+            commit: "a".repeat(40),
+            sha256: "b".repeat(64),
+            bytes: 42,
+        };
+        ctx.roles.save_station(&seed).unwrap();
+        fs::write(cache.join(&seed.sha256), [1; 42]).unwrap();
+        let run = |full: bool, fail: bool| {
+            converge_with_hooks(
+                &super::super::providers::Host::live(&ctx.roles),
+                &ctx,
+                &json!({"roles":["app-prod", "app-dev"], "full":full}),
+                || Ok(()),
+                |_, _| unreachable!(),
+                |_, _| {
+                    assert!(part.is_file(), "cleanup must wait for the full order");
+                    Ok(())
+                },
+                |_, name, _, _| {
+                    assert!(full && part.is_file());
+                    if fail && name == "app-dev" {
+                        return Err("interrupted install".to_string().into());
+                    }
+                    Ok(vec![])
+                },
+                |s, node, key| {
+                    let mut state = observe(s, node, key);
+                    for name in ["app-dev", "app-prod"] {
+                        state.roles.insert(
+                            name.to_owned(),
+                            orbit_proto::state::RoleState {
+                                planned: "same".into(),
+                                applied: Some("same".into()),
+                                drift: vec![],
+                            },
+                        );
+                    }
+                    state
+                },
+                |_, _, _, _| {
+                    assert!(part.is_file());
+                    Ok(Default::default())
+                },
+            )
+            .unwrap()
+        };
+        fs::write(&part, "node").unwrap();
+        assert_eq!(run(true, true)["roles"]["app-dev"]["status"], "failed");
+        assert!(part.is_file());
+        assert_eq!(run(true, false)["roles"]["app-dev"]["status"], "converged");
+        assert!(!part.exists());
+        fs::write(&part, "warm").unwrap();
+        assert_eq!(run(false, false)["roles"]["app-dev"]["status"], "unchanged");
+        assert!(!part.exists());
+        assert!(cache.join(&seed.sha256).is_file());
+    }
+
+    #[test]
     fn post_runtime_hook_triggers_only_after_app_dev_and_detects_agent_cli_changes() {
         let s = crate::executor::roles::tests::settings("orbit");
         assert!(roles::runtime::agent_cli_step_changed(
@@ -845,7 +1011,7 @@ mod tests {
         assert_eq!(ctx.roles.read_persisted_station(), Some(pin_a.clone()));
 
         // (ii) Upgrading Station A -> B with params.runtimes = None and params.station = Some(pin_B)
-        // must reload `after.station == Some(pin_B)` for observe, reconcile, and Layout cache retention.
+        // must reload `after.station == Some(pin_B)` for observe, reconcile, and the installed layout.
         let observed_after = std::cell::RefCell::new(None);
         let reconciled_after = std::cell::RefCell::new(None);
         converge_with_hooks(
@@ -895,8 +1061,7 @@ mod tests {
             &ctx.roles.effective().runtimes(),
             reconciled_after.borrow().as_ref(),
         );
-        assert!(layout_after.cache_files.contains(&pin_b.sha256));
-        assert!(!layout_after.cache_files.contains(&pin_a.sha256));
+        assert_eq!(layout_after.conn_server.as_ref(), Some(&pin_b.sha256));
 
         // (iii) `in_sync` fast-path heals missing or stale `<state>/station.json`.
         std::fs::remove_file(ctx.roles.station_path()).unwrap();
