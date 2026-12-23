@@ -682,6 +682,10 @@ class SelectionTests(unittest.TestCase):
             },
         )
 
+        # ios_delivery.rs embeds the generic script beside it. Conn's app-specific
+        # script has the same filename but is only an input to Conn's iOS checks.
+        agent_ios = "crates/agent/src/macos/ios_release.py"
+        conn_ios = "conn/apps/ios/scripts/ios_release.py"
         for path, expected in (
             ("apps/remote-control/src/main.rs", asp.empty_outputs() | {"apple_sign_remote_control": True}),
             (
@@ -756,8 +760,9 @@ class SelectionTests(unittest.TestCase):
                     "apple_deliver_chromium": False,
                 },
             ),
+            (conn_ios, asp.empty_outputs()),
             (
-                "conn/apps/ios/scripts/ios_release.py",
+                agent_ios,
                 {
                     "apple_sign_station": False,
                     "apple_sign_technician": True,
@@ -929,13 +934,21 @@ class SelectionTests(unittest.TestCase):
                 selected, _ = asp.select_targets(ROOT, [path], base="HEAD")
                 self.assertEqual(selected, expected)
 
+        orbit, sel = plan.plan_paths(ROOT, {conn_ios}, base="HEAD")
+        self.assertEqual(sel.unknown, [])
+        self.assertEqual(set(json.loads(plan.outputs(orbit, sel)["selected"])), {"conn-ios", "lint", "tooling"})
+        self.assertEqual(orbit.releases, [])
+        conn_release = rs.select(ROOT, [conn_ios], base="HEAD")
+        self.assertEqual(conn_release["uncertainties"], [])
+        self.assertEqual(conn_release["artifacts"], {})
+        self.assertEqual(conn_release["current_releases"], [])
 
         for path, expected in (
-            ("conn/apps/ios/scripts/ios_release.py", {"conn-ios", "lint", "macos-agent", "nats", "rust", "rust-clippy", "tooling"}),
+            (agent_ios, {"lint", "macos-agent", "nats", "rust", "rust-clippy", "tooling"}),
             ("conn/apps/gpui/scripts/mini_sign_chromium_runtime.py", {"conn-gpui", "lint", "macos-agent", "nats", "rust", "rust-clippy"}),
         ):
             with self.subTest(embedded_agent_script=path):
-                import plan
+                self.assertIn(path, surfaces.orbit_included_by(ROOT))
                 orbit, sel = plan.plan_paths(ROOT, {path}, base="HEAD")
                 out = plan.outputs(orbit, sel)
                 self.assertEqual(sel.unknown, [])
