@@ -1,247 +1,253 @@
-import { test } from "bun:test";
-import { writeFileSync } from "node:fs";
-import { api, Events, get, observe, subscribe } from "../lib/api";
-import { installedStation, publish, revisions, type Revision } from "../lib/apps";
-import { backend, capacity, containers, snapshots } from "../lib/containers";
-import { timings } from "../lib/evidence";
-import { domain, samples, startPeer, stopPeer } from "../lib/https";
-import { readWorld, until, type World } from "../lib/incus";
-import { attest } from "../lib/world";
-import {
-  chartName,
-  check,
-  checkStage,
-  evidence,
-  marker,
-  name,
-  operationFact,
-  preflight,
-  records,
-  successful,
-  uuid,
-  type Cycle,
-  type Stage,
-} from "./evidence";
+import { test, expect } from "bun:test";
+import { api, get, observe, subscribe, uuid, operationFact } from "../lib/api";
+import { installedStation, station } from "../lib/apps";
+import { backend, capacity, inventory, sampleInventory, snapshots, type Container } from "../lib/containers";
+import { withCleanup } from "../lib/diagnostics";
+import { record } from "../lib/evidence";
+import { startPeer, type Sample } from "../lib/https";
+import { until } from "../lib/incus";
+import { apps } from "../lib/topology";
+import { create, domain, marker, name, project, publish, revisions, type Revision } from "./fixtures";
 
-async function create(w: World, path: string, body: object) {
-  const { status, data } = api(w, path, "POST", body);
-  check(status === 202 && uuid.test(data.id), "Instance admission");
-  const read = () => get(w, "/operations/" + data.id);
-  const { op } = await observe(data.id, new Events(), read, 600000, 0);
-  const id = op.input.instance_id;
-  check(
-    op.status === "succeeded" &&
-      Number.isSafeInteger(id) &&
-      id > 0 &&
-      get(w, "/instances/" + id).status === "active",
-    "Instance setup",
-  );
-  return id;
-}
+const [dev, node] = apps;
+const paths = { A: "initial-release", F: "not-ready", B: "cutover", C: "after-required", D: "after-warning" };
 
-function hook(w: World, base: string, rev: Revision) {
-  if (rev !== "C" && rev !== "D") return null;
-  const path = base + "/deploy-steps";
-  const { status, data } =
-    rev === "C"
-      ? api(w, path, "POST", {
-          name: "post-check",
-          phase: "after_activation",
-          command: "exit 42",
-          required: true,
-        })
-      : api(w, path + "/post-check", "PATCH", { required: false });
-  check(status === (rev === "C" ? 201 : 200), "hook admission");
-  return {
-    name: data.name,
-    phase: data.phase,
-    required: data.required,
-    exits42: data.command === "exit 42",
-  };
-}
+test(
+  "instance:deploy serves only verified releases across readiness and activation failures",
+  () =>
+    record("deploy", async (w, { facts, outcomes }) => {
+      const commits = w.commits!;
+      const installed = installedStation(w, dev);
+      facts.push({ installed });
+      expect(installed).toBe(station.sha256);
+      const slug = "proof-release";
+      project(w, slug, facts);
+      const source = await create(w, facts, "/instances", { project: slug, node: dev, name: "default" });
+      const id = await create(w, facts, `/instances/${source}/clone`, { node, name: "production", domain });
+      const base = "/instances/" + id;
+      let previous: Container | undefined;
+      const windows: { rev: Revision; start: number; admitted: number; terminal: number }[] = [];
 
-async function deploy(
-  w: World,
-  cycle: Pick<Cycle, "instance" | "commits" | "stages">,
-  revision: Revision,
-): Promise<Stage> {
-  const id = cycle.instance;
-  const base = "/instances/" + id;
-  const path = base + "/deploy";
-  const commit = cycle.commits[revision];
-  const step = hook(w, base, revision);
-  if (revision !== "A") publish(w, commit);
-  const previous = cycle.stages.at(-1)?.active.name ?? null;
-  const resources = capacity(w, id, previous);
-  preflight(resources, previous);
-  const channel = await subscribe(w);
-  try {
-    check(channel.pong, "public subscription");
-    const started = Date.now();
-    const { status, data } = api(w, path, "POST", { commit });
-    const admitted = Date.now();
-    check(status === 202 && uuid.test(data.id), "deploy admission");
-    const post = {
-      path,
-      status,
-      id: data.id,
-      commit: data.input.commit,
-      instance_id: data.input.instance_id,
-    };
-    const read = () => get(w, "/operations/" + post.id);
-    // Always read stored state first. A terminal event only wakes the readback.
-    const first = read();
-    const stored = { id: first.id, status: first.status };
-    check(stored.id === post.id && ["running", "queued"].includes(stored.status), "stored Operation");
-    let candidate: Stage["candidate"] = null;
-    const {
-      op,
-      transport,
-      update,
-      readAt: terminal,
-    } = await observe(
-      post.id,
-      channel.events,
-      () => {
-        const current = read();
-        if (revision === "F" && !candidate && current.status === "running") {
-          const c = containers(w).find((c) => c.name === name(id, commit));
-          if (c?.status === "Running" && c.address) {
-            // Incus reports Running before FrankenPHP starts. Retain the actual
-            // failing HTTP response, never infer readiness from container state.
-            try {
-              const response = backend(w, c, "/up");
-              if (response.status_code === 500) candidate = response;
-            } catch {
-              /* still booting, bounded by the Operation deadline */
-            }
-          }
+      async function deploy(rev: Revision) {
+        const commit = commits[rev];
+        const refused = rev === "F";
+        const error = refused ? "deployment.not_ready" : rev === "C" ? "deployment.step_failed" : null;
+        const live = refused ? commits.A : commit;
+        const old = refused ? null : (previous?.commit ?? null);
+        if (rev === "C" || rev === "D") {
+          const path = base + "/deploy-steps";
+          const step =
+            rev === "C"
+              ? api(w, path, "POST", {
+                  name: "post-check",
+                  phase: "after_activation",
+                  command: "exit 42",
+                  required: true,
+                })
+              : api(w, path + "/post-check", "PATCH", { required: false });
+          facts.push({ rev, step });
+          expect(step.status).toBe(rev === "C" ? 201 : 200);
+          expect(step.data.command).toBe("exit 42");
+          expect(step.data.phase).toBe("after_activation");
+          expect(step.data.required).toBe(rev === "C");
         }
-        return current;
-      },
-      420000,
-    );
-    const facts = records(
-      get(w, base),
-      get(w, base + "/releases"),
-      get(w, base + "/deployments")[0],
-      get(w, "/routes?instance=" + id),
-    );
-    const list = containers(w);
-    const serving = list.find((c) => c.name === facts.instance.container);
-    check(serving, "recorded container present");
-    const active = backend(w, serving, "/");
-    const seals = snapshots(w, id);
-    let effect = active.at;
-    if (revision !== "A") {
-      const target = marker(w.id, revision === "F" ? "A" : revision);
-      await until("sustained HTTPS after terminal", 10, () => {
-        const trace = samples(w, "trace");
-        const tail = trace.slice(-5);
-        if (revision !== "F") effect = trace.find((p) => p.body_sha256 === target)?.end ?? 0;
-        return (
-          tail.length === 5 &&
-          tail.every((p) => p.start >= terminal && successful(p) && p.body_sha256 === target)
-        );
-      });
-    }
-    if (revision === "F") {
-      check(candidate, "observed F before cleanup");
-      effect = (candidate as ReturnType<typeof backend>).at;
-    }
-    return {
-      revision,
-      started,
-      post,
-      stored,
-      operation: operationFact(op),
-      transport,
-      event: update,
-      hook: step,
-      capacity: resources,
-      active,
-      candidate,
-      containers: list,
-      snapshots: seals,
-      records: facts,
-      times: timings(started, admitted, terminal, effect, Date.now()),
-    };
-  } finally {
-    channel.close();
-  }
-}
-
-test("instance:deploy serves only verified releases across readiness and activation failures", async () => {
-  const w = readWorld();
-  const path = process.env.WORLD_RECEIPT || "receipt.json";
-  let failed_stage = "attestation";
-  try {
-    const identity = attest(w);
-    check(w.deploy && w.commits && identity.digest === w.attestation_digest, "deploy world");
-    failed_stage = "project";
-    const slug = "proof-release";
-    const project = api(w, "/projects", "POST", {
-      slug,
-      type: "laravel-app",
-      repository_url: `https://${w.ips.gateway}/origin.git`,
-      default_branch: "main",
-      root: "public",
-    });
-    check(project.status === 201, "Project admission");
-    failed_stage = "default";
-    const dev = await create(w, "/instances", { project: slug, node: "app-dev", name: "default" });
-    failed_stage = "production";
-    const instance = await create(w, `/instances/${dev}/clone`, {
-      node: "app-prod",
-      name: "production",
-      domain,
-    });
-    const cycle: Omit<Cycle, "broken" | "trace"> = {
-      chart: chartName,
-      world: w.id,
-      build_sha: w.build_sha,
-      candidates: w.candidates,
-      commits: w.commits,
-      identity,
-      station: installedStation(w),
-      instance,
-      peer: w.ips.allowed,
-      prod: w.ips["app-prod"],
-      stages: [],
-    };
-    let broken;
-    for (const [i, revision] of revisions.entries()) {
-      failed_stage = revision;
-      const stage = await deploy(w, cycle, revision);
-      checkStage(cycle, stage, i);
-      cycle.stages.push(stage);
-      console.log(
-        JSON.stringify({ revision, operation: stage.post.id, ...stage.times, capacity: stage.capacity }),
-      );
-      if (revision === "A") {
-        failed_stage = "peer";
-        startPeer(w);
-        [broken] = samples(w, "broken");
-        check(broken && !successful(broken) && broken.exit === 7, "negative control");
-        await until("HTTPS baseline", 10, () => {
-          const trace = samples(w, "trace");
-          check(
-            trace.every((p) => successful(p) && p.body_sha256 === marker(w.id, "A")),
-            "baseline A",
+        if (rev !== "A") publish(w, commit);
+        facts.push({ rev, capacity: capacity(w, node) });
+        const channel = await subscribe(w);
+        let candidate: ReturnType<typeof backend> | undefined;
+        try {
+          expect(channel.pong).toBe(true);
+          const start = Date.now();
+          const { status, data, code } = api(w, base + "/deploy", "POST", { commit });
+          const admitted = Date.now();
+          facts.push({ rev, start, admitted, status, code, id: data?.id });
+          expect(status).toBe(202);
+          expect(data.id).toMatch(uuid);
+          expect(data.input.commit).toBe(commit);
+          expect(data.input.instance_id).toBe(id);
+          const read = () => get(w, "/operations/" + data.id);
+          const first = read();
+          facts.push(operationFact(first));
+          expect(first.id).toBe(data.id);
+          expect(["queued", "running"]).toContain(first.status);
+          const {
+            op,
+            update,
+            transport,
+            readAt: terminal,
+          } = await observe(
+            data.id,
+            channel.events,
+            () => {
+              const current = read();
+              if (refused && !candidate && current.status === "running") {
+                const c = sampleInventory(w, node, true)?.find((c) => c.name === name(id, commit));
+                if (c?.status === "Running" && c.address) {
+                  // FrankenPHP may still be starting. Retain the actual /up response.
+                  try {
+                    const response = backend(w, node, c, domain, "/up");
+                    facts.push({ response });
+                    if (response.status_code === 500) candidate = response;
+                  } catch (error) {
+                    facts.push({ retry: error });
+                  }
+                }
+              }
+              return current;
+            },
+            420000,
           );
-          return trace.length >= 5;
-        });
+          facts.push({ terminal, op: operationFact(op), update, transport });
+          windows.push({ rev, start, admitted, terminal });
+          expect(op.kind).toBe("instance.deploy");
+          expect(op.node).toBe(node);
+          expect(op.input.instance_id).toBe(id);
+          expect(op.input.commit).toBe(commit);
+          expect(op.status).toBe(error ? "failed" : "succeeded");
+          expect(op.error_code).toBe(error);
+          expect(transport).toBe("operation.updated");
+          expect(update?.subject).toBe("orbit.events.operation.updated");
+          expect(update?.id).toBe(data.id);
+          expect(update?.operation).toBe(data.id);
+          expect(update?.node).toBe(node);
+          expect(update?.kind).toBe(op.kind);
+          expect(update?.status).toBe(op.status);
+
+          const { address, container, release, node: owner, status: state } = get(w, base);
+          const selection = get(w, base + "/releases");
+          const history = get(w, base + "/deployments")[0];
+          const routes = get(w, "/routes?instance=" + id);
+          facts.push({ address, container, release, owner, state, selection, history, routes });
+          expect(owner).toBe(node);
+          expect(state).toBe("active");
+          expect(container).toBe(name(id, live));
+          expect(release.live).toBe(live);
+          expect(release.old).toBe(old);
+          expect(release.artifact).toMatch(/^sha256:[a-f0-9]{64}$/);
+          expect(selection.selected_release).toBe(live.slice(0, 12));
+          expect(selection.releases.map((r: any) => r.commit)).toEqual(old ? [live, old] : [live]);
+          for (const r of selection.releases) expect(r.selected).toBe(r.commit === live);
+          expect(routes).toHaveLength(1);
+          expect(routes[0].domain).toBe(domain);
+          expect(routes[0].node).toBe(node);
+          expect(routes[0].status).toBe("active");
+          expect(routes[0].instance_id).toBe(id);
+          expect(routes[0].targets).toEqual([id]);
+          expect(history.operation).toBe(op.id);
+          expect(history.instance_id).toBe(id);
+          expect(history.kind).toBe("deploy");
+          expect(history.commit).toBe(commit);
+          expect(history.from_commit).toBe(previous?.commit ?? null);
+          expect(history.status).toBe(op.status);
+          expect(history.error_code).toBe(error);
+          expect(history.failed_step).toBe(refused ? "ready" : rev === "C" ? "after" : null);
+          expect(history.selected_release).toBe(error ? null : selection.selected_release);
+          if (!error) {
+            expect(op.result.commit).toBe(commit);
+            expect(op.result.live).toBe(live);
+            expect(op.result.old).toBe(old);
+            expect(op.result.address).toBe(address);
+            expect(op.result.artifact).toBe(release.artifact);
+            expect(op.result.best_effort_failed).toEqual(rev === "D" ? ["post-check"] : []);
+            expect(history.best_effort_steps.map((s: any) => s.name)).toEqual(op.result.best_effort_failed);
+          }
+          const list = inventory(w, node, true);
+          facts.push({ list });
+          const active = list.find((c) => c.name === container)!;
+          expect(active?.status).toBe("Running");
+          expect(active.address).toBe(address);
+          expect(active.artifact).toBe(release.artifact);
+          expect(active.commit).toBe(live);
+          expect(active.deployment).toBe(refused ? previous?.deployment : op.id);
+          const response = backend(w, node, active, domain, "/");
+          facts.push({ response });
+          expect(response.head).toBe(live);
+          expect(response.status_code).toBe(200);
+          expect(response.body_sha256).toBe(marker(w, refused ? "A" : rev));
+          const prep = list.find((c) => c.name === "prepare-instance-" + id);
+          expect(prep).toBeDefined();
+          expect(list).toHaveLength(old ? 3 : 2);
+          const seals = snapshots(w, node, id);
+          facts.push({ seals });
+          expect(seals).toHaveLength(0);
+          if (old) {
+            const retained = list.find((c) => c.name === previous?.name);
+            expect(retained?.status).toBe("Stopped");
+            expect(retained?.commit).toBe(old);
+            expect(retained?.artifact).toBe(previous?.artifact);
+            expect(retained?.deployment).toBe(previous?.deployment);
+          }
+          if (refused) {
+            expect(candidate?.status_code).toBe(500);
+            expect(candidate?.head).toBe(commit);
+            expect(candidate?.commit).toBe(commit);
+            expect(candidate?.artifact).toMatch(/^sha256:[a-f0-9]{64}$/);
+            expect(candidate?.deployment).toBe(op.id);
+            expect(candidate?.address).not.toBe(address);
+            expect(candidate?.body_sha256).toBe(marker(w, "F"));
+            expect(list.some((c) => c.name === candidate?.name)).toBe(false);
+            expect(["Stopped", "Frozen"]).toContain(prep!.status);
+            expect(active.artifact).toBe(previous?.artifact);
+            expect(address).toBe(previous?.address);
+          }
+          previous = active;
+          // A successful deploy reports live/old and named step failures, no outcome code.
+          outcomes.push({
+            id: paths[rev],
+            lane: "A",
+            operation: op.id,
+            status: op.status,
+            derived: !error,
+            code:
+              op.error_code ?? (op.result.best_effort_failed.length ? "verified_with_warning" : "verified"),
+          });
+        } finally {
+          channel.close();
+        }
       }
-    }
-    failed_stage = "continuity";
-    check(broken, "negative control");
-    const complete = { ...cycle, trace: stopPeer(w), broken };
-    const result = evidence(complete);
-    check(attest(w).digest === identity.digest, "stable running builds");
-    console.log(JSON.stringify(result));
-    writeFileSync(path, JSON.stringify({ ...complete, ...result, passed: true }));
-  } catch (error) {
-    writeFileSync(path, JSON.stringify({ chart: chartName, passed: false, failed_stage, outcomes: [] }));
-    throw error;
-  }
-}, 2400000);
+
+      await deploy("A");
+      const peer = startPeer(w, domain, [node], ["/"], 0, facts);
+      let trace: Sample[] = [];
+      await withCleanup(
+        async () => {
+          const broken = peer.broken();
+          facts.push({ broken });
+          expect(broken.exit).toBe(7);
+          expect(broken.status).toBe(0);
+          for (const rev of revisions.slice(1)) {
+            await until("baseline HTTPS", 15, () => peer.samples().length > 0);
+            await deploy(rev);
+            await until("post-deploy HTTPS", 15, () =>
+              peer.samples().some((p) => p.start >= windows.at(-1)!.terminal),
+            );
+          }
+        },
+        () => {
+          trace = peer.stop();
+        },
+      );
+
+      const changes: string[] = [];
+      for (const p of trace) {
+        expect(p.target).toBe(w.ips[node]);
+        expect(p.domain).toBe(domain);
+        expect(p.path).toBe("/");
+        expect(p.exit).toBe(0);
+        expect(p.status).toBe(200);
+        if (changes.at(-1) !== p.body_sha256) changes.push(p.body_sha256);
+      }
+      expect(changes).toEqual(["A", "B", "C", "D"].map((r) => marker(w, r as Revision)));
+      let before = marker(w, "A");
+      for (const { rev, start, admitted, terminal } of windows.slice(1)) {
+        const after = marker(w, rev === "F" ? "A" : rev);
+        const during = trace.filter((p) => p.start >= admitted && p.end <= terminal);
+        expect(trace.findLast((p) => p.end <= start)?.body_sha256).toBe(before);
+        expect(during.some((p) => p.body_sha256 === before)).toBe(true);
+        expect(during.some((p) => p.body_sha256 === after)).toBe(true);
+        expect(trace.find((p) => p.start >= terminal)?.body_sha256).toBe(after);
+        before = after;
+      }
+    }),
+  2400000,
+);

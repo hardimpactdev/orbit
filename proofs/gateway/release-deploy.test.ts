@@ -1,246 +1,302 @@
 import { test, expect } from "bun:test";
-import { writeFileSync } from "node:fs";
-import { attest, root } from "../lib/world";
-import { readWorld, script, until, type World } from "../lib/incus";
-import { api, get, subscribe, observe, Events } from "../lib/api";
+import { root } from "../lib/world";
+import { exec, script, until } from "../lib/incus";
+import { api, get, subscribe, observe, uuid, operationFact, ruleFact } from "../lib/api";
 import { listen, probe } from "../lib/traffic";
 import { brokerSample, gatewaySample, health, processSample } from "../lib/probes";
-import { timings } from "../lib/evidence";
-import {
-  agentFact,
-  chartName,
-  checkGateway,
-  checkIdentity,
-  checkStage,
-  collection,
-  firewall,
-  firstPort,
-  outcomeRows,
-  paths,
-  releaseFact,
-  requireFact,
-  ruleFact,
-  uuid,
-  type Cycle,
-  type Stage,
-  type Transition,
-} from "./release";
+import { record } from "../lib/evidence";
+import { withCleanup } from "../lib/diagnostics";
+import type { Release } from "../lib/candidates";
 
-const now = () => performance.now();
-const operation = (w: World, id: string) => get(w, "/operations/" + id);
+const collection = "/gateway/releases";
+const firewall = "/nodes/app-dev/firewall-rules";
+const firstPort = 19420;
 
-async function traffic(w: World, i: number) {
-  const port = firstPort + i;
-  listen(w, port);
-  const listener = probe(w, "app-dev", port).output;
-  const before = probe(w, "allowed", port).output;
-  requireFact(listener === "connect=0" && before === "connect=124", "blocked live listener");
-  const channel = await subscribe(w);
-  try {
-    requireFact(channel.pong, "subscription PONG");
-    const body = {
-      action: "allow",
-      protocol: "tcp",
-      port: String(port),
-      source: w.ips.allowed + "/32",
-      label: i === 1 ? "sentinel-on-b" : "release-" + i,
-    };
-    const start = now();
-    const { status, data } = api(w, firewall, "POST", body);
-    const admitted = now();
-    requireFact(status === 202 && uuid.test(data.id), "firewall admission");
-    const { id } = data;
-    const { op, transport, terminalAt } = await observe(
-      id,
-      channel.events,
-      () => operation(w, id),
-      60000,
-      10000,
-    );
-    requireFact(transport === "operation.updated", "WebSocket terminal event");
-    const after = probe(w, "allowed", port).output;
-    const effect = now();
-    const denied = probe(w, "denied", port).output;
-    return {
-      post: { path: firewall, body, status, id, rule_id: data.input.rule_id },
-      operation: agentFact(op),
-      pong: channel.pong,
-      transport,
-      event: channel.events.updates.get(id),
-      before,
-      after,
-      listener,
-      denied,
-      times: timings(start, admitted, terminalAt, effect, now()),
-    };
-  } finally {
-    channel.close();
-  }
-}
+test(
+  "gateway:release:deploy verifies takeover, rollback and automatic recovery",
+  () =>
+    record("release", async (w, { facts, outcomes }, initial) => {
+      const a = { commit: w.build_sha, sha256: w.candidates["orbit-gateway"] };
+      const b = w.release!;
+      const [gateway, agent] = initial.processes;
+      const operation = (id: string) => get(w, "/operations/" + id);
+      const rules = new Map<number, { id: string; label: string; port: string }>();
+      const releases = new Map<number, { operationId: string; outcome: string; sha: string }>();
+      const pids = new Set<number>();
+      const baseline = brokerSample(w);
+      facts.push({ baseline });
+      expect(baseline.pid).toBeGreaterThan(0);
+      expect(baseline.after).toBe(baseline.pid);
+      expect(baseline.max_connections).toBe(43210);
+      expect(baseline.sha256).not.toBe(baseline.clean);
 
-function readRelease(w: World, post: Transition["post"]) {
-  const record = get(w, collection + "/" + post.id);
-  return releaseFact(record, operation(w, post.operation));
-}
+      function serving(expected: Release, unhealthy = false) {
+        const sample = gatewaySample(w);
+        facts.push({ gateway: sample });
+        expect(sample.process.pid).toBeGreaterThan(0);
+        expect(sample.process.after).toBe(sample.pid);
+        expect(sample.process.pid).toBe(sample.pid);
+        expect(sample.staged).toBe(expected.sha256);
+        expect(sample.process.sha256).toBe(expected.sha256);
+        expect(sample.current).toBe(expected.commit.slice(0, 12));
+        expect(sample.bridge.status).toBe("ok");
+        expect(sample.bridge.version).toBe(expected.commit);
+        expect(sample.loopback.exit).toBe(unhealthy ? 7 : 0);
+        if (!unhealthy) {
+          expect(sample.loopback.status).toBe("ok");
+          expect(sample.loopback.version).toBe(expected.commit);
+        }
+        expect(pids.has(sample.pid)).toBe(false);
+        pids.add(sample.pid);
+        return sample.pid;
+      }
 
-async function sample(w: World, cycle: Cycle, transition?: Transition): Promise<Stage> {
-  const i = cycle.stages.length;
-  const gateway = gatewaySample(w);
-  const broker = brokerSample(w);
-  const { version, database_ok, nats_connected } = get(w, "/gateway/status");
-  const { current_sha, pause } = get(w, "/gateway/release-automation");
-  const prior = cycle.stages.slice(1).map((s) => readRelease(w, s.transition!.post));
-  await until("enrolled Agent presence", 90, () => get(w, "/nodes/app-dev").online === true);
-  const action = await traffic(w, i);
-  const stored = get(w, "/firewall-rules?node=app-dev")[0].rules;
-  const actions = [...cycle.stages.map((s) => s.action), action];
-  const rules = actions.map(({ post }) => ruleFact(stored.find((r: any) => r.id === post.rule_id)));
-  const operations = actions.map(({ post }) => agentFact(operation(w, post.id)));
-  const online = get(w, "/nodes/app-dev").online;
-  return {
-    gateway,
-    broker,
-    api: { version, database_ok, nats_connected, current_sha },
-    pause: i >= 2 && pause ? { reason: pause.reason, record: pause.record } : null,
-    agent: processSample(w, "orbit-agent"),
-    online,
-    transition,
-    prior,
-    action,
-    rules,
-    operations,
-  };
-}
+      async function traffic(i: number) {
+        await until("enrolled Agent online", 90, () => get(w, "/nodes/app-dev").online === true);
+        const current = processSample(w, "orbit-agent");
+        facts.push({ agent: current });
+        expect(current.pid).toBe(agent.pid);
+        expect(current.after).toBe(agent.pid);
+        expect(current.sha256).toBe(agent.sha256);
+        const port = firstPort + i;
+        listen(w, port);
+        function connect(peer: "allowed" | "denied" | "app-dev") {
+          const sample = probe(w, peer, port);
+          facts.push(sample);
+          return sample.output;
+        }
+        expect(connect("app-dev")).toBe("connect=0");
+        expect(connect("allowed")).toBe("connect=124");
+        const channel = await subscribe(w);
+        try {
+          expect(channel.pong).toBe(true);
+          const body = {
+            action: "allow",
+            protocol: "tcp",
+            port: String(port),
+            source: w.ips.allowed + "/32",
+            label: i === 1 ? "sentinel-on-b" : "release-" + i,
+          };
+          const { status, data, code } = api(w, firewall, "POST", body);
+          facts.push({ body, status, code, id: data?.id });
+          expect(status).toBe(202);
+          expect(data.id).toMatch(uuid);
+          const { op, update, transport } = await observe(data.id, channel.events, () => operation(data.id));
+          facts.push({ op: operationFact(op), update, transport });
+          expect(transport).toBe("operation.updated");
+          expect(update?.subject).toBe("orbit.events.operation.updated");
+          expect(update?.id).toBe(data.id);
+          expect(update?.operation).toBe(data.id);
+          expect(update?.kind).toBe("firewall.allow");
+          expect(update?.node).toBe("app-dev");
+          expect(update?.status).toBe("succeeded");
+          expect(op.kind).toBe("firewall.allow");
+          expect(op.status).toBe("succeeded");
+          expect(op.result.outcome).toBe("applied");
+          expect(op.result.rule_id).toBe(data.input.rule_id);
+          expect(op.result.rule_id).toBeGreaterThan(0);
+          expect(rules.has(op.result.rule_id)).toBe(false);
+          rules.set(op.result.rule_id, { id: data.id, label: body.label, port: body.port });
+          expect(connect("allowed")).toBe("connect=0");
+          expect(connect("denied")).toBe("connect=124");
+        } finally {
+          channel.close();
+        }
+        const stored = get(w, "/firewall-rules?node=app-dev")[0].rules.map(ruleFact);
+        facts.push({ stored });
+        for (const [rule, { id, label, port }] of rules) {
+          const entry = stored.find((r: any) => r.id === rule);
+          const op = operation(id);
+          facts.push(operationFact(op));
+          expect(entry?.status).toBe("active");
+          expect(entry.label).toBe(label);
+          expect(entry.port).toBe(port);
+          expect(entry.source).toBe(w.ips.allowed);
+          expect(entry.action).toBe("allow");
+          expect(op.id).toBe(id);
+          expect(op.status).toBe("succeeded");
+          expect(op.result.rule_id).toBe(rule);
+          expect(op.result.outcome).toBe("applied");
+        }
+      }
 
-function fault(w: World, cycle: Cycle) {
-  const a = root + "/" + cycle.build_sha.slice(0, 12);
-  const b = root + "/" + cycle.release.commit.slice(0, 12);
-  script(
-    w,
-    "gateway",
-    `
-test -d ${b} && test ! -L ${b} || exit 1
-test ! -e ${a}/proof.env
+      async function change(id: string) {
+        const rollback = id === "explicit-rollback";
+        const fault = id === "unhealthy-switch-back";
+        const badDigest = id === "prepare-failed";
+        const target = rollback ? a : b;
+        const previous = (rollback ? b : a).commit.slice(0, 12);
+        const path = rollback ? collection + "/" + previous + "/rollback" : collection;
+        if (fault)
+          script(
+            w,
+            "gateway",
+            `
 set -C
-echo 'ORBIT_LISTEN=${w.ips.gateway}:8080' >${b}/proof.env
-test ! -e ${a}/proof.env
-`,
-  );
-}
+test ! -e ${root}/${a.commit.slice(0, 12)}/proof.env
+echo 'ORBIT_LISTEN=${w.ips.gateway}:8080' >${root}/${b.commit.slice(0, 12)}/proof.env`,
+          );
+        const { status, data, code } = api(w, path, "POST", rollback ? {} : { commit: target.commit });
+        facts.push({ path, status, code, release: data });
+        expect(status).toBe(202);
+        expect(data.id).toBeGreaterThan(0);
+        expect(releases.has(data.id)).toBe(false);
+        const operationId = data.phases.run.operation_id;
+        expect(operationId).toMatch(uuid);
+        if (!badDigest) {
+          await until("target bridge health", 90, () => {
+            const bridge = health(w, w.ips.gateway);
+            facts.push({ bridge });
+            return bridge.version === target.commit;
+          });
+          if (fault) serving(b, true);
+        }
+        // Only reads are retried across the restart. Never repeat admission.
+        let release: ReturnType<typeof get>;
+        await until("release settlement", 120, () => {
+          try {
+            release = get(w, collection + "/" + data.id);
+            return release.finished === true;
+          } catch (error) {
+            facts.push({ retry: error });
+            return false;
+          }
+        });
+        const op = operation(operationId);
+        facts.push({ release, op: operationFact(op) });
+        const errorCode = badDigest
+          ? "gateway.release_prepare_failed"
+          : fault
+            ? "gateway.release_switched_back"
+            : null;
+        expect(release.id).toBe(data.id);
+        expect(release.sha).toBe(target.commit);
+        expect(release.previous).toBe(previous);
+        expect(release.trigger).toBe(rollback ? "rollback" : "deploy");
+        expect(release.phases.run.operation_id).toBe(operationId);
+        expect(release.phases.run.status).toBe(op.status);
+        expect(release.outcome).toBe(badDigest ? "failed" : fault ? "switched_back" : "verified");
+        expect(release.error_code).toBe(errorCode);
+        expect(op.id).toBe(operationId);
+        expect(op.kind).toBe("gateway.release");
+        expect(op.node).toBe("gateway");
+        expect(op.input.commit).toBe(target.commit);
+        expect(op.input.trigger).toBe(release.trigger);
+        expect(op.input.restore_database).toBe(false);
+        expect(op.status).toBe(errorCode ? "failed" : "succeeded");
+        expect(op.error_code).toBe(errorCode);
+        expect(op.result.outcome).toBe(release.outcome);
+        expect(op.result.error_code).toBe(errorCode);
+        if (badDigest) {
+          expect(release.message).toContain("SHA-256 does not match");
+          const unchanged = gatewaySample(w);
+          facts.push({ unchanged });
+          expect(unchanged.pid).toBe(gateway.pid);
+          expect(unchanged.current).toBe(a.commit.slice(0, 12));
+          expect(unchanged.process.sha256).toBe(a.sha256);
+          expect(unchanged.loopback.version).toBe(a.commit);
+        }
+        if (fault) expect(release.message).toContain("Gateway did not serve /health at commit " + b.commit);
+        releases.set(data.id, { operationId, outcome: release.outcome, sha: release.sha });
+        outcomes.push({
+          id,
+          lane: badDigest ? "G" : "U",
+          operation: op.id,
+          status: op.status,
+          code: op.error_code ?? op.result.outcome,
+        });
+        return data.id;
+      }
 
-async function change(w: World, cycle: Cycle, i: number) {
-  const rollback = i === 2;
-  const path = rollback
-    ? collection + "/" + cycle.stages[1].transition!.record.previous + "/rollback"
-    : collection;
-  const body = rollback ? {} : { commit: cycle.release.commit };
-  if (i === 3) fault(w, cycle);
-  const start = now();
-  const { status, data } = api(w, path, "POST", body);
-  const admitted = now();
-  requireFact(
-    status === 202 &&
-      Number.isSafeInteger(data.id) &&
-      data.id > 0 &&
-      uuid.test(data.phases.run.operation_id),
-    "release admission",
-  );
-  const post = { path, body, status, id: data.id, operation: data.phases.run.operation_id };
+      const control = await subscribe(w);
+      try {
+        expect(control.pong).toBe(true);
+        const deny = api(w, firewall, "POST", {
+          action: "deny",
+          port: firstPort + ":" + (firstPort + 3),
+          protocol: "tcp",
+          source: "any",
+        });
+        facts.push({ deny: deny.status, code: deny.code, id: deny.data?.id });
+        expect(deny.status).toBe(202);
+        expect(deny.data.id).toMatch(uuid);
+        const { op, update, transport } = await observe(deny.data.id, control.events, () =>
+          operation(deny.data.id),
+        );
+        facts.push({ op: operationFact(op), transport, update });
+        expect(transport).toBe("operation.updated");
+        expect(update?.subject).toBe("orbit.events.operation.updated");
+        expect(update?.kind).toBe("firewall.deny");
+        expect(update?.node).toBe("app-dev");
+        expect(update?.operation).toBe(deny.data.id);
+        expect(update?.id).toBe(deny.data.id);
+        expect(update?.status).toBe("succeeded");
+        expect(op.status).toBe("succeeded");
+        expect(op.result.outcome).toBe("applied");
+      } finally {
+        control.close();
+      }
 
-  // The POST is never retried. Probe independently of the release record,
-  // including during the updater's 30-second failed health window.
-  const target = rollback ? cycle.build_sha : cycle.release.commit;
-  await until("target bridge health", 90, () => health(w, w.ips.gateway).version === target);
-  const effect = now();
-  const unhealthy = i === 3 ? gatewaySample(w) : undefined;
-  if (unhealthy) checkGateway(unhealthy, cycle.release, true);
-
-  // The original socket may disappear during switch-back. Only idempotent
-  // reads get a bounded retry. A terminal HTTP read never counts as WSS.
-  let record: ReturnType<typeof releaseFact> | undefined;
-  await until("release settlement", 120, () => {
-    let current;
-    try {
-      current = get(w, collection + "/" + post.id);
-    } catch {
-      return false;
-    }
-    if (!current.finished) return false;
-    record = releaseFact(current, operation(w, post.operation));
-    return true;
-  });
-  const terminal = now();
-  const transition = {
-    post,
-    record: record!,
-    unhealthy,
-    times: timings(start, admitted, terminal, effect, terminal),
-  };
-  const stage = await sample(w, cycle, transition);
-  transition.times.verify_ms = now() - start;
-  return stage;
-}
-
-test("gateway:release:deploy verifies takeover, rollback and automatic recovery", async () => {
-  const w = readWorld();
-  const path = process.env.WORLD_RECEIPT || "receipt.json";
-  let failed_stage = "baseline";
-  try {
-    const identity = attest(w);
-    requireFact(!!w.release && identity.digest === w.attestation_digest, "managed world");
-    const cycle: Cycle = {
-      chart: chartName,
-      build_sha: w.build_sha,
-      release: w.release,
-      candidates: w.candidates,
-      identity,
-      allowed: w.ips.allowed,
-      wrong_digest_rejected: false,
-      stages: [],
-    };
-    const live = gatewaySample(w);
-    const original = { commit: cycle.build_sha, sha256: cycle.candidates["orbit-gateway"] };
-    checkGateway(live, original);
-    expect(() => checkGateway(live, { ...original, sha256: cycle.release.sha256 })).toThrow(
-      "serving Gateway",
-    );
-    cycle.wrong_digest_rejected = true;
-    checkIdentity(cycle);
-
-    // Keep an explicit broad deny under all four source-specific exceptions.
-    const deny = api(w, firewall, "POST", {
-      action: "deny",
-      port: firstPort + ":" + (firstPort + 3),
-      protocol: "tcp",
-      source: "any",
-    });
-    requireFact(deny.status === 202 && uuid.test(deny.data.id), "traffic control admission");
-    const { op } = await observe(deny.data.id, new Events(), () => operation(w, deny.data.id));
-    requireFact(op.status === "succeeded" && op.result.outcome === "applied", "traffic control");
-
-    for (const [i, name] of ["baseline", ...paths].entries()) {
-      failed_stage = name;
-      const stage = i === 0 ? await sample(w, cycle) : await change(w, cycle, i);
-      checkStage(cycle, stage, i);
-      cycle.stages.push(stage);
-      console.log(
-        JSON.stringify({
-          name,
-          gateway: stage.gateway.process,
-          activation: stage.transition?.unhealthy?.process,
-          release: stage.transition?.times,
-          agent: stage.action.times,
-        }),
-      );
-    }
-    const outcomes = outcomeRows(cycle);
-    writeFileSync(path, JSON.stringify({ ...cycle, passed: true, outcomes }, null, 2));
-  } catch (error) {
-    // No raw exceptions, API payloads, grants or unvalidated observations in artifacts.
-    writeFileSync(
-      path,
-      JSON.stringify({ chart: chartName, passed: false, failed_stage, outcomes: [] }),
-    );
-    throw error;
-  }
-}, 720000);
+      for (const [i, id] of [
+        "baseline",
+        "manual-deploy",
+        "explicit-rollback",
+        "unhealthy-switch-back",
+      ].entries()) {
+        if (i === 1) {
+          const checksum = root + "/artifacts/" + b.commit + "/sha256";
+          exec(w, "gateway", ["tee", checksum], a.sha256);
+          await withCleanup(
+            () => change("prepare-failed"),
+            () => exec(w, "gateway", ["tee", checksum], b.sha256),
+          );
+        }
+        const release = i ? await change(id) : undefined;
+        const expected = i === 1 ? b : a;
+        const pid = serving(expected);
+        if (!i) expect(pid).toBe(gateway.pid);
+        const { version, database_ok, nats_connected } = get(w, "/gateway/status");
+        const { current_sha, pause } = get(w, "/gateway/release-automation");
+        facts.push({ id, version, database_ok, nats_connected, current_sha, pause });
+        expect(version).toBe(expected.commit);
+        expect(current_sha).toBe(expected.commit);
+        expect(database_ok).toBe(true);
+        expect(nats_connected).toBe(true);
+        if (i >= 2) {
+          expect(pause.reason).toBe(i === 2 ? "rollback" : "release_failed");
+          expect(pause.record).toBe(release);
+        }
+        for (const [number, { operationId, outcome, sha }] of releases) {
+          const prior = get(w, collection + "/" + number);
+          const stored = operation(operationId);
+          facts.push({ prior, stored: operationFact(stored) });
+          expect(prior.sha).toBe(sha);
+          expect(prior.outcome).toBe(outcome);
+          expect(prior.finished).toBe(true);
+          expect(prior.phases.run.operation_id).toBe(operationId);
+          expect(stored.id).toBe(operationId);
+          expect(stored.result.outcome).toBe(prior.outcome);
+          expect(stored.status).toBe(prior.phases.run.status);
+        }
+        await until("broker effective configuration", 15, () => {
+          const broker = brokerSample(w);
+          facts.push({ broker });
+          expect(broker.pid).toBe(baseline.pid);
+          expect(broker.after).toBe(baseline.pid);
+          expect(broker.gid).toMatch(/^[1-9]\d*$/);
+          expect(broker.dir).toBe(`0:${broker.gid}:750`);
+          expect(broker.store).toBe(`${broker.uid}:${broker.gid}:700`);
+          for (const file of [broker.config, broker.auth, broker.pem_mode])
+            expect(file).toBe(`0:${broker.gid}:640`);
+          expect(broker.sha256).toBe(i ? baseline.clean : baseline.sha256);
+          return (
+            !i ||
+            (broker.max_connections === 65536 &&
+              Date.parse(broker.config_load_time) > Date.parse(baseline.config_load_time))
+          );
+        });
+        await traffic(i);
+      }
+    }),
+  720000,
+);
