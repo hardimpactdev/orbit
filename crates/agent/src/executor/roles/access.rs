@@ -289,6 +289,7 @@ mod tests {
             target,
             previous: None,
             ready: true,
+            proxies_pending: false,
         }
         .save(&s.state)
         .unwrap();

@@ -38,6 +38,12 @@ use crate::{
     },
 };
 
+pub(crate) fn record_mail_proxy(state: &AppState, node: &str, proxy: &Value) {
+    if proxy["reason"] == "no_fleet_mailpit" {
+        state.node_states.defer_mailpit(node);
+    }
+}
+
 /// One database to attach as part of `instance.create`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AttachDatabase {
@@ -689,6 +695,7 @@ async fn create_phases(
         }
     };
 
+    record_mail_proxy(state, &i.node, &container_step["mail"]["proxy"]);
     let attached_databases = container_step["databases"]
         .as_array()
         .cloned()

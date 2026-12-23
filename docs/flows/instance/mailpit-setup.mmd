@@ -9,6 +9,7 @@ sequenceDiagram
     G-->>C: 202 Operation
     G->>N: instance.mailpit_setup with Project mail policy and this fleet's active mail-dev target
     alt No healthy holder
+      N->>N: Keep the last target and defer proxy repair to app-dev convergence
       N-->>G: Skip with no_fleet_mailpit, preserve proxies and .env
     else Foreign unit or busy port
       N-->>G: Skip with mail_unit_conflict or mail_port_in_use

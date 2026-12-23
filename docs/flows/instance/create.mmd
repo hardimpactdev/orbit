@@ -109,6 +109,7 @@ sequenceDiagram
       %% not built yet: hostname files before first start
       %% not built yet: database_server provisioning, and nested-fleet image selection
       Note over A: Configure both development mail proxies before setup when fleet SMTP answers<br/>Otherwise skip with no_fleet_mailpit and leave .env alone
+      %%> - Record skipped proxies for ordinary app-dev convergence, even if the same holder returns. Keep the saved target for existing proxies.
     end
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
     N--)G: Record Operation progress

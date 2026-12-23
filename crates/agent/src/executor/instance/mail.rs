@@ -242,7 +242,11 @@ fn resume_target(
     }
     // A guest skipped at creation has no managed services. Do not introduce
     // proxies to a removed holder solely because the Node kept its last target.
-    Ok(healthy(state.target).then_some(state.target))
+    if healthy(state.target) {
+        return Ok(Some(state.target));
+    }
+    super::mailpit::defer_proxies(s)?;
+    Ok(None)
 }
 
 pub(super) fn install(
@@ -789,6 +793,7 @@ mod tests {
             target,
             previous: None,
             ready: true,
+            proxies_pending: false,
         }
         .save(&s.state)
         .unwrap();
@@ -832,7 +837,9 @@ mod tests {
 
     #[test]
     fn unavailable_fleet_mail_skips_both_proxy_and_mailer() {
-        let s = crate::executor::roles::tests::settings("orbit-alt");
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::executor::roles::tests::settings("orbit-alt");
+        s.state = dir.path().display().to_string();
         for target in [
             None,
             Some(orbit_proto::MailpitTarget {

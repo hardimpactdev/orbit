@@ -851,6 +851,114 @@ mod tests {
         );
     }
 
+    fn with_mail_outage() -> Application {
+        crate::app::testing_with(|state| {
+            let states = state.node_states.clone();
+            let agent = crate::bus::fake::Agent::new(move |kind, params| {
+                Ok(match kind {
+                    orbit_proto::action::INSTANCE_CREATE => json!({
+                        "container":"instance-1", "address":"10.253.0.30", "branch":"main",
+                        "commit":"abc1234", "conn":{"environment_id":"env-1"},
+                        "mail":{"proxy":{"status":"skipped","reason":"no_fleet_mailpit","units":[]}},
+                        "started":[]
+                    }),
+                    orbit_proto::action::NODE_CONVERGE => {
+                        let mut fresh = states.latest("dev").unwrap();
+                        fresh.observed_at = Utc::now();
+                        fresh.roles.get_mut("app-dev").unwrap().mailpit_target =
+                            serde_json::from_value(params["mailpit_target"].clone()).unwrap();
+                        json!({"roles":{"app-dev":{"status":"unchanged","mailpit_ready":true}}, "state":fresh})
+                    }
+                    _ => json!({}),
+                })
+            });
+            state.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = with_mail_outage)]
+    async fn mailpit_skipped_at_create_retries_once_on_ordinary_converge_with_the_same_holder(
+        app: Application,
+    ) {
+        let s = state(&app).await;
+        let agent = s.bus.agent().unwrap();
+        node("dev", &[("app-dev", "active")]).await;
+        node("services", &[("mail-dev", "active")]).await;
+        db::vpn::set_wireguard_ip("services", Some("10.44.0.9".parse().unwrap()))
+            .await
+            .unwrap();
+        db::record_seal_key("dev", &agent.seal_key("dev"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("dev", "0.1.0", Utc::now())
+            .await
+            .unwrap();
+        report(&s, "dev", &[("app-dev", true)]).await;
+        let target = db::mailpit_target().await.unwrap().unwrap();
+        let mut ready = s.node_states.latest("dev").unwrap();
+        ready.roles.get_mut("app-dev").unwrap().mailpit_target = Some(target);
+        ready.runtimes =
+            crate::converge::runtimes_digest(&db::get_node("dev").await.unwrap().unwrap())
+                .await
+                .unwrap();
+        s.node_states.record(ready, Utc::now());
+        let (status, body) = post(
+            &s,
+            "/api/v1/projects",
+            Some(json!({
+                "slug": "shop", "type": "laravel-package", "root": ".",
+                "repository_url": "https://github.com/acme/shop.git", "default_branch": "main"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = post(
+            &s,
+            "/api/v1/instances",
+            Some(json!({
+                "project":"shop", "node":"dev", "name":"default"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(
+            done["result"]["mail"]["proxy"]["reason"], "no_fleet_mailpit",
+            "{done}"
+        );
+        assert_eq!(
+            s.node_states.latest("dev").unwrap().roles["app-dev"].mailpit_target,
+            None
+        );
+        assert_eq!(
+            s.node_states.reported("dev").unwrap().roles["app-dev"].mailpit_target,
+            Some(target)
+        );
+        for expected in ["converged", "unchanged"] {
+            let (status, body) = post(
+                &s,
+                "/api/v1/nodes/dev/converge",
+                Some(json!({"roles":["app-dev"]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            assert_eq!(done["result"]["nodes"]["dev"]["status"], expected, "{done}");
+        }
+        let runs = agent.runs();
+        let orders: Vec<_> = runs
+            .iter()
+            .filter(|run| run.kind == orbit_proto::action::NODE_CONVERGE)
+            .collect();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].params["full"], false);
+        assert_eq!(orders[0].params["mailpit_target"], json!(target));
+        assert_eq!(orders[0].params["roles"], json!(["app-dev"]));
+    }
+
     fn with_converge_agent() -> Application {
         crate::app::testing_with(|state| {
             let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"roles": {}})));

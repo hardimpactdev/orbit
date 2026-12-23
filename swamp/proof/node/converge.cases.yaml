@@ -177,6 +177,76 @@ cases:
             rules = json.load(sys.stdin)["egress"]
             assert [r["destination_port"] for r in rules] == ["3128"]'
 
+  - id: recover-proxies-skipped-during-create
+    batch: mail-dev-fleet
+    exclusive: true
+    timeout: 1500
+    covers: [mailpit, converge, recovery, replay]
+    summary: Ordinary convergence repairs both missing SMTP proxies after the same holder returns.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev]}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.status, equals: unchanged}
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            systemd-run --quiet --on-active=900 systemctl start orbit-mailpit.service &&
+            systemctl stop orbit-mailpit.service
+      - instance_fixture: {as: inst, project: '${proj.slug}', node: app-dev}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            for port in 1025 2525; do
+              test ! -e "/etc/systemd/system/orbit-mail-$port.socket"
+              test ! -e "/etc/systemd/system/orbit-mail-$port.service"
+            done
+    act:
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            systemctl start orbit-mailpit.service &&
+            curl --noproxy '*' --retry 10 --retry-connrefused --retry-delay 1 -fsS -o /dev/null http://127.0.0.1:8025/api/v1/messages
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev]}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.roles.app-dev.mailpit_ready, equals: true}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- python3 -
+          stdin: |
+            import smtplib
+            for port in (1025, 2525):
+                with smtplib.SMTP("127.0.0.1", port, timeout=10) as smtp:
+                    smtp.sendmail("sender@example.test", "inbox@example.test", f"Subject: recovered-${inst.id}-{port}\r\n\r\nhello")
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev]}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.status, equals: unchanged}
+    expect:
+      - node_sh:
+          on: app-prod
+          cmd: curl --noproxy '*' -fsS http://127.0.0.1:8025/api/v1/messages
+          contains: ['recovered-${inst.id}-1025', 'recovered-${inst.id}-2525']
+
   - id: restore-role-template-drift
     batch: mail-dev-fleet
     exclusive: true

@@ -68,6 +68,8 @@ All roles of one converge run as one run on the node, so a change one role makes
 
 After assigning [the mail-dev role](/api/node/role-add), converge each `app-dev` Node. Until the holder answers SMTP, the agent leaves the local Mailpit, its Route and existing proxy targets in place. Once it answers, the agent allows the new address in the development guard and retargets the two loopback proxies. Frozen containers rebind on resume, even during an SMTP outage. Stopped nested containers rebind at boot so convergence leaves their storage unmounted. Preparing runtimes for an Instance does not start a mail cutover. Busy containers or conflicting units defer retirement. Retry after resolving the conflict.
 
+If an Instance skipped proxy setup during an SMTP outage, converge `app-dev` after SMTP recovers. Even if the holder stayed the same, ordinary convergence repairs both ports and leaves `.env` untouched. You can omit `full`.
+
 When the switch succeeds, the agent removes the old Mailpit and its messages. The Gateway withdraws the per-Node Route. Read new mail at `https://mailpit.<suffix>` over WireGuard. Converge again after reassigning the role. Removing the holder leaves existing targets intact.
 
 ### Agent changes go to one node first

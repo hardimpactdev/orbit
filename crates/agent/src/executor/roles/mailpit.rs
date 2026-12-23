@@ -139,6 +139,9 @@ pub struct State {
     pub target: MailpitTarget,
     pub previous: Option<MailpitTarget>,
     pub ready: bool,
+    /// A guest skipped setup after cutover. Keep the final guard and rebind target.
+    #[serde(default)]
+    pub proxies_pending: bool,
 }
 
 impl State {
@@ -160,7 +163,21 @@ impl State {
 
 pub fn applied(s: &Settings) -> Option<MailpitTarget> {
     let state = State::load(&s.state)?;
-    state.ready.then_some(state.target)
+    (state.ready && !state.proxies_pending).then_some(state.target)
+}
+
+/// A missing or staged target already causes ordinary convergence to retry.
+/// Serialize with the guest scan so it cannot clear a concurrent skip.
+pub fn defer_proxies(s: &Settings) -> Result<(), String> {
+    let _lock = crate::executor::role::lock(s)?;
+    if let Some(mut state) = State::load(&s.state)
+        && state.ready
+        && !state.proxies_pending
+    {
+        state.proxies_pending = true;
+        state.save(&s.state)?;
+    }
+    Ok(())
 }
 
 /// A pre-cutover listener can have a nonstandard port. Keep only the actual bridge bind.
@@ -175,17 +192,36 @@ pub fn local_port(path: &str, gateway: Ipv4Addr) -> Option<u16> {
 }
 
 /// Persist the new target for rebind. A retry preserves the prior grant until all guests move.
-fn stage_target(s: &Settings, target: MailpitTarget) -> Result<(), String> {
+fn stage_target(s: &Settings, target: MailpitTarget) -> Result<State, String> {
     let old = State::load(&s.state);
-    if old.is_none_or(|o| o.target != target) {
-        State {
-            target,
-            previous: old.map(|o| o.target),
-            ready: false,
-        }
-        .save(&s.state)?;
+    if let Some(state) = old.filter(|o| o.target == target) {
+        return Ok(state);
     }
-    Ok(())
+    let staged = State {
+        target,
+        previous: old.map(|o| o.target),
+        ready: false,
+        proxies_pending: false,
+    };
+    staged.save(&s.state)?;
+    Ok(staged)
+}
+
+/// A skipped create or repair must remain visible even if the same holder returns.
+pub fn instance_target(
+    s: &Settings,
+    desired: Option<MailpitTarget>,
+    healthy: impl FnOnce(MailpitTarget) -> bool,
+) -> Result<Option<MailpitTarget>, String> {
+    let Some(target) = desired.filter(|t| healthy(*t)) else {
+        defer_proxies(s)?;
+        return Ok(None);
+    };
+    if State::load(&s.state).is_none_or(|state| !state.ready || state.target != target) {
+        let _lock = crate::executor::role::lock(s)?;
+        stage(s, target)?;
+    }
+    Ok(Some(target))
 }
 
 pub fn stage(s: &Settings, target: MailpitTarget) -> Result<(), String> {
@@ -226,16 +262,15 @@ fn converge_with(
     let Some(target) = desired.filter(|t| t.valid() && healthy(*t)) else {
         return Ok(false);
     };
-    stage_target(s, target)?;
+    let state = stage_target(s, target)?;
     guard(None)?;
     if !retarget(target)? {
         return Ok(false);
     }
-    let switching = applied(s) != Some(target);
     if !std::path::Path::new(&s.role_marks())
         .join("mail-dev")
         .exists()
-        && (switching
+        && (!state.ready
             || std::path::Path::new(&environment_file(s)).exists()
             || std::path::Path::new("/etc/systemd/system")
                 .join(unit(s))
@@ -243,13 +278,16 @@ fn converge_with(
     {
         retire()?;
     }
-    if switching {
+    if !state.ready {
         // Never advertise completion to the Gateway before the narrow ACL is installed.
         guard(Some(target))?;
+    }
+    if !state.ready || state.proxies_pending {
         State {
             target,
             previous: None,
             ready: true,
+            proxies_pending: false,
         }
         .save(&s.state)?;
     }
@@ -331,6 +369,7 @@ mod tests {
             target: first,
             previous: None,
             ready: true,
+            proxies_pending: false,
         }
         .save(&s.state)
         .unwrap();
@@ -352,6 +391,7 @@ mod tests {
             target: next,
             previous: Some(first),
             ready: false,
+            proxies_pending: false,
         };
         let attempt = |complete, fail_acl| {
             let retired = std::cell::Cell::new(false);
@@ -388,6 +428,7 @@ mod tests {
             target: next,
             previous: None,
             ready: true,
+            proxies_pending: false,
         };
         assert_eq!(State::load(&s.state), Some(done));
         assert!(
@@ -407,6 +448,56 @@ mod tests {
         assert_eq!(State::load(&s.state), Some(done));
         assert!(!converge(&s, None).unwrap());
         assert_eq!(applied(&s), Some(next));
+    }
+
+    #[test]
+    fn skipped_guest_retries_on_the_same_holder_without_repeating_cutover() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = settings("orbit-test");
+        s.state = dir.path().display().to_string();
+        let target = MailpitTarget::new(Ipv4Addr::new(10, 44, 0, 9)).unwrap();
+        // An already converged node, including a target saved before pending work was tracked.
+        std::fs::write(
+            dir.path().join("mailpit-target.json"),
+            serde_json::json!({"target":target,"ready":true}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(applied(&s), Some(target));
+        assert_eq!(instance_target(&s, Some(target), |_| false).unwrap(), None);
+        let pending = State::load(&s.state).unwrap();
+        assert!(pending.ready && pending.proxies_pending);
+        assert_eq!(pending.target, target);
+        assert_eq!(applied(&s), None);
+
+        // A later successful create cannot acknowledge work for the skipped guest.
+        assert_eq!(
+            instance_target(&s, Some(target), |_| true).unwrap(),
+            Some(target)
+        );
+        let retry = |healthy, complete| {
+            converge_with(
+                &s,
+                Some(target),
+                |_| healthy,
+                |to| {
+                    assert!(to.is_none());
+                    Ok(())
+                },
+                |to| {
+                    assert!(healthy);
+                    assert_eq!(to, target);
+                    assert_eq!(applied(&s), None);
+                    Ok(complete)
+                },
+                || panic!("the bridge listener was already retired"),
+            )
+            .unwrap()
+        };
+        assert!(!retry(false, false));
+        assert!(!retry(true, false));
+        assert_eq!(State::load(&s.state), Some(pending));
+        assert!(retry(true, true));
+        assert_eq!(applied(&s), Some(target));
     }
 
     #[test]

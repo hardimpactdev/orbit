@@ -332,7 +332,7 @@ pub const PROTECTED: &str = "tool.package_protected";
 /// One installed role as the observer sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleState {
-    /// The mail-dev role's bind or the last completed app-dev cutover.
+    /// The mail-dev bind or the app-dev target when cutover and guest proxy work are complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailpit_target: Option<crate::MailpitTarget>,
     /// Keyed digest of the steps the role would run now (this agent's code and settings).

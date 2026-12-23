@@ -65,7 +65,9 @@ pub(super) async fn start(state: Inject<AppState>, Path(id): Path<String>) -> Ap
         operations::require_online(&s, &node).await?;
         let mut params = params;
         params["mailpit_target"] = json!(db::mailpit_target().await.map_err(operations::db_err)?);
-        operations::send_action(&s, &node, INSTANCE_MAILPIT_SETUP, params).await
+        let result = operations::send_action(&s, &node, INSTANCE_MAILPIT_SETUP, params).await?;
+        ops::record_mail_proxy(&s, &node, &result["proxy"]);
+        Ok(result)
     });
     Ok(accepted(op))
 }

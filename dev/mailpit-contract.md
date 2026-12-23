@@ -16,6 +16,7 @@ The Gateway owns the exact private DNS answer and the private `mailpit.<suffix>`
 4. Retarget both loopback services in running containers and verify SMTP through both sockets. Update managed service files in stopped containers except nested containers, which rebind at boot. Frozen containers rebind existing managed services on resume even when SMTP is unavailable. Runtime preparation for create, deploy or transfer never retires Mailpit. A busy container, conflict or incomplete switch defers retirement. Repeat converge to finish.
 5. Remove the per-Node service, tools and data, narrow the grant, then withdraw `mailpit.<node>.<suffix>` after the agent acknowledges the switch. **Messages stored in per-Node Mailpits are discarded.** A repeat converge with matching state needs no changes.
 6. After reassignment converge app-dev again. Wake and transfer use the destination agent's stored target. Removing the holder leaves existing targets intact. Creation and repair without a healthy holder report `proxy.status=skipped`, `reason=no_fleet_mailpit` and leave the mailer as written.
+7. If creation or repair skips the proxies during an outage, the agent records pending work separately from the saved target and guard. When the same holder returns, ordinary app-dev convergence installs and checks both proxies without editing `.env`. An incomplete pass keeps the work pending. After a successful pass the next converge is unchanged.
 
 ## Development containers
 

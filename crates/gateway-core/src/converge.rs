@@ -145,6 +145,21 @@ impl NodeStates {
         }
     }
 
+    /// Project a skipped proxy receipt immediately, before the next agent report arrives.
+    /// Keep the original bucket report and all unrelated role and runtime observations.
+    pub fn defer_mailpit(&self, node: &str) {
+        let mut reports = self
+            .reports
+            .write()
+            .expect("node state write lock is not poisoned");
+        if let Some((state, _, digest)) = reports.get_mut(node)
+            && let Some(role) = Arc::make_mut(state).roles.get_mut("app-dev")
+            && role.mailpit_target.take().is_some()
+        {
+            *digest = content_digest(state);
+        }
+    }
+
     /// Keeps the roles `node`'s agent said it accepts in its last report, read beside its [`NodeState`].
     pub fn record_known_roles(&self, node: &str, known: KnownRoles) {
         self.known_roles

@@ -1327,13 +1327,9 @@ fn mail_proxy(
     id: u64,
     desired: Option<orbit_proto::MailpitTarget>,
 ) -> Result<Value, ActionError> {
-    let Some(target) = desired.filter(|t| mailpit::answers(*t)) else {
+    let Some(target) = mailpit::instance_target(s, desired, mailpit::answers)? else {
         return Ok(json!({"status":"skipped","reason":"no_fleet_mailpit","units":[]}));
     };
-    if mailpit::applied(s) != Some(target) {
-        let _lock = super::role::lock(s)?;
-        mailpit::stage(s, target)?;
-    }
     mail::install(s, project, name, id, target)
 }
 
