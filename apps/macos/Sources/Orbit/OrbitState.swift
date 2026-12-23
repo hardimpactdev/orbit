@@ -296,7 +296,7 @@ final class OrbitState {
                 try await Task.sleep(for: pollInterval)
             } catch AgentClientError.socketUnavailable where external {
                 throw AgentClientError.daemonError(
-                    "The externally managed dev.hardimpact.orbit-agent Technician is not responding. Check that it is running, then try again."
+                    "The externally managed Orbit Agent (dev.hardimpact.orbit-agent) is not responding. Check that it is running, then try again."
                 )
             } catch AgentClientError.socketUnavailable where refusal != nil {
                 throw AgentClientError.daemonError(refusal ?? "")

@@ -12,8 +12,8 @@ public enum AgentClientError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .socketUnavailable(let path): "Technician socket not found at \(path)"
-        case .untrustedPeer(let msg): "Cannot verify the Technician: \(msg)"
+        case .socketUnavailable(let path): "Orbit Agent socket not found at \(path)"
+        case .untrustedPeer(let msg): "Cannot verify Orbit Agent: \(msg)"
         case .ioFailed(let msg): "IPC I/O failed: \(msg)"
         case .daemonError(let msg): msg
         case .gatewayUnreachable(let msg): "Can't reach the Hub at gateway.orbit: \(msg)"
@@ -310,7 +310,7 @@ public struct AgentClient: Sendable {
                 throw AgentClientError.ioFailed("read: \(String(cString: strerror(errno)))")
             }
             guard n > 0 else {
-                throw AgentClientError.ioFailed("Technician closed the socket before replying")
+                throw AgentClientError.ioFailed("Orbit Agent closed the socket before replying")
             }
             response.append(contentsOf: chunk[0 ..< n])
             if chunk[0 ..< n].contains(0x0A) { break }
@@ -320,7 +320,7 @@ public struct AgentClient: Sendable {
         if env.ok, let value = env.data {
             return value
         }
-        throw AgentClientError.daemonError(env.error ?? "unknown Technician error")
+        throw AgentClientError.daemonError(env.error ?? "unknown Orbit Agent error")
     }
 }
 

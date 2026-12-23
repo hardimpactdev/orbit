@@ -101,7 +101,7 @@ class VerifyAgentSignatureTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.binary = pathlib.Path(self.tmp.name) / "orbit-agent"
-        self.payload = b"\xcf\xfa\xed\xfe" + b"signed-technician-fixture-payload"
+        self.payload = b"\xcf\xfa\xed\xfe" + b"signed-agent-fixture-payload"
         self.binary.write_bytes(self.payload)
         self.sha256 = hashlib.sha256(self.payload).hexdigest()
 
@@ -355,8 +355,8 @@ PY
 setup_fixture() {
     local case_dir="$WORK/$1"
     mkdir -p "$case_dir/stubs" "$case_dir/managed" "$case_dir/out" "$case_dir/swift-bin/DesignKit_DesignKit.bundle"
-    printf 'orbit-app-binary-stub\n' > "$case_dir/swift-bin/OrbitApp"
-    chmod 0755 "$case_dir/swift-bin/OrbitApp"
+    printf 'orbit-app-binary-stub\n' > "$case_dir/swift-bin/Orbit"
+    chmod 0755 "$case_dir/swift-bin/Orbit"
     printf 'resource-stub\n' > "$case_dir/swift-bin/DesignKit_DesignKit.bundle/icon.svg"
 
     # Poison cargo on PATH: build-dmg.sh must NEVER compile orbit-agent.
@@ -437,7 +437,7 @@ esac
 STUB
     chmod +x "$case_dir/stubs/hdiutil"
 
-    # Stub codesign: simulates outer-app signing + Technician verification scenarios.
+    # Stub codesign: simulates outer-app signing + Orbit Agent verification scenarios.
     cat > "$case_dir/stubs/codesign" <<STUB
 #!/usr/bin/env bash
 set -euo pipefail
@@ -468,7 +468,7 @@ if [[ "\$#" -eq 3 && "\$1" == "--verify" && "\$2" == "--strict" ]]; then
     exit 0
 fi
 
-# Technician verification calls.
+# Orbit Agent verification calls.
 if [[ "\$1" == "--verify" ]]; then
     case "\$mode" in
         missing_sig) echo "code object is not signed at all" >&2; exit 1 ;;
@@ -578,7 +578,7 @@ COMMIT="452314306c8ee64305d683a95f52904ee77ab163"
 setup_fixture positive-managed
 c1="$WORK/positive-managed"
 mkdir -p "$c1/managed/$COMMIT/bin"
-printf '\xcf\xfa\xed\xfevalid-signed-technician-bytes-v1\n' > "$c1/managed/$COMMIT/bin/orbit-agent"
+printf '\xcf\xfa\xed\xfevalid-signed-agent-bytes-v1\n' > "$c1/managed/$COMMIT/bin/orbit-agent"
 chmod 0755 "$c1/managed/$COMMIT/bin/orbit-agent"
 printf '%s\n' "$COMMIT" > "$c1/managed/$COMMIT/.orbit-version"
 c1_sha="$(sha256_of "$c1/managed/$COMMIT/bin/orbit-agent")"
@@ -589,12 +589,22 @@ else
     cmp -s "$c1/managed/$COMMIT/bin/orbit-agent" "$c1/out/Orbit.app/Contents/MacOS/orbit-agent" \
         || fail "positive-managed: bundled orbit-agent bytes differ from signed input"
     [[ -f "$c1/out/Orbit.dmg" ]] || fail "positive-managed: Orbit.dmg missing"
+    [[ -x "$c1/out/Orbit.app/Contents/MacOS/Orbit" ]] || fail "positive-managed: Orbit executable missing or not executable"
     [[ -f "$c1/out/Orbit.app/Contents/Info.plist" ]] || fail "positive-managed: Info.plist missing"
     [[ ! -L "$c1/out/Orbit.app/Contents/Resources/Orbit.icns" && -s "$c1/out/Orbit.app/Contents/Resources/Orbit.icns" ]] \
         || fail "positive-managed: Contents/Resources/Orbit.icns missing or empty"
-    icon_file="$(python3 -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb")).get("CFBundleIconFile", ""))' "$c1/out/Orbit.app/Contents/Info.plist")"
-    [[ "$icon_file" == "Orbit" ]] \
-        || fail "positive-managed: Info.plist CFBundleIconFile expected 'Orbit', got '$icon_file'"
+    python3 - "$c1/out/Orbit.app/Contents/Info.plist" <<'PY' || fail "positive-managed: invalid Orbit bundle metadata"
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    info = plistlib.load(f)
+for key, expected in (
+    ("CFBundleExecutable", "Orbit"),
+    ("CFBundleIconFile", "Orbit"),
+    ("CFBundleIdentifier", "dev.hardimpact.orbit"),
+):
+    if info.get(key) != expected:
+        sys.exit(f"{key} expected {expected!r}, got {info.get(key)!r}")
+PY
     [[ -f "$c1/out/Orbit.app/Contents/Library/LaunchDaemons/dev.hardimpact.orbit-agent.plist" ]] \
         || fail "positive-managed: LaunchDaemon plist missing"
     [[ -f "$c1/out/Orbit.app/Contents/Resources/DesignKit_DesignKit.bundle/icon.svg" ]] \
@@ -603,7 +613,7 @@ else
         fail "positive-managed: codesign was called with --deep"
     fi
     verify_count="$(grep -c -- "--test-requirement" "$c1/codesign.log" || true)"
-    [[ "$verify_count" -eq 3 ]] || fail "positive-managed: expected 3 strict Technician verifications (pre, post-sign, mounted DMG), got $verify_count"
+    [[ "$verify_count" -eq 3 ]] || fail "positive-managed: expected 3 strict Orbit Agent verifications (pre, post-sign, mounted DMG), got $verify_count"
     grep -q -- "^attach -readonly -nobrowse -noautoopen -mountpoint " "$c1/hdiutil.log" \
         || fail "positive-managed: finished DMG was not mounted read-only for verification"
     grep -q -- "^detach -quiet " "$c1/hdiutil.log" \
@@ -613,7 +623,7 @@ fi
 # Case 2: Positive explicit --signed-agent file works identically.
 setup_fixture positive-file
 c2="$WORK/positive-file"
-printf '\xcf\xfa\xed\xfevalid-signed-technician-file\n' > "$c2/signed-orbit-agent"
+printf '\xcf\xfa\xed\xfevalid-signed-agent-file\n' > "$c2/signed-orbit-agent"
 chmod 0755 "$c2/signed-orbit-agent"
 c2_sha="$(sha256_of "$c2/signed-orbit-agent")"
 
@@ -660,7 +670,7 @@ if run_dmg "$c3" --agent-release "$COMMIT" --managed-root "$c3/managed" --agent-
     fail "bad-inputs/mismatched-orbit-version unexpectedly succeeded"
 fi
 if [[ -e "$c3/swift.log" ]]; then
-    fail "bad-inputs: swift build ran even though Technician input validation failed"
+    fail "bad-inputs: swift build ran even though Orbit Agent input validation failed"
 fi
 
 # Case 4: Signature policy failures refuse packaging before swift build runs.

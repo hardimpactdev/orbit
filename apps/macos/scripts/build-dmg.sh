@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packages Orbit.app and Orbit.dmg reusing an existing Developer ID signed Darwin Technician
+# Packages Orbit.app and Orbit.dmg reusing an existing Developer ID signed Orbit Agent
 # (`orbit-agent`) binary rather than compiling an ad-hoc agent or recursively re-signing.
 #
 # Usage:
@@ -13,8 +13,8 @@
 #     --agent-sha256 <64-hex-executable-sha256> \
 #     [--out-dir <dir>]
 #
-# The expected executable SHA-256 comes from the verified Technician signing receipt
-# (`BinarySignReceipt.binary_sha256`). On a managed Mac, immutable versioned Technician
+# The expected executable SHA-256 comes from the verified Orbit Agent signing receipt
+# (`BinarySignReceipt.binary_sha256`). On a managed Mac, immutable versioned Orbit Agent
 # binaries live at `/opt/orbit-agent/<commit>/bin/orbit-agent`.
 set -euo pipefail
 
@@ -40,9 +40,9 @@ usage:
   apps/macos/scripts/build-dmg.sh --signed-agent <path> --agent-sha256 <64-hex-sha256> [--out-dir <dir>]
 
 options:
-  --agent-release <sha>   40-char lowercase hex commit SHA of an immutable signed Technician
+  --agent-release <sha>   40-char lowercase hex commit SHA of an immutable signed Orbit Agent
                           installed under <managed-root>/<sha>/bin/orbit-agent
-  --managed-root <dir>    Root directory for managed Technician releases (default: /opt/orbit-agent)
+  --managed-root <dir>    Root directory for managed Orbit Agent releases (default: /opt/orbit-agent)
   --signed-agent <path>   Explicit regular file path to an existing Developer ID signed orbit-agent
   --agent-sha256 <sha256> Required 64-char lowercase hex SHA-256 of the signed orbit-agent executable
                           (BinarySignReceipt.binary_sha256)
@@ -110,7 +110,7 @@ if [[ -n "$AGENT_RELEASE" && -n "$SIGNED_AGENT" ]]; then
 fi
 if [[ -z "$AGENT_RELEASE" && -z "$SIGNED_AGENT" ]]; then
     usage
-    die "an existing signed Technician input is required (--agent-release or --signed-agent)"
+    die "an existing signed Orbit Agent input is required (--agent-release or --signed-agent)"
 fi
 if [[ -z "$AGENT_SHA256" ]]; then
     usage
@@ -128,15 +128,15 @@ if [[ -n "$AGENT_RELEASE" ]]; then
     [[ ! -L "$MANAGED_ROOT" && -d "$MANAGED_ROOT" ]] || die "managed agent root missing or symlinked: $MANAGED_ROOT"
 
     RELEASE_DIR="$MANAGED_ROOT/$AGENT_RELEASE"
-    [[ ! -L "$RELEASE_DIR" && -d "$RELEASE_DIR" ]] || die "immutable Technician release directory missing or symlinked: $RELEASE_DIR"
-    [[ ! -L "$RELEASE_DIR/bin" && -d "$RELEASE_DIR/bin" ]] || die "Technician bin directory missing or symlinked: $RELEASE_DIR/bin"
+    [[ ! -L "$RELEASE_DIR" && -d "$RELEASE_DIR" ]] || die "immutable Orbit Agent release directory missing or symlinked: $RELEASE_DIR"
+    [[ ! -L "$RELEASE_DIR/bin" && -d "$RELEASE_DIR/bin" ]] || die "Orbit Agent bin directory missing or symlinked: $RELEASE_DIR/bin"
 
     if [[ -e "$RELEASE_DIR/.orbit-version" || -L "$RELEASE_DIR/.orbit-version" ]]; then
         [[ ! -L "$RELEASE_DIR/.orbit-version" && -f "$RELEASE_DIR/.orbit-version" ]] \
-            || die "Technician version marker is invalid or symlinked: $RELEASE_DIR/.orbit-version"
+            || die "Orbit Agent version marker is invalid or symlinked: $RELEASE_DIR/.orbit-version"
         MARKER_VERSION="$(tr -d '[:space:]' < "$RELEASE_DIR/.orbit-version")"
         [[ "$MARKER_VERSION" == "$AGENT_RELEASE" ]] \
-            || die "Technician version marker ($MARKER_VERSION) does not match --agent-release ($AGENT_RELEASE)"
+            || die "Orbit Agent version marker ($MARKER_VERSION) does not match --agent-release ($AGENT_RELEASE)"
     fi
 
     AGENT_SOURCE="$RELEASE_DIR/bin/orbit-agent"
@@ -173,7 +173,7 @@ STAGED_AGENT="$WORK_DIR/orbit-agent"
 cp "$AGENT_SOURCE" "$STAGED_AGENT"
 chmod 0755 "$STAGED_AGENT"
 
-echo "==> Verifying signed Technician input (pre-packaging)"
+echo "==> Verifying signed Orbit Agent input (pre-packaging)"
 VERIFY_TEAM_ARGS=()
 if [[ -n "$TEAM_ID" ]]; then
     VERIFY_TEAM_ARGS=(--team-id "$TEAM_ID")
@@ -184,10 +184,10 @@ fi
     --codesign "$CODESIGN_BIN" \
     "$STAGED_AGENT"
 
-echo "==> Building OrbitApp (release)"
+echo "==> Building Orbit (release)"
 "$SWIFT_BIN" build --package-path "$APP_DIR" -c release
 BIN_DIR="$("$SWIFT_BIN" build --package-path "$APP_DIR" -c release --show-bin-path)"
-[[ -f "$BIN_DIR/OrbitApp" ]] || die "built OrbitApp executable missing at $BIN_DIR/OrbitApp"
+[[ -f "$BIN_DIR/Orbit" ]] || die "built Orbit executable missing at $BIN_DIR/Orbit"
 
 STAGE_DMG_SRC="$WORK_DIR/dmg-src"
 STAGE_APP="$STAGE_DMG_SRC/Orbit.app"
@@ -198,7 +198,7 @@ mkdir -p "$STAGE_APP/Contents/MacOS" \
          "$STAGE_APP/Contents/Resources" \
          "$STAGE_APP/Contents/Library/LaunchDaemons"
 
-cp "$BIN_DIR/OrbitApp" "$STAGE_APP/Contents/MacOS/OrbitApp"
+cp "$BIN_DIR/Orbit" "$STAGE_APP/Contents/MacOS/Orbit"
 cp -p "$STAGED_AGENT" "$STAGE_APP/Contents/MacOS/orbit-agent"
 cp "$ICON_SOURCE" "$STAGE_APP/Contents/Resources/Orbit.icns"
 cp "$APP_DIR/Resources/dev.hardimpact.orbit-agent.plist" \
@@ -221,7 +221,7 @@ cat > "$STAGE_APP/Contents/Info.plist" <<'EOF'
     <key>CFBundleName</key>
     <string>Orbit</string>
     <key>CFBundleExecutable</key>
-    <string>OrbitApp</string>
+    <string>Orbit</string>
     <key>CFBundleIconFile</key>
     <string>Orbit</string>
     <key>CFBundlePackageType</key>
@@ -242,7 +242,7 @@ echo "==> Ad-hoc signing outer Orbit.app (no --deep; preserving Developer ID orb
 "$CODESIGN_BIN" --force --sign - "$STAGE_APP"
 "$CODESIGN_BIN" --verify --strict "$STAGE_APP"
 
-echo "==> Verifying bundled Technician inside Orbit.app (post-signing)"
+echo "==> Verifying bundled Orbit Agent inside Orbit.app (post-signing)"
 BUNDLED_AGENT="$STAGE_APP/Contents/MacOS/orbit-agent"
 [[ ! -L "$BUNDLED_AGENT" && -f "$BUNDLED_AGENT" ]] || die "bundled orbit-agent missing or symlinked after outer-app signing"
 cmp -s "$STAGED_AGENT" "$BUNDLED_AGENT" || die "bundled orbit-agent bytes changed during packaging or outer-app signing"

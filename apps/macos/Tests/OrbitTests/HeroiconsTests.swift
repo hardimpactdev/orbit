@@ -1,6 +1,6 @@
 import CoreGraphics
 import Testing
-@testable import OrbitApp
+@testable import Orbit
 
 @Test
 func allKitIconsAndNamedHeroiconsParseWithinViewBox() {

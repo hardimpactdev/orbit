@@ -1,5 +1,5 @@
 import Foundation
-@testable import OrbitApp
+@testable import Orbit
 @testable import OrbitCore
 import Testing
 
