@@ -1,4 +1,4 @@
-//! The shared JavaScript and PHP tools of the runtime folder, each built from its pinned download:
+//! The shared tools of the runtime folder, each built from its pinned download:
 //!
 //! - `composer/<version>/composer.phar`
 //! - `node/<version>/{bin/node,bin/npm,bin/npx,lib,...}`, the Node.js release without its top folder
@@ -8,13 +8,14 @@
 //!   which development Instances' live NATS tests run (`ORBIT_TEST_NATS_SERVER`); no broker runs from it
 //! - `actionlint/<version>/{actionlint,LICENSE.txt,README.md,docs,man}`, the pinned `actionlint` release
 //!   ([`super::ACTIONLINT`]), which development Instances' task checks lint workflows with, as CI does
+//! - `mold/<version>/bin/{mold,ld.mold}` and `cargo-nextest/<version>/cargo-nextest` for Linux task checks
 //! - `chrome-headless-shell/<version>/{chrome-headless-shell,*.so,*.pak,locales,...}`, the pinned Chrome for Testing
 //!   `chrome-headless-shell` release ([`super::CHROME_HEADLESS_SHELL`]) without its top folder, which development
 //!   Instances' annotation overlay browser tests run (`CONN_OVERLAY_TEST_CHROME`). It is never run on the node: it
 //!   needs graphics and accessibility libraries only a development image installs, so the archive's pinned digest
 //!   proves its version and the unpack proves an ELF executable `chrome-headless-shell`
 //!
-//! Composer, Node.js, `vp`, `nats-server`, `actionlint` and `chrome-headless-shell` unpack under a sibling staging name and are renamed into place last ([`super::stage`]),
+//! Releases unpack under a sibling staging name and are renamed into place last ([`super::stage`]),
 //! so a version folder that exists is complete and a failure leaves the live one as it was.
 //!
 //! The Vite+ home is `vp`'s own setup from the pinned release archive: it installs `vite-plus` from the archive's
@@ -99,6 +100,16 @@ pub enum Tool {
         version: String,
         archive: String,
     },
+    Mold {
+        root: String,
+        version: String,
+        archive: String,
+    },
+    CargoNextest {
+        root: String,
+        version: String,
+        archive: String,
+    },
     /// The `chrome-headless-shell` release `.zip` ([`super::CHROME_HEADLESS_SHELL`]) unpacked at
     /// `<root>/chrome-headless-shell/<version>` without its top folder, with an executable ELF `chrome-headless-shell`.
     ChromeHeadlessShell {
@@ -118,6 +129,8 @@ impl Tool {
             Self::ViteHome { id, .. } => format!("runtime vite-plus home {id}"),
             Self::NatsServer { version, .. } => format!("runtime nats-server {version}"),
             Self::Actionlint { version, .. } => format!("runtime actionlint {version}"),
+            Self::Mold { version, .. } => format!("runtime mold {version}"),
+            Self::CargoNextest { version, .. } => format!("runtime cargo-nextest {version}"),
             Self::ChromeHeadlessShell { version, .. } => {
                 format!("runtime chrome-headless-shell {version}")
             }
@@ -132,6 +145,8 @@ impl Tool {
             | Self::Vp { root, archive, .. }
             | Self::NatsServer { root, archive, .. }
             | Self::Actionlint { root, archive, .. }
+            | Self::Mold { root, archive, .. }
+            | Self::CargoNextest { root, archive, .. }
             | Self::ChromeHeadlessShell { root, archive, .. } => [root, archive],
             Self::ViteHome {
                 root, node_archive, ..
@@ -192,6 +207,16 @@ pub(super) fn install_with(tool: &Tool, inspect: &Inspect) -> Result<bool, Strin
             version,
             archive,
         } => actionlint(Path::new(root), version, Path::new(archive)),
+        Tool::Mold {
+            root,
+            version,
+            archive,
+        } => mold(Path::new(root), version, Path::new(archive)),
+        Tool::CargoNextest {
+            root,
+            version,
+            archive,
+        } => cargo_nextest(Path::new(root), version, Path::new(archive)),
         Tool::ChromeHeadlessShell {
             root,
             version,
@@ -378,6 +403,52 @@ fn actionlint(root: &Path, version: &str, archive: &Path) -> Result<bool, String
         return Err(format!("the actionlint {version} archive holds {got}"));
     }
     publish(stage, LABEL, version)
+}
+
+fn mold(root: &Path, version: &str, archive: &Path) -> Result<bool, String> {
+    const LABEL: &str = "mold";
+    let Some(dir) = version_dir(root, LABEL, LABEL, version)? else {
+        return Ok(false);
+    };
+    let stage = Staged::new(&dir).map_err(io_error(LABEL, version, "stage"))?;
+    tarball::unpack_tree_under(
+        archive,
+        Compression::Gzip,
+        &format!("mold-{version}-x86_64-linux"),
+        stage.path(),
+        Symlinks::AllowInRoot,
+    )
+    .map_err(|e| format!("the mold {version} archive does not unpack: {e}"))?;
+    let bin = stage.path().join("bin");
+    if fs::read_link(bin.join("ld.mold")).as_deref().ok() != Some(Path::new("mold")) {
+        return Err(format!("the mold {version} archive lacks ld.mold -> mold"));
+    }
+    verify_rust_tool(&bin, LABEL, version)?;
+    publish(stage, LABEL, version)
+}
+
+fn cargo_nextest(root: &Path, version: &str, archive: &Path) -> Result<bool, String> {
+    const LABEL: &str = "cargo-nextest";
+    let Some(dir) = version_dir(root, LABEL, LABEL, version)? else {
+        return Ok(false);
+    };
+    let stage = Staged::new(&dir).map_err(io_error(LABEL, version, "stage"))?;
+    tarball::unpack_tree(archive, stage.path(), Symlinks::Reject)
+        .map_err(|e| format!("the cargo-nextest {version} archive does not unpack: {e}"))?;
+    verify_rust_tool(stage.path(), LABEL, version)?;
+    publish(stage, LABEL, version)
+}
+
+// Both tools print the name and version followed by build or compatibility details.
+fn verify_rust_tool(bin: &Path, label: &str, version: &str) -> Result<(), String> {
+    let output = staged_version(bin, label, version)?;
+    let mut fields = output.lines().next().unwrap_or_default().split_whitespace();
+    if fields.next() != Some(label) || fields.next() != Some(version) {
+        return Err(format!(
+            "the {label} archive does not report version {version}"
+        ));
+    }
+    Ok(())
 }
 
 /// Unpacks the `chrome-headless-shell` release `archive` without its top folder and proves it holds an executable

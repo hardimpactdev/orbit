@@ -61,6 +61,18 @@ for arg in "$@"; do
   prev=$arg
 done
 
+# Avoid SQLite's process-wide allocation counter lock. GCC looks for ld.mold, including
+# in its own search directories, so prefer the pinned sibling when both share a bin folder.
+if [ "$(uname -s)" = Linux ]; then
+  export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_DEFAULT_MEMSTATUS=0"
+  if mold=$(command -v mold) && ld_mold=$(command -v ld.mold); then
+    export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold"
+    if [ "${mold%/*}" = "${ld_mold%/*}" ]; then
+      RUSTFLAGS+=" -C link-arg=-B${mold%/*}"
+    fi
+  fi
+fi
+
 # The build slots need Linux, flock and bash 4.1 or later (`exec {fd}>>`). Elsewhere, such as macOS with bash 3.2,
 # run plain cargo before sourcing them.
 if [ "$(uname -s)" != Linux ] || ! command -v flock >/dev/null 2>&1 ||

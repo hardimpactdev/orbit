@@ -208,16 +208,60 @@ def selection(paths: list[str], *, graphs=None, workspace=None):
     return orbit, sel
 
 
-def cargo_group(group: str, cwd: str, packages: list[str] | None, linux: bool, cargo=("cargo",), lint=("--all-targets",)) -> list[Step]:
-    """fmt, clippy and test for a workspace; None selects the whole workspace, [] its default members."""
+def conn_cargo_env() -> dict[str, str]:
     env = {"CARGO_INCREMENTAL": "0"}
+    if IS_LINUX:
+        env.update(CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0")
+        mold, ld = shutil.which("mold"), shutil.which("ld.mold")
+        if mold and ld:
+            flags = [os.environ.get("RUSTFLAGS", ""), "-C link-arg=-fuse-ld=mold"]
+            if Path(mold).parent == Path(ld).parent:
+                flags.append(f"-C link-arg=-B{Path(mold).parent}")
+            env["RUSTFLAGS"] = " ".join(filter(None, flags))
+    return env
+
+
+def package_args(packages: list[str]) -> list[str]:
+    return [arg for name in packages for arg in ("-p", name)]
+
+
+def orbit_tests(packages: list[str], doctests: list[str], workspace=None) -> list[Step]:
+    """Ordinary Linux tests, with the same package and doctest selection as CI."""
+    cargo = orbit_cargo()
+    selected = package_args(packages)
+    env = {"CARGO_INCREMENTAL": "0"}
+    if shutil.which("cargo-nextest"):
+        # Cargo's build job limit doesn't bound nextest's child processes in an 8 GiB Instance.
+        argv = [*cargo, "nextest", "run", "--locked", "--profile", "ci", "--test-threads", "4", *selected]
+        if ci_plan.PROOF in packages:
+            argv.append("--ignore-default-filter")  # The ci profile normally excludes the proof crate.
+    else:
+        # --lib errors on binary-only selections such as orbit-gateway.
+        ws = workspace if workspace is not None else _root_workspace()
+        has_lib = any("lib" in target["kind"] for pk, (name, _) in ws.members.items() if name in packages
+                      for target in ws.packages[pk]["targets"])
+        argv = [*cargo, "test", "--locked", *selected, *(["--lib"] if has_lib else []), "--bins", "--tests"]
+    steps = [Step("orbit", "test", ".", argv, env, kind="platform")]
+    if doctests:
+        steps.append(Step("orbit", "doctests", ".", [*cargo, "test", "--locked", "--doc", *package_args(doctests)], env))
+    return steps
+
+
+def cargo_group(group: str, cwd: str, packages: list[str] | None, linux: bool, cargo=("cargo",), lint=("--all-targets",),
+                *, doctests=None, workspace=None) -> list[Step]:
+    """fmt, clippy and test for a workspace; None selects the whole workspace, [] its default members."""
+    env = conn_cargo_env() if group.startswith("conn-") else {"CARGO_INCREMENTAL": "0"}
     needs = "" if linux or IS_MAC else "macos"
-    sel = ["--workspace"] if packages is None else [a for n in packages for a in ("-p", n)]
-    return [
+    sel = ["--workspace"] if packages is None else package_args(packages)
+    steps = [
         Step(group, "fmt", cwd, ["cargo", "fmt", "--all", "--", "--check"], env),
         Step(group, "clippy", cwd, [*cargo, "clippy", "--locked", *sel, *lint, "--", "-D", "warnings"], env, needs, "platform"),
-        Step(group, "test", cwd, [*cargo, "test", "--locked", *sel], env, needs, "platform"),
     ]
+    if IS_LINUX and doctests is not None:
+        steps += orbit_tests(packages, doctests, workspace)
+    else:
+        steps.append(Step(group, "test", cwd, [*cargo, "test", "--locked", *sel], env, needs, "platform"))
+    return steps
 
 
 def release_tools_step() -> Step:
@@ -231,7 +275,8 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
     orbit, sel = selection(paths, graphs=graphs, workspace=workspace)
     steps: list[Step] = []
     if orbit.packages:
-        steps += cargo_group("orbit", ".", orbit.packages, True, orbit_cargo(), ("--tests",))
+        steps += cargo_group("orbit", ".", orbit.packages, True, orbit_cargo(), ("--tests",),
+                             doctests=orbit.doctests, workspace=workspace)
         nats = orbit.outputs()["nats_packages"].split()
         if nats:
             # Keep Cargo's feature unification across both runs so the live filter reuses test binaries.
@@ -291,7 +336,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         # The groups CI runs (conn-server-checks.yml): fmt, clippy, tests, decode-check,
         # gateway-api --check, cargo-deny, the sealed runner; then the release-build flows.
         for group in ("rust", "flows"):
-            env = {"CARGO_INCREMENTAL": "0"}
+            env = conn_cargo_env()
             if group == "rust":
                 env["CONN_SERVER_PACKAGES"] = sel.conn_jobs()["conn_server_packages"]
             steps.append(Step("conn-server", f"tools/check.sh --group {group}", "conn/apps/server",
@@ -440,6 +485,7 @@ EXIT_PASSED, EXIT_CHECK, EXIT_SETUP = 0, 1, 2
 STATUS = {EXIT_PASSED: "passed", EXIT_CHECK: "check_failure", EXIT_SETUP: "setup_failure"}
 # The agent keeps the first 64 summaries (crates/proto/src/instance_check.rs).
 REPORT_STEPS = 64
+REPORT_BYTES = 256 * 1024
 
 
 # Signals something outside the step sends (a closed terminal, Ctrl-C, the OOM killer, a timeout or a stopped
@@ -576,14 +622,20 @@ def write_report(report: str | None, results: list[dict], task_check: bool = Fal
         "steps": steps[:REPORT_STEPS] if task_check else steps,
     }
     try:
-        Path(report).write_text(json.dumps(document, indent=2) + "\n")
+        payload = json.dumps(document, indent=2) + "\n"
+        # json.dumps escapes non-ASCII, so the character count is also the byte count.
+        while task_check and len(payload) > REPORT_BYTES and document["steps"]:
+            document["steps"].pop()
+            payload = json.dumps(document, indent=2) + "\n"
+        Path(report).write_text(payload)
     except OSError as error:
         print(f"FAIL  cannot write the report {report}: {error.strerror or error}")
         return code if code == EXIT_CHECK else EXIT_SETUP
     return code
 
 
-def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_check: bool = False) -> int:
+def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_check: bool = False,
+              plan_seconds: float | None = None) -> int:
     """`strict` (task checks): a missing tool fails its step, a platform or live step is reported as
     inapplicable (never as passed), and a run with no step or no executed step fails. `task_check` (the
     --task-check profile) also fails a run with no executed step, strict or not, except on a Mac when every step that
@@ -682,6 +734,10 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         print(f"\n{len(results) - len(failed)} of {len(results)} steps passed or skipped; {len(failed)} failed")
     for line in swift_replay:
         print(line)
+    # Planning is timing evidence only. It must never satisfy the executed-check guard.
+    if plan_seconds is not None:
+        results.insert(0, {"group": "task-check", "step": "plan", "result": "passed", "failure": None,
+                           "seconds": plan_seconds})
     code = write_report(report, results, task_check)
     if code:
         print(f"exit {code}: {STATUS[code].replace('_', ' ')}")
@@ -760,24 +816,29 @@ def narrow_orbit_tests(paths: list[str], steps: list[Step], info: dict, *, graph
     if len(packages) < 2:
         return steps
     sel = surfaces.select(set(paths), ROOT, graphs if graphs is not None else _root_graphs)
-    direct = direct_orbit_packages(workspace if workspace is not None else _root_workspace(), sel.orbit_paths, packages)
+    ws = workspace if workspace is not None else _root_workspace()
+    direct = direct_orbit_packages(ws, sel.orbit_paths, packages)
     omitted = sorted(set(packages) - set(direct))
     if not omitted:
         return steps
 
     info["orbit_test_packages"] = direct
-    argv = [*orbit_cargo(), "test", "--locked", *(a for n in direct for a in ("-p", n))]
+    tests = orbit_tests(direct, sorted(ws.doctests.intersection(direct)), ws)
+    narrowed = []
     for step in steps:
-        if step.group != "orbit" or step.deferred:
-            continue
-        if step.label == "test":
-            step.argv = argv
-        elif step.label == "live NATS tests":
-            if ci_plan.NATS_PACKAGES.isdisjoint(direct):
-                step.deferred = DEFERRED_REASON
-            else:
-                # Use the same feature unification as the ordinary tests.
-                step.argv = [*argv, *LIVE_NATS_ARGS]
+        if step.group == "orbit" and not step.deferred:
+            if step.label == "test":
+                narrowed.extend(tests)
+                continue
+            if step.label == "doctests":
+                continue  # Replaced together with the ordinary tests.
+            if step.label == "live NATS tests":
+                if ci_plan.NATS_PACKAGES.isdisjoint(direct):
+                    step.deferred = DEFERRED_REASON
+                else:
+                    step.argv = [*orbit_cargo(), "test", "--locked", *package_args(direct), *LIVE_NATS_ARGS]
+        narrowed.append(step)
+    steps = narrowed
     steps.append(Step("orbit", "reverse-dependent tests", ".",
                       [*orbit_cargo(), "test", "--locked", *(a for n in omitted for a in ("-p", n))],
                       {"CARGO_INCREMENTAL": "0"}, deferred=DEFERRED_REASON))
@@ -1162,6 +1223,7 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
     if getattr(args, "strict", False) and not paths:
         return early_failure(report, "range", "the range changes no path: nothing to check")
     task_check = getattr(args, "task_check", False)
+    start = time.monotonic()
     try:
         steps, info = plan(paths)
         if task_check:
@@ -1174,12 +1236,14 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
     except subprocess.CalledProcessError as error:
         return early_failure(report, "plan",
                              f"cannot plan the checks: {' '.join(map(str, error.cmd))} exited {error.returncode}")
+    plan_seconds = round(time.monotonic() - start, 3)
     if args.cmd == "plan":
-        print_plan(steps, info)
+        print_plan(steps, {**info, "plan_seconds": plan_seconds})
         return 0
     if args.group:
         steps = [s for s in steps if s.group in args.group]
-    return run_steps(steps, report, args.strict, task_check)
+    print(f"PLAN  selected checks in {plan_seconds}s", flush=True)
+    return run_steps(steps, report, args.strict, task_check, plan_seconds if task_check and IS_LINUX else None)
 
 if __name__ == "__main__":
     sys.exit(main())
