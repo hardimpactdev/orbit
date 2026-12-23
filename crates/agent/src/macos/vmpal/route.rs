@@ -1722,34 +1722,52 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn udp_relay_idle_expiry_counts_guest_video_and_releases_the_flow() {
         use tokio::net::UdpSocket as AsyncSocket;
+        use tokio::task::spawn_blocking;
+        use tokio::time::timeout;
+
         let peers = Arc::new(Peers::new(Box::new(Instant::now)));
         let tracked = peers.admit(7, PEER_A).unwrap();
-        let guest = AsyncSocket::bind(LOCAL).await.unwrap();
+        let guest = datagrams();
         let upstream = AsyncSocket::bind(LOCAL).await.unwrap();
         upstream.connect(guest.local_addr().unwrap()).await.unwrap();
-        let viewer = AsyncSocket::bind(LOCAL).await.unwrap();
+        let viewer = datagrams();
         let listener = AsyncSocket::bind(LOCAL).await.unwrap();
+        let at = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let (_link, ready) = tokio::sync::watch::channel(Some(VM));
         let client = viewer.local_addr().unwrap();
-        let flow = tokio::spawn(async move {
+        let mut flow = tokio::spawn(async move {
             udp::carry(upstream, &listener, client, rx, tracked, ready).await
         });
+
+        // spawn_blocking inhibits Tokio's clock auto-advance while the kernel
+        // delivers each datagram. Only the idle checks should advance time.
         tx.send(vec![1]).await.unwrap();
-        let (_, from) = guest.recv_from(&mut [0]).await.unwrap();
+        let (guest, from) = spawn_blocking(move || {
+            let from = receive(&guest, &[1]);
+            (guest, from)
+        })
+        .await
+        .unwrap();
         tokio::time::advance(udp::IDLE / 2).await;
-        guest.send_to(&[2], from).await.unwrap();
-        let mut reply = [0];
-        tokio::time::timeout(udp::IDLE / 4, viewer.recv(&mut reply))
+        spawn_blocking(move || {
+            guest.send_to(&[2], from).unwrap();
+            assert_eq!(receive(&viewer, &[2]), at);
+        })
+        .await
+        .unwrap();
+
+        // Video extends the flow past the original deadline, then silence expires it.
+        assert!(
+            timeout(udp::IDLE / 2 + Duration::from_secs(1), &mut flow)
+                .await
+                .is_err()
+        );
+        timeout(udp::IDLE / 2, flow)
             .await
+            .expect("idle flow expired")
             .unwrap()
             .unwrap();
-        assert_eq!(reply, [2]);
-        tokio::time::advance(udp::IDLE / 2 + Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert!(!flow.is_finished());
-        tokio::time::advance(udp::IDLE).await;
-        flow.await.unwrap().unwrap();
         assert!(peers.lock().live.is_empty());
         UdpSocket::bind(from).expect("idle socket released");
     }
