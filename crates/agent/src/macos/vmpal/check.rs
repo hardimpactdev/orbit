@@ -9,6 +9,8 @@
 //! any other exit is VMPal's or the launcher's, an error rather than a verdict. VMPal's `exec` has no standard input, so
 //! the command is one more argument of the launcher.
 
+use std::time::{Duration, Instant};
+
 use orbit_agent::task_check::{self, Checkout, Steps};
 use orbit_proto::ActionError;
 use orbit_proto::instance_check::{Check, Commit, MergeRound};
@@ -63,13 +65,21 @@ fn exec_failed() -> ActionError {
 
 /// An error for a step VMPal could not run to a guest answer: its own timeout (124), its failure to run the command
 /// (125), or no status.
-fn vmpal_failed(output: &CmdOutput) -> Option<ActionError> {
-    matches!(output.code, Some(124 | 125) | None).then(|| {
-        ActionError::coded(
-            "instance.exec_failed",
-            "VMPal timed out or could not run the task check in the Instance.",
-        )
-    })
+fn vmpal_failed(step: &'static str, output: &CmdOutput) -> Option<ActionError> {
+    let code = match output.code {
+        Some(124) => "124",
+        Some(125) => "125",
+        None => "none",
+        _ => return None,
+    };
+    tracing::warn!(
+        %step, %code, stderr = %orbit_redact::redact_tail(&output.stderr, 3),
+        "VMPal could not run the check step"
+    );
+    Some(ActionError::coded(
+        "instance.exec_failed",
+        "VMPal timed out or could not run the task check in the Instance.",
+    ))
 }
 
 fn read_failed() -> ActionError {
@@ -104,19 +114,62 @@ fn checkout(status: &str) -> Option<Checkout> {
 }
 
 /// The task clone's checkout and execs, for [`task_check::check`].
-struct TaskClone<'a>(GuestVm<'a>);
+struct TaskClone<'a> {
+    guest: GuestVm<'a>,
+    now: &'a dyn Fn() -> Instant,
+    sleep: &'a dyn Fn(Duration),
+}
 
 impl TaskClone<'_> {
+    /// Just after wake, Tools can refuse an exec even after another succeeded. Only repeat
+    /// read-only steps. The window bounds new attempts, each with its usual script timeout.
+    fn fixed_step(
+        &self,
+        step: &'static str,
+        exec: impl Fn() -> Result<CmdOutput, String>,
+    ) -> Result<CmdOutput, ActionError> {
+        const WINDOW: Duration = Duration::from_secs(30);
+        const INTERVAL: Duration = Duration::from_secs(1);
+        let deadline = (self.now)() + WINDOW;
+        loop {
+            let output = exec().map_err(|_| exec_failed())?;
+            if output.code == Some(125) && (self.now)() + INTERVAL < deadline {
+                (self.sleep)(INTERVAL);
+                if (self.now)() < deadline {
+                    continue;
+                }
+            }
+            if let Some(error) = vmpal_failed(step, &output) {
+                return Err(error);
+            }
+            return Ok(output);
+        }
+    }
+
     /// [`QUIET_GIT_BODY`]'s status for `args`.
     fn quiet_git(&self, args: &[&str]) -> Result<i32, ActionError> {
-        let output = self
-            .0
-            .bash(QUIET_GIT_BODY, args, SCRIPT_TIMEOUT)
-            .map_err(|_| exec_failed())?;
-        if let Some(error) = vmpal_failed(&output) {
-            return Err(error);
-        }
+        let output = self.fixed_step("quiet_git", || {
+            self.guest.bash(QUIET_GIT_BODY, args, SCRIPT_TIMEOUT)
+        })?;
         output.code.ok_or_else(exec_failed)
+    }
+
+    fn command(
+        &self,
+        step: &'static str,
+        folder: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<(i64, Vec<u8>), ActionError> {
+        let argv = ["/bin/bash", "-ec", RUN_BODY, "orbit-check", folder, command];
+        let output = self
+            .guest
+            .exec(argv.map(str::to_owned).into(), timeout)
+            .map_err(|error| {
+                tracing::warn!(%step, error = %orbit_redact::redact_tail(&error, 3), "vmpal exec did not run");
+                exec_failed()
+            })?;
+        ran(step, &output)
     }
 }
 
@@ -130,13 +183,10 @@ impl Steps for TaskClone<'_> {
             GUEST_WORKSPACE,
             application,
         ];
-        let output = self
-            .0
-            .exec(argv.map(str::to_owned).into(), SCRIPT_TIMEOUT)
-            .map_err(|_| exec_failed())?;
-        if let Some(error) = vmpal_failed(&output) {
-            return Err(error);
-        }
+        let output = self.fixed_step("resolve", || {
+            self.guest
+                .exec(argv.map(str::to_owned).into(), SCRIPT_TIMEOUT)
+        })?;
         if !output.success {
             return Err(task_check::unavailable());
         }
@@ -144,13 +194,8 @@ impl Steps for TaskClone<'_> {
     }
 
     fn read(&self) -> Result<Checkout, ActionError> {
-        let output = self
-            .0
-            .bash(STATUS_BODY, &[], SCRIPT_TIMEOUT)
-            .map_err(|_| exec_failed())?;
-        if let Some(error) = vmpal_failed(&output) {
-            return Err(error);
-        }
+        let output =
+            self.fixed_step("read", || self.guest.bash(STATUS_BODY, &[], SCRIPT_TIMEOUT))?;
         if !output.success {
             return Err(read_failed());
         }
@@ -188,36 +233,34 @@ impl Steps for TaskClone<'_> {
         &self,
         folder: &str,
         command: &str,
-        timeout: std::time::Duration,
+        timeout: Duration,
     ) -> Result<(i64, Vec<u8>), ActionError> {
-        let argv = ["/bin/bash", "-ec", RUN_BODY, "orbit-check", folder, command];
-        let output = self
-            .0
-            .exec(argv.map(str::to_owned).into(), timeout)
-            .map_err(|_| exec_failed())?;
-        ran(&output)
+        self.command("run", folder, command, timeout)
     }
 
     fn run_limited(
         &self,
         folder: &str,
         command: &str,
-        limit: std::time::Duration,
+        limit: Duration,
     ) -> Result<task_check::TimedRun, ActionError> {
         let argv = ["/bin/bash", "-ec", RUN_BODY, "orbit-check", folder, command];
         let output = self
-            .0
+            .guest
             .exec(argv.map(str::to_owned).into(), limit)
             .map_err(|_| exec_failed())?;
-        if output.code == Some(124) {
-            return Ok(task_check::TimedRun::Deadline(output.stdout.into_bytes()));
+        match ran("run_limited", &output) {
+            Ok((status, tail)) => Ok(task_check::TimedRun::Exited(status, tail)),
+            Err(_) if output.code == Some(124) => {
+                Ok(task_check::TimedRun::Deadline(output.stdout.into_bytes()))
+            }
+            Err(error) => Err(error),
         }
-        let (status, tail) = ran(&output)?;
-        Ok(task_check::TimedRun::Exited(status, tail))
     }
 
     fn report_file(&self) -> Result<Option<String>, ActionError> {
-        let (code, raw) = self.run("/", task_check::REPORT_FILE, SCRIPT_TIMEOUT)?;
+        let (code, raw) =
+            self.command("report_file", "/", task_check::REPORT_FILE, SCRIPT_TIMEOUT)?;
         Ok(task_check::report_path(code, raw))
     }
 
@@ -239,7 +282,9 @@ impl Steps for TaskClone<'_> {
                 task_check::quoted(path),
                 raw.len()
             );
-            let (code, encoded) = self.run("/", &command, SCRIPT_TIMEOUT).ok()?;
+            let (code, encoded) = self
+                .command("read_report", "/", &command, SCRIPT_TIMEOUT)
+                .ok()?;
             if code != 0 {
                 return None;
             }
@@ -255,7 +300,8 @@ impl Steps for TaskClone<'_> {
     }
 
     fn remove_report(&self, path: &str) {
-        let _ = self.run(
+        let _ = self.command(
+            "remove_report",
             "/",
             &format!("/bin/rm -rf -- {}", task_check::quoted(path)),
             SCRIPT_TIMEOUT,
@@ -265,8 +311,8 @@ impl Steps for TaskClone<'_> {
 
 /// The command's status and output from its launcher's run: only a launcher that exited 0 with a status on standard
 /// error answers; VMPal's own 124 and 125 never pass for the command's.
-fn ran(output: &CmdOutput) -> Result<(i64, Vec<u8>), ActionError> {
-    if let Some(error) = vmpal_failed(output) {
+fn ran(step: &'static str, output: &CmdOutput) -> Result<(i64, Vec<u8>), ActionError> {
+    if let Some(error) = vmpal_failed(step, output) {
         return Err(error);
     }
     let status = output
@@ -295,12 +341,18 @@ pub(crate) fn run(host: &dyn Host, params: &Value) -> Result<Value, ActionError>
         ));
     }
     task_check::branch(&order)?;
-    let clone = TaskClone(GuestVm::new(host, order.instance_id));
+    let clone = TaskClone {
+        guest: GuestVm::new(host, order.instance_id),
+        now: &Instant::now,
+        sleep: &std::thread::sleep,
+    };
     task_check::check(&clone, &order).map(|checked| json!(checked))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use orbit_proto::instance_check::Checked;
 
     use super::super::cli::VmpalCommand;
@@ -602,30 +654,167 @@ printf '{"status":"passed","exit_code":0,%20000s"steps":[{"group":"rust","step":
         assert_eq!(round(&merged, &head).unwrap_err().code(), "git.read_failed");
     }
 
-    /// A clone whose command launcher VMPal answers with a code and standard error, every other step as the local guest
-    /// does.
-    struct Stopped<'a>(&'a LocalGuest, Option<i32>, &'a str);
+    /// Script only the named body or command. After the last answer the local guest runs it.
+    struct Stopped<'a> {
+        guest: &'a LocalGuest,
+        target: &'a str,
+        codes: &'a [Option<i32>],
+        stderr: &'a str,
+        skip: usize,
+        attempts: Cell<usize>,
+        elapsed: Cell<Duration>,
+    }
 
-    impl Host for Stopped<'_> {
-        fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {
-            match command {
-                VmpalCommand::Exec { command, .. }
-                    if command.get(2).map(String::as_str) == Some(RUN_BODY) =>
-                {
-                    Ok(CmdOutput {
-                        success: self.1 == Some(0),
-                        code: self.1,
-                        signal: None,
-                        stdout: "partial".into(),
-                        stderr: self.2.into(),
-                    })
-                }
-                _ => self.0.run(command),
+    impl<'a> Stopped<'a> {
+        fn new(
+            guest: &'a LocalGuest,
+            target: &'a str,
+            codes: &'a [Option<i32>],
+            stderr: &'a str,
+        ) -> Self {
+            Self {
+                guest,
+                target,
+                codes,
+                stderr,
+                skip: 0,
+                attempts: Cell::new(0),
+                elapsed: Cell::default(),
             }
         }
 
+        fn check(&self, value: &Value) -> Result<Checked, ActionError> {
+            let order: Check = parse("instance.check", value)?;
+            let start = Instant::now();
+            let clone = TaskClone {
+                guest: GuestVm::new(self, order.instance_id),
+                now: &|| start + self.elapsed.get(),
+                sleep: &|delay| self.elapsed.set(self.elapsed.get() + delay),
+            };
+            task_check::check(&clone, &order)
+        }
+    }
+
+    impl Host for Stopped<'_> {
+        fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {
+            if let VmpalCommand::Exec { command: argv, .. } = command {
+                // The Project command may be prefixed with the report path export.
+                let script = if argv[2] == RUN_BODY {
+                    &argv[5]
+                } else {
+                    &argv[2]
+                };
+                if script.ends_with(self.target) {
+                    let attempt = self.attempts.get();
+                    self.attempts.set(attempt + 1);
+                    if attempt >= self.skip
+                        && let Some(&code) = self.codes.get(attempt - self.skip)
+                    {
+                        return Ok(CmdOutput {
+                            success: code == Some(0),
+                            code,
+                            signal: None,
+                            stdout: "partial".into(),
+                            stderr: self.stderr.into(),
+                        });
+                    }
+                }
+            }
+            self.guest.run(command)
+        }
+
         fn copy_in(&self, name: &str, path: &str, contents: &[u8]) -> Result<CmdOutput, String> {
-            self.0.copy_in(name, path, contents)
+            self.guest.copy_in(name, path, contents)
+        }
+    }
+
+    #[test]
+    fn retries_only_the_fixed_step_that_could_not_run() {
+        let guest = LocalGuest::new();
+        let parent = guest.repository();
+        let head = guest.commit_file("other", "second");
+        let mut value = order(&head, Some(r#"printf x >> "$HOME/runs"; cat version"#));
+        value["merge_round"] = json!({"head": parent, "base": parent, "base_branch": "main"});
+
+        for (body, skip, attempts) in [
+            (task_check::RESOLVE, 0, 3),
+            (QUIET_GIT_BODY, 0, 4), // Two parents.
+            (STATUS_BODY, 1, 4),    // Fail only after the command.
+        ] {
+            let mut host = Stopped::new(&guest, body, &[Some(125); 2], "");
+            host.skip = skip;
+            let checked = host.check(&value).expect("recovered");
+            assert_eq!((checked.exit_code, checked.output.as_str()), (0, "first"));
+            assert_eq!(host.attempts.get(), attempts);
+            assert_eq!(host.elapsed.get(), Duration::from_secs(2));
+        }
+        assert_eq!(
+            std::fs::read(guest.home.join("runs")).expect("one run per check"),
+            b"xxx"
+        );
+    }
+
+    #[test]
+    fn persistent_125_warns_once_with_the_step_and_redacted_stderr_tail() {
+        let guest = LocalGuest::new();
+        let value = order(&guest.repository(), None);
+        let stderr = "discarded\nTools connected\nghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\nrefused\n";
+        let host = Stopped::new(&guest, STATUS_BODY, &[Some(125); 60], stderr);
+        let log = guest.home.join("events");
+        // With a single subscriber, tracing can cache a parallel test's lack of interest
+        // in this warning. Keep both dispatches registered so it checks each thread.
+        let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::fs::File::create(&log).expect("log"))
+            .finish();
+        let error = tracing::subscriber::with_default(subscriber, || host.check(&value))
+            .expect_err("retry window elapsed");
+        assert_eq!(error.code(), "instance.exec_failed");
+        assert!(!error.message().contains("ghp_"));
+        assert_eq!(host.attempts.get(), 30);
+        assert_eq!(host.elapsed.get(), Duration::from_secs(29));
+        let events = std::fs::read_to_string(log).expect("events");
+        assert_eq!(events.matches("WARN").count(), 1);
+        assert!(events.contains("step=read"));
+        assert!(events.contains("code=125"));
+        assert!(events.contains("stderr=Tools connected | [REDACTED] | refused"));
+        assert!(!events.contains("ghp_"));
+    }
+
+    #[test]
+    fn a_fixed_step_stops_on_a_timeout_or_missing_status() {
+        let guest = LocalGuest::new();
+        let value = order(&guest.repository(), None);
+        for code in [Some(124), None] {
+            let codes = [code];
+            let host = Stopped::new(&guest, task_check::RESOLVE, &codes, "");
+            assert_eq!(
+                host.check(&value).unwrap_err().code(),
+                "instance.exec_failed"
+            );
+            assert_eq!(host.attempts.get(), 1);
+            assert!(host.elapsed.get().is_zero());
+        }
+    }
+
+    #[test]
+    fn a_125_never_repeats_a_project_command_objective_or_deliverable() {
+        let guest = LocalGuest::new();
+        let head = guest.repository();
+        let mut value = order(&head, Some("cat version"));
+        value["objectives"] = json!([{"id": "verify", "command": "echo objective"}]);
+        value["deliverables"] = json!([{
+            "id": "test", "directory": "app", "command": "echo delivered", "covered": false
+        }]);
+        for command in ["cat version", "echo objective", "echo delivered"] {
+            let host = Stopped::new(&guest, command, &[Some(125)], "");
+            assert_eq!(
+                host.check(&value).unwrap_err().code(),
+                "instance.exec_failed"
+            );
+            assert_eq!(host.attempts.get(), 1, "{command}");
+            assert!(host.elapsed.get().is_zero());
         }
     }
 
@@ -640,7 +829,11 @@ printf '{"status":"passed","exit_code":0,%20000s"steps":[{"group":"rust","step":
         let own = answer(&guest, &value).expect("command ran");
         assert_eq!(own.failed_command().unwrap().exit_code, Some(124));
         assert_eq!(own.deliverables[0].output, "first");
-        let stopped = answer(&Stopped(&guest, Some(124), ""), &value).expect("deadline verdict");
+        let stopped = answer(
+            &Stopped::new(&guest, "cat version; exit 124", &[Some(124)], ""),
+            &value,
+        )
+        .expect("deadline verdict");
         assert_eq!(stopped.failed_command().unwrap().exit_code, None);
         assert!(
             stopped.deliverables[0]
@@ -653,8 +846,12 @@ printf '{"status":"passed","exit_code":0,%20000s"steps":[{"group":"rust","step":
     fn vmpal_timeouts_and_failures_are_errors_not_the_commands_status() {
         let guest = LocalGuest::new();
         let first = guest.repository();
-        let stopped =
-            |code, stderr| answer(&Stopped(&guest, code, stderr), &order(&first, Some("true")));
+        let stopped = |code, stderr| {
+            answer(
+                &Stopped::new(&guest, "true", &[code], stderr),
+                &order(&first, Some("true")),
+            )
+        };
         for (code, stderr) in [
             (Some(124), ""),
             (Some(125), ""),

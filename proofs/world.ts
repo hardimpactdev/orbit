@@ -1,43 +1,46 @@
 import { writeFileSync } from "node:fs";
 import { sha } from "./lib/candidates";
 import { manage } from "./lib/world";
-import { AptFailure, ExecFailure, statePath } from "./lib/incus";
+import { statePath } from "./lib/incus";
+import { topology, type Topology } from "./lib/topology";
+import { diagnostic, serialize } from "./lib/diagnostics";
 
-export function parse(args: string[]) {
-  const [action, flag, path] = args;
-  if (
-    !["up", "reset", "attest", "down"].includes(action) ||
-    !(
-      args.length === 1 ||
-      (args.length === 3 && flag === "--state" && path && !path.startsWith("-"))
-    )
-  )
-    throw Error("usage: bun proofs/world.ts up|reset|attest|down [--state FILE]");
-  return { action, path: path ?? statePath };
+export function parse([action, ...args]: string[]) {
+  const usage = "usage: bun proofs/world.ts up --topology NAME | reset | attest | down [--state FILE]";
+  if (!["up", "reset", "attest", "down"].includes(action)) throw Error(usage);
+  let name: Topology | undefined, path: string | undefined;
+  while (args.length) {
+    const flag = args.shift(),
+      value = args.shift();
+    if (!value || value.startsWith("-")) throw Error(usage);
+    if (flag === "--topology" && action === "up" && !name) name = topology(value);
+    else if (flag === "--state" && !path) path = value;
+    else throw Error(usage);
+  }
+  if (action === "up" && !name) throw Error(usage);
+  return { action, path: path ?? statePath, topology: name };
 }
 
 if (import.meta.main) {
-  const { action, path } = parse(Bun.argv.slice(2));
+  const { action, path, topology } = parse(Bun.argv.slice(2));
   try {
-    console.log(JSON.stringify(await manage(action, path)));
+    console.log(serialize(await manage(action, path, topology)));
   } catch (error) {
-    // The test never starts after failed setup. Preserve the observed failure
-    // for the artifact step without claiming any traffic or chart outcomes.
+    console.error(diagnostic(error));
     if (action !== "down" && process.env.WORLD_RECEIPT) {
-      const failure = {
-        passed: false,
-        build_sha: sha(),
-        failed_stage: action,
-        facts:
-          error instanceof AptFailure
-            ? [{ apt: error.fact }]
-            : error instanceof ExecFailure
-              ? [{ exec: error.fact }]
-              : [],
-        outcomes: [],
-      };
-      writeFileSync(process.env.WORLD_RECEIPT, JSON.stringify(failure, null, 2), { flag: "wx" });
+      writeFileSync(
+        process.env.WORLD_RECEIPT,
+        serialize({
+          passed: false,
+          build_sha: sha(),
+          action,
+          topology,
+          error,
+          outcomes: [],
+        }),
+        { flag: "wx", mode: 0o600 },
+      );
     }
-    throw error;
+    process.exitCode = 1;
   }
 }

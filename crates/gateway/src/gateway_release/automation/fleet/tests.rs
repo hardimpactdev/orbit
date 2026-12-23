@@ -15,7 +15,7 @@ const SIGNING_HOST: &str = "signer-mac";
 const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 
 use super::super::{
-    Change, change, macos_auto, polar_auto,
+    Change, change, ios_auto, macos_auto,
     promoted::{self, tests as promoted_tests},
     records, tick, tick_with_signing, tick_with_signing_gates,
 };
@@ -1103,7 +1103,7 @@ async fn promoted_pass(
             *signing_target.lock().unwrap() = Some(target);
             Ok(macos_auto::ReconcileOutcome::Idle)
         },
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap()
@@ -1559,7 +1559,7 @@ async fn darwin_not_ready_blocks_every_platform_without_pausing_then_rechecks_af
             *signed_for.lock().unwrap() = Some(target);
             Ok(macos_auto::ReconcileOutcome::Idle)
         },
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap();
@@ -1601,7 +1601,7 @@ async fn darwin_not_ready_blocks_every_platform_without_pausing_then_rechecks_af
             signing_ran_cb.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(macos_auto::ReconcileOutcome::RecheckFleet)
         },
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap();
@@ -1626,7 +1626,7 @@ async fn darwin_not_ready_blocks_every_platform_without_pausing_then_rechecks_af
         async |_, _| Err(darwin_not_ready_err("corrupt", false)),
         async |_| Ok(MigrationEligibility::Eligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap();
@@ -1647,7 +1647,7 @@ async fn darwin_not_ready_blocks_every_platform_without_pausing_then_rechecks_af
         async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
         async |_| Ok(MigrationEligibility::Ineligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap();
@@ -1673,7 +1673,7 @@ async fn darwin_not_ready_blocks_every_platform_without_pausing_then_rechecks_af
         async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
         async |_| Ok(MigrationEligibility::RetryableError),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap();
@@ -1828,7 +1828,7 @@ async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_up
                     },
                     async |_| Ok(MigrationEligibility::Eligible),
                     async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-                    async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+                    async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
                 )
                 .await
                 .unwrap()
@@ -1962,7 +1962,7 @@ async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: App
             async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
             async |_| Ok(MigrationEligibility::Eligible),
             async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-            async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+            async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
         )
     };
 
@@ -1980,16 +1980,18 @@ async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: App
     assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
     drop(ci_claim);
 
-    // 2. Active Polar release lock on canary -> defers both canary and signer cleanly.
-    let polar_claim = gateway
+    // 2. Active iOS delivery lock on canary -> defers both canary and signer cleanly.
+    let ios_delivery_claim = gateway
         .locks
-        .try_claim([crate::gateway_release::polar::polar_lock_key(CANARY_MAC_HOST)])
+        .try_claim([crate::gateway_release::ios_delivery::delivery_lock_key(
+            CANARY_MAC_HOST,
+        )])
         .unwrap();
     let w = run_tick().await.unwrap();
     assert!(matches!(w, Work::WaitForMacosRollout { .. }));
     assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 0);
     assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
-    drop(polar_claim);
+    drop(ios_delivery_claim);
 
     // 3. Mark nick healthy, confirmed, and migrated on AGENT; hold MacosSigning lock on mini
     //    -> mini MUST NOT swap during active signing!
@@ -2046,17 +2048,19 @@ async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: App
     .await;
 }
 
-/// Regression test for the Polar <-> macOS `orbit-agent` update deadlock:
-/// - An open `macos.polar_release` Operation waiting in backoff (without holding `polar_lock_key`
-///   or `polar_node_lock_key`) must NOT make `macos_node_busy` return true or block
-///   `tool.update` on the canary or signer.
-/// - The SAME open `macos.polar_release` Operation while holding `polar_lock_key` /
-///   `polar_node_lock_key` (actively dispatching a phase) MUST block `tool.update`.
+/// Regression test for the iOS delivery <-> macOS `orbit-agent` update deadlock:
+/// - An open `macos.ios_delivery` Operation waiting in backoff (without holding
+///   `delivery_lock_key` or `delivery_node_lock_key`) must NOT make `macos_node_busy` return true
+///   or block `tool.update` on the canary or signer.
+/// - The SAME open `macos.ios_delivery` Operation while holding `delivery_lock_key` /
+///   `delivery_node_lock_key` (actively dispatching a phase) MUST block `tool.update`.
 /// - Other open operations targeting the canary (e.g. `macos.app_sign`) STILL block `tool.update`.
 #[laravel::test(app = testing_with_darwin_origin)]
-async fn unlocked_waiting_polar_op_allows_macos_update_while_locked_polar_blocks(app: Application) {
+async fn unlocked_waiting_ios_delivery_op_allows_macos_update_while_locked_blocks(
+    app: Application,
+) {
     with_test_canary_mac_nodes(&[CANARY_MAC_HOST], async {
-    use crate::gateway_release::polar::polar_node_lock_key;
+    use crate::gateway_release::ios_delivery::{delivery_lock_key, delivery_node_lock_key};
 
     record_serving().await;
     let gateway = gateway_state(&app).await;
@@ -2078,36 +2082,39 @@ async fn unlocked_waiting_polar_op_allows_macos_update_while_locked_polar_blocks
             async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
             async |_| Ok(MigrationEligibility::Eligible),
             async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-            async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+            async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
         )
     };
 
-    // Seed an open `running` macos.polar_release Operation on `nick`, simulating Polar waiting
-    // in backoff between attempts (locks intentionally released so `nick` can update orbit-agent).
-    let polar_op = operations::record(
+    // Seed an open `running` macos.ios_delivery Operation on the canary Mac, simulating waiting in
+    // backoff between attempts (locks intentionally released so the host can update orbit-agent).
+    let delivery_op = operations::record(
         CANARY_MAC_HOST,
-        operations::kinds::MACOS_POLAR_RELEASE,
+        operations::kinds::MACOS_IOS_DELIVERY,
         json!({
-            "release_id": format!("polar-{AGENT}"),
+            "pipeline_id": "acme-ios",
+            "target_id": "acme-ios",
+            "device_alias": "primary-phone",
+            "repository": "acme/mobile-app",
+            "release_id": format!("acme-ios-{AGENT}"),
             "source_commit": AGENT,
             "ci_run_id": 900,
             "ci_run_attempt": 1,
-            "checks_verdict_job_id": 2001,
-            "required_checks_job_id": 2002,
-            "idempotency_key": format!("auto:commander-ios-arm64:{AGENT}"),
+            "ci_artifact_id": 4001,
+            "idempotency_key": format!("auto:ios:acme-ios:{AGENT}"),
             "target_agent_sha": AGENT,
         }),
     )
     .await
     .unwrap();
-    assert_eq!(polar_op.status, db::Status::Running);
+    assert_eq!(delivery_op.status, db::Status::Running);
 
-    // 1. Actively locked Polar dispatch MUST block `macos_node_busy` and `tool.update`.
-    let active_polar_locks = gateway
+    // 1. Actively locked iOS delivery dispatch MUST block `macos_node_busy` and `tool.update`.
+    let active_delivery_locks = gateway
         .locks
         .try_claim([
-            crate::gateway_release::polar::polar_lock_key(CANARY_MAC_HOST),
-            polar_node_lock_key(CANARY_MAC_HOST),
+            delivery_lock_key(CANARY_MAC_HOST),
+            delivery_node_lock_key(CANARY_MAC_HOST),
         ])
         .unwrap();
     assert!(
@@ -2124,10 +2131,10 @@ async fn unlocked_waiting_polar_op_allows_macos_update_while_locked_polar_blocks
     assert!(matches!(w, Work::WaitForMacosRollout { .. }));
     assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 0);
     assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
-    drop(active_polar_locks);
+    drop(active_delivery_locks);
 
-    // 2. With Polar locks released (op still open/running in DB), `nick` is NOT busy and MUST
-    //    admit `tool.update` without deadlock.
+    // 2. With delivery locks released (op still open/running in DB), the canary is NOT busy and
+    //    MUST admit `tool.update` without deadlock.
     assert!(
         !macos_node_busy(&gateway, CANARY_MAC_HOST, NodeLockCheck::Include)
             .await
@@ -4118,7 +4125,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
             Ok(MigrationEligibility::Ineligible)
         },
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap();
@@ -4141,7 +4148,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
         async |_| Ok(MigrationEligibility::Eligible),
         async |_| Ok(MigrationEligibility::RetryableError),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap();
@@ -4175,7 +4182,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
             )
         },
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap();
@@ -4282,7 +4289,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
             Ok(MigrationEligibility::Eligible)
         },
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap();
@@ -4370,7 +4377,7 @@ async fn fleet_macos_update_queues_in_fifo_behind_shared_reader_and_defers_pin_u
         async |_| Ok(MigrationEligibility::Eligible),
         async |_| Ok(MigrationEligibility::Eligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap();
@@ -4577,7 +4584,7 @@ async fn mac_pass(gateway: &AppState, green: Option<&str>) -> Work {
         async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
         async |_| Ok(MigrationEligibility::Eligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
     .unwrap()

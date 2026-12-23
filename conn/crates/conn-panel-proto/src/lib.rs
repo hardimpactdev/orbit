@@ -87,6 +87,19 @@ impl ColorScheme {
         }
     }
 
+    /// Glyph and tooltip for the browser appearance toggle in its current state.
+    #[must_use]
+    pub const fn toggle_presentation(self) -> (IconName, &'static str) {
+        match self {
+            ColorScheme::System => (
+                IconName::ComputerDesktop,
+                "Appearance: System (click for Dark)",
+            ),
+            ColorScheme::Dark => (IconName::Moon, "Appearance: Dark (click for Light)"),
+            ColorScheme::Light => (IconName::Sun, "Appearance: Light (click for System)"),
+        }
+    }
+
     /// Lowercase wire/CDP label (`"system"`, `"light"`, `"dark"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -119,11 +132,7 @@ pub enum BrowserCmd {
     },
 }
 
-/// Whether a browser panel page may go to the system browser ([`BrowserCmd::OpenExternal`]): an
-/// `http(s)` page, or a local HTML file (`file:///…/page.html`, also with the host `localhost` or
-/// a percent-escaped name) opened from the address bar. The panel offers "Open in system browser"
-/// only for these and the host opens only these, so the system is never handed a `conn://`,
-/// `javascript:` or `data:` URL, another machine's file, or a local app.
+/// Only HTTP and HTTPS pages may be opened in the system browser.
 #[must_use]
 pub fn opens_in_system_browser(url: &str) -> bool {
     let url = url.trim();
@@ -133,59 +142,11 @@ pub fn opens_in_system_browser(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
-    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-        return rest
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && rest
             .split(['/', '?', '#'])
             .next()
-            .is_some_and(|authority| !authority.is_empty());
-    }
-    scheme.eq_ignore_ascii_case("file") && local_html_file(rest)
-}
-
-/// Whether the part of a `file://` URL after `file://` names an HTML file on this machine: no
-/// host or `localhost`, and a path that decodes to a name ending in `.html` or `.htm`.
-fn local_html_file(rest: &str) -> bool {
-    let Some(path_start) = rest.find('/') else {
-        return false;
-    };
-    let (host, path) = rest.split_at(path_start);
-    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
-        return false;
-    }
-    let path = path.split(['?', '#']).next().unwrap_or_default();
-    let Some(path) = percent_decode_path(path) else {
-        return false;
-    };
-    let name = path
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    name.ends_with(".html") || name.ends_with(".htm")
-}
-
-/// A URL path with its `%XX` escapes decoded, or `None` for a bad escape, a NUL byte or text
-/// that is not UTF-8.
-fn percent_decode_path(path: &str) -> Option<String> {
-    let bytes = path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while let Some(&byte) = bytes.get(index) {
-        if byte == b'%' {
-            let hex = path
-                .get(index + 1..index + 3)
-                .filter(|hex| hex.bytes().all(|digit| digit.is_ascii_hexdigit()))?;
-            decoded.push(u8::from_str_radix(hex, 16).ok()?);
-            index += 3;
-        } else {
-            decoded.push(byte);
-            index += 1;
-        }
-    }
-    if decoded.contains(&0) {
-        return None;
-    }
-    String::from_utf8(decoded).ok()
+            .is_some_and(|authority| !authority.is_empty())
 }
 
 /// Closed set of superheroicons glyphs available to declarative panel children.
@@ -205,8 +166,6 @@ pub enum IconName {
     Sun,
     Moon,
     RotateCw,
-    MoreVertical,
-    CommentText,
     Key,
 }
 
@@ -214,21 +173,8 @@ pub enum IconName {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostSlotKind {
-    /// Project annotations button (waiting count badge, active/watching tint, queue popover).
-    Annotations,
     /// HTTPS Vault logins button and active passkey ceremony status inside the address bar.
     VaultButton,
-}
-
-/// One entry inside a [`UiNode::MenuButton`] popup menu.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MenuItem {
-    pub id: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<IconName>,
-    #[serde(default)]
-    pub disabled: bool,
 }
 
 /// Minimal declarative UI node tree reconciled into native GPUI elements by `ConnApp`.
@@ -256,8 +202,6 @@ pub enum UiNode {
     /// Rounded toolbar pill container (`rounded-full`, `shell_control`, `1px` border).
     PillGroup {
         #[serde(default)]
-        accent_when_annotating: bool,
-        #[serde(default)]
         children: Vec<UiNode>,
     },
     Spacer,
@@ -273,19 +217,6 @@ pub enum UiNode {
         disabled: bool,
         #[serde(default)]
         spinning: bool,
-    },
-    /// Icon trigger that opens a glass popup menu of [`MenuItem`] actions on the host.
-    MenuButton {
-        id: String,
-        icon: IconName,
-        #[serde(default)]
-        tooltip: Option<String>,
-        #[serde(default)]
-        items: Vec<MenuItem>,
-    },
-    /// Inline slot filled by host-owned chrome (e.g. annotations queue trigger or Vault logins).
-    HostSlot {
-        kind: HostSlotKind,
     },
     Button {
         id: String,
@@ -346,20 +277,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_web_pages_and_local_html_files_go_to_the_system_browser() {
+    fn only_web_pages_go_to_the_system_browser() {
+        for url in ["https://example.com/a?b#c", "HTTP://localhost:3000"] {
+            assert!(opens_in_system_browser(url), "{url}");
+        }
         for url in [
-            "https://example.com/a?b#c",
-            "HTTP://localhost:3000",
             "file:///Users/me/report.html",
             "file:///tmp/Page.HTM#top",
             "file://localhost/Users/me/site/index.html",
             "file://LOCALHOST/tmp/a.htm",
             "file:///Users/me/site/index%2Ehtml",
             "file:///Users/me/My%20Site/index.html?x=1",
-        ] {
-            assert!(opens_in_system_browser(url), "{url}");
-        }
-        for url in [
             "conn://thread/env-1/thr-1",
             "conn-dev://workspace/",
             "t3code://workspace/x",
@@ -405,7 +333,6 @@ mod tests {
                     border_bottom: true,
                     children: vec![
                         UiNode::PillGroup {
-                            accent_when_annotating: false,
                             children: vec![
                                 UiNode::IconButton {
                                     id: "nav.back".into(),
@@ -439,29 +366,30 @@ mod tests {
                             trailing_slot: Some(HostSlotKind::VaultButton),
                         },
                         UiNode::PillGroup {
-                            accent_when_annotating: true,
                             children: vec![
-                                UiNode::HostSlot {
-                                    kind: HostSlotKind::Annotations,
+                                UiNode::IconButton {
+                                    id: "appearance.toggle".into(),
+                                    icon: IconName::ComputerDesktop,
+                                    tooltip: Some("Appearance: System (click for Dark)".into()),
+                                    active: false,
+                                    disabled: false,
+                                    spinning: false,
                                 },
-                                UiNode::MenuButton {
-                                    id: "browser.more".into(),
-                                    icon: IconName::MoreVertical,
-                                    tooltip: Some("More".into()),
-                                    items: vec![
-                                        MenuItem {
-                                            id: "nav.devtools".into(),
-                                            label: "Open DevTools".into(),
-                                            icon: Some(IconName::Code),
-                                            disabled: false,
-                                        },
-                                        MenuItem {
-                                            id: "nav.external".into(),
-                                            label: "Open in system browser".into(),
-                                            icon: Some(IconName::ExternalLink),
-                                            disabled: true,
-                                        },
-                                    ],
+                                UiNode::IconButton {
+                                    id: "nav.devtools".into(),
+                                    icon: IconName::Code,
+                                    tooltip: Some("Open DevTools".into()),
+                                    active: false,
+                                    disabled: false,
+                                    spinning: false,
+                                },
+                                UiNode::IconButton {
+                                    id: "nav.external".into(),
+                                    icon: IconName::ExternalLink,
+                                    tooltip: Some("Open in system browser".into()),
+                                    active: false,
+                                    disabled: false,
+                                    spinning: false,
                                 },
                             ],
                         },

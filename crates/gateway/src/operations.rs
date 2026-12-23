@@ -69,7 +69,9 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
             );
             job.into()
         }
-        kinds::MACOS_POLAR_RELEASE => return crate::gateway_release::polar::resume(state, op),
+        kinds::MACOS_IOS_DELIVERY => {
+            return crate::gateway_release::ios_delivery::resume(state, op);
+        }
         kinds::databases::SERVER_TRANSFER => {
             orbit_gateway_databases::api::databases::transfer::resume(state, op)?.into()
         }
@@ -289,22 +291,26 @@ mod resume_tests {
         assert!(resumable(&state, &op(kind::NODE_ADD, json!({}))).is_none());
         assert!(resumable(&state, &op(kinds::instances::CREATE, json!({}))).is_none());
         assert!(resumable(&state, &op(kinds::INSTANCE_TRANSFER, json!({}))).is_none());
-        // Polar release is durable and resumes on any named delivery node with validated input.
-        assert!(DURABLE.contains(&kinds::MACOS_POLAR_RELEASE));
+        // Generic iOS delivery is durable and resumes on any named delivery node with validated input.
+        assert!(DURABLE.contains(&kinds::MACOS_IOS_DELIVERY));
         let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let polar_input = json!({
-            "release_id": format!("polar-{commit}"),
+        let ios_input = json!({
+            "pipeline_id": "acme-ios",
+            "target_id": "acme-ios",
+            "device_alias": "primary-phone",
+            "repository": "acme/mobile-app",
+            "release_id": format!("acme-ios-{commit}"),
             "source_commit": commit,
             "ci_run_id": 900,
             "ci_run_attempt": 1,
             "ci_artifact_id": 4001,
-            "idempotency_key": format!("auto:commander-ios-arm64:{commit}"),
+            "idempotency_key": format!("auto:ios:acme-ios:{commit}"),
             "target_agent_sha": null
         });
-        let mut delivery_op = op(kinds::MACOS_POLAR_RELEASE, polar_input.clone());
-        delivery_op.node = "workstation-mac".into();
+        let mut delivery_op = op(kinds::MACOS_IOS_DELIVERY, ios_input.clone());
+        delivery_op.node = "delivery-mac".into();
         assert!(resumable(&state, &delivery_op).is_some());
-        let mut empty_node_op = op(kinds::MACOS_POLAR_RELEASE, polar_input);
+        let mut empty_node_op = op(kinds::MACOS_IOS_DELIVERY, ios_input);
         empty_node_op.node = String::new();
         assert!(resumable(&state, &empty_node_op).is_none());
         delivery_op.input = json!({});

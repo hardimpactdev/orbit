@@ -58,7 +58,6 @@ pub(crate) fn product_artifact(
             ArtifactKey::macos_remote_control(),
             "orbit-remote-control-macos-arm64.zip".to_owned(),
         )),
-        SigningProduct::CommanderIos => None,
     }
 }
 

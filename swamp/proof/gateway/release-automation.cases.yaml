@@ -48,7 +48,7 @@ cases:
       - api:
           method: GET
           path: operations
-          query: {kind: macos.polar_release}
+          query: {kind: macos.ios_delivery}
           expect:
             status: 200
             request: none

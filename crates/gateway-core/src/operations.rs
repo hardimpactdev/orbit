@@ -144,11 +144,11 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::MACOS_APP_INSTALL => {
             orbit_proto::macos_app_install::ACTION_TIMEOUT + ACTION_TIMEOUT
         }
-        // nick prepares CI-built unsigned Conn.app (prepare: 10m) or signs & installs on Polar
-        // (deliver: 15m), plus cleanup margin and Gateway delivery margin.
-        action::MACOS_POLAR_RELEASE => {
-            orbit_proto::polar_release::DELIVER_TIMEOUT
-                + orbit_proto::polar_release::CLEANUP_MARGIN
+        // Delivery Mac prepares CI-built unsigned iOS app (prepare: 10m) or signs & installs on
+        // the configured device (deliver: 15m), plus cleanup margin and Gateway delivery margin.
+        action::MACOS_IOS_DELIVERY => {
+            orbit_proto::ios_delivery::DELIVER_TIMEOUT
+                + orbit_proto::ios_delivery::CLEANUP_MARGIN
                 + ACTION_TIMEOUT
         }
         action::PROJECT_SOURCE
@@ -282,7 +282,7 @@ fn plain_order_timeout(kind: &str, params: &Value) -> Duration {
         action::INSTANCE_RELEASE_ENVIRONMENT => release_environment_timeout(params),
         action::ROUTE_INGRESS_WATCH => orbit_proto::INGRESS_CUTOVER_TIMEOUT + ACTION_TIMEOUT,
         action::CI_SCALESET_RUN => ci_scaleset_run_timeout(params),
-        action::MACOS_POLAR_RELEASE => polar_release_timeout(params),
+        action::MACOS_IOS_DELIVERY => ios_delivery_timeout(params),
         _ => action_timeout(kind),
     }
 }
@@ -319,15 +319,15 @@ fn ci_scaleset_run_timeout(params: &Value) -> Duration {
     )
 }
 
-/// The budget of a `macos.polar_release` order: phase timeout (10m prepare / 15m deliver) plus
+/// The budget of a `macos.ios_delivery` order: phase timeout (10m prepare / 15m deliver) plus
 /// cleanup margin and Gateway delivery margin.
-fn polar_release_timeout(params: &Value) -> Duration {
-    use orbit_proto::polar_release as pr;
+fn ios_delivery_timeout(params: &Value) -> Duration {
+    use orbit_proto::ios_delivery as id;
     let phase = match params.get("phase").and_then(Value::as_str) {
-        Some("deliver") => pr::DELIVER_TIMEOUT,
-        _ => pr::PREPARE_TIMEOUT,
+        Some("deliver") => id::DELIVER_TIMEOUT,
+        _ => id::PREPARE_TIMEOUT,
     };
-    phase + pr::CLEANUP_MARGIN + ACTION_TIMEOUT
+    phase + id::CLEANUP_MARGIN + ACTION_TIMEOUT
 }
 
 /// Operation kinds.
@@ -1140,7 +1140,7 @@ pub const DURABLE: [&str; 12] = [
     kinds::GATEWAY_RELEASE,
     kinds::CI_SCALESET_PROOF,
     kinds::CI_SCALESET_MACOS_NATIVE,
-    kinds::MACOS_POLAR_RELEASE,
+    kinds::MACOS_IOS_DELIVERY,
     // Only a task instance's freeze-only sleep resumes; every other sleep still ends `failed` at a restart.
     kinds::INSTANCE_SLEEP,
 ];
@@ -2337,24 +2337,24 @@ mod order_id_tests {
     }
 
     #[test]
-    fn polar_release_timeouts_cover_prepare_and_deliver_plus_cleanup_margin() {
-        use orbit_proto::polar_release as pr;
+    fn ios_delivery_timeouts_cover_prepare_and_deliver_plus_cleanup_margin() {
+        use orbit_proto::ios_delivery as id;
 
-        let prepare = order_timeout(action::MACOS_POLAR_RELEASE, &json!({"phase": "prepare"}));
-        let deliver = order_timeout(action::MACOS_POLAR_RELEASE, &json!({"phase": "deliver"}));
+        let prepare = order_timeout(action::MACOS_IOS_DELIVERY, &json!({"phase": "prepare"}));
+        let deliver = order_timeout(action::MACOS_IOS_DELIVERY, &json!({"phase": "deliver"}));
 
         assert_eq!(
             prepare,
-            pr::PREPARE_TIMEOUT + pr::CLEANUP_MARGIN + ACTION_TIMEOUT
+            id::PREPARE_TIMEOUT + id::CLEANUP_MARGIN + ACTION_TIMEOUT
         );
         assert_eq!(
             deliver,
-            pr::DELIVER_TIMEOUT + pr::CLEANUP_MARGIN + ACTION_TIMEOUT
+            id::DELIVER_TIMEOUT + id::CLEANUP_MARGIN + ACTION_TIMEOUT
         );
-        assert!(prepare > pr::PREPARE_TIMEOUT + pr::CLEANUP_MARGIN);
-        assert!(deliver > pr::DELIVER_TIMEOUT + pr::CLEANUP_MARGIN);
-        assert_eq!(action_timeout(action::MACOS_POLAR_RELEASE), deliver);
-        assert!(DURABLE.contains(&kinds::MACOS_POLAR_RELEASE));
+        assert!(prepare > id::PREPARE_TIMEOUT + id::CLEANUP_MARGIN);
+        assert!(deliver > id::DELIVER_TIMEOUT + id::CLEANUP_MARGIN);
+        assert_eq!(action_timeout(action::MACOS_IOS_DELIVERY), deliver);
+        assert!(DURABLE.contains(&kinds::MACOS_IOS_DELIVERY));
     }
 
     #[laravel::test(app = crate::testing::testing)]

@@ -1,6 +1,4 @@
-//! The Browser toolbar's single Annotations button and the queue popover it opens: historical
-//! queue access, status dots on numbered circles, and no in-page browser Annotate mode or
-//! browser-specific shortcut interception.
+//! Browser shortcut and toolbar behavior, and shared queue presentation.
 
 use conn_contract::AnnotationStatus;
 use conn_contract::support::JsNumber;
@@ -11,8 +9,6 @@ use crate::panels::annotations::{
     NUMBER_BADGE_PX, annotation_status, is_annotation_toggle_shortcut,
 };
 use crate::panels::chrome::STATUS_DOT_OUTER_PX;
-
-const BUTTON: &str = "browser-annotations-queue";
 
 fn record(id: &str, number: i64, status: AnnotationStatus, question: bool) -> AnnotationRecord {
     AnnotationRecord {
@@ -99,14 +95,6 @@ fn mount_browser(
     (window, app, page)
 }
 
-fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
-    let _ = cx.update_window(window, |_, window, cx| {
-        window.click(id, cx);
-        window.render_frame(cx);
-    });
-    cx.run_until_parked();
-}
-
 fn state<R>(
     cx: &mut TestAppContext,
     page: &Page,
@@ -118,12 +106,11 @@ fn state<R>(
     })
 }
 
-fn open_popover(cx: &mut TestAppContext, window: AnyWindowHandle, page: &Page) {
-    click(cx, window, BUTTON);
-    assert!(
-        state(cx, page, |a| a.queue_open),
-        "the Annotations button opens the popover"
-    );
+fn mount_queue(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
+    let (_, app, _) = mount_browser(cx, queue(), true);
+    let window = cx.update(|cx| super::annotation_queue::queue_window(&app, cx));
+    render_frames(cx, window);
+    (window, app)
 }
 
 /// Focuses the page, as pressing on it does.
@@ -136,48 +123,42 @@ fn focus_page(cx: &mut TestAppContext, window: AnyWindowHandle, page: &Page) {
 }
 
 #[gpui_kit::test]
-fn one_toolbar_button_opens_the_annotations_popover(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, queue(), true);
-    let _ = cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        // One button, named for the queue; the old annotate and list buttons are gone.
-        assert_eq!(window.find_all_by_label("Annotations (1 waiting)").len(), 1);
-        assert!(window.try_find_by_label("Annotate page").is_none());
-        assert!(window.try_find_by_label("Stop annotating page").is_none());
-        assert!(
-            window
-                .try_find_by_label("Annotations queue (1 waiting)")
-                .is_none()
-        );
-        assert!(window.try_find_by_label("Annotations queue").is_none());
-    });
-    assert!(!state(cx, &page, |a| a.queue_open));
-
-    open_popover(cx, window, &page);
-    let _ = cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find_by_label("Annotations queue").is_some());
-        // Browser capture belongs to standalone macOS Annotator: no in-page Annotate button or switch.
-        assert!(window.try_find_by_label("Annotate page").is_none());
-        assert!(window.try_find_by_label("Annotate").is_none());
-        assert!(window.try_find("annotations-annotate-row").is_none());
-        assert!(window.try_find("annotations-annotate-switch").is_none());
-    });
-
-    click(cx, window, BUTTON);
-    assert!(
-        !state(cx, &page, |a| a.queue_open),
-        "the same button closes it"
-    );
+fn browser_toolbar_has_no_queue_even_with_waiting_annotations(cx: &mut TestAppContext) {
+    let (window, app, page) = mount_browser(cx, Vec::new(), true);
+    for records in [Vec::new(), queue()] {
+        cx.update(|cx| {
+            app.read(cx)
+                .right_panel_for_test()
+                .clone()
+                .update(cx, |panel, cx| {
+                    panel.set_annotations(records, claimers(), true, Default::default(), cx);
+                });
+        });
+        render_frames(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Open DevTools").is_some());
+            assert!(window.try_find_by_label("Open in system browser").is_some());
+            for label in [
+                "Annotations",
+                "Annotations (1 waiting)",
+                "Annotations queue",
+                "Annotate page",
+                "Stop annotating page",
+                "Browser menu",
+            ] {
+                assert!(window.try_find_by_label(label).is_none(), "{label}");
+            }
+            assert!(window.try_find("browser-annotations-queue").is_none());
+        })
+        .expect("browser window");
+        assert!(!state(cx, &page, |a| a.queue_open));
+    }
 }
 
 #[gpui_kit::test]
-fn the_browser_popover_exposes_historical_queue_without_an_annotate_switch(
-    cx: &mut TestAppContext,
-) {
-    let (window, _app, page) = mount_browser(cx, queue(), true);
-    open_popover(cx, window, &page);
-    assert!(!state(cx, &page, |a| a.annotating));
+fn shared_popover_shows_historical_queue_without_an_annotate_switch(cx: &mut TestAppContext) {
+    let (window, _app) = mount_queue(cx);
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find(ann_id("ann-badge", "done")).is_some());
@@ -194,7 +175,6 @@ fn the_browser_popover_exposes_historical_queue_without_an_annotate_switch(
 #[gpui_kit::test]
 fn browser_focus_does_not_intercept_annotation_shortcuts(cx: &mut TestAppContext) {
     let (window, _app, page) = mount_browser(cx, queue(), true);
-    open_popover(cx, window, &page);
     focus_page(cx, window, &page);
 
     for chord in [
@@ -216,8 +196,7 @@ fn browser_focus_does_not_intercept_annotation_shortcuts(cx: &mut TestAppContext
 
 #[gpui_kit::test]
 fn done_annotations_show_a_status_dot_not_text(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, queue(), true);
-    open_popover(cx, window, &page);
+    let (window, _app) = mount_queue(cx);
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         // The status is readable through the row's accessible name, and is no label of its own.
@@ -254,8 +233,7 @@ fn done_annotations_show_a_status_dot_not_text(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_number_circle_keeps_its_size_for_one_and_two_digits(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, queue(), true);
-    open_popover(cx, window, &page);
+    let (window, _app) = mount_queue(cx);
     let _ = cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         for id in ["done", "wait", "work", "ask"] {
@@ -263,27 +241,6 @@ fn the_number_circle_keeps_its_size_for_one_and_two_digits(cx: &mut TestAppConte
             assert_eq!(f32::from(size.width), NUMBER_BADGE_PX, "{id} width");
             assert_eq!(f32::from(size.height), NUMBER_BADGE_PX, "{id} height");
         }
-    });
-}
-
-#[gpui_kit::test]
-fn the_toolbar_button_shows_the_waiting_count_and_stays_one_button(cx: &mut TestAppContext) {
-    let (window, _app, page) = mount_browser(cx, Vec::new(), true);
-    let _ = cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(window.find_all_by_label("Annotations").len(), 1);
-    });
-    open_popover(cx, window, &page);
-    // Nothing queued: the empty state stays clean with no in-page Annotate switch.
-    let _ = cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        assert_eq!(
-            window.find_all_by_label("Annotations").len(),
-            2,
-            "button and heading"
-        );
-        assert!(window.try_find_by_label("Annotate").is_none());
-        assert!(window.try_find("annotations-annotate-row").is_none());
     });
 }
 

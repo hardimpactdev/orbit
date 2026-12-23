@@ -701,6 +701,8 @@ pub(crate) struct InstallHelperPolicy {
     pub(crate) nested_bundle_path: Option<String>,
     #[serde(default)]
     pub(crate) containing_bundle_path: Option<String>,
+    #[serde(default)]
+    pub(crate) allow_relative_resource_symlinks: bool,
 }
 
 /// Opted-in installable macOS app target declared in `app-install.toml`.
@@ -1234,6 +1236,24 @@ pub(crate) fn is_valid_relative_path(path: &str) -> bool {
     }
     path.split('/')
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Validates a single flat helper filename directly under `Contents/Helpers/`.
+///
+/// Rejects empty strings, nested subpaths, dotfiles, surrounding whitespace, control characters,
+/// backslashes, and bundle suffixes (`.app` / `.appex`, case-insensitively).
+#[must_use]
+pub(crate) fn is_valid_flat_helpers_leaf(leaf: &str) -> bool {
+    let lower = leaf.to_ascii_lowercase();
+    !leaf.is_empty()
+        && leaf.len() <= 128
+        && !leaf.contains('/')
+        && !leaf.contains('\\')
+        && !leaf.starts_with('.')
+        && leaf.trim() == leaf
+        && !leaf.bytes().any(|b| b <= 0x1f || b == 0x7f)
+        && !lower.ends_with(".app")
+        && !lower.ends_with(".appex")
 }
 
 fn is_valid_app_dir_name(name: &str) -> bool {
@@ -2153,19 +2173,83 @@ fn validate_app_install_target(app: &AppInstallTargetPolicy) -> Result<(), Strin
                     helper.identifier
                 ));
             }
-            if let Some(nested) = &helper.nested_bundle_path
-                && !is_valid_relative_path(nested)
-            {
+            if helper.nested_bundle_path.is_some() && helper.containing_bundle_path.is_some() {
                 return Err(format!(
-                    "{ctx}: helper nested_bundle_path {nested:?} is invalid"
+                    "{ctx}: helper {:?} cannot set both nested_bundle_path and containing_bundle_path",
+                    helper.relative_path
                 ));
             }
-            if let Some(containing) = &helper.containing_bundle_path
-                && !is_valid_relative_path(containing)
-            {
+            if let Some(nested) = &helper.nested_bundle_path {
+                if !is_valid_relative_path(nested) {
+                    return Err(format!(
+                        "{ctx}: helper nested_bundle_path {nested:?} is invalid"
+                    ));
+                }
+                let expected_prefix = format!("{nested}/Contents/MacOS/");
+                if !helper.relative_path.starts_with(&expected_prefix)
+                    || helper.relative_path[expected_prefix.len()..].contains('/')
+                {
+                    return Err(format!(
+                        "{ctx}: nested helper relative_path {:?} must sit directly inside {expected_prefix:?}",
+                        helper.relative_path
+                    ));
+                }
+            } else if helper.allow_relative_resource_symlinks {
                 return Err(format!(
-                    "{ctx}: helper containing_bundle_path {containing:?} is invalid"
+                    "{ctx}: helper allow_relative_resource_symlinks is only valid when nested_bundle_path is set"
                 ));
+            }
+            if let Some(containing) = &helper.containing_bundle_path {
+                if !is_valid_relative_path(containing) {
+                    return Err(format!(
+                        "{ctx}: helper containing_bundle_path {containing:?} is invalid"
+                    ));
+                }
+                let macos_prefix = format!("{containing}/Contents/MacOS/");
+                let resources_prefix = format!("{containing}/Contents/Resources/");
+                let frameworks_prefix = format!("{containing}/Contents/Frameworks/");
+                let valid_contained = helper
+                    .relative_path
+                    .strip_prefix(&macos_prefix)
+                    .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+                    || helper
+                        .relative_path
+                        .strip_prefix(&resources_prefix)
+                        .is_some_and(|rest| !rest.is_empty())
+                    || helper
+                        .relative_path
+                        .strip_prefix(&frameworks_prefix)
+                        .is_some_and(|rest| !rest.is_empty());
+                if !valid_contained {
+                    return Err(format!(
+                        "{ctx}: contained helper relative_path {:?} must sit under {containing}/Contents/{{MacOS,Resources,Frameworks}}/",
+                        helper.relative_path
+                    ));
+                }
+            }
+            if helper.nested_bundle_path.is_none() && helper.containing_bundle_path.is_none() {
+                let valid_flat = helper
+                    .relative_path
+                    .strip_prefix("Contents/MacOS/")
+                    .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+                    || helper
+                        .relative_path
+                        .strip_prefix("Contents/Helpers/")
+                        .is_some_and(is_valid_flat_helpers_leaf)
+                    || helper
+                        .relative_path
+                        .strip_prefix("Contents/Resources/")
+                        .is_some_and(|rest| !rest.is_empty())
+                    || helper
+                        .relative_path
+                        .strip_prefix("Contents/Frameworks/")
+                        .is_some_and(|rest| !rest.is_empty());
+                if !valid_flat {
+                    return Err(format!(
+                        "{ctx}: flat helper relative_path {:?} must sit under Contents/MacOS/, Contents/Helpers/<leaf>, Contents/Resources/, or Contents/Frameworks/",
+                        helper.relative_path
+                    ));
+                }
             }
         }
     }
@@ -2906,6 +2990,148 @@ executable = "acme-app"
 "#;
         write_policy(dir.path(), APP_INSTALL_POLICY_FILE, bad_id, 0o600);
         assert!(load_app_install_with_security(dir.path(), false).is_err());
+
+        // Accept flat Mach-O helpers under Contents/Helpers/<leaf>, Contents/Resources/, and
+        // Contents/Frameworks/, and nested helpers with allow_relative_resource_symlinks = true.
+        let flat_and_symlink_toml = r#"
+schema = 1
+trusted_team_ids = ["TEAM123456"]
+
+[[apps]]
+id = "acme-app"
+allowed_scopes = ["applications"]
+helper_layouts = [[
+  { relative_path = "Contents/Helpers/acme-bridge", identifier = "com.example.acme.bridge" },
+  { relative_path = "Contents/Resources/acme-core", identifier = "com.example.acme.core" },
+  { relative_path = "Contents/Frameworks/acme-tool", identifier = "com.example.acme.tool" },
+  { relative_path = "Contents/Helpers/Acme Helper.app/Contents/MacOS/acme-helper", identifier = "com.example.acme.helper", nested_bundle_path = "Contents/Helpers/Acme Helper.app", allow_relative_resource_symlinks = true },
+]]
+[[apps.identities]]
+app_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#;
+        write_policy(
+            dir.path(),
+            APP_INSTALL_POLICY_FILE,
+            flat_and_symlink_toml,
+            0o600,
+        );
+        let loaded = load_app_install_with_security(dir.path(), false)
+            .expect("flat Helpers/Resources/Frameworks helpers and nested resource symlink flag must pass")
+            .expect("present");
+        let app = loaded.app("acme-app").expect("acme-app");
+        assert_eq!(
+            app.helper_layouts[0][0].relative_path,
+            "Contents/Helpers/acme-bridge"
+        );
+        assert!(app.helper_layouts[0][3].allow_relative_resource_symlinks);
+
+        // Reject invalid flat helpers under Contents/Helpers/ (nested subpath, .app, .appex, dotfile).
+        for bad_helpers_path in [
+            "Contents/Helpers/sub/acme-bridge",
+            "Contents/Helpers/Acme.app",
+            "Contents/Helpers/Acme.appex",
+            "Contents/Helpers/.hidden",
+        ] {
+            let bad_toml = format!(
+                r#"
+schema = 1
+trusted_team_ids = ["TEAM123456"]
+
+[[apps]]
+id = "acme-app"
+allowed_scopes = ["applications"]
+helper_layouts = [[
+  {{ relative_path = {bad_helpers_path:?}, identifier = "com.example.acme.bridge" }},
+]]
+[[apps.identities]]
+app_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#
+            );
+            write_policy(dir.path(), APP_INSTALL_POLICY_FILE, &bad_toml, 0o600);
+            assert!(
+                load_app_install_with_security(dir.path(), false).is_err(),
+                "invalid flat Contents/Helpers path {bad_helpers_path:?} must fail validation"
+            );
+        }
+
+        // Reject helper specifying both nested_bundle_path and containing_bundle_path.
+        let bad_both_bundle_paths = r#"
+schema = 1
+trusted_team_ids = ["TEAM123456"]
+
+[[apps]]
+id = "acme-app"
+allowed_scopes = ["applications"]
+helper_layouts = [[
+  { relative_path = "Contents/Helpers/Acme Helper.app/Contents/MacOS/acme-helper", identifier = "com.example.acme.helper", nested_bundle_path = "Contents/Helpers/Acme Helper.app", containing_bundle_path = "Contents/Helpers/Acme Helper.app" },
+]]
+[[apps.identities]]
+app_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#;
+        write_policy(
+            dir.path(),
+            APP_INSTALL_POLICY_FILE,
+            bad_both_bundle_paths,
+            0o600,
+        );
+        let err = load_app_install_with_security(dir.path(), false)
+            .expect_err("setting both nested_bundle_path and containing_bundle_path must fail");
+        assert!(
+            err.contains("cannot set both nested_bundle_path and containing_bundle_path"),
+            "unexpected error: {err}"
+        );
+
+        // Reject allow_relative_resource_symlinks = true on a flat helper (no nested_bundle_path).
+        let bad_flat_symlink = r#"
+schema = 1
+trusted_team_ids = ["TEAM123456"]
+
+[[apps]]
+id = "acme-app"
+allowed_scopes = ["applications"]
+helper_layouts = [[
+  { relative_path = "Contents/Resources/acme-core", identifier = "com.example.acme.core", allow_relative_resource_symlinks = true },
+]]
+[[apps.identities]]
+app_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#;
+        write_policy(dir.path(), APP_INSTALL_POLICY_FILE, bad_flat_symlink, 0o600);
+        let err = load_app_install_with_security(dir.path(), false)
+            .expect_err("allow_relative_resource_symlinks on flat helper must fail validation");
+        assert!(
+            err.contains("allow_relative_resource_symlinks"),
+            "unexpected error: {err}"
+        );
+
+        // Reject flat helper outside Contents/MacOS/, Contents/Helpers/<leaf>, Contents/Resources/, or Contents/Frameworks/.
+        let bad_flat_dir = r#"
+schema = 1
+trusted_team_ids = ["TEAM123456"]
+
+[[apps]]
+id = "acme-app"
+allowed_scopes = ["applications"]
+helper_layouts = [[
+  { relative_path = "Contents/Library/acme-core", identifier = "com.example.acme.core" },
+]]
+[[apps.identities]]
+app_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#;
+        write_policy(dir.path(), APP_INSTALL_POLICY_FILE, bad_flat_dir, 0o600);
+        assert!(
+            load_app_install_with_security(dir.path(), false).is_err(),
+            "flat helper outside MacOS/Helpers/Resources/Frameworks must fail validation"
+        );
     }
 
     #[test]

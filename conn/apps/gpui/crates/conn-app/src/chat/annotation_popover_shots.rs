@@ -1,9 +1,8 @@
-//! Offscreen renders of the Browser's annotation popover with claimed annotations: who holds
+//! Offscreen renders of the shared annotation popover with claimed annotations: who holds
 //! each one, and its Claim, Release and Complete controls.
 
 use conn_contract::AnnotationStatus;
 use conn_contract::support::JsNumber;
-use gpui_kit::test::TestWindowExt as _;
 
 use super::card_shots::{bounds_of, open_thread_scene_app, settle};
 use super::picker_settings_shots::headless_context;
@@ -102,16 +101,15 @@ fn render_annotation_popover_claim_screenshots() {
             });
         });
         settle(&mut ctx, window);
-        ctx.update_window(window, |_, w, c| {
-            w.click("browser-annotations-queue", c);
-        })
-        .unwrap_or_else(|error| panic!("no click: {error}"));
+        let window = ctx.update(|cx| crate::ui_tests::annotation_queue::queue_window(&app, cx));
         settle(&mut ctx, window);
         let popover = bounds_of(&mut ctx, window, "Annotations queue");
         let image = ctx
             .capture_screenshot(window)
             .unwrap_or_else(|error| panic!("no screenshot: {error}"));
-        let scale = image.width() as f32 / WIDTH_PX;
+        let scale = ctx
+            .update_window(window, |_, w, _| w.scale_factor())
+            .expect("queue scale");
         let dev = |points: f32| (points * scale).round().max(0.0) as u32;
         let left = dev(f32::from(popover.left()) - 16.0);
         let top = dev(f32::from(popover.top()) - 16.0);

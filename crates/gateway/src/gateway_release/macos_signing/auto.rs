@@ -297,9 +297,6 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
             watermarks.insert(product.id(), wm);
         }
     }
-    if let Some(wm) = crate::gateway_release::polar::settled_watermark().await? {
-        watermarks.insert(SigningProduct::CommanderIos.id(), wm);
-    }
     Ok(watermarks)
 }
 
@@ -798,10 +795,6 @@ pub(crate) fn extract_and_bind_artifact_zip(
         Some(SigningProduct::OrbitApp | SigningProduct::RemoteControl) => {
             extract_orbit_outer_zip(candidate, &mut archive)
         }
-        Some(SigningProduct::CommanderIos) => Err(SignError::PolicyViolation(
-            "CommanderIos signing inputs are orchestrated by Polar release, not mini signing"
-                .into(),
-        )),
         None => Err(SignError::PolicyViolation(
             "generic pipeline candidates must use extract_generic_app_outer_zip or extract_generic_binary_outer_zip"
                 .into(),
@@ -813,7 +806,10 @@ pub(crate) fn extract_and_bind_artifact_zip(
 /// `macos_app` release pipeline.
 ///
 /// Enforces:
-/// - Outer ZIP contains exactly 1 flat regular `.zip` entry within `1..=max_inner_bytes`.
+/// - Outer ZIP contains either 1 flat regular `.zip` entry within `1..=max_inner_bytes`, or 2
+///   entries consisting of that `.zip` plus an exact matching `<archive_name>.sha256` sidecar
+///   (`<= 512` bytes, valid UTF-8, single-line `shasum -a 256` / `sha256sum` format matching the
+///   computed SHA-256 of the extracted inner `.zip`).
 /// - Inner ZIP has valid entry count, containment (no leading `/`, `\`, `..`, NUL), no
 ///   case-colliding duplicates, no symlinks, no non-regular entries, no `_CodeSignature`, no
 ///   AppleDouble `._*` files, and a single top-level `<App>.app/` bundle directory.
@@ -843,31 +839,38 @@ pub(crate) fn extract_generic_app_outer_zip(
     })?;
 
     let bound_limit = max_inner_bytes.clamp(1, MAX_ARCHIVE_BYTES);
-    let mut entries = read_checked_flat_zip_entries(&mut archive, 1, |name| {
-        if name.ends_with(".zip") {
-            Ok(bound_limit)
-        } else {
-            Err(SignError::ArchiveInvalid(format!(
-                "expected single inner .zip archive in verified signing artifact, got {name:?}"
-            )))
-        }
-    })?;
-    let (_, zip_bytes) = entries
-        .pop()
-        .ok_or_else(|| SignError::ArchiveInvalid("missing inner unsigned .app ZIP".into()))?;
+    let CheckedOuterArchive {
+        archive_name,
+        archive_bytes: zip_bytes,
+        sidecar,
+    } = read_checked_outer_archive_with_optional_sha256(
+        &mut archive,
+        ".zip",
+        bound_limit,
+        "verified signing artifact",
+    )?;
     if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
         return Err(SignError::ArchiveInvalid(
             "extracted unsigned archive is missing PK local ZIP header".into(),
         ));
     }
 
-    let (bundle_id, release_version) =
-        verify_generic_app_inner_zip(&zip_bytes, &candidate.source_commit, commit_plist_key)?;
-
     let actual_bytes = zip_bytes.len() as u64;
     let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&zip_bytes));
     let actual_sha = Sha256Hex::parse(&actual_sha_hex)
         .ok_or_else(|| SignError::Internal("computed generic app SHA-256 invalid".into()))?;
+    verify_optional_sha256_sidecar(
+        &archive_name,
+        &actual_sha,
+        sidecar
+            .as_ref()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+    )
+    .map_err(SignError::from)?;
+
+    let (bundle_id, release_version) =
+        verify_generic_app_inner_zip(&zip_bytes, &candidate.source_commit, commit_plist_key)?;
+
     let helper_targets: Vec<SignHelperTarget> = helpers
         .iter()
         .cloned()
@@ -1138,7 +1141,8 @@ fn verify_generic_app_inner_zip(
 }
 
 /// Extracts and validates an outer GitHub Actions verified artifact ZIP for a configured
-/// `macos_binary` release pipeline (single `.tar.gz` containing one regular executable).
+/// `macos_binary` release pipeline (single `.tar.gz` containing one regular executable, plus an
+/// optional exact matching `<archive_name>.sha256` sidecar).
 pub(crate) fn extract_generic_binary_outer_zip(
     candidate: &VerifiedCiSigningInput,
     outer_zip_path: &Path,
@@ -1161,23 +1165,34 @@ pub(crate) fn extract_generic_binary_outer_zip(
 
     let bound_limit =
         max_inner_bytes.clamp(1, orbit_proto::macos_signing::MAX_BINARY_ARCHIVE_BYTES);
-    let mut entries = read_checked_flat_zip_entries(&mut archive, 1, |name| {
-        if name.ends_with(".tar.gz") {
-            Ok(bound_limit)
-        } else {
-            Err(SignError::ArchiveInvalid(format!(
-                "expected single inner .tar.gz archive in verified binary signing artifact, got {name:?}"
-            )))
-        }
-    })?;
-    let (_, targz_bytes) = entries
-        .pop()
-        .ok_or_else(|| SignError::ArchiveInvalid("missing inner unsigned binary .tar.gz".into()))?;
+    let CheckedOuterArchive {
+        archive_name,
+        archive_bytes: targz_bytes,
+        sidecar,
+    } = read_checked_outer_archive_with_optional_sha256(
+        &mut archive,
+        ".tar.gz",
+        bound_limit,
+        "verified binary signing artifact",
+    )?;
     if !targz_bytes.starts_with(&[0x1f, 0x8b]) {
         return Err(SignError::ArchiveInvalid(
             "extracted unsigned binary archive is missing gzip header".into(),
         ));
     }
+
+    let actual_bytes = targz_bytes.len() as u64;
+    let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&targz_bytes));
+    let actual_sha = Sha256Hex::parse(&actual_sha_hex)
+        .ok_or_else(|| SignError::Internal("computed generic binary SHA-256 invalid".into()))?;
+    verify_optional_sha256_sidecar(
+        &archive_name,
+        &actual_sha,
+        sidecar
+            .as_ref()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+    )
+    .map_err(SignError::from)?;
 
     const MAX_BINARY_TAR_DECOMPRESSED_BYTES: u64 = MAX_BINARY_EXTRACTED_BYTES + 64 * 1024;
     let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(&targz_bytes));
@@ -1236,10 +1251,6 @@ pub(crate) fn extract_generic_binary_outer_zip(
         ));
     };
 
-    let actual_bytes = targz_bytes.len() as u64;
-    let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&targz_bytes));
-    let actual_sha = Sha256Hex::parse(&actual_sha_hex)
-        .ok_or_else(|| SignError::Internal("computed generic binary SHA-256 invalid".into()))?;
     let release = ApprovedGenericBinaryRelease::new(
         target_id.clone(),
         &candidate.repository,
@@ -1257,20 +1268,219 @@ pub(crate) fn extract_generic_binary_outer_zip(
     })
 }
 
+/// Maximum byte length allowed for an optional outer `.sha256` sidecar file.
+pub(crate) const MAX_SHA256_SIDECAR_BYTES: u64 = 512;
+
+/// Error returned when validating an optional outer `.sha256` checksum sidecar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Sha256SidecarError {
+    Invalid(String),
+    DigestMismatch {
+        sidecar_name: String,
+        archive_name: String,
+        expected: Sha256Hex,
+        actual: Sha256Hex,
+    },
+}
+
+impl Sha256SidecarError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Invalid(msg) => msg,
+            Self::DigestMismatch {
+                sidecar_name,
+                archive_name,
+                expected,
+                actual,
+            } => format!(
+                "outer artifact sidecar {sidecar_name:?} SHA-256 digest ({expected}) does not match extracted archive {archive_name:?} ({actual})"
+            ),
+        }
+    }
+}
+
+impl From<Sha256SidecarError> for SignError {
+    fn from(err: Sha256SidecarError) -> Self {
+        match err {
+            Sha256SidecarError::Invalid(msg) => Self::ArchiveInvalid(msg),
+            Sha256SidecarError::DigestMismatch {
+                expected, actual, ..
+            } => Self::InputDigestMismatch { expected, actual },
+        }
+    }
+}
+
+/// Validates an optional outer `<archive_name>.sha256` checksum sidecar against `actual_sha`.
+///
+/// Accepts standard `shasum -a 256` / `sha256sum` single-line formats:
+/// - `<64-hex>`
+/// - `<64-hex>  <archive_name>`
+/// - `<64-hex> *<archive_name>`
+///
+/// Fails closed on mismatched sidecar name, oversized/empty/non-UTF-8 content, multi-line or
+/// malformed content, mismatched filename, or mismatched digest.
+pub(crate) fn verify_optional_sha256_sidecar(
+    archive_name: &str,
+    actual_sha: &Sha256Hex,
+    sidecar: Option<(&str, &[u8])>,
+) -> Result<(), Sha256SidecarError> {
+    let Some((sidecar_name, sidecar_bytes)) = sidecar else {
+        return Ok(());
+    };
+    let expected_name = format!("{archive_name}.sha256");
+    if sidecar_name != expected_name {
+        return Err(Sha256SidecarError::Invalid(format!(
+            "outer artifact sidecar {sidecar_name:?} must match {expected_name:?}"
+        )));
+    }
+    if sidecar_bytes.is_empty() || (sidecar_bytes.len() as u64) > MAX_SHA256_SIDECAR_BYTES {
+        return Err(Sha256SidecarError::Invalid(format!(
+            "outer artifact sidecar {sidecar_name:?} size {} must be within 1..={MAX_SHA256_SIDECAR_BYTES}",
+            sidecar_bytes.len()
+        )));
+    }
+    let text = std::str::from_utf8(sidecar_bytes).map_err(|_| {
+        Sha256SidecarError::Invalid(format!(
+            "outer artifact sidecar {sidecar_name:?} is not valid UTF-8"
+        ))
+    })?;
+    let line = text.strip_suffix('\n').unwrap_or(text);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.is_empty() || line.contains('\n') || line.contains('\r') {
+        return Err(Sha256SidecarError::Invalid(format!(
+            "outer artifact sidecar {sidecar_name:?} must be a single non-empty line"
+        )));
+    }
+    if line.len() < 64 || !line.is_char_boundary(64) {
+        return Err(Sha256SidecarError::Invalid(format!(
+            "outer artifact sidecar {sidecar_name:?} must begin with a 64-character hex SHA-256 digest"
+        )));
+    }
+    let (digest_str, rest) = line.split_at(64);
+    if !digest_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Sha256SidecarError::Invalid(format!(
+            "outer artifact sidecar {sidecar_name:?} contains a non-hex SHA-256 digest"
+        )));
+    }
+    if !rest.is_empty() {
+        let declared_name = rest
+            .strip_prefix("  ")
+            .or_else(|| rest.strip_prefix(" *"))
+            .ok_or_else(|| {
+                Sha256SidecarError::Invalid(format!(
+                    "outer artifact sidecar {sidecar_name:?} must use standard shasum/sha256sum format"
+                ))
+            })?;
+        if declared_name != archive_name {
+            return Err(Sha256SidecarError::Invalid(format!(
+                "outer artifact sidecar {sidecar_name:?} filename {declared_name:?} does not match {archive_name:?}"
+            )));
+        }
+    }
+    let expected_hex = digest_str.to_ascii_lowercase();
+    let expected = Sha256Hex::parse(&expected_hex).ok_or_else(|| {
+        Sha256SidecarError::Invalid(format!(
+            "outer artifact sidecar {sidecar_name:?} contains an invalid SHA-256 digest"
+        ))
+    })?;
+    if !constant_time_eq(expected.as_str().as_bytes(), actual_sha.as_str().as_bytes()) {
+        return Err(Sha256SidecarError::DigestMismatch {
+            sidecar_name: sidecar_name.to_owned(),
+            archive_name: archive_name.to_owned(),
+            expected,
+            actual: actual_sha.clone(),
+        });
+    }
+    Ok(())
+}
+
+struct CheckedOuterArchive {
+    archive_name: String,
+    archive_bytes: Vec<u8>,
+    sidecar: Option<(String, Vec<u8>)>,
+}
+
+fn read_checked_outer_archive_with_optional_sha256(
+    archive: &mut zip::ZipArchive<File>,
+    archive_ext: &str,
+    archive_limit: u64,
+    artifact_label: &str,
+) -> Result<CheckedOuterArchive, SignError> {
+    let entries = read_checked_flat_zip_entries_range(archive, 1, 2, |name| {
+        if name.ends_with(archive_ext) && name != archive_ext {
+            Ok(archive_limit)
+        } else if name.ends_with(".sha256") && name != ".sha256" {
+            Ok(MAX_SHA256_SIDECAR_BYTES)
+        } else {
+            Err(SignError::ArchiveInvalid(format!(
+                "expected inner {archive_ext} archive (and optional matching .sha256 sidecar) in {artifact_label}, got {name:?}"
+            )))
+        }
+    })?;
+    let mut archive_entry: Option<(String, Vec<u8>)> = None;
+    let mut sidecar_entry: Option<(String, Vec<u8>)> = None;
+    for (name, bytes) in entries {
+        if name.ends_with(archive_ext) {
+            if archive_entry.replace((name, bytes)).is_some() {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "{artifact_label} must contain exactly one {archive_ext} archive"
+                )));
+            }
+        } else if sidecar_entry.replace((name, bytes)).is_some() {
+            return Err(SignError::ArchiveInvalid(format!(
+                "{artifact_label} must contain at most one .sha256 sidecar"
+            )));
+        }
+    }
+    let Some((archive_name, archive_bytes)) = archive_entry else {
+        return Err(SignError::ArchiveInvalid(format!(
+            "{artifact_label} is missing required inner {archive_ext} archive"
+        )));
+    };
+    if let Some((ref sidecar_name, _)) = sidecar_entry {
+        let expected_sidecar = format!("{archive_name}.sha256");
+        if sidecar_name != &expected_sidecar {
+            return Err(SignError::ArchiveInvalid(format!(
+                "outer artifact sidecar {sidecar_name:?} must match {expected_sidecar:?}"
+            )));
+        }
+    }
+    Ok(CheckedOuterArchive {
+        archive_name,
+        archive_bytes,
+        sidecar: sidecar_entry,
+    })
+}
+
 fn read_checked_flat_zip_entries(
     archive: &mut zip::ZipArchive<File>,
     expected_count: usize,
     per_entry_limit: impl Fn(&str) -> Result<u64, SignError>,
 ) -> Result<Vec<(String, Vec<u8>)>, SignError> {
-    if archive.len() != expected_count {
-        return Err(SignError::ArchiveInvalid(format!(
-            "verified outer artifact ZIP must contain exactly {expected_count} entries, got {}",
-            archive.len()
-        )));
+    read_checked_flat_zip_entries_range(archive, expected_count, expected_count, per_entry_limit)
+}
+
+fn read_checked_flat_zip_entries_range(
+    archive: &mut zip::ZipArchive<File>,
+    min_count: usize,
+    max_count: usize,
+    per_entry_limit: impl Fn(&str) -> Result<u64, SignError>,
+) -> Result<Vec<(String, Vec<u8>)>, SignError> {
+    let len = archive.len();
+    if len < min_count || len > max_count {
+        return Err(SignError::ArchiveInvalid(if min_count == max_count {
+            format!(
+                "verified outer artifact ZIP must contain exactly {min_count} entries, got {len}"
+            )
+        } else {
+            format!(
+                "verified outer artifact ZIP must contain {min_count}..={max_count} entries, got {len}"
+            )
+        }));
     }
 
-    let mut seen = HashSet::with_capacity(expected_count);
-    let mut out = Vec::with_capacity(expected_count);
+    let mut seen = HashSet::with_capacity(len);
+    let mut out = Vec::with_capacity(len);
 
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|err| {
@@ -3285,13 +3495,6 @@ pub(crate) async fn check_signing_fleet_ready(
                     ),
                 });
             }
-        }
-        Some(SigningProduct::CommanderIos) => {
-            return Ok(SigningFleetReadiness::NotConfigured {
-                code: error_code::POLICY_VIOLATION,
-                message: "CommanderIos is orchestrated by iOS delivery, not macOS app signing"
-                    .into(),
-            });
         }
         None => {
             return Ok(SigningFleetReadiness::NotConfigured {

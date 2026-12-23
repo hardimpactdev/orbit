@@ -1076,9 +1076,101 @@ fn draft_pins_are_saved_and_its_launch_queues_nothing(cx: &mut TestAppContext) {
 // Claim, Release and Complete.
 // ---------------------------------------------------------------------------------------------
 
-/// Clicks `id` in the window and lets the app settle.
-fn click_id(cx: &mut TestAppContext, mounted: &Mounted, id: String) {
-    cx.update_window(mounted.window, |_, window, cx| {
+/// Exercise the shared queue directly in its own headless window. The Browser still
+/// receives project snapshots and routes actions, but no longer mounts this UI.
+struct QueueFixture {
+    page: Entity<crate::panels::BrowserPanelHandle>,
+    state: conn_annotations::AnnotationUiState,
+    tokens: conn_theme::Tokens,
+}
+
+impl gpui_kit::Render for QueueFixture {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<'_, Self>,
+    ) -> impl gpui_kit::IntoElement {
+        use conn_annotations::{QueuePopoverAnchor, QueuePopoverCallbacks, render_queue_popover};
+        use gpui_kit::{ParentElement as _, Styled as _, div};
+        use std::rc::Rc;
+
+        let snapshot = self.page.read(cx).annotations_for_test();
+        self.state.sync(
+            snapshot.annotations.clone(),
+            snapshot.claimers.clone(),
+            snapshot.project_ready,
+            snapshot.moves.clone(),
+        );
+        let claim = self.page.clone();
+        let reassign = self.page.clone();
+        let queue = cx.entity();
+        let callbacks = QueuePopoverCallbacks {
+            on_toggle_annotating: None,
+            on_change_claim: Rc::new(move |id, change, _, cx| {
+                claim.update(cx, |_, cx| {
+                    cx.emit(AnnotationAction::ChangeClaim { id, change })
+                });
+            }),
+            on_toggle_move: Rc::new(move |moving, _, cx| {
+                queue.update(cx, |queue, cx| {
+                    queue.state.moving = moving;
+                    cx.notify();
+                });
+            }),
+            on_reassign: Rc::new(move |action, _, cx| {
+                reassign.update(cx, |_, cx| cx.emit(action));
+            }),
+            on_remove_ids: Rc::new(|_, _, _| panic!("unexpected removal")),
+            on_set_confirming_remove: Rc::new(|_, _, _| panic!("unexpected confirmation")),
+            on_close: Rc::new(|_, _| {}),
+        };
+        div().relative().size_full().child(render_queue_popover(
+            &self.state,
+            &self.tokens,
+            QueuePopoverAnchor::BelowRight,
+            callbacks,
+        ))
+    }
+}
+
+pub(crate) fn queue_window(app: &Entity<ConnApp>, cx: &mut gpui_kit::App) -> AnyWindowHandle {
+    let app = app.read(cx);
+    let tab = app
+        .right_panel_tabs()
+        .last_browser()
+        .expect("open Browser tab");
+    let page = app
+        .browser_weak_for_test(tab, cx)
+        .and_then(|page| page.upgrade())
+        .expect("live Browser surface");
+    let tokens = app.tokens_for_test().clone();
+    gpui_kit::open_window(Default::default(), cx, |window, cx| {
+        cx.new(|cx| {
+            cx.observe(&page, |_, _, cx| cx.notify()).detach();
+            QueueFixture {
+                page,
+                state: conn_annotations::AnnotationUiState::new(
+                    conn_annotations::AnnotationSubject::Page,
+                    window,
+                    cx,
+                    |_, _, _| {},
+                ),
+                tokens,
+            }
+        })
+    })
+    .expect("headless queue window")
+    .0
+}
+
+fn open_queue(cx: &mut TestAppContext, mounted: &Mounted) -> AnyWindowHandle {
+    let window = cx.update(|cx| queue_window(&mounted.app, cx));
+    render_frames(cx, window);
+    window
+}
+
+fn click_id(cx: &mut TestAppContext, window: AnyWindowHandle, id: String) {
+    cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.click(gpui_kit::SharedString::from(id), cx);
         window.render_frame(cx);
@@ -1087,7 +1179,7 @@ fn click_id(cx: &mut TestAppContext, mounted: &Mounted, id: String) {
     cx.run_until_parked();
 }
 
-/// The popover of a thread's Browser tab claims a waiting annotation for that thread, and
+/// The shared popover claims a waiting annotation for the owning thread, and
 /// releases or completes one in progress, whoever holds it. The row names the claiming thread.
 #[gpui_kit::test]
 fn the_popover_claims_releases_and_completes_annotations(cx: &mut TestAppContext) {
@@ -1122,9 +1214,9 @@ fn the_popover_claims_releases_and_completes_annotations(cx: &mut TestAppContext
         );
     });
     render_frames(cx, mounted.window);
-    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
+    let queue = open_queue(cx, &mounted);
 
-    cx.update_window(mounted.window, |_, window, cx| {
+    cx.update_window(queue, |_, window, cx| {
         window.render_frame(cx);
         // The claiming thread's title, or a fallback for a thread that is not known here.
         assert!(
@@ -1154,7 +1246,7 @@ fn the_popover_claims_releases_and_completes_annotations(cx: &mut TestAppContext
     })
     .expect("mounted window");
 
-    click_id(cx, &mounted, "ann-claim-wait".to_owned());
+    click_id(cx, queue, "ann-claim-wait".to_owned());
     let claimed = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Claim { .. }));
     assert_eq!(
         claimed,
@@ -1165,7 +1257,7 @@ fn the_popover_claims_releases_and_completes_annotations(cx: &mut TestAppContext
         },
         "Claim claims it for the thread that owns the tab"
     );
-    click_id(cx, &mounted, "ann-release-held".to_owned());
+    click_id(cx, queue, "ann-release-held".to_owned());
     let released = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Release { .. }));
     assert_eq!(
         released,
@@ -1175,7 +1267,7 @@ fn the_popover_claims_releases_and_completes_annotations(cx: &mut TestAppContext
         },
         "Release frees another thread's claim"
     );
-    click_id(cx, &mounted, "ann-complete-lost".to_owned());
+    click_id(cx, queue, "ann-complete-lost".to_owned());
     let completed = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Complete { .. }));
     assert_eq!(
         completed,
@@ -1346,22 +1438,16 @@ fn there_is_no_annotation_strip_and_no_watch_switch(cx: &mut TestAppContext) {
         );
     });
     settle_timeline(cx, mounted.window);
-    let (_, page) = open_thread_browser(cx, mounted.window, &mounted.app, THREAD);
-    cx.update_window(mounted.window, |_, window, cx| {
-        window.click("browser-annotations-queue", cx);
-        window.render_frame(cx);
+    open_thread_browser(cx, mounted.window, &mounted.app, THREAD);
+    let queue = open_queue(cx, &mounted);
+    cx.update_window(queue, |_, window, _| {
+        assert!(window.try_find_by_label("Annotations queue").is_some());
+        assert!(window.try_find("annotations-watch-row").is_none());
+        assert!(window.try_find("annotations-watch-switch").is_none());
+        assert!(window.try_find("ann-queue-send-waiting").is_none());
+        assert!(window.try_find_by_label("Watch").is_none());
     })
-    .expect("mounted window");
-    render_frames(cx, mounted.window);
-    assert!(
-        cx.update(|cx| page
-            .upgrade()
-            .expect("alive")
-            .read(cx)
-            .annotations_for_test()
-            .queue_open),
-        "the popover is open"
-    );
+    .expect("open queue");
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
         for gone in [
@@ -2175,8 +2261,8 @@ fn show_pins(cx: &mut TestAppContext, mounted: &Mounted, records: Vec<Annotation
     render_frames(cx, mounted.window);
 }
 
-fn finds(cx: &mut TestAppContext, mounted: &Mounted, id: String) -> bool {
-    cx.update_window(mounted.window, |_, window, cx| {
+fn finds(cx: &mut TestAppContext, window: AnyWindowHandle, id: String) -> bool {
+    cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.try_find(gpui_kit::SharedString::from(id)).is_some()
     })
@@ -2184,8 +2270,8 @@ fn finds(cx: &mut TestAppContext, mounted: &Mounted, id: String) -> bool {
 }
 
 /// The accessible labels of the open Move to… list's entries.
-fn move_entries(cx: &mut TestAppContext, mounted: &Mounted) -> Vec<String> {
-    cx.update_window(mounted.window, |_, window, cx| {
+fn move_entries(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> {
+    cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         let mut labels: Vec<String> = window
             .elements()
@@ -2221,25 +2307,25 @@ fn pump_until(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext)
 fn annotation_queue_move_to_lists_only_threads_of_the_same_orbit_project(cx: &mut TestAppContext) {
     let (mounted, _seen, hub, _) = mount_managed(cx, true);
     show_pins(cx, &mounted, vec![hub_pin("42", THREAD)]);
-    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
-    assert!(finds(cx, &mounted, "ann-move-42".to_owned()));
-    assert!(!finds(cx, &mounted, "ann-move-list-42".to_owned()));
-    click_id(cx, &mounted, "ann-move-42".to_owned());
-    assert!(finds(cx, &mounted, "ann-move-list-42".to_owned()));
+    let queue = open_queue(cx, &mounted);
+    assert!(finds(cx, queue, "ann-move-42".to_owned()));
+    assert!(!finds(cx, queue, "ann-move-list-42".to_owned()));
+    click_id(cx, queue, "ann-move-42".to_owned());
+    assert!(finds(cx, queue, "ann-move-list-42".to_owned()));
 
     for thread in ["thread-pinned", "thread-mini", "thread-mini-worker"] {
         assert!(
-            finds(cx, &mounted, format!("ann-move-to-42-{thread}")),
+            finds(cx, queue, format!("ann-move-to-42-{thread}")),
             "{thread} is a destination"
         );
     }
     for thread in [THREAD, "thread-elsewhere", "thread-local", "thread-asleep"] {
         assert!(
-            !finds(cx, &mounted, format!("ann-move-to-42-{thread}")),
+            !finds(cx, queue, format!("ann-move-to-42-{thread}")),
             "{thread} is not a destination"
         );
     }
-    let entries = move_entries(cx, &mounted);
+    let entries = move_entries(cx, queue);
     assert!(
         entries
             .iter()
@@ -2254,8 +2340,8 @@ fn annotation_queue_move_to_lists_only_threads_of_the_same_orbit_project(cx: &mu
     assert!(hub.seen().is_empty(), "opening the list sends nothing");
 
     // The button closes the list again.
-    click_id(cx, &mounted, "ann-move-42".to_owned());
-    assert!(!finds(cx, &mounted, "ann-move-list-42".to_owned()));
+    click_id(cx, queue, "ann-move-42".to_owned());
+    assert!(!finds(cx, queue, "ann-move-list-42".to_owned()));
 }
 
 /// Picking a destination sends `annotation:reassign` with the server-reported ids of both
@@ -2268,9 +2354,9 @@ fn annotation_queue_move_to_reassigns_and_drops_the_pin_here(cx: &mut TestAppCon
         &mounted,
         vec![hub_pin("42", THREAD), hub_pin("43", THREAD)],
     );
-    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
-    click_id(cx, &mounted, "ann-move-42".to_owned());
-    click_id(cx, &mounted, "ann-move-to-42-thread-mini".to_owned());
+    let queue = open_queue(cx, &mounted);
+    click_id(cx, queue, "ann-move-42".to_owned());
+    click_id(cx, queue, "ann-move-to-42-thread-mini".to_owned());
 
     assert!(pump_until(cx, |cx| panel_annotations(cx, &mounted) == ["43"]));
     assert_eq!(
@@ -2286,7 +2372,7 @@ fn annotation_queue_move_to_reassigns_and_drops_the_pin_here(cx: &mut TestAppCon
         )]
     );
     assert_eq!(mounted.error(cx), None);
-    assert!(!finds(cx, &mounted, "ann-move-list-42".to_owned()));
+    assert!(!finds(cx, queue, "ann-move-list-42".to_owned()));
 }
 
 /// The action the popover emits carries the destination's server-reported id and the pin's
@@ -2362,11 +2448,9 @@ fn annotation_queue_a_failed_move_keeps_the_pin_and_shows_why(cx: &mut TestAppCo
         hub.answer(answer);
         mounted.chat.update(cx, |chat, cx| chat.set_error(None, cx));
         show_pins(cx, &mounted, vec![hub_pin("42", THREAD)]);
-        click_id(cx, &mounted, "browser-annotations-queue".to_owned());
-        if !finds(cx, &mounted, "ann-move-list-42".to_owned()) {
-            click_id(cx, &mounted, "ann-move-42".to_owned());
-        }
-        click_id(cx, &mounted, "ann-move-to-42-thread-mini".to_owned());
+        let queue = open_queue(cx, &mounted);
+        click_id(cx, queue, "ann-move-42".to_owned());
+        click_id(cx, queue, "ann-move-to-42-thread-mini".to_owned());
         assert!(
             pump_until(cx, |cx| mounted.error(cx).is_some()),
             "an error for {expected}"
@@ -2377,8 +2461,8 @@ fn annotation_queue_a_failed_move_keeps_the_pin_and_shows_why(cx: &mut TestAppCo
             "{shown}"
         );
         assert_eq!(panel_annotations(cx, &mounted), ["42"], "the pin stays");
-        // Close the popover for the next round.
-        click_id(cx, &mounted, "browser-annotations-queue".to_owned());
+        cx.update_window(queue, |_, window, _| window.remove_window())
+            .expect("close queue");
     }
     assert_eq!(hub.seen().len(), 6);
 }
@@ -2389,9 +2473,9 @@ fn annotation_queue_a_failed_move_keeps_the_pin_and_shows_why(cx: &mut TestAppCo
 fn annotation_queue_an_unmanaged_pin_offers_no_move(cx: &mut TestAppContext) {
     let (mounted, _seen, hub, tab) = mount_managed(cx, false);
     show_pins(cx, &mounted, vec![hub_pin("42", THREAD)]);
-    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
-    assert!(finds(cx, &mounted, "ann-row-42".to_owned()));
-    assert!(!finds(cx, &mounted, "ann-move-42".to_owned()));
+    let queue = open_queue(cx, &mounted);
+    assert!(finds(cx, queue, "ann-row-42".to_owned()));
+    assert!(!finds(cx, queue, "ann-move-42".to_owned()));
 
     mounted.app.update(cx, |app, cx| {
         app.annotation_action_for_test(
@@ -2439,12 +2523,12 @@ fn annotation_queue_only_hub_pins_move_and_only_to_offered_threads(cx: &mut Test
             hub_pin("46", THREAD),
         ],
     );
-    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
+    let queue = open_queue(cx, &mounted);
     for id in ["browser-ann-1", "44", "45"] {
-        assert!(finds(cx, &mounted, format!("ann-row-{id}")), "{id}");
-        assert!(!finds(cx, &mounted, format!("ann-move-{id}")), "{id}");
+        assert!(finds(cx, queue, format!("ann-row-{id}")), "{id}");
+        assert!(!finds(cx, queue, format!("ann-move-{id}")), "{id}");
     }
-    assert!(finds(cx, &mounted, "ann-move-46".to_owned()));
+    assert!(finds(cx, queue, "ann-move-46".to_owned()));
 
     for (to_environment, to_thread) in [
         ("desc-elsewhere", "thread-elsewhere"),
@@ -2510,9 +2594,9 @@ fn annotation_queue_a_draft_pin_offers_no_move(cx: &mut TestAppContext) {
     };
     show_pins(cx, &mounted, vec![pin]);
     assert_eq!(panel_annotations(cx, &mounted), ["42"]);
-    click_id(cx, &mounted, "browser-annotations-queue".to_owned());
-    assert!(finds(cx, &mounted, "ann-row-42".to_owned()));
-    assert!(!finds(cx, &mounted, "ann-move-42".to_owned()));
+    let queue = open_queue(cx, &mounted);
+    assert!(finds(cx, queue, "ann-row-42".to_owned()));
+    assert!(!finds(cx, queue, "ann-move-42".to_owned()));
 
     mounted.app.update(cx, |app, cx| {
         app.annotation_action_for_test(

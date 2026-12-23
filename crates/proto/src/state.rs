@@ -528,7 +528,6 @@ mod tests {
         let report = serde_json::to_value(s).unwrap();
         let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
         assert!(known.supports(crate::DNS_CONVERGE_CAPABILITY));
-        assert!(known.supports(crate::POLAR_CI_ARTIFACT_CAPABILITY));
         assert!(known.supports(crate::MACOS_APP_SIGN_CAPABILITY));
         assert!(known.supports(crate::MACOS_APP_INSTALL_CAPABILITY));
         assert!(known.supports(crate::MACOS_IOS_DELIVERY_CAPABILITY));
@@ -541,8 +540,8 @@ mod tests {
             .remove("apple_signing_team_id");
         let known: KnownRoles = serde_json::from_value(legacy).unwrap();
         assert!(!known.supports(crate::DNS_CONVERGE_CAPABILITY));
-        assert!(!known.supports(crate::POLAR_CI_ARTIFACT_CAPABILITY));
         assert!(!known.supports(crate::MACOS_APP_SIGN_CAPABILITY));
+        assert!(!known.supports(crate::MACOS_IOS_DELIVERY_CAPABILITY));
         assert_eq!(known.apple_signing_team_id, None);
         assert!(known.knows("dns"), "roles and capabilities are read apart");
     }

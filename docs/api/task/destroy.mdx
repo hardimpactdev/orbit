@@ -5,7 +5,7 @@ openapi: "/openapi.json DELETE /api/v1/tasks/{task}"
 description: "Delete an unreserved todo task or a backlog subtask."
 ---
 
-Remove a queued top-level task before provisioning reserves it, including while it waits on blockers or capacity. The response contains the deleted record.
+Delete a top-level task only while it is in `todo` and provisioning has not reserved it. This includes unreserved waits for blockers or capacity. To keep the queue position, [edit the task](/api/task/update) instead. A successful deletion returns the deleted record.
 
 ```bash
 curl -s -X DELETE "$GATEWAY/api/v1/tasks/2"
@@ -16,6 +16,7 @@ curl -s -X DELETE "$GATEWAY/api/v1/tasks/2"
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-destroy` when `tasks` is enabled.
+- **Reservation.** A null `instance_id` does not prove a task is unreserved. A reserved todo task refuses deletion with `409 tasks.provisioning`. Use [task:cancel](/api/task/cancel) to stop it. A top-level backlog task also takes cancellation instead of deletion.
 - **Dependencies.** After commit, Orbit emits `task.deleted` and rechecks waiting tasks. Dependants retain the deleted ID with a null status and show `blocker_ended`. Remove or replace the missing ID with [task:update](/api/task/update). Reuse of that ID cannot satisfy the dependency.
 - **Subtasks.** Delete an individual subtask only while its parent is in backlog. Later siblings move up one position.
 

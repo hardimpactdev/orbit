@@ -50,7 +50,6 @@ pub mod nats;
 pub mod nested_fleet;
 pub mod object;
 pub mod pki;
-pub mod polar_release;
 pub mod production;
 pub mod provider_template;
 pub mod remote_control;
@@ -191,11 +190,7 @@ pub use macos_signing::MACOS_APP_INSTALL_CAPABILITY;
 
 /// The agent carries out `macos.ios_delivery` (advertised dynamically when a valid root-owned
 /// `ios-delivery.toml` is present on a macOS node).
-pub use polar_release::MACOS_IOS_DELIVERY_CAPABILITY;
-
-/// The agent accepts CI-built unsigned iOS artifacts over JetStream object storage in
-/// `macos.polar_release` (`phase = "prepare"`).
-pub use polar_release::POLAR_CI_ARTIFACT_CAPABILITY;
+pub use ios_delivery::MACOS_IOS_DELIVERY_CAPABILITY;
 
 /// Policy-gated macOS node capabilities advertised dynamically in [`state::NodeState`] only by
 /// nodes whose local root-owned policy files enable them.
@@ -207,7 +202,7 @@ pub const NODE_CAPABILITIES: &[&str] = &[
 
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.
-pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY, POLAR_CI_ARTIFACT_CAPABILITY];
+pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY];
 
 pub const ROLES: &[&str] = &[
     "gateway",
@@ -778,10 +773,6 @@ pub mod action {
     /// with 1-version local rollback ([`super::macos_app_install::AppInstallOrder`] ->
     /// [`super::macos_app_install::AppInstallReceipt`]).
     pub const MACOS_APP_INSTALL: &str = "macos.app_install";
-    /// Runs one Hub-approved Conn iOS Polar release phase (`prepare` or `deliver`) on physical
-    /// signing host `nick` ([`super::polar_release::PolarOrder`] ->
-    /// [`super::polar_release::PolarReceipt`]).
-    pub const MACOS_POLAR_RELEASE: &str = "macos.polar_release";
     /// Runs one Hub-approved generic iOS device delivery phase (`prepare` or `deliver`) on a
     /// physical macOS delivery host with a root-owned `ios-delivery.toml` policy
     /// ([`super::ios_delivery::IosDeliveryOrder`] ->
@@ -906,7 +897,6 @@ pub mod action {
         CI_SCALESET_RUN,
         MACOS_APP_SIGN,
         MACOS_APP_INSTALL,
-        MACOS_POLAR_RELEASE,
         MACOS_IOS_DELIVERY,
     ];
 }

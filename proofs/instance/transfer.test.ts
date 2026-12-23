@@ -1,58 +1,30 @@
-import { test } from "bun:test";
-import { writeFileSync } from "node:fs";
-import { api, Events, get, observe, subscribe } from "../lib/api";
-import { installedStation, publish, transferApps, type TransferApp } from "../lib/apps";
-import { capacity } from "../lib/containers";
-import { timings } from "../lib/evidence";
-import { startVisits, transferDomain, visits } from "../lib/https";
-import { exec, ExecFailure, readWorld, until, type World } from "../lib/incus";
+import { test, expect } from "bun:test";
+import { isIPv4 } from "node:net";
+import { api, get, observe, subscribe, uuid, operationFact } from "../lib/api";
+import { installedStation, station } from "../lib/apps";
+import { capacity, inventory, sampleInventory } from "../lib/containers";
+import { withCleanup } from "../lib/diagnostics";
+import { record } from "../lib/evidence";
+import { startPeer, type Sample } from "../lib/https";
+import { exec, until, type World } from "../lib/incus";
+import { apps, type App } from "../lib/topology";
 import {
-  freeDisk,
-  inventory,
-  payloadSize,
-  putMarker,
-  readiness,
-  sampleInventory,
-  usage,
-} from "../lib/transfer";
-import { attest } from "../lib/world";
-import { digest, name, preflight, uuid } from "./evidence";
-import {
-  awakeSource,
-  chartName,
-  check,
-  checkStage,
+  create,
   dataMarker,
-  diskCheck,
-  evidence,
-  operationFact,
-  paths,
-  placement,
-  type Cycle,
-  type Fault,
-  type Stage,
-} from "./transfer-evidence";
-import { readRecords, snapshot } from "./transfer-observations";
+  digest,
+  marker,
+  markerPath,
+  name,
+  project,
+  publish,
+  setup,
+  transferDomain,
+} from "./fixtures";
+import { freeDisk, guestFacts, payloadSize, putMarker, readiness, usage } from "./transfer-observations";
 
-const [source, destination] = transferApps;
-async function setup(w: World, path: string, body?: object, method = "POST") {
-  const { status, data } = api(w, path, method, body);
-  check(status === 202 && uuid.test(data.id), "setup admission " + path + " HTTP " + status);
-  const { op } = await observe(
-    data.id,
-    new Events(),
-    () => get(w, "/operations/" + data.id),
-    1200000,
-    0,
-  );
-  check(
-    op.status === "succeeded",
-    "setup " + path + " " + (/^[a-z_]+\.[a-z_]+$/.test(op.error_code) ? op.error_code : "failed"),
-  );
-  return op;
-}
+const [source, destination] = apps;
 
-async function role(w: World, node: TransferApp, role: string) {
+async function role(w: World, node: App, role: string) {
   await until(node + " " + role, 120, () => {
     const record = get(w, "/nodes/" + node);
     return (
@@ -63,302 +35,446 @@ async function role(w: World, node: TransferApp, role: string) {
   });
 }
 
-async function convert(w: World, node: TransferApp) {
-  check(inventory(w, node, false).length === 0, "empty development project");
-  const path = "/nodes/" + node + "/roles";
-  await setup(w, path + "/app-dev", { force: true }, "DELETE");
-  await until(node + " free of development role", 120, () => {
-    const record = get(w, "/nodes/" + node);
-    return record.online === true && !record.roles.some((r: any) => r.role === "app-dev");
-  });
-  await setup(w, path, { role: "app-prod" });
-  await role(w, node, "app-prod");
-}
-
-async function create(w: World, path: string, body: object) {
-  const op = await setup(w, path, body);
-  const id = op.input.instance_id;
-  check(
-    Number.isSafeInteger(id) && id > 0 && get(w, "/instances/" + id).status === "active",
-    "active Instance",
-  );
-  return id;
-}
-
 function counter(w: World) {
   const rules = exec(w, destination, ["nft", "-n", "list", "table", "inet", w.id]);
   const match =
-    /oifname "orbitinst0" tcp dport 8080 counter packets (\d+) bytes \d+ reject with tcp reset/.exec(
-      rules,
-    );
-  check(match, "destination readiness reject");
-  return Number(match[1]);
+    /oifname "orbitinst0" tcp dport 8080 counter packets (\d+) bytes \d+ reject with tcp reset/.exec(rules);
+  expect(match).not.toBeNull();
+  return Number(match![1]);
 }
 
-async function transfer(w: World, c: Cycle, i: number) {
-  const prod = i > 0,
-    abort = i === 1;
-  const id = prod ? c.production : c.development;
-  for (const node of transferApps) await role(w, node, prod ? "app-prod" : "app-dev");
-  const before = snapshot(w, id, prod);
-  placement(c, before, prod, true);
-  const container = before.api.container;
-  const payload = payloadSize(w, prod, container);
-  const disk = freeDisk(w);
-  diskCheck(disk, payload);
-  const peak = { ...disk };
-  const channel = await subscribe(w);
-  let armed = 0,
-    initial = 0,
-    final = 0,
-    removed = 0;
-  let drain: Fault["drain"] | undefined, hit: Fault["hit"] | undefined;
-  const path = `/instances/${id}/transfer`;
-  const key = crypto.randomUUID();
-  try {
-    check(channel.pong, "public subscription");
-    startVisits(w, i, prod);
-    const width = prod ? 2 : 4;
-    await until("baseline", 15, () => visits(w, i).length >= width * 3);
-    const run = async () => {
-      if (abort) {
-        // Atomic and exclusive. Only the destination agent's backend probes
-        // cross this output hook. Peer HTTPS and source recovery stay intact.
-        exec(
-          w,
-          destination,
-          ["nft", "-f", "-"],
-          `
+test(
+  "instance:transfer moves development and production, restoring the drained source on abort",
+  () =>
+    record("transfer", async (w, { facts, outcomes }) => {
+      const commits = w.commits!;
+      const deploys: { id: string; artifact: string }[] = [];
+      async function convert(node: App) {
+        expect(inventory(w, node, false)).toHaveLength(0);
+        const path = "/nodes/" + node + "/roles";
+        await setup(w, facts, path + "/app-dev", { force: true }, "DELETE");
+        await until(node + " free of development role", 120, () => {
+          const record = get(w, "/nodes/" + node);
+          return record.online === true && !record.roles.some((r: any) => r.role === "app-dev");
+        });
+        await setup(w, facts, path, { role: "app-prod" });
+        await role(w, node, "app-prod");
+      }
+
+      async function transfer(id: number, run: number) {
+        const prod = run > 0,
+          abort = run === 1;
+        const base = "/instances/" + id;
+        const domain = transferDomain(prod);
+        const live = prod ? commits.B : commits.A;
+        const container = prod ? name(id, live) : "instance-" + id;
+        const paths = prod ? ["/"] : ["/", markerPath(w)];
+        const width = apps.length * paths.length;
+        const dataHash = digest(dataMarker(w, id));
+        for (const node of apps) await role(w, node, prod ? "app-prod" : "app-dev");
+
+        function placement(owner: App) {
+          const {
+            node,
+            address,
+            status,
+            purpose,
+            domain: host,
+            release,
+            container: current,
+            worker_node,
+          } = get(w, base);
+          const routes = get(w, "/routes?instance=" + id);
+          facts.push({ id, node, address, status, purpose, host, release, current, worker_node, routes });
+          expect(node).toBe(owner);
+          expect(status).toBe("active");
+          expect(purpose).toBe(prod ? "production" : "default");
+          expect(worker_node).toBeNull();
+          expect(host).toBe(domain);
+          expect(current).toBe(container);
+          expect(isIPv4(address)).toBe(true);
+          expect(routes).toHaveLength(1);
+          const route = routes[0];
+          expect(route.id).toBeGreaterThan(0);
+          expect(route.node).toBe(owner);
+          expect(route.domain).toBe(domain);
+          expect(route.instance_id).toBe(id);
+          expect(route.targets).toEqual([id]);
+          expect(route.status).toBe("active");
+          expect(route.publication).toBe("private");
+          const retained = prod && owner === source;
+          if (prod) {
+            expect(release.live).toBe(live);
+            expect(release.old).toBe(retained ? commits.A : null);
+            expect(release.artifact).toBe(deploys[1].artifact);
+            const selection = get(w, base + "/releases");
+            facts.push({ selection });
+            expect(selection.selected_release).toBe(live.slice(0, 12));
+            expect(selection.releases.map((r: any) => r.commit)).toEqual(
+              retained ? [live, commits.A] : [live],
+            );
+            for (const r of selection.releases) expect(r.selected).toBe(r.commit === live);
+          } else expect(release).toBeNull();
+          for (const guest of apps) {
+            const g = guestFacts(w, guest, prod, id, container);
+            facts.push(g);
+            const owns = guest === owner;
+            expect(g.acl).toBe(owns);
+            expect(g.mirror).toBe(owns && guest === source);
+            expect(g.volume).toBe(owns && prod);
+            expect(g.folder).toBe(owns && prod);
+            expect(g.link).toBe(owns && prod ? container : null);
+            if (!owns) {
+              expect(g.list).toHaveLength(0);
+              continue;
+            }
+            expect(g.workspace?.head).toBe(live);
+            expect(g.workspace?.digest).toBe(dataHash);
+            if (!prod) expect(g.workspace?.untracked).toBe("public" + markerPath(w));
+            const active = g.list.find((c) => c.name === container);
+            expect(active?.status).toBe("Running");
+            expect(active?.address).toBe(address);
+            expect(g.list).toHaveLength(retained ? 3 : 1);
+            if (prod) {
+              expect(active?.autostart).toBe("true");
+              expect(active?.commit).toBe(live);
+              expect(active?.artifact).toBe(deploys[1].artifact);
+              expect(active?.deployment).toBe(deploys[1].id);
+              expect(active?.shared).toBe("instance-" + id + "-shared");
+            }
+            if (retained) {
+              const old = g.list.find((c) => c.name === name(id, commits.A));
+              expect(old?.status).toBe("Stopped");
+              expect(old?.autostart).toBe("false");
+              expect(old?.commit).toBe(commits.A);
+              expect(old?.artifact).toBe(deploys[0].artifact);
+              expect(old?.deployment).toBe(deploys[0].id);
+              const prep = g.list.find((c) => c.name === "prepare-instance-" + id);
+              expect(["Stopped", "Frozen"]).toContain(prep!.status);
+            }
+          }
+          return { address, route: route.id };
+        }
+
+        const before = placement(source);
+        const payload = payloadSize(w, prod, container);
+        const disk = freeDisk(w);
+        const peak = { ...disk };
+        facts.push({ run, payload, disk, peak });
+        // Export, two JetStream copies, import staging and expanded destination.
+        expect(payload).toBeGreaterThan(0);
+        expect(Math.min(disk.free, disk.backing)).toBeGreaterThanOrEqual(
+          5 * Math.max(payload, 256 * 2 ** 20) + 2 ** 30,
+        );
+        const peer = startPeer(w, domain, apps, paths, run, facts);
+        let armed = false;
+        let drainedAt = 0,
+          hitAt = 0;
+        let trace: Sample[] = [];
+        const terminal = await withCleanup(
+          async () => {
+            await until("baseline HTTPS", 15, () => peer.samples().length >= width);
+            const channel = await subscribe(w);
+            try {
+              expect(channel.pong).toBe(true);
+              if (abort) {
+                // Only backend probes originating on the destination cross this hook.
+                exec(
+                  w,
+                  destination,
+                  ["nft", "-f", "-"],
+                  `
 create table inet ${w.id}
 add chain inet ${w.id} output { type filter hook output priority -10; policy accept; }
 add rule inet ${w.id} output oifname "orbitinst0" tcp dport 8080 counter reject with tcp reset
 `,
-        );
-        armed = Date.now();
-        initial = counter(w);
-        check(initial === 0, "unused fault");
-      }
-      const started = Date.now();
-      const { status, data } = api(w, path, "POST", { node: destination }, key);
-      const admitted = Date.now();
-      check(status === 202 && uuid.test(data.id), "transfer admission HTTP " + status);
-      const post = { path, node: destination, status, id: data.id, key };
-      const read = () => get(w, "/operations/" + post.id);
-      const first = read();
-      const stored = { id: first.id, status: first.status };
-      check(
-        first.id === post.id &&
-          first.kind === "instance.transfer" &&
-          Bun.deepEquals(first.input, data.input, true),
-        "stored admission",
-      );
-      const terminal = await observe(
-        post.id,
-        channel.events,
-        () => {
-          const op = read();
-          if (op.status !== "running") return op;
-          const d = freeDisk(w);
-          peak.used = Math.max(peak.used, d.used);
-          peak.free = Math.min(peak.free, d.free);
-          peak.backing = Math.min(peak.backing, d.backing);
-          if (abort && !hit) {
-            if (!drain) {
-              const stopped = sampleInventory(w, source, true)?.find((x) => x.name === container);
-              if (
-                stopped?.status === "Stopped" &&
-                stopped.autostart === "false" &&
-                visits(w, i).some((p) => p.target === w.ips[source] && p.status === 503)
-              ) {
-                const hits = counter(w);
-                check(hits === 0, "source drain before fault");
-                drain = { at: Date.now(), hits, container: stopped };
+                );
+                armed = true;
+                const initial = counter(w);
+                facts.push({ initial });
+                expect(initial).toBe(0);
               }
-            } else {
-              const imported = sampleInventory(w, destination, true)?.find(
-                (x) => x.name === container,
+              const start = Date.now();
+              const { status, data, code } = api(
+                w,
+                base + "/transfer",
+                "POST",
+                { node: destination },
+                crypto.randomUUID(),
               );
-              if (imported?.status === "Running" && imported.address) {
-                const hits = counter(w);
-                if (hits > 0)
-                  hit = {
-                    at: Date.now(),
-                    hits,
-                    container: imported,
-                    api: readRecords(w, id, true),
-                    local: readiness(w, container),
-                  };
+              const admitted = Date.now();
+              facts.push({ start, admitted, status, code, id: data?.id });
+              expect(status).toBe(202);
+              expect(data.id).toMatch(uuid);
+              const read = () => get(w, "/operations/" + data.id);
+              const first = read();
+              facts.push(operationFact(first));
+              expect(first.id).toBe(data.id);
+              expect(["queued", "running"]).toContain(first.status);
+              expect(first.input.transfer).toBe(data.input.transfer);
+              const result = await observe(
+                data.id,
+                channel.events,
+                () => {
+                  const op = read();
+                  if (op.status !== "running") return op;
+                  const d = freeDisk(w);
+                  peak.used = Math.max(peak.used, d.used);
+                  peak.free = Math.min(peak.free, d.free);
+                  peak.backing = Math.min(peak.backing, d.backing);
+                  if (abort && !drainedAt) {
+                    const stopped = sampleInventory(w, source, true)?.find((c) => c.name === container);
+                    if (
+                      stopped?.status === "Stopped" &&
+                      stopped.autostart === "false" &&
+                      peer
+                        .samples()
+                        .some((p) => p.target === w.ips[source] && p.start >= admitted && p.status === 503)
+                    ) {
+                      drainedAt = Date.now();
+                      const hits = counter(w);
+                      facts.push({ drainedAt, stopped, hits });
+                      expect(hits).toBe(0);
+                      expect(stopped.address).toBeNull();
+                      expect(stopped.artifact).toBe(deploys[1].artifact);
+                    }
+                  } else if (abort && !hitAt) {
+                    const imported = sampleInventory(w, destination, true)?.find((c) => c.name === container);
+                    if (imported?.status === "Running" && imported.address) {
+                      const hits = counter(w);
+                      if (hits > 0) {
+                        hitAt = Date.now();
+                        facts.push({ hitAt, hits, imported });
+                        expect(imported.autostart).toBe("false");
+                        expect(imported.commit).toBe(live);
+                        expect(imported.artifact).toBe(deploys[1].artifact);
+                        expect(imported.deployment).toBe(deploys[1].id);
+                        const { node, address } = get(w, base);
+                        const routes = get(w, "/routes?instance=" + id);
+                        facts.push({ node, address, routes });
+                        expect(node).toBe(source);
+                        expect(address).toBe(before.address);
+                        expect(routes[0].id).toBe(before.route);
+                        expect(routes[0].node).toBe(source);
+                        const local = readiness(w, container);
+                        facts.push({ local });
+                        expect(local.status).toBe(200);
+                        expect(local.body_sha256).toBe(marker(w, "B"));
+                      }
+                    }
+                  }
+                  return op;
+                },
+                900000,
+                250,
+              );
+              facts.push({
+                op: operationFact(result.op),
+                update: result.update,
+                transport: result.transport,
+                terminal: result.readAt,
+              });
+              if (abort) facts.push({ hits: counter(w) });
+              await until("post-transfer HTTPS", 15, () => peer.samples().at(-width)!.start >= result.readAt);
+              return { ...result, start, admitted, first };
+            } finally {
+              channel.close();
+            }
+          },
+          () =>
+            withCleanup(
+              async () => {
+                if (armed) {
+                  exec(w, destination, ["nft", "delete", "table", "inet", w.id]);
+                  const tables = exec(w, destination, ["nft", "list", "tables"]);
+                  facts.push({ tables });
+                  expect(tables).not.toContain(w.id);
+                }
+              },
+              () => {
+                trace = peer.stop();
+              },
+            ),
+        );
+
+        const { first, op, update, transport, start, admitted, readAt } = terminal;
+        expect(op.kind).toBe("instance.transfer");
+        expect(op.node).toBe(source);
+        expect(op.status).toBe(abort ? "failed" : "succeeded");
+        expect(op.error_code).toBe(abort ? "deployment.not_ready" : null);
+        expect(op.input.transfer).toMatch(/^[a-f0-9]{32}$/);
+        expect(op.input.transfer).toBe(first.input.transfer);
+        expect(op.input.address).toBe(before.address);
+        expect(op.input.commit ?? null).toBe(prod ? live : null);
+        expect(transport).toBe("operation.updated");
+        expect(update?.subject).toBe("orbit.events.operation.updated");
+        expect(update?.id).toBe(op.id);
+        expect(update?.operation).toBe(op.id);
+        expect(update?.status).toBe(op.status);
+        expect(update?.node).toBe(source);
+        expect(update?.kind).toBe(op.kind);
+        const after = placement(abort ? source : destination);
+        expect(after.route).toBe(before.route);
+        if (abort) {
+          expect(op.result).toBeNull();
+          expect(after.address).toBe(before.address);
+          expect(drainedAt).toBeGreaterThan(0);
+          expect(hitAt).toBeGreaterThan(0);
+        } else {
+          expect(op.result.address).toBe(after.address);
+          expect(op.result.live ?? null).toBe(prod ? live : null);
+          expect(op.result.bytes).toBeGreaterThan(0);
+        }
+        for (const p of [first.input, op.input, ...(!abort ? [op.result] : [])]) {
+          expect(p.instance_id).toBe(id);
+          expect(p.source).toBe(source);
+          expect(p.destination).toBe(destination);
+          expect(p.container).toBe(container);
+          expect(p.flavor ?? null).toBe(prod ? "production" : null);
+          expect(p.artifact ?? null).toBe(prod ? deploys[1].artifact : null);
+          expect(p.worker_node ?? null).toBeNull();
+        }
+
+        let baseline = false,
+          during = false,
+          tail = false,
+          switched = false,
+          drained = false,
+          recovered = false;
+        expect(trace.length % width).toBe(0);
+        for (let k = 0; k < trace.length; k += width) {
+          const round = trace.slice(k, k + width);
+          const serving = [0, 0];
+          for (const [j, p] of round.entries()) {
+            const side = Math.floor(j / paths.length);
+            expect(p.target).toBe(w.ips[apps[side]]);
+            expect(p.domain).toBe(domain);
+            expect(p.path).toBe(paths[j % paths.length]);
+            if (p.status === 200) {
+              expect(p.exit).toBe(0);
+              expect(p.body_sha256).toBe(p.path === "/" ? marker(w, prod ? "B" : "A") : dataHash);
+              serving[side]++;
+              if (side) {
+                expect(abort).toBe(false);
+                expect(p.start).toBeGreaterThanOrEqual(admitted);
+                if (prod) expect(drained).toBe(true);
+                switched = true;
+              } else {
+                expect(switched).toBe(false);
+                if (drained) {
+                  expect(abort).toBe(true);
+                  expect(p.start).toBeGreaterThanOrEqual(hitAt);
+                  recovered = true;
+                }
+              }
+            } else if (!side && p.status === 503 && p.body_sha256 === digest("Orbit Route unavailable")) {
+              expect(p.exit).toBe(0);
+              expect(p.start).toBeGreaterThanOrEqual(admitted);
+              expect(p.start).toBeLessThan(readAt);
+              expect(recovered).toBe(false);
+              if (prod) drained = true;
+            } else {
+              expect(p.body_sha256).toBe(digest(""));
+              expect(side ? switched : abort).toBe(false);
+              if (
+                !side &&
+                !prod &&
+                p.start >= start &&
+                p.start < readAt &&
+                ([502, 503, 504].includes(p.status) || p.exit === 28)
+              ) {
+                expect(p.exit).toBe(p.status ? 0 : 28);
+              } else if (p.status === 404) expect(p.exit).toBe(0);
+              else {
+                expect(p.status).toBe(0);
+                expect([7, 35]).toContain(p.exit);
               }
             }
           }
-          return op;
-        },
-        900000,
-        250,
-      );
-      if (abort) final = counter(w);
-      check(Bun.deepEquals(first.input, terminal.op.input, true), "stable transfer input");
-      return { started, admitted, post, stored, ...terminal };
-    };
-    const { started, admitted, post, stored, op, readAt, transport, update } = await run().finally(
-      () => {
-        if (armed) {
-          exec(w, destination, ["nft", "delete", "table", "inet", w.id]);
-          check(!exec(w, destination, ["nft", "list", "tables"]).includes(w.id), "fault removed");
-          removed = Date.now();
+          expect(serving[0] && serving[1]).toBe(0);
+          if (round.at(-1)!.end <= start) {
+            baseline = true;
+            expect(serving[0]).toBe(paths.length);
+          }
+          if (round[0].start >= admitted && round.at(-1)!.end <= readAt) during = true;
+          if (round[0].start >= readAt) {
+            tail = true;
+            expect(serving[abort ? 0 : 1]).toBe(paths.length);
+          }
         }
-      },
-    );
-    let fault: Fault | null = null;
-    if (abort) {
-      check(drain && hit, "observed fault");
-      fault = { node: destination, armed, initial, drain, hit, final, removed };
-    }
-    const after = snapshot(w, id, prod);
-    const resources = usage(w);
-    await until(
-      "post-terminal visits",
-      15,
-      () => visits(w, i).filter((p) => p.start >= readAt).length >= 4 * width,
-    );
-    const trace = visits(w, i, true);
-    const effect = trace.find(
-      (p) =>
-        p.status === 200 &&
-        p.target === w.ips[abort ? source : destination] &&
-        (!fault || p.start > fault.hit.at),
-    )?.end;
-    check(effect, "observed peer effect");
-    const stage: Stage = {
-      started,
-      post,
-      stored,
-      before,
-      after,
-      operation: operationFact(op),
-      transport,
-      event: update,
-      fault,
-      trace,
-      payload,
-      disk,
-      peak,
-      usage: resources,
-      times: timings(started, admitted, readAt, effect, Date.now()),
-    };
-    const outcome = checkStage(c, stage, i);
-    // Keep an independent checkpoint in the peer before either role is reused.
-    exec(w, "allowed", ["tee", `/run/visits-${i}/checkpoint`], digest(JSON.stringify(stage)));
-    c.stages.push(stage);
-    console.log(JSON.stringify({ outcome, ...stage.times, payload, disk, peak, usage: resources }));
-  } finally {
-    channel.close();
-  }
-}
+        expect(baseline).toBe(true);
+        expect(during).toBe(true);
+        expect(tail).toBe(true);
+        if (prod) expect(drained).toBe(true);
+        if (abort) {
+          expect(recovered).toBe(true);
+          expect(trace.some((p) => p.target === w.ips[source] && p.status === 503 && p.start >= hitAt)).toBe(
+            true,
+          );
+        }
+        facts.push({ usage: usage(w) });
+        outcomes.push({
+          id: abort ? "production-abort" : prod ? "production-transfer" : "development-transfer",
+          lane: abort ? "D" : "GW",
+          status: op.status,
+          operation: op.id,
+          derived: !abort,
+          code: op.error_code ?? "verified",
+        });
+      }
 
-test("instance:transfer moves development and production, restoring the drained source on abort", async () => {
-  const w = readWorld();
-  const file = process.env.WORLD_RECEIPT || "receipt.json";
-  let failed_stage = "attest";
-  try {
-    const identity = attest(w);
-    check(
-      w.transfer && w.commits && identity.digest === w.attestation_digest,
-      "attested transfer world",
-    );
-    const station = transferApps.map((node) => installedStation(w, node));
-    failed_stage = "development setup";
-    for (const node of transferApps) await role(w, node, "app-dev");
-    const slug = "proof-transfer";
-    check(
-      api(w, "/projects", "POST", {
-        slug,
-        type: "laravel-app",
-        repository_url: `https://${w.ips.gateway}/origin.git`,
-        default_branch: "main",
-        root: "public",
-      }).status === 201,
-      "private project",
-    );
-    const development = await create(w, "/instances", {
-      project: slug,
-      node: source,
-      name: "default",
-      domain: transferDomain(false),
-    });
-    // Create can leave an active default frozen or stopped. Wake it through
-    // the Gateway so the agent restores the web route as well as the guest.
-    failed_stage = "development wake";
-    const base = "/instances/" + development;
-    const wake = await setup(w, base + "/wake");
-    const container = awakeSource(development, wake, get(w, base), inventory(w, source, false));
-    failed_stage = "development marker";
-    putMarker(w, false, container, dataMarker(w.id, development));
-    const c: Cycle = {
-      chart: chartName,
-      world: w.id,
-      build_sha: w.build_sha,
-      candidates: w.candidates,
-      commits: w.commits,
-      ips: w.ips,
-      station,
-      identity,
-      development,
-      production: 0,
-      deploys: [],
-      stages: [],
-    };
-    failed_stage = paths[0];
-    await transfer(w, c, 0);
-    failed_stage = "convert source";
-    await convert(w, source);
-    failed_stage = "clone";
-    c.production = await create(w, base + "/clone", {
-      node: source,
-      name: "production",
-      domain: transferDomain(true),
-    });
-    for (const rev of ["A", "B"] as const) {
-      failed_stage = "deploy " + rev;
-      const commit = c.commits[rev];
-      const previous = rev === "A" ? null : name(c.production, c.commits.A);
-      if (previous) publish(w, commit);
-      const resources = capacity(w, c.production, previous, source);
-      preflight(resources, previous);
-      const op = await setup(w, `/instances/${c.production}/deploy`, { commit });
-      check(
-        op.kind === "instance.deploy" &&
-          op.input.instance_id === c.production &&
-          op.result.live === commit &&
-          op.result.old === (previous ? c.commits.A : null),
-        "verified deploy " + rev,
-      );
-      c.deploys.push({ id: op.id, commit, artifact: op.result.artifact, capacity: resources });
-    }
-    putMarker(w, true, name(c.production, c.commits.B), dataMarker(w.id, c.production));
-    failed_stage = "remove development and convert destination";
-    await setup(w, base, undefined, "DELETE");
-    check(api(w, base).status === 404, "deleted development Instance");
-    await convert(w, destination);
-    for (const i of [1, 2]) {
-      failed_stage = paths[i];
-      await transfer(w, c, i);
-    }
-    failed_stage = "verify";
-    const outcomes = evidence(c);
-    check(attest(w).digest === identity.digest, "stable builds");
-    writeFileSync(file, JSON.stringify({ ...c, outcomes, passed: true }));
-  } catch (error) {
-    writeFileSync(
-      file,
-      JSON.stringify({
-        chart: chartName,
-        passed: false,
-        failed_stage,
-        outcomes: [],
-        exec: error instanceof ExecFailure ? error.fact : undefined,
-      }),
-    );
-    throw error;
-  }
-}, 3600000);
+      for (const node of apps) {
+        const installed = installedStation(w, node);
+        facts.push({ node, installed });
+        expect(installed).toBe(station.sha256);
+      }
+      const slug = "proof-transfer";
+      project(w, slug, facts);
+      const development = await create(w, facts, "/instances", {
+        project: slug,
+        node: source,
+        name: "default",
+        domain: transferDomain(false),
+      });
+      const base = "/instances/" + development;
+      const wake = await setup(w, facts, base + "/wake");
+      const { power, container, address } = get(w, base);
+      const guest = inventory(w, source, false).find((c) => c.name === container);
+      facts.push({ power, container, address, guest });
+      expect(wake.kind).toBe("instance.wake");
+      expect(wake.node).toBe(source);
+      expect(wake.result.instance_id).toBe(development);
+      expect(wake.result.power).toBe("awake");
+      expect(power).toBe("awake");
+      expect(container).toBe("instance-" + development);
+      expect(guest?.status).toBe("Running");
+      expect(guest?.address).toBe(address);
+      putMarker(w, false, container, dataMarker(w, development));
+      await transfer(development, 0);
+      await convert(source);
+      const production = await create(w, facts, base + "/clone", {
+        node: source,
+        name: "production",
+        domain: transferDomain(true),
+      });
+      for (const rev of ["A", "B"] as const) {
+        const commit = commits[rev];
+        if (rev === "B") publish(w, commit);
+        facts.push({ rev, capacity: capacity(w, source) });
+        const op = await setup(w, facts, `/instances/${production}/deploy`, { commit });
+        expect(op.kind).toBe("instance.deploy");
+        expect(op.input.instance_id).toBe(production);
+        expect(op.result.live).toBe(commit);
+        expect(op.result.old).toBe(rev === "A" ? null : commits.A);
+        expect(op.result.artifact).toMatch(/^sha256:[a-f0-9]{64}$/);
+        deploys.push({ id: op.id, artifact: op.result.artifact });
+      }
+      putMarker(w, true, name(production, commits.B), dataMarker(w, production));
+      await setup(w, facts, base, undefined, "DELETE");
+      expect(api(w, base).status).toBe(404);
+      await convert(destination);
+      await transfer(production, 1);
+      await transfer(production, 2);
+    }),
+  3600000,
+);

@@ -761,6 +761,18 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
+                "conn/apps/ios/scripts/ios_release.py",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
                 ios_script,
                 {
                     "apple_sign_station": False,

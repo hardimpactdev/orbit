@@ -62,6 +62,12 @@ const PIPE_CLOSE_GRACE: Duration = Duration::from_millis(500);
 /// (capped by `cleanup / 4` and `cleanup_deadline`). Never sends any signal to unknown PIDs.
 const MAX_TRANSIENT_PROCESS_GRACE: Duration = Duration::from_secs(2);
 
+/// Bounded read-only grace period waited when a process-group or host-wide probe transiently
+/// returns `Uncertain` (for example on macOS XNU right after reaping a process-group leader,
+/// where `proc_listpgrppids` returns 0 while `kill(-pgid, 0)` momentarily returns `EPERM` before
+/// kernel `pgdelete` finishes). Never sends signals; persistent `Uncertain` still fails closed.
+const MAX_UNCERTAIN_PROBE_GRACE: Duration = Duration::from_millis(250);
+
 /// Operator-facing safe recovery guidance included in quarantine diagnostics.
 const OPERATOR_QUARANTINE_RECOVERY_HINT: &str = "safe recovery: inspect remaining ci-runner (uid 503) processes (ps -u ci-runner), wait for or stop only verified stray ci-runner helpers (never signal unrelated processes), remove leftover files under /opt/orbit-ci/jobs/<slot> only once zero ci-runner processes remain, or reboot; orbit-agent will automatically verify absence and clear quarantine on restart or next job admission";
 
@@ -2417,6 +2423,7 @@ impl<H: Host> NativeRunner<H> {
         runner_uid: u32,
         deadline: Instant,
     ) -> Result<(), String> {
+        let mut uncertain_grace_end: Option<Instant> = None;
         loop {
             match self
                 .host
@@ -2424,9 +2431,18 @@ impl<H: Host> NativeRunner<H> {
             {
                 ProcessGroupState::Absent => return Ok(()),
                 ProcessGroupState::Uncertain(detail) => {
-                    return Err(format!(
-                        "pre-reap process group {pgid} state uncertain: {detail}"
-                    ));
+                    let now = Instant::now();
+                    let grace_end = *uncertain_grace_end
+                        .get_or_insert_with(|| (now + MAX_UNCERTAIN_PROBE_GRACE).min(deadline));
+                    if now >= grace_end {
+                        return Err(format!(
+                            "pre-reap process group {pgid} state uncertain: {detail}"
+                        ));
+                    }
+                    let step = ABSENCE_PROBE_INTERVAL.min(grace_end.saturating_duration_since(now));
+                    if !step.is_zero() {
+                        thread::sleep(step);
+                    }
                 }
                 ProcessGroupState::OwnedZombieOnly => {
                     if Instant::now() >= deadline {
@@ -2545,9 +2561,13 @@ impl<H: Host> NativeRunner<H> {
         }
 
         // Read-only post-reap verification: never signal after reap! Allow a bounded read-only
-        // grace wait ONLY for `OwnedZombieOnly` (reparented zombies awaiting `init`/`launchd`
-        // collection); `OwnedAlive` and `Uncertain` fail closed immediately.
+        // grace wait for `OwnedZombieOnly` (reparented zombies awaiting `init`/`launchd`
+        // collection) and a short bounded read-only re-probe for transient `Uncertain` (e.g.
+        // XNU `pgdelete` teardown between `proc_listpgrppids` and `kill(-pgid, 0)`). `OwnedAlive`
+        // and any persistent `OwnedZombieOnly`/`Uncertain` fail closed and quarantine the slot.
         let mut zombie_grace_end: Option<Instant> = None;
+        let mut uncertain_grace_end: Option<Instant> = None;
+        let uncertain_grace = transient_grace.min(MAX_UNCERTAIN_PROBE_GRACE);
         loop {
             match self.host.inspect_process_group(pgid, runner_uid, leader) {
                 ProcessGroupState::Absent => break,
@@ -2577,12 +2597,21 @@ impl<H: Host> NativeRunner<H> {
                     }
                 }
                 ProcessGroupState::Uncertain(detail) => {
-                    return Err(CleanupFailure {
-                        scope: known_scope,
-                        detail: format!(
-                            "process group {pgid} state uncertain after reap: {detail}"
-                        ),
-                    });
+                    let now = Instant::now();
+                    let grace_end = *uncertain_grace_end
+                        .get_or_insert_with(|| (now + uncertain_grace).min(cleanup_deadline));
+                    if now >= grace_end {
+                        return Err(CleanupFailure {
+                            scope: known_scope,
+                            detail: format!(
+                                "process group {pgid} state uncertain after reap: {detail}"
+                            ),
+                        });
+                    }
+                    let step = ABSENCE_PROBE_INTERVAL.min(grace_end.saturating_duration_since(now));
+                    if !step.is_zero() {
+                        thread::sleep(step);
+                    }
                 }
             }
         }
@@ -2623,6 +2652,8 @@ impl<H: Host> NativeRunner<H> {
         };
         let mut sibling_shift_retries = 0_usize;
         let mut transient_grace_end: Option<Instant> = None;
+        let mut uncertain_grace_end: Option<Instant> = None;
+        let uncertain_grace = transient_grace.min(MAX_UNCERTAIN_PROBE_GRACE);
 
         loop {
             let pinned_siblings: Vec<(SlotId, String, i32)> = {
@@ -2745,6 +2776,17 @@ impl<H: Host> NativeRunner<H> {
                     });
                 }
                 RunnerProcessesState::Uncertain(detail) => {
+                    let now = Instant::now();
+                    let grace_end = *uncertain_grace_end
+                        .get_or_insert_with(|| (now + uncertain_grace).min(deadline));
+                    if now < grace_end {
+                        let step =
+                            ABSENCE_PROBE_INTERVAL.min(grace_end.saturating_duration_since(now));
+                        if !step.is_zero() {
+                            thread::sleep(step);
+                        }
+                        continue;
+                    }
                     return Err(CleanupFailure {
                         scope: unknown_scope(),
                         detail: format!(

@@ -1,37 +1,57 @@
 import { isIPv4 } from "node:net";
 import { command, exec, script, type World } from "./incus";
-import { domain } from "./https";
+import type { App } from "./topology";
 
-type ProductionNode = "app-prod" | "app-a" | "app-b";
-const project = ["--project", "orbit-releases"];
+export const project = (prod: boolean) => (prod ? "orbit-releases" : "orbit-instances");
+const releases = ["--project", project(true)];
 
-export type Container = {
-  name: string;
-  status: string;
-  address: string | null;
-  operation?: string;
-  commit?: string;
-  artifact?: string;
-};
-export function containers(w: World, node: ProductionNode = "app-prod"): Container[] {
-  const list = exec(w, node, ["incus", "list", ...project, "--format=json"]);
-  return JSON.parse(list).map((c: any) => ({
-    name: c.name,
-    status: c.status,
-    operation: c.config["user.orbit.release.operation"],
-    commit: c.config["user.orbit.release.commit"],
-    artifact: c.config["user.orbit.release.artifact"],
-    address:
-      c.state?.network?.eth0?.addresses.find((ip: any) => ip.family === "inet")?.address ?? null,
-  }));
+export function inventory(w: World, node: App, prod: boolean) {
+  const list = sampleInventory(w, node, prod);
+  if (list === null) throw Error(node + " incomplete Incus inventory");
+  return list;
 }
 
-export function snapshots(w: World, id: number): string[] {
-  const list = exec(w, "app-prod", [
+export function sampleInventory(w: World, node: App, prod: boolean) {
+  const list = exec(w, node, ["incus", "list", "--project", project(prod), "--format=json"]);
+  return parseInventory(list);
+}
+
+export function parseInventory(list: string) {
+  const rows = JSON.parse(list) as any[];
+  // During a power transition Incus can return a row without its maps.
+  // Only the bounded observer can wait for another sample. Never drop a
+  // partial row, which could make a project look empty during cleanup.
+  if (
+    !Array.isArray(rows) ||
+    rows.some(
+      (c) =>
+        !c?.name || !c.status || c.status === "Unknown" || c.config == null || c.expanded_devices == null,
+    )
+  )
+    return null;
+  return rows
+    .map((c) => ({
+      name: c.name as string,
+      status: c.status as string,
+      address: (c.state?.network?.eth0?.addresses?.find((ip: any) => ip.family === "inet")?.address ??
+        null) as string | null,
+      autostart: c.config["boot.autostart"] ?? null,
+      commit: c.config["user.orbit.release.commit"] ?? null,
+      artifact: c.config["user.orbit.release.artifact"] ?? null,
+      deployment: c.config["user.orbit.release.operation"] ?? null,
+      shared: c.expanded_devices.shared?.path === "/srv/shared" ? c.expanded_devices.shared.source : null,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export type Container = ReturnType<typeof inventory>[number];
+
+export function snapshots(w: World, node: App, id: number): string[] {
+  const list = exec(w, node, [
     "incus",
     "snapshot",
     "list",
-    ...project,
+    ...releases,
     "prepare-instance-" + id,
     "--columns=n",
     "--format=csv",
@@ -39,14 +59,14 @@ export function snapshots(w: World, id: number): string[] {
   return list ? list.split("\n") : [];
 }
 
-export function backend(w: World, container: Container, path: "/" | "/up") {
+export function backend(w: World, node: App, container: Container, domain: string, path: "/" | "/up") {
   const { address, name } = container;
   if (!address || !isIPv4(address) || !/^instance-\d+-[0-9a-f]{12}$/.test(name))
     throw Error("invalid container address or name");
-  const head = exec(w, "app-prod", [
+  const head = exec(w, node, [
     "incus",
     "exec",
-    ...project,
+    ...releases,
     name,
     "--",
     "git",
@@ -59,11 +79,11 @@ export function backend(w: World, container: Container, path: "/" | "/up") {
   ]);
   const response = script(
     w,
-    "app-prod",
+    node,
     `
 body=$(mktemp)
 trap 'rm -f "$body"' EXIT
-curl -qs --noproxy '*' -H 'Host: ${domain}' --max-time 3 --max-filesize 4096 \
+curl -qsS --noproxy '*' -H 'Host: ${domain}' --max-time 3 --max-filesize 4096 \
   -w '%{http_code} ' -o "$body" http://${address}:8080${path}
 sha256sum "$body"
 `,
@@ -72,32 +92,7 @@ sha256sum "$body"
   return { ...container, head, path, status_code: +status, body_sha256, at: Date.now() };
 }
 
-function charge(w: World, node: ProductionNode, c?: Container) {
-  if (!c || c.status === "Stopped") return null;
-  if (!/^(prepare-)?instance-\d+(-[a-f0-9]{12})?$/.test(c.name)) throw Error("bad cgroup name");
-  const [current, active, inactive, swap] = script(
-    w,
-    node,
-    `
-cd /sys/fs/cgroup/lxc.payload.orbit-releases_${c.name}
-cat memory.current
-awk '$1 == "active_file" {print $2}' memory.stat
-awk '$1 == "inactive_file" {print $2}' memory.stat
-cat memory.swap.current
-`,
-  )
-    .split("\n")
-    .map(Number);
-  return { name: c.name, current, active, inactive, swap };
-}
-
-export function capacity(
-  w: World,
-  id: number,
-  live: string | null,
-  node: ProductionNode = "app-prod",
-) {
-  const list = containers(w, node);
+export function capacity(w: World, node: App) {
   const [available, size, free] = script(
     w,
     node,
@@ -108,20 +103,10 @@ df -B1 --output=size,avail /var/lib/orbit/release-pool | tail -1
   )
     .split(/\s+/)
     .map(Number);
-  return {
-    available: available * 1024,
-    size,
-    free,
-    backing: Number(command(["df", "-B1", "--output=avail", "/var/lib/incus"]).split("\n").at(-1)),
-    preparation: charge(
-      w,
-      node,
-      list.find((c) => c.name === "prepare-instance-" + id),
-    ),
-    live: charge(
-      w,
-      node,
-      list.find((c) => c.name === live),
-    ),
-  };
+  const backing = Number(command(["df", "-B1", "--output=avail", "/var/lib/incus"]).split("\n").at(-1));
+  const resources = { available: available * 1024, size, free, backing };
+  // The product owns build memory admission. Check the actual pool and its backing filesystem.
+  if (!(available > 0 && size >= free && free >= Math.max(2 ** 30, size / 10) && backing >= 2 ** 30))
+    throw Error("insufficient release capacity " + JSON.stringify(resources));
+  return resources;
 }

@@ -1760,7 +1760,7 @@ fi
     );
 
     let err_a = t_a.join().unwrap().unwrap_err();
-    assert_eq!(err_a.code(), "operation.cancelled");
+    assert_eq!(err_a.code(), "operation.cancelled", "{err_a:?}");
     assert!(err_a.cleanup_verified());
     assert_eq!(err_a.quarantined_slot(), None);
     assert_eq!(err_a.into_action_error().code(), "operation.cancelled");
@@ -4081,7 +4081,7 @@ fn darwin_zombie_only_and_eperm_signal_race_fail_closed_correctly() {
         host.mutate(|s| s.force_post_reap_inspect_state = Some(ProcessGroupState::OwnedZombieOnly));
         let runner = NativeRunner::with_host(
             &root.join("state-post-reap-zombie"),
-            test_config(&root, script, source),
+            test_config(&root, script.clone(), source.clone()),
             host.clone(),
         );
         let err = runner
@@ -4090,6 +4090,55 @@ fn darwin_zombie_only_and_eperm_signal_race_fail_closed_correctly() {
         assert_eq!(err.code(), "ci.runner_cleanup_unverified");
         assert_eq!(err.quarantined_slot(), Some(SlotId::Slot0));
         assert_eq!(host.signaled_pgids().len(), 1);
+    }
+
+    // 7. Post-reap transient `Uncertain` (XNU `pgdelete` window where `proc_listpgrppids`
+    //    returns 0 while `kill(-pgid, 0)` momentarily returns EPERM) recovers passively once
+    //    `Absent` is proven, with zero post-reap signals; persistent `Uncertain` still fails
+    //    closed and quarantines the slot.
+    {
+        let host_ok = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        host_ok.mutate(|s| {
+            s.force_inspect_sequence = vec![
+                ProcessGroupState::Absent,
+                ProcessGroupState::Uncertain(
+                    "proc_listpgrppids(8537) returned 0 (errno 0) while process group still present"
+                        .into(),
+                ),
+                ProcessGroupState::Absent,
+            ];
+        });
+        let runner_ok = NativeRunner::with_host(
+            &root.join("state-post-reap-uncertain-ok"),
+            test_config(&root, script.clone(), source.clone()),
+            host_ok.clone(),
+        );
+        let out = runner_ok
+            .execute(sample_assignment("ord-pru-ok", "run-pru-ok", jit))
+            .expect("transient post-reap Uncertain clears once Absent is proven");
+        assert_eq!(out.exit_code, 0);
+        assert!(out.cleanup_verified);
+        assert_eq!(host_ok.signaled_pgids().len(), 1);
+        drop(runner_ok);
+
+        let host_fail = OfflineUnixHost::trusted_macos_arm64(host_lock_path(&root));
+        host_fail.mutate(|s| {
+            s.force_post_reap_inspect_state = Some(ProcessGroupState::Uncertain(
+                "proc_listpgrppids(8537) returned 0 (errno 0) while process group still present"
+                    .into(),
+            ));
+        });
+        let runner_fail = NativeRunner::with_host(
+            &root.join("state-post-reap-uncertain-fail"),
+            test_config(&root, script, source),
+            host_fail.clone(),
+        );
+        let err = runner_fail
+            .execute(sample_assignment("ord-pru-fail", "run-pru-fail", jit))
+            .unwrap_err();
+        assert_eq!(err.code(), "ci.runner_cleanup_unverified");
+        assert_eq!(err.quarantined_slot(), Some(SlotId::Slot0));
+        assert_eq!(host_fail.signaled_pgids().len(), 1);
     }
 }
 

@@ -1,5 +1,5 @@
 //! Fail-closed GitHub CI provenance verification and bounded artifact download for automated
-//! Hub macOS release signing and Polar delivery.
+//! Hub macOS release signing and iOS device delivery.
 //!
 //! Aligns strictly with `.github/workflows/ci.yml`, `.github/workflows/apple-signing-inputs.yml`,
 //! and `tools/ci-plan/apple_signing_plan.py`:
@@ -27,7 +27,8 @@ use data_encoding::HEXLOWER;
 use laravel::http::client::reqwest::Method;
 use orbit_gateway_core::api::constant_time_eq;
 use orbit_gateway_core::macos_signing::APPROVED_REPOSITORY;
-use orbit_gateway_core::release_pipelines::ReleasePipeline;
+use orbit_gateway_core::release_pipelines::{PipelineKind, ReleasePipeline};
+use orbit_proto::ios_delivery::MAX_UNSIGNED_ARCHIVE_BYTES;
 use orbit_proto::macos_signing::{MAX_ARCHIVE_BYTES, Sha256Hex};
 use reqwest::{Client, Response, StatusCode, Url, header};
 use serde::Deserialize;
@@ -122,7 +123,7 @@ enum RunnerPolicy<'a> {
     MacOsBuild(&'a [String]),
 }
 
-/// Closed set of Orbit products enabled for production automatic Hub signing / Polar delivery.
+/// Closed set of Orbit products enabled for production automatic Hub macOS signing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SigningProduct {
     /// Agent Station (`Conn Server.app`, `.zip`).
@@ -135,8 +136,6 @@ pub enum SigningProduct {
     OrbitApp,
     /// Orbit Remote Control.app with its sealed helper.
     RemoteControl,
-    /// Conn iOS (`Conn.app`, `.zip`) for automated iOS delivery.
-    CommanderIos,
 }
 
 /// Static CI workflow correlation contract for one [`SigningProduct`], matching
@@ -293,36 +292,15 @@ const REMOTE_CONTROL_CONTRACT: ProductContract = ProductContract {
     max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
 };
 
-const COMMANDER_IOS_CONTRACT: ProductContract = ProductContract {
-    id: "commander-ios-arm64",
-    verified_artifact_prefix: "apple-signing-verified-commander-ios-arm64",
-    stage_artifact_prefix: Some("apple-signing-stage-commander-ios-arm64"),
-    build_job: "Apple signing inputs / Build iOS unsigned (ios-arm64)",
-    attest_job: "Apple signing inputs / Attest iOS unsigned provenance",
-    verify_job: "Apple signing inputs / Verify iOS unsigned provenance",
-    verify_steps: &[
-        "Verify iOS provenance and bundle",
-        "Upload verified iOS signing input",
-        "Confirm verified iOS artifact record",
-    ],
-    unpinned_bootstrap_step: None,
-    build_job_implies_signing_intent: true,
-    build_after_checks_verdict: true,
-    max_outer_zip_bytes: orbit_proto::polar_release::MAX_UNSIGNED_ARCHIVE_BYTES
-        + OUTER_ZIP_OVERHEAD_BYTES,
-    max_inner_payload_bytes: orbit_proto::polar_release::MAX_UNSIGNED_ARCHIVE_BYTES,
-};
-
 impl SigningProduct {
-    /// All closed products eligible for production automatic Hub signing / Polar delivery, in
-    /// deterministic order.
-    pub const ALL: [Self; 6] = [
+    /// All closed products eligible for production automatic Hub macOS signing, in deterministic
+    /// order.
+    pub const ALL: [Self; 5] = [
         Self::AgentStation,
         Self::DarwinTechnician,
         Self::Commander,
         Self::OrbitApp,
         Self::RemoteControl,
-        Self::CommanderIos,
     ];
 
     /// Static CI correlation contract for this product.
@@ -334,12 +312,10 @@ impl SigningProduct {
             Self::Commander => &COMMANDER_CONTRACT,
             Self::OrbitApp => &ORBIT_APP_CONTRACT,
             Self::RemoteControl => &REMOTE_CONTROL_CONTRACT,
-            Self::CommanderIos => &COMMANDER_IOS_CONTRACT,
         }
     }
 
-    // Keep each generation whole. In particular, iOS shares only its own neutral job
-    // and step names across generations, never the macOS Conn names.
+    // Keep each generation whole.
     fn harmonized_contract(self) -> Option<&'static ProductContract> {
         match self {
             Self::AgentStation => Some(&ProductContract {
@@ -380,11 +356,6 @@ impl SigningProduct {
                 ],
                 unpinned_bootstrap_step: Some("Record unpinned Conn bootstrap readiness"),
                 ..COMMANDER_CONTRACT
-            }),
-            Self::CommanderIos => Some(&ProductContract {
-                verified_artifact_prefix: "apple-signing-verified-conn-ios-arm64",
-                stage_artifact_prefix: Some("apple-signing-stage-conn-ios-arm64"),
-                ..COMMANDER_IOS_CONTRACT
             }),
             _ => None,
         }
@@ -476,11 +447,15 @@ impl CiPipelineContract {
     /// Builds an owned [`CiPipelineContract`] from a validated Hub [`ReleasePipeline`].
     #[must_use]
     pub fn from_release_pipeline(pipeline: &ReleasePipeline) -> Self {
+        let default_max = match pipeline.kind {
+            PipelineKind::IosDevice => MAX_UNSIGNED_ARCHIVE_BYTES,
+            _ => MAX_ARCHIVE_BYTES,
+        };
         let max_inner = pipeline
             .source
             .max_inner_payload_bytes
-            .unwrap_or(MAX_ARCHIVE_BYTES)
-            .min(MAX_ARCHIVE_BYTES);
+            .unwrap_or(default_max)
+            .min(default_max);
         Self {
             id: pipeline.id.as_str().to_owned(),
             repository: pipeline.source.repository.clone(),
@@ -690,12 +665,6 @@ impl SigningInspection {
         self.get(product.id())
     }
 
-    /// Thin adapter returning the `commander-ios-arm64` discovery for `polar.rs` until Phase 3.
-    #[must_use]
-    pub fn commander_ios(&self) -> &ProductDiscovery {
-        self.get_product(SigningProduct::CommanderIos)
-    }
-
     /// Returns `true` when `commit` appears on the inspected first-parent branch history.
     #[must_use]
     pub fn contains_on_main(&self, commit: &str) -> bool {
@@ -720,44 +689,46 @@ impl SigningInspection {
     }
 }
 
-/// Result of revalidating one Polar (`commander-ios-arm64`) CI-artifact candidate before prepare
-/// or deliver dispatch.
+/// Result of revalidating one CI-artifact pipeline candidate before prepare or deliver dispatch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolarRevalidation {
+pub enum PipelineRevalidation {
     /// Exact `(source_commit, ci_run_id, ci_run_attempt, ci_artifact_id)` remains the latest
-    /// verified `commander-ios-arm64` candidate on current first-parent `refs/heads/main`.
+    /// verified candidate for `pipeline_id` on current first-parent branch history.
     Eligible {
         inspection: Box<SigningInspection>,
         candidate: Box<VerifiedCiSigningInput>,
     },
-    /// A strictly newer verified `commander-ios-arm64` commit superseded `source_commit`.
+    /// A strictly newer verified commit superseded `source_commit` for `pipeline_id`.
     Superseded {
         newer_commit: String,
         inspection: Box<SigningInspection>,
     },
-    /// The candidate is no longer eligible (off `main`, run/attempt/artifact changed, or rejected).
+    /// The candidate is no longer eligible (off branch, run/attempt/artifact changed, or rejected).
     Ineligible { code: &'static str, message: String },
 }
 
-/// Evaluates a fresh [`SigningInspection`] against a Polar (`commander-ios-arm64`) candidate.
+/// Evaluates a fresh [`SigningInspection`] against a configured pipeline candidate.
 #[must_use]
-pub fn evaluate_commander_ios_revalidation(
+pub fn evaluate_pipeline_revalidation(
     inspection: SigningInspection,
+    pipeline_id: &str,
     source_commit: &str,
     ci_run_id: u64,
     ci_run_attempt: u32,
     ci_artifact_id: u64,
-) -> PolarRevalidation {
+) -> PipelineRevalidation {
+    use orbit_proto::ios_delivery::error_code::POLICY_VIOLATION;
+
     if !inspection.contains_on_main(source_commit) {
-        return PolarRevalidation::Ineligible {
-            code: "polar.policy_violation",
+        return PipelineRevalidation::Ineligible {
+            code: POLICY_VIOLATION,
             message: format!(
-                "commit {source_commit} is no longer on current first-parent refs/heads/main"
+                "commit {source_commit} is no longer on current first-parent branch history for pipeline {pipeline_id}"
             ),
         };
     }
 
-    match inspection.commander_ios().clone() {
+    match inspection.get(pipeline_id).clone() {
         ProductDiscovery::Candidate(latest) => {
             if latest.source_commit == source_commit {
                 let latest_run_id = u64::try_from(latest.run_id).unwrap_or(0);
@@ -766,42 +737,42 @@ pub fn evaluate_commander_ios_revalidation(
                     && latest.run_attempt == ci_run_attempt
                     && latest_artifact_id == ci_artifact_id
                 {
-                    PolarRevalidation::Eligible {
+                    PipelineRevalidation::Eligible {
                         inspection: Box::new(inspection),
                         candidate: Box::new(latest),
                     }
                 } else {
-                    PolarRevalidation::Ineligible {
-                        code: "polar.policy_violation",
+                    PipelineRevalidation::Ineligible {
+                        code: POLICY_VIOLATION,
                         message: format!(
-                            "commit {source_commit} latest verified iOS run/attempt/artifact ({}/{}/{}) no longer matches prepared ({ci_run_id}/{ci_run_attempt}/{ci_artifact_id})",
+                            "commit {source_commit} latest verified run/attempt/artifact ({}/{}/{}) for pipeline {pipeline_id} no longer matches prepared ({ci_run_id}/{ci_run_attempt}/{ci_artifact_id})",
                             latest.run_id, latest.run_attempt, latest.artifact_id
                         ),
                     }
                 }
             } else if inspection.is_strictly_newer_on_main(&latest.source_commit, source_commit) {
-                PolarRevalidation::Superseded {
+                PipelineRevalidation::Superseded {
                     newer_commit: latest.source_commit,
                     inspection: Box::new(inspection),
                 }
             } else {
-                PolarRevalidation::Ineligible {
-                    code: "polar.policy_violation",
+                PipelineRevalidation::Ineligible {
+                    code: POLICY_VIOLATION,
                     message: format!(
-                        "commit {source_commit} is no longer verified for Polar delivery (latest verified is {})",
+                        "commit {source_commit} is no longer verified for pipeline {pipeline_id} (latest verified is {})",
                         latest.source_commit
                     ),
                 }
             }
         }
-        ProductDiscovery::Rejected(err) => PolarRevalidation::Ineligible {
+        ProductDiscovery::Rejected(err) => PipelineRevalidation::Ineligible {
             code: err.code,
             message: err.message,
         },
-        ProductDiscovery::None => PolarRevalidation::Ineligible {
-            code: "polar.policy_violation",
+        ProductDiscovery::None => PipelineRevalidation::Ineligible {
+            code: POLICY_VIOLATION,
             message: format!(
-                "commit {source_commit} no longer has a verified iOS CI signing artifact on refs/heads/main"
+                "commit {source_commit} no longer has a verified CI signing artifact for pipeline {pipeline_id}"
             ),
         },
     }
@@ -1117,19 +1088,29 @@ impl Settings {
     }
 
     /// Revalidates that `(source_commit, ci_run_id, ci_run_attempt, ci_artifact_id)` is still the
-    /// latest verified `commander-ios-arm64` CI signing input on current first-parent
-    /// `refs/heads/main`, refusing stale or superseded runs.
-    pub async fn revalidate_commander_ios(
+    /// latest verified CI signing input for `contract` on current first-parent branch history,
+    /// refusing stale or superseded runs.
+    pub async fn revalidate_pipeline(
         &self,
         api: &str,
+        contract: &CiPipelineContract,
         source_commit: &str,
         ci_run_id: u64,
         ci_run_attempt: u32,
         ci_artifact_id: u64,
-    ) -> Result<PolarRevalidation> {
-        let inspection = self.inspect_signing_inputs(api).await?;
-        Ok(evaluate_commander_ios_revalidation(
+    ) -> Result<PipelineRevalidation> {
+        let inspection = self
+            .inspect_pipelines_since(
+                api,
+                &contract.branch,
+                &contract.workflow_path,
+                std::slice::from_ref(contract),
+                &SigningSettledWatermarks::default(),
+            )
+            .await?;
+        Ok(evaluate_pipeline_revalidation(
             inspection,
+            &contract.id,
             source_commit,
             ci_run_id,
             ci_run_attempt,
@@ -2908,7 +2889,6 @@ mod tests {
                 "Conn",
                 "conn-darwin-arm64",
             ),
-            (SigningProduct::CommanderIos, "iOS", "iOS", "conn-ios-arm64"),
         ] {
             let legacy = product.contract();
             let job = |id, name: &str, steps: &[&str]| {
@@ -5977,7 +5957,6 @@ mod tests {
             SigningProduct::Commander,
             SigningProduct::OrbitApp,
             SigningProduct::RemoteControl,
-            SigningProduct::CommanderIos,
         ] {
             let (jobs, artifacts) =
                 build_fixture(product, (0, 20), (19, 25), (25, 35), (35, 45), (45, 55));
@@ -6001,30 +5980,146 @@ mod tests {
             ));
         }
 
-        // 5. CommanderIos accepts valid ordered DAG on both `xcode-27` (GitHub-hosted) and
-        //    configured `macos-runner-b` (self-hosted in `Default` runner group), and evaluates revalidation.
+        // 5. Generic iOS device CiPipelineContract accepts valid ordered DAG on both `xcode-27`
+        //    (GitHub-hosted) and configured `macos-runner-b` (self-hosted in `Default` runner
+        //    group), and evaluates generic pipeline revalidation.
+        let ios_contract = CiPipelineContract {
+            id: "acme-ios".into(),
+            repository: APPROVED_REPOSITORY.into(),
+            branch: BRANCH.into(),
+            workflow_path: SIGNING_WORKFLOW_PATH.into(),
+            gate_jobs: vec![
+                CHECKS_VERDICT_JOB_NAME.into(),
+                REQUIRED_CHECKS_JOB_NAME.into(),
+            ],
+            build_job: "Build Acme iOS unsigned".into(),
+            attest_job: "Attest Acme iOS provenance".into(),
+            verify_job: "Verify Acme iOS provenance".into(),
+            verify_steps: vec![
+                "Verify Acme iOS provenance and bundle".into(),
+                "Upload verified Acme iOS signing input".into(),
+                "Confirm verified Acme iOS artifact record".into(),
+            ],
+            verified_artifact_prefix: "acme-ios-verified-arm64".into(),
+            stage_artifact_prefix: Some("acme-ios-stage-arm64".into()),
+            unpinned_bootstrap_step: None,
+            build_job_implies_signing_intent: true,
+            build_after_checks_verdict: true,
+            allowed_build_runner_labels: vec!["macos-runner-b".into()],
+            max_outer_zip_bytes: MAX_UNSIGNED_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
+            max_inner_payload_bytes: MAX_UNSIGNED_ARCHIVE_BYTES,
+            harmonized: None,
+            builtin_product: None,
+        };
+        let base = run.created_at;
         for (labels, runner_group) in [
             (vec!["xcode-27".to_owned()], "GitHub Actions"),
             (vec!["macos-runner-b".to_owned()], "Default"),
         ] {
-            let (mut ios_jobs, ios_artifacts) = build_fixture(
-                SigningProduct::CommanderIos,
-                (0, 10),
-                (10, 25),
-                (25, 35),
-                (35, 45),
-                (45, 55),
-            );
-            let build = ios_jobs
-                .iter_mut()
-                .find(|j| j.name == SigningProduct::CommanderIos.contract().build_job)
-                .unwrap();
-            build.labels = labels.clone();
-            build.runner_group_name = Some(runner_group.to_owned());
-            let verified = verify_product_in_run(
-                SigningProduct::CommanderIos,
+            let make_ios_job = |id: i64,
+                                name: &str,
+                                lbls: Vec<String>,
+                                group: &str,
+                                start: i64,
+                                end: i64,
+                                steps: &[&str]|
+             -> WorkflowJob {
+                WorkflowJob {
+                    id,
+                    run_id: run.id,
+                    run_attempt: run.run_attempt,
+                    head_sha: COMMIT_A.into(),
+                    name: name.into(),
+                    status: "completed".into(),
+                    conclusion: Some("success".into()),
+                    started_at: Some(base + chrono::TimeDelta::seconds(start)),
+                    completed_at: Some(base + chrono::TimeDelta::seconds(end)),
+                    labels: lbls,
+                    runner_group_name: Some(group.into()),
+                    steps: steps
+                        .iter()
+                        .map(|s| WorkflowStep {
+                            name: (*s).into(),
+                            status: "completed".into(),
+                            conclusion: Some("success".into()),
+                        })
+                        .collect(),
+                }
+            };
+            let verify_step_refs: Vec<&str> = ios_contract
+                .verify_steps
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let ios_jobs = vec![
+                make_ios_job(
+                    1,
+                    CHECKS_VERDICT_JOB_NAME,
+                    vec!["ubuntu-24.04".into()],
+                    "GitHub Actions",
+                    0,
+                    10,
+                    &[],
+                ),
+                make_ios_job(
+                    2,
+                    &ios_contract.build_job,
+                    labels.clone(),
+                    runner_group,
+                    10,
+                    25,
+                    &[],
+                ),
+                make_ios_job(
+                    3,
+                    &ios_contract.attest_job,
+                    vec!["ubuntu-24.04".into()],
+                    "GitHub Actions",
+                    25,
+                    35,
+                    &[],
+                ),
+                make_ios_job(
+                    4,
+                    &ios_contract.verify_job,
+                    vec!["ubuntu-24.04".into()],
+                    "GitHub Actions",
+                    35,
+                    45,
+                    &verify_step_refs,
+                ),
+                make_ios_job(
+                    5,
+                    REQUIRED_CHECKS_JOB_NAME,
+                    vec!["ubuntu-24.04".into()],
+                    "GitHub Actions",
+                    45,
+                    55,
+                    &[],
+                ),
+            ];
+            let ios_artifacts = vec![WorkflowArtifact {
+                id: 901,
+                name: ios_contract.verified_artifact_name(run.id, run.run_attempt),
+                size_in_bytes: 2048,
+                expired: false,
+                digest: Some(format!("sha256:{}", "a".repeat(64))),
+                created_at: base + chrono::TimeDelta::seconds(40),
+                updated_at: base + chrono::TimeDelta::seconds(41),
+                expires_at: Some(now + chrono::TimeDelta::hours(24)),
+                workflow_run: Some(ArtifactWorkflowRun {
+                    id: run.id,
+                    repository_id: run.repository.id,
+                    head_repository_id: run.repository.id,
+                    head_branch: Some(BRANCH.into()),
+                    head_sha: COMMIT_A.into(),
+                }),
+            }];
+            let verified = verify_contract_in_run(
+                &ios_contract,
                 &run,
                 COMMIT_A,
+                REQUIRED_CHECKS_JOB_NAME,
                 true,
                 &ios_jobs,
                 &ios_artifacts,
@@ -6032,53 +6127,51 @@ mod tests {
             );
             let ProductDiscovery::Candidate(cand) = verified else {
                 panic!(
-                    "expected CommanderIos candidate on {labels:?}/{runner_group}, got {verified:?}"
+                    "expected generic iOS candidate on {labels:?}/{runner_group}, got {verified:?}"
                 );
             };
-            assert_eq!(cand.product, Some(SigningProduct::CommanderIos));
+            assert_eq!(cand.pipeline_id, "acme-ios");
+            assert_eq!(cand.product, None);
             assert_eq!(
                 cand.artifact_name,
-                format!(
-                    "apple-signing-verified-commander-ios-arm64-{}-{}",
-                    run.id, run.run_attempt
-                )
+                format!("acme-ios-verified-arm64-{}-{}", run.id, run.run_attempt)
             );
             let insp =
                 SigningInspection::new(COMMIT_A.into(), vec![COMMIT_A.into(), COMMIT_B.into()])
-                    .with_discovery(
-                        SigningProduct::CommanderIos.id(),
-                        ProductDiscovery::Candidate(cand.clone()),
-                    );
+                    .with_discovery("acme-ios", ProductDiscovery::Candidate(cand.clone()));
             assert!(matches!(
-                evaluate_commander_ios_revalidation(
+                evaluate_pipeline_revalidation(
                     insp.clone(),
+                    "acme-ios",
                     COMMIT_A,
                     cand.run_id as u64,
                     cand.run_attempt,
                     cand.artifact_id as u64,
                 ),
-                PolarRevalidation::Eligible { .. }
+                PipelineRevalidation::Eligible { .. }
             ));
             assert!(matches!(
-                evaluate_commander_ios_revalidation(
+                evaluate_pipeline_revalidation(
                     insp.clone(),
+                    "acme-ios",
                     COMMIT_B,
                     cand.run_id as u64,
                     cand.run_attempt,
                     cand.artifact_id as u64,
                 ),
-                PolarRevalidation::Superseded { newer_commit, .. } if newer_commit == COMMIT_A
+                PipelineRevalidation::Superseded { newer_commit, .. } if newer_commit == COMMIT_A
             ));
             assert!(matches!(
-                evaluate_commander_ios_revalidation(
+                evaluate_pipeline_revalidation(
                     insp,
+                    "acme-ios",
                     COMMIT_A,
                     cand.run_id as u64,
                     cand.run_attempt,
                     (cand.artifact_id as u64) + 1,
                 ),
-                PolarRevalidation::Ineligible {
-                    code: "polar.policy_violation",
+                PipelineRevalidation::Ineligible {
+                    code: orbit_proto::ios_delivery::error_code::POLICY_VIOLATION,
                     ..
                 }
             ));
