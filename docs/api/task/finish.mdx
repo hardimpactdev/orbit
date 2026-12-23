@@ -5,7 +5,7 @@ openapi: "/openapi.json POST /api/v1/tasks/{task}/finish"
 description: "Hand an idle interactive task's verified candidate commit to the normal check, review, and publication flow."
 ---
 
-Finish an active interactive task (`mode: interactive`) once edits are ready. The Gateway locks the latest verified delivery receipt commit and hands it once to the normal guarded Project check (`tasks.check`), independent reviewer, and pull request publication flow.
+Finish an active interactive task (`mode: interactive`) once edits are ready. The Gateway locks the latest verified delivery receipt commit and hands it once to the [delivery check](/concepts/tasks#checks-before-review) (`tasks.check`), independent reviewer, and pull request publication flow.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/finish"

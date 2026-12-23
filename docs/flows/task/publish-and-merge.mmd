@@ -141,7 +141,7 @@ sequenceDiagram
       else task instance awake and ready
         G->>I: Fixup round in the same Instance<br/>implementer · tasks.check · reviewer
         %%> What it does:
-        %%> - the implementer gets the feedback, the base to merge, or the failing checks; its delivery runs the Project check, and the reviewer reviews the new commit, as in the first round
+        %%> - the implementer gets the feedback, the base to merge, or the failing checks; its delivery runs the Project check if configured and the fixup’s own command deliverables, and the reviewer reviews the new commit, as in the first round
         %%> - the task shows `running` while the implementer works and `reviewing` while the reviewer works; the pull request stays open
         %%> - a conflict round's candidate must have both pinned commits as ancestors, and its push succeeds only over the pinned head, so a racing push is never overwritten; when that push fails, `task:resolve-conflicts` retries only the publication (see `task/resolve-conflicts`)
         %%> - the fixup subtask is its own piece of work for the review round guard: it starts at zero, a delivery that names the commit its reviewer last rejected is refused as a failed check, and its third `changes_requested` stops the round with `needs_attention` `review_limit` instead of a fourth implementer turn (see `task/lifecycle`); nothing is pushed and the pull request stays open

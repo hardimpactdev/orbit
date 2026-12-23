@@ -128,7 +128,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::INSTANCE_CREATE
         | action::INSTANCE_SETUP
         | action::INSTANCE_DESTROY => STEPS_ACTION_TIMEOUT,
-        action::INSTANCE_CHECK => orbit_proto::instance_check::TIMEOUT + ACTION_TIMEOUT,
+        action::INSTANCE_CHECK => orbit_proto::instance_check::CHECK_BUDGET,
         // mini downloads the input ZIP (TRANSFER_TIMEOUT), signs and verifies (ACTION_TIMEOUT),
         // and uploads the signed ZIP (TRANSFER_TIMEOUT), plus Gateway delivery margin.
         action::MACOS_APP_SIGN => {
@@ -1522,6 +1522,16 @@ mod tests {
             ]
         );
         assert!(held_keys(rotate, &json!({"name": "chat", "instance_ids": []})).is_empty());
+    }
+
+    #[test]
+    fn instance_check_order_timeout_covers_deliverable_budget() {
+        for params in [json!({}), json!({"deliverables":[{"id":"tests"}]})] {
+            assert_eq!(
+                order_timeout(action::INSTANCE_CHECK, &params),
+                orbit_proto::instance_check::TIMEOUT + Duration::from_secs(3600) + ACTION_TIMEOUT
+            );
+        }
     }
 
     /// A nested create or deploy waits for the fleet phase on top of the plain budget, with a margin; plain orders and

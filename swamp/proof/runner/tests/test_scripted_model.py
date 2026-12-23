@@ -527,11 +527,13 @@ class AgentShellTest(unittest.TestCase):
         self.assert_refused(call, self.head())
 
     def review(self, candidate):
-        prompt = relayed(f'Independently review checked commit {candidate}. Task: PROOF-EDIT-A', REVIEW_ID)
+        prompt = relayed(f'Independently review checked commit {candidate}. Task: PROOF-EDIT-A\n'
+                         '  - Verified command deliverable tests: passed, exit code 0', REVIEW_ID)
         body = {'tools': REVIEW_TOOLS, 'messages': [user(prompt), context()]}
         for tools in (TOOLS, REVIEW_TOOLS[:1], REVIEW_TOOLS[1:]):
             self.assertEqual(model.decide({**body, 'tools': tools}, self.rules)[0], 'text')
-        for bad in (prompt.replace(REVIEW_ID, 'wrong'), prompt + f'\nReceipt handoff ID: {FIRST}'):
+        for bad in (prompt.replace(REVIEW_ID, 'wrong'), prompt + f'\nReceipt handoff ID: {FIRST}',
+                    prompt.replace('tests: passed', 'tests: not run')):
             self.assertEqual(model.decide({**body, 'messages': [user(bad)]}, self.rules)[0], 'text')
         kind, tool, call = model.decide(body, self.rules)
         self.assertEqual((kind, tool, call['rule']), ('tool', 'mcp__conn__orbit_review_read', 'review'))

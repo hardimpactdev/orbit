@@ -653,6 +653,8 @@ async fn check(task: i64) {
                 refusal: None,
             },
             &Ok(Checked {
+                project_exit_code: None,
+                deliverables: Vec::new(),
                 exit_code: 0,
                 output: "ok".into(),
                 report: None,

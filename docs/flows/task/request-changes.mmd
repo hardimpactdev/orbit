@@ -77,7 +77,7 @@ sequenceDiagram
   opt admitted: one fixup round on the same pull request, as trusted GitHub feedback
     G->>I: Wake if asleep, send the fixup turn<br/>tasks.feedback_dispatch path
     %%> What it does:
-    %%> - wakes a sleeping task instance before the implementer turn, then runs a fresh implementer turn, the Project check, which requires a changed commit, and a fresh independent reviewer, exactly as for trusted GitHub feedback (see `task/publish-and-merge` and `task/park-and-wake`)
+    %%> - wakes a sleeping task instance before the implementer turn, then runs a fresh implementer turn, the check of a changed commit including the current command deliverables, and a fresh independent reviewer, exactly as for trusted GitHub feedback (see `task/publish-and-merge` and `task/park-and-wake`)
     %%> - a failed check or a reviewer that requests changes stays in the round, as in any fixup round
     I-->>G: Approved fixup commit<br/>new approval
     G->>H: Push the branch without force, update the same pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready

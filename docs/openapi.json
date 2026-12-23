@@ -40454,7 +40454,10 @@
           "status",
           "exit_code",
           "summary",
-          "created_at"
+          "created_at",
+          "failure",
+          "report",
+          "deliverables"
         ],
         "properties": {
           "id": {
@@ -40486,7 +40489,7 @@
               "command",
               "verification"
             ],
-            "description": "`command`: the Project's `task_check` command. `verification`: no command is set, so only the candidate commit, its HEAD and a clean tree are verified."
+            "description": "A Project command or, when none is set, verification of the candidate and clean checkout. Both can include command deliverables."
           },
           "commit": {
             "type": "string"
@@ -40507,7 +40510,7 @@
               "integer",
               "null"
             ],
-            "description": "The exit code of a check that ran, else `null`."
+            "description": "Overall check exit code, or null if nothing ran. A failed deliverable can fail the check after the Project command passed."
           },
           "summary": {
             "type": "string",
@@ -40515,6 +40518,142 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "failure": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "check",
+              "setup",
+              null
+            ],
+            "description": "Failure class for a failed check. Only a valid Project report can declare a setup failure."
+          },
+          "report": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "status",
+              "exit_code",
+              "failures",
+              "steps"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "passed",
+                  "check_failure",
+                  "setup_failure"
+                ]
+              },
+              "exit_code": {
+                "type": "integer"
+              },
+              "failures": {
+                "type": "object",
+                "required": [
+                  "check",
+                  "setup"
+                ],
+                "properties": {
+                  "check": {
+                    "type": "integer"
+                  },
+                  "setup": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "steps": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "group",
+                    "step",
+                    "result"
+                  ],
+                  "properties": {
+                    "group": {
+                      "type": "string"
+                    },
+                    "step": {
+                      "type": "string"
+                    },
+                    "result": {
+                      "type": "string",
+                      "enum": [
+                        "passed",
+                        "failed",
+                        "skipped",
+                        "inapplicable",
+                        "other"
+                      ]
+                    },
+                    "failure": {
+                      "type": "string",
+                      "enum": [
+                        "check",
+                        "setup",
+                        "other"
+                      ]
+                    },
+                    "seconds": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            },
+            "description": "Bounded Project check report when available. It keeps the Project command's own verdict and exit code."
+          },
+          "deliverables": {
+            "type": "array",
+            "description": "Command results in declaration order, without output. Empty if none were requested or no results could be verified.",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "command",
+                "status",
+                "exit_code",
+                "seconds"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "command": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "passed",
+                    "failed",
+                    "not_run",
+                    "covered"
+                  ]
+                },
+                "exit_code": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "The command\u2019s own exit code, or null if it did not run or timed out."
+                },
+                "seconds": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              }
+            }
           }
         }
       },

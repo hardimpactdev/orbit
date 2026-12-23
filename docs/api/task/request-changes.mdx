@@ -58,7 +58,7 @@ Everything stays in place. The task keeps its Instance, branch, pull request, ag
 The round is the one trusted GitHub feedback starts:
 
 1. The Gateway sends the implementer turn with the exact feedback and the prior candidate commit, waking the sleeping task instance first.
-2. The Project check runs on the new delivery and requires a changed commit.
+2. The [delivery check](/concepts/tasks#checks-before-review) requires a changed commit and includes the current command deliverables.
 3. A fresh independent reviewer inspects the checked commit with read-only access. The reviewer can compare the candidate with the task base, the head before this fixup and any rejected commit in the round. Rejections and retries within this round keep that conversation and its evidence. The next fixup opens another conversation.
 4. When the reviewer approves, the task returns to `waiting_for_review`, the new commit is pushed to the same branch without force and published to the same pull request, and `hub.head_sha` names the new head.
 

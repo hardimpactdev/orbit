@@ -58,7 +58,7 @@ cases:
                   **Guardrails:**
                   - Must hold: automated tasks are unchanged.
                 deliverables:
-                  - {id: tests, type: command, description: Targeted tests pass., command: cargo test}
+                  - {id: tests, type: command, description: Git can read HEAD., command: git rev-parse --verify HEAD}
               save: {data.id: interactive_id}
               expect:
                 status: 201
@@ -127,6 +127,7 @@ cases:
       - "The first implementer and independent reviewer each receive Project policy v1 without raw Project instructions. The follow-up has just its own handoff."
       - "task:finish while the first turn of an interactive web task works is refused 409 (tasks.turn_in_progress or tasks.dispatch_unacknowledged) and starts nothing"
       - "after two turns (markers A and B), task:finish hands the latest candidate (B's commit) to tasks.check and an independent review"
+      - "the reviewer sees the verified tests command and the saved check lists its passing result"
       - "the final approval schedules the task's ready pull request at once (tasks.sync starts) and the task stays in waiting_for_review: Finish itself pushes, opens and merges nothing"
       - "once finishing, task:turn is refused 409 tasks.already_finishing; a repeated task:finish answers already_finishing with the same candidate"
       - "the copy and its private preview stay through check and review and serve A and B"
@@ -142,7 +143,7 @@ cases:
           rules:
             # The reviewer's prompt carries the brief too, so its rule comes first.
             - id: review
-              when: '(?s)\A(?!.*PROOF-PRIVATE)(?!.*Project policy v1.*Project policy v1).*Independently review checked commit (?P<commit>[0-9a-f]{40}).*Project policy v1 \(sha256:[0-9a-f]{64}\).*Write a review receipt'
+              when: '(?s)\A(?!.*PROOF-PRIVATE)(?!.*Project policy v1.*Project policy v1).*Independently review checked commit (?P<commit>[0-9a-f]{40}).*Verified command deliverable tests: passed.*Project policy v1 \(sha256:[0-9a-f]{64}\).*Write a review receipt'
               review: [orbit-proof-marker-A, orbit-proof-marker-B]
             - id: edit-b
               when: '(?s)\A(?!.*PROOF-PRIVATE)(?!.*Project policy v1).*PROOF-EDIT-B'
@@ -296,6 +297,8 @@ cases:
                 status: 200
                 json:
                   - {path: data.status, equals: waiting_for_review}
+                  - {path: data.evidence.checks.0.deliverables.0.id, equals: tests}
+                  - {path: data.evidence.checks.0.deliverables.0.status, equals: passed}
                   - {path: data.interactive.phase, equals: finishing}
                   - {path: data.interactive.candidate_commit, equals: "${commit_b}"}
           # Every final approval publishes: the reviewer's approval starts the task's one ready-PR publication.
@@ -354,6 +357,8 @@ cases:
                 request: none
                 json:
                   - {path: data.status, equals: waiting_for_review}
+                  - {path: data.evidence.checks.0.deliverables.0.id, equals: tests}
+                  - {path: data.evidence.checks.0.deliverables.0.status, equals: passed}
                   - {path: data.interactive.phase, equals: finishing}
                   - {path: data.interactive.turns, equals: 2}
                   - {path: data.interactive.candidate_commit, equals: "${commit_b}"}

@@ -208,7 +208,7 @@ fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application 
                     "line_diff": {"Ok": {"threadId": thread, "turns": 1, "files": 1, "additions": 1, "deletions": 0}},
                 }))
             }
-            action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "checks green"})),
+            action::INSTANCE_CHECK => Ok(super::check_answer(params, 0, "checks green")),
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
         });

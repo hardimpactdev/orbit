@@ -25,6 +25,8 @@ fn setup_report() -> CheckReport {
 
 fn setup_failure() -> Checked {
     Checked {
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: 2,
         output: "task-check: cannot start cargo: GITHUB_TOKEN=ghp_secret".into(),
         report: Some(setup_report()),
@@ -33,6 +35,8 @@ fn setup_failure() -> Checked {
 
 fn failure(exit_code: i64, output: &str) -> Checked {
     Checked {
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code,
         output: output.into(),
         report: None,
@@ -40,7 +44,7 @@ fn failure(exit_code: i64, output: &str) -> Checked {
 }
 
 /// Settles the pending check under a new Operation as `check_finished` does inside its transaction.
-async fn settle(task: i64, checked: Checked) -> Option<Refusal> {
+pub(super) async fn settle(task: i64, checked: Checked) -> Option<Refusal> {
     record_check(task, Uuid::new_v4()).await.unwrap();
     let pending = pending_check(task).await.unwrap().expect("a pending check");
     let run = task_checks::Run {
@@ -221,6 +225,8 @@ async fn setup_failure_raw_exit_2_without_report_stays_check_failure(_app: Appli
     let mut lying = setup_report();
     lying.exit_code = 1;
     let result = Checked {
+        project_exit_code: None,
+        deliverables: Vec::new(),
         exit_code: 2,
         output: String::new(),
         report: Some(lying),
