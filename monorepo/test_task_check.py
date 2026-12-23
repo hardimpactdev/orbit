@@ -264,6 +264,18 @@ exit "$STATUS"
         self.assertEqual(document["exit_code"], 1)
 
 
+class MacDesktopRunTests(unittest.TestCase):
+    @patch.object(check, "IS_LINUX", False)
+    @patch.object(check, "IS_MAC", True)
+    def test_plain_run_executes_desktop_tests(self):
+        steps = check.cargo_group("conn-desktop", "conn/apps/gpui", None, False)
+        with patch.object(check, "plan", return_value=(steps, {})), contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(check, "run_program", return_value=(0, [])) as run, \
+                patch.object(sys, "argv", ["check.py", "run", "--paths", "conn/apps/gpui/src/main.rs"]):
+            self.assertEqual(check.main(), 0)
+        self.assertIn(["cargo", "test", "--locked", "--workspace"], [call.args[1] for call in run.call_args_list])
+
+
 class StaticLaneTests(unittest.TestCase):
     def execute(self, steps, run):
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \

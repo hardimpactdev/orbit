@@ -2617,7 +2617,7 @@ class MacTaskCheckProfile(unittest.TestCase):
     Linux CI and reported as skipped with its reason. A run where nothing ran passes only when something was deferred
     and every other step is Linux-only; a macOS step blocked by a missing Swift or Xcode fails it closed."""
 
-    GPUI = ("conn-desktop", "fmt"), ("conn-desktop", "clippy"), ("conn-desktop", "test")
+    GPUI = ("conn-desktop", "fmt"), ("conn-desktop", "clippy")
 
     def setUp(self):
         for name, value in (("IS_LINUX", False), ("IS_MAC", True)):
@@ -2628,7 +2628,10 @@ class MacTaskCheckProfile(unittest.TestCase):
     def profiled(self, *paths):
         steps, _ = check.plan(list(paths), graphs=GRAPHS, workspace=WORKSPACE)
         check.task_check_profile(steps)
-        self.assertEqual({s.deferred for s in steps if s.deferred} - {check.MAC_DEFERRED_REASON}, set())
+        for s in steps:
+            if s.deferred:
+                desktop_test = (s.group, s.label) == ("conn-desktop", "test")
+                self.assertEqual(s.deferred, check.DEFERRED_REASON if desktop_test else check.MAC_DEFERRED_REASON)
         return steps
 
     def sets(self, steps):
@@ -2713,6 +2716,18 @@ exit "$STATUS"
             for line in ("x" * 150 + " hw=true", "PSNR-Y=44.5", "stats: codec=hevc", "Executed 21 tests"):
                 self.assertEqual(replay.count(line), 2)
             self.assertNotIn("Executed 1 test,", replay)
+
+    def test_desktop_only_runs_fmt_and_clippy_and_defers_tests(self):
+        steps = self.profiled("conn/apps/gpui/crates/conn-desktop/src/main.rs")
+        clippy, = [s for s in steps if (s.group, s.label) == ("conn-desktop", "clippy")]
+        self.assertEqual(clippy.argv,
+                         ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"])
+        code, out, document = self.task_run(steps)
+        self.assertEqual(code, 0, out)
+        results = self.results(document)
+        self.assertEqual({k for k, r in results.items() if r["result"] == "passed"}, set(self.GPUI))
+        test = results["conn-desktop", "test"]
+        self.assertEqual((test["result"], test["reason"]), ("skipped", check.DEFERRED_REASON))
 
     def test_a_desktop_and_gateway_diff_runs_only_the_desktop_checks(self):
         steps = self.profiled("conn/apps/gpui/src/main.rs", "crates/gateway/src/app.rs")
