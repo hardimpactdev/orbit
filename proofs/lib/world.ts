@@ -3,7 +3,8 @@ import { randomBytes, createHash } from "node:crypto";
 import {
   command,
   exec,
-  guests,
+  members,
+  deployMemory,
   incus,
   installPackages,
   memory,
@@ -13,16 +14,29 @@ import {
   type World,
 } from "./incus";
 import { bin, hash, sha, verifiedBuild } from "./candidates";
+import {
+  apps,
+  attachPool,
+  createPool,
+  installedStation,
+  nestedSetting,
+  origin,
+  pool,
+  prepareApp,
+  stageStation,
+  station,
+} from "./apps";
 import { api, get, observe, Events } from "./api";
 
 const runtime = "/opt/orbit-runtime/current/bin";
 const agent = "/opt/orbit-agent/current/bin";
 export const root = "/opt/orbit-gateway";
 const gatewayDir = (w: World) => (w.release ? root + "/current/bin" : runtime);
+const appNodes = (w: World) => (w.deploy ? apps : (["app-dev"] as const));
 const services = (w: World) =>
   [
     ["gateway", "orbit-gateway", gatewayDir(w)],
-    ["app-dev", "orbit-agent", agent],
+    ...appNodes(w).map((node) => [node, "orbit-agent", agent] as const),
   ] as const;
 export function verifyProcess(expected: string, before: string, after: string, hashes: string[]) {
   if (
@@ -45,13 +59,13 @@ export function attest(w: World) {
       .split("\n")
       .map((line) => line.split(" ")[0]);
     verifyProcess(w.candidates[service], before, pid(), [hash(bin + "/" + service), ...sums]);
-    return { service, pid: Number(before), sha256: sums[1] };
+    return { ...(w.deploy && { guest }), service, pid: Number(before), sha256: sums[1] };
   });
   const digest = createHash("sha256")
-    .update(JSON.stringify([w.build_sha, processes]))
+    .update(JSON.stringify([w.build_sha, processes, ...(w.deploy ? [w.id, w.commits] : [])]))
     .digest("hex");
   const memory_bytes = Object.fromEntries(
-    guests.map((g) => {
+    members(w).map((g) => {
       const state = JSON.parse(incus("query", "/1.0/instances/" + w.id + "-" + g + "/state"));
       const usage = state.memory.usage;
       if (!Number.isSafeInteger(usage) || usage <= 0) throw Error("missing memory measurement");
@@ -100,7 +114,10 @@ ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/gateway
       "--mode",
       "0755",
     );
-  for (const [, name, dir] of services(w))
+  for (const [name, dir] of [
+    ["orbit-gateway", gateway],
+    ["orbit-agent", agent],
+  ])
     incus(
       "file",
       "push",
@@ -124,8 +141,10 @@ ssh-keygen -q -t ed25519 -N '' -f /etc/orbit/ssh/gateway
     "0755",
   );
   const pub = exec(w, "gateway", ["cat", "/etc/orbit/ssh/gateway.pub"]);
-  script(w, "app-dev", "install -d -m700 /root/.ssh; ssh-keygen -A; systemctl enable --now ssh");
-  exec(w, "app-dev", ["tee", "/root/.ssh/authorized_keys"], pub + "\n");
+  for (const node of appNodes(w)) {
+    script(w, node, "install -d -m700 /root/.ssh; ssh-keygen -A; systemctl enable --now ssh");
+    exec(w, node, ["tee", "/root/.ssh/authorized_keys"], pub + "\n");
+  }
   script(
     w,
     "gateway",
@@ -212,11 +231,19 @@ async function ready(w: World, enrolled: boolean) {
       return false;
     }
   });
-  if (enrolled) await until("agent online", 120, () => get(w, "/nodes/app-dev").online === true);
+  if (enrolled)
+    for (const name of appNodes(w))
+      await until(name + " online", 120, () => {
+        const node = get(w, "/nodes/" + name);
+        return (
+          node.online === true &&
+          (!w.deploy || node.roles.some((r: any) => r.role === name && r.status === "active"))
+        );
+      });
 }
 
 export function disks(w: World, restore: boolean, run = incus) {
-  const names = guests.map((g) => w.id + "-" + g);
+  const names = members(w).map((g) => w.id + "-" + g);
   // Verify every owner before stopping anything, including after a saved
   // state file has outlived its original instances.
   for (const name of names) {
@@ -251,13 +278,15 @@ export function runnerForwarding(id: string, add: boolean, run = command) {
 
 async function provision(w: World) {
   const tag = "user.proof=" + w.id;
-  incus("storage", "create", w.id, "dir", tag);
+  if (w.deploy) createPool(w);
+  else incus("storage", "create", w.id, "dir", tag);
   incus("network", "create", w.id, "ipv4.address=auto", "ipv4.nat=true", "ipv6.address=none", tag);
   const bridge = incus("network", "get", w.id, "ipv4.address");
   if (!/^10\.\d+\.\d+\.1\/24$/.test(bridge)) throw Error("unexpected bridge range");
   if (w.runner_forwarding) runnerForwarding(w.id, true);
   const prefix = bridge.slice(0, -4);
-  for (const [i, g] of guests.entries()) {
+  const limits = { ...memory, ...(w.deploy && deployMemory) };
+  for (const [i, g] of members(w).entries()) {
     console.error("Creating", g);
     const name = w.id + "-" + g;
     w.ips[g] = prefix + (11 + i);
@@ -273,7 +302,7 @@ async function provision(w: World) {
       "-c",
       "security.nesting=true",
       "-c",
-      "limits.memory=" + memory[g] + "MiB",
+      "limits.memory=" + limits[g] + "MiB",
     );
     incus(
       "config",
@@ -286,9 +315,10 @@ async function provision(w: World) {
       "name=eth0",
       "ipv4.address=" + w.ips[g],
     );
+    if (w.deploy && (g === "app-dev" || g === "app-prod")) attachPool(w, g);
     incus("start", name);
   }
-  for (const g of guests) {
+  for (const g of members(w)) {
     await until(g + " address", 90, () => {
       try {
         return exec(w, g, ["ip", "-4", "addr", "show", "eth0"]).includes("inet " + w.ips[g] + "/");
@@ -296,43 +326,65 @@ async function provision(w: World) {
         return false;
       }
     });
-    if (g === "gateway" || g === "app-dev") {
+    if (w.deploy && (g === "app-dev" || g === "app-prod")) prepareApp(w, g);
+    if (w.deploy || g === "gateway" || g === "app-dev") {
       console.error("Installing packages on", g);
       const packages =
         g === "gateway"
-          ? ["curl", "openssh-client", "openssl", "socat"]
-          : ["openssh-server", "nftables", "socat"];
+          ? ["curl", "openssh-client", "openssl", "socat", ...(w.deploy ? ["git", "apache2"] : [])]
+          : g === "allowed"
+            ? ["curl", "ca-certificates"]
+            : [
+                "openssh-server",
+                "nftables",
+                "socat",
+                ...(w.deploy ? ["curl", "ca-certificates", "git"] : []),
+              ];
       installPackages(w, g, packages);
     }
+  }
+  if (w.deploy) {
+    w.commits = origin(w);
+    stageStation(w);
   }
   w.WORLD_API_URL = `http://${w.ips.gateway}:8080/api/v1`;
   console.error("Configuring Gateway and NATS");
   configure(w, prefix + "0/24");
   await ready(w, false);
-  const fingerprint = exec(w, "app-dev", [
-    "ssh-keygen",
-    "-lf",
-    "/etc/ssh/ssh_host_ed25519_key.pub",
-  ]).split(" ")[1];
-  const host = w.ips["app-dev"];
-  console.error("Enrolling app-dev");
-  const reply = api(w, "/nodes", "POST", {
-    name: "app-dev",
-    host,
-    wireguard_ip: host,
-    ssh_host_fingerprint: fingerprint,
-    ssh_user: "root",
-    ssh_key: "gateway",
-  });
-  if (reply.status !== 202) throw Error("enrollment admission " + reply.status);
-  const id = reply.data.id;
-  const { op } = await observe(id, new Events(), () => get(w, "/operations/" + id), 660000);
-  if (op.status !== "succeeded") {
-    const code = /^[a-z_]+\.[a-z_]+/.exec(op.error)?.[0];
-    throw Error("enrollment failed" + (code ? " (" + code + ")" : ""));
+  for (const name of appNodes(w)) {
+    const fingerprint = exec(w, name, ["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"]).split(
+      " ",
+    )[1];
+    const host = w.ips[name];
+    console.error("Enrolling", name);
+    const reply = api(w, "/nodes", "POST", {
+      name,
+      ...(w.deploy && { roles: [name] }),
+      host,
+      wireguard_ip: host,
+      ssh_host_fingerprint: fingerprint,
+      ssh_user: "root",
+      ssh_key: "gateway",
+    });
+    if (reply.status !== 202) throw Error("enrollment admission " + reply.status);
+    const id = reply.data.id;
+    const { op } = await observe(
+      id,
+      new Events(),
+      () => get(w, "/operations/" + id),
+      w.deploy ? 1200000 : 660000,
+    );
+    if (op.status !== "succeeded") {
+      const code = /^[a-z_]+\.[a-z_]+$/.exec(op.error_code)?.[0];
+      throw Error("enrollment failed" + (code ? " (" + code + ")" : ""));
+    }
   }
-  await ready(w, true);
-  disks(w, false);
+  if (w.deploy) {
+    if (installedStation(w) !== station.sha256) throw Error("Station install mismatch");
+  } else {
+    await ready(w, true);
+    disks(w, false);
+  }
 }
 
 // Only delete tagged resources. The initial state predates even the first create.
@@ -347,11 +399,24 @@ export function down(w: World, run = incus, host = command) {
       for (const r of resources) {
         if (
           r.config?.["user.proof"] !== w.id ||
-          !(kind ? r.name === w.id : guests.some((g) => r.name === w.id + "-" + g))
+          !(kind ? r.name === w.id : members(w).some((g) => r.name === w.id + "-" + g))
         )
           continue;
         try {
           if (kind === "network" && w.runner_forwarding) runnerForwarding(w.id, false, host);
+          if (kind === "storage" && w.deploy) {
+            const volumes = JSON.parse(
+              run("query", "/1.0/storage-pools/" + w.id + "/volumes/custom?recursion=1"),
+            );
+            for (const v of volumes)
+              if (v.config?.["user.proof"] === w.id && apps.some((a) => pool(a) === v.name)) {
+                try {
+                  run("storage", "volume", "delete", w.id, v.name);
+                } catch (e) {
+                  errors.push(e);
+                }
+              }
+          }
           run(...args, "delete", r.name, ...(kind ? [] : ["--force"]));
         } catch (e) {
           errors.push(e);
@@ -361,18 +426,22 @@ export function down(w: World, run = incus, host = command) {
       errors.push(e);
     }
   }
+  if (w.deploy && existsSync(nestedSetting(w))) unlinkSync(nestedSetting(w));
   if (errors.length) throw Error("world cleanup incomplete");
 }
 
 export async function manage(action: string, path: string) {
   if (action === "down" && !existsSync(path)) return { removed: false };
   if (action === "up") {
+    if (process.env.WORLD_DEPLOY === "1" && process.env.WORLD_RELEASE === "1")
+      throw Error("deploy and Gateway release worlds must be separate");
     const build = verifiedBuild(bin, process.env.WORLD_RELEASE === "1");
     writeFileSync(
       path,
       JSON.stringify({
         id: "op" + randomBytes(6).toString("hex"),
         ...build,
+        deploy: process.env.WORLD_DEPLOY === "1",
         ips: {},
         runner_forwarding: process.env.WORLD_RUNNER_FORWARDING === "1",
       }),
@@ -387,7 +456,14 @@ export async function manage(action: string, path: string) {
   }
   if (action === "up") await provision(w);
   else if (!w.attestation_digest) throw Error("incomplete world");
-  if (action === "reset") disks(w, true);
+  if (action === "reset") {
+    // A guest root snapshot cannot rewind the two external nested pools.
+    if (w.deploy) {
+      down(w);
+      w.ips = {} as World["ips"];
+      await provision(w);
+    } else disks(w, true);
+  }
   if (action !== "attest") await ready(w, true);
   const evidence = attest(w);
   if (action === "attest") {

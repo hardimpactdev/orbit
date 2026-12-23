@@ -1,12 +1,16 @@
 import { readFileSync } from "node:fs";
 
 export const memory = { gateway: 768, "app-dev": 1024, allowed: 512, denied: 512 };
-export type Guest = keyof typeof memory;
+export const deployMemory = { gateway: 1024, "app-dev": 4096, "app-prod": 6144, allowed: 512 };
+export type Guest = keyof typeof memory | keyof typeof deployMemory;
+export const members = (w: World) => w.deploy ? Object.keys(deployMemory) as Guest[] : guests;
 export const guests = Object.keys(memory) as Guest[];
 export type World = {
   id: string;
   build_sha: string;
   candidates: Record<string, string>;
+  deploy?: boolean;
+  commits?: Record<import("./apps").Revision, string>;
   release?: import("./candidates").Release;
   ips: Record<Guest, string>;
   WORLD_API_URL: string;
@@ -39,7 +43,7 @@ function aptIssue(output: string) {
 type AptStep = { guest: Guest; phase: "update" | "install" };
 
 export class AptFailure extends Error {
-  constructor(readonly fact: AptStep & { exit_code: number; issue: string }) {
+  constructor(readonly fact: AptStep & { exit_code: number | null; issue: string }) {
     super(`${fact.guest} apt ${fact.phase} failed (${fact.exit_code}, ${fact.issue})`);
   }
 }
@@ -48,6 +52,7 @@ export class AptFailure extends Error {
 export function command(args: string[], input = "", seconds = 30, apt?: AptStep) {
   const p = Bun.spawnSync(["timeout", "-k", "5", String(seconds), ...args], {
     stdin: Buffer.from(input),
+    maxBuffer: 8 * 1024 * 1024,
     stderr: "pipe",
     stdout: "pipe",
   });

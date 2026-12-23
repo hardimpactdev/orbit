@@ -1,5 +1,8 @@
 import { chartName, outcomeRows, paths, type Cycle } from "./gateway/release";
-import { readWorld } from "./lib/incus";
+import { readWorld, type World } from "./lib/incus";
+import { get } from "./lib/api";
+import { samples } from "./lib/https";
+import * as deploy from "./instance/evidence";
 import { bin, verifiedBuild } from "./lib/candidates";
 import { isIPv4 } from "node:net";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -7,16 +10,13 @@ import { readFileSync, writeFileSync } from "node:fs";
 // Each chart ID describes a particular request and a particular kind of evidence.
 // A missing Operation never converts a successful create into an HTTP refusal.
 const requirements = new Map([
-  [
-    "applied-deny",
-    { kind: "operation", action: "deny", ports: ["19410", "19419"], restricted: false },
-  ],
+  ["applied-deny", { kind: "operation", action: "deny", ports: ["19410", "19419"], restricted: false }],
   ["applied-allow", { kind: "operation", action: "allow", ports: ["19410"], restricted: true }],
   ["unchanged-repeat", { kind: "operation", action: "allow", ports: ["19410"], restricted: true }],
   ["refused-protected-port", { kind: "refusal", action: "deny", ports: ["22"], restricted: false }],
   ["refused-conflict", { kind: "refusal", action: "deny", ports: ["19410"], restricted: true }],
 ]);
-type Outcome = { id: string; status: string; code: string; operation?: string };
+type Outcome = { lane?: string; id: string; status: string; code: string; operation?: string };
 export function chart(name = "firewall-rule/create"): Outcome[] {
   const result = Bun.spawnSync(["python3", "docs/flows/check.py", "--outcomes", name]);
   if (!result.success) throw Error("chart export failed");
@@ -25,7 +25,7 @@ export function chart(name = "firewall-rule/create"): Outcome[] {
 
 export function coverage(rows: Outcome[], exported = chart()) {
   const covered = new Set<string>();
-  const errors = [];
+  const errors: string[] = [];
   for (const row of rows) {
     const expected = exported.find((o) => o.id === row.id);
     if (!expected || !requirements.has(row.id)) errors.push("unknown outcome " + row.id);
@@ -66,9 +66,7 @@ function witnessed(row: Outcome, { facts, ips }: Receipt) {
       return false;
 
     if (spec.kind === "refusal") {
-      return (
-        row.operation === undefined && http.status === Number(row.status) && http.code === row.code
-      );
+      return row.operation === undefined && http.status === Number(row.status) && http.code === row.code;
     }
     const { admission_ms, terminal_ms, effect_ms, verify_ms } = f;
     if (
@@ -111,7 +109,7 @@ function witnessed(row: Outcome, { facts, ips }: Receipt) {
 export function compare(receipt: Receipt) {
   if (!/^[a-f0-9]{64}$/.test(receipt.identity?.digest) || !/^[a-f0-9]{40}$/.test(receipt.build_sha))
     throw Error("missing execution identity");
-  const errors = [];
+  const errors: string[] = [];
   const executed = receipt.outcomes.filter((row) => {
     const found = witnessed(row, receipt);
     if (!found) errors.push("no execution evidence for " + row.id);
@@ -176,14 +174,86 @@ function compareLocalRelease(receipt: ReleaseReceipt) {
   return result;
 }
 
+type DeployReceipt = deploy.Cycle & ReturnType<typeof deploy.evidence> & { passed: boolean };
+type Binding = Pick<World, "id" | "commits" | "ips" | "attestation_digest" | "candidates" | "build_sha">;
+
+export function compareDeploy(
+  receipt: DeployReceipt,
+  world: Binding,
+  exported = chart(deploy.chartName),
+) {
+  const errors: string[] = [];
+  const covered: string[] = [];
+  try {
+    const actual = deploy.evidence(receipt);
+    if (
+      receipt.passed !== true ||
+      receipt.world !== world.id ||
+      receipt.build_sha !== world.build_sha ||
+      receipt.identity.digest !== world.attestation_digest ||
+      receipt.peer !== world.ips.allowed ||
+      receipt.prod !== world.ips["app-prod"] ||
+      !Bun.deepEquals(world.commits, receipt.commits, true) ||
+      !Bun.deepEquals(world.candidates, receipt.candidates, true) ||
+      !Bun.deepEquals(actual.https, receipt.https, true)
+    )
+      throw Error();
+    for (const row of receipt.outcomes) {
+      const expected = exported.find((o) => o.id === row?.id);
+      const fact = actual.outcomes.find((o) => o.id === row?.id);
+      if (!expected || !fact) errors.push("unknown deploy outcome");
+      else if (
+        covered.includes(row.id) ||
+        !Bun.deepEquals(row, fact, true) ||
+        expected.status !== row.status ||
+        expected.code !== row.code ||
+        expected.lane !== row.lane
+      )
+        errors.push("mismatched or unwitnessed " + expected.id);
+      else covered.push(row.id);
+    }
+  } catch {
+    errors.push("invalid deploy evidence or world");
+  }
+  for (const id of deploy.paths) if (!covered.includes(id)) errors.push("missing " + id);
+  return {
+    covered,
+    unexercised: exported.map((o) => o.id).filter((id) => !covered.includes(id)),
+    errors,
+  };
+}
+
+function compareLocalDeploy(receipt: DeployReceipt) {
+  const w = readWorld();
+  const result = compareDeploy(receipt, { ...w, ...verifiedBuild(bin) });
+  if (!result.errors.length) {
+    // Re-read independent sources before teardown. Consistent local JSON alone
+    // cannot witness an Operation or a stream of HTTPS responses.
+    if (
+      !w.deploy ||
+      w.build_sha !== receipt.build_sha ||
+      !Bun.deepEquals(samples(w, "trace"), receipt.trace, true) ||
+      !Bun.deepEquals(samples(w, "broken"), [receipt.broken], true) ||
+      !receipt.stages.every((s) =>
+        Bun.deepEquals(s.operation, deploy.operationFact(get(w, "/operations/" + s.post.id)), true),
+      )
+    )
+      throw Error("deploy receipt disagrees with running world");
+  }
+  return result;
+}
+
 if (import.meta.main) {
   const path = process.env.WORLD_RECEIPT || "receipt.json";
   const receipt = JSON.parse(readFileSync(path, "utf8"));
-  if (receipt.chart !== undefined && receipt.chart !== chartName) throw Error("unknown chart");
-  receipt.coverage =
-    receipt.chart === chartName || process.env.WORLD_RELEASE === "1"
-      ? compareLocalRelease(receipt)
-      : compare(receipt);
+  if (process.env.WORLD_DEPLOY === "1" || receipt.chart === deploy.chartName)
+    receipt.coverage = compareLocalDeploy(receipt);
+  else if (receipt.chart !== undefined && receipt.chart !== chartName) throw Error("unknown chart");
+  else
+    receipt.coverage =
+      receipt.chart === chartName || process.env.WORLD_RELEASE === "1"
+        ? compareLocalRelease(receipt)
+        : compare(receipt);
   writeFileSync(path, JSON.stringify(receipt, null, 2));
   console.log(JSON.stringify(receipt.coverage));
   if (!receipt.passed || receipt.coverage.errors.length) process.exitCode = 1;
