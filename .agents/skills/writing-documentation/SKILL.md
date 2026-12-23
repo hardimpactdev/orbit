@@ -84,7 +84,7 @@ python3 docs/flows/build.py
 python3 docs/flows/check.py
 ```
 
-`build.py` writes `docs/flows-data.js`. `check.py` fails when that file is out of date, when a chart has a line the renderer does not draw, or when a proof spec names a chart that does not exist.
+Commit the `docs/flows-data/<area>.js` scripts that `build.py` generates with the chart changes. `check.py` fails when these scripts are out of date, when a chart has a line the renderer does not draw, or when a proof spec names a chart that does not exist.
 
 ## Check
 

@@ -16,7 +16,7 @@
 //!   folder beside its libraries and resources, so `bin` has no link to it
 //! - `vite-plus/<vp-home-id>`, the read-only Vite+ home, and `vite-plus-home -> vite-plus/<vp-home-id>`
 //! - `bin/{agy,claude,codex,composer,grok,node,npm,npx,vp}` and, when the node serves the default Bun minor,
-//!   `bin/{bun,bunx}`, and on `app-dev` `bin/{actionlint,nats-server}`
+//!   `bin/{bun,bunx}`, and on `app-dev` `bin/{actionlint,nats-server,mold,ld.mold,cargo-nextest}`
 //! - `<view>/` (12 hex characters) holding the links the folder's earlier layout offered: `php/<minor>` for every served
 //!   PHP minor, `bin`, `composer`, `phpactor`, `node/node-v<node>-linux-x64`, `vite-plus/vp` and `vite-plus-home`; and
 //!   `current -> <view>`, so a unit or script that still names `/opt/<prefix>-runtime/current/...` keeps working.
@@ -77,6 +77,18 @@ pub(in crate::executor) const ACTIONLINT_VERSION: &str = "1.7.12";
 pub(in crate::executor) const ACTIONLINT: pins::Artifact = pins::Artifact {
     url: "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz",
     sha256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
+};
+
+/// Linux x86-64 build and test tools for development Instances.
+const MOLD_VERSION: &str = "3.0.0";
+const MOLD: pins::Artifact = pins::Artifact {
+    url: "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz",
+    sha256: "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189",
+};
+const CARGO_NEXTEST_VERSION: &str = "0.9.154";
+const CARGO_NEXTEST: pins::Artifact = pins::Artifact {
+    url: "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz",
+    sha256: "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31",
 };
 
 /// The Chrome for Testing `chrome-headless-shell` release Conn Server's preview browser pins
@@ -288,6 +300,9 @@ pub struct Layout {
     /// The [`ACTIONLINT`] release development Instances' task checks lint workflows with, on `app-dev` nodes (`None` on
     /// `app-prod`).
     pub actionlint: Option<String>,
+    /// Development-only Rust linker and test runner.
+    pub mold: Option<String>,
+    pub cargo_nextest: Option<String>,
     /// The [`CHROME_HEADLESS_SHELL`] release development Instances' overlay browser tests run, on `app-dev` nodes
     /// (`None` on `app-prod`).
     pub chrome_headless_shell: Option<String>,
@@ -320,13 +335,15 @@ impl Layout {
             conn_server: None,
             nats_server: None,
             actionlint: None,
+            mold: None,
+            cargo_nextest: None,
             chrome_headless_shell: None,
             vp_home_id: vite_plus_home_id(),
             view: view(php.iter().map(|m| m.minor), pins::NODE_VERSION),
         }
     }
 
-    /// The `app-dev` layout serving `runtimes` plus the pinned `nats-server`, `actionlint` and `chrome-headless-shell` and
+    /// The `app-dev` layout serving `runtimes` plus the development test tools and
     /// the Station `station` pins (its archive digest folder).
     ///
     /// Hub pins only the approved Station of its promoted release manifest. Without a pin the layout names no Station:
@@ -339,6 +356,8 @@ impl Layout {
         let mut layout = Self::of(runtimes);
         layout.nats_server = Some(ServerBinary::pinned().version);
         layout.actionlint = Some(ACTIONLINT_VERSION.to_owned());
+        layout.mold = Some(MOLD_VERSION.to_owned());
+        layout.cargo_nextest = Some(CARGO_NEXTEST_VERSION.to_owned());
         layout.chrome_headless_shell = Some(CHROME_HEADLESS_SHELL_VERSION.to_owned());
         layout.conn_server = station.map(|identity| identity.sha256.clone());
         layout
@@ -545,6 +564,29 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
             link(bin("actionlint"), "../actionlint/current/actionlint"),
         ]);
         steps.extend([
+            Step::RuntimeTool(Tool::Mold {
+                root: root.clone(),
+                version: MOLD_VERSION.into(),
+                archive: Download::pinned(&cache_dir, &MOLD),
+            }),
+            link(format!("{root}/mold/current"), MOLD_VERSION),
+            link(bin("mold"), "../mold/current/bin/mold"),
+            link(bin("ld.mold"), "../mold/current/bin/ld.mold"),
+            Step::RuntimeTool(Tool::CargoNextest {
+                root: root.clone(),
+                version: CARGO_NEXTEST_VERSION.into(),
+                archive: Download::pinned(&cache_dir, &CARGO_NEXTEST),
+            }),
+            link(
+                format!("{root}/cargo-nextest/current"),
+                CARGO_NEXTEST_VERSION,
+            ),
+            link(
+                bin("cargo-nextest"),
+                "../cargo-nextest/current/cargo-nextest",
+            ),
+        ]);
+        steps.extend([
             Step::RuntimeTool(Tool::ChromeHeadlessShell {
                 root: root.clone(),
                 version: CHROME_HEADLESS_SHELL_VERSION.into(),
@@ -695,7 +737,7 @@ pub fn uninstall_cache(s: &Settings) -> Vec<Step> {
 }
 
 /// The tool folders whose entries are named by version.
-const TOOL_DIRS: [&str; 14] = [
+const TOOL_DIRS: [&str; 16] = [
     "php",
     "bun",
     "node",
@@ -708,6 +750,8 @@ const TOOL_DIRS: [&str; 14] = [
     "grok",
     "nats-server",
     "actionlint",
+    "mold",
+    "cargo-nextest",
     "chrome-headless-shell",
     "conn-server",
 ];
@@ -1143,6 +1187,12 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
     let last_stations = last_usable_stations(root, keep.conn_server.as_deref());
     let nats_server_desired = keep.nats_server.as_deref().map(single).unwrap_or_default();
     let actionlint_desired = keep.actionlint.as_deref().map(single).unwrap_or_default();
+    let mold_desired = keep.mold.as_deref().map(single).unwrap_or_default();
+    let nextest_desired = keep
+        .cargo_nextest
+        .as_deref()
+        .map(single)
+        .unwrap_or_default();
     let chrome_desired = keep
         .chrome_headless_shell
         .as_deref()
@@ -1161,6 +1211,8 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         ("grok", single(&keep.grok), &none),
         ("nats-server", nats_server_desired, &none),
         ("actionlint", actionlint_desired, &none),
+        ("mold", mold_desired, &none),
+        ("cargo-nextest", nextest_desired, &none),
         ("chrome-headless-shell", chrome_desired, &none),
         (station::DIR_NAME, conn_server_desired, &last_stations),
     ] {
