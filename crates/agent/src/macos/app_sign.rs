@@ -10,9 +10,9 @@
 //! ## Scope
 //!
 //! Closed release signing targets include:
-//! - **Remote Control** (`ApprovedBundle::RemoteControl`) signs its helper first and requires
-//!   Apple notarization of the verified ZIP using the configured `notary_profiles` entry in
-//!   `apple-signing.toml`.
+//! - **Remote Control** (`ApprovedBundle::RemoteControl`) signs the nested helper before the
+//!   outer app with Developer ID and hardened runtime. Fleet releases upload the verified ZIP
+//!   without Apple notarization.
 //! - **Conn Server** (`ApprovedBundle::Station`), with or without Factory Portal
 //!   (zero entitlements, library validation intact, no `signed_cef_runtime`).
 //! - **Orbit Agent** (`ApprovedBundle::OrbitAgent`): `Orbit Agent.app` Darwin Technician bundle
@@ -109,7 +109,6 @@ pub(crate) const TAR_PATH: &str = "/usr/bin/tar";
 pub(crate) const SECURITY_PATH: &str = "/usr/bin/security";
 pub(crate) const CODESIGN_PATH: &str = "/usr/bin/codesign";
 pub(crate) const PLUTIL_PATH: &str = "/usr/bin/plutil";
-const XCRUN_PATH: &str = "/usr/bin/xcrun";
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Bounded timeouts for individual fixed system tool invocations.
@@ -4708,7 +4707,7 @@ fn run_with_controls_inner(
                 "resolved Developer ID signing identity"
             );
             run_app_sign_body(
-                app_order, objects, &scratch, tools, &identity, policy, controls,
+                app_order, objects, &scratch, tools, &identity, team_id, controls,
             )
         }
         SignOrder::Binary(binary_order) => {
@@ -4845,10 +4844,9 @@ fn run_app_sign_body(
     scratch: &SigningScratch,
     tools: ToolContext<'_>,
     identity: &SigningIdentity,
-    policy: &policy_config::AppleSigningPolicy,
+    team_id: &str,
     controls: &RunControls,
 ) -> Result<Value, ActionError> {
-    let team_id = policy.identity.team_id.as_str();
     // 2b. Commander signing requires real physical Mac checks (not a VM, consistent LocalHostName
     // and hostname -s) before touching object storage or archives.
     if order.bundle.requires_signed_cef_runtime() {
@@ -5255,46 +5253,6 @@ fn run_app_sign_body(
 
     // 9. Refuse upload if the order was cancelled or expired while signing/verifying.
     check_not_fenced(controls)?;
-
-    if order.bundle == ApprovedBundle::RemoteControl {
-        // Submit only the sealed, signature-verified archive. Authentication stays in the
-        // signing host's login keychain under a profile from root-owned apple-signing.toml.
-        // Neither the order nor CI can select credentials.
-        let notary_profile = policy.primary_notary_profile().ok_or_else(|| {
-            ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "Remote Control notarization requires a notary_profiles entry in apple-signing.toml",
-            )
-        })?;
-        #[derive(serde::Deserialize)]
-        struct Submission {
-            status: String,
-        }
-        let output = tools.run(
-            XCRUN_PATH,
-            &[
-                "notarytool",
-                "submit",
-                sealed_out_zip_str,
-                "--keychain-profile",
-                notary_profile,
-                "--wait",
-                "--output-format",
-                "json",
-            ],
-            Duration::from_secs(480),
-            error_code::VERIFY_FAILED,
-            "notarize Remote Control",
-        )?;
-        if !matches!(serde_json::from_str::<Submission>(&output.stdout), Ok(result) if result.status == "Accepted")
-        {
-            return Err(ActionError::coded(
-                error_code::VERIFY_FAILED,
-                "Apple did not confirm Remote Control notarization",
-            ));
-        }
-        check_not_fenced(controls)?;
-    }
 
     // 10. Upload immutable verified `in/signed.zip` once (create-once) and confirm digest stability.
     let (uploaded_bytes, uploaded_sha) = objects
@@ -6315,7 +6273,7 @@ mod tests {
             identity: policy_config::AppleSigningIdentity {
                 team_id: TEST_TEAM_ID.to_owned(),
                 certificate_class: "Developer ID Application".to_owned(),
-                notary_profiles: vec!["orbit-notary".to_owned()],
+                notary_profiles: Vec::new(),
             },
         }
     }
@@ -6389,7 +6347,6 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct Faults {
-        reject_notarization: bool,
         managername_output: Option<String>,
         security_output: Option<String>,
         hv_vmm_present: Option<String>,
@@ -6470,7 +6427,6 @@ mod tests {
                             | TAR_PATH
                             | PLUTIL_PATH
                             | CODESIGN_PATH
-                            | XCRUN_PATH
                     )
                 })
                 .map(|rel| env_idx + 1 + rel)
@@ -6508,28 +6464,6 @@ mod tests {
             };
             let fail = |msg: String| ToolRunError::Failed(msg);
             match tool {
-                XCRUN_PATH => {
-                    assert_eq!(&args[..2], ["notarytool", "submit"]);
-                    assert!(args[2].ends_with("/in/signed.zip"));
-                    assert_eq!(
-                        &args[3..],
-                        [
-                            "--keychain-profile",
-                            "orbit-notary",
-                            "--wait",
-                            "--output-format",
-                            "json"
-                        ]
-                    );
-                    if self.faults.reject_notarization {
-                        ok(
-                            r#"{"status":"Invalid","message":"synthetic-private-value"}"#.into(),
-                            "synthetic-private-value".into(),
-                        )
-                    } else {
-                        ok(r#"{"status":"Accepted"}"#.into(), String::new())
-                    }
-                }
                 LAUNCHCTL_PATH => {
                     assert_eq!(args, ["managername"]);
                     let stdout = self
@@ -7126,11 +7060,12 @@ mod tests {
             let params = order_json(bundle, vec![helper], &zip);
             if valid {
                 let rejected = FakeRunner::with_faults(Faults {
-                    reject_notarization: true,
+                    codesign_sign_failure: Some("synthetic-private-value".into()),
                     ..Faults::default()
                 });
                 let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
                 let err = run(&mini_root_host(), &objects, &rejected, &params).unwrap_err();
+                assert_eq!(err.code(), error_code::SIGN_FAILED);
                 assert!(!err.message().contains("synthetic-private-value"));
                 assert!(objects.out_bucket.borrow().is_empty());
             }
@@ -7141,6 +7076,27 @@ mod tests {
                 let receipt: AppSignReceipt = serde_json::from_value(result.unwrap()).unwrap();
                 assert_eq!(receipt.signed_helpers, [helper]);
                 assert_eq!(receipt.team_id, TEST_TEAM_ID);
+                let calls = runner.calls.borrow();
+                assert!(
+                    !calls
+                        .iter()
+                        .flatten()
+                        .any(|arg| Path::new(arg).ends_with("xcrun")),
+                    "Remote Control fleet signing must not invoke xcrun"
+                );
+                let count_calls = |flags: &[&str]| {
+                    calls
+                        .iter()
+                        .filter(|call| call.windows(flags.len()).any(|args| args == flags))
+                        .count()
+                };
+                assert_eq!(count_calls(&["--options", "runtime", "--timestamp"]), 2);
+                assert_eq!(count_calls(&["--verify", "--strict", "--deep"]), 2);
+                let uploaded = objects.out_bucket.borrow();
+                let signed_zip = uploaded
+                    .get(receipt.output.object.as_str())
+                    .expect("uploaded ZIP");
+                assert_eq!(receipt.sha256.as_str(), sha256_bytes(signed_zip));
                 assert_eq!(
                     *runner.signed_order.borrow(),
                     vec![
@@ -7152,13 +7108,11 @@ mod tests {
                     ]
                 );
             } else {
-                assert!(
-                    !result
-                        .unwrap_err()
-                        .message()
-                        .contains("synthetic-private-value")
-                );
+                let err = result.unwrap_err();
+                assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+                assert!(!err.message().contains("synthetic-private-value"));
                 assert!(runner.signed_order.borrow().is_empty());
+                assert!(objects.out_bucket.borrow().is_empty());
             }
         }
     }

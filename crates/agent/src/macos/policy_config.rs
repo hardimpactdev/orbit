@@ -98,12 +98,6 @@ impl AppleSigningPolicy {
         }
         Ok(())
     }
-
-    /// Returns the first configured notarization keychain profile, if any.
-    #[must_use]
-    pub(crate) fn primary_notary_profile(&self) -> Option<&str> {
-        self.identity.notary_profiles.first().map(String::as_str)
-    }
 }
 
 /// Root-owned `ios-delivery.toml` (`schema = 1`).
@@ -689,7 +683,7 @@ notary_profiles = ["release-notary"]
             .expect("load apple-signing")
             .expect("present");
         assert_eq!(signing.identity.team_id, "TEAMID1234");
-        assert_eq!(signing.primary_notary_profile(), Some("release-notary"));
+        assert_eq!(signing.identity.notary_profiles, ["release-notary"]);
 
         write_policy(
             dir.path(),
