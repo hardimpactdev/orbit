@@ -111,6 +111,7 @@ struct Fixture {
     account: Account,
     pins: [Pin; 4],
     listener: TcpListener,
+    process_args: Option<String>,
 }
 
 impl HostSystem for Fixture {
@@ -132,7 +133,7 @@ impl Manager for Fixture {
     fn startup_timeout(&self) -> Duration {
         Duration::ZERO
     }
-    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str> {
+    fn inspect(&self, service: &Station) -> Result<Option<Running>, &'static str> {
         if fs::remove_file(self.dir.path().join("replaced")).is_ok() {
             self.process.borrow_mut().pid += 1;
         }
@@ -148,25 +149,35 @@ impl Manager for Fixture {
                 fs::remove_file(&exe).unwrap();
             }
             symlink(&p.binary, exe).unwrap();
-            fs::write(
-                dir.join("cmdline"),
-                format!("conn-server\0serve\0--port\0{}\0", p.bind.1),
-            )
-            .unwrap();
+            let args = self
+                .process_args
+                .clone()
+                .unwrap_or_else(|| format!("--port\0{}", p.bind.1));
+            fs::write(dir.join("cmdline"), format!("conn-server\0serve\0{args}\0")).unwrap();
             fs::write(
                 dir.join("environ"),
                 format!(
-                    "T3CODE_HOST={}\0PATH={}\0SHELL={}\0ORBIT_CONN_SHELL={}\0",
+                    "T3CODE_HOST={}\0T3CODE_PORT={}\0PATH={}\0SHELL={}\0ORBIT_CONN_SHELL={}\0",
                     p.bind.0.unwrap(),
+                    p.bind.1,
                     p.path,
                     p.shell,
                     p.original_shell.as_deref().unwrap_or("/bin/bash")
                 ),
             )
             .unwrap();
+            if self.failure.get() == "environ" {
+                fs::remove_file(dir.join("environ")).unwrap();
+            }
+            if self.failure.get() == "exe" {
+                fs::remove_file(dir.join("exe")).unwrap();
+            }
             return read_process(service, p.pid, &dir, false).map(Some);
         }
-        Ok(Some(p.clone()))
+        Ok(Some(Running {
+            binary: p.binary.clone(),
+            checked: Ok(p.clone()),
+        }))
     }
     fn control(&self, s: &Station, args: &[&str]) -> Result<String, &'static str> {
         match args {
@@ -291,6 +302,7 @@ exec /bin/sh -c "$2"
         Self {
             dir,
             listener,
+            process_args: None,
             account,
             units: RefCell::new(vec![unit]),
             process: RefCell::new(Process {
@@ -356,7 +368,9 @@ exec /bin/sh -c "$2"
                 |settings,node,key| {
                     let mut state=crate::observer::state::observe(settings,node,key);
                     if pin.is_some() {
-                        state.station_observation.as_mut().unwrap().host = host.observe_station();
+                        let observation = state.station_observation.as_mut().unwrap();
+                        observation.host = host.observe_station().unwrap();
+                        observation.host_absent = observation.host.is_none();
                     }
                     state
                 },
@@ -828,7 +842,9 @@ fn host_station_cutover_verified_atomic_independent_and_quiet() {
         base.join("proc/888/exe"),
     )
     .unwrap();
-    let before = f.serve(READY, || f.host().observe_station()).unwrap();
+    let before = f
+        .serve(READY, || f.host().observe_station().unwrap())
+        .unwrap();
     assert_eq!(before.active.as_deref(), Some(LEGACY));
     assert!(before.healthy);
     f.adopt(&pin, &[IDLE, READY].concat()).unwrap();
@@ -847,7 +863,9 @@ fn host_station_cutover_verified_atomic_independent_and_quiet() {
         assert_eq!(fs::read_to_string(dropin.join(file)).unwrap(), "preserve");
     }
     f.adopt(&pin, READY).unwrap();
-    let observed = f.serve(READY, || f.host().observe_station()).unwrap();
+    let observed = f
+        .serve(READY, || f.host().observe_station().unwrap())
+        .unwrap();
     assert_eq!(observed.active, Some(pin.identity.sha256));
     assert!(observed.healthy && observed.pending.is_none());
     assert_eq!(f.restarts.get(), 1);
@@ -901,7 +919,7 @@ fn host_station_cutover_restores_exact_link_restarts_and_verifies_recovery() {
         let recovered = failure != "rollback";
         let report = f
             .serve(if recovered { READY } else { &[] }, || {
-                f.host().observe_station()
+                f.host().observe_station().unwrap()
             })
             .unwrap();
         assert_eq!(report.active.as_deref(), recovered.then_some(LEGACY));
@@ -950,6 +968,127 @@ fn host_station_safety_defers_both_paths_until_scoped_session_is_idle() {
 }
 
 #[test]
+fn host_station_safety_identifies_running_release_even_when_cutover_is_unsafe() {
+    let f = Fixture::new(false);
+    let pin = f.standalone(true);
+    let current = f.dir.path().join("conn-server/current");
+    let previous = fs::read_link(&current).unwrap();
+    let other = f.dir.path().join("conn-server").join("b".repeat(64));
+    fs::create_dir(&other).unwrap();
+    fs::copy(previous.join("conn-server"), other.join("conn-server")).unwrap();
+    for failure in ["link", "environ", "exe"] {
+        f.failure.set(failure);
+        let target = if failure == "link" { &other } else { &previous };
+        fs::remove_file(&current).unwrap();
+        symlink(target, &current).unwrap();
+        let host = f.host();
+        let report = host.observe_station().unwrap().unwrap();
+        assert_eq!(
+            report.active.as_deref(),
+            (failure != "exe").then_some(LEGACY)
+        );
+        assert!(!report.healthy);
+        assert_eq!(host.adopt_station(&pin), Err(UNAVAILABLE));
+        assert_eq!(fs::read_link(&current).unwrap(), *target);
+        assert_eq!(f.restarts.get(), 0);
+    }
+    fs::remove_file(current).unwrap();
+    assert!(f.host().observe_station().is_err());
+    f.units.borrow_mut().clear();
+    assert_eq!(f.host().observe_station(), Ok(None));
+}
+
+#[tokio::test]
+async fn host_station_replay_uses_the_running_listener_for_authenticated_catalog_delivery() {
+    use axum::{
+        Json, Router,
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let mut f = Fixture::new(false);
+    f.standalone(true);
+    f.units.borrow_mut()[0].program.truncate(2);
+    // A user drop-in can specify the tunnel address and port in the process
+    // environment even though neither is in the base descriptor.
+    f.process_args = Some(String::new());
+    let tunnel = Ipv4Addr::new(192, 0, 2, 10);
+    f.process.borrow_mut().bind = (Some(tunnel), 47001);
+    {
+        let mut host = f.host();
+        assert_eq!(host.prompt_target("fixture").unwrap_err(), UNAVAILABLE);
+        host.wireguard = Box::new(move || Some(tunnel));
+        assert_eq!(
+            host.prompt_target("fixture").unwrap().1,
+            SocketAddrV4::new(tunnel, 47001)
+        );
+    }
+    // --listen overrides both environment values for the actual HTTP delivery.
+    let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+    f.process_args = Some(format!("--listen\0{}", listener.local_addr().unwrap()));
+    assert_eq!(
+        discover(&f).unwrap().unwrap().station.port,
+        conn_guest::PORT
+    );
+    assert!(
+        f.host()
+            .host_prompt("unrelated")
+            .err()
+            .unwrap()
+            .starts_with("conn.environment_mismatch:")
+    );
+    let posts = Arc::new(AtomicUsize::new(0));
+    let count = posts.clone();
+    let router = Router::new()
+        .route(
+            "/.well-known/t3/environment",
+            get(|headers: HeaderMap| async move {
+                assert!(!headers.contains_key("authorization"));
+                Json(json!({"environmentId":"fixture"}))
+            }),
+        )
+        .route(
+            "/api/orbit/model-catalog",
+            post(
+                move |headers: HeaderMap, Json(request): Json<Value>| async move {
+                    assert!(headers["authorization"] == "Bearer synthetic-private");
+                    assert_eq!(request["environmentId"], "fixture");
+                    assert_eq!(request["revision"], 7);
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"revision":7,"applied":true}))
+                },
+            ),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let relay = orbit_agent::conn_relay::Relay::new(
+        crate::observer::conn::Guests(ctx().roles),
+        "/srv/workspace",
+    )
+    .unwrap();
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/ai-router-models.json"
+    ))
+    .unwrap();
+    let call = orbit_proto::rpc::ModelCatalogDeliver {
+        instance_id: None,
+        environment_id: "fixture".into(),
+        catalog: serde_json::from_value(fixture["list"]["answer"]["catalog"].clone()).unwrap(),
+    };
+    let ack = relay
+        .model_catalog_deliver(call, move |environment| f.host().host_prompt(environment))
+        .await
+        .unwrap();
+    assert_eq!(ack.revision, 7);
+    assert!(ack.applied);
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[test]
 fn host_station_address_reads_the_running_process_and_rejects_stale_identity() {
     let f = Fixture::new(false);
     f.standalone(true);
@@ -968,7 +1107,10 @@ fn host_station_address_reads_the_running_process_and_rejects_stale_identity() {
         .unwrap();
     let pid = child.id();
     let dir = PathBuf::from(format!("/proc/{pid}"));
-    let process = read_process(&service, pid, &dir, false).unwrap();
+    let process = read_process(&service, pid, &dir, false)
+        .unwrap()
+        .checked
+        .unwrap();
     let mut host = f.host();
     host.wireguard = Box::new(|| Some(Ipv4Addr::new(192, 0, 2, 10)));
     assert_eq!(
@@ -1003,7 +1145,9 @@ fn host_station_safety_preserves_environment_and_cli_failures_without_secrets() 
     assert_eq!(f.adopt(&pin, READY), Err("conn.provider_auth_failed"));
     assert_eq!(fs::read_link(current).unwrap(), old);
     assert_eq!(f.restarts.get(), 0);
-    let state = f.serve(READY, || f.host().observe_station()).unwrap();
+    let state = f
+        .serve(READY, || f.host().observe_station().unwrap())
+        .unwrap();
     assert_eq!(state.pending, Some(HostStationPending::Failed));
     assert!(
         !serde_json::to_string(&state)

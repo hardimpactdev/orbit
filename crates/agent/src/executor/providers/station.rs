@@ -35,6 +35,9 @@ fn replace_link(current: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 fn release(binary: &Path) -> Option<&str> {
+    if binary.file_name()? != "conn-server" {
+        return None;
+    }
     let id = binary.parent()?.file_name()?.to_str()?;
     // The standalone installer also names builds <version>-station-<short commit>.
     (runtime::station::is_station_id(id)
@@ -47,25 +50,24 @@ fn release(binary: &Path) -> Option<&str> {
 }
 
 impl Host<'_> {
-    fn managed_service(&self) -> Result<Station, &'static str> {
+    fn managed_service(&self) -> Result<Option<Station>, &'static str> {
         if Target::native() != Some(Target::LinuxX64) {
             return Err(UNAVAILABLE);
         }
-        let service = discover(self.host)?.ok_or("conn.host_station_missing")?;
+        let Some(service) = discover(self.host)? else {
+            return Ok(None);
+        };
         let root = self.opt.join("conn-server");
         if service.station.binary != root.join("current/conn-server")
             || !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir())
         {
             return Err(UNAVAILABLE);
         }
-        Ok(service)
+        Ok(Some(service))
     }
 
-    fn release<'a>(&self, process: &'a Process) -> Option<&'a str> {
-        let binary = process
-            .binary
-            .strip_prefix(self.opt.join("conn-server"))
-            .ok()?;
+    fn release<'a>(&self, binary: &'a Path) -> Option<&'a str> {
+        let binary = binary.strip_prefix(self.opt.join("conn-server")).ok()?;
         release(binary)
     }
 
@@ -73,31 +75,34 @@ impl Host<'_> {
         self.pending.with_file_name("host-station.pending")
     }
 
-    pub(crate) fn observe_station(&self) -> Option<HostStationObservation> {
-        let service = self.managed_service().ok()?;
+    pub(crate) fn observe_station(&self) -> Result<Option<HostStationObservation>, &'static str> {
+        let Some(service) = self.managed_service()? else {
+            return Ok(None);
+        };
         let pending = match fs::read(self.outcome_path()) {
             Ok(raw) => Some(serde_json::from_slice(&raw).unwrap_or(HostStationPending::Unknown)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => Some(HostStationPending::Unknown),
         };
-        let process = match self.manager.process(&service) {
-            Ok(None) if pending.is_none() => return None,
+        let running = match self.manager.inspect(&service) {
+            Ok(None) if pending.is_none() => return Ok(None),
             result => result.ok().flatten(),
         };
-        let active = process
+        let active = running
             .as_ref()
-            .and_then(|p| self.release(p))
+            .and_then(|r| self.release(&r.binary))
             .map(str::to_owned);
         let healthy = active.is_some()
-            && process.as_ref().is_some_and(|p| {
-                self.endpoint(p).is_ok_and(|at| healthy(&service, at))
-                    && self.manager.process(&service).ok().flatten().as_ref() == Some(p)
+            && running.and_then(|r| r.checked.ok()).is_some_and(|p| {
+                !p.needs_reload
+                    && self.endpoint(&p).is_ok_and(|at| healthy(&service, at))
+                    && self.manager.process(&service).ok().flatten().as_ref() == Some(&p)
             });
-        Some(HostStationObservation {
+        Ok(Some(HostStationObservation {
             active,
             healthy,
             pending,
-        })
+        }))
     }
 
     pub(crate) fn adopt_station(&self, pin: &StationPin) -> Result<(), &'static str> {
@@ -132,9 +137,9 @@ impl Host<'_> {
     fn cutover(&self, pin: &StationPin) -> Result<(), &'static str> {
         pin.validate()
             .map_err(|_| "conn.host_station_pin_invalid")?;
-        let service = self.managed_service()?;
+        let service = self.managed_service()?.ok_or("conn.host_station_missing")?;
         let process = self.manager.process(&service)?.ok_or(UNAVAILABLE)?;
-        let previous = self.release(&process).ok_or(IDENTITY)?;
+        let previous = self.release(&process.binary).ok_or(IDENTITY)?;
         let at = self.endpoint(&process)?;
         let root = self.opt.join("conn-server");
         let current = root.join("current");

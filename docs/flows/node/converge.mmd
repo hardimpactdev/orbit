@@ -76,7 +76,7 @@ sequenceDiagram
     %%> - a converge that sends `dns` carries the verified `orbit-dns` build in `dns` (commit, SHA-256 and a download URL only that node can use); without a release origin or build it carries none and the node keeps the DNS it serves
     %%> - every role is applied again when the node's role settings or certificates differ from what the node reports; only the app roles (`app-dev`, `app-prod`) are applied again when its PHP and Bun runtime set differs
     %%> - a role whose own inputs match gets no work, so a new promoted release, or a carried artifact the node already runs at an older revision, leaves in-sync roles untouched
-    %%> - For online Linux nodes, compare each installed standalone Station and each app-dev runtime independently against the same verified release. Schedule host work even with no roles. Keep reported active releases in storage until superseded.
+    %%> - For online Linux nodes, compare each installed standalone Station and each app-dev runtime independently against the same verified release. Schedule host work even with no roles. If a probe cannot identify the running release, keep the last known release in storage until the agent confirms replacement or removal. Use only current observations to plan work.
     %%> - the host needs work when its firewall policy does not match the Gateway's transport ports or needs a reconcile, or when unattended apt upgrades are still on
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
     %%> - a pinned agent Tool matches when the online node reports the desired runtime version and the confirmed binary digest
@@ -150,7 +150,7 @@ sequenceDiagram
         alt Busy or uncertain process, endpoint or turn activity
           %% path: host-station-deferred
           Note over N: Keep the running service and defer until a later pass
-          %%> - Provider refresh uses the same service address and idle check before restarting. A new turn can start after this check.
+          %%> - After admitting an order, Hub schedules a follow-up even in webhook mode. It retries with backoff until the service is current. Provider refresh uses the same service address and idle check before restarting. A new turn can start after this check.
         else Idle and still the same process
           Note over N: Switch the host link and try-restart conn-server.service
           alt Restart, process identity or health check fails
@@ -160,7 +160,7 @@ sequenceDiagram
           else Replacement is healthy
             %% path: host-station-ready
             Note over GW,N: Report the running release and replay the authenticated model catalog
-            %%> - Retry failed deliveries. Skip unchanged healthy services and acknowledged catalogs.
+            %%> - Send the catalog to the running process’s verified address and port. Retry failed deliveries. Skip unchanged healthy services and acknowledged catalogs.
           end
         end
       end

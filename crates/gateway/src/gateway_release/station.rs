@@ -906,6 +906,13 @@ pub(crate) struct ReconcileReport {
 }
 
 impl ReconcileReport {
+    fn outcome(&self) -> ReconcileOutcome {
+        match self.retry_after {
+            Some(delay) => ReconcileOutcome::RetryAfter(delay),
+            None => ReconcileOutcome::Idle,
+        }
+    }
+
     /// Whether the active Station has reached every eligible Linux node: each is verified
     /// current, with no running Instance deferred on an older Station. A matching host digest alone
     /// never completes the rollout.
@@ -1033,10 +1040,7 @@ async fn reconcile_once(
         );
     }
 
-    match report.retry_after {
-        Some(delay) => ReconcileOutcome::RetryAfter(delay),
-        None => ReconcileOutcome::Idle,
-    }
+    report.outcome()
 }
 
 async fn publish_and_prune_linux_station(
@@ -1580,6 +1584,9 @@ where
                     .record_admitted(&node.name, &target_digest, op_id);
                 admitted.start(gateway);
                 report.admitted_operations.push((node.name, op_id));
+                // Admission is asynchronous. In webhook mode there may be no
+                // other wake to observe the receipt and apply retry backoff.
+                merge_retry(&mut report.retry_after, OBSERVE_RETRY_DELAY);
             }
             Err(err) if err.status() == StatusCode::CONFLICT => {
                 report.skipped_busy.push(node.name);
@@ -2441,6 +2448,7 @@ mod tests {
     ) -> StationObservation {
         StationObservation {
             host: None,
+            host_absent: false,
             provider_cli_pending: false,
             install,
             active: Some(active.to_owned()),
@@ -2549,13 +2557,50 @@ mod tests {
                 _ => report(name, "old", true),
             }
         }
-        let backoff = Mutex::new(RolloutBackoff::default());
-        let first = rollout_pass(&state, &backoff, now).await;
-        assert_eq!(first.admitted_operations.len(), 1);
-        assert_eq!(first.admitted_operations[0].0, "solo");
+        // A single webhook starts the worker. Advance the test clock only by
+        // delays requested by the worker, with no external wake after admission.
+        let worker = ReconcileCoordinator::new();
+        let passes = Mutex::new(Vec::new());
+        let at = Mutex::new(now);
+        assert!(worker.try_enter());
+        worker
+            .run_loop(|| async {
+                let when = *at.lock().unwrap();
+                let pass = rollout_pass(&state, &worker.backoff, when).await;
+                let mut receipt = None;
+                if let Some((name, id)) = pass.admitted_operations.first() {
+                    assert_eq!(name, "solo");
+                    assert_eq!(pass.admitted_operations.len(), 1);
+                    receipt = Some(finished(&state, &id.to_string()).await);
+                }
+                let outcome = pass.outcome();
+                let mut history = passes.lock().unwrap();
+                history.push((pass, receipt));
+                assert!(history.len() <= 6, "worker did not settle");
+                match outcome {
+                    ReconcileOutcome::RetryAfter(delay) => {
+                        *at.lock().unwrap() += TimeDelta::from_std(delay).unwrap();
+                        ReconcileOutcome::RetryAfter(Duration::ZERO)
+                    }
+                    ReconcileOutcome::Idle => ReconcileOutcome::Idle,
+                }
+            })
+            .await;
+        let passes = passes.into_inner().unwrap();
+        let [
+            (first, Some(busy)),
+            (after, None),
+            (retry, Some(failed)),
+            (wait, None),
+            (recovery, Some(done)),
+            (quiet, None),
+        ] = passes.as_slice()
+        else {
+            panic!("expected busy, failed and successful admissions with follow-ups");
+        };
         assert_eq!(first.skipped_offline, ["offline"]);
         assert_eq!(first.skipped_converged, ["current"]);
-        let busy = finished(&state, &first.admitted_operations[0].1.to_string()).await;
+        assert_eq!(first.retry_after, Some(OBSERVE_RETRY_DELAY));
         assert_eq!(busy["status"], "succeeded");
         assert_eq!(
             busy["result"]["nodes"]["solo"]["problems"],
@@ -2570,24 +2615,21 @@ mod tests {
         assert_eq!(order.params["host_station"], true);
         assert_eq!(order.params["station"]["sha256"], identity.sha256);
         assert!(order.params.get("instances").is_none());
-        let after = rollout_pass(&state, &backoff, now + TimeDelta::seconds(1)).await;
         assert_eq!(after.skipped_backoff, ["solo"]);
-        let retry = rollout_pass(&state, &backoff, now + TimeDelta::minutes(10)).await;
+        assert_eq!(after.retry_after, Some(BACKOFF_INITIAL));
+        assert_eq!(wait.retry_after, Some(2 * BACKOFF_INITIAL));
+        assert_eq!(quiet.retry_after, None);
+        assert!(!worker.in_flight.load(Ordering::Acquire));
         assert_eq!(retry.admitted_operations.len(), 1);
-        let failed = finished(&state, &retry.admitted_operations[0].1.to_string()).await;
         assert_eq!(failed["status"], "failed");
         assert_eq!(
             failed["result"]["nodes"]["solo"]["error_code"],
             "conn.host_station_restart_failed"
         );
-        let wait = rollout_pass(&state, &backoff, now + TimeDelta::minutes(11)).await;
         assert_eq!(wait.states["solo"], StationRollout::Failed);
         assert_eq!(wait.skipped_backoff, ["solo"]);
-        let recovery = rollout_pass(&state, &backoff, now + TimeDelta::minutes(21)).await;
         assert_eq!(recovery.admitted_operations.len(), 1);
-        let done = finished(&state, &recovery.admitted_operations[0].1.to_string()).await;
         assert_eq!(done["status"], "succeeded");
-        let quiet = rollout_pass(&state, &backoff, now + TimeDelta::minutes(22)).await;
         assert!(quiet.admitted_operations.is_empty());
         assert_eq!(quiet.states["solo"], StationRollout::Current);
     }
@@ -2737,6 +2779,7 @@ mod tests {
             None,
             Some(StationObservation {
                 host: None,
+                host_absent: false,
                 provider_cli_pending: false,
                 install: StationInstall::Missing,
                 active: None,

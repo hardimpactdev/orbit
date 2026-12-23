@@ -716,6 +716,7 @@ mod tests {
         let mut s = state();
         s.station_observation = Some(StationObservation {
             host: None,
+            host_absent: false,
             provider_cli_pending: false,
             install: StationInstall::Mismatched,
             active: Some("0.7.7".into()),

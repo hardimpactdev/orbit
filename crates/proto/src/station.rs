@@ -238,6 +238,10 @@ pub struct StationObservation {
     /// and when the service is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostStationObservation>,
+    /// The agent confirmed no standalone service. A missing host observation alone
+    /// can also mean an older agent or an unreadable unit and cannot release an S3 pin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_absent: bool,
     /// Local provider work still needs a node order, even on a host without roles.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_cli_pending: bool,
@@ -340,6 +344,7 @@ mod tests {
         use serde_json::json;
         for wire in [
             json!({"install":"missing"}),
+            json!({"install":"missing","host_absent":true}),
             json!({"install":"missing","host":{"healthy":false,"pending":"failed"}}),
             json!({"install":"missing","host":{"active":"0.7.7-station-4ca9442a0171","healthy":false,"pending":"probe_failed"}}),
             json!({"install":"current","active":"runtime","host":{"active":"other","healthy":true,"pending":"busy"},"instances":{"1":{"state":"current","target":"runtime"}}}),

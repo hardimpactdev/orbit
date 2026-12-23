@@ -96,11 +96,23 @@ struct Process {
     needs_reload: bool,
 }
 
+// The MainPID executable can still identify a live release when its link or
+// environment cannot be verified. Only a fully checked process permits action.
+struct Running {
+    binary: PathBuf,
+    checked: Result<Process, &'static str>,
+}
+
 trait Manager {
     fn startup_timeout(&self) -> Duration {
         Duration::from_secs(30)
     }
-    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str>;
+    fn inspect(&self, service: &Station) -> Result<Option<Running>, &'static str>;
+    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str> {
+        self.inspect(service)?
+            .map(|running| running.checked)
+            .transpose()
+    }
     fn control(&self, service: &Station, args: &[&str]) -> Result<String, &'static str>;
 }
 
@@ -122,7 +134,7 @@ impl Manager for Systemd {
         Ok(out.stdout_lossy())
     }
 
-    fn process(&self, service: &Station) -> Result<Option<Process>, &'static str> {
+    fn inspect(&self, service: &Station) -> Result<Option<Running>, &'static str> {
         let out = self.control(
             service,
             &[
@@ -170,15 +182,30 @@ fn read_process(
     pid: u32,
     dir: &Path,
     needs_reload: bool,
-) -> Result<Process, &'static str> {
+) -> Result<Running, &'static str> {
     let binary = fs::read_link(dir.join("exe")).map_err(|_| UNAVAILABLE)?;
-    if fs::metadata(dir).map_err(|_| UNAVAILABLE)?.uid() != service.station.account.uid
-        || binary
-            != service
-                .station
-                .binary
-                .canonicalize()
-                .map_err(|_| UNAVAILABLE)?
+    if fs::metadata(dir).map_err(|_| UNAVAILABLE)?.uid() != service.station.account.uid {
+        return Err(UNAVAILABLE);
+    }
+    Ok(Running {
+        checked: check_process(service, pid, dir, needs_reload, binary.clone()),
+        binary,
+    })
+}
+
+fn check_process(
+    service: &Station,
+    pid: u32,
+    dir: &Path,
+    needs_reload: bool,
+    binary: PathBuf,
+) -> Result<Process, &'static str> {
+    if binary
+        != service
+            .station
+            .binary
+            .canonicalize()
+            .map_err(|_| UNAVAILABLE)?
     {
         return Err(UNAVAILABLE);
     }
@@ -471,6 +498,33 @@ impl Host<'_> {
         }
         fs::remove_file(&self.pending).map_err(|_| PENDING)?;
         Ok(())
+    }
+
+    fn prompt_target(&self, environment: &str) -> Result<(HostStation, SocketAddrV4), String> {
+        let (station, scope) = host::locate_service(self.host, environment)?;
+        let service = Station {
+            station,
+            user: matches!(scope, RunAs::Owner(_)),
+            configured_path: None,
+            shell: None,
+        };
+        // A drop-in may override the base descriptor. Use the same verified
+        // MainPID and effective listener as adoption and provider refresh.
+        let process = self.manager.process(&service)?.ok_or(UNAVAILABLE)?;
+        let at = self.endpoint(&process)?;
+        Ok((service.station, at))
+    }
+
+    pub(super) fn host_prompt(
+        &self,
+        environment: &str,
+    ) -> Result<orbit_agent::conn_relay::Session, String> {
+        let (station, at) = self.prompt_target(environment)?;
+        conn_guest::relay_session(
+            &|args| station.cli(args),
+            format!("http://{at}"),
+            orbit_agent::conn_relay::Access::Prompt,
+        )
     }
 
     fn endpoint(&self, process: &Process) -> Result<SocketAddrV4, &'static str> {

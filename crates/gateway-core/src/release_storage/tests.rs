@@ -2763,6 +2763,12 @@ async fn station_prune(standalone: bool) {
                 assert!(protected.errors.is_empty());
                 assert!(protected.artifacts[0].pinned_revisions.contains(&commits[1]));
                 node_states.record(node_report.clone(), prune_now);
+                // An unreadable MainPID does not prove that the old release stopped.
+                let mut uncertain = node_report.clone();
+                let host = uncertain.station_observation.as_mut().unwrap().host.as_mut().unwrap();
+                host.active = None;
+                host.healthy = false;
+                node_states.record(uncertain, prune_now);
             }
             // Prune past the 10-minute grace window with `node_states`: commits[2..=6] are Top-5,
             // commits[6] is active pin, and commits[0] is protected by dev-host-1! Only commits[1]

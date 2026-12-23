@@ -102,7 +102,10 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         observe_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref());
     let host = crate::executor::providers::Host::live(s);
     station_observation.provider_cli_pending = host.needs_work();
-    station_observation.host = host.observe_station();
+    if let Ok(service) = host.observe_station() {
+        station_observation.host_absent = service.is_none();
+        station_observation.host = service;
+    }
     NodeState {
         apt_auto_upgrades_disabled: Some(crate::host_maintenance::apt_auto_upgrades_disabled()),
         fleet_root_ca_sha256: Some(fleet_root_ca::observed_sha256(&Files::system(), &s.prefix)),
@@ -344,6 +347,7 @@ fn observe_station_at(
         digest,
         StationObservation {
             host: None,
+            host_absent: false,
             provider_cli_pending: false,
             install,
             active,
