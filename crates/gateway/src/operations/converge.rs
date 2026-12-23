@@ -612,9 +612,7 @@ async fn prepare(
         .is_online(&target.node)
         .then(|| state.node_states.latest(&target.node))
         .flatten();
-    let station = orbit_gateway_core::converge::station_target(&node, observed.as_ref())
-        .await
-        .map_err(db_err)?;
+    let station = crate::gateway_release::station::station_target(&node, observed.as_ref()).await?;
     let desired = Desired {
         roles: target.roles.iter().map(|(r, _)| r.clone()).collect(),
         tools: desired_tools(&tools),

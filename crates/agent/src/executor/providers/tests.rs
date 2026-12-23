@@ -263,6 +263,7 @@ impl Fixture {
         fs::write(
             &cli,
             r#"#!/bin/sh
+if [ "$1" = --version ]; then echo station; exit 0; fi
 [ "$3" = issue ] || exit 1
 if [ -f "$HOME/replace" ]; then mv "$HOME/replace" "$HOME/replaced"; fi
 if [ -f "$HOME/refuse" ]; then echo synthetic-private >&2; exit 1; fi
@@ -762,7 +763,11 @@ impl Fixture {
         symlink(&prior, host.join("current")).unwrap();
         self.units.borrow_mut()[0].program[0] =
             host.join("current/conn-server").display().to_string();
+        self.candidate(smoke, "first")
+    }
 
+    fn candidate(&self, smoke: bool, revision: &str) -> StationPin {
+        let dir = self.dir.path();
         let build = dir.join("build");
         for file in [
             "chrome.json",
@@ -774,16 +779,14 @@ impl Fixture {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "{}").unwrap();
         }
+        fs::write(build.join("revision"), revision).unwrap();
         let binary = build.join("conn-server");
-        fs::write(
-            &binary,
-            if smoke {
-                "#!/bin/sh\necho station\n"
-            } else {
-                "#!/bin/sh\nexit 1\n"
-            },
-        )
-        .unwrap();
+        if smoke {
+            // This binary must issue the scoped session for the next upgrade.
+            fs::copy(dir.join("fixture-cli"), &binary).unwrap();
+        } else {
+            fs::write(&binary, "#!/bin/sh\nexit 1\n").unwrap();
+        }
         fs::set_permissions(binary, fs::Permissions::from_mode(0o755)).unwrap();
         let archive = dir.join("candidate.tar.gz");
         let gz = flate2::write::GzEncoder::new(
@@ -795,7 +798,7 @@ impl Fixture {
         tar.into_inner().unwrap().finish().unwrap();
         let sha256 = orbit_agent_tools::agent_install::runtime::sha256_file(&archive).unwrap();
         let bytes = fs::metadata(&archive).unwrap().len();
-        fs::rename(archive, dir.join("cache").join(&sha256)).unwrap();
+        fs::rename(archive, dir.join("host-station.tar.gz")).unwrap();
         StationPin {
             identity: StationIdentity {
                 commit: "b".repeat(40),
@@ -832,7 +835,7 @@ fn host_station_cutover_verified_atomic_independent_and_quiet() {
             &base.join("runtime"),
             &root,
             id,
-            &base.join("cache").join(&pin.identity.sha256),
+            &base.join("host-station.tar.gz"),
         )
         .unwrap();
     }
@@ -869,6 +872,46 @@ fn host_station_cutover_verified_atomic_independent_and_quiet() {
     assert_eq!(observed.active, Some(pin.identity.sha256));
     assert!(observed.healthy && observed.pending.is_none());
     assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn host_station_cutover_roleless_pins_leave_shared_archives_alone() {
+    let f = Fixture::new(false);
+    assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
+    let base = f.dir.path();
+    let cache = base.join("cache");
+    let mut pin = f.standalone(true);
+    // The same Station may be cached for an Instance. Only the standalone
+    // staging file belongs to this order.
+    let shared = cache.join(&pin.identity.sha256);
+    fs::copy(base.join("host-station.tar.gz"), &shared).unwrap();
+    let snapshot = || {
+        fs::read_dir(&cache)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = snapshot();
+    assert!(before.len() > 1);
+    for revision in ["first", "second", "third"] {
+        if revision != "first" {
+            let next = f.candidate(true, revision);
+            assert_ne!(next.identity.sha256, pin.identity.sha256);
+            pin = next;
+        }
+        let (receipt, guests) = f.order(&[], &[READY, IDLE, READY, READY].concat(), Some(&pin));
+        assert!(guests.is_empty());
+        assert_eq!(
+            receipt["state"]["station_observation"]["host"]["active"],
+            pin.identity.sha256
+        );
+        assert!(!base.join("host-station.tar.gz").exists());
+        assert_eq!(snapshot(), before);
+    }
+    assert_eq!(f.restarts.get(), 4);
 }
 
 #[test]

@@ -1022,10 +1022,10 @@ async fn record_state(
             .is_none_or(|before| before.vm_templates != observed.vm_templates);
     let change = state.node_states.record_report(observed, at);
     // The online wake may have run before the first usable host report, or
-    // rollout may have gone idle while the unit was unreadable. In webhook
-    // mode there is no periodic pass. Wake only after publishing the new state.
+    // a settled service may have changed releases or recovered from an unreadable unit.
+    // Webhook mode has no periodic pass. Wake only after publishing the new state.
     if queue_events
-        && change.host_became_available
+        && change.host_revision_changed
         && node.agent
         && node.platform == "linux"
         && state.presence.is_online(&node.name)

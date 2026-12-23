@@ -46,12 +46,15 @@ struct Received {
 
 pub(crate) struct ReportChange {
     pub changed: bool,
-    pub host_became_available: bool,
+    pub host_revision_changed: bool,
 }
 
 impl Received {
-    fn host_available(&self) -> bool {
-        standalone(Some(&self.state)).is_some_and(|host| host.active.is_some() && host.healthy)
+    fn healthy_host_revision(&self) -> Option<&str> {
+        standalone(Some(&self.state))
+            .filter(|host| host.healthy)?
+            .active
+            .as_deref()
     }
 
     fn new(state: NodeState, at: DateTime<Utc>, previous: Option<&Self>) -> Self {
@@ -134,9 +137,13 @@ impl NodeStates {
         // while only a KV report can wake it after the online transition.
         let change = ReportChange {
             changed: previous.is_none_or(|prior| prior.digest != received.digest),
-            host_became_available: received.host_available()
-                && (!previous.is_some_and(Received::host_available)
-                    || !previous_kv.as_ref().is_some_and(Received::host_available)),
+            host_revision_changed: received.healthy_host_revision().is_some_and(|revision| {
+                previous.and_then(Received::healthy_host_revision) != Some(revision)
+                    || previous_kv
+                        .as_ref()
+                        .and_then(Received::healthy_host_revision)
+                        != Some(revision)
+            }),
         };
         reports.insert(received.state.node.clone(), received);
         change
@@ -315,12 +322,22 @@ impl NodeStates {
     /// its verified digest ([`Self::reported_station_digests`]) already names another.
     #[must_use]
     pub fn reported_station_releases(&self) -> BTreeSet<String> {
+        self.station_retention().0
+    }
+
+    /// Collect the releases and whether their protection is complete in the same pass.
+    /// After a restart the bucket may contain only an unreadable host observation.
+    pub(crate) fn station_retention(&self) -> (BTreeSet<String>, bool) {
         let mut releases = BTreeSet::new();
+        let mut complete = true;
         self.for_each_known(|report| {
             releases.extend(report.protected_host.iter().cloned());
             let Some(observation) = report.state.station_observation.as_ref() else {
                 return;
             };
+            if report.protected_host.is_none() && !observation.host_absent {
+                complete = false;
+            }
             releases.extend(observation.active.iter().cloned());
             releases.extend(
                 observation
@@ -329,7 +346,7 @@ impl NodeStates {
                     .filter_map(|i| i.target.clone()),
             );
         });
-        releases
+        (releases, complete)
     }
 
     /// Calls `f` with every bucket report and converge receipt held for any node, however old.
@@ -1026,27 +1043,6 @@ pub async fn runtimes(node: &db::Node) -> db::Result<Option<orbit_proto::runtime
 /// The digest of [`runtimes`], as [`Desired::runtimes`] compares it.
 pub async fn runtimes_digest(node: &db::Node) -> db::Result<Option<String>> {
     Ok(runtimes(node).await?.map(|r| r.digest()))
-}
-
-/// The one Linux publication both consumers should follow.
-pub async fn station_target(
-    node: &db::Node,
-    observed: Option<&NodeState>,
-) -> db::Result<Option<orbit_proto::station::StationIdentity>> {
-    if !node.agent
-        || node.platform != "linux"
-        || (standalone(observed).is_none()
-            && !node
-                .roles
-                .iter()
-                .any(|r| r.status != "removing" && r.role == "app-dev"))
-    {
-        return Ok(None);
-    }
-    let active = crate::release_storage::config::active_linux_station()
-        .await
-        .map_err(|err| laravel::Error::msg(err.to_string()))?;
-    Ok(active.and_then(|record| record.station_identity()))
 }
 
 /// Only explicit service observations establish host eligibility.

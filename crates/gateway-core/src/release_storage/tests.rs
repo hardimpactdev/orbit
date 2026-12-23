@@ -2822,6 +2822,31 @@ async fn station_prune(standalone: bool) {
                     .is_some()
             );
 
+            // A restarted Hub can seed only the latest KV value. It has no history
+            // with which to identify the running archive until the agent recovers.
+            let node_states = if standalone {
+                let fresh = crate::converge::NodeStates::default();
+                let mut seed = node_states.reported(&node_report.node).unwrap();
+                for missing_descriptor in [false, true] {
+                    if missing_descriptor {
+                        seed.station_observation.as_mut().unwrap().host = None;
+                    }
+                    fresh.record(seed.clone(), prune_now);
+                    assert!(fresh.reported_station_releases().is_empty());
+                    let guarded = run_prune(Some(&mock.client), &PruneOptions {
+                        artifact_keys: Some(vec![ArtifactKey::linux_station()]),
+                        now: prune_now, node_states: Some(&fresh), ..PruneOptions::default()
+                    }).await;
+                    assert!(guarded.errors.is_empty());
+                    assert_eq!(guarded.artifacts[0].pruned_s3_objects, 0);
+                    assert!(mock.state.lock().unwrap().objects.contains_key(
+                        &format!("linux/station/{}/manifest.json", commits[0])
+                    ));
+                }
+                fresh
+            } else {
+                node_states
+            };
             // Once dev-host-1 converges to commits[6], a subsequent prune deletes commits[0].
             if standalone {
                 let host = node_report.station_observation.as_mut().unwrap().host.as_mut().unwrap();

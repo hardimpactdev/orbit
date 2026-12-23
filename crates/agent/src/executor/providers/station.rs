@@ -155,7 +155,10 @@ impl Host<'_> {
         if matches!(previous.split('-').next(), Some("0.7.3" | "0.7.5")) {
             return Err("conn.host_station_unsupported");
         }
-        let archive = Path::new(&self.cache).join(sha);
+        // The role lock serializes staging. Use one host-only slot even on nodes
+        // that never run Instance cache collection. Fetch verifies any existing
+        // file against this pin before reuse and replaces it atomically.
+        let archive = self.pending.with_file_name("host-station.tar.gz");
         roles::runner::fetch_station(
             self.opt,
             sha,
@@ -167,6 +170,11 @@ impl Host<'_> {
         .map_err(|_| "conn.host_station_fetch_failed")?;
         runtime::station::install_into(Path::new(&self.root), &root, sha, &archive)
             .map_err(|_| "conn.host_station_stage_failed")?;
+        if let Err(error) = fs::remove_file(&archive)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("could not remove staged standalone Station archive");
+        }
 
         // Downloads may take minutes. Authenticate against the original process
         // immediately before publication and re-check its identity after logout.

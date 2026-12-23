@@ -552,18 +552,10 @@ pub(crate) async fn mint_active_station_pin(
     .await
 }
 
-pub(crate) async fn mint_active_station_pin_at<F, Fut>(
-    now: DateTime<Utc>,
-    mut meets_floor: F,
-) -> Result<StationPin, StationPinError>
-where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<bool, String>>,
-{
-    let cfg = config::load_config()
-        .await
-        .map_err(|err| StationPinError::Failed(format!("load release artifact storage: {err}")))?
-        .ok_or(StationPinError::StorageUnconfigured)?;
+/// Planning and dispatch use the same promotion and digest checks. Only dispatch
+/// needs the signing credentials and a short-lived URL.
+async fn active_station_publication()
+-> Result<(PublicationRecord, StationIdentity), StationPinError> {
     let approved = promoted::linux_station().await.map_err(|message| {
         if message.starts_with(promoted::RELEASE_MISSING) {
             StationPinError::Unpromoted(message)
@@ -600,6 +592,49 @@ where
             identity.commit, identity.sha256, approved.sha256
         )));
     }
+    Ok((record, identity))
+}
+
+pub(crate) async fn station_target(
+    node: &db::Node,
+    observed: Option<&orbit_proto::state::NodeState>,
+) -> Result<Option<StationIdentity>, String> {
+    let host = observed
+        .and_then(|s| s.station_observation.as_ref())
+        .is_some_and(|o| o.host.is_some());
+    let runtime = node
+        .roles
+        .iter()
+        .any(|r| r.status != "removing" && r.role == "app-dev");
+    if !node.agent
+        || node.platform != "linux"
+        || !(host || runtime)
+        || !config::is_configured()
+            .await
+            .map_err(|err| err.to_string())?
+    {
+        return Ok(None);
+    }
+    match active_station_publication().await {
+        Ok((_, identity)) => Ok(Some(identity)),
+        Err(err) if err.is_unavailable() => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+pub(crate) async fn mint_active_station_pin_at<F, Fut>(
+    now: DateTime<Utc>,
+    mut meets_floor: F,
+) -> Result<StationPin, StationPinError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<bool, String>>,
+{
+    let cfg = config::load_config()
+        .await
+        .map_err(|err| StationPinError::Failed(format!("load release artifact storage: {err}")))?
+        .ok_or(StationPinError::StorageUnconfigured)?;
+    let (record, identity) = active_station_publication().await?;
     match check_floor(&identity.commit, &mut meets_floor).await {
         Ok(true) => {}
         Ok(false) => return Err(StationPinError::BelowFloor(identity.commit)),
@@ -2614,6 +2649,7 @@ mod tests {
         assert_eq!(done["status"], "succeeded");
         let current = json!({"active":target,"healthy":true});
         put(4, current.clone()).await;
+        assert_eq!(on_wake(at).await.outcome(), ReconcileOutcome::Idle);
         let (quiet, _) = follow_up(&retry, at).await;
         assert_eq!(quiet.states["solo"], StationRollout::Current);
         assert_eq!(quiet.outcome(), ReconcileOutcome::Idle);
@@ -3219,8 +3255,27 @@ mod tests {
         assert!(err.to_string().contains(promoted::RELEASE_INVALID), "{err}");
     }
 
-    #[laravel::test(app = crate::app::testing)]
-    async fn mint_pins_the_approved_carried_station_never_a_newer_publication(_app: Application) {
+    fn with_idle_host() -> Application {
+        crate::app::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new_with_node(|node, kind, params| {
+                assert_eq!(kind, action::NODE_CONVERGE);
+                assert_eq!(params["host_station"], true);
+                Ok(json!({"roles":{}, "state":{
+                    "node":node, "observed_at":Utc::now(), "roles":{}, "tools":{}, "settings":"",
+                    "station_observation":{"install":"missing",
+                        "host":{"active":params["station"]["sha256"],"healthy":true}}
+                }}))
+            });
+            state.bus = Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = with_idle_host)]
+    async fn host_station_rollout_mint_pins_the_approved_carried_station_never_a_newer_publication(
+        app: Application,
+    ) {
         use super::promoted::tests::SOURCE;
 
         let now = Utc::now();
@@ -3253,6 +3308,92 @@ mod tests {
             std::slice::from_ref(&carried),
             "the floor applies to the approved build"
         );
+
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        let release = super::super::service().await.unwrap();
+        let name = "standalone";
+        insert_node_with_roles(name, "linux", &[]).await;
+        db::set_nats_key(name, "key-standalone").await.unwrap();
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "0.1.0", now)
+            .await
+            .unwrap();
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let woke = async || futures::poll!(std::pin::pin!(release.wake.notified())).is_ready();
+        let mut initial = observation(StationInstall::Missing, "unused", &[]);
+        initial.active = None;
+        initial.host = Some(orbit_proto::station::HostStationObservation {
+            active: Some(pin.identity.sha256.clone()),
+            healthy: true,
+            pending: None,
+        });
+        record_node_observation(&state, name, None, Some(initial), now);
+        let mut report = state.node_states.latest(name).unwrap();
+        report.roles.clear();
+        report.boot_id = Some(Uuid::new_v4());
+        let put = async |seq, sha: &str| {
+            let mut observed = report.clone();
+            observed.seq = seq;
+            observed.observed_at = Utc::now();
+            observed
+                .station_observation
+                .as_mut()
+                .unwrap()
+                .host
+                .as_mut()
+                .unwrap()
+                .active = Some(sha.into());
+            assert!(
+                crate::presence::test_node_state_put(&state, observed, Utc::now(), false).await
+            );
+        };
+        let manual = async || {
+            let order = crate::api::transaction(async || {
+                crate::api::converge::admit_node(&state, name, Some(&[]), false).await
+            })
+            .await
+            .unwrap();
+            let id = order.operation.id.to_string();
+            order.start(&state);
+            assert_eq!(finished(&state, &id).await["status"], "succeeded");
+        };
+        put(1, &pin.identity.sha256).await;
+        assert!(!woke().await);
+        assert_eq!(
+            rollout_pass(&state, &backoff, now).await.outcome(),
+            ReconcileOutcome::Idle
+        );
+        manual().await;
+        assert!(agent.runs().is_empty());
+
+        // The service moves between two healthy revisions while the worker is idle.
+        // No webhook, disconnect or failed health probe announces this drift.
+        put(2, &"5".repeat(64)).await;
+        assert!(woke().await);
+        let pass = rollout_pass(&state, &backoff, now).await;
+        assert_eq!(pass.admitted_operations.len(), 1);
+        let done = finished(&state, &pass.admitted_operations[0].1.to_string()).await;
+        assert_eq!(done["status"], "succeeded");
+        let runs = agent.runs();
+        assert_eq!(runs.len(), 1);
+        let params = &runs[0].params;
+        assert_eq!(params["roles"], json!([]));
+        assert_eq!(params["host_station"], true);
+        let dispatched: StationPin = serde_json::from_value(params["station"].clone()).unwrap();
+        assert_eq!(dispatched.identity, pin.identity);
+        dispatched.validate().unwrap();
+        put(3, &pin.identity.sha256).await;
+        assert!(woke().await);
+        let quiet = rollout_pass(&state, &backoff, now).await;
+        assert_eq!(quiet.states[name], StationRollout::Current);
+        assert_eq!(quiet.outcome(), ReconcileOutcome::Idle);
+        put(4, &pin.identity.sha256).await;
+        assert!(!woke().await);
+        manual().await;
+        assert_eq!(agent.runs().len(), 1);
 
         // The approved build pruned from retention: nothing is pinned, never the newer build.
         config::mark_publication_pruned(&ArtifactKey::linux_station().as_str(), &carried, now)
