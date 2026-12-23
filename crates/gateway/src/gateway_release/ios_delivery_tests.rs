@@ -14,6 +14,7 @@ use orbit_gateway_core::macos_signing::hub_caller;
 use orbit_gateway_core::operations;
 use orbit_gateway_core::release_pipelines::{
     NodeSelector, PipelineIosDelivery, PipelineKind, PipelineSource, ReleasePipeline,
+    upsert_release_pipeline,
 };
 use orbit_proto::action;
 use orbit_proto::ios_delivery::{
@@ -345,6 +346,21 @@ fn default_targets(target_id: &str, device_alias: &str) -> BTreeMap<String, Vec<
     let mut map = BTreeMap::new();
     map.insert(target_id.into(), vec![device_alias.into()]);
     map
+}
+
+async fn mark_operation_succeeded(op_id: Uuid, finished_at: chrono::DateTime<Utc>) {
+    let updated = db::sql(
+        "UPDATE operations
+         SET status = 'succeeded', finished_at = ?2, error = NULL, error_code = NULL
+         WHERE id = ?1",
+    )
+    .expect("sql")
+    .bind(op_id.to_string())
+    .bind(db::ts(finished_at))
+    .update()
+    .await
+    .expect("mark operation succeeded");
+    assert_eq!(updated, 1, "expected operation row {op_id} to exist");
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -776,13 +792,11 @@ async fn uncertain_timeout_replays_exact_same_step_while_settled_transient_advan
     .unwrap();
 
     // First verify uncertain transport failure does NOT write a settled-transient marker (keeps step 0).
-    let op_uncertain = operations::record(
-        DELIVERY_MAC,
-        kinds::MACOS_IOS_DELIVERY,
-        serde_json::to_value(&input).unwrap(),
-    )
-    .await
-    .unwrap();
+    // Use a distinct test operation kind so this helper never seeds a succeeded `macos.ios_delivery`
+    // row for `("acme-ios", COMMIT_A)` before the real operation runs below.
+    let op_uncertain = operations::record(DELIVERY_MAC, "test.ios_step_check", json!({}))
+        .await
+        .unwrap();
     let settled_step_check = operations::run_and_wait(&gateway, op_uncertain, |_| async move {
         assert_eq!(next_phase_attempt("deliver").await.unwrap(), 0);
         let id_first = operations::step_order_id(action::MACOS_IOS_DELIVERY, "deliver-0");
@@ -875,6 +889,8 @@ async fn cooldown_burst_debounce_and_multi_pipeline_independence(app: Applicatio
         0,
         0,
     );
+    upsert_release_pipeline(&pipe_a).await.unwrap();
+    upsert_release_pipeline(&pipe_b).await.unwrap();
 
     let t0_utc = Utc::now();
     let t0 = tokio::time::Instant::now();
@@ -912,10 +928,7 @@ async fn cooldown_burst_debounce_and_multi_pipeline_independence(app: Applicatio
     assert_eq!(out1.retry_after, Some(t0 + Duration::from_secs(120)));
 
     // Mark pipeline B's op succeeded so we only track pipeline A next.
-    let mut b_op = db::get_operation(out1.started[0]).await.unwrap().unwrap();
-    b_op.status = Status::Succeeded;
-    b_op.finished_at = Some(t0_utc);
-    db::finish_operation(&b_op).await.unwrap();
+    mark_operation_succeeded(out1.started[0], t0_utc).await;
 
     // 2. At t0 + 90s a newer commit COMMIT_B arrives for pipeline A -> debounce resets to t0 + 210s.
     let cand_a2 = verified_candidate("acme-ios", COMMIT_B, 1003, 1);
@@ -987,10 +1000,7 @@ async fn cooldown_burst_debounce_and_multi_pipeline_independence(app: Applicatio
     // Mark COMMIT_C succeeded at t_done = t0 + 400s to test post-delivery 15-minute cooldown!
     let t_done_utc = t0_utc + TimeDelta::seconds(400);
     let t_done = t0 + Duration::from_secs(400);
-    let mut a_op = db::get_operation(out4.started[0]).await.unwrap().unwrap();
-    a_op.status = Status::Succeeded;
-    a_op.finished_at = Some(t_done_utc);
-    db::finish_operation(&a_op).await.unwrap();
+    mark_operation_succeeded(out4.started[0], t_done_utc).await;
 
     // 5. New commit COMMIT_D arrives 100s after delivery -> deferred until t_done + 900s!
     let commit_d = "dddddddddddddddddddddddddddddddddddddddd";
@@ -1177,6 +1187,7 @@ async fn ambiguous_nodes_fail_closed_zero_nodes_skip_cleanly_and_selector_narrow
         0,
         0,
     );
+    upsert_release_pipeline(&pipe_scoped).await.unwrap();
     let out_narrowed = reconcile_pipelines(
         &gateway,
         Some(AGENT_FRESH),
@@ -1243,6 +1254,8 @@ async fn external_pipeline_failure_isolated_from_other_pipelines_and_orbit_relea
         0,
         0,
     );
+    upsert_release_pipeline(&pipe_broken).await.unwrap();
+    upsert_release_pipeline(&pipe_healthy).await.unwrap();
 
     let healthy_cand = verified_candidate("healthy-ios", COMMIT_A, 1200, 1);
     let insp = inspection_for(
