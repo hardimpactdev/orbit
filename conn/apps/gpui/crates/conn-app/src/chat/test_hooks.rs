@@ -69,14 +69,13 @@ impl ChatView {
 
     /// Scrolls the timeline by `delta` pixels (negative scrolls up, toward older messages).
     pub(crate) fn scroll_timeline_by_for_test(&mut self, delta: f32, cx: &mut Context<'_, Self>) {
-        *self.pending_anchor.get_mut() = None;
-        self.list_state.scroll_by(gpui_kit::px(delta));
+        self.viewport.scroll_by_for_test(gpui_kit::px(delta));
         cx.notify();
     }
 
     /// Current logical scroll top of the timeline list.
     pub(crate) fn scroll_top_for_test(&self) -> gpui_kit::ListOffset {
-        self.list_state.logical_scroll_top()
+        self.viewport.list().logical_scroll_top()
     }
 
     /// Directly positions the timeline list (for deterministic anchor/prefetch tests).
@@ -85,8 +84,8 @@ impl ChatView {
         offset: gpui_kit::ListOffset,
         cx: &mut Context<'_, Self>,
     ) {
-        *self.pending_anchor.get_mut() = None;
-        self.list_state.scroll_to(offset);
+        self.viewport
+            .queue_nav(super::viewport::PendingNav::RawOffset(offset));
         cx.notify();
     }
 
@@ -95,22 +94,17 @@ impl ChatView {
         &self,
         entry_id: &str,
     ) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
-        let row = self
-            .cache
-            .rows()
-            .iter()
-            .position(|row| row.entry.id() == entry_id)?;
         let ix = self
-            .cache
-            .items()
+            .viewport
+            .committed()
             .iter()
-            .position(|item| item.rows().is_some_and(|range| range.contains(&row)))?;
-        self.list_state.bounds_for_item(ix)
+            .position(|stamp| stamp.owns_entry(entry_id))?;
+        self.viewport.list().bounds_for_item(ix)
     }
 
     /// The timeline's scroll offset: zero at the top of its content, more negative further down.
     pub(crate) fn timeline_scroll_for_test(&self) -> gpui_kit::Point<gpui_kit::Pixels> {
-        self.list_state.scroll_px_offset_for_scrollbar()
+        self.viewport.list().scroll_px_offset_for_scrollbar()
     }
 
     /// Returns the child composer entity for headless GPUI tests.
@@ -118,9 +112,13 @@ impl ChatView {
         self.composer.clone()
     }
 
-    /// The timeline rows drawn: with any, the view draws them, never the loader.
+    /// The timeline rows drawn (excluding `EndSpacer`): with any, the view draws them, never the loader.
     pub(crate) fn timeline_rows_for_test(&self) -> usize {
-        self.cache.items().len()
+        self.cache
+            .items()
+            .iter()
+            .filter(|item| !matches!(item, super::cache::VirtualItem::EndSpacer))
+            .count()
     }
 
     pub(crate) fn pending_sends_for_test(&self) -> Vec<PendingSendRow> {

@@ -108,10 +108,26 @@ pub(super) enum VirtualItem {
         id: String,
         row_start: usize,
         row_end: usize,
-        has_active: bool,
         /// True when the group directly follows a steer message (`Continued for ...`).
         continues_steer: bool,
     },
+    /// Unified live working block (`"Working for …"` plus compact 1-or-2-row chain of thought
+    /// and activity, or expanded live steps). Replaces the separate `Working` + live `WorkGroup`
+    /// items so height is deterministic from state and never flickers.
+    LiveTail {
+        /// Group id once a trailing work group exists (`work-group-{first_id}`), else `None`.
+        id: Option<String>,
+        row_start: usize,
+        row_end: usize,
+        /// Still-running tool from an earlier folded group in this turn (e.g. a waiting
+        /// `schedule` timer that outlived an interim assistant reply).
+        active_tool_row: Option<usize>,
+        /// True when the trailing work group directly follows a steer message.
+        continues_steer: bool,
+    },
+    /// Non-interactive trailing clearance item carrying `END_GAP_PX + composer_occlusion`.
+    /// No content item's height depends on being last.
+    EndSpacer,
     Approval {
         row_idx: usize,
     },
@@ -140,13 +156,6 @@ pub(super) enum VirtualItem {
     WorktreeSetup {
         fingerprint: u64,
     },
-    /// Active turn status header (`"Working for …"`), paired either with a trailing live
-    /// [`Self::WorkGroup`], a still-running tool from earlier in the active turn (e.g. a
-    /// background `schedule` timer that outlived an interim assistant reply), or shimmering
-    /// `"Thinking"` before any work row arrives.
-    Working {
-        active_tool_row: Option<usize>,
-    },
 }
 
 impl VirtualItem {
@@ -162,6 +171,9 @@ impl VirtualItem {
             Self::WorkGroup {
                 row_start, row_end, ..
             } => Some(*row_start..*row_end),
+            Self::LiveTail {
+                row_start, row_end, ..
+            } if row_start < row_end => Some(*row_start..*row_end),
             _ => None,
         }
     }
@@ -175,17 +187,19 @@ impl VirtualItem {
             Self::User { row_idx, .. } => format!("u:{}", rows[*row_idx].entry.id()),
             Self::Assistant { row_idx, .. } => format!("a:{}", rows[*row_idx].entry.id()),
             Self::WorkGroup { id, .. } => format!("w:{id}"),
+            Self::LiveTail { id: Some(id), .. } => format!("w:{id}"),
+            Self::LiveTail { id: None, .. } => "live".to_owned(),
+            Self::EndSpacer => "end".to_owned(),
             Self::Approval { row_idx } => format!("ap:{}", rows[*row_idx].entry.id()),
             Self::Card { row_idx } => format!("c:{}", rows[*row_idx].entry.id()),
             Self::Notice { row_idx } => format!("n:{}", rows[*row_idx].entry.id()),
             Self::BriefProposal { row_idx, .. } => format!("bp:{}", rows[*row_idx].entry.id()),
             Self::ChangedFiles { run_id, .. } => format!("cf:{run_id}"),
             Self::WorktreeSetup { .. } => "worktree-setup".to_owned(),
-            Self::Working { .. } => "working".to_owned(),
         }
     }
 
-    /// Stable identity key used to detect prefix preservation for `ListState::splice`.
+    /// Stable layout key used to detect height-affecting changes.
     pub(super) fn stable_key(&self, rows: &[CachedRow]) -> String {
         match self {
             Self::LoadEarlier { loading } => format!("load-earlier:{}", *loading as u8),
@@ -205,18 +219,23 @@ impl VirtualItem {
                 show_meta,
                 reserve_meta,
             } => {
-                let (id, len, streaming, status) = match &rows[*row_idx].entry {
+                let (id, hash, streaming, status) = match &rows[*row_idx].entry {
                     TimelineEntry::Assistant {
                         id,
                         markdown,
                         streaming,
                         status,
                         ..
-                    } => (id.as_str(), markdown.len(), *streaming, Some(*status)),
+                    } => (
+                        id.as_str(),
+                        fnv1a64(markdown.as_bytes()),
+                        *streaming,
+                        Some(*status),
+                    ),
                     other => (other.id(), 0, false, None),
                 };
                 format!(
-                    "a:{id}:{len}:{}:{streaming}:{status:?}:{}:{}",
+                    "a:{id}:{hash:016x}:{}:{streaming}:{status:?}:{}:{}",
                     *followed_by_work as u8, *show_meta as u8, *reserve_meta as u8
                 )
             }
@@ -224,15 +243,30 @@ impl VirtualItem {
                 id,
                 row_start,
                 row_end,
-                has_active,
                 continues_steer,
             } => format!(
-                "w:{id}:{}:{}:{}:{}",
+                "w:{id}:{}:{}:{}",
                 row_end - row_start,
                 rows[*row_end - 1].entry.id(),
-                *has_active as u8,
                 *continues_steer as u8
             ),
+            Self::LiveTail {
+                id,
+                row_start,
+                row_end,
+                ..
+            } => {
+                let has_thought = (*row_start < *row_end)
+                    && rows[*row_start..*row_end].iter().any(|row| {
+                        matches!(
+                            &row.entry,
+                            TimelineEntry::Thinking { text, .. }
+                                if super::work_rows::live_thought_preview(text).is_some()
+                        )
+                    });
+                format!("live:{}:{}", id.as_deref().unwrap_or(""), has_thought as u8)
+            }
+            Self::EndSpacer => "end".to_owned(),
             Self::Approval { row_idx } => format!("ap:{}", rows[*row_idx].entry.id()),
             // Cards change shape with their status, answers, or streamed body.
             Self::Card { row_idx } => {
@@ -252,21 +286,6 @@ impl VirtualItem {
                 summary.files.len()
             ),
             Self::WorktreeSetup { fingerprint } => format!("worktree-setup:{fingerprint:016x}"),
-            Self::Working { active_tool_row } => match active_tool_row {
-                Some(row_idx) => {
-                    let row = &rows[*row_idx];
-                    let title = match &row.entry {
-                        TimelineEntry::Tool { title, .. } => title.as_str(),
-                        _ => "",
-                    };
-                    format!(
-                        "working:{}:{:016x}",
-                        row.entry.id(),
-                        fnv1a64(title.as_bytes())
-                    )
-                }
-                None => "working".to_owned(),
-            },
         }
     }
 
@@ -292,6 +311,18 @@ impl VirtualItem {
                         .iter()
                         .any(|r| r.entry.id() == target_id)
             }
+            Self::LiveTail {
+                id,
+                row_start,
+                row_end,
+                ..
+            } => {
+                id.as_deref() == Some(target_id)
+                    || (*row_start < *row_end
+                        && rows[*row_start..*row_end]
+                            .iter()
+                            .any(|r| r.entry.id() == target_id))
+            }
             Self::Approval { row_idx } | Self::Notice { row_idx } => {
                 rows[*row_idx].entry.id() == target_id
             }
@@ -302,7 +333,7 @@ impl VirtualItem {
             Self::ChangedFiles { run_id, .. } => {
                 target_id.strip_prefix("changed-files:") == Some(run_id.as_str())
             }
-            Self::LoadEarlier { .. } | Self::WorktreeSetup { .. } | Self::Working { .. } => false,
+            Self::LoadEarlier { .. } | Self::WorktreeSetup { .. } | Self::EndSpacer => false,
         }
     }
 }
@@ -378,19 +409,6 @@ fn is_work_entry(entry: &TimelineEntry) -> bool {
     matches!(
         entry,
         TimelineEntry::Thinking { .. } | TimelineEntry::Tool { .. }
-    )
-}
-
-fn is_active_work_entry(entry: &TimelineEntry) -> bool {
-    matches!(
-        entry,
-        TimelineEntry::Thinking {
-            streaming: true,
-            ..
-        } | TimelineEntry::Tool {
-            status: ItemStatus::Running,
-            ..
-        }
     )
 }
 
@@ -592,12 +610,13 @@ impl RowCache {
                 _ => 48.0,
             },
             VirtualItem::WorkGroup { .. } => 32.0,
+            VirtualItem::LiveTail { .. } => 85.0,
+            VirtualItem::EndSpacer => 120.0,
             VirtualItem::BriefProposal { .. } => 360.0,
             VirtualItem::Card { .. }
             | VirtualItem::Notice { .. }
             | VirtualItem::ChangedFiles { .. }
-            | VirtualItem::WorktreeSetup { .. }
-            | VirtualItem::Working { .. } => 48.0,
+            | VirtualItem::WorktreeSetup { .. } => 48.0,
         }
     }
 
@@ -621,6 +640,73 @@ impl RowCache {
             .iter()
             .rev()
             .find_map(|position| outline.by_id.get(self.prompt_at(*position)?).copied())
+    }
+
+    /// Builds lightweight [`super::viewport::RowStamp`]s representing the desired projection for
+    /// frame-boundary reconciliation in [`super::viewport::TimelineViewport`].
+    pub(super) fn build_row_stamps(
+        &self,
+        expanded_ids: &std::collections::HashSet<String>,
+    ) -> Vec<super::viewport::RowStamp> {
+        self.items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let identity = self.item_identities[ix].clone();
+                let mut layout_key = self.item_keys[ix].clone();
+                let anchor_entry_id = item
+                    .rows()
+                    .and_then(|r| self.rows.get(r.start))
+                    .map(|r| r.entry.id().to_owned());
+                let mut entry_ids: Vec<String> = item
+                    .rows()
+                    .map(|r| {
+                        self.rows[r]
+                            .iter()
+                            .map(|row| row.entry.id().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match item {
+                    VirtualItem::WorkGroup { id, .. } => {
+                        let expanded = expanded_ids.contains(id.as_str());
+                        layout_key.push_str(if expanded { ":exp1" } else { ":exp0" });
+                        entry_ids.push(id.clone());
+                    }
+                    VirtualItem::LiveTail {
+                        id: Some(id),
+                        row_start,
+                        row_end,
+                        ..
+                    } => {
+                        if expanded_ids.contains(id.as_str()) {
+                            let last_id = self
+                                .rows
+                                .get(row_end.saturating_sub(1))
+                                .map_or("", |r| r.entry.id());
+                            layout_key.push_str(&format!(
+                                ":exp1:{}:{last_id}",
+                                row_end.saturating_sub(*row_start)
+                            ));
+                        } else {
+                            layout_key.push_str(":exp0");
+                        }
+                        entry_ids.push(id.clone());
+                    }
+                    VirtualItem::ChangedFiles { run_id, .. } => {
+                        entry_ids.push(format!("changed-files:{run_id}"));
+                    }
+                    _ => {}
+                }
+                super::viewport::RowStamp {
+                    identity,
+                    layout_key,
+                    anchor_entry_id,
+                    entry_ids,
+                    is_end_spacer: matches!(item, VirtualItem::EndSpacer),
+                }
+            })
+            .collect()
     }
 
     /// Clears all cached rows, virtual items, and TOC entries.
@@ -876,9 +962,6 @@ impl RowCache {
                     {
                         idx += 1;
                     }
-                    let has_active = rows[start..idx]
-                        .iter()
-                        .any(|r| is_active_work_entry(&r.entry));
                     // Work right after a steer message folds under its own `Continued` row.
                     let continues_steer = start > 0
                         && matches!(
@@ -889,7 +972,6 @@ impl RowCache {
                         id: format!("work-group-{}", rows[start].entry.id()),
                         row_start: start,
                         row_end: idx,
-                        has_active,
                         continues_steer,
                     });
                 }
@@ -983,30 +1065,33 @@ impl RowCache {
             entry_timings.get(id).and_then(|t| t.run_id.as_deref())
         };
 
-        // Only a trailing WorkGroup in an actively working turn can be live (rendering the
-        // thought/activity rows directly beneath `"Working for …"`). Any earlier WorkGroup —
-        // including one followed by an Assistant reply, User message, or another item — settles
-        // into `"Worked for …"` so live work never sits stranded above a reply.
-        let last_base_idx = base_items.len().checked_sub(1);
-        for (i, item) in base_items.iter_mut().enumerate() {
-            if let VirtualItem::WorkGroup { has_active, .. } = item {
-                *has_active = working && Some(i) == last_base_idx;
-            }
+        // Only a trailing WorkGroup in an actively working turn becomes a unified `LiveTail`
+        // (rendering `"Working for …"` + compact thought/activity rows in one item). Every
+        // earlier WorkGroup — including one followed by an Assistant reply, User message, or card
+        // — stays a settled `"Worked for …"` fold.
+        let trailing_live_group =
+            working && matches!(base_items.last(), Some(VirtualItem::WorkGroup { .. }));
+        if trailing_live_group
+            && let Some(VirtualItem::WorkGroup {
+                id,
+                row_start,
+                row_end,
+                continues_steer,
+            }) = base_items.pop()
+        {
+            base_items.push(VirtualItem::LiveTail {
+                id: Some(id),
+                row_start,
+                row_end,
+                active_tool_row: None,
+                continues_steer,
+            });
         }
-
-        let working_before_idx = if working {
-            base_items
-                .last()
-                .filter(|item| matches!(item, VirtualItem::WorkGroup { .. }))
-                .map(|_| base_items.len() - 1)
-        } else {
-            None
-        };
 
         // If an earlier tool in the active turn is still `Running` after an assistant reply or
         // card (e.g. a background `schedule` timer), surface it under the trailing `"Working for …"`
         // indicator below the last message.
-        let active_turn_running_tool: Option<usize> = if working && working_before_idx.is_none() {
+        let active_turn_running_tool: Option<usize> = if working && !trailing_live_group {
             let start = live_turn_start.min(rows.len());
             rows[start..]
                 .iter()
@@ -1035,12 +1120,6 @@ impl RowCache {
         // The worktree setup card follows the first user message (web `MessagesTimeline.logic`).
         let mut worktree_placed = false;
         for (base_idx, item) in base_items.iter().enumerate() {
-            if working_before_idx == Some(base_idx) {
-                items.push(VirtualItem::Working {
-                    active_tool_row: None,
-                });
-            }
-
             let out_idx = items.len();
             match item {
                 VirtualItem::User {
@@ -1080,7 +1159,10 @@ impl RowCache {
                 }
                 VirtualItem::WorkGroup {
                     row_start, row_end, ..
-                } => {
+                }
+                | VirtualItem::LiveTail {
+                    row_start, row_end, ..
+                } if *row_start < *row_end => {
                     let has_failed_tool = rows[*row_start..*row_end].iter().any(|r| {
                         matches!(
                             r.entry,
@@ -1152,24 +1234,29 @@ impl RowCache {
             }
         }
 
-        // Hide the duplicate trailing `Working` indicator once prose is streaming at the tail,
-        // unless an earlier tool in the active turn is still `Running` (e.g. a waiting `schedule`
-        // timer), in which case surface that tool under `"Working for …"` below the message.
-        // If a multi-step turn starts another `WorkGroup` after an interim `Assistant`,
-        // `working_before_idx` places `Working` above that live `WorkGroup` as usual.
+        // Hide the trailing `LiveTail` once prose is streaming at the tail, unless an earlier tool
+        // in the active turn is still `Running` (e.g. a waiting `schedule` timer), in which case
+        // surface that tool under `"Working for …"` below the message.
         let trailing_assistant = matches!(base_items.last(), Some(VirtualItem::Assistant { .. }));
         if working
-            && working_before_idx.is_none()
+            && !trailing_live_group
             && (!trailing_assistant || active_turn_running_tool.is_some())
         {
-            items.push(VirtualItem::Working {
+            items.push(VirtualItem::LiveTail {
+                id: None,
+                row_start: 0,
+                row_end: 0,
                 active_tool_row: active_turn_running_tool,
+                continues_steer: false,
             });
         }
         if let Some(fingerprint) = self.worktree_setup
             && !worktree_placed
         {
             items.push(VirtualItem::WorktreeSetup { fingerprint });
+        }
+        if !items.is_empty() {
+            items.push(VirtualItem::EndSpacer);
         }
 
         // A block's space below depends on the block after it (see `timeline_spacing`), so its
@@ -1535,8 +1622,8 @@ mod tests {
         let items = cache.items();
         assert_eq!(
             items.len(),
-            6,
-            "expected 2 users, 2 work groups, 1 approval, 1 assistant"
+            7,
+            "expected 2 users, 2 work groups, 1 approval, 1 assistant, and 1 EndSpacer"
         );
         assert_eq!(
             cache.toc().len(),
@@ -1565,7 +1652,6 @@ mod tests {
                 id,
                 row_start: 2,
                 row_end: 4,
-                has_active: false,
                 continues_steer: false,
             } if id == "work-group-th1"
         ));
@@ -1578,7 +1664,6 @@ mod tests {
                 id,
                 row_start: 5,
                 row_end: 6,
-                has_active: false,
                 continues_steer: false,
             } if id == "work-group-t2"
         ));
@@ -1627,7 +1712,7 @@ mod tests {
             true,
             false,
         );
-        assert_eq!(s1.new_item_count, 3);
+        assert_eq!(s1.new_item_count, 4);
         assert_eq!(
             cache.items()[0],
             VirtualItem::LoadEarlier { loading: false }
@@ -1689,7 +1774,7 @@ mod tests {
         assert_eq!(s3.splice_old_end, 1);
         assert_eq!(s3.splice_new_end, 3);
         assert_eq!(s3.prepended_delta, 2);
-        assert_eq!(cache.items().len(), 5);
+        assert_eq!(cache.items().len(), 6);
 
         // 4. Prepending final 2 entries with has_more_history=false removes LoadEarlier (+1 net delta).
         let with_page_1 = vec![
@@ -1729,7 +1814,7 @@ mod tests {
         assert_eq!(s4.splice_old_end, 1);
         assert_eq!(s4.splice_new_end, 2);
         assert_eq!(s4.prepended_delta, 1);
-        assert_eq!(cache.items().len(), 6);
+        assert_eq!(cache.items().len(), 7);
         assert_eq!(cache.toc()[0].item_index, 0);
 
         // 5. Direct prepend with LoadEarlier staying loading=false (splice_start == 1) also shifts.
@@ -1788,15 +1873,19 @@ mod tests {
             false,
             false,
         );
-        // The queue draws in the tray above the composer, so the timeline ends at `Working`.
+        // The queue draws in the tray above the composer, so the timeline ends at `LiveTail` + `EndSpacer`.
         assert_eq!(
             cache.items().len(),
-            2,
-            "expected User, then Working, and no row for the queued message"
+            3,
+            "expected User, LiveTail, EndSpacer, and no row for the queued message"
         );
         assert!(
-            matches!(cache.items()[1], VirtualItem::Working { .. }),
-            "the timeline ends at the Working row"
+            matches!(cache.items()[1], VirtualItem::LiveTail { .. }),
+            "the timeline has LiveTail after User"
+        );
+        assert!(
+            matches!(cache.items()[2], VirtualItem::EndSpacer),
+            "the timeline ends at EndSpacer"
         );
         assert_eq!(
             cache.toc().len(),
@@ -1884,7 +1973,11 @@ mod tests {
             false,
         );
         let items = cache.items();
-        assert_eq!(items.len(), 5, "three work groups and the two requests");
+        assert_eq!(
+            items.len(),
+            6,
+            "three work groups, two requests, and EndSpacer"
+        );
         assert!(matches!(items[0], VirtualItem::WorkGroup { .. }));
         assert!(matches!(items[1], VirtualItem::Card { row_idx: 1 }));
         assert!(matches!(items[2], VirtualItem::WorkGroup { .. }));
@@ -1922,7 +2015,11 @@ mod tests {
             false,
         );
         let items = cache.items().to_vec();
-        assert_eq!(items.len(), 3, "work, the proposal, work: {items:?}");
+        assert_eq!(
+            items.len(),
+            4,
+            "work, the proposal, work, and EndSpacer: {items:?}"
+        );
         assert!(matches!(
             items[0],
             VirtualItem::WorkGroup {
@@ -2078,7 +2175,7 @@ mod tests {
             status: ItemStatus::Running,
         };
 
-        // 1. Live turn with trailing Assistant: Working is hidden; terminal assistant reserves meta.
+        // 1. Live turn with trailing Assistant: LiveTail is hidden; terminal assistant reserves meta.
         cache.sync(
             &[u1.clone(), a_streaming],
             &empty_timings(),
@@ -2091,20 +2188,24 @@ mod tests {
             !cache
                 .items()
                 .iter()
-                .any(|item| matches!(item, VirtualItem::Working { .. })),
-            "trailing Working must stay hidden when Assistant is last while working"
+                .any(|item| matches!(item, VirtualItem::LiveTail { .. })),
+            "trailing LiveTail must stay hidden when Assistant is last while working"
         );
         assert!(matches!(
-            cache.items().last(),
-            Some(VirtualItem::Assistant {
-                show_meta: false,
-                reserve_meta: true,
-                ..
-            })
+            cache.items(),
+            [
+                VirtualItem::User { .. },
+                VirtualItem::Assistant {
+                    show_meta: false,
+                    reserve_meta: true,
+                    ..
+                },
+                VirtualItem::EndSpacer,
+            ]
         ));
 
-        // 2. Multi-step turn: interim Assistant followed by live WorkGroup restores Working above
-        //    the WorkGroup, and interim Assistant does NOT reserve stray 28px meta height.
+        // 2. Multi-step turn: interim Assistant followed by live tool produces unified LiveTail,
+        //    and interim Assistant does NOT reserve stray 28px meta height.
         let a_interim = TimelineEntry::Assistant {
             id: "a1".into(),
             markdown: "Let me check that first.".into(),
@@ -2131,18 +2232,17 @@ mod tests {
                     reserve_meta: false,
                     ..
                 },
-                VirtualItem::Working {
+                VirtualItem::LiveTail {
+                    id: Some(_),
                     active_tool_row: None,
-                },
-                VirtualItem::WorkGroup {
-                    has_active: true,
                     ..
                 },
+                VirtualItem::EndSpacer,
             ]
         ));
 
-        // 3. Final assistant streams after tool completes: Working hidden again; interim still has
-        //    no meta/reserve; terminal live assistant reserves meta.
+        // 3. Final assistant streams after tool completes: LiveTail hidden again; work group
+        //    settles; interim still has no meta/reserve; terminal live assistant reserves meta.
         let tool_done = TimelineEntry::Tool {
             id: "t1".into(),
             kind: "command".into(),
@@ -2168,15 +2268,13 @@ mod tests {
                     reserve_meta: false,
                     ..
                 },
-                VirtualItem::WorkGroup {
-                    has_active: false,
-                    ..
-                },
+                VirtualItem::WorkGroup { .. },
                 VirtualItem::Assistant {
                     show_meta: false,
                     reserve_meta: true,
                     ..
                 },
+                VirtualItem::EndSpacer,
             ]
         ));
     }
@@ -2220,9 +2318,9 @@ mod tests {
             output_omitted: false,
         };
 
-        // 1. [User, Assistant] -> [User, Assistant, Working, WorkGroup]:
-        //    Assistant's `next_lead` changes, so it lands at `splice_start`, but its identity
-        //    matches -> `remeasure_prefix == 1` preserves its measured `size_hint`.
+        // 1. [User, Assistant, EndSpacer] -> [User, Assistant, LiveTail, EndSpacer]:
+        //    Assistant's `next_lead` changes, so it lands at `splice_start`, and its identity
+        //    matches -> `remeasure_prefix == 1`; EndSpacer stays in the unchanged suffix.
         cache.sync(
             &[u1.clone(), a1.clone()],
             &empty_timings(),
@@ -2247,16 +2345,11 @@ mod tests {
             append_stats.remeasure_prefix, 1,
             "Assistant keeps its measured height via remeasure_prefix"
         );
-        assert_eq!(
-            append_stats.remeasure_suffix, 0,
-            "no trailing identity match when appending new items"
-        );
 
-        // 2. [User, Assistant(streaming), Working, WorkGroup(active)] ->
-        //    [User, Assistant(done), WorkGroup(settled)]:
-        //    Assistant's streaming flag changes AND Working disappears between Assistant and
-        //    WorkGroup; both Assistant (prefix) and WorkGroup (suffix) match identities so only
-        //    Working is spliced out.
+        // 2. [User, Assistant(streaming), LiveTail(w:t1), EndSpacer] ->
+        //    [User, Assistant(done), WorkGroup(w:t1), EndSpacer]:
+        //    Both Assistant and WorkGroup keep the exact same identities (`a:a1`, `w:work-group-t1`),
+        //    so item count does not change at all (`old_span == new_span == 2`).
         let a1_done = TimelineEntry::Assistant {
             id: "a1".into(),
             markdown: "Checking now.".into(),
@@ -2273,17 +2366,11 @@ mod tests {
             false,
             false,
         );
+        assert_eq!(collapse_stats.splice_start, 1);
         assert_eq!(
-            collapse_stats.splice_start, 1,
-            "Assistant starts the changed range when its streaming flag settles"
-        );
-        assert_eq!(
-            collapse_stats.remeasure_prefix, 1,
-            "Assistant keeps its measured height via remeasure_prefix"
-        );
-        assert_eq!(
-            collapse_stats.remeasure_suffix, 1,
-            "WorkGroup keeps its measured height via remeasure_suffix"
+            collapse_stats.splice_old_end - collapse_stats.splice_start,
+            collapse_stats.splice_new_end - collapse_stats.splice_start,
+            "LiveTail settling into WorkGroup preserves slot count and identity"
         );
     }
 
@@ -2324,8 +2411,8 @@ mod tests {
         };
 
         // 1. Active turn with a still-running tool followed by an assistant message:
-        //    the WorkGroup before the reply settles (`has_active: false`) and the running tool
-        //    surfaces under `Working` below the reply.
+        //    the WorkGroup before the reply settles and the running tool surfaces under `LiveTail`
+        //    below the reply.
         cache.sync(
             &[u1.clone(), th1.clone(), sched.clone(), pulse.clone()],
             &empty_timings(),
@@ -2339,21 +2426,21 @@ mod tests {
                 cache.items(),
                 [
                     VirtualItem::User { .. },
-                    VirtualItem::WorkGroup {
-                        has_active: false,
+                    VirtualItem::WorkGroup { .. },
+                    VirtualItem::Assistant { .. },
+                    VirtualItem::LiveTail {
+                        id: None,
+                        active_tool_row: Some(2),
                         ..
                     },
-                    VirtualItem::Assistant { .. },
-                    VirtualItem::Working {
-                        active_tool_row: Some(2),
-                    },
+                    VirtualItem::EndSpacer,
                 ]
             ),
-            "expected settled WorkGroup above reply and Working(active_tool_row) below, got {:?}",
+            "expected settled WorkGroup above reply and LiveTail(active_tool_row) below, got {:?}",
             cache.items()
         );
 
-        // 2. Idle thread: no Working row and no live WorkGroup.
+        // 2. Idle thread: no LiveTail.
         cache.sync(
             &[u1.clone(), th1.clone(), sched.clone(), pulse.clone()],
             &empty_timings(),
@@ -2367,14 +2454,12 @@ mod tests {
                 cache.items(),
                 [
                     VirtualItem::User { .. },
-                    VirtualItem::WorkGroup {
-                        has_active: false,
-                        ..
-                    },
+                    VirtualItem::WorkGroup { .. },
                     VirtualItem::Assistant { .. },
+                    VirtualItem::EndSpacer,
                 ]
             ),
-            "idle thread must not show Working or live WorkGroup, got {:?}",
+            "idle thread must not show LiveTail, got {:?}",
             cache.items()
         );
 
@@ -2411,8 +2496,8 @@ mod tests {
             !cache
                 .items()
                 .iter()
-                .any(|item| matches!(item, VirtualItem::Working { .. })),
-            "running tool from an earlier turn must not surface Working below the new turn's reply"
+                .any(|item| matches!(item, VirtualItem::LiveTail { .. })),
+            "running tool from an earlier turn must not surface LiveTail below the new turn's reply"
         );
     }
 }

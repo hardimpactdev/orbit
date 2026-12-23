@@ -364,11 +364,12 @@ impl ChatView {
 
     /// Remeasures the row that holds the Markdown block `block_id` (`<entry>-b<n>…`).
     pub(super) fn remeasure_for_block(&self, block_id: &str) {
-        let index = block_id
-            .match_indices("-b")
-            .find_map(|(at, _)| self.cache.find_item_index_for_id(&block_id[..at]));
-        if let Some(index) = index {
-            self.list_state.remeasure_items(index..index + 1);
+        if let Some(entry_id) = block_id.match_indices("-b").find_map(|(at, _)| {
+            self.cache
+                .find_item_index_for_id(&block_id[..at])
+                .map(|_| &block_id[..at])
+        }) {
+            self.viewport.mark_remeasure_id(entry_id);
         }
     }
 }

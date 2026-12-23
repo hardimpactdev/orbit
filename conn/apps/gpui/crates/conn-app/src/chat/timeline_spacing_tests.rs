@@ -319,15 +319,15 @@ fn block_name(items: &[VirtualItem], index: usize, chat: &super::ChatView) -> St
             "paragraph"
         }
         .to_owned(),
-        VirtualItem::WorkGroup { id, has_active, .. } => {
-            if *has_active {
-                "live group".to_owned()
-            } else if chat.expanded_ids.contains(id.as_str()) {
+        VirtualItem::WorkGroup { id, .. } => {
+            if chat.expanded_ids.contains(id.as_str()) {
                 "fold (open)".to_owned()
             } else {
                 "fold".to_owned()
             }
         }
+        VirtualItem::LiveTail { .. } => "working + thinking".to_owned(),
+        VirtualItem::EndSpacer => "end spacer".to_owned(),
         VirtualItem::Card { row_idx } => match &rows[*row_idx].entry {
             TimelineEntry::ProposedPlan { .. } => "plan card",
             TimelineEntry::Subagent { .. } => "delegate card",
@@ -348,19 +348,6 @@ fn block_name(items: &[VirtualItem], index: usize, chat: &super::ChatView) -> St
         },
         VirtualItem::ChangedFiles { .. } => "changed files card".to_owned(),
         VirtualItem::WorktreeSetup { .. } => "worktree setup card".to_owned(),
-        VirtualItem::Working { .. } => {
-            if matches!(
-                items.get(index + 1),
-                Some(VirtualItem::WorkGroup {
-                    has_active: true,
-                    ..
-                })
-            ) {
-                "working".to_owned()
-            } else {
-                "working + thinking".to_owned()
-            }
-        }
     }
 }
 

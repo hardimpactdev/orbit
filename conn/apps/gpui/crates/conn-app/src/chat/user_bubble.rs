@@ -143,7 +143,7 @@ impl ChatView {
             AttachmentKind, BubbleFit, attachment_kind, attachment_name_and_size,
             attachment_size_label, bubble_width_px,
         };
-        let lane_px = self.sent_lane_px.get();
+        let lane_px = self.sent_lane_px;
         if lane_px <= 0.0 {
             return None;
         }

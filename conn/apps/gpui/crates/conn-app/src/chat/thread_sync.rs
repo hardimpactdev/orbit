@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use conn_state::{RunStatus, ThreadState, TimelineEntry};
-use gpui_kit::{Context, FollowMode, ListOffset};
+use gpui_kit::Context;
 
 use super::spinner::SHIMMER_STEP_INTERVAL;
 use super::{
@@ -34,7 +34,6 @@ impl ChatView {
             self.has_thread = false;
             self.thread_id = None;
             self.anchored_prompt = None;
-            *self.pending_anchor.get_mut() = None;
             self.synchronized = true;
             self.working = false;
             self.has_more_history = false;
@@ -62,13 +61,8 @@ impl ChatView {
             self.editing_queued_run_id = None;
             self.optimistic_sends.clear();
             self.seen_optimistic_ids.clear();
-            self.scroll_pinned_away = false;
-            self.last_scroll_up = false;
-            self.mouse_down_scroll_top = None;
-            self.clear_turn_tail();
             self.reset_card_state();
-            self.list_state.reset(0);
-            self.list_state.set_follow_mode(FollowMode::Tail);
+            self.viewport.clear_now();
             self.composer.update(cx, |c, cx| {
                 c.set_working(false, cx);
                 c.set_can_resume(false, cx);
@@ -84,7 +78,6 @@ impl ChatView {
         let switched_thread = self.thread_id.as_deref() != Some(thread.thread_id.as_str());
         if switched_thread {
             self.anchored_prompt = None;
-            *self.pending_anchor.get_mut() = None;
             self.thread_id = Some(thread.thread_id.clone());
             self.expanded_ids.clear();
             self.wrapped_code_keys.clear();
@@ -97,13 +90,10 @@ impl ChatView {
             self.editing_queued_run_id = None;
             self.optimistic_sends.clear();
             self.seen_optimistic_ids.clear();
-            self.scroll_pinned_away = false;
-            self.last_scroll_up = false;
-            self.mouse_down_scroll_top = None;
             self.queue.forget_pointer();
             self.working_started_at_ms = None;
-            self.clear_turn_tail();
             self.reset_card_state();
+            self.viewport.reset_for_thread(!thread.has_newer_history);
         } else if self.has_thread
             && self.synced_revision == Some(thread.revision)
             && self.has_more_history == thread.has_more_history
@@ -156,9 +146,6 @@ impl ChatView {
             }));
         self.composer
             .update(cx, |c, _| c.set_prompt_history(history));
-
-        let position = self.reading_position();
-        let prev_scroll = self.list_state.logical_scroll_top();
 
         let queued_run_ids: Vec<&str> = thread
             .entries
@@ -240,17 +227,10 @@ impl ChatView {
         self.guard_pending_requests(cx);
         self.sync_question_panel(thread);
         self.sync_working_timer(cx);
-        let prev_last_user_id = if switched_thread {
-            None
-        } else {
-            self.last_user_entry_id()
-        };
         let sync_start = std::time::Instant::now();
         let displayed = thread.displayed_entries();
         self.sync_brief_proposals(thread, &displayed);
         let stats = self.sync_cache_entries(&displayed);
-        let tail_pad_changed =
-            self.sync_turn_tail_after_cache(prev_last_user_id.as_deref(), switched_thread, None);
         self.reconcile_queue_state(cx);
         if let Some((perf_thread, opened_at)) = &self.perf_open
             && perf_thread == &thread.thread_id
@@ -264,10 +244,9 @@ impl ChatView {
                 conn_client::perf::ms_since(*opened_at),
             );
         }
-        self.apply_list_sync(switched_thread, false, position, prev_scroll, &stats);
-        if tail_pad_changed && let Some(last_ix) = self.last_visible_item_index() {
-            self.list_state.remeasure_items(last_ix..last_ix + 1);
-        }
+        // Never mutate `ListState` here; `TimelineStack::prepaint` commits the diff at the frame
+        // boundary so GPUI's painted wheel listener always sees the tree it painted.
+        self.viewport.mark_dirty();
         cx.notify();
         let working = self.working;
         let can_resume = !working && self.interrupted_run_id.is_some();
@@ -358,39 +337,23 @@ impl ChatView {
             return;
         }
         let mut newly_added = false;
-        let mut newly_added_user_id: Option<String> = None;
         for entry in &entries {
             if self.seen_optimistic_ids.insert(entry.id().to_owned()) {
                 newly_added = true;
-                if matches!(entry, TimelineEntry::User { .. }) {
-                    newly_added_user_id = Some(entry.id().to_owned());
-                }
             }
         }
-        if newly_added {
-            self.scroll_pinned_away = false;
-            self.last_scroll_up = false;
+        if newly_added && !self.has_newer_history {
+            self.viewport.follow();
         }
         self.optimistic_sends = entries;
         if let Some(thread) = thread
             && self.has_thread
             && self.thread_id.as_deref() == Some(thread.thread_id.as_str())
         {
-            let prev_last_user_id = self.last_user_entry_id();
-            let position = self.reading_position();
-            let prev_scroll = self.list_state.logical_scroll_top();
             let displayed = thread.displayed_entries();
             self.sync_brief_proposals(thread, &displayed);
-            let stats = self.sync_cache_entries(&displayed);
-            let tail_pad_changed = self.sync_turn_tail_after_cache(
-                prev_last_user_id.as_deref(),
-                false,
-                newly_added_user_id.as_deref(),
-            );
-            self.apply_list_sync(false, newly_added, position, prev_scroll, &stats);
-            if tail_pad_changed && let Some(last_ix) = self.last_visible_item_index() {
-                self.list_state.remeasure_items(last_ix..last_ix + 1);
-            }
+            let _ = self.sync_cache_entries(&displayed);
+            self.viewport.mark_dirty();
             cx.notify();
         }
     }
@@ -423,76 +386,6 @@ impl ChatView {
             self.has_more_history,
             self.loading_earlier,
         )
-    }
-
-    /// Applies `stats` to `list_state`, preserving measured `size_hint`s on unchanged-identity
-    /// prefix/suffix rows so `ListState::scroll` never clamps against a zeroed `scroll_max`
-    /// between a streaming update and the next prepaint.
-    pub(super) fn apply_list_splice(&self, stats: &super::cache::SyncStats) {
-        let old_span = stats.splice_old_end - stats.splice_start;
-        let new_span = stats.splice_new_end - stats.splice_start;
-        if old_span == new_span {
-            // In-place streaming edits preserve `size_hint` and `scroll_anchor` via
-            // `remeasure_items` instead of resetting measured heights to 0px via `splice`.
-            self.list_state
-                .remeasure_items(stats.splice_start..stats.splice_old_end);
-            return;
-        }
-        if stats.remeasure_prefix > 0 {
-            self.list_state
-                .remeasure_items(stats.splice_start..stats.splice_start + stats.remeasure_prefix);
-        }
-        if stats.remeasure_suffix > 0 {
-            self.list_state.remeasure_items(
-                stats.splice_old_end - stats.remeasure_suffix..stats.splice_old_end,
-            );
-        }
-        let inner_start = stats.splice_start + stats.remeasure_prefix;
-        let inner_old_end = stats.splice_old_end - stats.remeasure_suffix;
-        let inner_new_len = (stats.splice_new_end - stats.remeasure_suffix) - inner_start;
-        if inner_start < inner_old_end || inner_new_len > 0 {
-            self.list_state
-                .splice(inner_start..inner_old_end, inner_new_len);
-        }
-    }
-
-    fn apply_list_sync(
-        &mut self,
-        switched_thread: bool,
-        scroll_to_end: bool,
-        position: Option<super::navigation::ReadingPosition>,
-        prev_scroll: ListOffset,
-        stats: &super::cache::SyncStats,
-    ) {
-        if switched_thread || stats.old_item_count == 0 {
-            self.scroll_pinned_away = false;
-            self.list_state.reset(stats.new_item_count);
-            self.list_state.set_follow_mode(FollowMode::Tail);
-            self.list_state.scroll_to_end();
-        } else if stats.splice_start < stats.splice_old_end
-            || stats.splice_start < stats.splice_new_end
-        {
-            self.apply_list_splice(stats);
-            if scroll_to_end {
-                self.scroll_pinned_away = false;
-                self.list_state.set_follow_mode(FollowMode::Tail);
-                self.list_state.scroll_to_end();
-            } else if let Some(position) = position
-                && !self.restore_position(&position)
-                && stats.prepended_delta != 0
-                && stats.new_item_count > 0
-            {
-                let next_ix = prev_scroll
-                    .item_ix
-                    .saturating_add_signed(stats.prepended_delta)
-                    .min(stats.new_item_count - 1);
-                self.list_state.scroll_to(ListOffset {
-                    item_ix: next_ix,
-                    offset_in_item: prev_scroll.offset_in_item,
-                });
-            }
-        }
-        self.mouse_down_scroll_top = None;
     }
 
     /// Starts timing the open of `thread_id` for `CONN_GPUI_PERF_LOG` (logs its first paint).

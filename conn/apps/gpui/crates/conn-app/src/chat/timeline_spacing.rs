@@ -128,7 +128,7 @@ pub(super) fn lead(item: &VirtualItem, rows: &[CachedRow], light: bool) -> Optio
         top,
     };
     Some(match item {
-        VirtualItem::Approval { .. } => return None,
+        VirtualItem::Approval { .. } | VirtualItem::EndSpacer => return None,
         VirtualItem::LoadEarlier { .. }
         | VirtualItem::ChangedFiles { .. }
         | VirtualItem::BriefProposal { .. }
@@ -145,13 +145,8 @@ pub(super) fn lead(item: &VirtualItem, rows: &[CachedRow], light: bool) -> Optio
         },
         // A paragraph, the "Worked for" and the "Working for" labels start on a body text line.
         VirtualItem::Assistant { .. }
-        | VirtualItem::Working { .. }
-        | VirtualItem::WorkGroup {
-            has_active: false, ..
-        } => block(BODY_INK_TOP_PX),
-        VirtualItem::WorkGroup {
-            has_active: true, ..
-        } => block(WORK_ROW_INK_TOP_PX),
+        | VirtualItem::WorkGroup { .. }
+        | VirtualItem::LiveTail { .. } => block(BODY_INK_TOP_PX),
         VirtualItem::Card { row_idx } => block(card_ink(&rows[*row_idx].entry, light).0),
         VirtualItem::Notice { row_idx } => match notice_level(&rows[*row_idx].entry) {
             NoticeLevel::Warning => Lead {

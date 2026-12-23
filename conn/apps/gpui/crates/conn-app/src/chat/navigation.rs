@@ -1,7 +1,7 @@
 //! Timeline navigation: TOC minimap hover/pin/jump, prompt window jumps, earlier history
 //! pagination, tail tracking, and automation metrics.
 
-use gpui_kit::{AvailableSpace, Context, FollowMode, ListOffset, Pixels, Window, px, size};
+use gpui_kit::{AvailableSpace, Context, ListOffset, ListState, Pixels, Window, px, size};
 
 use super::cache::VirtualItem;
 use super::{ChatEvent, ChatView, ThreadOutline, TocEntry};
@@ -132,69 +132,15 @@ impl ChatView {
     /// negative (`viewport_top - item_top`), recording how far below the viewport top the first
     /// real item sits so splice/measurement restores its exact screen Y.
     pub(crate) fn reading_position(&self) -> Option<ReadingPosition> {
-        if self.is_at_bottom() {
-            return None;
-        }
-        if let Some(pending) = self.pending_anchor.borrow().as_ref()
-            && self
-                .cache
-                .rows()
-                .iter()
-                .any(|row| row.entry.id() == pending.item)
-        {
-            return Some(pending.clone());
-        }
-        let top = self.list_state.logical_scroll_top();
-        let items = self.cache.items();
-        let (ix, row) = items
-            .iter()
-            .enumerate()
-            .skip(top.item_ix)
-            .chain(items.iter().enumerate().take(top.item_ix).rev())
-            .find_map(|(ix, item)| Some((ix, item.rows()?.start)))?;
-        let offset = if ix == top.item_ix {
-            top.offset_in_item
-        } else if ix > top.item_ix {
-            let viewport_top = self.list_state.viewport_bounds().top();
-            self.list_state
-                .bounds_for_item(ix)
-                .map(|bounds| viewport_top - bounds.top())
-                .or_else(|| {
-                    self.list_state
-                        .bounds_for_item(ix - 1)
-                        .map(|bounds| viewport_top - bounds.bottom())
-                })
-                .unwrap_or(px(0.))
-        } else {
-            px(0.)
-        };
-        Some(ReadingPosition {
-            item: self.cache.rows()[row].entry.id().to_owned(),
-            offset,
-        })
+        self.viewport.reading_position()
     }
 
     pub(crate) fn restore_position(&self, position: &ReadingPosition) -> bool {
-        let Some(item_ix) = self.item_index_for_entry(&position.item) else {
+        if self.item_index_for_entry(&position.item).is_none() {
             return false;
-        };
-        // Restoring a non-bottom reading position always keeps `FollowMode::Normal` so `gpui-pre`
-        // cannot auto-re-engage tail-follow during layout passes or unmeasured-height transitions.
-        self.list_state.set_follow_mode(FollowMode::Normal);
-        if position.offset < px(0.) && item_ix > 0 {
-            *self.pending_anchor.borrow_mut() = Some(position.clone());
-            // Stop tail-following immediately and provide a valid fallback before layout.
-            self.list_state.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item: px(0.),
-            });
-        } else {
-            *self.pending_anchor.borrow_mut() = None;
-            self.list_state.scroll_to(ListOffset {
-                item_ix,
-                offset_in_item: position.offset.max(px(0.)),
-            });
         }
+        self.viewport
+            .queue_nav(super::viewport::PendingNav::Restore(position.clone()));
         true
     }
 
@@ -202,8 +148,11 @@ impl ChatView {
     /// the newly spliced items immediately above the anchored row. Runs inside `window.transact`
     /// so speculative layout leaves no stale hitboxes or dispatch state, and releases the
     /// [`ChatView`] entity borrow before each `layout_as_root` call just as `List` does.
-    pub(super) fn resolve_pending_anchor(
+    pub(super) fn resolve_negative_anchor(
         view: &gpui_kit::WeakEntity<Self>,
+        list_state: &ListState,
+        item_ix: usize,
+        gap: Pixels,
         list_width: Pixels,
         window: &mut Window,
         cx: &mut gpui_kit::App,
@@ -211,16 +160,6 @@ impl ChatView {
         if list_width <= px(0.) {
             return;
         }
-        let Ok(Some((list_state, item_ix, gap))) = view.update(cx, |this, _| {
-            let position = this.pending_anchor.borrow_mut().take()?;
-            if position.offset >= px(0.) {
-                return None;
-            }
-            let item_ix = this.item_index_for_entry(&position.item)?;
-            Some((this.list_state.clone(), item_ix, -position.offset))
-        }) else {
-            return;
-        };
         if item_ix == 0 {
             list_state.scroll_to(ListOffset {
                 item_ix: 0,
@@ -294,16 +233,19 @@ impl ChatView {
 
     /// Jumps directly to virtual list item `item_index` (disabling tail follow).
     pub(super) fn jump_to_toc_item(&mut self, item_index: usize, cx: &mut Context<'_, Self>) {
-        if item_index >= self.cache.items().len() {
+        let Some(item) = self.cache.items().get(item_index) else {
             return;
+        };
+        if let Some(entry_id) = item
+            .rows()
+            .and_then(|r| self.cache.rows().get(r.start))
+            .map(|r| r.entry.id().to_owned())
+        {
+            self.viewport
+                .queue_nav(super::viewport::PendingNav::Entry(entry_id));
+        } else {
+            self.viewport.anchor();
         }
-        *self.pending_anchor.get_mut() = None;
-        self.scroll_pinned_away = true;
-        self.list_state.set_follow_mode(FollowMode::Normal);
-        self.list_state.scroll_to(ListOffset {
-            item_ix: item_index,
-            offset_in_item: px(0.0),
-        });
         cx.notify();
     }
 
@@ -338,12 +280,7 @@ impl ChatView {
 
     pub(crate) fn follow_latest(&mut self, cx: &mut Context<'_, Self>) {
         self.anchored_prompt = None;
-        self.scroll_pinned_away = false;
-        self.last_scroll_up = false;
-        *self.pending_anchor.get_mut() = None;
-        self.list_state.set_follow_mode(FollowMode::Tail);
-        self.list_state.scroll_to_end();
-        self.mouse_down_scroll_top = None;
+        self.viewport.follow();
         cx.notify();
     }
 
@@ -361,14 +298,13 @@ impl ChatView {
 
     pub(super) fn request_earlier_history(&mut self, cx: &mut Context<'_, Self>) {
         if self.has_more_history && !self.loading_earlier && !self.loading_newer {
-            self.scroll_pinned_away = true;
-            self.list_state.set_follow_mode(FollowMode::Normal);
+            self.viewport.anchor();
             self.history_action(HistoryAction::Older, cx);
         }
     }
 
     fn should_prefetch_older(&self) -> bool {
-        let top = self.list_state.logical_scroll_top();
+        let top = self.viewport.list().logical_scroll_top();
         if top.item_ix == 0 {
             return true;
         }
@@ -376,7 +312,7 @@ impl ChatView {
         if self.cache.turns_above(top.item_ix) <= PREFETCH_TURNS {
             return true;
         }
-        let viewport_h = f32::from(self.list_state.viewport_bounds().size.height);
+        let viewport_h = f32::from(self.viewport.list().viewport_bounds().size.height);
         let runway_px = (viewport_h * 4.0).clamp(PREFETCH_RUNWAY_PX, PREFETCH_RUNWAY_MAX_PX);
         let scrolled_in_top = f32::from(top.offset_in_item).max(0.0);
         let height_above =
@@ -384,55 +320,29 @@ impl ChatView {
         height_above <= runway_px
     }
 
-    /// True when the last item of the loaded timeline is fully at or above the viewport bottom.
-    ///
-    /// `ListState::is_scrolled_to_end` returns `None` whenever *any* off-screen item above has an
-    /// unknown height (common on long threads or after prepending older pages) or when the list
-    /// fits inside the viewport, so checking the last item's laid-out bottom against the viewport
-    /// bottom handles both cases accurately.
-    pub(super) fn viewport_at_end(&self) -> bool {
-        let len = self.cache.items().len();
-        if len == 0 {
-            return true;
-        }
-        if self.list_state.is_scrolled_to_end() == Some(true) {
-            return true;
-        }
-        let viewport = self.list_state.viewport_bounds();
-        if viewport.size.height <= px(0.0) {
-            return false;
-        }
-        self.list_state
-            .bounds_for_item(len - 1)
-            .is_some_and(|bounds| bounds.bottom() <= viewport.bottom() + px(4.0))
-    }
-
     /// Only actual user scrolling requests pages. Layout, opening and a page arriving don't.
     /// Older pages are requested early enough (by turns or estimated vertical runway above the
     /// reader, including inside an oversized partial turn) that delayed pages normally land
     /// before the top is reached.
-    pub(super) fn timeline_scrolled(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn handle_user_scrolled(&mut self, scrolled_up: bool, cx: &mut Context<'_, Self>) {
         if !self.has_thread || self.draft.is_some() {
             return;
         }
         self.anchored_prompt = None;
-        *self.pending_anchor.get_mut() = None;
-        // Re-engage tail-follow on an explicit downward scroll back to the bottom of the live tail.
-        if !self.last_scroll_up && !self.has_newer_history && self.viewport_at_end() {
-            self.scroll_pinned_away = false;
-            self.list_state.set_follow_mode(FollowMode::Tail);
-        }
         let idle = !self.loading_earlier && !self.loading_newer;
-        let near_end = self
-            .list_state
-            .item_is_below_viewport(self.cache.items().len().saturating_sub(3))
-            == Some(false);
-        let action = if idle && !self.last_scroll_up && self.has_newer_history && near_end {
+        let count = self.viewport.committed().len();
+        let near_end = count > 0
+            && self
+                .viewport
+                .list()
+                .item_is_below_viewport(count.saturating_sub(4))
+                == Some(false);
+        let action = if idle && !scrolled_up && self.has_newer_history && near_end {
             HistoryAction::Newer
         } else if idle
-            && self.last_scroll_up
+            && scrolled_up
             && self.has_more_history
-            && !self.list_state.is_following_tail()
+            && !self.viewport.is_following()
             && self.should_prefetch_older()
         {
             HistoryAction::Older
@@ -443,12 +353,10 @@ impl ChatView {
     }
 
     pub(super) fn is_at_bottom(&self) -> bool {
-        if self.has_newer_history || self.scroll_pinned_away || self.loading_earlier {
+        if self.has_newer_history || self.loading_earlier {
             return false;
         }
-        self.cache.items().is_empty()
-            || self.list_state.is_following_tail()
-            || self.viewport_at_end()
+        self.cache.items().is_empty() || self.viewport.is_following()
     }
 
     /// Index into the displayed outline for the turn at the top of the viewport.
@@ -457,7 +365,7 @@ impl ChatView {
         if self.anchored_prompt.is_none() && self.is_at_bottom() {
             return entries.len().checked_sub(1);
         }
-        let top = self.list_state.logical_scroll_top().item_ix;
+        let top = self.viewport.list().logical_scroll_top().item_ix;
         match &self.whole_outline {
             Some(outline) => self.cache.active_outline_index(top, outline),
             None => self.cache.active_toc_index(top),
@@ -467,7 +375,7 @@ impl ChatView {
     /// Returns diagnostic metrics for the virtualized timeline & TOC rail.
     #[cfg(feature = "automation")]
     pub(crate) fn timeline_metrics(&self) -> TimelineMetrics {
-        let top = self.list_state.logical_scroll_top();
+        let top = self.viewport.list().logical_scroll_top();
         let active_toc_turn = self
             .active_toc_index()
             .and_then(|idx| self.toc_entries().get(idx))
@@ -482,7 +390,7 @@ impl ChatView {
             parsed_markdown_rows: self.cache.parsed_markdown_count(),
             active_toc_turn,
             scroll_top_item: top.item_ix,
-            following_tail: self.list_state.is_following_tail(),
+            following_tail: self.viewport.is_following(),
             at_bottom: self.is_at_bottom(),
             toc_open: self.toc_hovered_slot.is_some() || self.toc_pinned_slot.is_some(),
         }
@@ -492,12 +400,16 @@ impl ChatView {
     /// start of their text, for the automation hook (`{"cmd":"painted"}`).
     #[cfg(feature = "automation")]
     pub(crate) fn painted_items(&self) -> serde_json::Value {
-        let top = self.list_state.logical_scroll_top();
+        let list = self.viewport.list();
+        let top = list.logical_scroll_top();
         let items = self.cache.items();
         let rows = self.cache.rows();
         let mut painted = Vec::new();
         for ix in top.item_ix..items.len() {
-            let Some(bounds) = self.list_state.bounds_for_item(ix) else {
+            if matches!(items[ix], VirtualItem::EndSpacer) {
+                continue;
+            }
+            let Some(bounds) = list.bounds_for_item(ix) else {
                 break;
             };
             let item = &items[ix];

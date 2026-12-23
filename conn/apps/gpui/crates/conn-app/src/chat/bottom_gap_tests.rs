@@ -149,9 +149,8 @@ fn open(
     (window, app)
 }
 
-fn set_thread(
+fn set_thread_no_paint(
     ctx: &mut HeadlessAppContext,
-    window: AnyWindowHandle,
     app: &Entity<ConnApp>,
     mut thread: ThreadState,
 ) {
@@ -163,6 +162,15 @@ fn set_thread(
             app.set_thread_for_test("thread-selected".to_owned(), thread, cx);
         });
     });
+}
+
+fn set_thread(
+    ctx: &mut HeadlessAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnApp>,
+    thread: ThreadState,
+) {
+    set_thread_no_paint(ctx, app, thread);
     settle(ctx, window);
 }
 
@@ -255,9 +263,9 @@ fn idle_message_gap_matches_the_running_gap() {
     }
 }
 
-/// The turn ends while the window shows it: `Working` stays hidden while prose streams at the
+/// The turn ends while the window shows it: `LiveTail` stays hidden while prose streams at the
 /// tail, `show_meta`'s `28px` slot is reserved during `working = true` (0px shift on `TurnComplete`),
-/// and starting a new turn initializes the per-turn `180px` tail runway.
+/// and starting a new turn places `"Thinking"` cleanly at the `28px` end gap.
 #[test]
 fn gap_holds_when_a_running_turn_ends() {
     let mut ctx = headless();
@@ -266,7 +274,7 @@ fn gap_holds_when_a_running_turn_ends() {
     let (window, app) = open(&mut ctx, "dark-ocean", live);
     assert!(
         !has_element(&mut ctx, window, "timeline-thinking"),
-        "Working must not appear below a streaming/trailing Assistant row"
+        "LiveTail must not appear below a streaming/trailing Assistant row"
     );
     let reserved_meta = bounds_by_id(&mut ctx, window, "assistant-meta-reserve-answer-1");
     assert_gap(
@@ -289,17 +297,23 @@ fn gap_holds_when_a_running_turn_ends() {
     let idle = gap_below(&mut ctx, window, "assistant-actions-answer-1");
     assert_gap(idle, 28.0, "gap after the turn ends");
 
-    // Starting a fresh turn on the open thread initializes the 180px per-turn reserved tail runway.
+    // Starting a fresh turn on the open thread puts `Thinking` right at the 28px end gap.
     let mut next = idle_thread();
     next.working = true;
     next.entries.push(user("u-2", "Go again.", "run-2"));
     set_thread(&mut ctx, window, &app, next);
     assert!(
         has_element(&mut ctx, window, "timeline-thinking"),
-        "Working shows before prose starts streaming"
+        "LiveTail shows before prose starts streaming"
     );
-    let tail_runway = gap_below(&mut ctx, window, "user-actions-u-2");
-    assert_gap(tail_runway, 180.0, "new turn 180px reserved tail runway");
+    let gap = gap_below(&mut ctx, window, "timeline-thinking");
+    assert_gap(gap, 28.0, "new turn Thinking row sits at 28px end gap");
+}
+
+fn draw_one_frame(ctx: &mut HeadlessAppContext, window: AnyWindowHandle) {
+    ctx.update_window(window, |_, w, c| w.render_frame(c))
+        .unwrap_or_else(|error| panic!("no frame: {error}"));
+    ctx.run_until_parked();
 }
 
 fn has_element(ctx: &mut HeadlessAppContext, window: AnyWindowHandle, id: &str) -> bool {
@@ -319,51 +333,60 @@ fn thinking(id: &str, text: &str, streaming: bool) -> TimelineEntry {
     }
 }
 
-/// Per-turn `180px` reserved runway holds `0px` shift through `working -> 1L/2L reasoning ->
-/// 1L/2L reply -> done`, keeps high-water mark for longer work collapsing into a reply, and
-/// clears on the next user message or a thread switch.
+/// First-principles live-turn lifecycle:
+/// - Last visible row always sits at `28px` above the composer (never a lingering blank void).
+/// - Live compact work block grows once from 1 row to 2 rows when thought text arrives, stays
+///   fixed-height even for very long unpunctuated thoughts, and hands off to `"Worked for"` +
+///   1-line reply within `~1.25px` (calm transition without any frame-to-frame height reserve).
+/// - `TurnComplete` produces exact `0px` shift, and inter-turn spacing is always exact.
 #[test]
-fn per_turn_tail_reserve_holds_zero_shift_across_lifecycle_and_clears() {
+fn live_turn_is_calm_and_ends_at_the_end_gap() {
     let mut ctx = headless();
     let (window, app) = open(&mut ctx, "dark-ocean", idle_thread());
 
-    // 1. Send new turn (`u-2`): reserves 180px tail runway below `user-actions-u-2`.
+    // 1. Send new turn (`u-2`): 1-row `LiveTail` sits cleanly at 28px above composer.
     let mut t = idle_thread();
     t.working = true;
     t.entries.push(user("u-2", "Short question.", "run-2"));
     set_thread(&mut ctx, window, &app, t.clone());
-    let u2_bottom_working = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
     assert_gap(
-        gap_below(&mut ctx, window, "user-actions-u-2"),
-        180.0,
-        "working tail runway",
+        gap_below(&mut ctx, window, "timeline-thinking"),
+        28.0,
+        "initial Working + Thinking sits at 28px",
     );
 
-    // 2. 1-line reasoning.
+    // 2. First thought text grows `LiveTail` once from 1 row to 2 rows, still at 28px.
     t.entries
         .push(thinking("th-2", "Checking the spacing math.", true));
     timing(&mut t, "th-2", 0, false);
     set_thread(&mut ctx, window, &app, t.clone());
-    let u2_bottom_1l_think = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
-    assert!(
-        (u2_bottom_1l_think - u2_bottom_working).abs() <= 0.5,
-        "1-line reasoning must not shift user bubble ({u2_bottom_working} -> {u2_bottom_1l_think})"
+    let u2_bottom_2row = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
+    assert_gap(
+        gap_below(&mut ctx, window, "live-status-th-2"),
+        28.0,
+        "2-row live work sits at 28px",
     );
 
-    // 3. 2-line reasoning.
+    // 3. Long unpunctuated thought preview stays bounded to 1 line (0px shift!).
     *t.entries.last_mut().unwrap() = thinking(
         "th-2",
-        "Checking the spacing math across the virtualized timeline so the two-line reasoning excerpt fits cleanly inside the reserved tail runway without shifting.",
+        "Checking the spacing math across the entire virtualized timeline with an intentionally long unpunctuated reasoning stream that previously wrapped across many lines and inflated a runaway high water mark",
         true,
     );
     set_thread(&mut ctx, window, &app, t.clone());
-    let u2_bottom_2l_think = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
+    let u2_bottom_long_think =
+        f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
     assert!(
-        (u2_bottom_2l_think - u2_bottom_working).abs() <= 0.5,
-        "2-line reasoning must not shift user bubble ({u2_bottom_working} -> {u2_bottom_2l_think})"
+        (u2_bottom_long_think - u2_bottom_2row).abs() <= 0.5,
+        "long thought preview must stay single-line with 0px shift ({u2_bottom_2row} -> {u2_bottom_long_think})"
+    );
+    assert_gap(
+        gap_below(&mut ctx, window, "live-status-th-2"),
+        28.0,
+        "long thought preview keeps 28px end gap",
     );
 
-    // 4. Short 1-line streaming reply replaces Working + live reasoning.
+    // 4. Short 1-line streaming reply replaces 2-row `LiveTail` (`85.25px` -> `84.0px`: <= 2px!).
     *t.entries.last_mut().unwrap() = thinking("th-2", "Done thinking.", false);
     timing(&mut t, "th-2", 0, true);
     t.entries.push(TimelineEntry::Assistant {
@@ -378,11 +401,16 @@ fn per_turn_tail_reserve_holds_zero_shift_across_lifecycle_and_clears() {
     let u2_bottom_1l_reply = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
     let a2_top_streaming = f32::from(bounds_by_id(&mut ctx, window, "assistant-text-a-2").top());
     assert!(
-        (u2_bottom_1l_reply - u2_bottom_working).abs() <= 0.5,
-        "1-line reply must not shift user bubble ({u2_bottom_working} -> {u2_bottom_1l_reply})"
+        (u2_bottom_1l_reply - u2_bottom_2row).abs() <= 2.5,
+        "2-row live work -> Worked + 1-line reply handoff must be calm ({u2_bottom_2row} -> {u2_bottom_1l_reply})"
+    );
+    assert_gap(
+        gap_below(&mut ctx, window, "assistant-meta-reserve-a-2"),
+        28.0,
+        "streaming reply sits at 28px",
     );
 
-    // 5. TurnComplete: 0px vertical shift on both user bubble and reply.
+    // 5. TurnComplete: exact 0px vertical shift on both user bubble and reply, exact 28px gap.
     t.working = false;
     *t.entries.last_mut().unwrap() = assistant("a-2", "All green.", "run-2");
     set_thread(&mut ctx, window, &app, t.clone());
@@ -397,12 +425,12 @@ fn per_turn_tail_reserve_holds_zero_shift_across_lifecycle_and_clears() {
         "TurnComplete must not shift assistant reply ({a2_top_streaming} -> {a2_top_done})"
     );
     assert_gap(
-        gap_below(&mut ctx, window, "user-actions-u-2"),
-        180.0,
-        "settled turn keeps 180px runway until next send",
+        gap_below(&mut ctx, window, "assistant-actions-a-2"),
+        28.0,
+        "settled short turn sits cleanly at 28px (no leftover blank runway)",
     );
 
-    // 6. Medium/long turn exceeding 180px: high-water mark grows while active and holds on done.
+    // 6. Next turn preserves exact 41.5px inter-turn history layout gap and collapses cleanly to 28px.
     let mut t3 = t.clone();
     t3.working = true;
     t3.entries.push(user("u-3", "Run several checks.", "run-3"));
@@ -411,35 +439,32 @@ fn per_turn_tail_reserve_holds_zero_shift_across_lifecycle_and_clears() {
         .push(tool("t3-1", "scripts/check.sh", ItemStatus::Running));
     timing(&mut t3, "t3-1", 0, false);
     set_thread(&mut ctx, window, &app, t3.clone());
-    // Previous turn (`a-2` -> `u-3`) reverted to normal history spacing (`41.5px` layout gap).
     let a2_actions_bottom =
         f32::from(bounds_by_id(&mut ctx, window, "assistant-actions-a-2").bottom());
     let u3_top = f32::from(bounds_by_id(&mut ctx, window, "chat-user-u-3").top());
     assert_gap(
         u3_top - a2_actions_bottom,
         41.5,
-        "finished turn reverts to normal 41.5px history spacing on next send",
+        "finished turn keeps exact 41.5px history spacing on next send",
     );
-    let hwm_tail = gap_below(&mut ctx, window, "user-actions-u-3");
-    assert!(
-        hwm_tail > 220.0,
-        "multi-step live turn should grow high-water mark past 180px (got {hwm_tail}px)"
+    assert_gap(
+        gap_below(&mut ctx, window, "live-tool-t3-1"),
+        28.0,
+        "multi-step live tool sits at 28px",
     );
-    let u3_bottom_live = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-3").bottom());
 
-    // Live workgroup collapses to `Worked for` (`Working` + live row gone -> shorter than live):
-    // high-water mark holds so `TurnComplete` produces 0px downward drop.
+    // Tool-only turn finishes: folds cleanly to `Worked for` at 28px with zero residual blank space.
     t3.working = false;
     *t3.entries.last_mut().unwrap() = tool("t3-1", "scripts/check.sh", ItemStatus::Completed);
     timing(&mut t3, "t3-1", 0, true);
     set_thread(&mut ctx, window, &app, t3.clone());
-    let u3_bottom_done = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-3").bottom());
-    assert!(
-        (u3_bottom_done - u3_bottom_live).abs() <= 1.0,
-        "collapsing live workgroup on TurnComplete must hold high-water mark ({u3_bottom_live} -> {u3_bottom_done})"
+    assert_gap(
+        gap_below(&mut ctx, window, "work-header-work-group-t3-1"),
+        28.0,
+        "collapsed tool-only turn sits cleanly at 28px (no empty void)",
     );
 
-    // Long reply exceeding 180px (`streaming -> done`): 0px vertical shift on TurnComplete.
+    // Long reply (`streaming -> done`): 0px vertical shift on TurnComplete and exact 28px gap.
     let mut t4 = t3.clone();
     t4.working = true;
     t4.entries
@@ -454,9 +479,10 @@ fn per_turn_tail_reserve_holds_zero_shift_across_lifecycle_and_clears() {
     });
     set_thread(&mut ctx, window, &app, t4.clone());
     let a4_top_streaming = f32::from(bounds_by_id(&mut ctx, window, "assistant-text-a-4").top());
-    assert!(
-        gap_below(&mut ctx, window, "user-actions-u-4") > 240.0,
-        "long reply should exceed 180px runway naturally"
+    assert_gap(
+        gap_below(&mut ctx, window, "assistant-meta-reserve-a-4"),
+        28.0,
+        "long streaming reply sits at 28px",
     );
     t4.working = false;
     *t4.entries.last_mut().unwrap() = assistant("a-4", &format!("{LONG}\n\n{LONG}"), "run-4");
@@ -466,8 +492,13 @@ fn per_turn_tail_reserve_holds_zero_shift_across_lifecycle_and_clears() {
         (a4_top_done - a4_top_streaming).abs() <= 0.5,
         "long reply TurnComplete must have 0px shift ({a4_top_streaming} -> {a4_top_done})"
     );
+    assert_gap(
+        gap_below(&mut ctx, window, "assistant-actions-a-4"),
+        28.0,
+        "finished long reply sits at 28px",
+    );
 
-    // 7. Switching to another idle thread clears the reserve (never leaks).
+    // 7. Switching to another idle thread stays cleanly at 28px.
     let mut other = idle_thread();
     other.thread_id = "thread-other".to_owned();
     ctx.update(|cx| {
@@ -480,12 +511,12 @@ fn per_turn_tail_reserve_holds_zero_shift_across_lifecycle_and_clears() {
     assert_gap(
         gap_below(&mut ctx, window, "assistant-actions-answer-1"),
         28.0,
-        "reserve must not leak onto another thread",
+        "other thread sits cleanly at 28px",
     );
 }
 
 /// Negative cases: scrolled-up user is never yanked to bottom; manually expanding/collapsing a
-/// work group never pins an inflated tail; short non-overflowing threads stay top-aligned.
+/// work group returns to exact 28px gap; short non-overflowing threads stay top-aligned.
 #[test]
 fn per_turn_tail_reserve_negative_cases() {
     let mut ctx = headless();
@@ -513,7 +544,7 @@ fn per_turn_tail_reserve_negative_cases() {
         "TurnComplete must not yank a scrolled-up user back to the bottom"
     );
 
-    // 2. Manually expanding & collapsing a WorkGroup does not pin an inflated empty tail.
+    // 2. Manually expanding & collapsing a WorkGroup always returns to exact 28px gap.
     let (window, app) = open(&mut ctx, "dark-ocean", idle_thread());
     let mut t = idle_thread();
     t.working = true;
@@ -528,16 +559,11 @@ fn per_turn_tail_reserve_negative_cases() {
     }
     t.working = false;
     t.entries.push(assistant("a-2", "Checked.", "run-2"));
-    // Start active then settle so turn_tail is active at 180px.
-    let mut live_start = idle_thread();
-    live_start.working = true;
-    live_start.entries.push(user("u-2", "Inspect.", "run-2"));
-    set_thread(&mut ctx, window, &app, live_start);
     set_thread(&mut ctx, window, &app, t);
     assert_gap(
-        gap_below(&mut ctx, window, "user-actions-u-2"),
-        180.0,
-        "settled short turn tail before manual expand",
+        gap_below(&mut ctx, window, "assistant-actions-a-2"),
+        28.0,
+        "settled short turn sits at 28px before manual expand",
     );
     ctx.update(|cx| {
         let chat = app.read(cx).chat_for_test();
@@ -550,9 +576,9 @@ fn per_turn_tail_reserve_negative_cases() {
     });
     settle(&mut ctx, window);
     assert_gap(
-        gap_below(&mut ctx, window, "user-actions-u-2"),
-        180.0,
-        "expanding and collapsing a WorkGroup must not stick an inflated tail",
+        gap_below(&mut ctx, window, "assistant-actions-a-2"),
+        28.0,
+        "expanding and collapsing a WorkGroup keeps exact 28px gap",
     );
 
     // 3. Short non-overflowing thread stays top-aligned.
@@ -1147,9 +1173,9 @@ fn tall_streaming_turn_past_viewport_keeps_end_gap_and_scrolls_smoothly() {
     ));
     set_thread(&mut ctx, window, &app, t.clone());
     assert_gap(
-        gap_below(&mut ctx, window, "user-actions-u-tall"),
-        180.0,
-        "new turn initializes 180px reserved runway",
+        gap_below(&mut ctx, window, "timeline-thinking"),
+        28.0,
+        "new turn initializes cleanly at 28px end gap",
     );
 
     // Grow the streaming assistant response paragraph by paragraph so `u-tall` first reaches the
@@ -1376,5 +1402,391 @@ fn running_tool_before_reply_folds_above_and_shows_working_tool_below_reply() {
         gap_below(&mut ctx, window, "timeline-working-tool-t-sched"),
         28.0,
         "trailing running tool under Working must sit at 28px above the composer",
+    );
+}
+
+/// First-frame anti-flicker invariant: after every live state transition, Frame 1's layout bounds
+/// match Frame 6's bounds (zero frame-to-frame feedback loops or 1-frame bounces).
+#[test]
+fn one_frame_is_enough_across_live_turn_lifecycle() {
+    let mut ctx = headless();
+    let (window, app) = open(&mut ctx, "dark-ocean", idle_thread());
+    let mut t = idle_thread();
+    t.working = true;
+    t.entries
+        .push(user("u-f1", "Check one-frame stability.", "run-f1"));
+
+    let assert_single_frame =
+        |ctx: &mut HeadlessAppContext, t: &ThreadState, anchor_id: &str, label: &str| {
+            set_thread_no_paint(ctx, &app, t.clone());
+            draw_one_frame(ctx, window);
+            let frame1_anchor = bounds_by_id(ctx, window, anchor_id);
+            let frame1_gap = gap_below(ctx, window, anchor_id);
+            assert_gap(frame1_gap, 28.0, &format!("{label} (frame 1)"));
+
+            for _ in 0..5 {
+                draw_one_frame(ctx, window);
+            }
+            let frame6_anchor = bounds_by_id(ctx, window, anchor_id);
+            let dy = f32::from((frame6_anchor.bottom() - frame1_anchor.bottom()).abs());
+            assert!(
+                dy <= 0.5,
+                "{label}: Frame 1 ({:?}) disagreed with Frame 6 ({:?}) by {dy}px",
+                frame1_anchor,
+                frame6_anchor
+            );
+        };
+
+    // 1. Working + Thinking (1-row).
+    assert_single_frame(&mut ctx, &t, "timeline-thinking", "initial working");
+
+    // 2. First thought text (2-row).
+    t.entries
+        .push(thinking("th-f1", "Reading the layout stack.", true));
+    timing(&mut t, "th-f1", 0, false);
+    assert_single_frame(&mut ctx, &t, "live-status-th-f1", "first thought");
+
+    // 3. New empty streaming thought (must NOT drop status row or shift!).
+    t.entries.push(thinking("th-f2", "", true));
+    timing(&mut t, "th-f2", 1_000, false);
+    assert_single_frame(&mut ctx, &t, "live-status-th-f2", "empty second thought");
+
+    // 4. Tool running.
+    t.entries
+        .push(tool("tl-f1", "cargo test -p conn-app", ItemStatus::Running));
+    timing(&mut t, "tl-f1", 2_000, false);
+    assert_single_frame(&mut ctx, &t, "live-tool-tl-f1", "running tool");
+
+    // 5. Streaming reply.
+    *t.entries.last_mut().unwrap() = tool("tl-f1", "cargo test -p conn-app", ItemStatus::Completed);
+    timing(&mut t, "tl-f1", 2_000, true);
+    t.entries.push(TimelineEntry::Assistant {
+        id: "a-f1".into(),
+        markdown: "Everything settled on Frame 1.".into(),
+        streaming: true,
+        created_at: None,
+        run_id: Some("run-f1".into()),
+        status: ItemStatus::Running,
+    });
+    assert_single_frame(
+        &mut ctx,
+        &t,
+        "assistant-meta-reserve-a-f1",
+        "streaming reply",
+    );
+
+    // 6. Done.
+    t.working = false;
+    *t.entries.last_mut().unwrap() = assistant("a-f1", "Everything settled on Frame 1.", "run-f1");
+    assert_single_frame(&mut ctx, &t, "assistant-actions-a-f1", "completed reply");
+}
+
+/// Regression for the 797px screenshot void: a typed optimistic send that gets a same-ID server
+/// echo and a tall 600px reply, followed by a server-delivered delegated-task user entry while
+/// working, must NEVER inherit any prior turn's height as blank padding.
+#[test]
+fn server_delivered_turn_after_optimistic_turn_keeps_end_gap() {
+    let mut ctx = headless();
+    let (window, app) = open(&mut ctx, "dark-ocean", idle_thread());
+    let chat = ctx.update(|cx| app.read(cx).chat_for_test());
+
+    // 1. Local optimistic send (`turn-item:msg-1`).
+    let opt = user("turn-item:msg-1", "Run the full suite.", "run-opt");
+    let mut t = idle_thread();
+    ctx.update(|cx| {
+        chat.update(cx, |chat, cx| {
+            chat.set_optimistic_sends(vec![opt.clone()], Some(&t), cx);
+        });
+    });
+    settle(&mut ctx, window);
+
+    // 2. Server echo with the SAME id + tall ~600px reply that stays below viewport height.
+    t.working = true;
+    t.entries.push(opt);
+    let tall_reply = format!("{LONG}\n\n{LONG}\n\n{LONG}");
+    t.entries.push(assistant("a-opt", &tall_reply, "run-opt"));
+    set_thread(&mut ctx, window, &app, t.clone());
+    t.working = false;
+    set_thread(&mut ctx, window, &app, t.clone());
+    assert_gap(
+        gap_below(&mut ctx, window, "assistant-actions-a-opt"),
+        28.0,
+        "tall reply ends cleanly at 28px",
+    );
+
+    // 3. Server-delivered delegated-task result arrives as a new user entry with `working = true`
+    //    and a 2-row live chain-of-thought (matching the user screenshot).
+    t.working = true;
+    t.entries.push(TimelineEntry::User {
+        id: "turn-item:delegated-1".into(),
+        text: "Delegated task \"Option 1 · Implement #1114\" [completed]: Pushed PR #1056.".into(),
+        created_by_agent: false,
+        sender: None,
+        created_at: None,
+        attachments: Vec::new(),
+        is_steer: false,
+        review_comments: Vec::new(),
+        run_id: Some("run-del".into()),
+    });
+    t.entries.push(thinking(
+        "th-del",
+        "Combined implementation pushes successfully without conflict, clearing legacy monolithic documentation structures and validating regenerated shards.",
+        true,
+    ));
+    timing(&mut t, "th-del", 0, false);
+    set_thread(&mut ctx, window, &app, t);
+
+    assert_gap(
+        gap_below(&mut ctx, window, "live-status-th-del"),
+        28.0,
+        "server-delivered turn after tall optimistic turn must sit at 28px (no 600px+ void)",
+    );
+}
+
+/// Regression for 2-row <-> 1-row chain-of-thought flicker:
+/// Thought A (text) -> new empty streaming Thought B -> Thought B gets text -> Tool running ->
+/// Tool completed -> Thought C (empty) keeps exact constant height and NEVER drops the status row.
+#[test]
+fn live_thought_transitions_never_flicker_or_drop_status() {
+    let mut ctx = headless();
+    let (window, app) = open(&mut ctx, "dark-ocean", idle_thread());
+
+    let mut t = idle_thread();
+    t.working = true;
+    t.entries.push(user("u-th", "Inspect timeline.", "run-th"));
+    t.entries
+        .push(thinking("th-a", "Reading the timeline layout.", true));
+    timing(&mut t, "th-a", 0, false);
+    set_thread(&mut ctx, window, &app, t.clone());
+
+    let header_y0 = f32::from(bounds_by_id(&mut ctx, window, "timeline-working").top());
+    let status_y0 = f32::from(bounds_by_id(&mut ctx, window, "live-status-th-a").bottom());
+    let u_bottom0 = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-th").bottom());
+
+    // Step 1: Append a brand-new EMPTY streaming thought `th-b` while `th-a` has text.
+    // Previously `thought_is_status` evaluated to `false` and DROPPED row 2!
+    t.entries.push(thinking("th-b", "", true));
+    timing(&mut t, "th-b", 1_000, false);
+    set_thread_no_paint(&mut ctx, &app, t.clone());
+    draw_one_frame(&mut ctx, window);
+    assert!(
+        has_element(&mut ctx, window, "live-thought-th-a"),
+        "previous thought preview stays visible while new thought starts empty"
+    );
+    assert!(
+        has_element(&mut ctx, window, "live-status-th-b"),
+        "Thinking status row must NEVER disappear when an empty new thought begins"
+    );
+    let header_y1 = f32::from(bounds_by_id(&mut ctx, window, "timeline-working").top());
+    let status_y1 = f32::from(bounds_by_id(&mut ctx, window, "live-status-th-b").bottom());
+    assert!(
+        (header_y1 - header_y0).abs() <= 0.5 && (status_y1 - status_y0).abs() <= 0.5,
+        "empty new thought must cause 0px movement (header {header_y0}->{header_y1}, status {status_y0}->{status_y1})"
+    );
+
+    // Step 2: `th-b` streams a long multi-clause thought.
+    *t.entries.last_mut().unwrap() = thinking(
+        "th-b",
+        "Analyzing every single virtualized item height across the timeline without any sentence punctuation so it would have wrapped onto multiple lines previously",
+        true,
+    );
+    set_thread_no_paint(&mut ctx, &app, t.clone());
+    draw_one_frame(&mut ctx, window);
+    let header_y2 = f32::from(bounds_by_id(&mut ctx, window, "timeline-working").top());
+    let u_bottom2 = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-th").bottom());
+    assert!(
+        (header_y2 - header_y0).abs() <= 0.5 && (u_bottom2 - u_bottom0).abs() <= 0.5,
+        "streaming thought text must cause 0px movement ({header_y0}->{header_y2}, {u_bottom0}->{u_bottom2})"
+    );
+
+    // Step 3: Tool runs in activity slot (replaces `Thinking`, keeps exact same 24px height).
+    t.entries
+        .push(tool("tl-1", "rg TurnTailReserve", ItemStatus::Running));
+    timing(&mut t, "tl-1", 2_000, false);
+    set_thread_no_paint(&mut ctx, &app, t.clone());
+    draw_one_frame(&mut ctx, window);
+    let header_y3 = f32::from(bounds_by_id(&mut ctx, window, "timeline-working").top());
+    let tool_y3 = f32::from(bounds_by_id(&mut ctx, window, "live-tool-tl-1").bottom());
+    assert!(
+        (header_y3 - header_y0).abs() <= 0.5 && (tool_y3 - status_y0).abs() <= 0.5,
+        "tool activity must keep exact 2-row height (header {header_y0}->{header_y3}, bottom {status_y0}->{tool_y3})"
+    );
+}
+
+/// Regression for upward scroll jump: an older history page arriving between paint and the next
+/// wheel event must NEVER shift the painted wheel basis onto the wrong row.
+#[test]
+fn wheel_between_prepend_and_paint_does_not_jump() {
+    fn page(start: usize, end: usize) -> ThreadState {
+        let mut t = ThreadState::new("thread-selected");
+        t.synchronized = true;
+        t.has_more_history = start > 0;
+        t.entries = (start..end)
+            .map(|n| assistant(&format!("row-{n}"), LONG, &format!("run-{n}")))
+            .collect();
+        t
+    }
+
+    let mut ctx = headless();
+    let (window, app) = open(&mut ctx, "dark-ocean", page(20, 40));
+    let chat = ctx.update(|cx| app.read(cx).chat_for_test());
+
+    // Detach into reading mode near row-28.
+    ctx.update(|cx| {
+        chat.update(cx, |chat, cx| {
+            assert!(chat.restore_position(&super::ReadingPosition {
+                item: "row-28".into(),
+                offset: px(20.),
+            }));
+            cx.notify();
+        });
+    });
+    settle(&mut ctx, window);
+
+    let top_before = ctx.update(|cx| {
+        chat.read(cx)
+            .entry_bounds_for_test("row-28")
+            .unwrap_or_else(|| panic!("expected row-28 bounds"))
+            .top()
+    });
+
+    // Deliver a 20-row prepend WITHOUT drawing a frame before dispatching a 16px upward wheel.
+    set_thread_no_paint(&mut ctx, &app, page(0, 40));
+    let at = Point::new(px(WIDTH_PX / 2.0 + 120.0), px(HEIGHT_PX / 3.0));
+    ctx.update_window(window, |_, w, c| {
+        w.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                position: at,
+                delta: gpui_kit::ScrollDelta::Pixels(Point::new(px(0.0), px(16.0))),
+                modifiers: w.modifiers(),
+                touch_phase: gpui_kit::TouchPhase::Moved,
+                ..Default::default()
+            }),
+            c,
+        );
+    })
+    .unwrap_or_else(|error| panic!("no scroll: {error}"));
+    settle(&mut ctx, window);
+
+    let top_after = ctx.update(|cx| {
+        chat.read(cx)
+            .entry_bounds_for_test("row-28")
+            .unwrap_or_else(|| panic!("expected row-28 bounds after prepend + wheel"))
+            .top()
+    });
+    let dy = f32::from(top_after - top_before);
+    assert!(
+        (8.0..=32.0).contains(&dy),
+        "wheel between 20-row prepend and paint must move by ~16px, not jump (top {top_before:?}->{top_after:?}, dy={dy})"
+    );
+}
+
+/// Regression for upward scroll jump when a trailing `LiveTail` disappears (e.g. running tool
+/// below reply finishes) right before an upward wheel event.
+#[test]
+fn wheel_after_trailing_live_tail_disappears_does_not_jump() {
+    let mut ctx = headless();
+    let mut t = idle_thread();
+    t.working = true;
+    t.entries.push(user("u-sched", "Monitor.", "run-sched"));
+    t.entries
+        .push(tool("t-sched", "schedule", ItemStatus::Running));
+    timing(&mut t, "t-sched", 0, false);
+    let tall = (1..=6)
+        .map(|n| format!("Update {n}. {LONG}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    t.entries.push(assistant("a-sched", &tall, "run-sched"));
+    let (window, app) = open(&mut ctx, "dark-ocean", t.clone());
+    let chat = ctx.update(|cx| app.read(cx).chat_for_test());
+
+    // Scroll up 120px inside the tall reply.
+    scroll_timeline(&mut ctx, window, 120.0);
+    let top_before = ctx.update(|cx| {
+        chat.read(cx)
+            .entry_bounds_for_test("a-sched")
+            .unwrap_or_else(|| panic!("expected a-sched bounds"))
+            .top()
+    });
+
+    // End the turn so trailing `LiveTail` disappears, WITHOUT painting before a 16px upward wheel.
+    t.working = false;
+    t.revision = 555;
+    set_thread_no_paint(&mut ctx, &app, t);
+
+    let at = Point::new(px(WIDTH_PX / 2.0 + 120.0), px(HEIGHT_PX / 3.0));
+    ctx.update_window(window, |_, w, c| {
+        w.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                position: at,
+                delta: gpui_kit::ScrollDelta::Pixels(Point::new(px(0.0), px(16.0))),
+                modifiers: w.modifiers(),
+                touch_phase: gpui_kit::TouchPhase::Moved,
+                ..Default::default()
+            }),
+            c,
+        );
+    })
+    .unwrap_or_else(|error| panic!("no scroll: {error}"));
+    settle(&mut ctx, window);
+
+    let top_after = ctx.update(|cx| {
+        chat.read(cx)
+            .entry_bounds_for_test("a-sched")
+            .unwrap_or_else(|| panic!("expected a-sched bounds after completion + wheel"))
+            .top()
+    });
+    let dy = f32::from(top_after - top_before);
+    assert!(
+        (8.0..=32.0).contains(&dy),
+        "wheel after trailing LiveTail disappears must move by ~16px, not jump (dy={dy})"
+    );
+}
+
+/// Nudging upward on a short non-overflowing thread with no older history must not strand the
+/// thread out of `Follow` mode once new messages overflow the viewport.
+#[test]
+fn short_thread_keeps_following_after_upward_nudge() {
+    let mut ctx = headless();
+    let mut t = ThreadState::new("thread-selected");
+    t.synchronized = true;
+    t.entries = vec![
+        user("u-s1", "Hi", "run-1"),
+        assistant("a-s1", "Hello!", "run-1"),
+    ];
+    let (window, app) = open(&mut ctx, "dark-ocean", t.clone());
+
+    // Upward wheel on a fully loaded short thread moves nothing -> keeps Follow.
+    scroll_timeline(&mut ctx, window, 40.0);
+
+    // Overflow the thread with replies; it must still follow the tail cleanly at 28px.
+    for i in 2..=12 {
+        let run = format!("run-{i}");
+        t.entries.push(user(&format!("u-s{i}"), "More", &run));
+        t.entries.push(assistant(&format!("a-s{i}"), LONG, &run));
+    }
+    set_thread(&mut ctx, window, &app, t);
+    assert_gap(
+        gap_below(&mut ctx, window, "assistant-actions-a-s12"),
+        28.0,
+        "short thread still follows once it overflows after an upward nudge",
+    );
+}
+
+/// A trailing pending approval renders zero height and must NEVER double the composer clearance.
+#[test]
+fn trailing_pending_approval_does_not_double_end_gap() {
+    let mut ctx = headless();
+    let mut t = idle_thread();
+    t.entries.push(TimelineEntry::Approval {
+        id: "ap-1".into(),
+        title: "Run shell command".into(),
+        detail: Some("rm -rf /tmp/foo".into()),
+    });
+    let (window, _app) = open(&mut ctx, "dark-ocean", t);
+    assert_gap(
+        gap_below(&mut ctx, window, "assistant-actions-answer-1"),
+        28.0,
+        "trailing pending approval must keep exact 28px end gap (no double composer clearance)",
     );
 }
