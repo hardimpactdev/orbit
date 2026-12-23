@@ -560,5 +560,13 @@ export const tasks = [
 ] as const;
 export type Task = (typeof tasks)[number];
 
-export const panels = ["Tasks", "Files", "Pull requests", "Database", "MCP", "API"] as const;
+export const panels = [
+  "Tasks",
+  "Files",
+  "Pull requests",
+  "Devices",
+  "Database",
+  "MCP",
+  "API",
+] as const;
 export type Panel = (typeof panels)[number];

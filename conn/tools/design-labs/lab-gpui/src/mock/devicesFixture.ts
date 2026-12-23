@@ -1,0 +1,413 @@
+// Local fixture data mirroring the live GPUI Device panel and server device model:
+// - conn/apps/gpui/crates/conn-panel-device/src/lib.rs (DevicePanel, picker, banners)
+// - conn/apps/gpui/crates/conn-panel-device/src/ui.rs (primitives, DeviceLoadingView, DeviceHostUpdates, DeviceDiscoveryWarning, DeviceToolVersions)
+// - conn/apps/gpui/crates/conn-panel-device/src/setup.rs (3-step DeviceSetup wizard)
+// - conn/apps/gpui/crates/conn-panel-device/src/hosts.rs (HostConfigScreen overview + SSH / Expo / Simlock host editors)
+// - conn/apps/gpui/crates/conn-panel-device/src/workspace.rs (DeviceStreamView, DeviceControlsRail, DeviceToolsPanel)
+// - conn/apps/gpui/crates/conn-panel-device/src/stream.rs (StreamStatus)
+// - conn/apps/gpui/crates/conn-panel-device/src/vm_screen.rs (Virtual Machines section & Mac VM viewport)
+// - conn/apps/gpui/crates/conn-panel-device/src/vm_stream.rs (VmDisplayMode, ScreenTarget)
+// - conn/apps/gpui/crates/conn-panel-device/src/logic.rs (group_devices, platform_setup_status, option lists)
+// - conn/apps/server/crates/conn-devices/src/model.rs (Device, HostSummary, HostStatus, Availability, State)
+
+export type DevicePlatform = "ios" | "android";
+export type HostKind = "local" | "ssh" | "eas" | "simlock";
+export type DeviceHostStatus = "disabled" | "idle" | "installing" | "starting" | "ready" | "failed";
+export type DeviceAppearance = "light" | "dark";
+export type DeviceTextSize = "small" | "default" | "large" | "extra-large";
+export type DeviceLiquidGlass = "clear" | "tinted";
+export type DeviceColorFilter =
+  | "none"
+  | "grayscale"
+  | "red-green"
+  | "green-red"
+  | "blue-yellow";
+export type DeviceOrientation =
+  | "portrait"
+  | "landscape-left"
+  | "portrait-upside-down"
+  | "landscape-right";
+
+export interface PlatformAvailability {
+  platform: DevicePlatform;
+  available: boolean;
+  reason?: string;
+}
+
+export interface ToolVersion {
+  runningVersion?: string;
+  requiredVersion: string;
+  installedVersions: string[];
+}
+
+export interface HostToolVersions {
+  hub: ToolVersion;
+  agent: ToolVersion;
+}
+
+export interface DeviceHost {
+  id: string;
+  label: string;
+  kind: HostKind;
+  description: string;
+  target?: string;
+  gatewayUrl?: string;
+  maxConcurrentSessions?: number;
+  maxSessionMinutes?: number;
+  idleMinutes?: number;
+  maxLeases?: number;
+  maxLeaseMinutes?: number;
+  platforms: PlatformAvailability[];
+  status: DeviceHostStatus;
+  statusDetail?: string;
+  incompletePlatforms?: DevicePlatform[];
+  tools?: HostToolVersions;
+  toolInspectionError?: string;
+  hubInstalled: boolean;
+  agentDeviceInstalled: boolean;
+}
+
+export interface DeviceSummary {
+  hostId: string;
+  id: string;
+  platform: DevicePlatform;
+  name: string;
+  version: string;
+  booted: boolean;
+  physical: boolean;
+}
+
+export interface VmCandidate {
+  key: string;
+  label: string;
+  host: string;
+  current: boolean;
+}
+
+export interface DeviceSettings {
+  appearance: DeviceAppearance;
+  textSize: DeviceTextSize;
+  liquidGlass: DeviceLiquidGlass;
+  colorFilter: DeviceColorFilter;
+  reduceMotion: boolean;
+  increaseContrast: boolean;
+  reduceTransparency: boolean;
+  showBorders: boolean;
+  voiceOver: boolean;
+  networkEnabled: boolean;
+}
+
+export interface EventLogEntry {
+  timestamp: string;
+  summary: string;
+}
+
+export interface DeviceAnnotationPin {
+  id: string;
+  number: number;
+  comment: string;
+  status: "todo" | "in_progress";
+  xPct: number;
+  yPct: number;
+}
+
+export const DEVICES_STATES = [
+  "list",
+  "list-warnings",
+  "empty",
+  "setup",
+  "stream",
+  "stream-tools",
+  "vm-stream",
+  "loading",
+  "error",
+  "stream-error",
+  "hosts",
+] as const;
+
+export type DevicesStateId = (typeof DEVICES_STATES)[number];
+
+export const TEXT_SIZES: readonly { value: DeviceTextSize; label: string }[] = [
+  { value: "small", label: "Small" },
+  { value: "default", label: "Default" },
+  { value: "large", label: "Large" },
+  { value: "extra-large", label: "Extra large" },
+];
+
+export const COLOR_FILTERS: readonly { value: DeviceColorFilter; label: string }[] = [
+  { value: "none", label: "None" },
+  { value: "grayscale", label: "Grayscale" },
+  { value: "red-green", label: "Red / green (protanopia)" },
+  { value: "green-red", label: "Green / red (deuteranopia)" },
+  { value: "blue-yellow", label: "Blue / yellow (tritanopia)" },
+];
+
+export const ORIENTATIONS: readonly { value: DeviceOrientation; label: string }[] = [
+  { value: "portrait", label: "Portrait" },
+  { value: "landscape-left", label: "Landscape left" },
+  { value: "portrait-upside-down", label: "Upside down" },
+  { value: "landscape-right", label: "Landscape right" },
+];
+
+export const IOS_PERMISSIONS = [
+  "Camera",
+  "Microphone",
+  "Photos",
+  "Contacts",
+  "Calendar",
+  "Reminders",
+  "Location",
+  "Notifications",
+  "Motion",
+  "Media library",
+  "Face ID",
+] as const;
+
+export const ANDROID_PERMISSIONS = [
+  "Camera",
+  "Microphone",
+  "Photos",
+  "Contacts",
+  "Calendar",
+  "Location",
+  "Notifications",
+  "Physical activity",
+] as const;
+
+export const LOCATION_PRESETS: readonly { label: string; lat: number; lon: number }[] = [
+  { label: "San Francisco", lat: 37.7749, lon: -122.4194 },
+  { label: "New York", lat: 40.7128, lon: -74.006 },
+  { label: "London", lat: 51.5074, lon: -0.1278 },
+  { label: "Stockholm", lat: 59.3293, lon: 18.0686 },
+  { label: "Tokyo", lat: 35.6762, lon: 139.6503 },
+];
+
+export const INITIAL_HOSTS: DeviceHost[] = [
+  {
+    id: "local",
+    label: "This machine",
+    kind: "local",
+    description: "Simulators and emulators installed on this environment's machine.",
+    platforms: [
+      { platform: "ios", available: true },
+      { platform: "android", available: true },
+    ],
+    status: "ready",
+    hubInstalled: true,
+    agentDeviceInstalled: true,
+    tools: {
+      hub: {
+        runningVersion: "0.14.2",
+        requiredVersion: "0.14.2",
+        installedVersions: ["0.14.2", "0.14.1"],
+      },
+      agent: {
+        runningVersion: "0.9.4",
+        requiredVersion: "0.9.4",
+        installedVersions: ["0.9.4"],
+      },
+    },
+  },
+  {
+    id: "ssh-mini",
+    label: "Mac mini",
+    kind: "ssh",
+    description: "nick@mac-mini.local",
+    target: "nick@mac-mini.local",
+    platforms: [
+      { platform: "ios", available: true },
+      {
+        platform: "android",
+        available: false,
+        reason: "Android SDK was not found on this host.",
+      },
+    ],
+    status: "ready",
+    hubInstalled: true,
+    agentDeviceInstalled: true,
+  },
+  {
+    id: "eas-cloud",
+    label: "Expo Simulators",
+    kind: "eas",
+    description: "Up to 2 sessions at once, each stopped after 30 min or 10 idle min",
+    maxConcurrentSessions: 2,
+    maxSessionMinutes: 30,
+    idleMinutes: 10,
+    platforms: [
+      { platform: "ios", available: true },
+      { platform: "android", available: true },
+    ],
+    status: "ready",
+    hubInstalled: false,
+    agentDeviceInstalled: false,
+  },
+  {
+    id: "simlock-lab",
+    label: "Simlock Lab",
+    kind: "simlock",
+    description:
+      "simlock.internal.ts.net:4700 · Up to 2 devices at once, each released after 60 min",
+    gatewayUrl: "https://simlock.internal.ts.net:4700",
+    maxLeases: 2,
+    maxLeaseMinutes: 60,
+    platforms: [
+      { platform: "ios", available: true },
+      { platform: "android", available: false, reason: "No Android devices in this pool." },
+    ],
+    status: "ready",
+    hubInstalled: false,
+    agentDeviceInstalled: false,
+  },
+];
+
+export const INITIAL_DEVICES: DeviceSummary[] = [
+  {
+    hostId: "local",
+    id: "4E2A9B10-8C12-4F5A-9A01-9D2B31C80E11",
+    platform: "ios",
+    name: "iPhone 16 Pro",
+    version: "iOS 18.4",
+    booted: true,
+    physical: false,
+  },
+  {
+    hostId: "simlock-lab",
+    id: "00008130-001A452E2208001C",
+    platform: "ios",
+    name: "iPhone 15 Pro (Physical · Lab #2)",
+    version: "iOS 18.3.2",
+    booted: true,
+    physical: true,
+  },
+  {
+    hostId: "local",
+    id: "7B91C22E-11A4-4E91-B332-08B7A622D419",
+    platform: "ios",
+    name: "iPad Pro 13-inch (M4)",
+    version: "iOS 18.4",
+    booted: false,
+    physical: false,
+  },
+  {
+    hostId: "ssh-mini",
+    id: "A91C0E20-5D43-4F2B-8122-33D712FA8801",
+    platform: "ios",
+    name: "iPhone 16",
+    version: "iOS 18.4",
+    booted: false,
+    physical: false,
+  },
+  {
+    hostId: "local",
+    id: "Pixel_9_Pro_API_35",
+    platform: "android",
+    name: "Pixel 9 Pro",
+    version: "Android 15",
+    booted: true,
+    physical: false,
+  },
+  {
+    hostId: "eas-cloud",
+    id: "eas-android-pixel-8a",
+    platform: "android",
+    name: "Pixel 8a",
+    version: "Android 14",
+    booted: false,
+    physical: false,
+  },
+];
+
+export const INITIAL_VMS: VmCandidate[] = [
+  {
+    key: "vm-mac-builder-1",
+    label: "mac-builder-1",
+    host: "beast",
+    current: true,
+  },
+  {
+    key: "vm-mac-mini-desktop",
+    label: "mac-mini-desktop",
+    host: "Orbit",
+    current: false,
+  },
+];
+
+export const INITIAL_DEVICE_SETTINGS: DeviceSettings = {
+  appearance: "dark",
+  textSize: "default",
+  liquidGlass: "clear",
+  colorFilter: "none",
+  reduceMotion: false,
+  increaseContrast: false,
+  reduceTransparency: false,
+  showBorders: false,
+  voiceOver: false,
+  networkEnabled: true,
+};
+
+export const INITIAL_EVENT_LOG: EventLogEntry[] = [
+  { timestamp: "2026-12-23T09:40:12Z", summary: "foreground app: dev.hardimpact.conn" },
+  { timestamp: "2026-12-23T09:40:19Z", summary: "tap (196, 252) -> ThreadRow" },
+  { timestamp: "2026-12-23T09:40:31Z", summary: "appearance changed -> dark" },
+  { timestamp: "2026-12-23T09:41:04Z", summary: "url opened: conn://thread/ios-cache" },
+];
+
+export const INITIAL_ANNOTATIONS: DeviceAnnotationPin[] = [
+  {
+    id: "ann-1",
+    number: 1,
+    comment: "Top pill filter overlaps the status bar on Dynamic Island devices.",
+    status: "todo",
+    xPct: 38,
+    yPct: 21,
+  },
+  {
+    id: "ann-2",
+    number: 2,
+    comment: "Make the Working status dot align with the baseline of the badge text.",
+    status: "todo",
+    xPct: 26,
+    yPct: 33,
+  },
+];
+
+export function hostBadgeLabel(kind: HostKind): string | null {
+  switch (kind) {
+    case "local":
+      return null;
+    case "ssh":
+      return "SSH";
+    case "eas":
+      return "Expo";
+    case "simlock":
+      return "Simlock";
+  }
+}
+
+export function runsHostCommands(kind: HostKind | undefined): boolean {
+  return kind === "local" || kind === "ssh";
+}
+
+export function groupDevicesByPlatform(devices: DeviceSummary[]) {
+  const platforms: { platform: DevicePlatform; title: string }[] = [
+    { platform: "ios", title: "iOS Simulators" },
+    { platform: "android", title: "Android Emulators" },
+  ];
+  return platforms
+    .map(({ platform, title }) => {
+      const grouped = devices
+        .filter((d) => d.platform === platform)
+        .sort((a, b) => {
+          if (a.booted !== b.booted) return a.booted ? -1 : 1;
+          const lower = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+          return lower !== 0 ? lower : a.name.localeCompare(b.name);
+        });
+      return { platform, title, devices: grouped };
+    })
+    .filter((group) => group.devices.length > 0);
+}
+
+export function isDevicesState(value: string | null): value is DevicesStateId {
+  return value !== null && (DEVICES_STATES as readonly string[]).includes(value);
+}
