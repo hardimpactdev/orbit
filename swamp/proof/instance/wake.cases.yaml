@@ -125,7 +125,7 @@ cases:
             test "$(curl --noproxy '*' -fsS http://127.0.0.1:8080/)" = 0.3.1
 
   - id: frozen-mail-proxies-rebind-while-smtp-is-down
-    batch: mail-fleet
+    batch: mail-dev-fleet
     exclusive: true
     covers: [mailpit, wake, recovery]
     timeout: 1200

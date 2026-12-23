@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ICON = "conn/apps/gpui/icons/Conn.icns"
 HUB, TECHNICIANS = rs.HUB, [rs.TECHNICIAN_DARWIN, rs.TECHNICIAN_LINUX]
 MAC_BUNDLES = sorted([rs.COMMANDER_MACOS, rs.STATION_DARWIN])
-CADDY_ROLES = ["app-dev", "app-prod", "ingress", "websocket"]
+CADDY_ROLES = ["app-dev", "app-prod", "ingress", "mail-dev", "websocket"]
 # Real bytes from the candidate's checkout: the recipe and the role table the preview reads.
 COPIED = (rp.RECIPE, rp.ROLES_SOURCE, rp.PARTS_SOURCE)
 FILES = {
@@ -225,6 +225,7 @@ class PreviewRules(unittest.TestCase):
         self.assertTrue(every)
         self.assertEqual(every, sorted(set(every)))
         self.assertEqual(mapped["caddy"], CADDY_ROLES)
+        self.assertEqual(mapped["mailpit"], ["mail-dev"])
         self.assertEqual(set(mapped), set(rp.PACKAGE_PARTS))
         for package, roles in mapped.items():
             self.assertTrue(roles, package)

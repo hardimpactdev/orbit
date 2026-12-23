@@ -210,7 +210,7 @@ pub const ROLES: &[&str] = &[
     "app-prod",
     "database",
     "websocket",
-    "mail",
+    "mail-dev",
     "vpn",
     "dns",
     "ingress",
@@ -247,7 +247,7 @@ pub fn roles_conflict(first: &str, second: &str) -> bool {
 /// (`singleton: true`). `ingress` is per-Cluster in the PHP Orbit rather than fleet-wide; Orbit has no
 /// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker. `dns` owns the fleet's one private DNS
 /// server (`orbit-dns`), which sits next to the `vpn` hub.
-pub const SINGLETON_ROLES: &[&str] = &["gateway", "vpn", "dns", "websocket", "mail", "nats"];
+pub const SINGLETON_ROLES: &[&str] = &["gateway", "vpn", "dns", "websocket", "mail-dev", "nats"];
 
 /// Whether `role` is a fleet-wide singleton role.
 #[must_use]
@@ -1723,11 +1723,13 @@ mod tests {
 
     #[test]
     fn singleton_roles_match_orbit_registry() {
+        assert!(!is_role("mail"));
+        assert!(!is_singleton_role("mail"));
         for &role in SINGLETON_ROLES {
             assert!(is_role(role), "unknown role {role} in SINGLETON_ROLES");
             assert!(is_singleton_role(role));
         }
-        for role in ["gateway", "vpn", "dns", "websocket", "mail", "nats"] {
+        for role in ["gateway", "vpn", "dns", "websocket", "mail-dev", "nats"] {
             assert!(is_singleton_role(role), "{role} should be singleton");
         }
         for role in ["app-dev", "app-prod", "database", "ingress", "unknown"] {

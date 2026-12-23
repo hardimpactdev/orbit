@@ -85,7 +85,7 @@ pub(super) fn reserved_domain(domain: &str, suffix: &str) -> bool {
 }
 
 /// Roles that install Caddy, so a node with one of them can serve Routes.
-pub const CADDY_ROLES: [&str; 5] = ["app-dev", "app-prod", "websocket", "ingress", "mail"];
+pub const CADDY_ROLES: [&str; 5] = ["app-dev", "app-prod", "websocket", "ingress", "mail-dev"];
 
 pub fn serves_routes(node: &crate::db::Node) -> bool {
     node.roles

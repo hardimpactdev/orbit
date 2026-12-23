@@ -1521,7 +1521,7 @@ mod tests {
     }
 
     /// Round-4 Finding 1b: node and fleet converge refuse to activate or converge a singleton role
-    /// (`vpn`, `dns`, `gateway`, `websocket`, `mail`, `nats`) while another node holds it (`db::other_role_holder`), with
+    /// (`vpn`, `dns`, `gateway`, `websocket`, `mail-dev`, `nats`) while another node holds it (`db::other_role_holder`), with
     /// Orbit's `node.role_conflict` code — both at admission and during execution/resume.
     #[laravel::test(app = crate::app::testing)]
     async fn converge_refuses_singleton_role_held_by_another_node(app: Application) {
@@ -1539,7 +1539,7 @@ mod tests {
             node(&first, &[(singleton, "failed"), ("app-dev", "active")]).await;
             node(&second, &[(singleton, "active")]).await;
             crate::api::resource_tests::mailpit::seed_ready_route(&state, &first).await;
-            if singleton == "mail" {
+            if singleton == "mail-dev" {
                 crate::api::resource_tests::mailpit::seed_ready_route(&state, &second).await;
             }
             report(&state, &first, &[(singleton, true), ("app-dev", true)]).await;

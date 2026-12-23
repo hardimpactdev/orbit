@@ -1,4 +1,4 @@
-//! The fleet mail role binds SMTP to its WireGuard address and the UI to loopback.
+//! The fleet mail-dev role binds SMTP to its WireGuard address and the UI to loopback.
 use super::{Owned, Settings, Step, pins, render};
 use orbit_proto::{MailpitTarget, role_settings::DEFAULT_MAILPIT_UI_PORT};
 use std::io::Read;
@@ -49,7 +49,7 @@ pub fn binding(s: &Settings) -> Option<MailpitTarget> {
 pub fn configure(s: &Settings, target: Option<MailpitTarget>) -> Result<(), String> {
     let target = target
         .filter(|t| t.valid())
-        .ok_or("mail requires a private WireGuard IPv4 address")?;
+        .ok_or("mail-dev requires a private WireGuard IPv4 address")?;
     configure_at(
         s,
         target,
@@ -72,7 +72,7 @@ fn configure_at(
             || unit.try_exists().map_err(|e| e.to_string())?)
     {
         return Err(
-            "Converge app-dev against another mail holder before replacing the local Mailpit."
+            "Converge app-dev against another mail-dev holder before replacing the local Mailpit."
                 .into(),
         );
     }
@@ -102,7 +102,7 @@ impl Bind {
 fn environment(bind: &Bind, address: Option<Ipv4Addr>) -> Result<String, String> {
     let target = address
         .and_then(MailpitTarget::new)
-        .ok_or("mail requires a private WireGuard IPv4 address")?;
+        .ok_or("mail-dev requires a private WireGuard IPv4 address")?;
     Ok(format!(
         "# Managed by Orbit.\n\
          MP_SMTP_BIND_ADDR={address}:{smtp}\n\
@@ -232,7 +232,9 @@ fn converge_with(
         return Ok(false);
     }
     let switching = applied(s) != Some(target);
-    if !std::path::Path::new(&s.role_marks()).join("mail").exists()
+    if !std::path::Path::new(&s.role_marks())
+        .join("mail-dev")
+        .exists()
         && (switching
             || std::path::Path::new(&environment_file(s)).exists()
             || std::path::Path::new("/etc/systemd/system")
@@ -434,7 +436,7 @@ mod tests {
         assert!(configure_at(&s, target, &env, &unit).is_err());
         assert_eq!(binding(&s), None);
         assert_eq!(std::fs::read_to_string(&env).unwrap(), local);
-        let remove = || super::super::uninstall("mail", &["app-dev".into()], false, &s);
+        let remove = || super::super::uninstall("mail-dev", &["app-dev".into()], false, &s);
         assert!(
             remove().is_empty(),
             "clearing a refused role keeps local mail"

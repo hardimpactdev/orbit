@@ -1,4 +1,4 @@
-//! The private Mailpit UI Route owned by the fleet mail role.
+//! The private Mailpit UI Route owned by the fleet mail-dev role.
 
 use chrono::Utc;
 use orbit_proto::role_settings::DEFAULT_MAILPIT_UI_PORT;
@@ -55,7 +55,7 @@ impl Desired {
             && old.mailpit
             && old.node != self.node
             && let Some(previous) = crate::db::get_node(&old.node).await.map_err(db_err)?
-            && !previous.roles.iter().any(|r| r.role == "mail")
+            && !previous.roles.iter().any(|r| r.role == "mail-dev")
         {
             let caddy = previous
                 .roles

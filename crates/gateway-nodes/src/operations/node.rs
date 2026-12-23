@@ -409,7 +409,7 @@ async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDisp
 }
 
 /// What every install of an app role does once the agent installed it on `node`: a role that makes the Instance bridge
-/// binds the node's services to it (`bridge` in `out`), and `mail` publishes the fleet Mailpit.
+/// binds the node's services to it (`bridge` in `out`), and `mail-dev` publishes the fleet Mailpit.
 pub async fn app_role_added(
     state: &AppState,
     node: &str,
@@ -417,7 +417,7 @@ pub async fn app_role_added(
     out: &mut Value,
 ) -> Result<(), JobError> {
     rebind_bridge_into(state, node, role, out).await?;
-    if role == "mail"
+    if role == "mail-dev"
         && let Some(publish_mailpit) = state.hooks.publish_mailpit
     {
         let record = load_node(node).await?.ok_or("node was removed")?;
@@ -434,8 +434,12 @@ pub async fn app_role_removed(
     role: &str,
     out: &Value,
 ) -> Result<(), JobError> {
-    if (role == "mail"
-        || (role == "app-dev" && db::get_role(node, "mail").await.map_err(db_err)?.is_none()))
+    if (role == "mail-dev"
+        || (role == "app-dev"
+            && db::get_role(node, "mail-dev")
+                .await
+                .map_err(db_err)?
+                .is_none()))
         && let Some(withdraw_mailpit) = state.hooks.withdraw_mailpit
     {
         withdraw_mailpit(state, node, out).await?;
@@ -480,10 +484,10 @@ pub async fn install_role_step(state: &AppState, node: &str, role: &str, step: &
     if role == "app-dev" {
         params["mailpit_target"] = json!(db::mailpit_target().await.map_err(db_err)?);
     }
-    if role == "mail" {
+    if role == "mail-dev" {
         params["mailpit_bind"] = json!(
             db::mailpit_bind(record.wireguard_ip.as_deref())
-                .ok_or("mail needs a private WireGuard address")?
+                .ok_or("mail-dev needs a private WireGuard address")?
         );
     }
     // An app role installs the PHP and Bun minors the node's Instances run.

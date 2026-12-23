@@ -38,7 +38,7 @@ batches:
           roles:
             app-dev: [app-dev, database, websocket]
             app-prod: [app-prod]
-  mail-fleet:
+  mail-dev-fleet:
     summary: Development containers on app-dev use the fleet Mailpit on app-prod.
     budget_seconds: 3600
     setup:
@@ -46,7 +46,7 @@ batches:
           nodes: [app-dev, app-prod]
           roles:
             app-dev: [app-dev]
-            app-prod: [app-prod, mail]
+            app-prod: [app-prod, mail-dev]
       - api:
           method: POST
           path: nodes/app-dev/converge

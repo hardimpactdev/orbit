@@ -7,7 +7,7 @@ parallel: 1
 
 cases:
   - id: repairs-smtp-and-replays-without-restarts
-    batch: mail-fleet
+    batch: mail-dev-fleet
     exclusive: true
     covers: [smtp, repair, replay]
     timeout: 900

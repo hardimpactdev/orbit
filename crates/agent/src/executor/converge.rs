@@ -213,7 +213,7 @@ pub(super) fn converge_with_hooks(
             .collect();
         database_server::sync_active(&database_server::active_servers_file(&s.state), &recorded)?;
     }
-    if p.roles.iter().any(|r| r == "mail") {
+    if p.roles.iter().any(|r| r == "mail-dev") {
         roles::mailpit::configure(&s, p.mailpit_bind)?;
     }
     let before = observe_state(&plan_settings, &ctx.node, &ctx.session_key);

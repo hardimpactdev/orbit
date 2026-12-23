@@ -327,7 +327,7 @@ pub fn protected(
         let tcp = |name, port| entry(name, Some(role), port, "tcp");
         if matches!(
             role,
-            "gateway" | "ingress" | "app-dev" | "app-prod" | "websocket" | "mail"
+            "gateway" | "ingress" | "app-dev" | "app-prod" | "websocket" | "mail-dev"
         ) {
             out.extend([tcp("http", ports.http), tcp("https", ports.https)]);
         }
@@ -382,7 +382,7 @@ pub fn protected(
                     }
                 }
             }
-            "mail" => out.extend([
+            "mail-dev" => out.extend([
                 tcp("mailpit-smtp", ports.mailpit_smtp),
                 tcp("mailpit-ui", ports.mailpit_ui),
             ]),
@@ -769,8 +769,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_mail_holder_protects_the_fixed_smtp_and_ui_ports() {
-        for role in ["app-dev", "app-prod", "mail"] {
+    fn only_the_mail_dev_holder_protects_the_fixed_smtp_and_ui_ports() {
+        for role in ["app-dev", "app-prod", "mail-dev"] {
             let ports = protected(
                 &[role.into()],
                 GatewayPorts::default(),
@@ -780,7 +780,7 @@ mod tests {
             for (port, name) in [("1025", "mailpit-smtp"), ("8025", "mailpit-ui")] {
                 assert_eq!(
                     guard(&ports, port).map(|p| p.name),
-                    (role == "mail").then_some(name)
+                    (role == "mail-dev").then_some(name)
                 );
             }
         }

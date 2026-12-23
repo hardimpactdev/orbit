@@ -277,7 +277,7 @@ async fn check_role_add_state(
 ) -> ApiResult<()> {
     check_role_add_conflict(role, roles)?;
     // Check before claiming the singleton, including when a queued add starts.
-    if role == "mail"
+    if role == "mail-dev"
         && roles.iter().any(|r| r.role == "app-dev")
         && db::routes::mailpit_on(node)
             .await?
@@ -285,7 +285,7 @@ async fn check_role_add_state(
     {
         return Err(ApiError::validation(
             "role",
-            "Converge app-dev against another mail holder before replacing this Node's local Mailpit.",
+            "Converge app-dev against another mail-dev holder before replacing this Node's local Mailpit.",
         ));
     }
     match roles

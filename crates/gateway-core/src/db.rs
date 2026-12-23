@@ -679,7 +679,7 @@ pub fn mailpit_bind(ip: Option<&str>) -> Option<orbit_proto::MailpitTarget> {
 pub async fn mailpit_target() -> Result<Option<orbit_proto::MailpitTarget>> {
     let ip = sql(
         "SELECT n.wireguard_ip FROM nodes n JOIN node_roles r ON r.node = n.name
-        WHERE r.role = 'mail' AND r.status = 'active' AND n.wireguard_ip IS NOT NULL",
+        WHERE r.role = 'mail-dev' AND r.status = 'active' AND n.wireguard_ip IS NOT NULL",
     )?
     .scalar::<String>()
     .await?;

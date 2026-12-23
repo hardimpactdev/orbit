@@ -120,7 +120,7 @@ mod tests {
         )
         .await
         .unwrap();
-        db::set_role("services", "mail", "active", now)
+        db::set_role("services", "mail-dev", "active", now)
             .await
             .unwrap();
         db::insert_node("dev", "10.44.0.5", &[], now).await.unwrap();

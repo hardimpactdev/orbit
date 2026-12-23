@@ -20,7 +20,7 @@ import release_preview_fixture as fx
 BASE = subprocess.run(["git", "rev-parse", "HEAD"], cwd=fx.REPOSITORY, check=True,
                       capture_output=True, text=True).stdout.strip()
 EVERY = sorted([fx.HUB, *fx.TECHNICIANS, fx.DNS, *fx.STATIONS, *fx.COMMANDERS, fx.ORBIT_APP, fx.REMOTE_CONTROL])
-CADDY_ROLES = ["app-dev", "app-prod", "ingress", "websocket"]
+CADDY_ROLES = ["app-dev", "app-prod", "ingress", "mail-dev", "websocket"]
 real_graph = unittest.skipUnless(os.environ.get("ORBIT_TEST_RELEASE_GRAPH") == "1",
                                  "runs the real selector on the Cargo graphs; set ORBIT_TEST_RELEASE_GRAPH=1")
 
@@ -386,6 +386,7 @@ class RealTreeRoleTableTests(unittest.TestCase):
         self.assertTrue(every)
         self.assertEqual(every, sorted(set(every)))
         self.assertEqual(mapped["caddy"], CADDY_ROLES)
+        self.assertEqual(mapped["mailpit"], ["mail-dev"])
         self.assertEqual(set(mapped), set(rp.PACKAGE_PARTS))
         for package, roles in mapped.items():
             self.assertTrue(roles, package)

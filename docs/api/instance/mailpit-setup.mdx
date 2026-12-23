@@ -17,7 +17,7 @@ curl -s -X POST "$GATEWAY/api/v1/instances/12/mailpit/setup"
 - **Asynchronous**: Returns HTTP `202 Accepted` with an Operation ID and `poll_after_seconds`.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `instance-mailpit-setup`.
 
-Orbit selects the active `mail` Node in this fleet. The proxies listen on `127.0.0.1:1025` and `127.0.0.1:2525` and forward to that Node's WireGuard address on port 1025. The Node serves the private UI and API at `mailpit.<suffix>`. No Project attachment is needed.
+Orbit selects the active `mail-dev` Node in this fleet. The proxies listen on `127.0.0.1:1025` and `127.0.0.1:2525` and forward to that Node's WireGuard address on port 1025. The Node serves the private UI and API at `mailpit.<suffix>`. No Project attachment is needed.
 
 The Operation returns `mailpit`, `proxy`, `mailer` and `restarted`. Without a healthy holder, `proxy.status` is `skipped` with `reason: no_fleet_mailpit`. Existing proxies keep their target. A foreign unit or occupied port skips setup with `mail_unit_conflict` or `mail_port_in_use`. A skip leaves `.env` untouched.
 

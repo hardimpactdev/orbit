@@ -36,7 +36,7 @@ impl FromStr for DevelopmentMail {
     }
 }
 
-/// The fleet mail role's private SMTP listener.
+/// The fleet mail-dev role's private SMTP listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MailpitTarget {
     pub address: std::net::Ipv4Addr,

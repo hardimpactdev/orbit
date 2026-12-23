@@ -805,7 +805,7 @@ pub fn parts(role: &str) -> &'static [Part] {
             Part::Runtime,
             Part::RuntimeCache,
         ],
-        "mail" => &[Part::Mailpit, Part::Caddy],
+        "mail-dev" => &[Part::Mailpit, Part::Caddy],
         "websocket" => &[Part::Caddy],
         // The public edge: Caddy (TLS/HTTP3) + Varnish (opt-in HTTP edge cache).
         "ingress" => &[Part::Varnish, Part::Caddy],
@@ -820,7 +820,7 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         "app-dev" => app_dev::install(s),
         "app-prod" => app_prod::install(s),
         "database" => database::install(s),
-        "mail" => {
+        "mail-dev" => {
             let mut steps = caddy::install(s);
             steps.extend(mailpit::install(s));
             steps
@@ -895,7 +895,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
             let mut steps = vec![Step::Remove {
                 path: format!("{}/mailpit-target.json", s.state),
             }];
-            if !remaining.iter().any(|r| r == "mail") {
+            if !remaining.iter().any(|r| r == "mail-dev") {
                 steps.extend(mailpit::uninstall(s));
             }
             steps
@@ -914,7 +914,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
             Part::ReleaseHost => instances::uninstall(s, runtime::Flavor::Production),
             Part::EgressProxy => egress::uninstall(s),
             Part::ModelForwarder => ai_forwarder::uninstall(s).into(),
-            // Clearing a refused mail assignment must not remove app-dev's bridge listener.
+            // Clearing a refused mail-dev assignment must not remove app-dev's bridge listener.
             Part::Mailpit
                 if remaining.iter().any(|r| r == "app-dev") && mailpit::binding(s).is_none() =>
             {
@@ -1267,12 +1267,12 @@ pub(crate) mod tests {
         );
 
         // Removing app-dev clears its target but leaves the fleet holder intact.
-        let with_mail = uninstall("app-dev", &["mail".into()], false, &s);
-        assert!(with_mail.contains(&Step::Remove {
+        let with_mail_dev = uninstall("app-dev", &["mail-dev".into()], false, &s);
+        assert!(with_mail_dev.contains(&Step::Remove {
             path: format!("{}/mailpit-target.json", s.state)
         }));
-        assert!(!with_mail.iter().any(|st| matches!(st, Step::RemoveUnit { unit } if unit == "orbit-mailpit.service" || unit == "orbit-caddy.service")));
-        // Without the mail role, also clean up a legacy per-node Mailpit.
+        assert!(!with_mail_dev.iter().any(|st| matches!(st, Step::RemoveUnit { unit } if unit == "orbit-mailpit.service" || unit == "orbit-caddy.service")));
+        // Without the mail-dev role, also clean up a legacy per-node Mailpit.
         let with_prod = uninstall("app-dev", &["app-prod".into()], false, &s);
         let units: Vec<&Step> = with_prod
             .iter()

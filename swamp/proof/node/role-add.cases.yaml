@@ -80,15 +80,15 @@ cases:
             json:
               - {path: data, type: array, min_len: 1}
 
-  - id: one-private-mail-holder
-    batch: mail-fleet
+  - id: one-private-mail-dev-holder
+    batch: mail-dev-fleet
     covers: [singleton, mailpit]
-    summary: Only the mail Node runs Mailpit and the fleet refuses a second holder.
+    summary: Only the mail-dev Node runs Mailpit and the fleet refuses a second holder.
     act:
       - api:
           method: POST
           path: nodes/app-dev/roles
-          body: {role: mail}
+          body: {role: mail-dev}
           expect: {status: 422, code: validation.failed, request: none}
     expect:
       - node_sh:

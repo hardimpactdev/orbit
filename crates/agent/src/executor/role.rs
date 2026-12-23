@@ -272,7 +272,7 @@ fn add_with(
                 .map_err(|e| format!("invalid dns: {e}"))?,
         ),
     };
-    if role == "mail" {
+    if role == "mail-dev" {
         roles::mailpit::configure(
             &s,
             serde_json::from_value(params["mailpit_bind"].clone())

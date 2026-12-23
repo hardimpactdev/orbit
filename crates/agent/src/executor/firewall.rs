@@ -179,7 +179,7 @@ pub fn host_policy_for(
     };
     if installed_roles.iter().any(|role| role == "app-dev") {
         bridge_input_ports.push(orbit_ai_forwarder::PORT);
-        if installed_roles.iter().any(|r| r == "mail") {
+        if installed_roles.iter().any(|r| r == "mail-dev") {
             bridge_input_ports.push(orbit_proto::role_settings::DEFAULT_MAILPIT_SMTP_PORT);
         } else if std::path::Path::new(&roles::mailpit::environment_file(&effective)).exists()
             && let Ok(Some(gateway)) = roles::access::bridge_gateway(&effective)

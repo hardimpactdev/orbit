@@ -1,6 +1,6 @@
 # Fleet Mailpit for development Instances
 
-Assign the singleton `mail` role to `services` after deployment. Converge each `app-dev` Node once SMTP answers. Open [Mailpit](https://mailpit.orbit) from WireGuard. No Project attachment is needed.
+Assign the singleton `mail-dev` role to `services` after deployment. Converge each `app-dev` Node once SMTP answers. Open [Mailpit](https://mailpit.orbit) from WireGuard. No Project attachment is needed.
 
 ## Listener and Route
 
@@ -11,7 +11,7 @@ The Gateway owns the exact private DNS answer and the private `mailpit.<suffix>`
 ## Cutover and recovery
 
 1. Deploy the Gateway and agents. With no active holder answering SMTP, leave any per-Node Mailpit, its Route, current proxy units and guard grant in place. Obsolete port settings are discarded. The installed listener's own bind preserves a custom bridge port during cutover.
-2. Add `mail` once. The Gateway refuses assignment to an app-dev Node with a per-Node Mailpit Route, and the agent protects the local installation even if the Route is missing. Cut over that Node to another holder before assigning it `mail`. The Gateway sends the active holder's `mailpit_target` as `{address, port}` on app-dev convergence, development container creation and mail setup. Only the current fleet's records count. A nested fleet without a holder skips mail.
+2. Add `mail-dev` once. The Gateway refuses assignment to an app-dev Node with a per-Node Mailpit Route, and the agent protects the local installation even if the Route is missing. Cut over that Node to another holder before assigning it `mail-dev`. The Gateway sends the active holder's `mailpit_target` as `{address, port}` on app-dev convergence, development container creation and mail setup. Only the current fleet's records count. A nested fleet without a holder skips mail.
 3. The app-dev agent requires a 220 greeting. It saves the target and admits the holder's exact IPv4 /32 and SMTP port in the development guard. It keeps the previous grant during the switch. Production's guard stays proxy-only.
 4. Retarget both loopback services in running containers and verify SMTP through both sockets. Update managed service files in stopped containers except nested containers, which rebind at boot. Frozen containers rebind existing managed services on resume even when SMTP is unavailable. Runtime preparation for create, deploy or transfer never retires Mailpit. A busy container, conflict or incomplete switch defers retirement. Repeat converge to finish.
 5. Remove the per-Node service, tools and data, narrow the grant, then withdraw `mailpit.<node>.<suffix>` after the agent acknowledges the switch. **Messages stored in per-Node Mailpits are discarded.** A repeat converge with matching state needs no changes.

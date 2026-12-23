@@ -1437,7 +1437,7 @@
                       "$ref": "#/components/schemas/RoleName"
                     },
                     "default": [],
-                    "description": "Initial roles to apply to the node (sorted and deduplicated before saving). Incompatible role pairs and singleton roles (`gateway`, `vpn`, `mail`, `websocket`, `nats`) already held by another node are refused with `422 node.role_conflict`. `vpn` and `nats` are protected from generic mutation after enrollment and must be assigned here.",
+                    "description": "Initial roles to apply to the node (sorted and deduplicated before saving). Incompatible role pairs and singleton roles (`gateway`, `vpn`, `mail-dev`, `websocket`, `nats`) already held by another node are refused with `422 node.role_conflict`. `vpn` and `nats` are protected from generic mutation after enrollment and must be assigned here.",
                     "example": [
                       "app-dev"
                     ]
@@ -1528,7 +1528,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`gateway`, `vpn`, `mail`, `websocket`, `nats`) already assigned to another node (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`).",
+            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`gateway`, `vpn`, `mail-dev`, `websocket`, `nats`) already assigned to another node (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2301,7 +2301,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, unknown field, unknown or unassigned role, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `mail`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "description": "Invalid body, unknown field, unknown or unassigned role, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `mail-dev`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2362,7 +2362,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Assigns a role to a node or retries a `failed` role, optionally patching per-node role `settings`, and starts a `node.role_add` Operation. The singleton `mail` role binds Mailpit SMTP to the enrolled WireGuard address on port 1025. It serves the loopback UI through the private `mailpit.<suffix>` Route with an exact DNS record. Converge each `app-dev` Node once SMTP answers. Every host-mutating role verifies `/etc/os-release` first (`role.os_unsupported`).",
+        "description": "Assigns a role to a node or retries a `failed` role, optionally patching per-node role `settings`, and starts a `node.role_add` Operation. The singleton `mail-dev` role binds Mailpit SMTP to the enrolled WireGuard address on port 1025. It serves the loopback UI through the private `mailpit.<suffix>` Route with an exact DNS record. Converge each `app-dev` Node once SMTP answers. Every host-mutating role verifies `/etc/os-release` first (`role.os_unsupported`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -2422,7 +2422,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body, unknown role, invalid `settings`, protected role `vpn` or `nats` (`details.role`: `Role [<role>] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `mail`, `websocket`, `nats`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
+            "description": "Invalid request body, unknown role, invalid `settings`, protected role `vpn` or `nats` (`details.role`: `Role [<role>] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `mail-dev`, `websocket`, `nats`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2441,7 +2441,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation. Keeps shared parts still used by another role, removes the `mail` role's private Mailpit Route and service on removal of that role, and role-owned `app-dev` resources (`orbit-proxy` egress proxy, ZFS ARC modprobe file, configured project, guard ACL, bridge, and role-owned ZFS or nested btrfs pool) once unused, and keeps operator-created pools and database data unless `purge_data: true`.",
+        "description": "Removes an `active` role or clears a `failed` role from a node, starting a `node.role_remove` Operation. Keeps shared parts still used by another role, removes the `mail-dev` role's private Mailpit Route and service on removal of that role, and role-owned `app-dev` resources (`orbit-proxy` egress proxy, ZFS ARC modprobe file, configured project, guard ACL, bridge, and role-owned ZFS or nested btrfs pool) once unused, and keeps operator-created pools and database data unless `purge_data: true`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -8862,7 +8862,7 @@
                   "node": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Name of an online node with an active `app-dev`, `app-prod`, `ingress`, `mail` or `websocket` role.",
+                    "description": "Name of an online node with an active `app-dev`, `app-prod`, `ingress`, `mail-dev` or `websocket` role.",
                     "example": "web-1"
                   }
                 }
@@ -13315,7 +13315,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, unknown field, no node to converge, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `mail`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "description": "Invalid body, unknown field, no node to converge, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `mail-dev`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -22493,7 +22493,7 @@
         "tags": [
           "Instances"
         ],
-        "description": "Repairs both loopback SMTP proxies of an awake development container. Orbit selects this fleet's active `mail` Node and checks its WireGuard SMTP listener on port 1025. Without a healthy holder the proxy reports `skipped` with `no_fleet_mailpit` and the mailer stays as written. Otherwise the Project's mail policy applies. The result includes `mailpit`, `proxy`, `mailer` and `restarted`. Replay leaves healthy proxies unchanged. Inactive sockets fail with `process.target_inactive`. Missing systemd-socket-proxyd fails with `instance.host_unavailable`. Failed proxy greetings report `instance.mail_unreachable`. Mailer file errors report `env.configuration_invalid`.",
+        "description": "Repairs both loopback SMTP proxies of an awake development container. Orbit selects this fleet's active `mail-dev` Node and checks its WireGuard SMTP listener on port 1025. Without a healthy holder the proxy reports `skipped` with `no_fleet_mailpit` and the mailer stays as written. Otherwise the Project's mail policy applies. The result includes `mailpit`, `proxy`, `mailer` and `restarted`. Replay leaves healthy proxies unchanged. Inactive sockets fail with `process.target_inactive`. Missing systemd-socket-proxyd fails with `instance.host_unavailable`. Failed proxy greetings report `instance.mail_unreachable`. Mailer file errors report `env.configuration_invalid`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -30512,13 +30512,13 @@
           "app-prod",
           "database",
           "websocket",
-          "mail",
+          "mail-dev",
           "vpn",
           "dns",
           "ingress",
           "nats"
         ],
-        "description": "Role assigned to a node. The singleton `mail` role runs Mailpit and publishes the private `mailpit.<suffix>` Route."
+        "description": "Role assigned to a node. The singleton `mail-dev` role runs Mailpit and publishes the private `mailpit.<suffix>` Route."
       },
       "GatewayNodeCounts": {
         "type": "object",

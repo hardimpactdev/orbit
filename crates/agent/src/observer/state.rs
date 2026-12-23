@@ -93,7 +93,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             let state = RoleState {
                 mailpit_target: match r.as_str() {
                     "app-dev" => roles::mailpit::applied(s),
-                    "mail" => roles::mailpit::binding(s),
+                    "mail-dev" => roles::mailpit::binding(s),
                     _ => None,
                 },
                 planned: key.mark(&check::plan_digest(steps)),

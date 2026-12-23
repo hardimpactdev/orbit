@@ -20,7 +20,7 @@ fn route_agent() -> Application {
                 action::NODE_CONVERGE if params["roles"] == json!(["app-dev"]) => {
                     json!({"roles":{"app-dev":{"status":"converged","mailpit_ready":params["mailpit_target"]["address"]=="10.44.0.9"}}})
                 }
-                action::NODE_CONVERGE => json!({"roles": {"mail": {"status": "converged"}}}),
+                action::NODE_CONVERGE => json!({"roles": {"mail-dev": {"status": "converged"}}}),
                 _ => json!({}),
             })
         });
@@ -29,7 +29,7 @@ fn route_agent() -> Application {
 }
 
 #[laravel::test(app = route_agent)]
-async fn mail_owns_a_private_route_through_add_converge_and_remove(app: Application) {
+async fn mail_dev_owns_a_private_route_through_add_converge_and_remove(app: Application) {
     let s = state(&app).await;
     db::insert_node("dev", "10.44.0.5", &[], Utc::now())
         .await
@@ -48,18 +48,18 @@ async fn mail_owns_a_private_route_through_add_converge_and_remove(app: Applicat
     db::insert_node("previous", "10.44.0.8", &[], Utc::now())
         .await
         .unwrap();
-    db::set_role("previous", "mail", "active", Utc::now())
+    db::set_role("previous", "mail-dev", "active", Utc::now())
         .await
         .unwrap();
     seed_ready_route(&s, "previous").await;
-    db::delete_role("previous", "mail").await.unwrap();
+    db::delete_role("previous", "mail-dev").await.unwrap();
     orbit_gateway_test_support::seed_private_dns_record("record", &domain, "10.44.0.8", "").await;
     let (status, body) = call(
         &s,
         Method::POST,
         "/api/v1/nodes/dev/roles",
         Some(json!({
-            "role": "mail",
+            "role": "mail-dev",
         })),
     )
     .await;
@@ -81,7 +81,7 @@ async fn mail_owns_a_private_route_through_add_converge_and_remove(app: Applicat
     assert_eq!(route.domain, domain);
     assert!(db::vpn::imported().await.unwrap().is_empty());
     assert!(
-        db::node_removal::role_refusal("dev", "mail")
+        db::node_removal::role_refusal("dev", "mail-dev")
             .await
             .unwrap()
             .is_none()
@@ -106,7 +106,7 @@ async fn mail_owns_a_private_route_through_add_converge_and_remove(app: Applicat
         Method::POST,
         "/api/v1/nodes/dev/converge",
         Some(json!({
-            "roles": ["mail"],
+            "roles": ["mail-dev"],
         })),
     )
     .await;
@@ -123,7 +123,7 @@ async fn mail_owns_a_private_route_through_add_converge_and_remove(app: Applicat
     let (status, body) = call(
         &s,
         Method::DELETE,
-        "/api/v1/nodes/dev/roles/mail",
+        "/api/v1/nodes/dev/roles/mail-dev",
         Some(json!({
             "force": true,
         })),
@@ -159,7 +159,7 @@ pub(in crate::api) async fn seed_ready_route(state: &crate::AppState, node: &str
             domain: if node
                 .roles
                 .iter()
-                .any(|r| r.role == "mail" && r.status == "active")
+                .any(|r| r.role == "mail-dev" && r.status == "active")
             {
                 format!("mailpit.{}", state.domain_suffix)
             } else {
@@ -212,7 +212,7 @@ async fn cutover_waits_for_the_agent_and_follows_the_active_holder(app: Applicat
         &s,
         Method::POST,
         "/api/v1/nodes/dev/roles",
-        Some(json!({"role":"mail"})),
+        Some(json!({"role":"mail-dev"})),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -222,7 +222,7 @@ async fn cutover_waits_for_the_agent_and_follows_the_active_holder(app: Applicat
             .to_string()
             .contains("Converge app-dev")
     );
-    assert!(db::get_role("dev", "mail").await.unwrap().is_none());
+    assert!(db::get_role("dev", "mail-dev").await.unwrap().is_none());
     assert!(agent.runs().is_empty());
     assert_eq!(
         routes::mailpit_on("dev").await.unwrap().unwrap().domain,
@@ -230,7 +230,7 @@ async fn cutover_waits_for_the_agent_and_follows_the_active_holder(app: Applicat
     );
     for (holder, ready) in [(None, false), (Some("first"), false), (Some("next"), true)] {
         if let Some(node) = holder {
-            db::set_role(node, "mail", "active", now).await.unwrap();
+            db::set_role(node, "mail-dev", "active", now).await.unwrap();
         }
         if ready {
             // A create on a Node missing a runtime must leave cutover to the
@@ -266,7 +266,7 @@ async fn cutover_waits_for_the_agent_and_follows_the_active_holder(app: Applicat
         assert_eq!(done["status"], "succeeded", "{done}");
         assert_eq!(routes::mailpit_on("dev").await.unwrap().is_none(), ready);
         if let Some(node) = holder {
-            db::delete_role(node, "mail").await.unwrap();
+            db::delete_role(node, "mail-dev").await.unwrap();
         }
     }
     assert!(db::mailpit_target().await.unwrap().is_none());

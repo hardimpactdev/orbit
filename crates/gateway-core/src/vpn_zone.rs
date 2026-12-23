@@ -137,7 +137,7 @@ pub fn serving(node: Option<&str>, listener: Option<std::net::SocketAddr>) -> Op
 
 /// The role-derived platform names and the role whose node answers each (Orbit's `WebSocketHostname`).
 pub const PLATFORM_NAMES: &[(&str, &str)] =
-    &[("reverb.orbit", "websocket"), ("mailpit.orbit", "mail")];
+    &[("reverb.orbit", "websocket"), ("mailpit.orbit", "mail-dev")];
 
 /// The zone entry managed by a Node role.
 pub fn role_answer<'a>(node: &'a str, role: &str) -> Option<(&'static str, &'a str)> {
@@ -306,7 +306,7 @@ pub fn build_for_suffix(facts: &Facts, route_suffix: &str) -> Zone {
             })
         });
         if let Some(a) = holder.and_then(|n| n.address) {
-            let name = if *role == "mail" {
+            let name = if *role == "mail-dev" {
                 let name = normalize(&format!("mailpit.{route_suffix}"));
                 for overrides in zone.overrides.values_mut() {
                     overrides.remove(&name);
@@ -814,9 +814,9 @@ mod tests {
         let mut f = facts();
         f.domain = "inner.test".into();
         f.nodes
-            .push(node("services", "10.44.0.7", &[("mail", "active")]));
+            .push(node("services", "10.44.0.7", &[("mail-dev", "active")]));
         f.nodes
-            .push(node("next", "10.44.0.9", &[("mail", "pending")]));
+            .push(node("next", "10.44.0.9", &[("mail-dev", "pending")]));
         f.routes.push(("*.inner.test".into(), "dev".into()));
         let z = build(&f);
         assert_eq!(z.records["mailpit.inner.test"], ip("10.44.0.7"));
@@ -833,7 +833,7 @@ mod tests {
     #[test]
     fn role_owned_dns_answers() {
         assert_eq!(
-            role_answer("services", "mail"),
+            role_answer("services", "mail-dev"),
             Some(("record", "mailpit.orbit"))
         );
         assert_eq!(role_answer("hub", "gateway"), None);

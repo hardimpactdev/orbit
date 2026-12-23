@@ -336,7 +336,7 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
     node("ingress", &["ingress"]).await;
     node("vpn", &["vpn", "dns"]).await;
     node("reverb", &["websocket"]).await;
-    node("dev", &["mail"]).await;
+    node("dev", &["mail-dev"]).await;
     for (name, settings) in [(
         "ingress",
         json!({"caddy_http_port": 8081, "caddy_https_port": 8444}),

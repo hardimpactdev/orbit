@@ -283,7 +283,7 @@ pub async fn get(id: i64) -> Result<Option<Route>> {
         .transpose()
 }
 
-/// The private UI Route that the fleet mail role owns.
+/// The private UI Route that the fleet mail-dev role owns.
 pub async fn mailpit_on(node: &str) -> Result<Option<Route>> {
     sql(select_routes!("WHERE node = ?1 AND mailpit = 1"))?
         .bind(node)

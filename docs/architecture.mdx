@@ -147,7 +147,7 @@ A node is any Linux machine enrolled in an Orbit fleet. Roles are assigned durin
 | Role | Responsibility |
 | --- | --- |
 | `gateway` | Marks the node running the Gateway, NATS JetStream, and the Gateway SQLite database. |
-| `mail` | Runs the fleet Mailpit on one Node. Open [Mailpit](https://mailpit.orbit) over WireGuard to read development mail. |
+| `mail-dev` | Runs the fleet Mailpit on one Node. Open [Mailpit](https://mailpit.orbit) over WireGuard to read development mail. |
 | `app-dev` | Hosts development Instances in Incus containers (creating `/var/lib/orbit/instance-pool` and its own btrfs pool on nested nodes, with AppArmor off inside containers and role downloads routed through the node's egress proxy) with Caddy, FrankenPHP, static PHP, and Composer. |
 | `app-prod` | Hosts production Instances in Incus release containers with Caddy and the production PHP runtime. |
 | `database` | Runs managed PostgreSQL, MySQL, and Valkey database servers in Docker. |
@@ -155,6 +155,6 @@ A node is any Linux machine enrolled in an Orbit fleet. Roles are assigned durin
 | `vpn` | Runs the fleet's WireGuard hub and private DNS server. |
 | `ingress` | Runs the public edge web proxy for Routes. |
 
-Each role assignment on a node tracks its own status: `pending`, `active`, `removing`, or `failed`. See [Nodes and roles](/concepts/nodes-and-roles#role-compatibility-and-admission) for role conflicts, fleet-wide singleton roles (`gateway`, `vpn`, `mail`, `websocket`, `nats`), protected `vpn` and `nats` rules, and node removal guards.
+Each role assignment on a node tracks its own status: `pending`, `active`, `removing`, or `failed`. See [Nodes and roles](/concepts/nodes-and-roles#role-compatibility-and-admission) for role conflicts, fleet-wide singleton roles (`gateway`, `vpn`, `mail-dev`, `websocket`, `nats`), protected `vpn` and `nats` rules, and node removal guards.
 
 Next, read [Tech stack](/tech-stack) for the languages, crates, and runtime tools Orbit uses.

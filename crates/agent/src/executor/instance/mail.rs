@@ -268,7 +268,7 @@ pub(super) fn install(
 /// Where the proxies point and where the agent keeps its record.
 pub struct Target<'a> {
     pub prefix: &'a str,
-    /// The mail holder's WireGuard address.
+    /// The mail-dev holder's WireGuard address.
     pub host: &'a str,
     pub smtp_port: u16,
     /// The agent's state folder.

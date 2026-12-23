@@ -119,7 +119,7 @@ cases:
             openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "$ca"
 
   - id: retarget-existing-development-mail
-    batch: mail-fleet
+    batch: mail-dev-fleet
     exclusive: true
     timeout: 900
     covers: [mailpit, converge, replay]
@@ -178,12 +178,12 @@ cases:
             assert [r["destination_port"] for r in rules] == ["3128"]'
 
   - id: restore-role-template-drift
-    batch: mail-fleet
+    batch: mail-dev-fleet
     exclusive: true
     covers: [converge, drift, role-template]
     timeout: 600
     summary: >-
-      A converge of the mail role restores an operator-edited Mailpit unit to the agent's template and keeps the
+      A converge of the mail-dev role restores an operator-edited Mailpit unit to the agent's template and keeps the
       service active. Disposable fan-out clone only: the original unit is kept in /run, a final expect step and a
       transient timer on the guest both put it back, so a failed or aborted case still leaves the unit as it was.
     setup:
@@ -225,17 +225,17 @@ cases:
       - api:
           method: POST
           path: nodes/app-prod/converge
-          body: {roles: [mail]}
+          body: {roles: [mail-dev]}
           operation_seconds: 480
           expect:
             status: 202
             json:
-              - {path: data.input.roles, equals: [mail]}
+              - {path: data.input.roles, equals: [mail-dev]}
             operation:
               - {path: status, equals: succeeded}
               - {path: result.nodes.app-prod.status, equals: converged}
-              - {path: result.nodes.app-prod.roles.mail.status, equals: converged}
-              - {path: result.nodes.app-prod.roles.mail.changed, contains: file /etc/systemd/system/orbit-mailpit.service}
+              - {path: result.nodes.app-prod.roles.mail-dev.status, equals: converged}
+              - {path: result.nodes.app-prod.roles.mail-dev.changed, contains: file /etc/systemd/system/orbit-mailpit.service}
     expect:
       - node_sh:
           on: app-prod
