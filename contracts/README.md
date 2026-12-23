@@ -23,6 +23,10 @@ or worded per run: Orbit checks their form and compares every other field and ke
 
 [screen-transport](screen-transport/src/lib.rs) defines the optional `udp_v1` hello extension, one-time bind, video datagrams and WebSocket feedback shared by [Remote Control](../apps/remote-control/README.md) and [conn-client](../conn/crates/conn-client/README.md). Each datagram carries a 44-byte header and up to 1,184 bytes of a tagged keyframe or delta. A WebSocket `udp_ready` message associates a stream of frame IDs with a config epoch and decoder record. The client sends `udp_nack` for missing ranges or whole frames and `udp_report` for completed frames. The service sends `udp_stop` before resuming WebSocket video.
 
+## Conn Server sidecar (`/api/orbit/*`)
+
+Conn Server's loopback sidecar routes (`/api/orbit/events`, `/api/orbit/work`, `/api/orbit/usage`, `/api/orbit/line-diff`, `/api/orbit/export`, `/api/orbit/children`, defined in `conn/apps/server/crates/conn-server/src/routes/orbit.rs` and documented in `conn/apps/server/docs/orbit-sidecar.md`) are consumed across the product boundary without a shared Cargo dependency: `crates/agent/src/conn_relay/` reads them, `crates/proto/src/conn.rs` decodes them, and `crates/ext-tasks/src/teardown.rs` enforces unsaved-work safety from `/api/orbit/work`. Changes to `/api/orbit/*` answers or how task threads launch must check all three Orbit consumers.
+
 ## Gateway operations defined in Rust
 
 Rust defines eight Gateway operations shared through the exporter.

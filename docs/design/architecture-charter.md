@@ -1,14 +1,14 @@
-# Orbit Omega — Architectural Charter (2026-12-08)
+# Orbit — Architectural Charter
 
-Locked in with Nick on 2026-12-08 after the full codebase audit. This charter governs **every slice (Slices 2–6 and Extensions)**, every implementation agent, and every reviewer.
+Locked in on 2026-12-08. This charter governs every implementation and review in Orbit.
 
 ## Core Principle
 
-**Preserve the planned operations, HTTP API endpoints, and MCP tools for each slice — optimize every implementation natively for Omega's stack.**
+**Preserve user-facing operations, HTTP API endpoints, and MCP tools — keep every implementation native to Orbit's Rust + NATS + SQLite + Incus stack.**
 
-Old Orbit (`hardimpactdev/orbit`, `feat/gateway-rust-migration`, PHP Gateway, Ansible, Swamp) is a **reference for user-facing contracts and domain semantics**, NOT a blueprint for implementation mechanics. Never port PHP stateless-request hacks, Ansible/Swamp workarounds, UFW plumbing, pre-container host workarounds, or shared-host edge cases that cannot occur in Omega.
+Historical PHP/Ansible/Swamp prototypes are never a blueprint for implementation mechanics. Never introduce PHP stateless-request hacks, Ansible/Swamp workarounds, UFW plumbing, or legacy compatibility layers.
 
-## Target Stack & Locked Decisions (1–7)
+## Locked Architectural Decisions (1–7)
 
 ### 1. Databases & Docker (`bollard`)
 - Keep **Docker (`dockerd`)** for managed database servers (`postgres:18`, `mysql:8.4`, `valkey:8.1`) and `runtime: docker` user processes.

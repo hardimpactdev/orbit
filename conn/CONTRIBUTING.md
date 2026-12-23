@@ -4,4 +4,4 @@ Use the [development guide](README.md#development) to find the app and its check
 
 Keep a change focused on one problem. For a behavior change, exercise the affected path and include a regression test where it can reproduce the problem. For a visual change, show the result in the native client or desktop panel. Include the relevant commands and results in the pull request.
 
-Open issues and pull requests in [nckrtl/conn](https://github.com/nckrtl/conn). Report sensitive issues privately to the Conn maintainer.
+Open issues and pull requests in [hardimpactdev/orbit](https://github.com/hardimpactdev/orbit). Report sensitive issues privately to the maintainers.
