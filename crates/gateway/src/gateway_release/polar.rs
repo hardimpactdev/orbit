@@ -1016,15 +1016,31 @@ where
 
     let delivery_node = match input.target_node.clone() {
         Some(node) if !node.trim().is_empty() => node,
-        _ => match resolve_ios_delivery_node(&gateway).await {
-            Ok(node) => {
-                input.target_node = Some(node.clone());
-                node
+        _ => match db::get_operation(operation_id).await {
+            Ok(Some(op)) if !op.node.trim().is_empty() => {
+                // Preserve the already-recorded target node (e.g., pre-Phase-1 operations or
+                // operations recorded while the delivery Mac is offline before reporting
+                // NodeState) so the normal readiness wait loop handles reconnects cleanly.
+                input.target_node = Some(op.node.clone());
+                op.node
             }
-            Err(msg) => {
-                return Err(
-                    fail_and_audit(operation_id, &input, error_code::HOST_REFUSED, msg).await,
-                );
+            Ok(_) => match resolve_ios_delivery_node(&gateway).await {
+                Ok(node) => {
+                    input.target_node = Some(node.clone());
+                    node
+                }
+                Err(msg) => {
+                    return Err(fail_and_audit(
+                        operation_id,
+                        &input,
+                        error_code::HOST_REFUSED,
+                        msg,
+                    )
+                    .await);
+                }
+            },
+            Err(err) => {
+                return Err(JobError::coded("polar.db_error", err.to_string()));
             }
         },
     };

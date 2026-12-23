@@ -1409,6 +1409,9 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
 
     let t0 = Utc::now();
     configure_s3_storage().await;
+    // Register signing host offline at t0 so expected_team_id resolves while only POLAR_HOST is
+    // eligible for delivery; SIGNING_HOST comes online at t1 below.
+    setup_macos_node(&gateway, &agent, SIGNING_HOST, "10.44.0.11", false, None).await;
     setup_macos_node(
         &gateway,
         &agent,
@@ -1427,18 +1430,15 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
         vec![POLAR_HOST]
     );
 
-    // At t0 + 5m: enroll mini (first-ever Commander install) AND publish Station V1 (first-ever
-    // Station install on both Macs). Neither may be delayed by nick's Commander cooldown!
+    // At t0 + 5m: bring mini online (first-ever Commander install) AND publish Station V1
+    // (first-ever Station install on both Macs). Neither may be delayed by nick's Commander cooldown!
     let t1 = t0 + TimeDelta::minutes(5);
-    setup_macos_node(
-        &gateway,
-        &agent,
-        SIGNING_HOST,
-        "10.44.0.11",
-        true,
-        Some(AGENT_COMMIT),
-    )
-    .await;
+    {
+        let mut hb = orbit_gateway_core::presence::test_beat(SIGNING_HOST);
+        hb.seal_key = agent.seal_key(SIGNING_HOST);
+        hb.runtime_version = Some(AGENT_COMMIT.into());
+        gateway.presence.test_put(hb, Utc::now());
+    }
     publish_station_release(COMMIT_V1, "0.8.1", ARCHIVE_SHA_V1, 20_000_000, t1, true).await;
     let r1 = reconcile_with_options(&gateway, &test_opts(t1)).await;
     assert_eq!(
@@ -1658,6 +1658,7 @@ async fn future_skewed_installed_at_treats_cooldown_as_expired(app: Application)
     let t0 = Utc::now();
     let skewed_future = t0 + TimeDelta::hours(2);
     configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
     setup_macos_node(
         &gateway,
         &agent,
