@@ -583,9 +583,12 @@ async fn candidate(
     if crate::tasks::transaction(crate::workflow::join(task, head, None)).await? {
         crate::workflow::dispatch_with_host(host, task).await?;
     }
-    if !crate::workflow::draft(task)
-        .await?
-        .is_some_and(|d| d.head == *head && !d.ready)
+    // Keep review and CI progress while GitHub computes mergeability. Only the
+    // live read under the task lock can confirm that the draft may become Ready.
+    if live.mergeable != Some(true)
+        || !crate::workflow::draft(task)
+            .await?
+            .is_some_and(|d| d.head == *head && !d.ready)
         || crate::tasks::find(task).await?.attention.is_some()
         || !reviews.approved(task, head).await?
     {

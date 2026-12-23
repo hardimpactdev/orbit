@@ -117,6 +117,22 @@ async fn red_ci_required_shared_sibling_failure_holds_for_main(_app: Application
     assert_eq!(feedback::red_rounds(task).await.unwrap(), 0);
 }
 
+#[laravel::test(app = app)]
+async fn conflicted_draft_unknown_mergeability_keeps_approved_green_head_in_draft(
+    _app: Application,
+) {
+    let (fake, task, head) = checked_draft().await;
+    review(task, "approval", &approval_of(&head)).await;
+    let green = job(head.as_str(), "Required checks", 10, 1, Some("success"));
+    github(&fake, &head, None, vec![green], vec![]).await;
+    PullRequestReactions.task_published(task).await.unwrap();
+
+    let draft = draft(task).await.unwrap().unwrap();
+    assert_eq!(draft.ci, Some(CiOutcome::Green));
+    assert!(crate::merge::Reviews.approved(task, &head).await.unwrap());
+    assert!(!draft.ready);
+}
+
 async fn first_repair() -> (Arc<Fake>, i64, String) {
     let (fake, task, head) = checked_draft().await;
     let queue = laravel::resolve::<MergeQueue>().await.unwrap();

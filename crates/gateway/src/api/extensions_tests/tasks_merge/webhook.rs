@@ -767,7 +767,7 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         .await;
 
         // Repair never queues, merges or adds a task instance, even after republication with green CI.
-
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
         accepted(
             &s,
             "check_suite",
@@ -1871,6 +1871,7 @@ async fn landed_draft(task: i64, github: &MockGitHub) {
         let pull = gh.pulls.get_mut(&61).unwrap();
         pull["head"]["sha"] = json!(MOVED);
         pull["draft"] = json!(true);
+        pull["mergeable"] = json!(true);
     }
     publication(task, 61, MOVED).await;
     db::sql("UPDATE tasks SET attention_reason=NULL,attention_since=NULL WHERE id=?1")

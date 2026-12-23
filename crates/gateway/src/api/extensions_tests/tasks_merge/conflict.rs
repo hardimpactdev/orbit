@@ -689,11 +689,13 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         // Both the recovered publication and the receipt trigger a background
         // read followed by a park check. Let those release the task lock.
         crate::extensions::settle_background().await;
-        // Settled CI and approval can mark the repair Ready while GitHub computes mergeability.
+        // Even a green, approved repair stays in draft while GitHub computes mergeability.
         github.lock().unwrap().moved_green=true;
         app.resolve::<dyn TaskMergeQueue>().await.task_published(task).await.unwrap();
-        assert_eq!(github.lock().unwrap().ready_calls,1);
+        assert_eq!(github.lock().unwrap().ready_calls,0);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+        app.resolve::<dyn TaskMergeQueue>().await.task_published(task).await.unwrap();
+        assert_eq!(github.lock().unwrap().ready_calls,1);
         refused(&s, task, "tasks.no_conflict").await;
         let rounds: i64 = db::sql("SELECT COUNT(*) FROM task_conflict_rounds WHERE completed_at IS NOT NULL")
             .unwrap().scalar().await.unwrap().unwrap();

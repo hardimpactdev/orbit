@@ -589,7 +589,12 @@ async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_
         let s = state(&app).await;
         let task = webhook::red_ci_task(&s, &github).await;
         managed_draft(task, HEAD, DraftReview::Received).await;
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        {
+            let mut gh = github.lock().unwrap();
+            let pull = gh.pulls.get_mut(&61).unwrap();
+            pull["draft"] = json!(true);
+            pull["mergeable"] = json!(true);
+        }
         db::sql(
             "UPDATE task_handoffs
             SET receipt=json_remove(receipt,'$.objective_evidence')
@@ -615,6 +620,10 @@ async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_
         .statement()
         .await
         .unwrap();
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = Value::Null;
+        tick().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
         github.lock().unwrap().push_after_checks = Some(MOVED);
         tick().await;
         assert_eq!(github.lock().unwrap().ready_calls, 0);
@@ -709,6 +718,8 @@ async fn in_flight_ci_joins_the_live_review_and_respects_a_later_human_draft_hol
                 let (first, ()) = tokio::join!(queue.task_published(task), async {
                     second.notified().await;
                     managed_draft(task, HEAD, DraftReview::Received).await;
+                    // Only the live read after CI sees GitHub's confirmation.
+                    github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
                     finish.notify_one();
                 });
                 first.unwrap();

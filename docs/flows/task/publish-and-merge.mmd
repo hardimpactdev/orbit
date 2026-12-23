@@ -56,8 +56,8 @@ sequenceDiagram
           G->>D: Keep draft open · one repair with failures and any findings unless held or exhausted
         else approved for every objective
           G->>D: Wait for green CI on the same head · ignore duplicates and stale heads
-          G->>GH: Read head · mark Ready if no holds · verify head again
-          %%> - Ready also runs with auto_merge off.
+          G->>GH: Confirm the live head is mergeable · mark Ready if no holds · verify head again
+          %%> - Only `mergeable: true` on the live read under the task lock permits Ready, even with auto_merge off. While GitHub reports `null`, keep the approved, green head in draft until a later event or reconciliation confirms it.
         end
       end
       opt Project has auto_merge on
@@ -119,7 +119,7 @@ sequenceDiagram
       %%> - only an explicit `mergeable: false` starts a conflict round; a red check alone never does
       %%> - the repository, Project, pull request, branch, expected target branch, live head and current publication all match. A stale, duplicate, untrusted or unrelated event, a closed or held pull request, a moved head or retargeted pull request, a missing Instance, an offline node or an operator hold starts nothing (see `task/resolve-conflicts`)
       %%> - A confirmed conflict on the current managed draft supersedes that head before waiting for CI or approval. The repaired commit needs its own check, review and green CI.
-      %%> - Unknown mergeability defers only conflict recovery. Reviewer dispatch and settled CI results still proceed.
+      %%> - Unknown mergeability defers conflict recovery and draft promotion. Reviewer dispatch and settled CI results still proceed.
       %%> - one round per task, pull request, head and base: a racing event or a repeated request finds the saved round
       G->>D: Record a conflict round on the live base tip<br/>pin head and base · see task/resolve-conflicts
     else red CI on the published head
