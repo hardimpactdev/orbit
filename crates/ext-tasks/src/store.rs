@@ -715,6 +715,17 @@ pub(crate) async fn record_wake_request(
     Ok(())
 }
 
+/// Whether destroy needs to run commands in the guest. The commands themselves stay encrypted.
+pub(crate) async fn has_teardown_steps(project: i64) -> Result<bool> {
+    Ok(
+        sql("SELECT EXISTS(SELECT 1 FROM project_teardown_steps WHERE project_id = ?1)")?
+            .bind(project)
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false),
+    )
+}
+
 /// The end (`cancel` or `complete`) whose teardown waits for its one safety wake, if any.
 pub(crate) async fn teardown(task: i64) -> Result<Option<String>> {
     Ok(

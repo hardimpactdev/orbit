@@ -70,6 +70,7 @@ sequenceDiagram
           G--xC: Operation failed<br/>tasks.instance_waking
           %%> What it does:
           %%> - the Operation ends and lets go of the task lock; the wake runs as its own Operation, and its end takes the task lock again and runs `task:cancel` once more as `tasks.cancel`, which reads the awake Instance
+          %%> - After the wake, Orbit retries a failed work read for up to 30 seconds in the resumed step. The first answer decides the check, including any unsaved or unknown work.
           %%> - a wake that fails or does not end within 60 s keeps the Instance as unknown work and flags `needs_attention` `unsaved_work`; no retry, Gateway start or later merge wakes it again for the same verb
           %%> - reading the task never wakes it
         else unsaved, unknown or unreadable work
@@ -80,11 +81,12 @@ sequenceDiagram
           %%> - nothing is committed, pushed, uploaded or discarded; the task keeps its status, its Instance and any Mac VM slot it holds; save or push the work and repeat `task:cancel`, or repeat it with `force: true`
         end
       end
+      G->>G: Read usage and refresh history on an awake Instance<br/>keep earlier captures if a read fails
       G->>I: Destroy the task Instance<br/>instance.destroy
       %%> What it does:
       %%> - destroying the Instance stops its agents and their Conn Server turns; core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key and model guard go with it
       %%> - core's destroy also withdraws the Instance's own Routes, so an interactive web task's private preview stops answering with its copy; only the Route bound to this Instance goes, never a Route of the default, a replica or another task
-      %%> - an Instance the safety wake woke is destroyed awake; core's destroy wakes a sleeping one only to run the Project's teardown steps, and a wake that fails fails the destroy (see `task/park-and-wake`)
+      %%> - core can wake Linux for Project teardown steps or nested fleets without a task slot. A failed wake fails the destroy (see `task/park-and-wake`)
     end
     alt destroy fails
       I--xG: Operation failed

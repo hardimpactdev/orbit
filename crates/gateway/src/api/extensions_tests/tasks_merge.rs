@@ -793,6 +793,7 @@ fn node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
             assert!(!prompt.contains(READ_TOKEN));
             Ok(json!({"thread_id": role, "run_id": params["request_id"]}))
         }
+        rpc::kind::TASK_HISTORY => Ok(crate::api::tests::history_answer(params)),
         rpc::kind::TASK_METRICS => Ok(json!({"usage":{"Err":""}, "line_diff":{"Err":""}})),
         _ => panic!("unexpected order {kind}"),
     }
