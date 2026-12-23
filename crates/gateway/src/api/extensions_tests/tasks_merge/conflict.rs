@@ -659,9 +659,13 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         let done = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
         assert_eq!(done.result.unwrap()["outcome"], "already_published");
         assert_eq!(webhook::runs(&s,rpc::kind::TASK_TURN).len(),turns+1);
+        crate::extensions::settle_background().await;
         observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Merge main", "body": "Reviewed"
         })).await;
+        // Both the recovered publication and the receipt trigger a background
+        // read followed by a park check. Let those release the task lock.
+        crate::extensions::settle_background().await;
         // The round is complete: the next request asks GitHub about the new head.
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
         github.lock().unwrap().moved_green=true;

@@ -283,7 +283,9 @@ async fn installation(headers: HeaderMap) -> Json<Value> {
             .unwrap()
             .starts_with("Bearer ey")
     );
-    Json(json!({"id": 5, "permissions": {"contents": "write", "pull_requests": "write"}}))
+    Json(
+        json!({"id": 5, "app_id": 77, "app_slug": "orbit-acme", "permissions": {"contents": "write", "pull_requests": "write", "checks": "read", "statuses": "read"}}),
+    )
 }
 
 async fn mint(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
@@ -598,6 +600,14 @@ async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review()
             .unwrap();
         orbit_gateway_test_support::github::store_app(orbit_gateway_test_support::github::TEST_KEY)
             .await;
+        let (status, body) = call(
+            &s,
+            axum::http::Method::PATCH,
+            "/api/v1/projects/shop",
+            Some(json!({"default_branch":"main"})),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         let seed = db::instances::insert(
             &db::instances::NewInstance {
                 project_id: project,
@@ -621,14 +631,6 @@ async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review()
             .await
             .unwrap();
 
-        let (status, body) = call(
-            &s,
-            axum::http::Method::PATCH,
-            "/api/v1/projects/shop",
-            Some(json!({"default_branch":"main"})),
-        )
-        .await;
-        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         // The Project still refuses the old publication setting.
         let (status, body) = call(
             &s,

@@ -642,7 +642,8 @@ async fn reconcile_task(
     let pull = if let Some(draft) = crate::workflow::draft(task).await?
         && !draft.ready
     {
-        let Some(ready) = candidate(host, &**reviews, repository, task, &pull, &draft).await?
+        let Some(ready) =
+            Box::pin(candidate(host, &**reviews, repository, task, &pull, &draft)).await?
         else {
             return Ok(false);
         };

@@ -1235,6 +1235,16 @@ async fn resume_legacy_review(app: &Application, instance: u64) {
         .await
         .unwrap()
         .unwrap();
+    if db::sql("SELECT merged_at IS NOT NULL FROM tasks WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<bool>()
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        return;
+    }
     let state = app.resolve::<crate::AppState>().await;
     let mut releases = state
         .locks
@@ -1258,12 +1268,12 @@ async fn resume_legacy_review(app: &Application, instance: u64) {
     task_settled(app, task).await;
     for sql in [
         "UPDATE task_workflows SET state = json_remove(state, '$.review.delivery')
-         WHERE task_id = ?1 AND json_extract(state, '$.review.delivery') IS NOT NULL",
-        "DELETE FROM task_retries WHERE task_id = ?1 AND kind = 'publish'",
+         WHERE task_id = ?1 AND json_extract(state, '$.review.delivery') IS NOT NULL RETURNING task_id",
+        "DELETE FROM task_retries WHERE task_id = ?1 AND kind = 'publish' RETURNING task_id",
         "UPDATE tasks SET attention_reason = NULL, attention_since = NULL, attention_message = NULL
-         WHERE id = ?1 AND attention_reason = 'publish_failed'",
+         WHERE id = ?1 AND attention_reason = 'publish_failed' RETURNING id",
     ] {
-        assert_eq!(db::sql(sql).unwrap().bind(task).update().await.unwrap(), 1);
+        assert_eq!(db::sql(sql).unwrap().bind(task).scalar::<i64>().await.unwrap(), Some(task));
     }
     crate::extensions::reconcile_runtime("tasks").await;
 }

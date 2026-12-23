@@ -60,7 +60,7 @@ pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
                         "Skipping an unreadable review receipt"
                     );
                     continue;
-                };
+                }
                 for finding in receipt.iter().flat_map(Review::findings) {
                     findings.push(json!({
                         "handoff_id": handoff.id,

@@ -280,7 +280,7 @@ struct ReviewRounds {
     /// The commit the reviewer last requested changes on. A delivery that names it again is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rejected: Option<Commit>,
-    /// A held implementer turn after review_limit.
+    /// A held implementer turn after `review_limit`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     held: bool,
 }
@@ -1385,7 +1385,7 @@ pub(crate) async fn start(
     }
     let resumed = resume(host, task).await;
     if retry || draft(task).await?.is_some_and(|d| d.needs_evidence) {
-        publish::follow_up(Arc::clone(host), task, &resumed);
+        publish::follow_up(Arc::clone(host), task, &resumed).await;
     }
     resumed
 }
@@ -2162,7 +2162,7 @@ fn dispatch_inner<'a>(
                         && workflow.review.draft.as_ref().is_some_and(|d| d.reviewed)
                         && let Some(arc) = arc_host
                     {
-                        publish::follow_up(Arc::clone(arc), task, &Ok(()));
+                        publish::follow_up(Arc::clone(arc), task, &Ok(())).await;
                     } else if advanced
                         && let Some(commit) = workflow.publication_candidate()
                         && !publish::already_published(task, commit).await?
@@ -2342,7 +2342,7 @@ async fn observe_with(
     {
         dispatch_with_host(&host, task).await?;
     } else if advanced && workflow.review.draft.as_ref().is_some_and(|d| d.reviewed) {
-        publish::follow_up(host, task, &Ok(()));
+        publish::follow_up(host, task, &Ok(())).await;
     } else if advanced
         && let Some(commit) = workflow.publication_candidate()
         && !publish::already_published(task, commit).await?
@@ -2607,6 +2607,9 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             let run_id = &run_id;
             store::handoff(task, task, active.id, run_id, Receipt::Review(&receipt)).await?;
             finish_turn(task, active.id).await?;
+            if tasks::find(task).await?.merged_at.is_some() {
+                workflow.review.draft = None;
+            }
             if let Some(draft) = &mut workflow.review.draft {
                 if let Turn::Accepted { terminal, .. } = &mut active.turn {
                     *terminal = true;
@@ -3659,7 +3662,7 @@ pub(crate) async fn retry_stalled_turn(host: &Arc<dyn Host>, task: i64) -> HostR
         return Ok(());
     }
     if draft(task).await?.is_some_and(|d| d.needs_evidence) {
-        publish::follow_up(Arc::clone(host), task, &Ok(()));
+        publish::follow_up(Arc::clone(host), task, &Ok(())).await;
         return Ok(());
     }
     dispatch_with_host(host, task).await
@@ -4373,7 +4376,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                 // A conflict round's first turn needs its pinned base in the checkout before it goes out.
                 match workflow.merge_round {
                     _ if workflow.review.delivery.is_some() => {
-                        publish::schedule(Arc::clone(host), task)
+                        publish::schedule(Arc::clone(host), task);
                     }
                     Some(round) => {
                         let _ = start_merge_round(host, task, round).await?;
@@ -4853,7 +4856,9 @@ async fn checked_delivery(
     } else {
         false
     };
-    if group.mode == crate::model::TaskMode::Automated {
+    // A merge held during an active turn ends on approval. Its closed PR
+    // cannot receive another push or produce CI for this delivery.
+    if group.mode == crate::model::TaskMode::Automated && group.merged_at.is_none() {
         review.delivery = Some(check.handoff);
     }
     if (fixup && !review.reviewer_started)

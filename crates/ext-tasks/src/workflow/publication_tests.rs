@@ -366,7 +366,7 @@ async fn local_check_exports_and_pushes_before_the_fresh_reviewer(_app: Applicat
     );
     let fake = fake("awake").await;
     dispatch_with_host(&fake.host(), task).await.unwrap();
-    assert!(fake.calls().is_empty());
+    assert_eq!(fake.calls(), Vec::<&str>::new());
     assert!(publication(task).await.unwrap().unwrap().draft);
     publish::release(&fake.host(), task).await.unwrap();
     assert_eq!(
@@ -423,7 +423,7 @@ async fn failed_project_or_objective_check_never_exports_or_starts_review(_app: 
         assert!(failure.is_some());
         assert!(!should_publish(task).await.unwrap());
         publish::release(&fake.host(), task).await.unwrap();
-        assert!(fake.calls().is_empty());
+        assert_eq!(fake.calls(), Vec::<&str>::new());
         assert!(publish::pull_request(task).await.unwrap().is_none());
         assert!(
             crate::workflow::review_guard_tests::implementer_prompt(task)

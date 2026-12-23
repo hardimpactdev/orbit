@@ -82,6 +82,7 @@ impl fmt::Debug for Refresh {
 
 /// The requested GitHub pull request state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DraftState {
     /// Keep a revision out of review and merge admission.
     Draft,

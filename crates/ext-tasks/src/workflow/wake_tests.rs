@@ -2099,7 +2099,7 @@ async fn gateway_start_does_not_wait_for_a_wake_and_the_step_goes_out_after_it(_
     let host = fake.host();
 
     // The node is still carrying out the wake, and the Gateway's start goes on.
-    tokio::time::timeout(Duration::from_secs(5), reconcile(&host))
+    tokio::time::timeout(Duration::from_secs(5), Box::pin(reconcile(&host)))
         .await
         .expect("the Gateway's start waited for the wake")
         .unwrap();

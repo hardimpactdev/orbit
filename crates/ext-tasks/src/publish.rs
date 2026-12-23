@@ -73,9 +73,11 @@ pub(crate) fn schedule(host: Arc<dyn Host>, task: i64) {
 /// Follows up a publication retry that `task:start` ran under its own task lock, once that lock is released, as
 /// [`schedule`] does: after a publication, the merge queue looks at the pull request again, since a retried head may
 /// bring no new GitHub event; then the waiting task may park, whether the retry published or failed again.
-pub(crate) fn follow_up(host: Arc<dyn Host>, task: i64, retried: &HostResult<()>) {
+pub(crate) async fn follow_up(host: Arc<dyn Host>, task: i64, retried: &HostResult<()>) {
     let published = retried.is_ok();
+    let pending = crate::park::pending_follow_up().await;
     laravel::task::spawn(async move {
+        let _pending = pending;
         match host.lock(SLUG, &task.to_string()).await {
             Ok(lock) => drop(lock),
             Err(error) => {

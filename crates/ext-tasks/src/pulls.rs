@@ -107,7 +107,7 @@ impl TaskMergeQueue for PullRequestReactions {
                         .await
                         .map(usize::from)
                 }
-                event => reactive::github_event(project, event).await,
+                event => Box::pin(reactive::github_event(project, event)).await,
             }
         })
     }

@@ -736,7 +736,7 @@ async fn republish(
             "already_published",
         );
         workflow::dispatch_with_host(&host, task.id).await?;
-        publish::follow_up(Arc::clone(&host), task.id, &Ok(()));
+        publish::follow_up(Arc::clone(&host), task.id, &Ok(())).await;
         return settled(&*host, lock, output).await;
     }
     if live.head != record.round.head {
@@ -763,7 +763,7 @@ async fn republish(
         Box::pin(async move {
             // The push is non-forced: it lands only over the pinned head, never over a racing push.
             publish::release(&worker, id).await?;
-            publish::follow_up(worker, id, &Ok(()));
+            publish::follow_up(worker, id, &Ok(())).await;
             OperationOutput::new(output)
         }),
     )
