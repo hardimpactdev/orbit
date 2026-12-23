@@ -40,6 +40,10 @@ pub const MACOS_APP_SIGN_CAPABILITY: &str = "macos.app_sign";
 /// (or a verified Developer ID self-signature Team ID during rolling upgrade).
 pub const MACOS_APP_INSTALL_CAPABILITY: &str = "macos.app_install";
 
+/// Node capability advertised by a macOS agent whose root-owned `app-install.toml` enables
+/// Team-ID trust-anchor installs (`allow_team_signed_apps = true`).
+pub const MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY: &str = "macos.app_install.team_anchor";
+
 /// Validates an Apple Developer TeamIdentifier (strictly 10 ASCII uppercase alphanumeric
 /// characters, `[A-Z0-9]{10}`).
 #[must_use]

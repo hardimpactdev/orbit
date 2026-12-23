@@ -87,10 +87,9 @@ impl MacContext {
             tools.insert(mgr, pkgs);
         }
         if let Some(version) = &self.runtime_version {
-            tools.insert(
-                agent_install::MANAGER.into(),
-                BTreeMap::from([(agent_install::PACKAGE.into(), version.clone())]),
-            );
+            let agent_entry = BTreeMap::from([(agent_install::PACKAGE.into(), version.clone())]);
+            tools.insert(agent_install::MANAGER.into(), agent_entry.clone());
+            tools.insert(agent_install::ORBIT_MANAGER.into(), agent_entry);
         }
         let tool_names = host::tool_names_for_node_state(&scan.items);
         let (tool_updates, tool_updates_checked_at) = self.sync.cached_updates();
@@ -162,10 +161,9 @@ impl MacContext {
     pub fn fast_baseline_node_state(&self) -> NodeState {
         let mut tools = BTreeMap::new();
         if let Some(version) = &self.runtime_version {
-            tools.insert(
-                agent_install::MANAGER.into(),
-                BTreeMap::from([(agent_install::PACKAGE.into(), version.clone())]),
-            );
+            let agent_entry = BTreeMap::from([(agent_install::PACKAGE.into(), version.clone())]);
+            tools.insert(agent_install::MANAGER.into(), agent_entry.clone());
+            tools.insert(agent_install::ORBIT_MANAGER.into(), agent_entry);
         }
         let local_caps =
             super::policy_config::discover_local_capabilities(Path::new(&self.state_dir));
@@ -537,7 +535,12 @@ fn supported_macos_manager(manager: &str) -> bool {
             | "pnpm"
             | "npm"
             | agent_install::MANAGER
+            | agent_install::ORBIT_MANAGER
     )
+}
+
+fn is_agent_tool_order(p: &ToolOrderParams) -> bool {
+    agent_install::is_agent_target(&p.manager, &p.package)
 }
 
 /// The agent Tool's input as the shared agent install reads it.
@@ -624,7 +627,10 @@ fn apply_tool_write(
     p: &ToolOrderParams,
     update: bool,
 ) -> Result<Value, ActionError> {
-    if !supported_macos_manager(&p.manager) || p.manager == agent_install::MANAGER {
+    if !supported_macos_manager(&p.manager)
+        || p.manager == agent_install::MANAGER
+        || p.manager == agent_install::ORBIT_MANAGER
+    {
         return Err(unsupported_manager(&p.manager));
     }
     if p.release.is_some() {
@@ -666,8 +672,11 @@ fn remove_tool(primary_user: Option<&str>, p: &ToolOrderParams) -> Result<Value,
     if !supported_macos_manager(&p.manager) {
         return Err(unsupported_manager(&p.manager));
     }
-    if p.manager == agent_install::MANAGER {
+    if is_agent_tool_order(p) {
         return Err(agent_install::core_refusal().into());
+    }
+    if p.manager == agent_install::ORBIT_MANAGER {
+        return Err(unsupported_manager(&p.manager));
     }
     if !p.package_owned {
         return Ok(json!({
@@ -691,7 +700,7 @@ fn remove_tool(primary_user: Option<&str>, p: &ToolOrderParams) -> Result<Value,
 
 pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
     let brew = host::find_program_for_user(primary_user, "brew");
-    let entries: [(&str, Option<String>); 11] = [
+    let entries: [(&str, Option<String>); 12] = [
         ("brew", brew.clone()),
         ("brew-cask", brew),
         ("mas", host::find_program_for_user(primary_user, "mas")),
@@ -706,6 +715,7 @@ pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
         ("pnpm", host::find_program_for_user(primary_user, "pnpm")),
         ("npm", host::find_program_for_user(primary_user, "npm")),
         (agent_install::MANAGER, Some(launchd::RUNTIME.into())),
+        (agent_install::ORBIT_MANAGER, Some(launchd::RUNTIME.into())),
     ];
     let managers: Vec<Value> = entries
         .into_iter()
@@ -800,7 +810,7 @@ fn dispatch_order_with(
         },
         action::TOOL_REMOVE => match serde_json::from_value::<ToolOrderParams>(params.clone()) {
             Ok(p) => {
-                if p.manager != agent_install::MANAGER && ctx.awaiting_fixed_path {
+                if !is_agent_tool_order(&p) && ctx.awaiting_fixed_path {
                     ActionResult::failure(
                         run_id,
                         ActionError::coded(
@@ -825,10 +835,8 @@ fn dispatch_order_with(
                 let mut results = Vec::with_capacity(p.tools.len());
                 // The agent Tool comes last, so its swap, which starts after the answer, never cuts another Tool's
                 // write; a node has one agent Tool.
-                let (agents, others): (Vec<_>, Vec<_>) = p
-                    .tools
-                    .iter()
-                    .partition(|tool| tool.manager == agent_install::MANAGER);
+                let (agents, others): (Vec<_>, Vec<_>) =
+                    p.tools.iter().partition(|tool| is_agent_tool_order(tool));
                 let ordered = others
                     .into_iter()
                     .map(|tool| (tool, false))
@@ -1132,9 +1140,11 @@ fn converge_receipt(
     results: Vec<Value>,
     providers: impl FnOnce() -> Result<(), &'static str>,
 ) -> Value {
-    let current = results
-        .last()
-        .is_some_and(|r| r["manager"] == agent_install::MANAGER && r["status"] == "installed");
+    let current = results.last().is_some_and(|r| {
+        let manager = r["manager"].as_str().unwrap_or_default();
+        let package = r["package"].as_str().unwrap_or_default();
+        agent_install::is_agent_target(manager, package) && r["status"] == "installed"
+    });
     let mut output = json!({"repositories": [], "tools": results});
     if current && let Err(problem) = providers() {
         output["provider_cli_problem"] = json!(problem);
@@ -1145,7 +1155,7 @@ fn converge_receipt(
 /// One Tool write: the agent Tool through the shared agent install, every other manager through the user's package
 /// managers.
 fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Value, ActionError> {
-    if p.manager == agent_install::MANAGER {
+    if is_agent_tool_order(p) {
         agent_write(ctx, p)
     } else if ctx.awaiting_fixed_path {
         Err(ActionError::coded(
@@ -2740,5 +2750,135 @@ mod tests {
         );
         assert!(!bad.ok);
         assert_eq!(bad.error_code.as_deref(), Some("wireguard.input_invalid"));
+    }
+
+    #[test]
+    fn macos_dual_accepts_orbit_manager_for_orbit_agent_and_reports_both() {
+        let _turn = agent_tool_turn();
+
+        let mut c = ctx();
+        c.runtime_version = Some("v42".into());
+        c.awaiting_fixed_path = true;
+
+        // Both full NodeState and fast_baseline_node_state report orbit-agent under "agent" and "orbit".
+        for state in [c.build_node_state(), c.fast_baseline_node_state()] {
+            assert_eq!(
+                state
+                    .tools
+                    .get(agent_install::MANAGER)
+                    .and_then(|pkgs| pkgs.get(agent_install::PACKAGE))
+                    .map(String::as_str),
+                Some("v42")
+            );
+            assert_eq!(
+                state
+                    .tools
+                    .get(agent_install::ORBIT_MANAGER)
+                    .and_then(|pkgs| pkgs.get(agent_install::PACKAGE))
+                    .map(String::as_str),
+                Some("v42")
+            );
+        }
+
+        // `tool.remove` refuses `("orbit", "orbit-agent")` as core even while awaiting fixed path,
+        // and defers `("orbit", "acme")` while awaiting fixed path.
+        let removed_core = dispatch_order(
+            &c,
+            action::TOOL_REMOVE,
+            &json!({"manager": "orbit", "package": "orbit-agent"}),
+        );
+        assert_eq!(removed_core.error_code.as_deref(), Some("tool.core"));
+
+        let removed_other_deferred = dispatch_order(
+            &c,
+            action::TOOL_REMOVE,
+            &json!({"manager": "orbit", "package": "acme"}),
+        );
+        assert_eq!(
+            removed_other_deferred.error_code.as_deref(),
+            Some("tool.agent_migration_pending")
+        );
+
+        // Once on fixed path, `("orbit", "acme")` is rejected as unsupported on install/update/remove,
+        // while `("orbit", "orbit-agent")` routes to `agent_install::write`.
+        c.awaiting_fixed_path = false;
+        let removed_other = dispatch_order(
+            &c,
+            action::TOOL_REMOVE,
+            &json!({"manager": "orbit", "package": "acme", "package_owned": false}),
+        );
+        assert_eq!(
+            removed_other.error_code.as_deref(),
+            Some("node.unsupported_platform")
+        );
+
+        let installed_other = dispatch_order(
+            &c,
+            action::TOOL_INSTALL,
+            &json!({"manager": "orbit", "package": "acme"}),
+        );
+        assert_eq!(
+            installed_other.error_code.as_deref(),
+            Some("node.unsupported_platform")
+        );
+
+        let sha = "a".repeat(64);
+        let installed_orbit_agent = dispatch_order(
+            &c,
+            action::TOOL_INSTALL,
+            &json!({
+                "manager": "orbit",
+                "package": "orbit-agent",
+                "desired_version": "v43",
+                "release": {
+                    "url": "https://example.test/orbit-agent.tar.gz",
+                    "sha256": sha,
+                    "source": "orbit-agent",
+                },
+            }),
+        );
+        assert_eq!(
+            installed_orbit_agent.error_code.as_deref(),
+            Some("tool.agent_not_under_launchd"),
+            "{installed_orbit_agent:?}"
+        );
+        assert!(agent_install::take_pending().is_none());
+
+        // `tool.converge` partitions `("orbit", "orbit-agent")` with `("agent", "orbit-agent")`
+        // last and refuses a duplicate agent Tool across the two manager spellings.
+        let converge = dispatch_order(
+            &c,
+            action::TOOL_CONVERGE,
+            &json!({"tools": [
+                {"id": 1, "manager": "orbit", "package": "orbit-agent", "desired_version": "v43"},
+                {"id": 2, "manager": "orbit", "package": "acme"},
+                {"id": 3, "manager": "agent", "package": "orbit-agent", "desired_version": "v44"},
+            ]}),
+        );
+        assert!(converge.ok, "{converge:?}");
+        let tools = converge.output["tools"].as_array().unwrap();
+        let ids: Vec<_> = tools.iter().map(|t| t["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, [2, 1, 3]);
+        assert_eq!(tools[0]["error_code"], "node.unsupported_platform");
+        assert_eq!(tools[1]["manager"], "orbit");
+        assert_eq!(tools[1]["status"], "failed");
+        assert_eq!(tools[2]["error_code"], "tool.invalid");
+
+        // `converge_receipt` triggers provider convergence for `("orbit", "orbit-agent")` installed,
+        // and does not trigger for `("orbit", "acme")` or swapping status.
+        for item in [
+            json!({"manager": "orbit", "package": "acme", "status": "installed"}),
+            json!({"manager": "orbit", "package": "orbit-agent", "status": "swapping"}),
+        ] {
+            let out = converge_receipt(vec![item], || panic!("unexpected provider write"));
+            assert!(out.get("provider_cli_problem").is_none());
+        }
+        let orbit_installed =
+            json!({"manager": "orbit", "package": "orbit-agent", "status": "installed"});
+        let out = converge_receipt(vec![orbit_installed.clone()], || {
+            Err("conn.host_station_busy")
+        });
+        assert_eq!(out["tools"], json!([orbit_installed]));
+        assert_eq!(out["provider_cli_problem"], "conn.host_station_busy");
     }
 }

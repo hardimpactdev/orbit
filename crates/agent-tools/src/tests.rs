@@ -1118,6 +1118,59 @@ fn converge_hands_the_agent_tool_to_the_agent_manager_last() {
     assert!(error.message().starts_with("tool.agent_"), "{error}");
 }
 
+#[test]
+fn linux_dual_accepts_orbit_manager_only_for_orbit_agent() {
+    let orbit_agent = json!({
+        "id": 10, "manager": "orbit", "package": "orbit-agent", "desired_version": "v2", "package_owned": true,
+        "release": {"url": "https://example.test/orbit-agent.tar.gz", "sha256": "a".repeat(64), "source": "orbit-agent"},
+    });
+    let orbit_other = json!({
+        "id": 11, "manager": "orbit", "package": "acme", "desired_version": "1.0.0", "package_owned": true,
+    });
+
+    // `("orbit", "orbit-agent")` is treated as core on remove; `("orbit", "acme")` is unsupported.
+    let (fake, root) = (Fake::default(), root());
+    let apt = apt(&fake, &root);
+    let orbit_agent_in: ToolInput = serde_json::from_value(orbit_agent.clone()).unwrap();
+    let orbit_other_in: ToolInput = serde_json::from_value(orbit_other.clone()).unwrap();
+    assert_eq!(remove(&apt, &orbit_agent_in).unwrap_err().code, "tool.core");
+    assert_eq!(
+        remove(&apt, &orbit_other_in).unwrap_err().code,
+        "tool.manager_unsupported"
+    );
+
+    let ctx = test_node();
+    let err = install_action(&ctx, &orbit_agent).unwrap_err();
+    assert!(err.message().starts_with("tool.agent_"), "{err}");
+    let err = update_action(&ctx, &orbit_agent).unwrap_err();
+    assert!(err.message().starts_with("tool.agent_"), "{err}");
+    let err = install_action(&ctx, &orbit_other).unwrap_err();
+    assert!(
+        err.message().starts_with("tool.manager_unsupported:"),
+        "{err}"
+    );
+
+    // Converging `("agent", "orbit-agent")` and `("orbit", "orbit-agent")` together refuses the duplicate.
+    let out = converge_action(
+        &ctx,
+        &json!({"tools": [agent_tool(), orbit_other, orbit_agent]}),
+    )
+    .unwrap();
+    let tools = out["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 3);
+    assert_eq!(tools[0]["id"], 11);
+    assert_eq!(tools[0]["error_code"], "tool.manager_unsupported");
+    assert_eq!(tools[1]["id"], 9);
+    assert!(
+        tools[1]["error_code"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("tool.agent_")),
+        "{out}"
+    );
+    assert_eq!(tools[2]["id"], 10);
+    assert_eq!(tools[2]["error_code"], "tool.invalid");
+}
+
 fn with_processes(mut tool: ToolInput) -> ToolInput {
     tool.processes = serde_json::from_value(json!([
         {"process_id": 3, "name": "web"},

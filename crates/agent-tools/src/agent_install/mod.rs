@@ -63,8 +63,10 @@ use uuid::Uuid;
 
 use crate::{ToolError, ToolInput, tarball, write_file};
 
-/// The agent Tool's manager.
+/// The legacy agent Tool's manager.
 pub const MANAGER: &str = "agent";
+/// The unified Orbit Tool manager accepted alongside [`MANAGER`] for [`PACKAGE`].
+pub const ORBIT_MANAGER: &str = "orbit";
 /// The agent Tool's package.
 pub const PACKAGE: &str = "orbit-agent";
 /// The release manifest component the agent Tool installs (`technician-<platform>` entries).
@@ -163,9 +165,16 @@ pub fn core_refusal() -> ToolError {
     )
 }
 
+/// Whether a `(manager, package)` pair targets the agent Tool (`("agent", _)` or
+/// `("orbit", "orbit-agent")`). Keeping `("agent", _)` preserves the existing agent package
+/// validation error for invalid packages under the legacy manager.
+pub fn is_agent_target(manager: &str, package: &str) -> bool {
+    manager == MANAGER || (manager == ORBIT_MANAGER && package == PACKAGE)
+}
+
 /// Whether a Tool is the agent Tool.
 pub fn is_agent(input: &ToolInput) -> bool {
-    input.manager == MANAGER
+    is_agent_target(&input.manager, &input.package)
 }
 
 /// One agent write at a time in this agent; [`ACTIVE_SWAP`] holds the guard across the window
@@ -976,6 +985,21 @@ fn busy() -> ToolError {
     ToolError::new(BUSY_CODE, "another agent install runs on this node")
 }
 
+fn write_answer(
+    node: &Node,
+    input: &ToolInput,
+    status: &str,
+    outcome: &str,
+    installed: &str,
+) -> Value {
+    let sha256 = input.release.as_ref().map(|r| r.sha256.clone());
+    json!({
+        "package": PACKAGE, "manager": &input.manager, "status": status, "outcome": outcome,
+        "installed_version": installed, "desired_version": input.desired_version,
+        "source_sha256": sha256, "unit": node.unit, "acquired": outcome == "applied",
+    })
+}
+
 /// Installs or updates the agent Tool on this node. The swap starts after the answer is sent.
 pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
     let _one = BUSY.try_lock().map_err(|_| busy())?;
@@ -988,13 +1012,8 @@ pub fn write(node: &Node, input: &ToolInput) -> Result<Value, ToolError> {
     }
     let exe = platform::own_exe()
         .map_err(|e| ToolError::new("tool.agent_replace_failed", format!("own binary: {e}")))?;
-    let sha256 = input.release.as_ref().map(|r| r.sha256.clone());
     let answer = |status: &str, outcome: &str, installed: &str| {
-        json!({
-            "package": PACKAGE, "manager": MANAGER, "status": status, "outcome": outcome,
-            "installed_version": installed, "desired_version": input.desired_version,
-            "source_sha256": sha256, "unit": node.unit, "acquired": outcome == "applied",
-        })
+        write_answer(node, input, status, outcome, installed)
     };
     let system = orbit_host::NodeSystem::new();
     match prepare_with_verifiers(

@@ -29,7 +29,7 @@
 //! 7. Atomic `0600` receipt persistence at `<state_dir>/app-installs/<app>.json`, unconditional
 //!    RAII staging cleanup, and sanitized [`AppInstallReceipt`] return.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::future::Future;
@@ -53,7 +53,7 @@ use orbit_proto::macos_app_install::{
 };
 use orbit_proto::macos_signing::{
     COMMANDER_CEF_PLIST_KEYS, CefDistributionPlistKeys, SignedCefRuntimeBinding,
-    is_valid_source_commit,
+    is_valid_bundle_identifier, is_valid_source_commit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -73,7 +73,7 @@ use crate::macos::policy_config;
 use app_sign::{
     CODESIGN_PATH, LAUNCHCTL_PATH, PLUTIL_PATH, RunControls, SystemToolRunner, ToolOutput,
     ToolRunError, ToolRunner, bounded_label, check_not_fenced, current_effective_uid, hex_digest,
-    parse_top_level_plist_values, verify_signature_details,
+    parse_top_level_plist_values, verify_signature_details, verify_team_signature_details,
 };
 
 /// Fixed system tool path for non-destructive running-process detection on macOS.
@@ -339,9 +339,15 @@ struct InstallSymlinkPolicy {
     allow_framework_bundle_symlinks: bool,
 }
 
+/// Maximum directory depth walked during Team-ID trust-anchor bundle verification.
+const MAX_TEAM_ANCHOR_WALK_DEPTH: usize = 32;
+
+/// Maximum filesystem entries walked during Team-ID trust-anchor bundle verification.
+const MAX_TEAM_ANCHOR_WALK_ENTRIES: usize = MAX_APP_ARCHIVE_ENTRIES;
+
 /// Resolved install specification for one `macos.app_install` order, preferring local root-owned
-/// `app-install.toml` `[[apps]]` and falling back to legacy built-in `ApprovedMacApp` only for
-/// zero-downtime cutover.
+/// `app-install.toml` `[[apps]]`, falling back to legacy built-in `ApprovedMacApp`, and finally
+/// supporting opt-in Team-ID trust-anchor mode for custom targets when enabled in `app-install.toml`.
 #[derive(Debug, Clone)]
 struct ResolvedInstallSpec {
     primary_app_name: String,
@@ -357,6 +363,7 @@ struct ResolvedInstallSpec {
     reload_launch_agents: Vec<(String, bool)>,
     helper_layouts: Vec<Vec<ResolvedInstallHelper>>,
     legacy_builtin: Option<ApprovedMacApp>,
+    team_anchor_mode: bool,
 }
 
 impl ResolvedInstallSpec {
@@ -384,6 +391,12 @@ impl ResolvedInstallSpec {
     }
 
     fn symlink_policy(&self) -> InstallSymlinkPolicy {
+        if self.team_anchor_mode {
+            return InstallSymlinkPolicy {
+                allowed_resource_symlink_bundles: BTreeSet::new(),
+                allow_framework_bundle_symlinks: true,
+            };
+        }
         let allowed_resource_symlink_bundles = self
             .helper_layouts
             .iter()
@@ -548,84 +561,156 @@ fn resolve_install_spec(
                 })
                 .collect(),
             legacy_builtin: None,
+            team_anchor_mode: false,
         });
     }
 
-    let Some(builtin) = order.app.as_builtin() else {
-        return Err(ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            format!(
-                "app target {:?} is not configured in local app-install.toml",
-                order.app.slug()
-            ),
-        ));
-    };
+    if let Some(builtin) = order.app.as_builtin() {
+        let trusted_team_ids = env.resolve_trusted_team_ids_from(policy.as_ref())?;
+        if !trusted_team_ids
+            .iter()
+            .any(|t| t == &order.expected_team_id)
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "order expected_team_id {} is not in this host's trusted Apple Team IDs",
+                    order.expected_team_id
+                ),
+            ));
+        }
 
-    let trusted_team_ids = env.resolve_trusted_team_ids_from(policy.as_ref())?;
-    if !trusted_team_ids
-        .iter()
-        .any(|t| t == &order.expected_team_id)
-    {
-        return Err(ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            format!(
-                "order expected_team_id {} is not in this host's trusted Apple Team IDs",
-                order.expected_team_id
-            ),
-        ));
+        let reload_launch_agents = if builtin == ApprovedMacApp::Station {
+            orbit_agent::conn_guest::host::LAUNCHD_LABELS
+                .into_iter()
+                .map(|label| (label.to_owned(), true))
+                .chain(std::iter::once((PORTAL_LAUNCHD_LABEL.to_owned(), false)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let names = install_names(builtin, &order.expected_bundle_id)?;
+        let primary_app_name = names[0].to_owned();
+        let legacy_app_names: Vec<String> = names[1..].iter().map(|s| (*s).to_owned()).collect();
+        let allowed_executable_names: Vec<String> = builtin
+            .bundle()
+            .identities()
+            .iter()
+            .filter(|id| id.bundle_id() == order.expected_bundle_id)
+            .map(|id| id.executable_name().to_owned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let running_executable_names: Vec<String> = builtin
+            .bundle()
+            .identities()
+            .iter()
+            .map(|id| id.executable_name().to_owned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let executable_name = allowed_executable_names
+            .first()
+            .cloned()
+            .unwrap_or_else(|| builtin.executable_name().to_owned());
+
+        return Ok(ResolvedInstallSpec {
+            primary_app_name,
+            guard_unrelated_destination: !legacy_app_names.is_empty(),
+            legacy_app_names,
+            executable_name,
+            allowed_executable_names,
+            running_executable_names,
+            icon_name: (builtin != ApprovedMacApp::RemoteControl)
+                .then(|| builtin.icon_name().to_owned()),
+            commit_plist_key: Some(builtin.source_commit_plist_key().to_owned()),
+            allow_restart_if_running: builtin.allows_restart_if_running(),
+            requires_cef_runtime: builtin.allows_cef_runtime(),
+            reload_launch_agents,
+            helper_layouts: Vec::new(),
+            legacy_builtin: Some(builtin),
+            team_anchor_mode: false,
+        });
     }
 
-    let reload_launch_agents = if builtin == ApprovedMacApp::Station {
-        orbit_agent::conn_guest::host::LAUNCHD_LABELS
-            .into_iter()
-            .map(|label| (label.to_owned(), true))
-            .chain(std::iter::once((PORTAL_LAUNCHD_LABEL.to_owned(), false)))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Opt-in Team-ID trust-anchor mode for custom targets not explicitly listed in `[[apps]]`.
+    if let Some(policy_ref) = policy.as_ref()
+        && policy_ref.allow_team_signed_apps
+    {
+        if !policy_ref
+            .trusted_team_ids
+            .iter()
+            .any(|t| t == &order.expected_team_id)
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "order expected_team_id {} is not in this host's trusted Apple Team IDs",
+                    order.expected_team_id
+                ),
+            ));
+        }
+        if !policy_ref
+            .default_allowed_scopes
+            .contains(&order.install_scope)
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "install_scope {:?} is not permitted by default_allowed_scopes in local app-install.toml",
+                    order.install_scope
+                ),
+            ));
+        }
+        if order.restart_if_running {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "restart_if_running is not permitted in Team-ID trust-anchor mode",
+            ));
+        }
+        if order.expected_cef_runtime.is_some() {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "expected_cef_runtime is not permitted in Team-ID trust-anchor mode",
+            ));
+        }
+        if !is_valid_bundle_identifier(&order.expected_bundle_id)
+            || !policy_ref.allows_team_anchor_bundle_id(&order.expected_bundle_id)
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "expected_bundle_id {:?} is not permitted by allowed_bundle_id_prefixes in local app-install.toml",
+                    order.expected_bundle_id
+                ),
+            ));
+        }
+        return Ok(ResolvedInstallSpec {
+            primary_app_name: String::new(),
+            legacy_app_names: Vec::new(),
+            executable_name: String::new(),
+            allowed_executable_names: Vec::new(),
+            running_executable_names: Vec::new(),
+            icon_name: None,
+            commit_plist_key: None,
+            allow_restart_if_running: false,
+            guard_unrelated_destination: true,
+            requires_cef_runtime: false,
+            reload_launch_agents: Vec::new(),
+            helper_layouts: Vec::new(),
+            legacy_builtin: None,
+            team_anchor_mode: true,
+        });
+    }
 
-    let names = install_names(builtin, &order.expected_bundle_id)?;
-    let primary_app_name = names[0].to_owned();
-    let legacy_app_names: Vec<String> = names[1..].iter().map(|s| (*s).to_owned()).collect();
-    let allowed_executable_names: Vec<String> = builtin
-        .bundle()
-        .identities()
-        .iter()
-        .filter(|id| id.bundle_id() == order.expected_bundle_id)
-        .map(|id| id.executable_name().to_owned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let running_executable_names: Vec<String> = builtin
-        .bundle()
-        .identities()
-        .iter()
-        .map(|id| id.executable_name().to_owned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let executable_name = allowed_executable_names
-        .first()
-        .cloned()
-        .unwrap_or_else(|| builtin.executable_name().to_owned());
-
-    Ok(ResolvedInstallSpec {
-        primary_app_name,
-        guard_unrelated_destination: !legacy_app_names.is_empty(),
-        legacy_app_names,
-        executable_name,
-        allowed_executable_names,
-        running_executable_names,
-        icon_name: (builtin != ApprovedMacApp::RemoteControl)
-            .then(|| builtin.icon_name().to_owned()),
-        commit_plist_key: Some(builtin.source_commit_plist_key().to_owned()),
-        allow_restart_if_running: builtin.allows_restart_if_running(),
-        requires_cef_runtime: builtin.allows_cef_runtime(),
-        reload_launch_agents,
-        helper_layouts: Vec::new(),
-        legacy_builtin: Some(builtin),
-    })
+    Err(ActionError::coded(
+        error_code::POLICY_VIOLATION,
+        format!(
+            "app target {:?} is not configured in local app-install.toml",
+            order.app.slug()
+        ),
+    ))
 }
 
 /// Persisted local state record at `<state_dir>/app-installs/<app>.json`.
@@ -1222,8 +1307,13 @@ async fn execute_install(
 
     let dest_dir = env.target_applications_dir(order.install_scope)?;
     let _ = env.user_applications_owner(order.install_scope)?;
-    let live_app_path = dest_dir.join(&spec.primary_app_name);
-    let live_app_path_str = path_str(&live_app_path, error_code::POLICY_VIOLATION)?.to_owned();
+    let fixed_live_app = if spec.team_anchor_mode {
+        None
+    } else {
+        let live_app_path = dest_dir.join(&spec.primary_app_name);
+        let live_app_path_str = path_str(&live_app_path, error_code::POLICY_VIOLATION)?.to_owned();
+        Some((live_app_path, live_app_path_str))
+    };
 
     // Serialize concurrent macos.app_install operations without blocking app_sign / ios_delivery.
     let _guard = app_install_lock().lock().await;
@@ -1235,8 +1325,8 @@ async fn execute_install(
     let pre_env = env.clone();
     let pre_order = order.clone();
     let pre_spec = spec.clone();
-    let pre_live_path = live_app_path.clone();
-    let pre_live_str = live_app_path_str.clone();
+    let pre_dest_dir = dest_dir.clone();
+    let pre_fixed_live = fixed_live_app.clone();
     let pre_verifier = Arc::clone(&verifier);
     let pre_controls = controls.clone();
     let pre_decision = tokio::task::spawn_blocking(move || {
@@ -1249,65 +1339,101 @@ async fn execute_install(
             .map(|rec| rec.source_commit.clone())
             .filter(|sha| is_valid_source_commit(sha));
 
-        if let Some(rec) = &existing_record
+        if let Some((pre_live_path, pre_live_str)) = pre_fixed_live {
+            if let Some(rec) = &existing_record
+                && rec.app == pre_order.app
+                && (pre_order.app != ApprovedMacApp::RemoteControl
+                    || rec.remote_control_team.as_ref() == Some(&pre_order.expected_team_id))
+                && rec.source_commit == pre_order.source_commit
+                && rec.release_version == pre_order.release_version
+                && rec.archive_sha256 == pre_order.expected_archive_sha256
+                && rec.install_path == pre_live_str
+                && is_real_directory(&pre_live_path)
+                && verify_bundle_against_order(
+                    &pre_live_path,
+                    &pre_order,
+                    &pre_spec,
+                    pre_verifier.as_ref(),
+                    &pre_controls,
+                )
+                .is_ok()
+            {
+                let running_relaunch_needed =
+                    pre_verifier.is_app_running(&pre_spec.running_executable_names);
+                return Ok(PreDownloadDecision::Unchanged(AppInstallReceipt {
+                    app: pre_order.app,
+                    outcome: AppInstallOutcome::Unchanged,
+                    source_commit: pre_order.source_commit,
+                    release_version: pre_order.release_version,
+                    archive_sha256: pre_order.expected_archive_sha256,
+                    install_path: pre_live_str,
+                    previous_commit,
+                    running_relaunch_needed,
+                }));
+            }
+
+            // Refuse symlinked or non-directory destination path before downloading anything.
+            if let Ok(meta) = fs::symlink_metadata(&pre_live_path)
+                && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+            {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "existing destination app path is not a regular directory",
+                ));
+            }
+
+            // Guard against silently replacing an unrelated app occupying the destination path.
+            if pre_spec.guard_unrelated_destination
+                && is_real_directory(&pre_live_path)
+                && existing_record
+                    .as_ref()
+                    .is_none_or(|rec| rec.install_path != pre_live_str)
+                && !is_verified_app_identity(
+                    &pre_live_path,
+                    &pre_order,
+                    pre_verifier.as_ref(),
+                    &pre_controls,
+                )
+            {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "refusing to replace an unrelated app occupying the destination path",
+                ));
+            }
+        } else if let Some(rec) = &existing_record
             && rec.app == pre_order.app
-            && (pre_order.app != ApprovedMacApp::RemoteControl
-                || rec.remote_control_team.as_ref() == Some(&pre_order.expected_team_id))
+            && rec.install_scope == pre_order.install_scope
             && rec.source_commit == pre_order.source_commit
             && rec.release_version == pre_order.release_version
             && rec.archive_sha256 == pre_order.expected_archive_sha256
-            && rec.install_path == pre_live_str
-            && is_real_directory(&pre_live_path)
-            && verify_bundle_against_order(
-                &pre_live_path,
-                &pre_order,
-                &pre_spec,
-                pre_verifier.as_ref(),
-                &pre_controls,
-            )
-            .is_ok()
         {
-            let running_relaunch_needed =
-                pre_verifier.is_app_running(&pre_spec.running_executable_names);
-            return Ok(PreDownloadDecision::Unchanged(AppInstallReceipt {
-                app: pre_order.app,
-                outcome: AppInstallOutcome::Unchanged,
-                source_commit: pre_order.source_commit,
-                release_version: pre_order.release_version,
-                archive_sha256: pre_order.expected_archive_sha256,
-                install_path: pre_live_str,
-                previous_commit,
-                running_relaunch_needed,
-            }));
-        }
-
-        // Refuse symlinked or non-directory destination path before downloading anything.
-        if let Ok(meta) = fs::symlink_metadata(&pre_live_path)
-            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
-        {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "existing destination app path is not a regular directory",
-            ));
-        }
-
-        // Guard against silently replacing an unrelated app occupying the destination path.
-        if pre_spec.guard_unrelated_destination
-            && is_real_directory(&pre_live_path)
-            && existing_record
-                .as_ref()
-                .is_none_or(|rec| rec.install_path != pre_live_str)
-            && !is_verified_app_identity(
-                &pre_live_path,
-                &pre_order,
-                pre_verifier.as_ref(),
-                &pre_controls,
-            )
-        {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "refusing to replace an unrelated app occupying the destination path",
-            ));
+            let existing_path = PathBuf::from(&rec.install_path);
+            if existing_path.parent() == Some(pre_dest_dir.as_path())
+                && existing_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(policy_config::is_valid_app_dir_name)
+                && is_real_directory(&existing_path)
+                && let Ok(verified_exec) = verify_bundle_against_order(
+                    &existing_path,
+                    &pre_order,
+                    &pre_spec,
+                    pre_verifier.as_ref(),
+                    &pre_controls,
+                )
+            {
+                let running_relaunch_needed = pre_verifier.is_app_running(&[verified_exec]);
+                return Ok(PreDownloadDecision::Unchanged(AppInstallReceipt {
+                    app: pre_order.app,
+                    outcome: AppInstallOutcome::Unchanged,
+                    source_commit: pre_order.source_commit,
+                    release_version: pre_order.release_version,
+                    archive_sha256: pre_order.expected_archive_sha256,
+                    install_path: rec.install_path.clone(),
+                    previous_commit,
+                    running_relaunch_needed,
+                }));
+            }
         }
 
         let staging = StagingGuard::create(&pre_env.staging_root())?;
@@ -1369,7 +1495,7 @@ async fn execute_install(
     let extract_root = staging.extract_root();
     let post_env = env.clone();
     let post_order = order.clone();
-    let post_spec = spec.clone();
+    let mut post_spec = spec.clone();
     let post_controls = controls.clone();
     let install_result = tokio::task::spawn_blocking(move || {
         // Step 4: Hardened two-pass ZIP extraction.
@@ -1381,10 +1507,12 @@ async fn execute_install(
         let allowed_exec_paths = post_spec.allowed_main_executable_paths();
         let icon_rel = post_spec.icon_relative_path();
         let symlink_policy = post_spec.symlink_policy();
+        let expected_primary_name =
+            (!post_spec.team_anchor_mode).then_some(post_spec.primary_app_name.as_str());
         let staged_app_path = extract_hardened_app_zip_spec(
             &archive_path,
             &extract_root,
-            &post_spec.primary_app_name,
+            expected_primary_name,
             &legacy_refs,
             &allowed_exec_paths,
             icon_rel.as_deref(),
@@ -1392,8 +1520,29 @@ async fn execute_install(
         )?;
         check_not_fenced(&post_controls)?;
 
-        // Step 5: Deep macOS code-signature, Team ID, Info.plist (+ CEF binding), and helper verification.
-        verify_bundle_against_order(
+        let (live_app_path, live_app_path_str) = if let Some(fixed) = fixed_live_app {
+            fixed
+        } else {
+            let discovered_name = staged_app_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| policy_config::is_valid_app_dir_name(n))
+                .ok_or_else(|| {
+                    ActionError::coded(
+                        error_code::ARCHIVE_INVALID,
+                        "extracted bundle directory name is not a valid .app name",
+                    )
+                })?
+                .to_owned();
+            post_spec.primary_app_name = discovered_name;
+            let live_path = dest_dir.join(&post_spec.primary_app_name);
+            let live_str = path_str(&live_path, error_code::POLICY_VIOLATION)?.to_owned();
+            (live_path, live_str)
+        };
+
+        // Step 5: Deep macOS code-signature, Team ID, Info.plist (+ CEF binding), and helper
+        // (or recursive nested Mach-O / nested bundle in Team-ID anchor mode) verification.
+        let verified_exec = verify_bundle_against_order(
             &staged_app_path,
             &post_order,
             &post_spec,
@@ -1401,6 +1550,32 @@ async fn execute_install(
             &post_controls,
         )?;
         check_not_fenced(&post_controls)?;
+
+        // Team-ID anchor mode discovers `<Name>.app` from the archive, so enforce destination
+        // symlink refusal and strict unrelated-app clobber protection before touching disk.
+        if post_spec.team_anchor_mode {
+            if let Ok(meta) = fs::symlink_metadata(&live_app_path)
+                && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+            {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "existing destination app path is not a regular directory",
+                ));
+            }
+            if is_real_directory(&live_app_path)
+                && !is_verified_app_identity(
+                    &live_app_path,
+                    &post_order,
+                    verifier.as_ref(),
+                    &post_controls,
+                )
+            {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "refusing to replace an unrelated app occupying the destination path",
+                ));
+            }
+        }
 
         // Step 6: Ensure destination dir, apply primary_user ownership for UserApplications under
         // root, and perform instantaneous same-mount swap + 1-version local rollback + post-swap re-verify.
@@ -1461,8 +1636,12 @@ async fn execute_install(
             )
         })?;
 
-        let running_relaunch_needed =
-            !restarted && verifier.is_app_running(&post_spec.running_executable_names);
+        let running_names = if post_spec.team_anchor_mode {
+            vec![verified_exec]
+        } else {
+            post_spec.running_executable_names.clone()
+        };
+        let running_relaunch_needed = !restarted && verifier.is_app_running(&running_names);
         Ok(AppInstallReceipt {
             app: post_order.app,
             outcome: AppInstallOutcome::Installed,
@@ -1563,7 +1742,7 @@ fn verify_bundle_against_order(
     spec: &ResolvedInstallSpec,
     verifier: &dyn BundleVerifier,
     controls: &RunControls,
-) -> Result<(), ActionError> {
+) -> Result<String, ActionError> {
     check_not_fenced(controls)?;
 
     // 1. Deep bundle signature verification.
@@ -1591,6 +1770,31 @@ fn verify_bundle_against_order(
         }
     };
     expect_str("CFBundleIdentifier", &order.expected_bundle_id)?;
+    expect_str("CFBundleShortVersionString", &order.release_version)?;
+
+    if spec.team_anchor_mode {
+        let executable = plist
+            .strings
+            .get("CFBundleExecutable")
+            .map(String::as_str)
+            .ok_or_else(|| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    "Info.plist is missing required string key CFBundleExecutable",
+                )
+            })?;
+        if !is_valid_bundle_executable_name(executable) {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "Info.plist CFBundleExecutable is not a safe single filename",
+            ));
+        }
+        let main_exec = app_path.join("Contents").join("MacOS").join(executable);
+        verify_regular_executable(&main_exec, "main bundle executable")?;
+        verify_team_anchor_bundle_tree(app_path, &order.expected_team_id, verifier, controls)?;
+        return Ok(executable.to_owned());
+    }
+
     let (resolved_executable, main_exec_rel, helpers) = if let Some(builtin) = spec.legacy_builtin {
         let roles =
             builtin.select_helper_layout(|rel| fs::symlink_metadata(app_path.join(rel)).is_ok());
@@ -1645,7 +1849,6 @@ fn verify_bundle_against_order(
             spec.select_helper_layout(app_path),
         )
     };
-    expect_str("CFBundleShortVersionString", &order.release_version)?;
     // As at signing, the headless service ships LaunchAgent templates instead of a dock icon.
     // The verified archive digest binds its commit even when Info.plist omits OrbitSourceCommit.
     let remote_control = spec.legacy_builtin == Some(ApprovedMacApp::RemoteControl);
@@ -1762,6 +1965,204 @@ fn verify_bundle_against_order(
             .map_err(remap_verify_error)?;
     }
 
+    Ok(resolved_executable)
+}
+
+/// Validates a `CFBundleExecutable` name discovered from `Contents/Info.plist` in Team-ID
+/// trust-anchor mode: single safe path component, no `/`, `\`, `..`, dotfiles, or control chars.
+fn is_valid_bundle_executable_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && name.trim() == name
+        && !name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+/// Returns whether a directory name represents a nested macOS bundle that must pass
+/// `codesign --verify --deep --strict` and Team-ID authority verification.
+fn is_nested_bundle_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.ends_with(".app") && name.len() > 4)
+        || (lower.ends_with(".appex") && name.len() > 6)
+        || (lower.ends_with(".xpc") && name.len() > 4)
+        || (lower.ends_with(".framework") && name.len() > 10)
+}
+
+/// Returns whether a symlink at `rel_segments` sits inside (or replaces) `Contents/MacOS`,
+/// `Contents/Helpers`, `Contents/PlugIns`, or `Contents/XPCServices` of the outer app or any
+/// nested bundle.
+fn is_forbidden_team_anchor_symlink_location(rel_segments: &[String]) -> bool {
+    if rel_segments.first().map(String::as_str) == Some("Contents") && rel_segments.len() == 1 {
+        return true;
+    }
+    rel_segments.windows(2).any(|pair| {
+        pair[0] == "Contents"
+            && matches!(
+                pair[1].as_str(),
+                "MacOS" | "Helpers" | "PlugIns" | "XPCServices"
+            )
+    })
+}
+
+/// Recursively walks an extracted or live `.app` bundle without following symlinks in Team-ID
+/// trust-anchor mode, rejecting disallowed or escaping symlinks and verifying every nested bundle
+/// directory (`.app`, `.appex`, `.xpc`, `.framework`) and every regular Mach-O binary against
+/// `expected_team_id` + Developer ID Application + hardened runtime + secure timestamp.
+fn verify_team_anchor_bundle_tree(
+    app_root: &Path,
+    expected_team_id: &str,
+    verifier: &dyn BundleVerifier,
+    controls: &RunControls,
+) -> Result<(), ActionError> {
+    let mut rel_segments = Vec::new();
+    let mut visited_entries: usize = 0;
+    walk_team_anchor_dir(
+        app_root,
+        app_root,
+        &mut rel_segments,
+        0,
+        &mut visited_entries,
+        expected_team_id,
+        verifier,
+        controls,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_team_anchor_dir(
+    app_root: &Path,
+    current_dir: &Path,
+    rel_segments: &mut Vec<String>,
+    depth: usize,
+    visited_entries: &mut usize,
+    expected_team_id: &str,
+    verifier: &dyn BundleVerifier,
+    controls: &RunControls,
+) -> Result<(), ActionError> {
+    if depth > MAX_TEAM_ANCHOR_WALK_DEPTH {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "bundle directory nesting exceeds maximum verification depth",
+        ));
+    }
+    let mut entries = Vec::new();
+    for item in fs::read_dir(current_dir).map_err(|_| {
+        ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "failed to inspect bundle directory during verification",
+        )
+    })? {
+        let entry = item.map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "failed to read bundle directory entry during verification",
+            )
+        })?;
+        entries.push(entry);
+    }
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        check_not_fenced(controls)?;
+        *visited_entries = visited_entries.saturating_add(1);
+        if *visited_entries > MAX_TEAM_ANCHOR_WALK_ENTRIES {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "bundle entry count exceeds maximum verification limit",
+            ));
+        }
+
+        let name = entry.file_name().into_string().map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "bundle contains non-UTF-8 entry name",
+            )
+        })?;
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path).map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "failed to inspect bundle entry metadata",
+            )
+        })?;
+        let ft = meta.file_type();
+        rel_segments.push(name.clone());
+
+        if ft.is_symlink() {
+            if is_forbidden_team_anchor_symlink_location(rel_segments) {
+                return Err(ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    "symlink is not permitted under Contents/{MacOS,Helpers,PlugIns,XPCServices}",
+                ));
+            }
+            verify_symlink_chain_contained(app_root, rel_segments).map_err(remap_verify_error)?;
+        } else if ft.is_dir() {
+            if is_nested_bundle_dir_name(&name) {
+                if name.to_ascii_lowercase().ends_with(".framework") {
+                    let versions_current = entry_path.join("Versions").join("Current");
+                    if let Ok(curr_meta) = fs::symlink_metadata(&versions_current)
+                        && curr_meta.file_type().is_symlink()
+                    {
+                        rel_segments.push("Versions".to_owned());
+                        rel_segments.push("Current".to_owned());
+                        let containment = verify_symlink_chain_contained(app_root, rel_segments)
+                            .map_err(remap_verify_error);
+                        rel_segments.pop();
+                        rel_segments.pop();
+                        containment?;
+                    }
+                }
+                verifier.codesign_verify(&entry_path, true, controls)?;
+                let details = verifier.codesign_details(&entry_path, controls)?;
+                verify_team_signature_details(&details, expected_team_id)
+                    .map_err(remap_verify_error)?;
+            }
+            walk_team_anchor_dir(
+                app_root,
+                &entry_path,
+                rel_segments,
+                depth + 1,
+                visited_entries,
+                expected_team_id,
+                verifier,
+                controls,
+            )?;
+        } else if ft.is_file() {
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&entry_path)
+                .map_err(|_| {
+                    ActionError::coded(
+                        error_code::VERIFY_FAILED,
+                        "failed to open bundle file for Mach-O inspection",
+                    )
+                })?;
+            let mut head = [0u8; 8];
+            let n = file.read(&mut head).map_err(|_| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    "failed to read bundle file header for Mach-O inspection",
+                )
+            })?;
+            if app_sign::is_macho_header(&head[..n]) {
+                verifier.codesign_verify(&entry_path, false, controls)?;
+                let details = verifier.codesign_details(&entry_path, controls)?;
+                verify_team_signature_details(&details, expected_team_id)
+                    .map_err(remap_verify_error)?;
+            }
+        } else {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "bundle contains unsupported special file",
+            ));
+        }
+
+        rel_segments.pop();
+    }
     Ok(())
 }
 
@@ -2208,12 +2609,48 @@ pub(crate) fn extract_hardened_app_zip(
     extract_hardened_app_zip_spec(
         archive_path,
         extract_root,
-        names[0],
+        Some(names[0]),
         &names[1..],
         &exec_paths,
         (builtin != ApprovedMacApp::RemoteControl).then(|| builtin.icon_relative_path()),
         &symlink_policy,
     )
+}
+
+/// Discovers the single top-level `<Name>.app` directory inside an archive for Team-ID
+/// trust-anchor mode. Pass 1 then validates that every entry sits strictly beneath this root.
+fn discover_team_anchor_root(archive: &mut ZipArchive<File>) -> Result<String, ActionError> {
+    let first_name = archive
+        .file_names()
+        .next()
+        .ok_or_else(|| {
+            ActionError::coded(error_code::ARCHIVE_INVALID, "archive contains no entries")
+        })?
+        .map_err(|_| {
+            ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                "archive entry name is not valid UTF-8",
+            )
+        })?
+        .into_owned();
+    if first_name.is_empty()
+        || first_name.starts_with('/')
+        || first_name.contains('\\')
+        || first_name.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            "archive contains illegal or absolute top-level entry path",
+        ));
+    }
+    let root = first_name.split('/').next().unwrap_or_default();
+    if !policy_config::is_valid_app_dir_name(root) {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            "archive top-level entry must be a single valid .app bundle directory",
+        ));
+    }
+    Ok(root.to_owned())
 }
 
 enum DeferredSymlinkKind {
@@ -2228,7 +2665,7 @@ enum DeferredSymlinkKind {
 fn extract_hardened_app_zip_spec(
     archive_path: &Path,
     extract_root: &Path,
-    primary_app_name: &str,
+    expected_primary_app_name: Option<&str>,
     legacy_app_names: &[&str],
     allowed_main_executable_paths: &[String],
     icon_relative_path: Option<&str>,
@@ -2273,8 +2710,17 @@ fn extract_hardened_app_zip_spec(
         ));
     }
 
-    let expected_root = resolve_payload_root(&mut archive, primary_app_name, legacy_app_names);
-    let app_root = extract_root.join(primary_app_name);
+    let (primary_app_name, expected_root) = match expected_primary_app_name {
+        Some(primary) => {
+            let root = resolve_payload_root(&mut archive, primary, legacy_app_names).to_owned();
+            (primary.to_owned(), root)
+        }
+        None => {
+            let discovered = discover_team_anchor_root(&mut archive)?;
+            (discovered.clone(), discovered)
+        }
+    };
+    let app_root = extract_root.join(&primary_app_name);
     fs::DirBuilder::new()
         .mode(0o755)
         .create(&app_root)
@@ -2294,6 +2740,8 @@ fn extract_hardened_app_zip_spec(
     })?;
 
     let mut seen_paths = BTreeSet::new();
+    let mut seen_dirs_folded: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_non_dirs_folded = BTreeSet::new();
     let mut total_extracted_bytes: u64 = 0;
     let mut deferred_symlinks: Vec<(Vec<String>, String, DeferredSymlinkKind)> = Vec::new();
 
@@ -2321,17 +2769,79 @@ fn extract_hardened_app_zip_spec(
                 )
             })?
             .into_owned();
-        let (rel_segments, trailing_slash) = validate_zip_entry_name(&raw_name, expected_root)?;
+        let (rel_segments, trailing_slash) = validate_zip_entry_name(&raw_name, &expected_root)?;
         let normalized_key = rel_segments.join("/");
-        if !seen_paths.insert(normalized_key) {
+        let folded_key = normalized_key.to_lowercase();
+        if !seen_paths.insert(folded_key.clone()) {
             return Err(ActionError::coded(
                 error_code::ARCHIVE_INVALID,
-                "archive contains duplicate entry path",
+                "archive contains duplicate or case-colliding entry path",
             ));
         }
 
         let unix_mode = entry.unix_mode().unwrap_or(0);
         let file_type = unix_mode & 0o170000;
+        let is_dir_entry =
+            file_type != 0o120000 && (file_type == 0o040000 || trailing_slash || entry.is_dir());
+
+        // Reject case-insensitive ancestor directory collisions and file/directory collisions
+        // (essential on case-insensitive APFS and consistent across Linux tests).
+        let mut ancestor = String::new();
+        for seg in &rel_segments[..rel_segments.len().saturating_sub(1)] {
+            if !ancestor.is_empty() {
+                ancestor.push('/');
+            }
+            ancestor.push_str(seg);
+            let folded_ancestor = ancestor.to_lowercase();
+            if seen_non_dirs_folded.contains(&folded_ancestor) {
+                return Err(ActionError::coded(
+                    error_code::ARCHIVE_INVALID,
+                    "archive entry collides case-insensitively with an existing path",
+                ));
+            }
+            match seen_dirs_folded.get(&folded_ancestor) {
+                Some(existing) if existing == &ancestor => {}
+                Some(_) => {
+                    return Err(ActionError::coded(
+                        error_code::ARCHIVE_INVALID,
+                        "archive entry collides case-insensitively with an existing directory",
+                    ));
+                }
+                None => {
+                    seen_dirs_folded.insert(folded_ancestor, ancestor.clone());
+                }
+            }
+        }
+        if !rel_segments.is_empty() {
+            if is_dir_entry {
+                if seen_non_dirs_folded.contains(&folded_key) {
+                    return Err(ActionError::coded(
+                        error_code::ARCHIVE_INVALID,
+                        "archive directory collides case-insensitively with an existing file",
+                    ));
+                }
+                match seen_dirs_folded.get(&folded_key) {
+                    Some(existing) if existing == &normalized_key => {}
+                    Some(_) => {
+                        return Err(ActionError::coded(
+                            error_code::ARCHIVE_INVALID,
+                            "archive directory collides case-insensitively with an existing directory",
+                        ));
+                    }
+                    None => {
+                        seen_dirs_folded.insert(folded_key, normalized_key);
+                    }
+                }
+            } else {
+                if seen_dirs_folded.contains_key(&folded_key) {
+                    return Err(ActionError::coded(
+                        error_code::ARCHIVE_INVALID,
+                        "archive file collides case-insensitively with an existing directory",
+                    ));
+                }
+                seen_non_dirs_folded.insert(folded_key);
+            }
+        }
 
         if file_type == 0o120000 {
             // Symlink entry: never allowed as the top-level .app root itself.
@@ -2473,7 +2983,7 @@ fn extract_hardened_app_zip_spec(
         })?;
         top_entries.push(entry.file_name());
     }
-    if top_entries.len() != 1 || top_entries[0] != primary_app_name {
+    if top_entries.len() != 1 || top_entries[0] != OsStr::new(&primary_app_name) {
         return Err(ActionError::coded(
             error_code::ARCHIVE_INVALID,
             "archive did not extract to exact single expected .app bundle",
@@ -2488,7 +2998,15 @@ fn extract_hardened_app_zip_spec(
             "extracted bundle is missing Contents/Info.plist",
         ));
     }
-    if !allowed_main_executable_paths
+    if allowed_main_executable_paths.is_empty() {
+        let macos_dir = app_root.join("Contents").join("MacOS");
+        if !fs::symlink_metadata(&macos_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err(ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                "extracted bundle is missing Contents/MacOS directory",
+            ));
+        }
+    } else if !allowed_main_executable_paths
         .iter()
         .any(|rel| fs::symlink_metadata(app_root.join(rel)).is_ok_and(|m| m.file_type().is_file()))
     {
@@ -3953,6 +4471,12 @@ mod tests {
         custom_identifiers: Mutex<BTreeMap<String, String>>,
         /// Bundles that report a foreign signing identity (an unrelated app at that path).
         foreign_paths: Mutex<Vec<PathBuf>>,
+        /// Target file names whose `codesign_verify` fails (simulating unsigned nested binaries).
+        fail_verify_names: Mutex<BTreeSet<String>>,
+        /// Target file names whose `codesign_details` reports a foreign Team ID.
+        bad_team_names: Mutex<BTreeSet<String>>,
+        /// Specific full paths whose `codesign_details` reports a foreign Team ID.
+        bad_team_paths: Mutex<Vec<PathBuf>>,
         verify_calls: Mutex<Vec<(PathBuf, bool)>>,
         launchd_jobs: Mutex<BTreeMap<String, FakeLaunchdJob>>,
         restarted_targets: Mutex<BTreeSet<String>>,
@@ -3971,6 +4495,9 @@ mod tests {
                 bundle_id_override: Mutex::new(None),
                 custom_identifiers: Mutex::new(BTreeMap::new()),
                 foreign_paths: Mutex::new(Vec::new()),
+                fail_verify_names: Mutex::new(BTreeSet::new()),
+                bad_team_names: Mutex::new(BTreeSet::new()),
+                bad_team_paths: Mutex::new(Vec::new()),
                 verify_calls: Mutex::new(Vec::new()),
                 launchd_jobs: Mutex::new(BTreeMap::new()),
                 restarted_targets: Mutex::new(BTreeSet::new()),
@@ -4011,6 +4538,14 @@ mod tests {
                 return Err(ActionError::coded(
                     error_code::VERIFY_FAILED,
                     "codesign verify failed (injected)",
+                ));
+            }
+            if let Some(name) = target.file_name().and_then(|n| n.to_str())
+                && self.fail_verify_names.lock().unwrap().contains(name)
+            {
+                return Err(ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("codesign verify failed for {name} (injected)"),
                 ));
             }
             if target == self.live_app_path
@@ -4086,7 +4621,14 @@ mod tests {
                 id_owned
             };
             let mut details = valid_codesign_details(&id_owned);
-            if self.bad_team_id.load(Ordering::SeqCst) {
+            let name_bad_team = self.bad_team_names.lock().unwrap().contains(name);
+            let path_bad_team = self
+                .bad_team_paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == target);
+            if self.bad_team_id.load(Ordering::SeqCst) || name_bad_team || path_bad_team {
                 details = details.replace(TRUSTED_TEAM_ID, "BADTEAM999");
             }
             Ok(details)
@@ -8689,6 +9231,882 @@ executable = "acme-bridge-app"
         let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
         assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
         assert!(live_app.join("Contents/Helpers/acme-bridge").exists());
+
+        server.abort();
+    }
+
+    /// Minimal 64-bit Mach-O header (`MH_CIGAM_64`, little-endian arm64/x86_64) plus tag bytes.
+    fn macho_stub(tag: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01];
+        bytes.extend_from_slice(tag);
+        bytes
+    }
+
+    fn build_team_anchor_acme_zip(
+        version: &str,
+        tag: &str,
+        extra_plist: &str,
+        extra_symlink_in_macos: bool,
+    ) -> (Vec<u8>, String) {
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleExecutable</key><string>acme</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+{extra_plist}</dict>
+</plist>
+"#
+        );
+        let appex_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme.share</string>
+  <key>CFBundleExecutable</key><string>AcmeShare</string>
+</dict></plist>"#;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let dir_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o755);
+            let file_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o644);
+            let exec_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o755);
+
+            for dir in [
+                "Acme.app/",
+                "Acme.app/Contents/",
+                "Acme.app/Contents/MacOS/",
+                "Acme.app/Contents/Resources/",
+                "Acme.app/Contents/Helpers/",
+                "Acme.app/Contents/PlugIns/",
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/",
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/",
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/MacOS/",
+                "Acme.app/Contents/Frameworks/",
+                "Acme.app/Contents/Frameworks/AcmeKit.framework/",
+                "Acme.app/Contents/Frameworks/AcmeKit.framework/Versions/",
+                "Acme.app/Contents/Frameworks/AcmeKit.framework/Versions/A/",
+            ] {
+                zip.add_directory(dir, dir_opts).unwrap();
+            }
+
+            zip.start_file("Acme.app/Contents/Info.plist", file_opts)
+                .unwrap();
+            zip.write_all(plist.as_bytes()).unwrap();
+
+            zip.start_file("Acme.app/Contents/MacOS/acme", exec_opts)
+                .unwrap();
+            zip.write_all(&macho_stub(format!("acme-main-{tag}").as_bytes()))
+                .unwrap();
+
+            if extra_symlink_in_macos {
+                zip.add_symlink(
+                    "Acme.app/Contents/MacOS/sneaky-link",
+                    "../Resources/readme.txt",
+                    file_opts,
+                )
+                .unwrap();
+            }
+
+            zip.start_file("Acme.app/Contents/Resources/readme.txt", file_opts)
+                .unwrap();
+            zip.write_all(format!("acme-readme-{tag}").as_bytes())
+                .unwrap();
+
+            zip.start_file("Acme.app/Contents/Helpers/acme-helper", exec_opts)
+                .unwrap();
+            zip.write_all(&macho_stub(b"acme-helper")).unwrap();
+
+            zip.start_file(
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/Info.plist",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(appex_plist.as_bytes()).unwrap();
+
+            zip.start_file(
+                "Acme.app/Contents/PlugIns/AcmeShare.appex/Contents/MacOS/AcmeShare",
+                exec_opts,
+            )
+            .unwrap();
+            zip.write_all(&macho_stub(b"acme-share-appex")).unwrap();
+
+            zip.start_file("Acme.app/Contents/Frameworks/libacme.dylib", file_opts)
+                .unwrap();
+            zip.write_all(&macho_stub(b"acme-dylib")).unwrap();
+
+            zip.start_file(
+                "Acme.app/Contents/Frameworks/AcmeKit.framework/Versions/A/AcmeKit",
+                exec_opts,
+            )
+            .unwrap();
+            zip.write_all(&macho_stub(b"acme-kit-framework")).unwrap();
+
+            zip.add_symlink(
+                "Acme.app/Contents/Frameworks/AcmeKit.framework/Versions/Current",
+                "A",
+                file_opts,
+            )
+            .unwrap();
+
+            zip.finish().unwrap();
+        }
+        let bytes = cursor.into_inner();
+        let sha = hex_digest(&Sha256::digest(&bytes));
+        (bytes, sha)
+    }
+
+    fn write_team_anchor_policy(state_dir: &Path, body: &str) {
+        let path = state_dir.join(policy_config::APP_INSTALL_POLICY_FILE);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn acme_team_anchor_order(
+        route: &str,
+        version: &str,
+        commit: &str,
+        sha: &str,
+        bytes: u64,
+    ) -> AppInstallOrder {
+        AppInstallOrder {
+            app: AppInstallTarget::parse("acme").expect("custom target"),
+            source_commit: commit.into(),
+            release_version: version.into(),
+            download_url: format!("https://releases.example.test/{route}"),
+            allowed_download_hosts: vec!["releases.example.test".into()],
+            expected_archive_sha256: sha.into(),
+            expected_archive_bytes: bytes,
+            expected_bundle_id: "com.example.acme".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: MacAppInstallScope::Applications,
+            restart_if_running: false,
+        }
+    }
+
+    fn configure_acme_verifier(verifier: &FakeVerifier) {
+        let mut ids = verifier.custom_identifiers.lock().unwrap();
+        ids.insert("Acme.app".to_owned(), "com.example.acme".to_owned());
+        ids.insert("acme".to_owned(), "com.example.acme".to_owned());
+        ids.insert(
+            "acme-helper".to_owned(),
+            "com.example.acme.helper".to_owned(),
+        );
+        ids.insert(
+            "AcmeShare.appex".to_owned(),
+            "com.example.acme.share".to_owned(),
+        );
+        ids.insert("AcmeShare".to_owned(), "com.example.acme.share".to_owned());
+        ids.insert(
+            "libacme.dylib".to_owned(),
+            "com.example.acme.libacme".to_owned(),
+        );
+        ids.insert(
+            "AcmeKit.framework".to_owned(),
+            "com.example.acme.kit".to_owned(),
+        );
+        ids.insert("AcmeKit".to_owned(), "com.example.acme.kit".to_owned());
+    }
+
+    #[tokio::test]
+    async fn team_anchor_install_happy_path_with_nested_appex_dylib_framework_helper_idempotency_and_upgrade()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.require_root_policy = false;
+        write_team_anchor_policy(
+            &env.state_dir,
+            &format!(
+                r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+allow_team_signed_apps = true
+default_allowed_scopes = ["applications"]
+allowed_bundle_id_prefixes = ["com.example."]
+"#
+            ),
+        );
+
+        let (zip_v1, sha_v1) = build_team_anchor_acme_zip("1.0.0", "v1", "", false);
+        let len_v1 = zip_v1.len() as u64;
+        let (zip_v2, sha_v2) = build_team_anchor_acme_zip("1.1.0", "v2", "", false);
+        let len_v2 = zip_v2.len() as u64;
+
+        let p1 = Arc::new(zip_v1);
+        let p2 = Arc::new(zip_v2);
+        let app = Router::new()
+            .route(
+                "/acme-v1.zip",
+                get({
+                    let p = Arc::clone(&p1);
+                    move || {
+                        let p = Arc::clone(&p);
+                        async move { (StatusCode::OK, (*p).clone()) }
+                    }
+                }),
+            )
+            .route(
+                "/acme-v2.zip",
+                get({
+                    let p = Arc::clone(&p2);
+                    move || {
+                        let p = Arc::clone(&p);
+                        async move { (StatusCode::OK, (*p).clone()) }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fetcher = LocalHttpTestFetcher {
+            base_url: format!("http://{addr}"),
+            requests: Arc::clone(&requests),
+        };
+
+        let live_app = env.system_applications_dir.join("Acme.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        configure_acme_verifier(&verifier);
+
+        // 1. Fresh install succeeds without `OrbitSourceCommit` in Info.plist, verifying outer
+        //    bundle + nested `.appex` + `.framework` + `.dylib` + flat helper + main Mach-O.
+        let order_v1 = acme_team_anchor_order("acme-v1.zip", "1.0.0", COMMIT_V1, &sha_v1, len_v1);
+        let out_v1 = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&order_v1).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("team-anchor install v1");
+        let receipt_v1: AppInstallReceipt = serde_json::from_value(out_v1).unwrap();
+        assert_eq!(receipt_v1.outcome, AppInstallOutcome::Installed);
+        assert_eq!(receipt_v1.install_path, live_app.to_string_lossy());
+        assert_eq!(receipt_v1.previous_commit, None);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(live_app.join("Contents/PlugIns/AcmeShare.appex").is_dir());
+        assert!(live_app.join("Contents/Frameworks/libacme.dylib").is_file());
+        assert!(live_app.join("Contents/Helpers/acme-helper").is_file());
+
+        let verified_targets: BTreeSet<(String, bool)> = verifier
+            .verify_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(p, deep)| Some((p.file_name()?.to_str()?.to_owned(), *deep)))
+            .collect();
+        for expected in [
+            ("Acme.app", true),
+            ("AcmeShare.appex", true),
+            ("AcmeKit.framework", true),
+            ("acme", false),
+            ("AcmeShare", false),
+            ("libacme.dylib", false),
+            ("AcmeKit", false),
+            ("acme-helper", false),
+        ] {
+            assert!(
+                verified_targets.contains(&(expected.0.to_owned(), expected.1)),
+                "missing expected codesign verify call {expected:?} in {verified_targets:?}"
+            );
+        }
+
+        // 2. Second identical order short-circuits idempotently with zero extra HTTP downloads.
+        let out_again = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&order_v1).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("idempotent team-anchor install");
+        let receipt_again: AppInstallReceipt = serde_json::from_value(out_again).unwrap();
+        assert_eq!(receipt_again.outcome, AppInstallOutcome::Unchanged);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // 3. Upgrade v1 -> v2 replaces verified same-app bundle cleanly with 1 rollback copy.
+        let order_v2 = acme_team_anchor_order("acme-v2.zip", "1.1.0", COMMIT_V2, &sha_v2, len_v2);
+        let out_v2 = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&order_v2).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("team-anchor upgrade v2");
+        let receipt_v2: AppInstallReceipt = serde_json::from_value(out_v2).unwrap();
+        assert_eq!(receipt_v2.outcome, AppInstallOutcome::Installed);
+        assert_eq!(receipt_v2.previous_commit.as_deref(), Some(COMMIT_V1));
+        assert_eq!(
+            fs::read_to_string(live_app.join("Contents/Resources/readme.txt")).unwrap(),
+            "acme-readme-v2"
+        );
+        let rollback_entries: Vec<_> = fs::read_dir(env.rollback_app_root(order_v2.app.clone()))
+            .unwrap()
+            .collect();
+        assert_eq!(rollback_entries.len(), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn team_anchor_rejects_untrusted_team_scope_restart_cef_and_prefix_mismatch_before_download()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.require_root_policy = false;
+        write_team_anchor_policy(
+            &env.state_dir,
+            &format!(
+                r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+allow_team_signed_apps = true
+default_allowed_scopes = ["applications"]
+allowed_bundle_id_prefixes = ["com.example."]
+"#
+            ),
+        );
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fetcher = LocalHttpTestFetcher {
+            base_url: "http://127.0.0.1:9".into(),
+            requests: Arc::clone(&requests),
+        };
+        let verifier = Arc::new(FakeVerifier::new(
+            env.system_applications_dir.join("Acme.app"),
+        ));
+        let base = acme_team_anchor_order("never.zip", "1.0.0", COMMIT_V1, &"a".repeat(64), 128);
+
+        let mut bad_team = base.clone();
+        bad_team.expected_team_id = "UNTRUSTED1".into();
+
+        let mut bad_scope = base.clone();
+        bad_scope.install_scope = MacAppInstallScope::UserApplications;
+
+        let mut bad_restart = base.clone();
+        bad_restart.restart_if_running = true;
+
+        let mut bad_cef = base.clone();
+        bad_cef.expected_cef_runtime = Some(sample_cef_binding());
+
+        let mut bad_prefix = base.clone();
+        bad_prefix.expected_bundle_id = "org.other.acme".into();
+
+        let mut bad_prefix_boundary = base.clone();
+        bad_prefix_boundary.expected_bundle_id = "com.exampleevil.acme".into();
+
+        for (label, order) in [
+            ("untrusted team", bad_team),
+            ("disallowed scope", bad_scope),
+            ("restart_if_running", bad_restart),
+            ("cef runtime", bad_cef),
+            ("prefix mismatch", bad_prefix),
+            ("prefix boundary attack", bad_prefix_boundary),
+        ] {
+            let err = run_with_deps(
+                &env,
+                &fetcher,
+                verifier.clone(),
+                &serde_json::to_value(&order).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect_err(&format!("{label} must fail closed before download"));
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}: {err}");
+        }
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "all pre-download policy checks must fail before any HTTP request"
+        );
+    }
+
+    #[tokio::test]
+    async fn team_anchor_rejects_unsigned_and_foreign_team_nested_macho_and_nested_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.require_root_policy = false;
+        write_team_anchor_policy(
+            &env.state_dir,
+            &format!(
+                r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+allow_team_signed_apps = true
+default_allowed_scopes = ["applications"]
+allowed_bundle_id_prefixes = ["com.example."]
+"#
+            ),
+        );
+
+        let (zip_bytes, sha) = build_team_anchor_acme_zip("1.0.0", "v1", "", false);
+        let len = zip_bytes.len() as u64;
+        let payload = Arc::new(zip_bytes);
+        let app = Router::new().route(
+            "/acme.zip",
+            get(move || {
+                let p = Arc::clone(&payload);
+                async move { (StatusCode::OK, (*p).clone()) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let fetcher = LocalHttpTestFetcher {
+            base_url: format!("http://{addr}"),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let live_app = env.system_applications_dir.join("Acme.app");
+        let order = acme_team_anchor_order("acme.zip", "1.0.0", COMMIT_V1, &sha, len);
+
+        // 1. Unsigned flat Mach-O helper fails verification.
+        for unsigned_name in ["acme-helper", "libacme.dylib"] {
+            let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+            configure_acme_verifier(&verifier);
+            verifier
+                .fail_verify_names
+                .lock()
+                .unwrap()
+                .insert(unsigned_name.to_owned());
+            let err = run_with_deps(
+                &env,
+                &fetcher,
+                verifier,
+                &serde_json::to_value(&order).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect_err("unsigned nested Mach-O must fail closed");
+            assert_eq!(err.code(), error_code::VERIFY_FAILED, "{unsigned_name}");
+            assert!(!live_app.exists());
+        }
+
+        // 2. Foreign-team nested Mach-O or nested `.appex` fails verification.
+        for foreign_name in ["acme-helper", "AcmeShare.appex"] {
+            let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+            configure_acme_verifier(&verifier);
+            verifier
+                .bad_team_names
+                .lock()
+                .unwrap()
+                .insert(foreign_name.to_owned());
+            let err = run_with_deps(
+                &env,
+                &fetcher,
+                verifier,
+                &serde_json::to_value(&order).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect_err("foreign-team nested target must fail closed");
+            assert_eq!(err.code(), error_code::VERIFY_FAILED, "{foreign_name}");
+            assert!(!live_app.exists());
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn team_anchor_rejects_symlinks_under_macos_and_archive_or_plist_attacks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.require_root_policy = false;
+        write_team_anchor_policy(
+            &env.state_dir,
+            &format!(
+                r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+allow_team_signed_apps = true
+default_allowed_scopes = ["applications"]
+allowed_bundle_id_prefixes = ["com.example."]
+"#
+            ),
+        );
+
+        fn build_custom_zip(
+            build: impl FnOnce(&mut ZipWriter<&mut Cursor<Vec<u8>>>),
+        ) -> (Vec<u8>, String) {
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut zip = ZipWriter::new(&mut cursor);
+                build(&mut zip);
+                zip.finish().unwrap();
+            }
+            let bytes = cursor.into_inner();
+            let sha = hex_digest(&Sha256::digest(&bytes));
+            (bytes, sha)
+        }
+
+        let (symlink_zip, symlink_sha) = build_team_anchor_acme_zip("1.0.0", "v1", "", true);
+        let (dup_key_zip, dup_key_sha) = build_team_anchor_acme_zip(
+            "1.0.0",
+            "v1",
+            "  <key>CFBundleIdentifier</key><string>com.example.evil</string>\n",
+            false,
+        );
+        let (entity_zip, entity_sha) = build_custom_zip(|zip| {
+            let dir_opts = SimpleFileOptions::default().unix_permissions(0o755);
+            let file_opts = SimpleFileOptions::default().unix_permissions(0o644);
+            let exec_opts = SimpleFileOptions::default().unix_permissions(0o755);
+            zip.add_directory("Acme.app/Contents/MacOS/", dir_opts)
+                .unwrap();
+            zip.start_file("Acme.app/Contents/Info.plist", file_opts)
+                .unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist [<!ENTITY xxe "evil">]>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleExecutable</key><string>acme</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+</dict></plist>"#,
+            )
+            .unwrap();
+            zip.start_file("Acme.app/Contents/MacOS/acme", exec_opts)
+                .unwrap();
+            zip.write_all(&macho_stub(b"acme")).unwrap();
+        });
+        let (unsafe_exec_zip, unsafe_exec_sha) = build_custom_zip(|zip| {
+            let dir_opts = SimpleFileOptions::default().unix_permissions(0o755);
+            let file_opts = SimpleFileOptions::default().unix_permissions(0o644);
+            let exec_opts = SimpleFileOptions::default().unix_permissions(0o755);
+            zip.add_directory("Acme.app/Contents/MacOS/", dir_opts)
+                .unwrap();
+            zip.start_file("Acme.app/Contents/Info.plist", file_opts)
+                .unwrap();
+            zip.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleExecutable</key><string>../evil</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+</dict></plist>"#,
+            )
+            .unwrap();
+            zip.start_file("Acme.app/Contents/MacOS/acme", exec_opts)
+                .unwrap();
+            zip.write_all(&macho_stub(b"acme")).unwrap();
+        });
+        let (multi_root_zip, multi_root_sha) = build_custom_zip(|zip| {
+            let file_opts = SimpleFileOptions::default().unix_permissions(0o644);
+            zip.start_file("Acme.app/Contents/Info.plist", file_opts)
+                .unwrap();
+            zip.write_all(b"a").unwrap();
+            zip.start_file("Other.app/Contents/Info.plist", file_opts)
+                .unwrap();
+            zip.write_all(b"b").unwrap();
+        });
+        let (non_app_zip, non_app_sha) = build_custom_zip(|zip| {
+            let file_opts = SimpleFileOptions::default().unix_permissions(0o644);
+            zip.start_file("NotAnApp/Contents/Info.plist", file_opts)
+                .unwrap();
+            zip.write_all(b"a").unwrap();
+        });
+        let (case_collision_zip, case_collision_sha) = build_custom_zip(|zip| {
+            let file_opts = SimpleFileOptions::default().unix_permissions(0o644);
+            zip.start_file("Acme.app/Contents/Resources/Data.txt", file_opts)
+                .unwrap();
+            zip.write_all(b"1").unwrap();
+            zip.start_file("Acme.app/Contents/Resources/data.txt", file_opts)
+                .unwrap();
+            zip.write_all(b"2").unwrap();
+        });
+
+        let payloads: Arc<HashMap<&'static str, Vec<u8>>> = Arc::new(HashMap::from([
+            ("symlink.zip", symlink_zip.clone()),
+            ("dup_key.zip", dup_key_zip.clone()),
+            ("entity.zip", entity_zip.clone()),
+            ("unsafe_exec.zip", unsafe_exec_zip.clone()),
+            ("multi.zip", multi_root_zip.clone()),
+            ("non_app.zip", non_app_zip.clone()),
+            ("case.zip", case_collision_zip.clone()),
+        ]));
+        let app = Router::new().route(
+            "/{name}",
+            get({
+                let payloads = Arc::clone(&payloads);
+                move |axum::extract::Path(name): axum::extract::Path<String>| {
+                    let payloads = Arc::clone(&payloads);
+                    async move {
+                        match payloads.get(name.as_str()) {
+                            Some(bytes) => (StatusCode::OK, bytes.clone()),
+                            None => (StatusCode::NOT_FOUND, Vec::new()),
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let fetcher = LocalHttpTestFetcher {
+            base_url: format!("http://{addr}"),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let live_app = env.system_applications_dir.join("Acme.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        configure_acme_verifier(&verifier);
+
+        for (label, route, sha, len, expected_code) in [
+            (
+                "symlink under Contents/MacOS",
+                "symlink.zip",
+                symlink_sha,
+                symlink_zip.len() as u64,
+                error_code::ARCHIVE_INVALID,
+            ),
+            (
+                "duplicate plist key",
+                "dup_key.zip",
+                dup_key_sha,
+                dup_key_zip.len() as u64,
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "ENTITY declaration in Info.plist",
+                "entity.zip",
+                entity_sha,
+                entity_zip.len() as u64,
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "unsafe CFBundleExecutable",
+                "unsafe_exec.zip",
+                unsafe_exec_sha,
+                unsafe_exec_zip.len() as u64,
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "multiple top-level entries",
+                "multi.zip",
+                multi_root_sha,
+                multi_root_zip.len() as u64,
+                error_code::ARCHIVE_INVALID,
+            ),
+            (
+                "non-.app top-level entry",
+                "non_app.zip",
+                non_app_sha,
+                non_app_zip.len() as u64,
+                error_code::ARCHIVE_INVALID,
+            ),
+            (
+                "case-colliding ZIP entries",
+                "case.zip",
+                case_collision_sha,
+                case_collision_zip.len() as u64,
+                error_code::ARCHIVE_INVALID,
+            ),
+        ] {
+            let order = acme_team_anchor_order(route, "1.0.0", COMMIT_V1, &sha, len);
+            let err = run_with_deps(
+                &env,
+                &fetcher,
+                verifier.clone(),
+                &serde_json::to_value(&order).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect_err(&format!("{label} must fail closed"));
+            assert_eq!(err.code(), expected_code, "{label}: {err}");
+            assert!(!live_app.exists(), "{label} must not touch destination");
+        }
+
+        // Also directly test on-disk symlink under Contents/MacOS in recursive tree verifier.
+        let disk_app = env.state_dir.join("OnDisk.app");
+        fs::create_dir_all(disk_app.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(disk_app.join("Contents/Resources")).unwrap();
+        fs::write(disk_app.join("Contents/Resources/data.txt"), b"hello").unwrap();
+        symlink(
+            "../Resources/data.txt",
+            disk_app.join("Contents/MacOS/link"),
+        )
+        .unwrap();
+        let err = verify_team_anchor_bundle_tree(
+            &disk_app,
+            TRUSTED_TEAM_ID,
+            verifier.as_ref(),
+            &RunControls::default(),
+        )
+        .expect_err("on-disk symlink under Contents/MacOS must fail recursive verification");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn team_anchor_refuses_unrelated_destination_clobber_and_preserves_explicit_apps_precedence()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.require_root_policy = false;
+        write_team_anchor_policy(
+            &env.state_dir,
+            &format!(
+                r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+allow_team_signed_apps = true
+default_allowed_scopes = ["applications", "user_applications"]
+allowed_bundle_id_prefixes = ["com.example."]
+
+[[apps]]
+id = "acme-pinned"
+allowed_scopes = ["applications"]
+
+[[apps.identities]]
+app_names = ["AcmePinned.app"]
+bundle_id = "com.example.acme.pinned"
+executable = "acme-pinned"
+"#
+            ),
+        );
+
+        let (acme_zip, acme_sha) = build_team_anchor_acme_zip("1.0.0", "v1", "", false);
+        let acme_len = acme_zip.len() as u64;
+        let payload = Arc::new(acme_zip);
+        let app = Router::new().route(
+            "/acme.zip",
+            get(move || {
+                let p = Arc::clone(&payload);
+                async move { (StatusCode::OK, (*p).clone()) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fetcher = LocalHttpTestFetcher {
+            base_url: format!("http://{addr}"),
+            requests: Arc::clone(&requests),
+        };
+
+        // 1. Existing unrelated app at /Applications/Acme.app (foreign bundle ID) must NEVER be clobbered.
+        let live_app = env.system_applications_dir.join("Acme.app");
+        fs::create_dir_all(live_app.join("Contents")).unwrap();
+        fs::write(
+            live_app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+              <key>CFBundleIdentifier</key><string>com.example.unrelated</string>
+            </dict></plist>"#,
+        )
+        .unwrap();
+        fs::write(live_app.join("Contents/sentinel"), b"keep-me").unwrap();
+
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        configure_acme_verifier(&verifier);
+        verifier
+            .foreign_paths
+            .lock()
+            .unwrap()
+            .push(live_app.clone());
+
+        let order = acme_team_anchor_order("acme.zip", "1.0.0", COMMIT_V1, &acme_sha, acme_len);
+        let err = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect_err("unrelated bundle ID at destination must refuse clobber");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert_eq!(
+            fs::read_to_string(live_app.join("Contents/sentinel")).unwrap(),
+            "keep-me"
+        );
+
+        // 2. Existing app at /Applications/Acme.app with same bundle ID but FOREIGN Team ID must also refuse clobber.
+        fs::write(
+            live_app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+              <key>CFBundleIdentifier</key><string>com.example.acme</string>
+            </dict></plist>"#,
+        )
+        .unwrap();
+        verifier.foreign_paths.lock().unwrap().clear();
+        verifier
+            .bad_team_paths
+            .lock()
+            .unwrap()
+            .push(live_app.clone());
+        let err = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect_err("foreign Team ID at destination must refuse clobber");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert_eq!(
+            fs::read_to_string(live_app.join("Contents/sentinel")).unwrap(),
+            "keep-me"
+        );
+
+        // 3. Explicit `[[apps]]` ALWAYS takes precedence over Team-ID anchor mode:
+        //    `acme-pinned` restricts scope to `applications` and bundle_id to `com.example.acme.pinned`,
+        //    even though Team-ID anchor allows `user_applications` and any `com.example.*`.
+        let reqs_before = requests.load(Ordering::SeqCst);
+        let pinned_wrong_scope = AppInstallOrder {
+            app: AppInstallTarget::parse("acme-pinned").unwrap(),
+            source_commit: COMMIT_V1.into(),
+            release_version: "1.0.0".into(),
+            download_url: "https://releases.example.test/acme.zip".into(),
+            allowed_download_hosts: vec!["releases.example.test".into()],
+            expected_archive_sha256: acme_sha.clone(),
+            expected_archive_bytes: acme_len,
+            expected_bundle_id: "com.example.acme.pinned".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: MacAppInstallScope::UserApplications,
+            restart_if_running: false,
+        };
+        let err = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&pinned_wrong_scope).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect_err("explicit [[apps]] scope restriction must override team-anchor defaults");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        let mut pinned_wrong_bundle_id = pinned_wrong_scope;
+        pinned_wrong_bundle_id.install_scope = MacAppInstallScope::Applications;
+        pinned_wrong_bundle_id.expected_bundle_id = "com.example.acme.other".into();
+        let err = run_with_deps(
+            &env,
+            &fetcher,
+            verifier,
+            &serde_json::to_value(&pinned_wrong_bundle_id).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect_err("explicit [[apps]] bundle_id restriction must override team-anchor prefixes");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            reqs_before,
+            "explicit [[apps]] policy rejections must happen before download"
+        );
 
         server.abort();
     }

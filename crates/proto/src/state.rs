@@ -526,6 +526,7 @@ mod tests {
         s.extra_capabilities = vec![
             crate::MACOS_APP_SIGN_CAPABILITY.into(),
             crate::MACOS_APP_INSTALL_CAPABILITY.into(),
+            crate::MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY.into(),
             crate::MACOS_IOS_DELIVERY_CAPABILITY.into(),
         ];
         s.apple_signing_team_id = Some("TEAMID1234".into());
@@ -534,6 +535,7 @@ mod tests {
         assert!(known.supports(crate::DNS_CONVERGE_CAPABILITY));
         assert!(known.supports(crate::MACOS_APP_SIGN_CAPABILITY));
         assert!(known.supports(crate::MACOS_APP_INSTALL_CAPABILITY));
+        assert!(known.supports(crate::MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY));
         assert!(known.supports(crate::MACOS_IOS_DELIVERY_CAPABILITY));
         assert_eq!(known.apple_signing_team_id.as_deref(), Some("TEAMID1234"));
         let mut legacy = report;
@@ -545,6 +547,7 @@ mod tests {
         let known: KnownRoles = serde_json::from_value(legacy).unwrap();
         assert!(!known.supports(crate::DNS_CONVERGE_CAPABILITY));
         assert!(!known.supports(crate::MACOS_APP_SIGN_CAPABILITY));
+        assert!(!known.supports(crate::MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY));
         assert!(!known.supports(crate::MACOS_IOS_DELIVERY_CAPABILITY));
         assert_eq!(known.apple_signing_team_id, None);
         assert!(known.knows("dns"), "roles and capabilities are read apart");

@@ -4131,7 +4131,37 @@ pub(crate) fn parse_top_level_plist_strings(
     parse_top_level_plist_values(xml).map(|values| values.strings)
 }
 
+fn contains_xml_entity_declaration(xml: &str) -> bool {
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'!' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes
+                .get(j..j + 6)
+                .is_some_and(|w| w.eq_ignore_ascii_case(b"entity"))
+                && bytes
+                    .get(j + 6)
+                    .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'%')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistValues, ActionError> {
+    if contains_xml_entity_declaration(xml) {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "Info.plist contains forbidden XML ENTITY declaration",
+        ));
+    }
     let mut s = xml.trim();
     let Some(plist_start) = s.find("<plist") else {
         return Err(ActionError::coded(
@@ -4443,6 +4473,24 @@ pub(crate) fn verify_signature_details(
     expected_identifier: &str,
     expected_team_id: &str,
 ) -> Result<(), ActionError> {
+    verify_signature_details_inner(details, Some(expected_identifier), expected_team_id)
+}
+
+/// Verifies `codesign -dvv` output for `expected_team_id`, Developer ID Application chain,
+/// hardened runtime, secure timestamp, and a single non-empty `Identifier` (used for nested
+/// helpers and Mach-O binaries in Team-ID trust-anchor mode).
+pub(crate) fn verify_team_signature_details(
+    details: &str,
+    expected_team_id: &str,
+) -> Result<(), ActionError> {
+    verify_signature_details_inner(details, None, expected_team_id)
+}
+
+fn verify_signature_details_inner(
+    details: &str,
+    expected_identifier: Option<&str>,
+    expected_team_id: &str,
+) -> Result<(), ActionError> {
     let mut identifiers = Vec::new();
     let mut teams = Vec::new();
     let mut authorities = Vec::new();
@@ -4477,11 +4525,23 @@ pub(crate) fn verify_signature_details(
             "signature is ad-hoc; Developer ID Application signature is required",
         ));
     }
-    if identifiers.len() != 1 || identifiers[0] != expected_identifier {
-        return Err(ActionError::coded(
-            error_code::VERIFY_FAILED,
-            format!("signed Identifier did not match expected {expected_identifier}"),
-        ));
+    match expected_identifier {
+        Some(expected) => {
+            if identifiers.len() != 1 || identifiers[0] != expected {
+                return Err(ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    format!("signed Identifier did not match expected {expected}"),
+                ));
+            }
+        }
+        None => {
+            if identifiers.len() != 1 || identifiers[0].trim().is_empty() {
+                return Err(ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    "signed target is missing a valid Identifier",
+                ));
+            }
+        }
     }
     if teams.len() != 1 || teams[0] != expected_team_id {
         return Err(ActionError::coded(

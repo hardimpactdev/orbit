@@ -1163,6 +1163,7 @@ mod tests {
                 "pnpm",
                 "npm",
                 "agent",
+                "orbit",
             ]
         );
 

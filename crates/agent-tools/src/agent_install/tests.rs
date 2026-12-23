@@ -2416,3 +2416,56 @@ fn a_malformed_manifest_identity_is_an_invalid_release() {
         assert_eq!(err.code, "tool.release_invalid", "{manifest}");
     }
 }
+
+#[test]
+fn orbit_manager_dual_accepts_orbit_agent_and_echoes_manager_in_receipt() {
+    let make_input = |manager: &str, package: &str, sha: &str| -> ToolInput {
+        serde_json::from_value(json!({
+            "manager": manager,
+            "package": package,
+            "desired_version": "v2",
+            "package_owned": true,
+            "release": {
+                "url": "https://example.test/orbit-agent.tar.gz",
+                "sha256": sha,
+                "source": "orbit-agent",
+            },
+        }))
+        .unwrap()
+    };
+
+    let sha_placeholder = "a".repeat(64);
+    let agent_ok = make_input(MANAGER, PACKAGE, &sha_placeholder);
+    let agent_wrong = make_input(MANAGER, "other-pkg", &sha_placeholder);
+    let orbit_ok = make_input(ORBIT_MANAGER, PACKAGE, &sha_placeholder);
+    let orbit_other = make_input(ORBIT_MANAGER, "other-pkg", &sha_placeholder);
+    let apt_agent = make_input("apt", PACKAGE, &sha_placeholder);
+
+    assert!(is_agent(&agent_ok));
+    assert!(is_agent(&agent_wrong));
+    assert!(is_agent(&orbit_ok));
+    assert!(!is_agent(&orbit_other));
+    assert!(!is_agent(&apt_agent));
+
+    // Legacy `("agent", "other-pkg")` keeps its existing package validation error.
+    let err = pin(&agent_wrong).err().unwrap();
+    assert_eq!(err.code, "tool.package_invalid");
+
+    // `("orbit", "orbit-agent")` passes pin + prepare identically to `("agent", "orbit-agent")`.
+    let b = Box_::new();
+    let fake = Fake::default();
+    let (bytes, sha) = tarball("v2 via orbit manager");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let orbit_input = make_input(ORBIT_MANAGER, PACKAGE, &sha);
+    let staged = prepare(&fake, &b.node, &b.exe(), &orbit_input, no_check).unwrap();
+    assert!(matches!(staged, Staged::Ready { .. }));
+
+    // Receipt builder echoes the incoming manager (`"agent"` or `"orbit"`).
+    let agent_receipt = write_answer(&b.node, &agent_ok, "swapping", "applied", "v1");
+    assert_eq!(agent_receipt["manager"], MANAGER);
+    assert_eq!(agent_receipt["package"], PACKAGE);
+
+    let orbit_receipt = write_answer(&b.node, &orbit_input, "swapping", "applied", "v1");
+    assert_eq!(orbit_receipt["manager"], ORBIT_MANAGER);
+    assert_eq!(orbit_receipt["package"], PACKAGE);
+}
