@@ -62,6 +62,7 @@ pub use client::{
     OrbitErrorReason, OrbitTasksClient, TasksError, TasksErrorReason, TasksInvalidation,
     TasksResult,
 };
+pub use conn_contract::brief_proposal::ProposalObjective;
 pub use documents::{
     OrbitDocument, OrbitDocumentBody, OrbitDocumentError, OrbitDocumentFormat, OrbitDocumentsClient,
 };

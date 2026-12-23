@@ -202,7 +202,7 @@ pub enum DeliveryStageState {
     NotApplicable,
 }
 
-/// One ordered acceptance criterion for the whole task.
+/// One ordered acceptance criterion. Every new task requires a nonempty list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -219,7 +219,7 @@ pub struct TaskObjective {
     /// Command to run in the task Instance on each candidate check.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_command: Option<String>,
-    /// Repository-relative working directory for the command.
+    /// Repository-relative working directory without parent segments. Requires verify_command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
     /// Instructions for independent review.

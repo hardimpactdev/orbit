@@ -22,13 +22,12 @@ async fn project(id: i64) {
 async fn new_task(project: i64) -> Result<i64, Refusal> {
     Ok(insert(
         &New {
+            parent: None,
             objectives: None,
             project_id: project,
-            parent: None,
             title: "Annotations",
             brief: "Work the annotations.",
             status: "backlog",
-            deliverables: None,
             issue: None,
             runner: None,
             mode: None,

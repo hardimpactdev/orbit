@@ -416,7 +416,12 @@ async fn factory_routine_creates_bounded_groups_and_finishes_after_the_last_task
         for group in groups {
             assert_eq!(group["project"]["id"], project_id);
             assert_eq!(group["status"], "todo");
-            assert_eq!(group["deliverables"][0]["type"], "review");
+            assert_eq!(group["objectives"][0]["id"],"review");
+            assert!(group["objectives"][0]["verify_note"].is_string());
+            assert_eq!(group["brief_review"]["state"],"approved");
+            assert_eq!(group["brief_review"]["verdict"]["reviewer"],"system:create_ready");
+            assert_eq!(group["subtasks"],json!([]));
+            assert!(group["deliverables"].is_null());
             let brief = group["brief"].as_str().unwrap();
             assert!(brief.contains(COMMIT));
             match group["title"].as_str().unwrap() {

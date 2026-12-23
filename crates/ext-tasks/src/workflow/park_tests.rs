@@ -40,23 +40,16 @@ async fn stays_awake(fake: &Arc<Fake>, task: i64) {
 
 /// `group` approved `HEAD` with its reviewer's receipt and has not published it yet.
 pub(super) async fn approved(group: &Row) {
-    let mut workflow = queue(
-        group,
-        group,
-        TaskOrchestration::default(),
-        Role::Reviewer,
-        Some(commit(HEAD)),
-        "Review.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(group, Role::Reviewer, Some(commit(HEAD)), "Review.")
+        .await
+        .unwrap();
     let Step::Agent(active) = &workflow.step else {
         panic!("expected the reviewer")
     };
     let review: Review = serde_json::from_value(json!({
         "verdict": "approved",
         "commit": HEAD,
-        "blocking_findings": [],
+        "blocking_findings": [], "objective_evidence":[{"id":"test","evidence":"Reviewed checkout"}],
         "title": "Fix checkout",
         "body": "Describe what changed.",
     }))
@@ -72,7 +65,7 @@ pub(super) async fn approved(group: &Row) {
     .unwrap();
     workflow.step = Step::Approved(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();
-    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+    store::progress(group.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
 }
@@ -201,10 +194,10 @@ async fn an_approval_not_yet_republished_keeps_the_task_awake(_app: Application)
 }
 
 #[laravel::test(app = app)]
-async fn an_open_fixup_subtask_keeps_the_task_awake(_app: Application) {
+async fn an_pending_fixup_keeps_the_task_awake(_app: Application) {
     let group = task_with_instance().await;
     published(&group).await;
-    feedback::append(&group, "review:5", "Fix", &feedback::brief(&feedback()))
+    feedback::append(group.id, "review:5", &feedback::brief(&feedback()))
         .await
         .unwrap();
     let fake = fake("awake").await;
@@ -469,14 +462,7 @@ async fn a_wake_for_a_fixup_round_does_not_park_while_the_round_runs(_app: Appli
 async fn a_merge_round_on_a_base_already_tried_parks_the_task_again(_app: Application) {
     let group = task_with_instance().await;
     approved(&group).await;
-    let implementer = store::agent_for(
-        group.id,
-        group.id,
-        Role::Implementer,
-        Role::Implementer.scope(TaskOrchestration::default()),
-    )
-    .await
-    .unwrap();
+    let implementer = store::agent_for(group.id, Role::Implementer).await.unwrap();
     store::accept(
         implementer,
         &AcceptedTaskTurn {
@@ -490,7 +476,7 @@ async fn a_merge_round_on_a_base_already_tried_parks_the_task_again(_app: Applic
     let delivery: Delivery = serde_json::from_value(json!({
         "candidate_commit": HEAD,
         "check_results": [],
-        "verification_summary": "Ready.",
+        "objective_evidence":[{"id":"test","evidence":"Checked checkout"}],"verification_summary": "Ready.",
     }))
     .unwrap();
     store::handoff(
@@ -580,7 +566,6 @@ async fn a_workflow_saved_before_parking_existed_parks(_app: Application) {
     // The waiting state as a Gateway from before this change wrote it, with none of the later optional fields.
     let state = json!({
         "work": group.id,
-        "orchestration": TaskOrchestration::default(),
         "step": {"Approved": HEAD},
     });
     tasks_store::sql("UPDATE task_workflows SET state = ?2 WHERE task_id = ?1")
@@ -697,7 +682,7 @@ async fn an_interactive_linux_task_never_parks_also_after_finish_and_publication
     });
     workflow.step = Step::Approved(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();
-    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+    store::progress(group.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
     tasks_store::sql(
@@ -893,7 +878,7 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     let delivery: Delivery = serde_json::from_value(json!({
         "candidate_commit": HEAD,
         "check_results": [],
-        "verification_summary": "Ready.",
+        "objective_evidence":[{"id":"test","evidence":"Checked checkout"}],"verification_summary": "Ready.",
     }))
     .unwrap();
     let handoff = store::handoff(
@@ -1077,16 +1062,9 @@ async fn a_review_limit_task_parks_and_wakes_on_task_start(_app: Application) {
     let fake = fake("awake").await;
     let host = fake.host();
     start_claimed(&host, group.id, None).await.unwrap();
-    let mut workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Fix review findings.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(&group, Role::Implementer, None, "Fix review findings.")
+        .await
+        .unwrap();
     workflow.review.count = REVIEW_LIMIT;
     workflow.review.held = true;
     store::save(group.id, &workflow).await.unwrap();
@@ -1223,8 +1201,6 @@ async fn a_blocked_review_parks_and_task_start_with_evidence_reviews_the_same_co
     let candidate = Commit::parse(&format!("{:040x}", 7)).unwrap();
     let workflow = queue(
         &group,
-        &group,
-        TaskOrchestration::default(),
         Role::Reviewer,
         Some(candidate.clone()),
         "Independently review the candidate.",

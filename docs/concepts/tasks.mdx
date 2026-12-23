@@ -7,7 +7,7 @@ The **Tasks** [extension](/concepts/extensions) runs coding work in an isolated 
 
 ## Ordered objectives
 
-For new work, use [objectives](/api/task/create#objectives) alone. One implementer receives the complete checklist in position order. One independent reviewer assesses all criteria together on the checked commit. The task keeps one queue entry and one set of dependencies. The API also supports tasks with their own deliverables and automated tasks with subtasks. Those follow the [deliverable checks](#checks-before-review).
+Every task starts with a nonempty list of [objectives](/api/task/create#objectives). One implementer receives the complete checklist in position order. An independent reviewer assesses all criteria together on the checked commit. The task keeps one queue entry and one set of dependencies.
 
 Delivery and approval each require their own `objective_evidence` list. Every entry names a saved `id` and gives nonblank `evidence`. Missing, repeated or unknown IDs invalidate the receipt. A reviewer who requests changes or reports a blocker may cover a subset or omit the list.
 
@@ -27,9 +27,9 @@ While an unreserved task waits in `todo`, [edit it in place](/api/task/update) t
 
 | Status | Meaning |
 | --- | --- |
-| `backlog` | Preparation. The title, brief, objectives, deliverables and subtasks change freely, and `todo_readiness` lists what stops the move to `todo`. |
-| `todo` | Queued for start. `start_waiting` describes a wait for dependencies, a slot or the Project default. Until provisioning reserves the task, you can edit its title, brief, objectives or deliverables in place, or [delete it](/api/task/destroy). |
-| `running` | The implementer works on the task, a subtask or a repair. The task keeps this status during candidate checks and interactive editing. |
+| `backlog` | Preparation. The title, brief and objectives change freely, and `todo_readiness` lists what stops the move to `todo`. |
+| `todo` | Queued for start. `start_waiting` describes a wait for dependencies, a slot or the Project default. Until provisioning reserves the task, you can edit its title, brief or objectives in place, or [delete it](/api/task/destroy). |
+| `running` | The implementer works on the task or a repair. The task keeps this status during candidate checks and interactive editing. |
 | `reviewing` | The task check passed on the implementer's commit, and the reviewer agent reviews it. |
 | `waiting_for_review` | The reviewer approved the final commit. Orbit attempts publication and keeps the Instance for any further work on the pull request. |
 | `completed` | The pull request merged. The Instance and its model guard are gone. |
@@ -70,7 +70,7 @@ A task that builds on another task's work waits for it with `blocked_by`: a list
 
 ### Review rounds have a limit
 
-Each piece of work, meaning the current subtask or the task itself when it has none, gets at most three review rounds before a person decides. A fixup round on the open pull request and a correction round from `task:request-changes` are each their own piece of work.
+The task gets at most three review rounds before a person decides. Each repair on the open pull request starts a new review count.
 
 - **An unchanged delivery is refused.** A delivery that names the commit the reviewer last rejected is refused without running the task check, with the reason "Nothing changed since the review." The implementer gets the reason and the reviewer's findings again. The refusal counts as a failed check, so it ends in `check_failed` like any other failed check.
 - **The third rejection stops the task.** The third time the reviewer requests changes on the same piece of work, no implementer turn is sent. The task stays `running` with its task instance and is flagged `review_limit`; the message keeps the reviewer's last findings. [`task:start`](/api/task/start) sends the held turn for one more round. The count stays at three, so the next rejection stops the task again. An approval or the next piece of work resets the count.
@@ -87,7 +87,7 @@ A reviewer that cannot verify the candidate commit in its task instance writes a
 - **The task waits.** The task stays `reviewing` with its task instance, flagged `review_blocked`. The reviewer's next turn on the same commit is held with what blocked the last review, and nothing sends it, including a Gateway restart. An idle automated task parks meanwhile and frees its Linux task slot or Mac VM slot.
 - **`task:start` reviews the same commit again.** [`task:start`](/api/task/start) sends that reviewer turn. It does not check the commit again or start an implementer turn. When the operator verified the commit elsewhere, for example with a proof run on a host that has the capability, its optional `evidence` field goes into the review's prompt with the candidate's SHA. The reviewer approves, requests changes or reports `blocked` again.
 
-The same rules apply to a subtask, the whole task, a fixup round, a conflict round from `task:resolve-conflicts` and a correction round from `task:request-changes`. Each round keeps its own pinned commits and reviewer.
+The same rules apply to the whole task, a fixup round, a conflict round from `task:resolve-conflicts` and a correction round from `task:request-changes`. Each round keeps its own pinned commits and reviewer.
 
 <div className="flow-at" data-chart="task/lifecycle"></div>
 
@@ -105,7 +105,7 @@ Gateway startup resumes unfinished **recorded** merges. If the webhook was misse
 
 To correct published work, read `hub.head_sha` on [task:show](/api/task/show) and send it with the feedback and a unique `request_id` to [task:request-changes](/api/task/request-changes). Orbit checks the head live on GitHub. Repeat the same request ID and inputs to retry safely.
 
-On a task whose approval is the head of its open pull request, with nothing else running, the request starts the same fixup round as trusted GitHub feedback: it wakes the task instance, the implementer gets the feedback, the task check runs on a new commit, a fresh independent reviewer reviews it, and the new approval is published to the same pull request. The task keeps its Instance, branch, agents, receipts and completed subtasks. Feedback can also come through GitHub, as the next section describes.
+On a task whose approval is the head of its open pull request, with nothing else running, the request starts the same fixup round as trusted GitHub feedback: it wakes the task instance, the implementer gets the feedback, the task check runs on a new commit, a fresh independent reviewer reviews it, and the new approval is published to the same pull request. The task keeps its Instance, branch, agents and receipts. Feedback can also come through GitHub, as the next section describes.
 
 <div className="flow-at" data-chart="task/request-changes"></div>
 
@@ -186,17 +186,17 @@ Before dispatch, Orbit checks the [frozen model selection](#when-a-family-become
 4. **Review.** An independent reviewer inspects the checked commit and submits a verdict. Requested changes return to implementation and checking. A [blocked review](#a-blocked-review-waits-for-the-same-commit) keeps the candidate.
 5. **Publish.** Final approval triggers `tasks.sync`, `tasks.publish` and `tasks.pr_ready`. [Merge admission](#merge-admission) checks the published head separately.
 
-For tasks with subtasks, the Project’s `task_orchestration` setting controls how long each agent conversation lasts. By default the implementer starts a conversation per subtask and the reviewer shares one across the task group. Each subtask still goes through checking and review.
+The implementer keeps the conversation through checks, repairs and corrections. A new repair starts a fresh read-only review of the checked commit.
 
 ### Checks before review
 
-Orbit verifies the delivered commit, branch and clean checkout in the task Instance. It runs the Project’s [`task_check`](/api/project/update) if configured. For a task with [ordered objectives](#ordered-objectives), Orbit then runs all objective commands. For a task with deliverables, when the Project check passes or is absent, Orbit runs the current task’s or subtask’s `command` deliverables in declaration order. Each runs in its `directory` relative to the repository root, which defaults to `.`.
+Orbit verifies the delivered commit, branch and clean checkout in the task Instance. It runs the configured [Project check](/api/project/update) and [objective commands](#ordered-objectives) within the check deadline. Keep objective commands focused and avoid repeating the Project check.
 
-A deliverable is **covered by the Project check** if it repeats the same command in the same directory or calls `monorepo/task-check.sh` or `./monorepo/task-check.sh` at the repository root. Orbit skips that command only when the Project check actually ran and passed.
+A failing command returns its ID, exit code and redacted output to the implementer. Review waits for a passing delivery. Two consecutive failures on the same commit or three unsuccessful repair attempts flag `check_failed`. Missing, duplicate or unknown objective results prevent a pass.
 
-Each command deliverable has 15 minutes, with 60 minutes shared by all command deliverables. A nonzero exit, timeout or change to the checkout stops the run. The implementer gets the failing ID, redacted output and any changed paths or time limit reached. Later commands are marked `not_run`. Review waits for a passing delivery. Two consecutive failures on the same commit or three unsuccessful repair attempts flag `check_failed`. Missing, duplicate or unknown results flag a check error.
+The reviewer sees verified results by ID beside the Project result. [Task evidence](/api/task/show) keeps up to 2 KiB of redacted output per objective. A repeat review of the same commit uses the held prompt without another check.
 
-The reviewer sees verified results by ID beside the Project result. Each command deliverable includes its exit code when available, duration and the last 40 redacted output lines of up to 160 characters each. [Task evidence](/api/task/show) keeps deliverable results without output and objective results with up to 2 KiB of redacted output per ID. A repeat review of the same commit uses the held prompt without another check.
+When an older task is still open, Orbit converts a complete list of command deliverables into objectives once. It preserves the IDs, descriptions as titles, order, commands and working directories. Pending repairs continue on the task. If conversion would lose a check, the task needs a checklist before start or attention if already active. Archived groups, receipts and checks remain readable.
 
 ### Receipts
 
@@ -216,7 +216,7 @@ Orbit injects one **Project policy v1** block into each new role prompt. The rul
 
 Hub accepts no free-form policy format. It ignores [Project instructions](/api/project/create), even valid Markdown, and never fetches Recall or Project Documents for task prompts. Unknown or invalid Project selectors add no rules. If the block would exceed 4 KiB, Hub keeps the complete common rules. The header `Project policy v1 (sha256:…)` identifies the exact UTF-8 bytes of the rules below it, including the final line feed. Task text, evidence and handoff IDs do not affect that digest.
 
-The separate `Task context` lists the platform, workspace, task branch, app directory and known commit pins. Reviewers receive the pinned comparisons, prior findings and verified observations for the candidate. Hub keeps the Project check command private. The reviewer or implementer repairing a failure gets the exit code, reported steps and bounded, redacted output. A review rebuilt from stored evidence keeps objective results but omits Project and deliverable output tails.
+The separate `Task context` lists the platform, workspace, task branch, app directory and known commit pins. Reviewers receive the pinned comparisons, prior findings and verified observations for the candidate. Hub keeps the Project check command private. The reviewer or implementer repairing a failure gets the exit code, reported steps and bounded, redacted output. A review rebuilt from stored evidence keeps objective results but omits Project output tails.
 
 For a CI failure, Hub includes bounded, redacted GitHub Actions log excerpts in the fixup or shared repair brief when available. These diagnostics are evidence outside the policy digest.
 
@@ -269,21 +269,21 @@ After a [refused turn](/api/task/model-set#turn-records-and-retries), correct th
 
 ## Pull-only usage and model pricing
 
-Usage and line-diff metrics are **pull-only**: the Gateway pulls them from Conn Server through `orbit-agent` at workflow checkpoints (an agent's turn ends, a subtask is approved, the task completes) and prices usage that Conn did not cost. It never runs a periodic polling loop, and a read never pulls: [`task:show`](/api/task/show), [`task:list`](/api/task/list), [`task:agent:list`](/api/task/agent-list) and live updates answer what the last checkpoint stored, without opening a Conn session or waking the task instance. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
+Usage and line-diff metrics are **pull-only**: the Gateway pulls them from Conn Server through `orbit-agent` at workflow checkpoints (an agent's turn ends or the task completes) and prices usage that Conn did not cost. It never runs a periodic polling loop, and a read never pulls: [`task:show`](/api/task/show), [`task:list`](/api/task/list), [`task:agent:list`](/api/task/agent-list) and live updates answer what the last checkpoint stored, without opening a Conn session or waking the task instance. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
 
 ## Endpoints
 
 | Endpoint | MCP tool | Purpose |
 | --- | --- | --- |
-| [`task:list`](/api/task/list) | `task-list` | List tasks and subtasks. |
-| [`task:create`](/api/task/create) | `task-create` | Create a task or append a subtask. |
-| [`task:show`](/api/task/show) | `task-show` | Show one task or subtask. |
+| [`task:list`](/api/task/list) | `task-list` | List tasks. |
+| [`task:create`](/api/task/create) | `task-create` | Create a task with objectives. |
+| [`task:show`](/api/task/show) | `task-show` | Show a task or historical subtask. |
 | [`task:update`](/api/task/update) | `task-update` | Edit or queue work. |
 | [`task:brief-review`](/api/task/brief-review) | `task-brief-review` | Record an optional verdict on one brief version. |
 | [`task-models:show`](/api/task-models/show) | `task-models-show` | Read both Hub role defaults and their sources. |
 | [`task-models:update`](/api/task-models/update) | `task-models-update` | Set or clear Hub defaults for either role. |
 | [`task:model-set`](/api/task/model-set) | `task-model-set` | Set the provider instance, model and effort of a task's implementer or reviewer for its next turn (`tasks.model_set`). |
-| [`task:destroy`](/api/task/destroy) | `task-destroy` | Delete an unreserved todo task or a backlog subtask. |
+| [`task:destroy`](/api/task/destroy) | `task-destroy` | Delete an unreserved todo task. |
 | [`task:start`](/api/task/start) | `task-start` | Start a task (`tasks.provision`). |
 | [`task:turn`](/api/task/turn) | `task-turn` | Send a follow-up edit turn to an interactive task (`tasks.turn`). |
 | [`task:finish`](/api/task/finish) | `task-finish` | Hand an idle interactive task to check, review, and publication (`tasks.finish`). |

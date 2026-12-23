@@ -1847,7 +1847,7 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
     let default_id = add_default(project, "beast").await;
     patch_task_settings(&s, "beast", json!(true), json!(1)).await;
     let held = add_active_task_copy(project, default_id, "beast", "held-1").await;
-    let todo = json!({"project_id": project, "title": "Fix", "status": "todo", "brief": super::READY, "deliverables": super::command()});
+    let todo = json!({"project_id": project, "title": "Fix", "status": "todo", "brief": super::READY, "objectives":super::command()});
 
     // task:create in todo.
     let (st, body) = super::create(&s, todo.clone()).await;
@@ -2120,7 +2120,7 @@ async fn queued_task_edit_capacity_wait_keeps_position_until_release(app: Applic
             T,
             Some(json!({
                 "project_id": project, "title": "Routine", "brief": super::READY,
-                "deliverables": super::command(), "status": "todo"
+                "objectives":super::command(), "status": "todo"
             })),
         )
         .await;

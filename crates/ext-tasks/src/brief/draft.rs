@@ -29,9 +29,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use crate::deliverable::Errors;
 use crate::store::{self, sql, ts};
 use crate::trim_text;
+use crate::validation::Errors;
 
 /// The `task:create` members this module reads.
 pub(crate) const FIELDS: [&str; 7] = [

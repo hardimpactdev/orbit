@@ -26,7 +26,7 @@ use orbit_proto::instance_check::{Checked, Commit, MergeRound};
 use uuid::Uuid;
 
 use super::*;
-use crate::{lifecycle, model::SubtaskStatus};
+use crate::lifecycle;
 
 pub(crate) const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 pub(crate) const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
@@ -52,7 +52,6 @@ pub(super) struct CheckCall {
     pub(super) candidate: Commit,
     pub(super) command: Option<String>,
     pub(super) objectives: Vec<orbit_proto::instance_check::ObjectiveCommand>,
-    pub(super) deliverables: Vec<orbit_proto::instance_check::Command>,
     pub(super) merge_round: Option<MergeRound>,
     /// The Operation whose first order the check sent again, if any.
     pub(super) order_operation: Option<Uuid>,
@@ -730,7 +729,6 @@ impl Host for Fake {
         let orbit_extension::CheckCommands {
             project: command,
             objectives,
-            deliverables,
         } = commands;
         let entered = self.check_entered.lock().unwrap().clone();
         let gate = self.check_gates.lock().unwrap().pop_front().flatten();
@@ -738,7 +736,6 @@ impl Host for Fake {
         self.check_calls.lock().unwrap().push(CheckCall {
             instance,
             candidate,
-            deliverables: deliverables.clone(),
             command,
             objectives,
             merge_round,
@@ -757,31 +754,12 @@ impl Host for Fake {
                 Ok(Checked {
                     objective_results: vec![],
                     project_exit_code: None,
-                    deliverables: deliverables
-                        .iter()
-                        .map(|d| orbit_proto::instance_check::CommandResult {
-                            record: orbit_proto::instance_check::CommandRecord {
-                                id: d.id.clone(),
-                                command: d.command.clone(),
-                                status: orbit_proto::instance_check::CommandStatus::Passed,
-                                exit_code: Some(0),
-                                seconds: 0.1,
-                            },
-                            output: String::new(),
-                        })
-                        .collect(),
+                    deliverables: vec![],
                     exit_code: 0,
                     output: String::new(),
                     report: None,
                 })
             })?;
-            if !checked.answers(&deliverables) {
-                return Err(Refusal::new(
-                    502,
-                    "instance.check_reply_invalid",
-                    "Invalid check result (node agent too old or answer incomplete).",
-                ));
-            }
             Ok(checked)
         })
     }
@@ -1682,13 +1660,12 @@ async fn task_with_instance() -> Row {
     .unwrap();
     let id = tasks_store::insert(
         &tasks_store::New {
-            objectives: None,
-            project_id: 1,
             parent: None,
+            objectives: Some(&[crate::objective::review("test", "Check checkout")]),
+            project_id: 1,
             title: "Work",
             brief: "Fix checkout",
             status: "running",
-            deliverables: None,
             issue: None,
             runner: None,
             mode: None,
@@ -1707,19 +1684,12 @@ async fn task_with_instance() -> Row {
 
 /// `group` approved `HEAD` and published it: it waits for review on its open pull request.
 async fn published(group: &Row) {
-    let mut workflow = queue(
-        group,
-        group,
-        TaskOrchestration::default(),
-        Role::Reviewer,
-        Some(commit(HEAD)),
-        "Review.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(group, Role::Reviewer, Some(commit(HEAD)), "Review.")
+        .await
+        .unwrap();
     workflow.step = Step::Approved(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();
-    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+    store::progress(group.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
     tasks_store::sql(
@@ -1794,16 +1764,6 @@ fn attention(task: &Row) -> Option<AttentionReason> {
     task.attention.as_ref().map(|attention| attention.reason)
 }
 
-async fn fixup_status(task: i64) -> String {
-    tasks_store::subtasks(task)
-        .await
-        .unwrap()
-        .last()
-        .unwrap()
-        .status
-        .clone()
-}
-
 fn turn_accepted(workflow: &Workflow) -> bool {
     matches!(
         &workflow.step,
@@ -1873,11 +1833,8 @@ async fn a_failed_wake_flags_wake_failed_keeps_the_round_and_task_start_resumes_
         "{message}"
     );
     assert!(message.contains("task:start"), "{message}");
-    // The round is kept for the retry: its fix-up subtask stays open and its turn is still to be sent.
-    assert_eq!(
-        fixup_status(group.id).await,
-        SubtaskStatus::Running.as_str()
-    );
+    assert!(tasks_store::subtasks(group.id).await.unwrap().is_empty());
+    assert_eq!(task.status, "running");
     assert!(feedback::pending(group.id).await.unwrap());
     assert!(turn_pending(
         &store::workflow(group.id).await.unwrap().unwrap()
@@ -1913,16 +1870,7 @@ async fn a_failed_wake_flags_wake_failed_keeps_the_round_and_task_start_resumes_
 #[laravel::test(app = app)]
 async fn task_start_recovery_wakes_before_it_resends_the_turn(_app: Application) {
     let group = task_with_instance().await;
-    let workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Go.",
-    )
-    .await
-    .unwrap();
+    let workflow = queue(&group, Role::Implementer, None, "Go.").await.unwrap();
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("asleep").await;
     start_claimed(&fake.host(), group.id, None).await.unwrap();
@@ -1935,16 +1883,7 @@ async fn task_start_recovery_wakes_before_it_resends_the_turn(_app: Application)
 #[laravel::test(app = app)]
 async fn the_project_check_wakes_first(_app: Application) {
     let group = task_with_instance().await;
-    let mut workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Go.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(&group, Role::Implementer, None, "Go.").await.unwrap();
     workflow.step = Step::Checking {
         handoff: 1,
         commit: commit(HEAD),
@@ -1990,14 +1929,7 @@ async fn a_merge_round_wakes_before_it_fetches_the_base(_app: Application) {
     .statement()
     .await
     .unwrap();
-    let implementer = store::agent_for(
-        group.id,
-        group.id,
-        Role::Implementer,
-        Role::Implementer.scope(TaskOrchestration::default()),
-    )
-    .await
-    .unwrap();
+    let implementer = store::agent_for(group.id, Role::Implementer).await.unwrap();
     tasks::transaction(begin_merge_round(
         group.id,
         implementer,
@@ -2030,21 +1962,14 @@ async fn a_merge_round_wakes_before_it_fetches_the_base(_app: Application) {
 async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Application) {
     let group = task_with_instance().await;
     // A fix-up round's new commit was approved; its publication's wake failed before the release started.
-    let mut workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Reviewer,
-        Some(commit(HEAD)),
-        "Review.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(&group, Role::Reviewer, Some(commit(HEAD)), "Review.")
+        .await
+        .unwrap();
     let Step::Agent(active) = &workflow.step else {
         panic!("expected the reviewer")
     };
     let review: Review = serde_json::from_value(json!({
-        "verdict": "approved",
+        "verdict": "approved","objective_evidence":[{"id":"test","evidence":"Checked checkout."}],
         "commit": HEAD,
         "blocking_findings": [],
         "title": "Fix checkout",
@@ -2063,7 +1988,7 @@ async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Applicatio
     workflow.feedback_base = Some(commit(BASE));
     workflow.step = Step::Approved(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();
-    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+    store::progress(group.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
     tasks_store::flag(
@@ -2146,16 +2071,7 @@ async fn a_step_during_a_running_sleep_waits_for_it_then_wakes(_app: Application
 async fn gateway_start_does_not_wait_for_a_wake_and_the_step_goes_out_after_it(_app: Application) {
     let group = task_with_instance().await;
     // A turn the Gateway saved and never sent before it stopped.
-    let workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Go.",
-    )
-    .await
-    .unwrap();
+    let workflow = queue(&group, Role::Implementer, None, "Go.").await.unwrap();
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("asleep").await;
     let gate = Arc::new(tokio::sync::Notify::new());
@@ -2183,16 +2099,9 @@ async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases
 ) {
     let group = task_with_instance().await;
     // The reviewer requested changes three times: the implementer's next turn is held for task:start.
-    let mut workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Fix the findings.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(&group, Role::Implementer, None, "Fix the findings.")
+        .await
+        .unwrap();
     workflow.review.count = REVIEW_LIMIT;
     workflow.review.held = true;
     store::save(group.id, &workflow).await.unwrap();
@@ -2241,8 +2150,6 @@ async fn a_reviewer_turn_held_by_a_blocked_review_wakes_nothing_until_task_start
     // The reviewer could not verify the candidate: its next review of the same commit is held for task:start.
     let mut workflow = queue(
         &group,
-        &group,
-        TaskOrchestration::default(),
         Role::Reviewer,
         Some(candidate.clone()),
         "Review again.",
@@ -2313,8 +2220,6 @@ async fn a_second_start_during_a_deferred_wake_refuses_its_evidence_instead_of_d
     let candidate = Commit::parse(&format!("{:040x}", 7)).unwrap();
     let mut workflow = queue(
         &group,
-        &group,
-        TaskOrchestration::default(),
         Role::Reviewer,
         Some(candidate.clone()),
         "Review again.",
@@ -2420,13 +2325,12 @@ pub(super) async fn interactive_started() -> Row {
     .unwrap();
     let id = tasks_store::insert(
         &tasks_store::New {
-            objectives: None,
-            project_id: 1,
             parent: None,
+            objectives: Some(&[crate::objective::review("test", "Check checkout")]),
+            project_id: 1,
             title: "Edit the page",
             brief: "Add the proof markers",
             status: "running",
-            deliverables: None,
             issue: None,
             runner: None,
             mode: Some(crate::model::TaskMode::Interactive),
@@ -3663,13 +3567,12 @@ async fn an_unreadable_workflow_state_falls_back_to_updated_at_without_failing_r
     for state in ["{\"work\": ", &bad_time.to_string()] {
         let id = tasks_store::insert(
             &tasks_store::New {
+                parent: None,
                 objectives: None,
                 project_id: 1,
-                parent: None,
                 title: "Broken",
                 brief: "Fix checkout",
                 status: "running",
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,
@@ -4563,8 +4466,6 @@ mod complete_tests;
 
 #[path = "check_interruption_tests.rs"]
 mod check_interruption_tests;
-#[path = "deliverable_tests.rs"]
-mod deliverable_tests;
 
 #[path = "deploy_tests.rs"]
 mod deploy_tests;
@@ -4611,14 +4512,7 @@ async fn task_wake_job_refuses_a_task_instance_replaced_before_it_ran(_app: Appl
 #[laravel::test(app = app)]
 async fn a_checkpoint_pulls_metrics_and_estimates_their_cost(_app: Application) {
     let group = task_with_instance().await;
-    let agent = store::agent_for(
-        group.id,
-        group.id,
-        Role::Implementer,
-        AgentScope::PerTaskGroup,
-    )
-    .await
-    .unwrap();
+    let agent = store::agent_for(group.id, Role::Implementer).await.unwrap();
     store::accept(
         agent,
         &orbit_extension::AcceptedTaskTurn {
@@ -4751,16 +4645,7 @@ async fn dispatch_policy_prompts_name_their_handoff_id_and_unusable_receipts_are
     _app: Application,
 ) {
     let group = task_with_instance().await;
-    let workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Go.",
-    )
-    .await
-    .unwrap();
+    let workflow = queue(&group, Role::Implementer, None, "Go.").await.unwrap();
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("awake").await;
     let host = fake.host();
@@ -4826,16 +4711,7 @@ async fn dispatch_policy_prompts_name_their_handoff_id_and_unusable_receipts_are
 #[laravel::test(app = app)]
 async fn a_receipt_read_the_node_does_not_answer_decides_nothing(_app: Application) {
     let group = task_with_instance().await;
-    let workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Go.",
-    )
-    .await
-    .unwrap();
+    let workflow = queue(&group, Role::Implementer, None, "Go.").await.unwrap();
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("awake").await;
     let host = fake.host();
@@ -5027,21 +4903,14 @@ async fn task_wake_of_an_awake_task_instance_needs_no_node_task_slot(_app: Appli
 
 /// `group` approved `HEAD` with a review receipt and waits for review, unpublished: the approval publishes on its own.
 async fn approved_unpublished(group: &Row, publish_operation: Option<Uuid>) {
-    let mut workflow = queue(
-        group,
-        group,
-        TaskOrchestration::default(),
-        Role::Reviewer,
-        Some(commit(HEAD)),
-        "Review.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(group, Role::Reviewer, Some(commit(HEAD)), "Review.")
+        .await
+        .unwrap();
     let Step::Agent(active) = &workflow.step else {
         panic!("expected the reviewer")
     };
     let review: Review = serde_json::from_value(json!({
-        "verdict": "approved", "commit": HEAD, "blocking_findings": [], "title": "Fix checkout", "body": "Changed.",
+        "verdict": "approved","objective_evidence":[{"id":"test","evidence":"Checked checkout."}], "commit": HEAD, "blocking_findings": [], "title": "Fix checkout", "body": "Changed.",
     }))
     .unwrap();
     store::handoff(
@@ -5056,7 +4925,7 @@ async fn approved_unpublished(group: &Row, publish_operation: Option<Uuid>) {
     workflow.step = Step::Approved(commit(HEAD));
     workflow.publish_operation = publish_operation;
     store::save(group.id, &workflow).await.unwrap();
-    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+    store::progress(group.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
 }
@@ -5265,16 +5134,9 @@ async fn missed_settle(
     receipt: Option<ReceiptFile>,
 ) -> (i64, Arc<Fake>, String) {
     let group = task_with_instance().await;
-    let workflow = Box::pin(queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Go.",
-    ))
-    .await
-    .unwrap();
+    let workflow = Box::pin(queue(&group, Role::Implementer, None, "Go."))
+        .await
+        .unwrap();
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("awake").await;
     Box::pin(start_claimed(&fake.host(), group.id, None))
@@ -5292,7 +5154,7 @@ async fn missed_settle(
 
 fn valid_delivery() -> ReceiptFile {
     ReceiptFile::Present(
-        json!({"candidate_commit": HEAD, "check_results": [], "verification_summary": "Checked."})
+        json!({"candidate_commit": HEAD, "check_results": [], "objective_evidence":[{"id":"test","evidence":"Checked checkout."}], "verification_summary": "Checked."})
             .to_string(),
     )
 }
@@ -5686,8 +5548,6 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
         );
         let workflow = queue_with(
             &group,
-            &group,
-            TaskOrchestration::default(),
             role,
             candidate.clone(),
             &instruction,
@@ -5724,16 +5584,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
         check::set_command(1, &Value::Null).await.unwrap();
         *fake.turn_refusal.lock().unwrap() = None;
         start_claimed(&host, group.id, None).await.unwrap();
-        let fresh = queue(
-            &group,
-            &group,
-            TaskOrchestration::default(),
-            role,
-            candidate,
-            &instruction,
-        )
-        .await
-        .unwrap();
+        let fresh = queue(&group, role, candidate, &instruction).await.unwrap();
         let fresh = serde_json::to_string(&fresh).unwrap();
         assert!(!fresh.contains("dev/cargo.sh"));
         let prompts = std::mem::take(&mut *fake.prompts.lock().unwrap());
@@ -5769,16 +5620,9 @@ async fn task_review_boundary_recovered_handoff_keeps_the_frozen_guard(_app: App
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    let mut workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Reviewer,
-        Some(commit(HEAD)),
-        "Review.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(&group, Role::Reviewer, Some(commit(HEAD)), "Review.")
+        .await
+        .unwrap();
     let Step::Agent(active) = &mut workflow.step else {
         panic!("pending review");
     };
@@ -6005,16 +5849,83 @@ async fn objective_check_dispatches_checked_commands_and_repairs_a_false_pass(_a
         {"id":"first","position":1,"title":"Tests","verify_command":"test","directory":"api","checked":true}
     ])).unwrap());
     tasks_store::save(&group, Utc::now()).await.unwrap();
-    let mut workflow = queue(
+    check_failing_objectives(&group, json!({"id":"last","command":"lint"})).await;
+}
+
+async fn upgrade_twice() {
+    for _ in 0..2 {
+        crate::objective::run_upgrade().await;
+    }
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_rechecks_all_commands_and_keeps_reservation(_app: Application) {
+    let group = task_with_instance().await;
+    let legacy = json!([
+        {"type":"command","id":"first","description":"Tests","command":"test","directory":"api","fails_on_base":true,"paths":["api/test.rs"]},
+        {"type":"command","id":"last","description":"Lint","command":"lint"}
+    ]);
+    tasks_store::sql("UPDATE tasks SET objectives=NULL, deliverables=?2 WHERE id=?1")
+        .unwrap()
+        .bind(group.id)
+        .bind(legacy.to_string())
+        .statement()
+        .await
+        .unwrap();
+    upgrade_twice().await;
+    let group = tasks::find(group.id).await.unwrap();
+    assert_eq!(json!(group.deliverables), legacy);
+    assert_eq!(
+        json!(group.objectives),
+        json!([
+            {"id":"first","position":1,"title":"Tests","verify_command":"test","directory":"api","checked":false,
+             "verify_note":"Verify the command fails on the starting commit with only these paths applied: [\"api/test.rs\"]"},
+            {"id":"last","position":2,"title":"Lint","verify_command":"lint","directory":".","checked":false}
+        ])
+    );
+    assert!(
+        tasks_store::start_record(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .reserved
+    );
+    assert!(group.attention.is_none());
+    check_failing_objectives(
         &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Go.",
+        json!({"id":"last","command":"lint","directory":"."}),
     )
-    .await
-    .unwrap();
+    .await;
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_never_drops_an_unconvertible_check(_app: Application) {
+    let group = task_with_instance().await;
+    let legacy = json!([
+        {"type":"command","id":"check","description":"Tests","command":"exit 7"},
+        {"type":"review","id":"look","description":"Verify outcomes"}
+    ]);
+    tasks_store::sql("UPDATE tasks SET objectives='[]', deliverables=?2 WHERE id=?1")
+        .unwrap()
+        .bind(group.id)
+        .bind(legacy.to_string())
+        .statement()
+        .await
+        .unwrap();
+    upgrade_twice().await;
+    let group = tasks::find(group.id).await.unwrap();
+    assert_eq!(json!(group.deliverables), legacy);
+    assert!(group.objectives.is_none());
+    assert_eq!(
+        group.attention.as_ref().unwrap().reason,
+        AttentionReason::CheckFailed
+    );
+    assert!(!repair_allows_merge(group.id, &commit(HEAD)).await.unwrap());
+    assert!(tasks::check_todo(&group).is_err());
+}
+
+async fn check_failing_objectives(group: &Row, last: Value) {
+    let mut workflow = queue(group, Role::Implementer, None, "Go.").await.unwrap();
     workflow.step = Step::Checking {
         handoff: 1,
         commit: commit(HEAD),
@@ -6052,7 +5963,7 @@ async fn objective_check_dispatches_checked_commands_and_repairs_a_false_pass(_a
     assert_eq!(
         json!(calls[0].objectives),
         json!([
-            {"id":"first","command":"test","directory":"api"},{"id":"last","command":"lint"}
+            {"id":"first","command":"test","directory":"api"},last
         ])
     );
     let checks = task_checks::list(group.id, None).await.unwrap();

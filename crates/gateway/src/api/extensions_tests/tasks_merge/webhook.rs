@@ -443,7 +443,7 @@ pub(super) async fn conflict_task(
     .bind(task)
     .bind(implementer)
     .bind(HEAD)
-    .bind(json!({"candidate_commit": HEAD, "check_results": [], "verification_summary": "Delivered"}).to_string())
+    .bind(json!({"candidate_commit": HEAD, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Delivered"}).to_string())
     .bind(db::ts(now))
     .statement()
     .await
@@ -690,7 +690,7 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
 
         // The implementer merges the pinned base; the check runs on the merge, then a fresh reviewer reviews it.
         observe(&s, instance, "implementer", json!({
-            "candidate_commit": MOVED, "check_results": [], "verification_summary": "Merged main"
+            "candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Merged main"
         })).await;
         let check = operations("tasks.check").await.remove(0);
         assert_eq!(
@@ -725,7 +725,7 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
             instance,
             "mcp:review:reviewer",
             json!({
-                "commit": MOVED, "verdict": "approved", "blocking_findings": [],
+                "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [],
                 "title": "Resolve the conflict with main", "body": "Reviewed the merge"
             }),
         )
@@ -936,10 +936,16 @@ fn conversation(number: u64, reviewer: u64, body: &str) -> Value {
     })
 }
 
-pub(super) async fn subtasks(s: &TestState, task: i64) -> Vec<Value> {
+pub(super) async fn repairs(s: &TestState, task: i64) -> Vec<Value> {
     let (status, body) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    body["data"]["subtasks"].as_array().unwrap().clone()
+    assert_eq!(body["data"]["subtasks"], json!([]));
+    db::sql("SELECT f.source,f.brief,f.completed_at IS NOT NULL, f.source IS json_extract(w.state,'$.feedback_source'), f.subtask_id
+ FROM task_feedback_fixups f LEFT JOIN task_workflows w ON f.task_id=w.task_id WHERE f.task_id=?1 ORDER BY f.rowid")
+ .unwrap().bind(task).select().await.unwrap().iter().map(|r|{
+ assert!(r.try_get::<Option<i64>>(4).unwrap().is_none());
+ json!({"source":r.try_get::<String>(0).unwrap(),"brief":r.try_get::<Option<String>>(1).unwrap(),"completed":r.try_get::<bool>(2).unwrap(),"current":r.try_get::<bool>(3).unwrap()})
+ }).collect()
 }
 
 #[tokio::test]
@@ -963,10 +969,9 @@ async fn tasks_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_
         for op in operations("tasks.feedback_dispatch").await {
             assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
         }
-        let work = subtasks(&s, task).await;
+        let work = repairs(&s, task).await;
         assert_eq!(work.len(), 1);
-        assert_eq!(work[0]["status"], "running");
-        assert_eq!(work[0]["deliverables"][0]["type"], "review");
+        assert_eq!(work[0]["current"], true);
         let brief = work[0]["brief"].as_str().unwrap();
         assert!(brief.contains(REQUEST) && brief.contains("#issuecomment-70"));
 
@@ -974,7 +979,7 @@ async fn tasks_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_
         let queue = app.resolve::<dyn TaskMergeQueue>().await;
         let blocked = run(&app, &*queue, task, 61).await;
         assert_eq!(blocked.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
-        let receipt = |head| json!({"candidate_commit": head, "check_results": [], "verification_summary": "Checked the fix"});
+        let receipt = |head| json!({"candidate_commit": head, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Checked the fix"});
         observe(&s, instance, "implementer", receipt(HEAD)).await;
         let check = operations("tasks.check").await.remove(0);
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Failed);
@@ -989,9 +994,9 @@ async fn tasks_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_
         publication(task, 61, MOVED).await;
         accepted(&s, "check_suite", &moved, "ignored").await;
         observe(&s, instance, "mcp:review:reviewer", json!({
-            "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
+            "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
-        assert_eq!(subtasks(&s, task).await[0]["status"], "completed");
+        assert_eq!(repairs(&s, task).await[0]["completed"], true);
         accepted(&s, "check_suite", &moved, "ignored").await;
         github.lock().unwrap().moved_green = true;
         accepted(&s, "check_suite", &moved, "scheduled").await;
@@ -1031,7 +1036,7 @@ async fn tasks_webhook_accepts_only_actionable_feedback_from_trusted_accounts_on
         });
         accepted(&s, "pull_request_review", &review("approved", HEAD), "ignored").await;
         accepted(&s, "pull_request_review", &review("changes_requested", MOVED), "ignored").await;
-        assert!(subtasks(&s, task).await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
         assert!(s.bus.agent().unwrap().runs().is_empty());
 
         accepted(&s, "pull_request_review", &review("changes_requested", HEAD), "scheduled").await;
@@ -1041,10 +1046,10 @@ async fn tasks_webhook_accepts_only_actionable_feedback_from_trusted_accounts_on
                 "html_url": format!("https://github.com/{REPO}/pull/61#discussion_r70"), "path": "src/git.rs", "line": 12}
         });
         accepted(&s, "pull_request_review_comment", &inline, "scheduled").await;
-        let work = subtasks(&s, task).await;
+        let work = repairs(&s, task).await;
         assert_eq!(work.len(), 2);
-        assert_eq!(work[0]["status"], "running");
-        assert_eq!(work[1]["status"], "todo");
+        assert_eq!(work[0]["current"], true);
+        assert_eq!(work[1]["current"], false);
         assert!(work[1]["brief"].as_str().unwrap().contains("src/git.rs:12"));
         assert!(operations("tasks.pr_merge").await.is_empty());
     }).await;
@@ -1087,9 +1092,9 @@ async fn task_reactions_run_once(app: &Application, s: &TestState, github: &Mock
             db::Status::Succeeded
         );
     }
-    let work = subtasks(s, task).await;
+    let work = repairs(s, task).await;
     assert_eq!(work.len(), 1);
-    assert_eq!(work[0]["status"], "running");
+    assert_eq!(work[0]["current"], true);
     let turns = s
         .bus
         .agent()
@@ -1220,7 +1225,7 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
         let (status, body) = request_changes(&s, task, request).await;
         assert_eq!((status, code(&body)), (StatusCode::SERVICE_UNAVAILABLE, "tasks.github_unavailable"), "{body}");
         assert_eq!(corrections(&s, task).await, json!([]));
-        assert!(subtasks(&s, task).await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
         assert!(operations("tasks.request_changes").await.is_empty());
         github.lock().unwrap().dequeue_fails = false;
 
@@ -1245,21 +1250,22 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
         }
         assert_eq!(runs(&s, action::INSTANCE_WAKE).len(), 1);
         assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 1);
-        assert_eq!(subtasks(&s, task).await[0]["title"], "Address requested changes");
+        assert_eq!(repairs(&s, task).await[0]["source"], "correction:1");
         assert_eq!(corrections(&s, task).await[0]["outcome"], "in_progress");
 
         // Trusted feedback arrives meanwhile: the correction's own approval still records its candidate.
         let feedback = conversation(61, 91, &format!("/fix {REQUEST} Also log it."));
         accepted(&s, "issue_comment", &feedback, "scheduled").await;
-        let receipt = json!({"candidate_commit": MOVED, "check_results": [], "verification_summary": "Checked the fix"});
+        let receipt = json!({"candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Checked the fix"});
         observe(&s, instance, "implementer", receipt).await;
         let check = operations("tasks.check").await.remove(0);
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
         observe(&s, instance, "mcp:review:reviewer", json!({
-            "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
+            "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
-        let work = subtasks(&s, task).await;
-        assert_eq!((&work[0]["status"], &work[1]["status"]), (&json!("completed"), &json!("running")), "{work:?}");
+        let work = repairs(&s, task).await;
+        assert_eq!(work[0]["completed"], true);
+        assert_eq!(work[1]["current"], true);
         let recorded = corrections(&s, task).await;
         assert_eq!((&recorded[0]["outcome"], &recorded[0]["candidate_commit"]), (&json!("approved"), &json!(MOVED)));
         // The round names its head, never an approval.
@@ -1332,7 +1338,7 @@ async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() 
             ("test", "in_progress", None),
         ];
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
-        assert!(subtasks(&s, task).await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
 
         // The failed run ended first and the last one passes: the suite's completion still starts the round, once.
         github.lock().unwrap().actions = vec![
@@ -1352,9 +1358,9 @@ async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() 
                 db::Status::Succeeded
             );
         }
-        let work = subtasks(&s, task).await;
+        let work = repairs(&s, task).await;
         assert_eq!(work.len(), 1);
-        assert_eq!(work[0]["title"], "Fix red CI");
+        assert_eq!(work[0]["source"], format!("checks:{HEAD}"));
         let brief = work[0]["brief"].as_str().unwrap();
         assert!(
             brief.contains("lint (failure)") && !brief.contains("test ("),
@@ -1371,7 +1377,7 @@ async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() 
         .await;
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
-        assert_eq!(subtasks(&s, task).await.len(), 1);
+        assert_eq!(repairs(&s, task).await.len(), 1);
         // Feedback from an account outside the allowlist still needs trust.
         accepted(
             &s,
@@ -1380,7 +1386,7 @@ async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() 
             "ignored",
         )
         .await;
-        assert_eq!(subtasks(&s, task).await.len(), 1);
+        assert_eq!(repairs(&s, task).await.len(), 1);
     })
     .await;
 }
@@ -1405,7 +1411,7 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three
         let (status, body) = deliver(&s, "check_run", &check_run(HEAD, "failure"), true).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = Value::Null;
-        assert!(subtasks(&s, task).await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
         assert!(operations("tasks.feedback_dispatch").await.is_empty());
 
         // An interactive task still being edited before `task:finish`, or with no interactive state yet, takes no
@@ -1417,7 +1423,7 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         set("UPDATE task_workflows SET state = json_remove(state, '$.interactive') WHERE task_id = ?1").await;
         set("UPDATE tasks SET mode = NULL WHERE id = ?1").await;
-        assert!(subtasks(&s, task).await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
         assert_eq!(github.lock().unwrap().queued, vec![61]);
         // Neither does a task under an operator hold, whose queued pull request also stays queued.
         set("UPDATE tasks SET attention_reason = 'publish_failed', attention_since = '2026-12-18 00:00:00+00:00' WHERE id = ?1").await;
@@ -1434,7 +1440,7 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three
             github.dequeue_fails = true;
         }
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
-        assert!(subtasks(&s, task).await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
         let recorded = db::sql("SELECT COUNT(*) FROM task_feedback_fixups WHERE task_id = ?1")
             .unwrap().bind(task).scalar::<i64>().await.unwrap();
         assert_eq!(recorded, Some(0));
@@ -1446,27 +1452,21 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three
         for op in operations("tasks.feedback_dispatch").await {
             assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
         }
-        assert_eq!(subtasks(&s, task).await.len(), 1);
+        assert_eq!(repairs(&s, task).await.len(), 1);
         // Start over on the same head with three earlier red CI rounds on other heads.
         set("DELETE FROM task_feedback_fixups WHERE task_id = ?1").await;
-        set("DELETE FROM tasks WHERE parent_id = ?1").await;
         set("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1").await;
 
         // After three red CI rounds the next red head flags check_failed instead of a fourth round.
-        for (position, head) in [(1, PENDING), (2, WRONG_CHECK), (3, BASE)] {
-            let subtask: i64 = db::sql(
-                "INSERT INTO tasks (project_id, parent_id, position, title, brief, status, created_at, updated_at)
-                 SELECT project_id, id, ?2, 'Fix red CI', 'Red CI', 'completed', created_at, updated_at FROM tasks WHERE id = ?1
-                 RETURNING id",
-            ).unwrap().bind(task).bind(position).scalar().await.unwrap().unwrap();
-            db::sql("INSERT INTO task_feedback_fixups (task_id, source, subtask_id) VALUES (?1, ?2, ?3)")
-                .unwrap().bind(task).bind(format!("checks:{head}")).bind(subtask).statement().await.unwrap();
+        for head in [PENDING, WRONG_CHECK, BASE] {
+            db::sql("INSERT INTO task_feedback_fixups (task_id,source,completed_at) VALUES (?1,?2,'2026-12-18 00:00:00+00:00')")
+                .unwrap().bind(task).bind(format!("checks:{head}")).statement().await.unwrap();
         }
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["attention"]["reason"], "check_failed", "{shown}");
         assert!(shown["data"]["attention"]["message"].as_str().unwrap().contains("lint (failure)"));
-        assert_eq!(subtasks(&s, task).await.len(), 3);
+        assert_eq!(repairs(&s, task).await.len(), 3);
         assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
     }).await;
 }
@@ -1497,7 +1497,7 @@ async fn red_ci_on_a_finished_interactive_task_runs_its_round_on_the_task_and_fl
         for op in operations("tasks.feedback_dispatch").await {
             assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
         }
-        assert!(subtasks(&s, task).await.is_empty());
+        assert_eq!(repairs(&s, task).await.len(), 1);
         let fixup = db::sql("SELECT subtask_id IS NULL AND completed_at IS NULL FROM task_feedback_fixups WHERE task_id = ?1 AND source = ?2")
             .unwrap().bind(task).bind(format!("checks:{HEAD}")).scalar::<bool>().await.unwrap();
         assert_eq!(fixup, Some(true));
@@ -1525,7 +1525,7 @@ async fn red_ci_on_a_finished_interactive_task_runs_its_round_on_the_task_and_fl
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["attention"]["reason"], "check_failed", "{shown}");
         assert!(shown["data"]["attention"]["message"].as_str().unwrap().contains("lint (failure)"));
-        assert!(subtasks(&s, task).await.is_empty());
+        assert_eq!(repairs(&s, task).await.len(), 3);
         assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
     }).await;
 }
@@ -1678,7 +1678,7 @@ async fn two_feedback_deliveries_during_a_wake_are_both_recorded_and_run_in_orde
 
         s.bus.release_held();
         round_settled(&s, task).await;
-        let work = subtasks(&s, task).await;
+        let work = repairs(&s, task).await;
         assert_eq!(work.len(), 2, "{work:?}");
         assert!(work[0]["brief"].as_str().unwrap().contains("First."));
         assert!(work[1]["brief"].as_str().unwrap().contains("Second."));
@@ -1695,15 +1695,15 @@ async fn two_feedback_deliveries_during_a_wake_are_both_recorded_and_run_in_orde
         assert!(sent[0].contains("First."));
 
         // The first round ends: its delivery passes the check and its reviewer approves; the second round goes out.
-        let receipt = json!({"candidate_commit": MOVED, "check_results": [], "verification_summary": "Fixed"});
+        let receipt = json!({"candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Fixed"});
         observe(&s, instance, "implementer", receipt).await;
         let check = operations("tasks.check").await.remove(0);
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
         observe(&s, instance, "mcp:review:reviewer", json!({
-            "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
+            "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
-        let work = subtasks(&s, task).await;
-        assert_eq!(work[0]["status"], "completed");
+        let work = repairs(&s, task).await;
+        assert_eq!(work[0]["completed"], true);
         let sent = prompts();
         assert_eq!(sent.len(), 3, "{sent:?}");
         assert!(sent[2].contains("Second.") && !sent[2].contains("First."), "{}", sent[2]);
@@ -1778,9 +1778,9 @@ async fn feedback_and_green_ci_during_a_park_are_answered_and_the_round_runs_aft
                 .unwrap()
                 .contains("During the park.")
         );
-        let work = subtasks(&s, task).await;
+        let work = repairs(&s, task).await;
         assert_eq!(work.len(), 1, "{work:?}");
-        assert_eq!(work[0]["status"], "running");
+        assert_eq!(work[0]["current"], true);
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["attention"], Value::Null, "{shown}");
         assert_eq!(shown["data"]["hub"]["power"], "awake", "{shown}");

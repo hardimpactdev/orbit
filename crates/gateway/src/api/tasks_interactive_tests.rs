@@ -251,7 +251,7 @@ fn delivery_receipt(commit: &str) -> ReceiptFile {
         json!({
             "candidate_commit": commit,
             "check_results": [{"command": "cargo test", "status": "passed"}],
-            "verification_summary": "Targeted checks passed.",
+            "objective_evidence":[{"id":"tests","evidence":"Verified tests"}],"verification_summary": "Targeted checks passed.",
         })
         .to_string(),
     )
@@ -260,7 +260,7 @@ fn delivery_receipt(commit: &str) -> ReceiptFile {
 fn approval_receipt(commit: &str) -> ReceiptFile {
     ReceiptFile::Present(
         json!({
-            "verdict": "approved",
+            "objective_evidence":[{"id":"tests","evidence":"Verified tests"}],"verdict": "approved",
             "commit": commit,
             "blocking_findings": [],
             "title": "Interactive macOS change",
@@ -334,7 +334,7 @@ async fn interactive_todo(s: &TestState, project: i64, extra: Value) -> Value {
         "status": "todo",
         "mode": "interactive",
         "brief": READY,
-        "deliverables": command(),
+        "objectives":command(),
     });
     body.as_object_mut()
         .unwrap()
@@ -361,8 +361,8 @@ async fn interactive_mac_task_requires_macos_runner_handles_offline_and_vm_queue
             "mode": "interactive",
             "brief": READY,
             "subtasks": [
-                {"title": "A", "brief": "**Slice:** A", "deliverables": command()},
-                {"title": "B", "brief": "**Slice:** B", "deliverables": command()},
+                {"title": "A", "brief": "**Slice:** A", "objectives":command()},
+                {"title": "B", "brief": "**Slice:** B", "objectives":command()},
             ],
         }),
     )
@@ -532,7 +532,7 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
                 "mode": "interactive",
                 "runner": runner(MAC, TEMPLATE),
                 "brief": READY,
-                "deliverables": command(),
+                "objectives":command(),
             }),
         )
         .await;
@@ -1897,7 +1897,7 @@ fn assert_checked(check: &db::Operation, shown: &Value) {
     );
     let prompt = turns[0]["prompt"].as_str().unwrap();
     assert!(prompt.contains(&format!("Independently review checked commit {COMMIT_1}")));
-    assert!(prompt.contains("Verified command deliverable tests: passed"));
+    assert!(prompt.contains("Objective tests: passed"));
     assert!(prompt.contains("| verified tests"));
 }
 
@@ -1943,7 +1943,7 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
             "instance_id": instance, "candidate_commit": commit,
             "application": application, "command": command,
             "branch": format!("task-{}-check", shown["id"]),
-            "deliverables": [{"id":"tests", "command":"cargo test", "directory":".", "covered":false}],
+            "objectives": [{"id":"tests", "command":"cargo test", "directory":"."}],
         })
     };
 
@@ -2319,7 +2319,7 @@ async fn interactive_package_task_still_requires_a_macos_runner(app: Application
     // Entering todo refuses a task that can never start: nothing is created, reserved or sent.
     let body = json!({
         "project_id": project, "title": "Package tweak", "status": "todo", "mode": "interactive",
-        "brief": READY, "deliverables": command(),
+        "brief": READY, "objectives":command(),
     });
     let (status, refused) = create(&s, body.clone()).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
@@ -3130,16 +3130,6 @@ impl orbit_agent::task_check::Steps for LocalGitSteps {
         self.commands_run.fetch_add(1, Ordering::SeqCst);
         Ok((0, b"ok\n".to_vec()))
     }
-
-    fn run_limited(
-        &self,
-        folder: &str,
-        command: &str,
-        limit: std::time::Duration,
-    ) -> Result<orbit_agent::task_check::TimedRun, orbit_proto::ActionError> {
-        let (code, output) = self.run(folder, command, limit)?;
-        Ok(orbit_agent::task_check::TimedRun::Exited(code, output))
-    }
 }
 
 /// End-to-end Gateway HTTP + MCP + real `orbit_agent::task_check::check` proof for opt-in recovery
@@ -3356,6 +3346,11 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
         assert_eq!(st, StatusCode::CONFLICT, "{body}");
         assert_eq!(code(&body), "tasks.recovery_empty_candidate");
 
+        let leave_receipt = |sha: &str| {
+            crate::api::tests::RECEIPTS.lock().unwrap()
+                .insert((instance_id as u64, pending_req.clone()), delivery_receipt(sha));
+        };
+        leave_receipt(&approved_sha);
         // 7. Real Git checkout refusals via real `orbit_agent::task_check::check`.
         let expect_checkout_refusal = |label: &str, op: orbit_extension::OperationFacts| {
             assert_eq!(
@@ -3459,6 +3454,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
         super::task_settled(&app, &json!(task_id)).await;
         assert!(msg.contains("expected HEAD"), "{msg}");
 
+        leave_receipt(&orphan_sha);
         // 7f. Non-ancestor orphan commit on reserved branch.
         repo.git(&["reset", "-q", "--hard", &orphan_sha]);
         let (st, started) = call(
@@ -3484,6 +3480,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
             "dispatch_failed"
         );
 
+        leave_receipt(&approved_sha);
         // 8. Restore clean `approved_sha` on reserved task branch and recover with `Idempotency-Key`.
         repo.git(&["reset", "-q", "--hard", &approved_sha]);
         let checks_before = recorded_checks.lock().unwrap().len();
@@ -3610,10 +3607,10 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
         assert_eq!(check_call["command"], "swift test");
         assert!(check_call["merge_round"].is_null(), "{check_call}");
         assert!(verify_call.get("deliverables").is_none());
-        assert_eq!(check_call["deliverables"][0]["id"], "tests");
+        assert_eq!(check_call["objectives"][0]["id"], "tests");
         assert_eq!(commands_run.load(Ordering::SeqCst), 2);
 
-        // Zero synthetic delivery handoffs; task moved to `reviewing` with independent Reviewer launched once.
+        // Exactly one real objective delivery handoff, even after retries. task moved to `reviewing` with independent Reviewer launched once.
         let delivery_handoffs: i64 =
             db::sql("SELECT COUNT(*) FROM task_handoffs WHERE task_id = ?1 AND kind = 'delivery'")
                 .unwrap()
@@ -3622,7 +3619,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
                 .await
                 .unwrap()
                 .unwrap_or(0);
-        assert_eq!(delivery_handoffs, 0);
+        assert_eq!(delivery_handoffs, 1);
         assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
         let sends = conn_state.sends.lock().unwrap().clone();
         assert_eq!(sends.len(), 1);

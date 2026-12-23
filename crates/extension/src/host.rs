@@ -658,8 +658,6 @@ pub struct CheckCommands {
     pub project: Option<String>,
     /// Saved objective commands in position order, including checked items.
     pub objectives: Vec<orbit_proto::instance_check::ObjectiveCommand>,
-    /// Command deliverables for the current work in declaration order.
-    pub deliverables: Vec<orbit_proto::instance_check::Command>,
 }
 
 impl fmt::Debug for CheckCommands {
@@ -667,7 +665,6 @@ impl fmt::Debug for CheckCommands {
         f.debug_struct("CheckCommands")
             .field("project_configured", &self.project.is_some())
             .field("objectives", &self.objectives.len())
-            .field("deliverables", &self.deliverables.len())
             .finish()
     }
 }

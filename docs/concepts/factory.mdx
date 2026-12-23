@@ -28,7 +28,7 @@ If [`task:show`](/api/task/show) reports `tasks.pr_merge.direct_merge_refused`, 
 
 - **Webhook-driven:** Tasks reacts to GitHub webhook events and reads each open task pull request again every ten minutes in case a delivery was lost.
 - **Authorship guard:** Hub only queues or merges task pull requests opened by the Orbit GitHub App. A merged pull request completes its task (see [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges)).
-- **Trusted feedback:** A `changes_requested` review or a `/fix` comment from an account on the repository's trusted list adds a fixup subtask to the task, withdraws its pull request from the merge queue, and wakes the task's Instance so its agents address the change and push to the same pull request.
+- **Trusted feedback:** A `changes_requested` review or a `/fix` comment from an account on the repository's trusted list queues a repair on the task, withdraws its pull request from the merge queue, and wakes the task's Instance so its implementer can address the change. Orbit checks the new commit and requires a fresh independent review before updating the pull request.
 - **Merge conflicts:** When GitHub reports `mergeable: false` for a task pull request, the node fetches the pinned base commit and the task's implementer merges it in the task's Instance before a fresh reviewer reviews the result. Conflict rounds belong to Tasks and run with `auto_merge` off too (see [Resolve merge conflicts](/concepts/tasks#resolve-merge-conflicts)). The new head needs approval and green CI before Hub can queue or merge it.
 
 ## Dependency scanning and maintenance rounds

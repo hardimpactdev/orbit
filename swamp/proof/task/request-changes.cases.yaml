@@ -191,14 +191,14 @@ cases:
                   - {path: data.hub.review_approval_id, equals: null}
                   - {path: data.corrections, equals: []}
 
-  - id: request-changes-refuses-a-subtask-and-leaves-the-group-unchanged
+  - id: request-changes-refuses-a-backlog-task-and-leaves-the-group-unchanged
     batch: enrolled-nodes
     exclusive: true
     covers:
-      - "POST /api/v1/tasks/{task}/request-changes refuses a subtask with 409 tasks.subtask_lifecycle; a group is corrected only at its top-level task"
-      - "MCP task-request-changes refuses a subtask with isError and tasks.subtask_lifecycle"
-      - "the refusal starts no Operation and leaves the group, its subtask and its correction history unchanged"
-    summary: Verify task:request-changes refuses a subtask over HTTP and MCP and never offers the action on the group before it holds an approval.
+      - "POST /api/v1/tasks/{task}/request-changes refuses a backlog task with 409 tasks.not_correctable; a group is corrected only at its top-level task"
+      - "MCP task-request-changes refuses a backlog task with isError and tasks.not_correctable"
+      - "the refusal starts no Operation and leaves the group, its correction history unchanged"
+    summary: Verify task:request-changes refuses a backlog task over HTTP and MCP and never offers the action on the group before it holds an approval.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -209,6 +209,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Proof correction group
                 brief: Verify that a correction applies to a group only at its top-level task.
@@ -219,34 +220,18 @@ cases:
                 request: none
                 json:
                   - {path: data.status, equals: backlog}
-          - api:
-              method: POST
-              path: tasks
-              body: {parent_id: "${group_id}", title: Proof correction slice, brief: Verify that a slice takes no correction.}
-              save:
-                data.id: slice_id
-              expect:
-                status: 201
-                request: none
-                json:
-                  - {path: data.parent_id, equals: "${group_id}"}
         expect: []
       - act:
           - api:
               method: POST
-              path: "tasks/${slice_id}/request-changes"
-              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix the slice, request_id: 6d1c0f4e-2b7a-4c39-8e1d-5a9f3b2c7e01}
-              expect: {status: 409, code: tasks.subtask_lifecycle, request: none}
+              path: "tasks/${group_id}/request-changes"
+              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix the task, request_id: 6d1c0f4e-2b7a-4c39-8e1d-5a9f3b2c7e01}
+              expect: {status: 409, code: tasks.not_correctable, request: none}
           - mcp:
               tool: task-request-changes
-              arguments: {task: "${slice_id}", head_sha: c111111111111111111111111111111111111111, feedback: Fix the slice, request_id: 6d1c0f4e-2b7a-4c39-8e1d-5a9f3b2c7e01}
+              arguments: {task: "${group_id}", head_sha: c111111111111111111111111111111111111111, feedback: Fix the task, request_id: 6d1c0f4e-2b7a-4c39-8e1d-5a9f3b2c7e01}
               is_error: true
-              expect: {status: 200, code: tasks.subtask_lifecycle, request: none}
-          - api:
-              method: POST
-              path: "tasks/${group_id}/request-changes"
-              body: {head_sha: c111111111111111111111111111111111111111, feedback: Fix the group, request_id: 6d1c0f4e-2b7a-4c39-8e1d-5a9f3b2c7e02}
-              expect: {status: 409, code: tasks.not_correctable, request: none}
+              expect: {status: 200, code: tasks.not_correctable, request: none}
         expect:
           - unchanged: {since: act, what: [operations]}
           - api:
@@ -257,21 +242,11 @@ cases:
                 request: none
                 json:
                   - {path: data.status, equals: backlog}
-                  - {path: data.subtasks.0.id, equals: "${slice_id}"}
-                  - {path: data.subtasks, len: 1}
+                  - {path: data.subtasks, len: 0}
                   - {path: data.hub.available_actions, not_contains: request_changes}
                   - {path: data.hub.head_sha, equals: null}
                   - {path: data.hub.review_approval_id, equals: null}
                   - {path: data.corrections, equals: []}
-          - api:
-              method: GET
-              path: "tasks/${slice_id}"
-              expect:
-                status: 200
-                request: none
-                json:
-                  - {path: data.parent_id, equals: "${group_id}"}
-                  - {path: data.status, equals: backlog}
       - act:
           - api:
               method: POST

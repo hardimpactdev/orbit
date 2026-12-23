@@ -17,7 +17,7 @@ mod route_inventory_tests;
 
 /// The receipt files the fake nodes hold, by Instance and handoff ID. [`settle_run`] writes them; a fake agent answers
 /// `task.receipt` from them with [`receipt_answer`].
-static RECEIPTS: std::sync::LazyLock<
+pub(super) static RECEIPTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<(u64, String), orbit_proto::conn::ReceiptFile>>,
 > = std::sync::LazyLock::new(Default::default);
 

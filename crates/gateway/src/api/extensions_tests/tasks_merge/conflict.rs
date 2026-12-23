@@ -602,14 +602,14 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
 
         // A delivery that names the pinned head again is not a merge: refused without running the check.
         observe(&s, instance, "implementer", json!({
-            "candidate_commit": HEAD, "check_results": [], "verification_summary": "Nothing merged"
+            "candidate_commit": HEAD, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Nothing merged"
         })).await;
         let unchanged = operations("tasks.check").await.remove(0);
         assert_eq!(settled(&app, unchanged.id, task).await.status, db::Status::Failed);
         assert!(webhook::runs(&s, action::INSTANCE_CHECK).is_empty());
 
         observe(&s, instance, "implementer", json!({
-            "candidate_commit": MOVED, "check_results": [], "verification_summary": "Merged main"
+            "candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Merged main"
         })).await;
         let check = operations("tasks.check").await.into_iter().find(|op| op.id != unchanged.id).unwrap();
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
@@ -620,7 +620,7 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(sleeps(), 0);
         agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "mcp:review:reviewer", json!({
-            "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Merge main", "body": "Reviewed"
+            "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Merge main", "body": "Reviewed"
         })).await;
         flagged_publication(&app, &s, task).await;
         park_refused(&app, task, instance).await;

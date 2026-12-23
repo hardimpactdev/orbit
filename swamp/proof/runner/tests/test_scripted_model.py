@@ -528,7 +528,7 @@ class AgentShellTest(unittest.TestCase):
 
     def review(self, candidate):
         prompt = relayed(f'Independently review checked commit {candidate}. Task: PROOF-EDIT-A\n'
-                         '  - Verified command deliverable tests: passed, exit code 0', REVIEW_ID)
+                         '  - Objective tests: passed, exit code 0', REVIEW_ID)
         body = {'tools': REVIEW_TOOLS, 'messages': [user(prompt), context()]}
         for tools in (TOOLS, REVIEW_TOOLS[:1], REVIEW_TOOLS[1:]):
             self.assertEqual(model.decide({**body, 'tools': tools}, self.rules)[0], 'text')
@@ -594,6 +594,7 @@ class AgentShellTest(unittest.TestCase):
         self.assertEqual(receipts[FIRST]['candidate_commit'], candidate_a)
         self.assertEqual(receipts[SECOND]['candidate_commit'], candidate_b)
         approval = receipts[REVIEW_ID]
+        self.assertEqual([item['id'] for item in approval['objective_evidence']], ['tests'])
         self.assertEqual((approval['verdict'], approval['commit'], approval['blocking_findings']),
                          ('approved', candidate_b, []))
 

@@ -36,8 +36,9 @@ Implementers include `check_results` as a list of objects with `command` and
 what they verified. `candidate_commit` is the full commit SHA; leave it out
 to use the checkout's `HEAD`.
 
-For a task with objectives, include `objective_evidence` in the delivery and
-in an approved review. Give each saved objective ID exactly once, for example
+Include `objective_evidence` in the delivery and
+in an approved review. The task covers the entire checklist, including repairs.
+Give each saved objective ID exactly once, for example
 `[{"id":"search","evidence":"The empty query test passed on the candidate."}]`.
 Describe the work and evidence for each criterion. Say which commands you did
 not run. Orbit runs objective commands on each candidate check. Reviewers assess every

@@ -803,11 +803,8 @@ mod tests {
             assert!(repair.brief.contains("## Proof\n- Reproduce the failure"));
             assert!(repair.title.chars().count() <= MAX_TITLE_CHARS);
             assert!(repair.brief.chars().count() <= crate::tasks::BRIEF_MAX);
-            let review = crate::deliverable::Deliverable::Review {
-                id: "check".into(),
-                description: repair.review.into(),
-            };
-            crate::brief::assert_leaves_backlog(&repair.brief, None, Some(&[review]), &[]).unwrap();
+            let review = crate::objective::review("check", repair.review);
+            crate::brief::assert_leaves_backlog(&repair.brief, Some(&[review])).unwrap();
         }
     }
 }

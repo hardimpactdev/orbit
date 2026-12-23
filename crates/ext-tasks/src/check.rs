@@ -110,6 +110,15 @@ pub(crate) fn start(
             .filter(|op| interrupted(op))
             .map(order_operation);
         let group = tasks::find(task).await?;
+        if let Err(error) = crate::objective::require(group.objectives.as_deref()) {
+            crate::flag_attention(
+                task,
+                crate::AttentionReason::CheckFailed,
+                Some(&error.message),
+            )
+            .await?;
+            return Ok(());
+        }
         let command = command(group.project_id).await?;
         let objectives: Vec<_> = crate::objective::commands(group.objectives.as_deref())
             .map(|(item, command)| ObjectiveCommand {
@@ -148,36 +157,6 @@ pub(crate) fn start(
         if let Some(id) = order_operation {
             input["order_operation"] = json!(id.to_string());
         }
-        // The work is immutable during checking. Keep only the IDs in Operation input so
-        // a resend of a pre-deliverable order still expects the original empty answer.
-        let mut deliverables = Vec::new();
-        if unchanged.is_none() {
-            let work = tasks::find(pending.work).await?;
-            for item in work.deliverables.into_iter().flatten() {
-                if let crate::deliverable::Deliverable::Command {
-                    id,
-                    command,
-                    directory,
-                    ..
-                } = item
-                {
-                    deliverables.push(orbit_proto::instance_check::Command {
-                        id,
-                        command,
-                        directory,
-                        covered: false,
-                    });
-                }
-            }
-            if let Some(op) = previous.as_ref().filter(|op| interrupted(op)) {
-                let ids = op.input["deliverables"].as_array();
-                deliverables.retain(|d| ids.is_some_and(|ids| ids.iter().any(|id| id == &d.id)));
-            }
-            if !deliverables.is_empty() {
-                input["deliverables"] =
-                    json!(deliverables.iter().map(|d| &d.id).collect::<Vec<_>>());
-            }
-        }
         let op = host
             .start_internal_operation_with_input(
                 "tasks.check",
@@ -202,7 +181,6 @@ pub(crate) fn start(
                                 orbit_extension::CheckCommands {
                                     project: command,
                                     objectives,
-                                    deliverables,
                                 },
                                 merge_round,
                                 order_operation,
@@ -255,7 +233,7 @@ pub(crate) fn summary(
         && report.is_consistent()
         && report.exit_code == checked.project_exit_code.unwrap_or(checked.exit_code)
     {
-        if settlement.objective_results.is_empty() && checked.failed_command().is_none() {
+        if settlement.objective_results.is_empty() {
             value["status"] = json!(report.status);
         }
         value["steps"] = report.clone().bounded().steps.into_iter().map(|step| {

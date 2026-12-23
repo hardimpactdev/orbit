@@ -190,12 +190,11 @@ async fn annotator_entry_two_reserves_the_project_caps_its_brief_and_replays(_ap
     assert!(row.brief.chars().count() <= tasks::BRIEF_MAX);
     assert!(row.brief.contains("- The footer overlaps."));
     assert_eq!(
-        row.deliverables.unwrap(),
-        [crate::deliverable::Deliverable::Review {
-            id: "annotations-addressed".into(),
-            description: "Verify every annotation in the batch is addressed without regressions."
-                .into(),
-        }]
+        row.objectives.unwrap(),
+        [crate::objective::review(
+            "annotations-addressed",
+            "Verify every annotation in the batch is addressed without regressions."
+        )]
     );
     assert_eq!(
         draft::view(task, draft::SourceLink::Shown).await.unwrap(),

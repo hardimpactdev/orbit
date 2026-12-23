@@ -15,10 +15,10 @@ sequenceDiagram
   participant G as Gateway<br/>tasks extension
   participant D as Database<br/>task records
   participant GH as GitHub<br/>pull request · webhooks
-  I-->>G: Final independent approval<br/>checked task commit or last open subtask
+  I-->>G: Final independent approval<br/>checked task commit
   G->>D: Mark waiting_for_review<br/>publish only if no merge is recorded
   %%> What it does:
-  %%> - the independent reviewer approved the checked commit and no subtask is left in `todo`. Initial publication, fixups and conflict repairs use their own review receipt. Publication does not wait for hosted CI or for holds on the previous head to clear
+  %%> - the independent reviewer approved the checked commit. Initial publication, fixups and conflict repairs use their own review receipt. Publication does not wait for hosted CI or for holds on the previous head to clear
   G->>GH: Push the approved commit<br/>tasks.sync · tasks.publish
   %%> What it does:
   %%> - holds the task lock across three internal Operations, ten minutes each at most: `tasks.sync` exports the commit from the Instance, `tasks.publish` pushes it to the task's branch through the Gateway's GitHub App, and `tasks.pr_ready` opens a ready pull request or updates the title and body of the open one. An existing draft stays a draft
@@ -93,7 +93,7 @@ sequenceDiagram
       %%> - a review counts only with state `changes_requested` on a commit; a review comment or conversation comment counts only when it starts with `/fix` and a request
       %%> - the reviewer's GitHub account ID is on the repository's trusted list (`ORBIT_TASKS_GITHUB_REVIEWERS`); exactly one task published this pull request number; the pull request is open, on the task's branch, and its head is the published commit; anything else is ignored
       %%> - each review or comment counts once: a redelivery of feedback already recorded changes nothing
-      %%> - Interactive tasks and tasks with objectives keep each fixup on the task. Other tasks get a fixup subtask.
+      %%> - Queue each source once on the parent. Withdraw from the merge queue and wake the same implementer.
       G->>D: Record a fixup round<br/>Address trusted GitHub feedback
       G->>GH: Withdraw the pull request from the merge queue<br/>only when it is queued
       %%> What it does:
@@ -144,7 +144,7 @@ sequenceDiagram
       else task instance awake and ready
         G->>I: Repair in the same Instance<br/>implementer · tasks.check · fresh read-only reviewer
         %%> What it does:
-        %%> - Check the changed commit with the configured Project check and ordered objective commands or applicable command deliverables. Only a passing check reaches a fresh independent read-only reviewer.
+        %%> - Check the changed commit with the configured Project check and ordered objective commands. Only a passing check reaches a fresh independent read-only reviewer.
         %%> - the task shows `running` while the implementer works and `reviewing` while the reviewer works; the pull request stays open
         %%> - a conflict round's candidate must have both pinned commits as ancestors, and its push succeeds only over the pinned head, so a racing push is never overwritten; when that push fails, `task:resolve-conflicts` retries only the publication (see `task/resolve-conflicts`)
         %%> - each round is its own piece of work for the review round guard: it starts at zero, a delivery that names the commit its reviewer last rejected is refused as a failed check, and its third `changes_requested` stops the round with `needs_attention` `review_limit` instead of a fourth implementer turn (see `task/lifecycle`); nothing is pushed and the pull request stays open

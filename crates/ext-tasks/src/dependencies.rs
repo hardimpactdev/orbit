@@ -21,11 +21,11 @@ use orbit_extension::{Host, HostResult, Refusal};
 use serde_json::{Value, json};
 
 use crate::{
-    deliverable::Errors,
     lifecycle,
     model::{AttentionReason, TaskStatus},
     store::{self, Row, sql},
     tasks,
+    validation::Errors,
 };
 
 /// The `start_waiting.code` of a `todo` task whose blockers have not all completed.

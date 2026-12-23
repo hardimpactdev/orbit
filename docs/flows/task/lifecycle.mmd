@@ -14,7 +14,7 @@ sequenceDiagram
   participant GH as GitHub<br/>pull request · webhooks
   C->>G: task:create<br/>POST /api/v1/tasks
   %%> Request:
-  %%> - Supply project_id, title and brief. Default status is backlog and default mode is automated. Use ordered objectives alone for new work. The API also supports own deliverables or, for automated tasks, subtasks with deliverables.
+  %%> - Supply project_id, title and brief. Default status is backlog and default mode is automated. Require nonempty objectives. Reject parent_id, subtasks and deliverables even when null, empty or mixed with objectives (422 validation_failed).
   %%> - a Backlog draft adds an optional caller-scoped `submission_id` (a non-nil UUID) and provenance: `repo`, `base_ref` with its full `base_commit`, `excluded_changes`, and `source_link`, a private opaque reference with no credentials or transcript text
   %%> - Save and start adds `start: true` to a draft with a `submission_id`
   %%> - MCP: `tools/call` `task-create`
@@ -56,7 +56,7 @@ sequenceDiagram
     %%> What it does:
     %%> - `hub.instance_state` tells `unassigned`, `creating`, `asleep`, `waking`, `awake`, `failed`, `removing`, `missing` and `unknown` apart; `waking` is a task wake only, never another Operation that holds the task instance (see `task/wake`)
     %%> - `hub.instance_id` names the verified task instance that state describes, and is null when none is verified, including for a restricted copy that exists under the task's reserved name before the task records it: that copy reads `creating`, grants nothing and is never wakeable
-    %%> - show and list include objectives in position order. Only accepted delivery reports mark objectives checked.
+    %%> - show and list include objectives in position order. Only accepted delivery reports mark objectives checked. Show preserves historical children, deliverables, receipts and agent scopes.
     %%> - reads, lists and live events never wake the task instance, acquire a Conn session, or start, resume or advance the task
     opt wake a sleeping task instance on request
       C->>G: task:wake<br/>POST /api/v1/tasks/{task}/wake · request_id and the read's hub.instance_id · see task/wake
@@ -76,13 +76,8 @@ sequenceDiagram
       G-->>C: 200 deleted task
     else reserved todo task
       G--xC: 409 tasks.provisioning
-    else other top-level task
-      G--xC: 409 tasks.not_a_subtask · use task:cancel
-    else subtask of a backlog task
-      G->>D: Delete subtask and reorder siblings
-      G-->>C: 200 deleted subtask
-    else parent outside backlog
-      G--xC: 409 tasks.not_in_backlog
+    else other task
+      G--xC: 409 tasks.not_ready · use task:cancel
     end
   end
   opt optional independent brief review
@@ -106,7 +101,7 @@ sequenceDiagram
   G->>D: Apply the model guard, bind the Instance and save the first turn<br/>running · task context · Project policy v1
   %%> - Each new role prompt gets fixed rules for its role, Project slug and check configuration. The digest covers only those rules. Keep Project instructions, Recall, Documents, task input and redacted check observations outside the policy. A resend keeps the saved prompt.
   %%> - Resolve each role from task, Project, Hub, then built-in defaults. Freeze the concrete model, provider instance and effort for the request. Before dispatch check the guard and, on configured Linux app-dev nodes, the Instance's own active AI Router credential.
-  loop whole task together or each supported subtask in order
+  loop implement and review the task until approved
     G->>I: Implementer turn · all objectives in position order
     alt interactive edits
       loop optional task:turn follow-ups on the same thread
@@ -139,13 +134,6 @@ sequenceDiagram
         %%> - Skip notes. Reject symlink escapes. Check for checkout drift between commands and at the end. Continue after ordinary nonzero exits, including a failed Project check.
         %%> - A failing objective fails tasks.check even without a Project command. A timeout, launch error or incomplete or inconsistent evidence cannot pass.
       end
-      opt work uses deliverables and the Project check passed or was absent
-        loop Current work's command deliverables in declared order until a failure
-          I->>I: Run in the declared directory and verify the checkout again
-          %%> - A matching Project command in the same directory or a known Project check entry point at the repository root is covered only if the Project check ran.
-          %%> - Fail on a nonzero exit, checkout changes or timeout. Name changed paths or the limit reached (15 minutes per command, 60 minutes together). Mark remaining commands as not run.
-        end
-      end
       I-->>G: Project result and one result per requested command ID
       G->>D: Save check metadata and objective results once<br/>ID · status · exit code · bounded redacted output · seconds
       %%> - Reuse the same order on interrupted delivery. Keep raw logs out of the report.
@@ -155,12 +143,12 @@ sequenceDiagram
         G->>D: Keep the check for setup recovery<br/>no repair turn
       else Second consecutive failure on the same commit or three failed repairs
         G->>D: Flag check_failed and stop
-      else Project check, objective or command deliverable failed
+      else Project check, objective failed
         G->>I: Repair turn with failing command ID when applicable and redacted output tail
         %%> - Include the objective results, commit, exit code and named Project steps when available. Start no review.
       else Check passed
         G->>I: Independent read-only reviewer · reviewing<br/>checked commit · ordered objectives · verified results
-        %%> - Include the Project result, named steps when available and each command's ID, command, status, exit code and duration. Each redacted deliverable tail has at most 40 lines of 160 characters. A resend keeps the saved prompt. A review rebuilt from the stored check keeps the objective results and omits the Project and deliverable output tails.
+        %%> - Include the Project result, named steps when available and each command's ID, command, status, exit code and duration. A resend keeps the saved prompt. A review rebuilt from the stored check keeps the objective results and omits the Project output tail.
         %%> Each fixup, correction or conflict round starts a fresh reviewer conversation. Retries within the round keep it. Recovery replaces an unrestricted conversation before sending work and ignores superseded replies.
         %%> The reviewer pages through changed files, patches and committed file contents with `orbit_review_read`. The task base, current round and last rejection define the available comparisons. Only `orbit_review_receipt` can submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. Unsupported review access flags `turn_failed`. A temporary Agent outage keeps the pending dispatch and its automatic retry.
         I-->>G: Review receipt<br/>verdict on the checked commit
@@ -168,7 +156,7 @@ sequenceDiagram
         alt changes requested, first or second time on this work
           G->>D: Back to running<br/>findings to the implementer · round count +1 · rejected commit kept
           %%> What it does:
-          %%> - a piece of work is the current subtask, or the task itself when it has none; the round count and the rejected commit belong to it and are stored with the task's workflow record
+          %%> - the round count and the rejected commit belong to it and are stored with the task's workflow record
         else changes requested the third time on this work
           G->>D: Stop and flag needs_attention<br/>review_limit · last findings kept · no implementer turn sent
           %%> What it does:
@@ -199,7 +187,7 @@ sequenceDiagram
           %%> - `evidence` is what the operator verified elsewhere for this commit, for example a proof run on another host; the released review's prompt carries it with the candidate's SHA
           %%> - the reviewer approves, requests changes or reports `blocked` again; only a change request counts as a round
         else approved
-          G->>D: Record approval of this commit · reset round count<br/>complete current subtask if any
+          G->>D: Record approval of this commit · reset round count
         end
       end
     end
@@ -217,7 +205,7 @@ sequenceDiagram
   %%> - `task:start` after `review_blocked` sends the held reviewer turn on the same candidate and keeps both
   %%> - both live in the task's stored workflow record, so a Gateway restart keeps them; the restart's recovery never sends a turn held by `review_limit` or `review_blocked`
   %%> - an interactive task runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
-  %%> - a new piece of work (the next subtask, a fixup round on the open pull request, also one `task:request-changes` starts) starts at zero with no rejected commit; an approval resets the count
+  %%> - a new piece of work (a fixup round on the open pull request, also one `task:request-changes` starts) starts at zero with no rejected commit; an approval resets the count
   G->>D: Final approval · waiting_for_review<br/>approved commit · no publication after a recorded merge
   opt no recorded merge
     G->>GH: Open or update the pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready

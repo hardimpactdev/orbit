@@ -368,8 +368,13 @@ mod tests {
                 let proposal = orbit_task_brief_proposal(name, &shape)
                     .unwrap_or_else(|| panic!("{subtasks}x{slice}"));
                 assert_eq!(proposal.to_value(), body["orbitTaskBriefProposal"]);
-                // 5A's zero and one subtask rules: shown, never ready.
-                assert_eq!(proposal.readiness.ready, subtasks >= 2, "{subtasks}");
+                let checklist = proposal.submission_objectives();
+                assert_eq!(checklist.len(), subtasks);
+                assert_eq!(proposal.readiness.ready, subtasks > 0, "{subtasks}");
+                for (i, item) in checklist.iter().enumerate() {
+                    assert_eq!(item.position as usize, i + 1);
+                    assert_eq!(item.verify_command.as_deref(), Some("cargo test"));
+                }
                 // Never a task card, under any name.
                 assert!(orbit_task_create_row(name, &shape).is_none());
                 assert!(orbit_task_create_row("mcp__orbit__task-create", &shape).is_none());

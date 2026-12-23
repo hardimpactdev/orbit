@@ -1042,7 +1042,7 @@ impl Input {
         let Some(map) = value.as_object() else {
             return Err(crate::validation("body: must be a JSON object"));
         };
-        let mut errors = crate::deliverable::Errors::default();
+        let mut errors = crate::validation::Errors::default();
         for key in map.keys() {
             if key != "request_id" && key != "instance_id" {
                 errors.add(key.clone(), "is not a task:wake field");

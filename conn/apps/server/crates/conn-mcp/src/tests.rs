@@ -1647,14 +1647,16 @@ async fn brief_proposal_tool_checks_and_returns_without_writing() {
         }
 
         // An incomplete proposal is still shown, and says honestly that it is not ready.
-        for (subtasks, code) in [(0, "tasks.no_subtasks"), (1, "tasks.one_subtask")] {
+        for subtasks in [0, 1] {
             let draft = c
                 .ok(BRIEF_PROPOSAL_TOOL, brief_proposal_args(subtasks))
                 .await;
             let readiness = &draft[ORBIT_TASK_BRIEF_PROPOSAL_KEY]["readiness"];
-            assert_eq!(readiness["ready"], false);
-            assert_eq!(readiness["issues"][0]["code"], code);
-            assert!(draft["message"].as_str().unwrap().contains("Not ready"));
+            assert_eq!(readiness["ready"], subtasks == 1);
+            if subtasks == 0 {
+                assert_eq!(readiness["issues"][0]["code"], "validation_failed");
+                assert!(draft["message"].as_str().unwrap().contains("Not ready"));
+            }
         }
 
         // A malformed proposal is refused with every field it gets wrong.

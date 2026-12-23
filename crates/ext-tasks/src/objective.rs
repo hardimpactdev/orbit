@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use orbit_hub_operations::task::TaskObjective;
 use serde_json::Value;
 
-use crate::deliverable::{Errors, safe_path, valid_id};
+use crate::validation::{Errors, safe_path, valid_id};
 
 pub(crate) fn parse(errors: &mut Errors, value: Option<&Value>) -> Option<Vec<TaskObjective>> {
     let Some(items) = value?.as_array().filter(|items| !items.is_empty()) else {
@@ -111,4 +111,138 @@ pub(crate) fn commands(
         .unwrap_or_default()
         .iter()
         .filter_map(|item| Some((item, item.verify_command.as_deref()?)))
+}
+
+pub(crate) fn require(
+    items: Option<&[TaskObjective]>,
+) -> Result<&[TaskObjective], orbit_extension::Refusal> {
+    items
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| crate::validation("objectives: provide at least one verifiable objective"))
+}
+
+pub(crate) fn review(id: &str, note: &str) -> TaskObjective {
+    TaskObjective {
+        id: id.into(),
+        position: 1,
+        title: note.into(),
+        area: None,
+        verify_command: None,
+        directory: None,
+        verify_note: Some(note.into()),
+        checked: false,
+    }
+}
+
+/// Only a complete command list has a lossless mapping. Never filter out individual checks.
+fn convert(raw: &str) -> Option<String> {
+    let list: Vec<Value> = serde_json::from_str(raw).ok()?;
+    let items = list
+        .iter()
+        .zip(1_u32..)
+        .map(|(item, position)| {
+            if item["type"] != "command" {
+                return None;
+            }
+            let directory = match item.get("directory") {
+                Some(dir) => dir.as_str()?,
+                None => ".",
+            };
+            let verify_note = if item["fails_on_base"] == true {
+                let paths = item.get("paths")?;
+                paths.as_array().filter(|paths| !paths.is_empty())?;
+                Some(format!(
+                    "Verify the command fails on the starting commit with only these paths applied: {paths}"
+                ))
+            } else {
+                None
+            };
+            Some(TaskObjective {
+                id: item["id"].as_str()?.into(),
+                position,
+                title: item["description"].as_str()?.into(),
+                verify_command: Some(item["command"].as_str()?.into()),
+                directory: Some(directory.into()),
+                area: None,
+                verify_note,
+                checked: false,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let text = crate::store::objectives_text(Some(&items))?;
+    from_stored(&text).ok()?;
+    Some(text)
+}
+
+/// Runs in the migration transaction. Keep closed groups and immutable evidence untouched.
+/// A repair already running keeps its turn, request IDs, base and conversation. Its approval
+/// must complete that exact source before the next pending request is taken.
+pub(crate) async fn upgrade(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+    tx.query(
+        "UPDATE tasks SET objectives=NULL WHERE parent_id IS NULL
+         AND status IN ('backlog','todo','running','reviewing','waiting_for_review')
+         AND json(objectives)='[]'",
+    )
+    .statement()
+    .await?;
+    let rows = tx
+        .query(
+            "SELECT id, deliverables FROM tasks t
+             WHERE parent_id IS NULL AND status IN ('backlog','todo','running','reviewing','waiting_for_review')
+             AND objectives IS NULL AND deliverables IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM tasks s WHERE s.parent_id=t.id AND NOT EXISTS
+                 (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id=t.id AND f.subtask_id=s.id))",
+        )
+        .select()
+        .await?;
+    for row in rows {
+        if let Some(text) = convert(&row.try_get::<String>(1)?) {
+            tx.query("UPDATE tasks SET objectives=?2 WHERE id=?1")
+                .bind(row.try_get::<i64>(0)?)
+                .bind(text)
+                .statement()
+                .await?;
+        }
+    }
+    tx.query(
+        "UPDATE task_workflows AS w SET state=json_set(state,'$.work',w.task_id,'$.feedback_source',f.source)
+         FROM task_feedback_fixups f JOIN tasks s ON s.id=f.subtask_id JOIN tasks t ON t.id=f.task_id
+         WHERE w.task_id=f.task_id AND t.status IN ('running','reviewing')
+         AND json_valid(w.state) AND json_extract(w.state,'$.work')=s.id AND s.status IN ('running','reviewing')
+         AND f.completed_at IS NULL",
+    )
+    .statement()
+    .await?;
+    tx.query(
+        "UPDATE task_feedback_fixups AS f SET
+             brief=coalesce(f.brief,s.brief), subtask_id=NULL,
+             completed_at=CASE WHEN s.status IN ('completed','done')
+                 THEN coalesce(f.completed_at,s.ended_at,s.updated_at) ELSE f.completed_at END
+         FROM tasks s JOIN tasks t ON t.id=s.parent_id
+         WHERE s.id=f.subtask_id AND t.id=f.task_id
+         AND t.status IN ('backlog','todo','running','reviewing','waiting_for_review')",
+    )
+    .statement()
+    .await?;
+    tx.query(
+        "UPDATE tasks SET attention_reason='check_failed',
+             attention_message='The task has no safe objective checklist. Check and merge are blocked.',
+             attention_since=?1 WHERE parent_id IS NULL AND status IN ('running','reviewing','waiting_for_review')
+             AND objectives IS NULL AND attention_reason IS NULL",
+    )
+    .bind(crate::store::ts(chrono::Utc::now()))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "migration tests need the SQLite transaction handle and run without a Gateway lock map"
+)]
+pub(crate) async fn run_upgrade() {
+    laravel::db::transaction(async |tx| upgrade(tx).await)
+        .await
+        .unwrap();
 }

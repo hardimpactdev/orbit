@@ -4,9 +4,8 @@ use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
-
-use crate::deliverable::Errors;
+#[cfg(test)]
+use serde_json::json;
 
 /// The status of a task.
 ///
@@ -23,20 +22,6 @@ pub(crate) enum TaskStatus {
     Running,
     Reviewing,
     WaitingForReview,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-/// The status of a subtask, which the Gateway moves as the agents work through it: `todo`, `running`, `reviewing`,
-/// then `completed`, `failed` or `cancelled`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub(crate) enum SubtaskStatus {
-    Todo,
-    Running,
-    Reviewing,
     Completed,
     Failed,
     Cancelled,
@@ -89,15 +74,6 @@ words!(pub(crate) TaskStatus {
     Cancelled = "cancelled",
 });
 
-words!(pub(crate) SubtaskStatus {
-    Todo = "todo",
-    Running = "running",
-    Reviewing = "reviewing",
-    Completed = "completed",
-    Failed = "failed",
-    Cancelled = "cancelled",
-});
-
 words!(pub AttentionReason {
     AgentQuestion = "agent_question",
     Approval = "approval",
@@ -116,11 +92,6 @@ words!(pub AttentionReason {
     BlockerEnded = "blocker_ended",
 });
 
-words!(pub AgentScope {
-    PerSubtask = "per_subtask",
-    PerTaskGroup = "per_task_group",
-});
-
 words!(pub TaskMode {
     Automated = "automated",
     Interactive = "interactive",
@@ -137,18 +108,6 @@ impl TaskStatus {
     /// Whether the task has ended.
     pub(crate) fn ended(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
-    }
-
-    /// Whether the task has left `backlog` and not ended: it takes new subtasks only under the todo contract.
-    pub(crate) fn open_after_backlog(self) -> bool {
-        !self.ended() && self != Self::Backlog
-    }
-}
-
-impl SubtaskStatus {
-    /// Whether the subtask still counts for the todo contract: not completed and not cancelled.
-    pub(crate) fn open(self) -> bool {
-        !matches!(self, Self::Completed | Self::Cancelled)
     }
 }
 
@@ -227,83 +186,6 @@ impl TaskMode {
     }
 }
 
-/// Where an agent starts and stops: one per subtask, or one for the whole task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum AgentScope {
-    /// A new agent for each subtask.
-    PerSubtask,
-    /// One agent for the whole task and all its subtasks.
-    PerTaskGroup,
-}
-
-/// The `task_orchestration` Project setting: where the implementer agent and the reviewer agent start and stop.
-/// Receipts and steps are the same in every combination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub struct TaskOrchestration {
-    /// Where the implementer agent starts and stops.
-    pub implementer_agent: AgentScope,
-    /// Where the reviewer agent starts and stops.
-    pub reviewer_agent: AgentScope,
-}
-
-impl Default for TaskOrchestration {
-    /// A fresh implementer agent for each subtask, and one reviewer agent for the whole task.
-    fn default() -> Self {
-        Self {
-            implementer_agent: AgentScope::PerSubtask,
-            reviewer_agent: AgentScope::PerTaskGroup,
-        }
-    }
-}
-
-impl TaskOrchestration {
-    /// The setting's name on a Project.
-    pub const NAME: &'static str = "task_orchestration";
-
-    /// Applies a `project:update` value to the current setting. An object changes the members it names; `null` goes
-    /// back to the default. Returns `None` for `null`.
-    pub(crate) fn changed(self, value: &Value) -> Result<Option<Self>, orbit_extension::Refusal> {
-        let at = Self::NAME;
-        let map: &Map<String, Value> = match value {
-            Value::Null => return Ok(None),
-            Value::Object(map) => map,
-            _ => {
-                let mut e = Errors::default();
-                e.add(
-                    at,
-                    "must be an object with implementer_agent and reviewer_agent, or null",
-                );
-                return Err(e.refusal());
-            }
-        };
-        let mut e = Errors::default();
-        let mut next = self;
-        for (key, v) in map {
-            let slot = match key.as_str() {
-                "implementer_agent" => &mut next.implementer_agent,
-                "reviewer_agent" => &mut next.reviewer_agent,
-                _ => {
-                    e.add(format!("{at}.{key}"), "is not a task_orchestration member");
-                    continue;
-                }
-            };
-            match v.as_str().map(str::parse::<AgentScope>) {
-                Some(Ok(scope)) => *slot = scope,
-                Some(Err(m)) => e.add(format!("{at}.{key}"), m),
-                None => e.add(format!("{at}.{key}"), "must be a string"),
-            }
-        }
-        e.finish()?;
-        Ok(Some(next))
-    }
-
-    pub(crate) fn view(self) -> Value {
-        json!(self)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,37 +206,6 @@ mod tests {
         assert_eq!(
             "settling".parse::<TaskStatus>().unwrap_err(),
             "must be one of backlog, todo, running, reviewing, waiting_for_review, completed, failed, cancelled"
-        );
-    }
-
-    #[test]
-    fn the_default_flow_is_an_implementer_per_subtask_and_a_reviewer_per_task_group() {
-        assert_eq!(
-            TaskOrchestration::default().view(),
-            json!({"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"})
-        );
-    }
-
-    #[test]
-    fn a_change_names_some_members_and_null_resets() {
-        let current = TaskOrchestration::default();
-        let next = current
-            .changed(&json!({"reviewer_agent": "per_subtask"}))
-            .unwrap()
-            .unwrap();
-        assert_eq!(next.implementer_agent, AgentScope::PerSubtask);
-        assert_eq!(next.reviewer_agent, AgentScope::PerSubtask);
-        assert_eq!(current.changed(&Value::Null).unwrap(), None);
-        let refused = current
-            .changed(&json!({"reviewer_agent": "per_thread", "driver": "x"}))
-            .unwrap_err();
-        assert_eq!(refused.code, "validation_failed");
-        let fields = refused.details.unwrap()["fields"].clone();
-        assert!(fields["task_orchestration.reviewer_agent"].is_array());
-        assert!(fields["task_orchestration.driver"].is_array());
-        assert_eq!(
-            current.changed(&json!("per_subtask")).unwrap_err().code,
-            "validation_failed"
         );
     }
 }

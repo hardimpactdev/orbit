@@ -51,14 +51,14 @@ Then the Gateway reads the pull request from GitHub. It must still be open, read
 
 Orbit records the correction, revokes the approval and moves the task to `running` in one transaction. The revoked approval can no longer publish anything. While the round runs, [task:complete](/api/task/complete) returns `409 tasks.not_completable` unless Orbit has recorded a merge.
 
-Everything stays in place. The task keeps its Instance, branch, pull request, agents, receipts, completed subtasks and earlier rounds. Completed subtasks are not reopened or run again. Tasks with objectives and interactive tasks keep the round on the task itself. Other tasks get a fixup subtask that carries the exact feedback, the round number and the prior candidate commit.
+The task keeps its Instance, branch, pull request, receipts and earlier rounds. Orbit sends the feedback and prior candidate commit to the existing implementer conversation. Each request runs once on the task.
 
 ## The fixup round
 
 The round is the one trusted GitHub feedback starts:
 
 1. The Gateway sends the implementer turn with the exact feedback and the prior candidate commit, waking the sleeping task instance first.
-2. The [delivery check](/concepts/tasks#checks-before-review) requires a changed commit. Orbit runs the configured Project check and ordered objective commands or applicable command deliverables.
+2. The [delivery check](/concepts/tasks#checks-before-review) requires a changed commit. Orbit runs the configured Project check and ordered objective commands.
 3. A fresh independent reviewer inspects the checked commit with read-only access. The reviewer can compare the candidate with the task base, the head before this fixup and any rejected commit in the round. Rejections and retries within this round keep that conversation and its evidence. The next fixup opens another conversation.
 4. When the reviewer approves, the task returns to `waiting_for_review`, the new commit is pushed to the same branch without force and published to the same pull request, and `hub.head_sha` names the new head.
 

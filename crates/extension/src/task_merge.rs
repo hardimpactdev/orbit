@@ -157,7 +157,7 @@ pub struct GitHubFeedback {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FeedbackAdmission {
-    /// The delivery created a fix-up subtask.
+    /// The task recorded a repair request.
     Recorded,
     /// This source already has a fix-up that is still in progress.
     Pending,

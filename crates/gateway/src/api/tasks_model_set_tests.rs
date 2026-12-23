@@ -208,7 +208,7 @@ fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application 
                     "line_diff": {"Ok": {"threadId": thread, "turns": 1, "files": 1, "additions": 1, "deletions": 0}},
                 }))
             }
-            action::INSTANCE_CHECK if params.get("objectives").is_some() => {
+            action::INSTANCE_CHECK if params["objectives"][0]["id"]=="api" => {
                 assert!(params["command"].is_null());
                 assert_eq!(params["objectives"],json!([{"id":"api","command":"test -f fixed","directory":"app"}]));
                 let failed = params["candidate_commit"] == C1;
@@ -231,7 +231,7 @@ fn delivery(commit: &str) -> Value {
     json!({
         "candidate_commit": commit,
         "check_results": [{"command": "cargo test", "status": "passed"}],
-        "verification_summary": "Targeted checks passed.",
+        "objective_evidence":[{"id":"tests","evidence":"Verified tests"}],"verification_summary": "Targeted checks passed.",
     })
 }
 
@@ -503,7 +503,7 @@ async fn gateway(app: &Application) -> (TestState, i64) {
 async fn todo(s: &TestState, project: i64, title: &str) -> Value {
     super::create_unqueued(
         s,
-        json!({"project_id": project, "title": title, "status": "todo", "brief": READY, "deliverables": command()}),
+        json!({"project_id": project, "title": title, "status": "todo", "brief": READY, "objectives":command()}),
     )
     .await["id"]
         .clone()
@@ -558,7 +558,7 @@ async fn a_task_choice_reaches_the_next_relay_request_of_its_role_and_survives_a
         // In backlog, so the restart's sweep of todo tasks does not start it.
         let (status, reply) = create(
             &s,
-            json!({"project_id": project, "title": "Fix", "brief": READY, "deliverables": command()}),
+            json!({"project_id": project, "title": "Fix", "brief": READY, "objectives":command()}),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{reply}");
@@ -1307,14 +1307,8 @@ async fn refusals_change_nothing() {
         );
 
         // A subtask has no agents of its own.
-        let (status, reply) = create(&s, json!({
-            "project_id": project, "title": "Split", "brief": READY, "status": "todo", "subtasks": [
-                {"title": "First", "brief": "**Slice:** the table", "deliverables": command()},
-                {"title": "Second", "brief": "**Slice:** the page", "deliverables": command()},
-            ],
-        })).await;
-        assert_eq!(status, StatusCode::CREATED, "{reply}");
-        let slice = show(&s, &reply["data"]["id"]).await["subtasks"][0]["id"].clone();
+        let historical = super::backlog_task(&s, project).await;
+        let slice = super::historical_child(&historical, 1).await;
         let (status, reply) = put(&s, &slice, "implementer", valid.clone()).await;
         assert_eq!(
             (status, code(&reply)),

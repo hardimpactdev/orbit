@@ -1,7 +1,7 @@
 # Explicit wake of a task's sleeping task instance (`task:wake`, POST /api/v1/tasks/{task}/wake and MCP `task-wake`),
 # and the passive reads that report `hub.instance_state`: reads report `unassigned` for a task that never reserved a
 # task instance, offer no `wake` action, and start nothing however often they run. The command validates its body,
-# refuses every caller without Gateway access, a subtask, an unknown task and every task whose task instance is not
+# refuses every caller without Gateway access, a backlog task, an unknown task and every task whose task instance is not
 # eligible, over HTTP and MCP with the same status and code. Refusals start no Operation, record no request_id and
 # change nothing on the task. Both fields of the body are required: `request_id` and `instance_id`, the ID of the task
 # instance the caller saw in a read's `hub.instance_id` (null for an unassigned task, an unbound copy and a task that is
@@ -236,14 +236,14 @@ cases:
                   - {path: data.hub.instance_id, is_null: true}
                   - {path: data.hub.available_actions, not_contains: wake}
 
-  - id: wake-refuses-a-subtask-and-leaves-the-group-unchanged
+  - id: wake-refuses-a-backlog-task-and-leaves-the-group-unchanged
     batch: enrolled-nodes
     exclusive: true
     covers:
-      - "POST /api/v1/tasks/{task}/wake refuses a subtask with 409 tasks.subtask_lifecycle; a group is woken only at its top-level task"
-      - "MCP task-wake refuses a subtask with isError and tasks.subtask_lifecycle"
-      - "the refusal starts no Operation and leaves the group and its subtask unchanged"
-    summary: Verify task:wake refuses a subtask over HTTP and MCP and reports the backlog group as unassigned.
+      - "POST /api/v1/tasks/{task}/wake refuses a backlog task with 409 tasks.instance_unavailable; a group is woken only at its top-level task"
+      - "MCP task-wake refuses a backlog task with isError and tasks.instance_unavailable"
+      - "the refusal starts no Operation and leaves the group unchanged"
+    summary: Verify task:wake refuses a backlog task over HTTP and MCP and reports the backlog group as unassigned.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -254,6 +254,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Proof wake group
                 brief: Verify that a wake applies to a group only at its top-level task.
@@ -264,34 +265,18 @@ cases:
                 request: none
                 json:
                   - {path: data.status, equals: backlog}
-          - api:
-              method: POST
-              path: tasks
-              body: {parent_id: "${group_id}", title: Proof wake slice, brief: Verify that a slice takes no wake.}
-              save:
-                data.id: slice_id
-              expect:
-                status: 201
-                request: none
-                json:
-                  - {path: data.parent_id, equals: "${group_id}"}
         expect: []
       - act:
           - api:
               method: POST
-              path: "tasks/${slice_id}/wake"
+              path: "tasks/${group_id}/wake"
               body: {request_id: 8e2b4d6f-1a3c-4e5f-9b7d-2c4e6a8b0d01, instance_id: 1}
-              expect: {status: 409, code: tasks.subtask_lifecycle, request: none}
+              expect: {status: 409, code: tasks.instance_unavailable, request: none}
           - mcp:
               tool: task-wake
-              arguments: {task: "${slice_id}", request_id: 8e2b4d6f-1a3c-4e5f-9b7d-2c4e6a8b0d01, instance_id: 1}
+              arguments: {task: "${group_id}", request_id: 8e2b4d6f-1a3c-4e5f-9b7d-2c4e6a8b0d01, instance_id: 1}
               is_error: true
-              expect: {status: 200, code: tasks.subtask_lifecycle, request: none}
-          - api:
-              method: POST
-              path: "tasks/${group_id}/wake"
-              body: {request_id: 8e2b4d6f-1a3c-4e5f-9b7d-2c4e6a8b0d02, instance_id: 1}
-              expect: {status: 409, code: tasks.instance_unavailable, request: none}
+              expect: {status: 200, code: tasks.instance_unavailable, request: none}
         expect:
           - unchanged: {since: act, what: [operations]}
           - api:
@@ -302,7 +287,7 @@ cases:
                 request: none
                 json:
                   - {path: data.status, equals: backlog}
-                  - {path: data.subtasks, len: 1}
+                  - {path: data.subtasks, len: 0}
                   - {path: data.hub.instance_state, equals: unassigned}
                   - {path: data.hub.instance_id, is_null: true}
                   - {path: data.hub.available_actions, not_contains: wake}

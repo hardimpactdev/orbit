@@ -82,23 +82,16 @@ fn hint(task: i64, head: &str) -> TaskPublished {
 
 /// `group`'s reviewer approved `head` in its agent run `run`, and it is not published yet.
 async fn approve(group: &Row, head: &str, run: &str) {
-    let mut workflow = queue(
-        group,
-        group,
-        TaskOrchestration::default(),
-        Role::Reviewer,
-        Some(commit(head)),
-        "Review.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(group, Role::Reviewer, Some(commit(head)), "Review.")
+        .await
+        .unwrap();
     let Step::Agent(active) = &workflow.step else {
         panic!("expected the reviewer")
     };
     let review: Review = serde_json::from_value(json!({
         "verdict": "approved",
         "commit": head,
-        "blocking_findings": [],
+        "blocking_findings": [], "objective_evidence":[{"id":"test","evidence":"Reviewed checkout"}],
         "title": "Fix checkout",
         "body": "Describe what changed.",
     }))
@@ -108,7 +101,7 @@ async fn approve(group: &Row, head: &str, run: &str) {
         .unwrap();
     workflow.step = Step::Approved(commit(head));
     store::save(group.id, &workflow).await.unwrap();
-    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+    store::progress(group.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
 }

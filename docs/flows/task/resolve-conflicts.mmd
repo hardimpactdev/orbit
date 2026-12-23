@@ -151,7 +151,7 @@ sequenceDiagram
       %%> - Resolve conflicts resumes the saved turn as above
     else delivery receipt
       I-->>G: Delivery receipt<br/>candidate commit
-      G->>I: tasks.check · verify both ancestors<br/>configured Project check · objectives or applicable deliverables
+      G->>I: tasks.check · verify both ancestors<br/>configured Project check · objectives
       %%> Checks:
       %%> - the candidate has both the pinned head and the pinned base as ancestors; a candidate without both, or equal to the pinned head, fails the check and goes back to the implementer
       %%> - three failed repairs in a row stop the round with `needs_attention` `check_failed`; nothing is pushed and the pull request keeps its head

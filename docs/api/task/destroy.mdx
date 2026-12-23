@@ -2,7 +2,7 @@
 title: "task:destroy"
 sidebarTitle: "task:destroy"
 openapi: "/openapi.json DELETE /api/v1/tasks/{task}"
-description: "Delete an unreserved todo task or a backlog subtask."
+description: "Delete an unreserved todo task."
 ---
 
 Delete a top-level task only while it is in `todo` and provisioning has not reserved it. This includes unreserved waits for blockers or capacity. To keep the queue position, [edit the task](/api/task/update) instead. A successful deletion returns the deleted record.
@@ -18,15 +18,14 @@ curl -s -X DELETE "$GATEWAY/api/v1/tasks/2"
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-destroy` when `tasks` is enabled.
 - **Reservation.** A null `instance_id` does not prove a task is unreserved. A reserved todo task refuses deletion with `409 tasks.provisioning`. Use [task:cancel](/api/task/cancel) to stop it. A top-level backlog task also takes cancellation instead of deletion.
 - **Dependencies.** After commit, Orbit emits `task.deleted` and rechecks waiting tasks. Dependants retain the deleted ID with a null status and show `blocker_ended`. Remove or replace the missing ID with [task:update](/api/task/update). Reuse of that ID cannot satisfy the dependency.
-- **Subtasks.** Delete an individual subtask only while its parent is in backlog. Later siblings move up one position.
 
 ## Error codes
 
 | Status | Code | Meaning |
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
-| `404` | `not_found` | Task or subtask not found. |
+| `404` | `not_found` | Task not found. |
 | `409` | `extension.disabled` | The tasks extension is off. |
 | `409` | `tasks.provisioning` | Provisioning reserved the task, even if `instance_id` is null. |
-| `409` | `tasks.not_a_subtask`, `tasks.not_in_backlog` | The top-level task is outside todo or the subtask parent left backlog. |
+| `409` | `tasks.not_ready` | Only a task in todo can be deleted. |
 | `422` | `validation_failed` | Invalid task identifier. |

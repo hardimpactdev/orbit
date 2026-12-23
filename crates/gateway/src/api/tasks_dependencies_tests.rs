@@ -24,7 +24,7 @@ async fn blocked(s: &TestState, project: i64, blockers: &[&Value]) -> Value {
     let (status, body) = create(
         s,
         json!({"project_id": project, "title": "Builds on it", "brief": super::READY,
-            "deliverables": super::command(), "blocked_by": blockers}),
+            "objectives":super::command(), "blocked_by": blockers}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");

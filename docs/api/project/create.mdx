@@ -24,7 +24,7 @@ description: "Create a Project record in the Gateway."
   - **`generic` Projects**:
     - `node`: optional name of an existing registered node (at most one generic Project per node).
     - `repository_url`, `source_access`, `default_branch`, and `root` are not allowed.
-- **Tasks settings**: `task_orchestration`, `task_pr_mode`, `task_check`, and `task_runner` are not create fields, so sending one returns `422`. Set them with [`project:update`](/api/project/update) once the Project exists.
+- **Tasks settings**: `task_models`, `task_check`, and `task_runner` are not create fields, so sending one returns `422`. Set them with [`project:update`](/api/project/update) once the Project exists.
 - **Idempotent retries**: Repeating `POST /api/v1/projects` with the same `slug` and matching creation fields returns HTTP `200 OK` with the existing Project. An omitted `code` matches the stored code, an omitted `default_branch` matches the stored branch, and an omitted or `null` `instructions` matches whatever is stored. Sending different fields (including different `instructions` text) for an existing `slug` returns `409` (`project.identity_conflict`).
 
 ## Flow

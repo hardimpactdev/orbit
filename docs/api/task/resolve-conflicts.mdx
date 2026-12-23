@@ -46,7 +46,7 @@ A round belongs to one task, pull request, head commit and base commit. The Gate
 
 1. The Gateway records the round and moves the task to `running`. From this moment the old head no longer counts as an approved head for merging, and the merge queue refuses the pull request while the round is pending.
 2. The Node fetches the pinned base commit into the task's original Instance. The task's existing implementer, in the same Conn conversation, merges it into the pinned head on the task's branch, resolves the conflicts and delivers a new commit.
-3. The [delivery check](/concepts/tasks#checks-before-review) verifies both pinned commits are ancestors of the new commit and rejects an unchanged head. The configured Project check and any objective commands or applicable command deliverables must pass.
+3. The [delivery check](/concepts/tasks#checks-before-review) verifies both pinned commits are ancestors of the new commit and rejects an unchanged head. The configured Project check and all objective commands must pass.
 4. A fresh independent reviewer reviews the merge. The round is its own piece of work for the [review round limit](/concepts/tasks#review-rounds-have-a-limit), so the third rejection stops it with `review_limit`.
 5. Approval returns the task to `waiting_for_review`. The Gateway pushes to the same pull request only while the branch still has the pinned head.
 

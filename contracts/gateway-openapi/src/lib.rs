@@ -204,6 +204,10 @@ pub fn assemble(
         *slot = schema.clone();
     }
 
+    if let Some(input) = schemas.get_mut("TaskObjectiveInput") {
+        *input = components::objective_input();
+    }
+
     // The schema discovery probe replaces whole components with placeholders.
     if let Some(properties) = schemas
         .get_mut("Task")

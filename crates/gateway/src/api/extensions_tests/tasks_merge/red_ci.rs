@@ -7,7 +7,7 @@ use axum::http::Method;
 use super::reconcile::tick;
 use super::webhook::{
     TRUSTED, accepted, admission_refusal, check_run, deliver_signed, feedback_group, operations,
-    red_ci_node_order, red_ci_task, subtasks,
+    red_ci_node_order, red_ci_task, repairs,
 };
 use super::*;
 
@@ -58,7 +58,7 @@ async fn rounds_settled(app: &Application, tasks: &[i64]) {
 }
 
 /// The shared repairs as `(check_name, base_sha, task_id, finished)`, oldest first.
-async fn repairs() -> Vec<(String, String, i64, bool)> {
+async fn shared_repairs() -> Vec<(String, String, i64, bool)> {
     db::sql(
         "SELECT check_name, base_sha, task_id, finished_at IS NOT NULL FROM task_main_repairs ORDER BY id",
     )
@@ -113,7 +113,7 @@ async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "scheduled").await;
         rounds_settled(&app, &[task]).await;
 
-        let work = subtasks(&s, task).await;
+        let work = repairs(&s, task).await;
         assert_eq!(work.len(), 1);
         let brief = work[0]["brief"].as_str().unwrap();
         // Every failing check is listed with its details page; the summary job's log is never read for concrete jobs.
@@ -175,11 +175,11 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
         tick().await;
         crate::extensions::settle_background().await;
         for &task in &tasks {
-            assert!(subtasks(&s, task).await.is_empty());
+            assert!(repairs(&s, task).await.is_empty());
             assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
         }
         assert!(operations("tasks.feedback_dispatch").await.is_empty());
-        let opened = repairs().await;
+        let opened = shared_repairs().await;
         let [(check, sha, repair, false)] = opened.as_slice() else {
             panic!("one active repair: {opened:?}");
         };
@@ -187,6 +187,12 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
         assert_eq!(operations("tasks.main_repair").await.len(), 1);
         let shown = task_brief(&s, *repair).await;
         assert_eq!(shown["title"], "Repair lint on main");
+            assert_eq!(shown["objectives"][0]["id"],"review");
+            assert!(shown["objectives"][0]["verify_note"].is_string());
+            assert_eq!(shown["brief_review"]["state"],"approved");
+            assert_eq!(shown["brief_review"]["verdict"]["reviewer"],"system:create_ready");
+            assert_eq!(shown["subtasks"],json!([]));
+            assert!(shown["deliverables"].is_null());
         let brief = shown["brief"].as_str().unwrap();
         assert!(brief.contains(BASE) && brief.contains("error: lint broke main"), "{brief}");
         assert!(brief.contains("actions/runs/7/job/9000"), "{brief}");
@@ -206,9 +212,9 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
         .unwrap();
         tick().await;
         rounds_settled(&app, &tasks).await;
-        assert_eq!(subtasks(&s, tasks[0]).await.len(), 1);
+        assert_eq!(repairs(&s, tasks[0]).await.len(), 1);
         for &task in &tasks[1..] {
-            assert!(subtasks(&s, task).await.is_empty());
+            assert!(repairs(&s, task).await.is_empty());
             assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
         }
 
@@ -217,14 +223,14 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
         tick().await;
         rounds_settled(&app, &tasks).await;
         for &task in &tasks {
-            let work = subtasks(&s, task).await;
+            let work = repairs(&s, task).await;
             assert_eq!(work.len(), 1, "{work:?}");
             assert_ne!(admission_refusal(&s, task).await, MAIN_RED);
         }
-        let brief = subtasks(&s, tasks[1]).await[0]["brief"].as_str().unwrap().to_owned();
+        let brief = repairs(&s, tasks[1]).await[0]["brief"].as_str().unwrap().to_owned();
         assert!(brief.contains("lint (failure)") && brief.contains("test (failure)"), "{brief}");
         assert_eq!(operations("tasks.main_repair").await.len(), 1);
-        assert_eq!(repairs().await.len(), 2);
+        assert_eq!(shared_repairs().await.len(), 2);
         assert_operations_hold_none_of(&[ACTIONS_TOKEN, TOKEN]).await;
     })
     .await;
@@ -272,22 +278,22 @@ async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_o
         }
         tick().await;
         crate::extensions::settle_background().await;
-        let [(_, _, first, false)] = repairs().await[..] else {
+        let [(_, _, first, false)] = shared_repairs().await[..] else {
             panic!("one active repair");
         };
 
         // Cancelling the repair task ends the repair through Tasks' notification.
         cancel_repair(&app, &s, first).await;
-        assert!(repairs().await[0].3, "the repair ended");
+        assert!(shared_repairs().await[0].3, "the repair ended");
         assert_eq!(operations("tasks.main_repair_finish").await.len(), 1);
 
         // Main is still red at the same commit: its one repair is spent, and the pull requests keep waiting.
         tick().await;
         crate::extensions::settle_background().await;
-        assert_eq!(repairs().await.len(), 1);
+        assert_eq!(shared_repairs().await.len(), 1);
         assert_eq!(operations("tasks.main_repair").await.len(), 1);
         for &task in &tasks {
-            assert!(subtasks(&s, task).await.is_empty());
+            assert!(repairs(&s, task).await.is_empty());
             assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
         }
 
@@ -299,7 +305,7 @@ async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_o
         }
         tick().await;
         crate::extensions::settle_background().await;
-        let opened = repairs().await;
+        let opened = shared_repairs().await;
         let [_, (_, _, second, false)] = opened.as_slice() else {
             panic!("a second active repair: {opened:?}");
         };
@@ -322,7 +328,7 @@ async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_o
             .await
             .unwrap();
         crate::extensions::reconcile_runtime("tasks").await;
-        assert!(repairs().await.iter().all(|repair| repair.3));
+        assert!(shared_repairs().await.iter().all(|repair| repair.3));
     })
     .await;
 }
@@ -343,7 +349,7 @@ async fn pull_requests_held_by_an_ended_repair_wait_for_main_to_settle_then_merg
         }
         tick().await;
         crate::extensions::settle_background().await;
-        let [(_, _, repair, false)] = repairs().await[..] else {
+        let [(_, _, repair, false)] = shared_repairs().await[..] else {
             panic!("one active repair");
         };
 
@@ -357,7 +363,7 @@ async fn pull_requests_held_by_an_ended_repair_wait_for_main_to_settle_then_merg
         tick().await;
         crate::extensions::settle_background().await;
         for &task in &tasks {
-            assert!(subtasks(&s, task).await.is_empty());
+            assert!(repairs(&s, task).await.is_empty());
             assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
         }
 
@@ -372,7 +378,7 @@ async fn pull_requests_held_by_an_ended_repair_wait_for_main_to_settle_then_merg
         tick().await;
         rounds_settled(&app, &tasks).await;
         for &task in &tasks {
-            let work = subtasks(&s, task).await;
+            let work = repairs(&s, task).await;
             assert_eq!(work.len(), 1, "{work:?}");
             let brief = work[0]["brief"].as_str().unwrap();
             assert!(
@@ -411,7 +417,7 @@ async fn an_ended_repair_releases_the_pull_requests_once_main_is_green_without_a
         }
         tick().await;
         crate::extensions::settle_background().await;
-        let [(_, _, repair, false)] = repairs().await[..] else {
+        let [(_, _, repair, false)] = shared_repairs().await[..] else {
             panic!("one active repair");
         };
 
@@ -425,7 +431,7 @@ async fn an_ended_repair_releases_the_pull_requests_once_main_is_green_without_a
         for _ in 0..400 {
             let mut started = 0;
             for &task in &tasks {
-                started += usize::from(!subtasks(&s, task).await.is_empty());
+                started += usize::from(!repairs(&s, task).await.is_empty());
             }
             if started == tasks.len() {
                 break;
@@ -434,7 +440,7 @@ async fn an_ended_repair_releases_the_pull_requests_once_main_is_green_without_a
         }
         rounds_settled(&app, &tasks).await;
         for &task in &tasks {
-            let work = subtasks(&s, task).await;
+            let work = repairs(&s, task).await;
             assert_eq!(work.len(), 1, "{work:?}");
             assert!(
                 work[0]["brief"]
@@ -473,7 +479,7 @@ async fn a_failure_rerun_green_admits_the_head_and_keeps_the_failure_as_evidence
         }});
         deliver_signed(&s, "check_run", &red).await;
         rounds_settled(&app, &[task]).await;
-        assert!(subtasks(&s, task).await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
         assert!(operations("tasks.feedback_dispatch").await.is_empty());
         assert!(github.lock().unwrap().queued.contains(&61));
         assert_ne!(
@@ -485,7 +491,7 @@ async fn a_failure_rerun_green_admits_the_head_and_keeps_the_failure_as_evidence
         deliver_signed(&s, "check_run", &red).await;
         tick().await;
         rounds_settled(&app, &[task]).await;
-        assert!(subtasks(&s, task).await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
         assert_eq!(
             github.lock().unwrap().queued.iter().filter(|&&pr| pr == 61).count(),
             1
@@ -526,7 +532,7 @@ async fn rounds_started(s: &TestState, tasks: &[i64]) {
     for _ in 0..400 {
         let mut started = 0;
         for &task in tasks {
-            started += usize::from(!subtasks(s, task).await.is_empty());
+            started += usize::from(!repairs(s, task).await.is_empty());
         }
         if started == tasks.len() {
             return;
@@ -545,7 +551,7 @@ async fn held_group(s: &TestState, github: &MockGitHub) -> ([i64; 3], i64) {
     }
     tick().await;
     crate::extensions::settle_background().await;
-    let [(_, _, repair, false)] = repairs().await[..] else {
+    let [(_, _, repair, false)] = shared_repairs().await[..] else {
         panic!("one active repair");
     };
     for &task in &tasks {
@@ -556,7 +562,7 @@ async fn held_group(s: &TestState, github: &MockGitHub) -> ([i64; 3], i64) {
 
 async fn assert_released(s: &TestState, tasks: &[i64]) {
     for &task in tasks {
-        let work = subtasks(s, task).await;
+        let work = repairs(s, task).await;
         assert_eq!(work.len(), 1, "{work:?}");
         let brief = work[0]["brief"].as_str().unwrap();
         assert!(
@@ -593,7 +599,7 @@ async fn a_check_main_skipped_releases_held_pull_requests_without_resetting_the_
         tick().await;
         crate::extensions::settle_background().await;
         for &task in &tasks {
-            assert!(subtasks(&s, task).await.is_empty());
+            assert!(repairs(&s, task).await.is_empty());
             assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
         }
 
@@ -619,7 +625,7 @@ async fn a_held_pull_request_keeps_waiting_through_a_pending_rerun_and_a_failed_
             tick().await;
             crate::extensions::settle_background().await;
             for &task in &tasks {
-                assert!(subtasks(&s, task).await.is_empty());
+                assert!(repairs(&s, task).await.is_empty());
                 assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
             }
         };
@@ -718,7 +724,7 @@ async fn a_red_ci_eviction_waits_for_its_destroyed_group_before_an_eviction_roun
         };
         let rounds = async |task: i64| {
             rounds_settled(&app, &[task]).await;
-            subtasks(&s, task).await
+            repairs(&s, task).await
         };
         let group_round = |work: Vec<Value>| {
             assert_eq!(work.len(), 1, "{work:?}");
@@ -763,7 +769,7 @@ async fn a_red_ci_eviction_waits_for_its_destroyed_group_before_an_eviction_roun
         assert!(brief.contains("- merge_queue (CI_FAILURE)"), "{brief}");
         assert!(!brief.contains("rerun"), "{brief}");
         for &task in &tasks {
-            assert_eq!(subtasks(&s, task).await.len(), 1);
+            assert_eq!(repairs(&s, task).await.len(), 1);
         }
         assert!(github.lock().unwrap().queued.is_empty());
     })
@@ -809,7 +815,7 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
             deliver_signed(&s, "merge_group", &destroyed(number)).await;
             rounds_settled(&app, &[task]).await;
             assert_eq!(enqueues(number), 0, "pr {number}");
-            assert!(subtasks(&s, task).await.is_empty());
+            assert!(repairs(&s, task).await.is_empty());
             assert_eq!(
                 admission_refusal(&s, task).await,
                 "tasks.pr_merge.dequeue_pending"
@@ -824,7 +830,7 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
         deliver_signed(&s, "pull_request", &dequeued(61, "CI_FAILURE")).await;
         rounds_settled(&app, &[tasks[0]]).await;
         assert_eq!(enqueues(61), 0);
-        let work = subtasks(&s, tasks[0]).await;
+        let work = repairs(&s, tasks[0]).await;
         assert_eq!(work.len(), 1, "{work:?}");
         let brief = work[0]["brief"].as_str().unwrap();
         assert!(
@@ -846,7 +852,7 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
         rounds_settled(&app, &[tasks[2]]).await;
         assert_eq!(enqueues(63), 1);
         assert_eq!(enqueues(61) + enqueues(62), 0);
-        assert!(subtasks(&s, tasks[1]).await.is_empty());
+        assert!(repairs(&s, tasks[1]).await.is_empty());
 
         // A second queue cycle of the same head, again destroyed before its dequeue: the earlier `QUEUE_CLEARED` no
         // longer applies, so the head waits for this cycle's reason and is never queued in between.
@@ -864,7 +870,7 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
         deliver_signed(&s, "pull_request", &dequeued(63, "CI_FAILURE")).await;
         rounds_settled(&app, &[tasks[2]]).await;
         assert_eq!(enqueues(63), 1);
-        let work = subtasks(&s, tasks[2]).await;
+        let work = repairs(&s, tasks[2]).await;
         assert_eq!(work.len(), 1, "{work:?}");
         assert!(
             work[0]["brief"]
@@ -899,7 +905,7 @@ async fn a_red_ci_eviction_with_no_failing_group_check_starts_an_eviction_round(
         }});
         deliver_signed(&s, "pull_request", &dequeued).await;
         rounds_settled(&app, &[task]).await;
-        assert!(subtasks(&s, task).await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
         assert_eq!(
             admission_refusal(&s, task).await,
             "tasks.pr_merge.failed_check"
@@ -907,7 +913,7 @@ async fn a_red_ci_eviction_with_no_failing_group_check_starts_an_eviction_round(
 
         deliver_signed(&s, "merge_group", &destroyed).await;
         rounds_settled(&app, &[task]).await;
-        let work = subtasks(&s, task).await;
+        let work = repairs(&s, task).await;
         assert_eq!(work.len(), 1, "{work:?}");
         let brief = work[0]["brief"].as_str().unwrap();
         assert!(
@@ -922,7 +928,7 @@ async fn a_red_ci_eviction_with_no_failing_group_check_starts_an_eviction_round(
         // The same head never starts a second round, and stays out of the queue.
         tick().await;
         rounds_settled(&app, &[task]).await;
-        assert_eq!(subtasks(&s, task).await.len(), 1);
+        assert_eq!(repairs(&s, task).await.len(), 1);
         assert!(!github.lock().unwrap().queued.contains(&61));
     })
     .await;
@@ -953,7 +959,7 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
         rounds_settled(&app, &[task]).await;
         // The head is not green yet: its own rerun may still fail, so the group's failure starts nothing, and the head
         // has no conclusive CI result.
-        assert!(subtasks(&s, task).await.is_empty());
+        assert!(repairs(&s, task).await.is_empty());
         assert_eq!(first_ci(task).await, None);
 
         // Once the head settled green, the group's failure starts the head's round.
@@ -964,7 +970,7 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
             first_ci(task).await,
             Some((HEAD.to_owned(), "passed".to_owned(), None))
         );
-        let work = subtasks(&s, task).await;
+        let work = repairs(&s, task).await;
         assert_eq!(work.len(), 1);
         let brief = work[0]["brief"].as_str().unwrap();
         assert!(brief.contains(&format!("CI failed on merge queue group {GROUP} while the published head {HEAD} itself was green")), "{brief}");
@@ -975,7 +981,7 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
         deliver_signed(&s, "merge_group", &destroyed).await;
         tick().await;
         rounds_settled(&app, &[task]).await;
-        assert_eq!(subtasks(&s, task).await.len(), 1);
+        assert_eq!(repairs(&s, task).await.len(), 1);
         assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
     })
     .await;
@@ -999,10 +1005,10 @@ async fn red_ci_on_a_head_the_task_did_not_publish_opens_no_shared_repair() {
         }
         tick().await;
         crate::extensions::settle_background().await;
-        assert!(repairs().await.is_empty());
+        assert!(shared_repairs().await.is_empty());
         assert!(operations("tasks.main_repair").await.is_empty());
         for &task in &tasks {
-            assert!(subtasks(&s, task).await.is_empty());
+            assert!(repairs(&s, task).await.is_empty());
             assert_ne!(admission_refusal(&s, task).await, MAIN_RED);
         }
     })
@@ -1125,7 +1131,7 @@ async fn a_cancelled_job_holds_admission_without_a_round_until_a_green_rerun_adm
             tick().await;
             crate::extensions::settle_background().await;
             for &task in &tasks {
-                assert!(subtasks(&s, task).await.is_empty(), "task {task}");
+                assert!(repairs(&s, task).await.is_empty(), "task {task}");
                 assert_eq!(admission_refusal(&s, task).await, CI_INFRA_FAILURE);
             }
             assert!(operations("tasks.feedback_dispatch").await.is_empty());
@@ -1160,7 +1166,7 @@ async fn a_cancelled_job_holds_admission_without_a_round_until_a_green_rerun_adm
         let queued = github.lock().unwrap().queued.clone();
         for (number, &task) in (61..).zip(&tasks) {
             assert!(queued.contains(&number), "pr {number}: {queued:?}");
-            assert!(subtasks(&s, task).await.is_empty(), "task {task}");
+            assert!(repairs(&s, task).await.is_empty(), "task {task}");
             assert_eq!(
                 admission_refusal(&s, task).await,
                 Value::Null,
@@ -1197,9 +1203,9 @@ async fn a_real_failure_on_the_rerun_after_ci_infrastructure_starts_the_round_an
         rounds_started(&s, &tasks).await;
         rounds_settled(&app, &tasks).await;
         for &task in &tasks {
-            let work = subtasks(&s, task).await;
+            let work = repairs(&s, task).await;
             assert_eq!(work.len(), 1, "task {task}: {work:?}");
-            assert_eq!(work[0]["title"], "Fix red CI");
+            assert_eq!(work[0]["current"], true);
             let brief = work[0]["brief"].as_str().unwrap();
             assert!(
                 brief.contains("Gateway API contract and decode-check (failure)"),
@@ -1241,7 +1247,7 @@ async fn a_real_failure_the_task_ignores_after_ci_infrastructure_ends_the_wait()
         tick().await;
         crate::extensions::settle_background().await;
         for &task in &tasks {
-            assert!(subtasks(&s, task).await.is_empty(), "task {task}");
+            assert!(repairs(&s, task).await.is_empty(), "task {task}");
             assert_eq!(
                 admission_refusal(&s, task).await,
                 "tasks.pr_merge.ci_not_green"

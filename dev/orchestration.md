@@ -5,7 +5,7 @@ These rules apply to Orbit implementation, review and documentation. `AGENTS.orb
 Two kinds of review exist, and their rules differ:
 
 - **Family reviews** are manual. An orchestrator starts them for a family or slice. The rules under [Reviews](#reviews-1-pass-blockers-only) and [Machine routing and concurrency](#machine-routing-and-concurrency) apply to them: one fresh static reviewer, no Cargo builds, at most 2 passes, and the model policy listed there.
-- **Task reviews** are automated. `crates/ext-tasks` runs them for each Orbit task. By default one reviewer agent serves the whole task, as the Project's `task_orchestration` setting says. After the third change request on the same work, the task stops with `needs_attention` `review_limit` and waits for `task:start`. `ext-tasks` picks the implementer and reviewer models. The rules in this file do not change task reviews.
+- **Task reviews** are automated. `crates/ext-tasks` runs them for each Orbit task. One implementer delivers the full objective checklist. Each repair uses that conversation and gets a fresh read-only review after the candidate passes its checks. After the third change request on the same work, the task stops with `needs_attention` `review_limit` and waits for `task:start`. `ext-tasks` picks the implementer and reviewer models. The rules in this file do not change task reviews.
 
 ## Feature workflow
 

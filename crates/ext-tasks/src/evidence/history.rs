@@ -19,8 +19,8 @@ use orbit_extension::{Caller, Host, HostResult, Refusal};
 use serde_json::{Map, Value, json};
 
 use crate::conversations::{self, AttemptScope, StoredExport};
-use crate::deliverable::Errors;
 use crate::tasks;
+use crate::validation::Errors;
 
 /// Attempts a page holds when `limit` is absent.
 pub(crate) const PAGE_DEFAULT: usize = 5;

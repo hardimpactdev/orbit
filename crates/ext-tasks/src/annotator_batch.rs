@@ -20,13 +20,14 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use orbit_extension::{Caller, ConnEnvironmentAccess, Host, Refusal};
+use orbit_hub_operations::task::TaskObjective;
 use serde_json::{Map, Value, json};
 
 use crate::annotation::{self, ANNOTATIONS_MAX, Arrival, Route, Stage};
-use crate::deliverable::{Deliverable, Errors};
 use crate::reservation::BATCH_MAX;
 use crate::tasks::{self, BRIEF_MAX, TITLE_MAX};
 use crate::trim_text;
+use crate::validation::Errors;
 
 /// The body members `task:annotator-batch:create` takes.
 const FIELDS: [&str; 9] = [
@@ -36,7 +37,7 @@ const FIELDS: [&str; 9] = [
     "annotations",
     "title",
     "brief",
-    "deliverables",
+    "objectives",
     "source_environment_id",
     "source_thread_id",
 ];
@@ -62,7 +63,7 @@ struct Batch {
     annotations: String,
     title: Option<String>,
     brief: Option<String>,
-    deliverables: Option<Vec<Deliverable>>,
+    objectives: Option<Vec<TaskObjective>>,
     /// Entry 1's `(environment, thread)`; Entry 2 has none.
     source: Option<(String, String)>,
 }
@@ -112,7 +113,8 @@ fn parse(body: &Value) -> Result<Batch, Refusal> {
             None
         }
     };
-    let batch = tasks::required_text(&mut e, map, "", "batch_id", BATCH_MAX)
+    let batch = e
+        .required_text(map, "", "batch_id", BATCH_MAX)
         .map(|batch| batch.trim().to_owned());
     let entry = match map.get("entry") {
         None | Some(Value::Null) => {
@@ -126,14 +128,10 @@ fn parse(body: &Value) -> Result<Batch, Refusal> {
             None
         }
     };
-    let annotations = tasks::required_text(&mut e, map, "", "annotations", ANNOTATIONS_MAX);
+    let annotations = e.required_text(map, "", "annotations", ANNOTATIONS_MAX);
     let title = optional_text(&mut e, map, "title", TITLE_MAX);
     let brief = optional_text(&mut e, map, "brief", BRIEF_MAX);
-    let deliverables =
-        tasks::optional_deliverables(&mut e, "deliverables", map.get("deliverables"));
-    if deliverables.as_ref().is_some_and(Vec::is_empty) {
-        e.add("deliverables", "must hold at least one deliverable");
-    }
+    let objectives = crate::objective::parse(&mut e, map.get("objectives"));
     let mut source_id = |key: &str| {
         let id = optional_text(&mut e, map, key, SOURCE_ID_MAX)?;
         if valid_source_id(&id) {
@@ -186,7 +184,7 @@ fn parse(body: &Value) -> Result<Batch, Refusal> {
         annotations,
         title,
         brief,
-        deliverables,
+        objectives,
         source,
     })
 }
@@ -298,13 +296,11 @@ fn brief(batch: &Batch) -> String {
     format!("{head}{body}{tail}")
 }
 
-/// The default deliverable of a batch that names none: a review that the batch is addressed.
-fn default_deliverables() -> Vec<Deliverable> {
-    vec![Deliverable::Review {
-        id: "annotations-addressed".into(),
-        description: "Verify every annotation in the batch is addressed without regressions."
-            .into(),
-    }]
+fn default_objectives() -> Vec<TaskObjective> {
+    vec![crate::objective::review(
+        "annotations-addressed",
+        "Verify every annotation in the batch is addressed without regressions.",
+    )]
 }
 
 fn route_name(route: Route) -> &'static str {
@@ -335,10 +331,7 @@ pub(crate) async fn create(
     let batch = parse(body)?;
     let source_link = authorize(&**host, caller, &batch).await?;
     let (title, brief) = (title(&batch), brief(&batch));
-    let deliverables = batch
-        .deliverables
-        .clone()
-        .unwrap_or_else(default_deliverables);
+    let objectives = batch.objectives.clone().unwrap_or_else(default_objectives);
     let project = batch.project;
     // Runs in the reservation's transaction, perhaps more than once: it asks the Host nothing.
     let arrival: Arrival = annotation::arrive(host, project, &batch.id, &batch.annotations, || {
@@ -346,7 +339,7 @@ pub(crate) async fn create(
             project,
             title.clone(),
             brief.clone(),
-            deliverables.clone(),
+            objectives.clone(),
             source_link.clone(),
         )
     })
@@ -397,8 +390,7 @@ mod tests {
         assert!(brief.contains("[The batch was cut here to fit the brief.]"));
         // A fence longer than any tilde run in the batch keeps the brief's own sections.
         assert!(brief.contains("\n~~~~~text\n"), "{brief}");
-        let ready =
-            crate::brief::assert_leaves_backlog(&brief, None, Some(&default_deliverables()), &[]);
+        let ready = crate::brief::assert_leaves_backlog(&brief, Some(&default_objectives()));
         assert!(ready.is_ok(), "{ready:?}");
     }
 
@@ -443,10 +435,10 @@ mod tests {
         );
         let message = refused(json!({
             "project_id": 1, "batch_id": "b", "entry": "annotator",
-            "annotations": "a".repeat(ANNOTATIONS_MAX + 1), "deliverables": [],
+            "annotations": "a".repeat(ANNOTATIONS_MAX + 1), "objectives": [],
         }));
         assert!(
-            message.contains("annotations") && message.contains("deliverables"),
+            message.contains("annotations") && message.contains("objectives"),
             "{message}"
         );
     }

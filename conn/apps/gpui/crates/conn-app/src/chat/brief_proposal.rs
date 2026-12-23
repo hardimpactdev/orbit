@@ -91,6 +91,7 @@ pub(crate) fn draft_submission(
     };
     Ok(TaskDraftSubmission {
         project_id,
+        objectives: proposal.submission_objectives(),
         title: title.to_owned(),
         brief,
         status: Some("backlog".to_owned()),

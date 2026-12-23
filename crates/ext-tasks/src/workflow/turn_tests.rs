@@ -95,7 +95,7 @@ async fn deliver(task: i64, fake: &Arc<Fake>, summary: &str) {
     };
     let file = ReceiptFile::Present(
         json!({
-            "candidate_commit": HEAD, "check_results": [], "verification_summary": summary
+            "candidate_commit": HEAD, "check_results": [], "objective_evidence":[{"id":"test","evidence":"Checked checkout."}], "verification_summary": summary
         })
         .to_string(),
     );

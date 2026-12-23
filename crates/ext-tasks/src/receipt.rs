@@ -34,7 +34,7 @@ fn objective_evidence<'de, D: Deserializer<'de>>(
     let mut ids = std::collections::HashSet::new();
     for report in &reports {
         if report.id.len() > 64
-            || !crate::deliverable::valid_id(&report.id)
+            || !crate::validation::valid_id(&report.id)
             || !ids.insert(&report.id)
         {
             return Err(de::Error::custom(

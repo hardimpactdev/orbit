@@ -37,7 +37,7 @@ sequenceDiagram
     %%> - its restricted task instance is active, awake and free, with no pending or running wake
     %%> - An accepted turn must be terminal. A pending turn qualifies only when held for review_limit or review_blocked. An unacknowledged dispatch stays awake.
     %%> - no Project check (`tasks.check`) runs, and no publication step (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`) is in flight
-    %%> - for an unflagged waiting task: no round waits to start (no open fix-up subtask, no red CI round recorded and not yet run, no merge base fetched and not yet worked)
+    %%> - for an unflagged waiting task: no round waits to start (no pending feedback, no red CI round recorded and not yet run, no merge base fetched and not yet worked)
     %%> - `wake_failed`, `cleanup_failed`, `pull_request_merged`, `agent_question`, `approval`, interactive tasks, and tasks with an unspent automatic `stalled_turn` retry never park
     %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock only to check this again and to record the sleep Operation, which holds the task instance from then on; a first look, usage reading and history capture run before, without the task lock, so a `task:start` or `task:complete` meanwhile is never refused `extension.busy`
     alt work is pending or something runs

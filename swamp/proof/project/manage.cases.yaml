@@ -343,11 +343,11 @@ cases:
       - "name, slug, instructions, mail, nested_fleet or task_orchestration alongside a conversion return 422 validation.failed; code returns 422 project.code_update_separate"
       - "another spelling of a repository another Project owns returns 409 project.repository_identity_conflict"
       - "every refusal leaves project:show identical, the Document folder at its revision and the tasks as they were"
-      - "once its tasks have ended the conversion succeeds with Tasks disabled and keeps id, slug, code, name, instructions, created_at, task_orchestration, Documents and ended tasks"
+      - "once its tasks have ended the conversion succeeds with Tasks disabled and keeps id, slug, code, name, instructions, created_at, Documents and ended tasks"
       - "repeating the conversion returns 200 with the same Project and leaves one Project"
       - "a repository Project never becomes generic again (422 validation.failed)"
     summary: >-
-      A generic Project with a Document, a task_orchestration setting and tasks refuses every incomplete, mixed,
+      A generic Project with a Document, a retired setting refusal and tasks refuses every incomplete, mixed,
       conflicting or busy conversion without a change, then becomes a monorepo in place, keeps its identity and data
       across a retry, and refuses the reverse.
     setup:
@@ -380,11 +380,7 @@ cases:
               method: PATCH
               path: "projects/${vault.slug}"
               body: {task_orchestration: {reviewer_agent: per_subtask}}
-              expect:
-                status: 200
-                request: none
-                json:
-                  - {path: data.task_orchestration.reviewer_agent, equals: per_subtask}
+              expect: {status: 422, code: validation.failed, request: none}
           - api:
               method: POST
               path: "projects/${vault.slug}/documents"
@@ -396,14 +392,14 @@ cases:
           - api:
               method: POST
               path: tasks
-              body: {project_id: "${vault.id}", title: Proof ended task, brief: Ends before the conversion.}
+              body: {objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}], project_id: "${vault.id}", title: Proof ended task, brief: Ends before the conversion.}
               save:
                 data.id: ended_task
               expect: {status: 201, request: none}
           - api:
               method: POST
               path: tasks
-              body: {project_id: "${vault.id}", title: Proof open task, brief: Holds the Project until it ends.}
+              body: {objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}], project_id: "${vault.id}", title: Proof open task, brief: Holds the Project until it ends.}
               save:
                 data.id: open_task
               expect: {status: 201, request: none}
@@ -423,7 +419,6 @@ cases:
                 data.code: before_code
                 data.name: before_name
                 data.created_at: before_created_at
-                data.task_orchestration: before_orchestration
               expect:
                 status: 200
                 request: none
@@ -575,7 +570,6 @@ cases:
                   - {path: data.name, equals: "${before_name}"}
                   - {path: data.instructions, equals: "Keep notes short."}
                   - {path: data.created_at, equals: "${before_created_at}"}
-                  - {path: data.task_orchestration, equals: "${before_orchestration}"}
                   - {path: data.type, equals: monorepo}
                   - {path: data.repository_url, equals: "https://github.com/proof-org/conv-vault.git"}
                   - {path: data.source_access, equals: github_app}

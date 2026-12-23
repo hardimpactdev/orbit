@@ -6,7 +6,6 @@
 //! 3. On a merge round, the candidate must be a new commit holding both the prior PR head and the pinned base.
 //! 4. Run the Project command, if any, as the task agent's account. Offer it a private report file, then read and remove it.
 //! 5. Run objective commands in order, even after ordinary failures. Verify the checkout after each command.
-//! 6. Run command deliverables until the first failure, repeating the checkout guard after each.
 //!
 //! A checkout that differs is the task agent's to fix: a failed check (`exit_code: 1`) that says what differs. A step that
 //! cannot run or read (no repository, Git or the host failing, a missing application folder) is an error, so the Gateway
@@ -20,10 +19,7 @@ use orbit_proto::instance_check::{
     ObjectiveStatus, TIMEOUT,
 };
 
-use orbit_proto::instance_check::{
-    COMMAND_LIMIT, CommandRecord, CommandResult, CommandStatus, DELIVERABLE_LIMIT,
-    REPORTING_COMMANDS,
-};
+use orbit_proto::instance_check::REPORTING_COMMANDS;
 
 /// The most output an answer carries, from the end.
 pub const OUTPUT_BYTES: usize = 16 * 1024;
@@ -91,12 +87,6 @@ impl Checkout {
     }
 }
 
-/// A guest exit status is distinct from the runner stopping the command.
-pub enum TimedRun {
-    Exited(i64, Vec<u8>),
-    Deadline(Vec<u8>),
-}
-
 /// What each platform provides for the stages.
 pub trait Steps {
     /// The physical paths of the workspace and of `application`. An error when either cannot be entered.
@@ -114,13 +104,6 @@ pub trait Steps {
         command: &str,
         timeout: Duration,
     ) -> Result<(i64, Vec<u8>), ActionError>;
-    /// Run with a guest deadline, preserving the command's own exit code even for 124.
-    fn run_limited(
-        &self,
-        folder: &str,
-        command: &str,
-        limit: Duration,
-    ) -> Result<TimedRun, ActionError>;
     /// Stops when the order was cancelled.
     fn checkpoint(&self) -> Result<(), ActionError> {
         Ok(())
@@ -209,102 +192,6 @@ fn remaining(deadline: Instant) -> Result<Duration, ActionError> {
 /// # Errors
 /// What a step answers, and `instance.check_candidate_unavailable` for an application folder outside the workspace.
 pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
-    check_with_limits(steps, order, COMMAND_LIMIT, DELIVERABLE_LIMIT)
-}
-
-fn check_with_limits(
-    steps: &dyn Steps,
-    order: &Check,
-    per_command: Duration,
-    total: Duration,
-) -> Result<Checked, ActionError> {
-    let mut answer = check_candidate(steps, order)?;
-    let deadline = Instant::now() + total;
-    for item in &order.deliverables {
-        let mut result = CommandResult {
-            record: CommandRecord {
-                id: item.id.clone(),
-                command: item.command.clone(),
-                status: CommandStatus::NotRun,
-                exit_code: None,
-                seconds: 0.0,
-            },
-            output: String::new(),
-        };
-        if answer.exit_code == 0 {
-            if item.covered && order.command.is_some() {
-                result.record.status = CommandStatus::Covered;
-            } else {
-                let code = run_deliverable(
-                    steps,
-                    order,
-                    &item.directory,
-                    &mut result,
-                    per_command,
-                    deadline,
-                )?;
-                if code != 0 {
-                    answer.project_exit_code = Some(answer.exit_code);
-                    answer.exit_code = code;
-                }
-            }
-        }
-        answer.deliverables.push(result);
-    }
-    Ok(answer)
-}
-
-/// Keep the process exit code in the record even when checkout drift changes the verdict.
-fn run_deliverable(
-    steps: &dyn Steps,
-    order: &Check,
-    directory: &str,
-    result: &mut CommandResult,
-    per_command: Duration,
-    deadline: Instant,
-) -> Result<i64, ActionError> {
-    steps.checkpoint()?;
-    let (workspace, folder) = steps.resolve(directory)?;
-    if !inside(&workspace, &folder) {
-        return Err(unavailable());
-    }
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let limit = per_command.min(remaining);
-    let began = Instant::now();
-    let ran = if limit.is_zero() {
-        TimedRun::Deadline(Vec::new())
-    } else {
-        steps.run_limited(&folder, &result.record.command, limit)?
-    };
-    result.record.seconds = began.elapsed().as_secs_f64();
-    steps.checkpoint()?;
-    let after = steps
-        .read()?
-        .drift(order.candidate_commit.as_str(), order.branch.as_deref());
-    let (code, output) = match ran {
-        TimedRun::Exited(code, output) => (Some(code), output),
-        TimedRun::Deadline(mut output) => {
-            let reason = if remaining <= per_command {
-                "60-minute total limit for command deliverables"
-            } else {
-                "15-minute per-command limit"
-            };
-            output.extend_from_slice(format!("\nTimed out at the {reason}.\n").as_bytes());
-            (None, output)
-        }
-    };
-    result.record.exit_code = code;
-    let verdict = finish(code.unwrap_or(1), output, None, &after, Vec::new());
-    result.output = verdict.output;
-    result.record.status = if verdict.exit_code == 0 {
-        CommandStatus::Passed
-    } else {
-        CommandStatus::Failed
-    };
-    Ok(verdict.exit_code)
-}
-
-fn check_candidate(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
     let deadline = Instant::now() + TIMEOUT;
     let branch = branch(order)?;
     let commit = order.candidate_commit.as_str();
@@ -473,7 +360,6 @@ mod tests {
     use orbit_proto::instance_check::{Check, Checked, Commit, MergeRound};
     use orbit_proto::instance_check::{CheckStatus, REPORT_BYTES};
     use serde_json::json;
-    use std::time::Duration;
 
     use super::{
         AFTER_FAIL_HEADING, AFTER_PASS_HEADING, BEFORE_HEADING, Checkout, MERGE_ROUND_REFUSED,
@@ -499,7 +385,6 @@ mod tests {
         calls: RefCell<Vec<&'static str>>,
         /// The commands that ran.
         commands: RefCell<Vec<String>>,
-        limited: RefCell<Vec<(String, String, Duration)>>,
         /// The report file the platform provides, and what the command leaves in it.
         report: Option<(&'static str, Vec<u8>)>,
         /// The report files still on disk.
@@ -515,7 +400,6 @@ mod tests {
                 ran: Ok((0, b"ok\n".to_vec())),
                 calls: RefCell::default(),
                 commands: RefCell::default(),
-                limited: RefCell::default(),
                 report: None,
                 files: RefCell::default(),
             }
@@ -558,23 +442,6 @@ mod tests {
             self.ran
                 .clone()
                 .map_err(|code| ActionError::coded(code, "run"))
-        }
-        fn run_limited(
-            &self,
-            folder: &str,
-            command: &str,
-            limit: Duration,
-        ) -> Result<super::TimedRun, ActionError> {
-            self.calls.borrow_mut().push("limited");
-            self.limited
-                .borrow_mut()
-                .push((folder.into(), command.into(), limit));
-            Ok(match command {
-                "slow" => super::TimedRun::Deadline(b"started".to_vec()),
-                "bad" => super::TimedRun::Exited(7, b"failed".to_vec()),
-                "exit 124" => super::TimedRun::Exited(124, Vec::new()),
-                _ => super::TimedRun::Exited(0, b"passed".to_vec()),
-            })
         }
         fn report_file(&self) -> Result<Option<String>, ActionError> {
             self.calls.borrow_mut().push("report_file");
@@ -629,123 +496,6 @@ mod tests {
 
     fn checked(fake: &Fake, order: &Check) -> Checked {
         check(fake, order).unwrap()
-    }
-
-    fn delivery(commands: &[&str]) -> (Fake, Check) {
-        let fake = Fake::new(clean(), clean());
-        let mut order = order(Some("task/7"));
-        for (i, command) in commands.iter().enumerate() {
-            order
-                .deliverables
-                .push(orbit_proto::instance_check::Command {
-                    id: format!("cmd-{i}"),
-                    command: (*command).into(),
-                    directory: format!("dir-{i}"),
-                    covered: false,
-                });
-            fake.reads.borrow_mut().push(clean());
-        }
-        (fake, order)
-    }
-
-    #[test]
-    fn deliverable_run_follows_project_check_in_declared_directory() {
-        let (fake, order) = delivery(&["first", "second"]);
-        let answer = checked(&fake, &order);
-        assert!(answer.answers(&order.deliverables));
-        assert_eq!(answer.exit_code, 0);
-        assert_eq!(answer.deliverables[1].output, "passed");
-        let ran = fake.limited.borrow();
-        assert_eq!(ran[0].0, "/srv/workspace/dir-0");
-        assert_eq!(ran[1].0, "/srv/workspace/dir-1");
-        assert_eq!((ran[0].1.as_str(), ran[1].1.as_str()), ("first", "second"));
-        assert_eq!(
-            *fake.calls.borrow(),
-            [
-                "resolve",
-                "read",
-                "report_file",
-                "run",
-                "read",
-                "resolve",
-                "limited",
-                "read",
-                "resolve",
-                "limited",
-                "read"
-            ]
-        );
-    }
-
-    #[test]
-    fn deliverable_run_stops_at_first_failure() {
-        let (mut fake, mut order) = delivery(&["covered", "bad", "unused"]);
-        order.deliverables[0].covered = true;
-        fake.report = Some(("/tmp/orbit-check-report.abc", report_json("passed", 0)));
-        let answer = checked(&fake, &order);
-        assert!(answer.answers(&order.deliverables));
-        assert_eq!(answer.project_exit_code, Some(0));
-        assert_eq!(answer.exit_code, 7);
-        assert_eq!(answer.report.unwrap().status, CheckStatus::Passed);
-        assert_eq!(
-            answer.deliverables[0].record.status,
-            super::CommandStatus::Covered
-        );
-        assert_eq!(
-            answer.deliverables[2].record.status,
-            super::CommandStatus::NotRun
-        );
-        assert_eq!(fake.limited.borrow().len(), 1);
-    }
-
-    #[test]
-    fn deliverable_run_skipped_when_project_check_fails() {
-        let (mut fake, order) = delivery(&["unused"]);
-        fake.ran = Ok((2, Vec::new()));
-        let answer = checked(&fake, &order);
-        assert!(answer.answers(&order.deliverables));
-        assert_eq!(answer.exit_code, 2);
-        assert!(fake.limited.borrow().is_empty());
-    }
-
-    #[test]
-    fn deliverable_run_dirty_tree_names_changed_files() {
-        let (fake, order) = delivery(&["ok"]);
-        fake.reads.borrow_mut()[0] = Checkout {
-            changed: 1,
-            paths: vec!["modified: lib.rs".into()],
-            ..clean()
-        };
-        let answer = checked(&fake, &order);
-        assert!(answer.answers(&order.deliverables));
-        assert_eq!(answer.failed_command().unwrap().exit_code, Some(0));
-        assert!(answer.deliverables[0].output.contains("modified: lib.rs"));
-    }
-
-    #[test]
-    fn deliverable_run_timeout_fails_clearly() {
-        for (per, total, reason) in [(1, 10, "15-minute per-command"), (10, 1, "60-minute total")] {
-            let (fake, order) = delivery(&["slow", "unused"]);
-            let answer = super::check_with_limits(
-                &fake,
-                &order,
-                Duration::from_secs(per),
-                Duration::from_secs(total),
-            )
-            .unwrap();
-            assert!(answer.answers(&order.deliverables));
-            assert!(answer.failed_command().unwrap().exit_code.is_none());
-            assert!(answer.deliverables[0].output.contains(reason));
-            assert!(fake.limited.borrow()[0].2 <= Duration::from_secs(1));
-        }
-    }
-
-    #[test]
-    fn deliverable_run_exit_124_is_not_a_timeout() {
-        let (fake, order) = delivery(&["exit 124"]);
-        let answer = checked(&fake, &order);
-        assert_eq!(answer.failed_command().unwrap().exit_code, Some(124));
-        assert!(!answer.deliverables[0].output.contains("Timed out"));
     }
 
     #[test]
@@ -1165,16 +915,6 @@ mod objective_tests {
                 .unwrap();
             Ok((i64::from(out.status.code().unwrap()), out.stdout))
         }
-
-        fn run_limited(
-            &self,
-            folder: &str,
-            command: &str,
-            limit: Duration,
-        ) -> Result<TimedRun, ActionError> {
-            let (code, output) = self.run(folder, command, limit)?;
-            Ok(TimedRun::Exited(code, output))
-        }
     }
 
     #[test]
@@ -1206,6 +946,18 @@ mod objective_tests {
                 ("a", ObjectiveStatus::Passed, trace)
             );
             assert!(first.seconds > 0.0 && second.seconds > 0.0);
+        }
+    }
+
+    #[test]
+    fn objective_check_passes_with_and_without_a_project_command() {
+        for project in [None, Some("test -f version")] {
+            let local = Local::repository();
+            let order = local.order(project, json!([{"id":"tests","directory":"app","command":"test -f version && echo passed"}]));
+            let answer = check(&local, &order).unwrap();
+            assert_eq!(answer.exit_code, 0);
+            assert_eq!(answer.objective_results[0].status, ObjectiveStatus::Passed);
+            assert_eq!(answer.objective_results[0].output.trim(), "passed");
         }
     }
 

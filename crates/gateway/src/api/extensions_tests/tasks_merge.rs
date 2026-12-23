@@ -633,8 +633,8 @@ async fn task(project: i64, branch: &str, node: &str) -> (i64, i64) {
         .await
         .unwrap();
     let task: i64 = db::sql(
-        "INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at)
-         VALUES (?1, 'test', 'test', 'waiting_for_review', ?2, ?2) RETURNING id",
+        r#"INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at, objectives)
+           VALUES (?1,'test','test','waiting_for_review',?2,?2,'[{"id":"tests","position":1,"title":"Verify","verify_note":"Inspect the result"}]') RETURNING id"#,
     )
     .unwrap()
     .bind(project)
@@ -677,7 +677,7 @@ async fn approve(task: i64, head: &str) {
     .bind(task)
     .bind(head)
     .bind(json!({
-        "verdict": "approved", "commit": head, "blocking_findings": [],
+        "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "commit": head, "blocking_findings": [],
         "title": "Ready", "body": "Reviewed"
     }).to_string())
     .bind(db::ts(Utc::now()))
@@ -1054,7 +1054,7 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         }
         assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
         observe(&s, instance, "implementer", json!({
-            "candidate_commit": MOVED, "check_results": [], "verification_summary": "Merged the default branch"
+            "candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Merged the default branch"
         })).await;
         let check = db::sql("SELECT id FROM operations WHERE kind = 'tasks.check'")
             .unwrap().scalar::<String>().await.unwrap().unwrap();
@@ -1064,7 +1064,7 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
 
         node.hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "mcp:review:reviewer", json!({
-            "commit": MOVED, "verdict": "approved", "blocking_findings": [],
+            "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [],
             "title": "Ready after conflict resolution", "body": "Reviewed"
         })).await;
         // The push did not reach the bundle store in this fixture, but the head landed: record it without pushing.

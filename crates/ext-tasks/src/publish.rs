@@ -384,13 +384,12 @@ mod tests {
         let first = Utc::now();
         let task = store::insert(
             &store::New {
+                parent: None,
                 objectives: None,
                 project_id: 1,
-                parent: None,
                 title: "t",
                 brief: "b",
                 status: "backlog",
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,
@@ -445,13 +444,12 @@ mod tests {
             .unwrap();
         store::insert(
             &store::New {
+                parent: None,
                 objectives: None,
                 project_id: 1,
-                parent: None,
                 title: "t",
                 brief: "b",
                 status,
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,
@@ -515,13 +513,12 @@ mod tests {
         let task = project_and_task("waiting_for_review").await;
         let legacy = store::insert(
             &store::New {
+                parent: None,
                 objectives: None,
                 project_id: 1,
-                parent: None,
                 title: "legacy",
                 brief: "b",
                 status: "completed",
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,
@@ -596,13 +593,12 @@ mod tests {
         let now = Utc::now();
         let task = store::insert(
             &store::New {
+                parent: None,
                 objectives: None,
                 project_id: 1,
-                parent: None,
                 title: "t",
                 brief: "b",
                 status: "waiting_for_review",
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,

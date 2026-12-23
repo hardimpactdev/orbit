@@ -93,7 +93,7 @@ cases:
                   - {path: data.brief_review.version, equals: 1}
                   - {path: data.start_requested_at, not_null: true}
                   - {path: data.title, equals: "Annotations: PROOF-ANNOTATION-A Fix the footer."}
-                  - {path: data.deliverables.0.id, equals: annotations-addressed}
+                  - {path: data.objectives.0.id, equals: annotations-addressed}
           - sqlite_facts:
               query: "SELECT task_id FROM task_project_reservations WHERE project_id = ${proj.id} AND kind = 'annotator'"
               expect:

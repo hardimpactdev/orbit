@@ -1,5 +1,4 @@
-//! The tasks extension (`tasks`, which needs `ai-router`): task and subtask records, the todo brief contract,
-//! `needs_attention` and the `task_orchestration` Project setting.
+//! Task records, ordered objectives and the todo brief contract.
 //!
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
@@ -14,7 +13,7 @@
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`),
 //!   `/resolve-conflicts` (`task:resolve-conflicts`) and `/wake` (`task:wake`).
 //! - MCP exposes the same routes and JSON.
-//! - Project settings: `task_orchestration`, `task_models`, `task_check`, `task_execution` and `task_runner`, shown by `project:show` and set with `project:update`.
+//! - Project settings: `task_models`, `task_check`, `task_execution` and `task_runner`, shown by `project:show` and set with `project:update`.
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
 //!   history goes with it.
 
@@ -55,7 +54,6 @@ mod correction;
 )]
 #[path = "../database/migrations/2026_12_20_990000_nullable_task_correction_approval.rs"]
 mod correction_approval_migration;
-mod deliverable;
 mod dependencies;
 mod evidence;
 mod feedback;
@@ -117,6 +115,7 @@ mod store;
 mod task_checks;
 mod tasks;
 mod teardown;
+mod validation;
 mod wake;
 mod workflow;
 
@@ -135,7 +134,7 @@ use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registr
 use serde_json::{Map, Value, json};
 
 pub use brief_review::{BriefVerdict, VerdictSubmission, submit as submit_brief_verdict};
-pub use model::{AgentScope, AttentionReason, TaskMode, TaskOrchestration};
+pub use model::{AttentionReason, TaskMode};
 pub use pulls::PullRequestReactions;
 
 use orbit_github_repository as github;
@@ -153,7 +152,7 @@ impl Extension for Tasks {
     }
 
     fn description(&self) -> &'static str {
-        "Tasks: records with subtasks and deliverables, the todo brief contract, needs_attention and the task_orchestration Project setting."
+        "Tasks with ordered objectives, reservations, checks and review."
     }
 
     fn dependencies(&self) -> &'static [&'static str] {
@@ -475,7 +474,6 @@ impl Extension for Tasks {
 
     fn project_settings(&self) -> &'static [&'static str] {
         &[
-            TaskOrchestration::NAME,
             roles::PROJECT_SETTING,
             check::SETTING,
             runner::EXECUTION,
@@ -485,10 +483,8 @@ impl Extension for Tasks {
 
     fn show_project_settings(&self, project: i64) -> BoxFuture<'_, HostResult<Map<String, Value>>> {
         Box::pin(async move {
-            let current = store::orchestration(project).await?;
             let placement = runner::project(project).await?;
             Ok(Map::from_iter([
-                (TaskOrchestration::NAME.to_owned(), current.view()),
                 (
                     roles::PROJECT_SETTING.to_owned(),
                     roles::project_view(project).await?,
@@ -515,10 +511,6 @@ impl Extension for Tasks {
         changes: Map<String, Value>,
     ) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
-            if let Some(value) = changes.get(TaskOrchestration::NAME) {
-                let next = store::orchestration(project).await?.changed(value)?;
-                store::set_orchestration(project, next, Utc::now()).await?;
-            }
             if let Some(value) = changes.get(roles::PROJECT_SETTING) {
                 roles::set_project(project, value).await?;
             }
@@ -600,15 +592,6 @@ async fn wake_after_converge(host: &std::sync::Arc<dyn Host>) -> HostResult<()> 
 /// Adds the tasks extension to the Gateway's registry.
 pub fn register(registry: &mut Registry) {
     registry.register(Tasks);
-}
-
-/// A Project's `task_orchestration`, the default when it has none of its own.
-///
-/// # Errors
-///
-/// A database failure.
-pub async fn task_orchestration(project: i64) -> HostResult<TaskOrchestration> {
-    Ok(store::orchestration(project).await?)
 }
 
 /// Marks a task as needing attention and records the reason.
@@ -1042,7 +1025,6 @@ mod tests {
                 title: "t",
                 brief: "b",
                 status: "backlog",
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,
@@ -1391,13 +1373,12 @@ mod tests {
     async fn requested(project: i64) -> i64 {
         let id = store::insert(
             &store::New {
-                objectives: None,
-                project_id: project,
                 parent: None,
+                objectives: Some(&[crate::objective::review("look","Check totals.")]),
+                project_id: project,
                 title: "t",
                 brief: "## Problem\n- Broken\n## Expected outcome\n- Fixed\n## Guardrails\n- Keep scope\n## Proof\n- Check results",
                 status: "todo",
-                deliverables: Some(&[crate::deliverable::Deliverable::Review { id: "look".into(), description: "Inspect.".into() }]),
                 issue: None,
                 runner: None,
                 mode: None,
@@ -1675,13 +1656,12 @@ mod tests {
     async fn ready_task(status: &str, ready_at: Option<i64>, t0: chrono::DateTime<Utc>) -> i64 {
         store::insert(
             &store::New {
+                parent: None,
                 objectives: None,
                 project_id: 1,
-                parent: None,
                 title: "t",
                 brief: "b",
                 status,
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,
@@ -1752,32 +1732,5 @@ mod tests {
         assert_eq!(store::unqueued_todo().await.unwrap(), vec![tie, ended]);
         let row = store::get(pending).await.unwrap().unwrap();
         assert_eq!((row.status.as_str(), row.ready_at), ("backlog", None));
-    }
-
-    #[laravel::test(app = app)]
-    async fn task_orchestration_defaults_and_stores(_app: Application) {
-        laravel::db::default_connection()
-            .unwrap()
-            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
-            .statement()
-            .await
-            .unwrap();
-        assert_eq!(
-            task_orchestration(1).await.unwrap(),
-            TaskOrchestration::default()
-        );
-        let per_group = TaskOrchestration {
-            implementer_agent: AgentScope::PerTaskGroup,
-            reviewer_agent: AgentScope::PerTaskGroup,
-        };
-        store::set_orchestration(1, Some(per_group), Utc::now())
-            .await
-            .unwrap();
-        assert_eq!(task_orchestration(1).await.unwrap(), per_group);
-        store::set_orchestration(1, None, Utc::now()).await.unwrap();
-        assert_eq!(
-            task_orchestration(1).await.unwrap(),
-            TaskOrchestration::default()
-        );
     }
 }

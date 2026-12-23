@@ -124,6 +124,16 @@ impl From<TaskSubmitError> for FfiTaskSubmitError {
 fn shared_draft(draft: FfiTaskDraftSubmission) -> TaskDraftSubmission {
     TaskDraftSubmission {
         project_id: u64::try_from(draft.project_id).unwrap_or(0),
+        // This text-only draft has no structured commands. Review the submitted brief.
+        objectives: vec![conn_orbit::ProposalObjective {
+            id: "outcome".into(),
+            position: 1,
+            title: draft.title.clone(),
+            area: None,
+            verify_command: None,
+            directory: None,
+            verify_note: Some(draft.brief.clone()),
+        }],
         title: draft.title,
         brief: draft.brief,
         status: draft.status,
@@ -327,6 +337,7 @@ mod tests {
                 "project_id": 7,
                 "title": "Add a Save and start button",
                 "brief": "Let the Backlog start a draft in one step.",
+                "objectives":[{"id":"outcome","position":1,"title":"Add a Save and start button","verify_note":"Let the Backlog start a draft in one step."}],
                 "submission_id": SUBMISSION,
             })]
         );

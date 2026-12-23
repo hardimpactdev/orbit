@@ -407,17 +407,7 @@ mod tests {
 
     #[test]
     fn finalized_instance_check_redacts_project_and_deliverable_output() {
-        use orbit_proto::instance_check::{Checked, Command};
-
-        let commands =
-            [("test", "TOKEN=fixture cargo test"), ("fmt", "cargo fmt")].map(|(id, command)| {
-                Command {
-                    id: id.into(),
-                    command: command.into(),
-                    directory: ".".into(),
-                    covered: false,
-                }
-            });
+        use orbit_proto::instance_check::Checked;
         let result = finalize(
             uuid::Uuid::new_v4(),
             action::INSTANCE_CHECK,
@@ -428,16 +418,15 @@ mod tests {
                      "output": "lint TOKEN=synthetic"}
                 ],
                 "deliverables": [
-                    {"id": "test", "command": commands[0].command, "status": "passed",
+                    {"id": "test", "command": "TOKEN=fixture cargo test", "status": "passed",
                      "exit_code": 0, "seconds": 1.0, "output": "tests TOKEN=synthetic"},
-                    {"id": "fmt", "command": commands[1].command, "status": "failed",
+                    {"id": "fmt", "command": "cargo fmt", "status": "failed",
                      "exit_code": 1, "seconds": 0.5, "output": "format TOKEN=synthetic"}
                 ]
             })),
         );
         assert!(result.ok);
         let checked: Checked = serde_json::from_value(result.output).unwrap();
-        assert!(checked.answers(&commands));
         assert_eq!(checked.output, "project TOKEN=[REDACTED]");
         assert_eq!(checked.objective_results[0].output, "lint TOKEN=[REDACTED]");
         assert_eq!(checked.deliverables[0].output, "tests TOKEN=[REDACTED]");

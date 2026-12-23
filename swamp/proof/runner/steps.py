@@ -769,10 +769,9 @@ def task_fixture(run, args):
         'status': 'backlog',
         'brief': str(args.get('brief') or TASK_BRIEF),
     }
-    if 'objectives' in args:
-        body['objectives'] = args['objectives']
-    else:
-        body['deliverables'] = [{'id': 'tests', 'type': 'command', 'description': 'Tests pass.', 'command': 'true'}]
+    body['objectives'] = args.get('objectives', [
+        {'id': 'tests', 'position': 1, 'title': 'Tests pass.', 'verify_command': 'true'},
+    ])
     if args.get('mode'):
         body['mode'] = str(args['mode'])
     request = {'method': 'POST', 'path': '/api/v1/tasks', 'body': body}

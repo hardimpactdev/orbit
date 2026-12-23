@@ -1,18 +1,13 @@
 //! Brief versions and brief-review verdicts.
 //!
-//! Every top-level task has immutable, numbered snapshots of its brief in `task_brief_versions`: its title, brief, own
-//! deliverables, ordered objectives and its subtasks' ids, titles, briefs and deliverables in position order. Creating a task records
-//! version 1, and every write that changes any of that records the next version in the same transaction ([`record`]).
-//! A write that changes nothing of it (a runner, a status move) records no version.
+//! Each version records immutable title, brief and ordered objectives. Earlier snapshots also
+//! include deliverables and subtasks. Receipt progress does not change a brief version.
 //!
 //! A verdict in `task_brief_reviews` is bound to one exact version. A verdict naming any version but the current one
 //! is refused as stale ([`submit`]), and the review state of a task is the latest verdict on its current version only
 //! ([`state`]), so an approval never carries over to an edited brief.
 //!
-//! System-authored briefs carry a system approval of their own version: `system:create_ready` for task groups the
-//! Gateway creates ready (`TaskGroups::create_ready`) and `system:github_feedback` for a fix-up subtask appended from
-//! trusted feedback. Tasks already in `todo` when versions were introduced carry a grandfathered
-//! `migrated_legacy_todo` approval of version 1.
+//! System-authored tasks start with an approval. Historical verdicts keep their reviewer names.
 
 use chrono::{DateTime, Utc};
 use orbit_extension::{HostResult, Refusal};
@@ -23,8 +18,6 @@ use crate::store::{self, sql, ts};
 
 /// The reviewer of the approval `TaskGroups::create_ready` records with the group it creates.
 pub(crate) const CREATE_READY: &str = "system:create_ready";
-/// The reviewer of the approval recorded with a fix-up subtask from trusted GitHub feedback.
-pub(crate) const GITHUB_FEEDBACK: &str = "system:github_feedback";
 /// The reviewer of the grandfathered approval of a task already in `todo` when brief versions were introduced.
 const LEGACY_TODO: &str = "migrated_legacy_todo";
 
@@ -81,10 +74,10 @@ pub(crate) async fn record(task: i64, now: DateTime<Utc>) -> Result<i64, Refusal
                          'id', s.id, 'title', s.title, 'brief', s.brief, 'deliverables', json(s.deliverables)))
                      FROM (SELECT id, title, brief, deliverables FROM tasks
                            WHERE parent_id = t.id ORDER BY position, id) s)),
-                 CASE WHEN t.objectives IS NULL THEN '{}' ELSE json_object('objectives', (
+                 CASE WHEN t.objectives IS NULL THEN '{}' ELSE json_object('objectives', json((
                      SELECT json_group_array(json_remove(value, '$.checked'))
                      FROM (SELECT value FROM json_each(t.objectives)
-                           ORDER BY json_extract(value, '$.position')))) END) AS snapshot,
+                           ORDER BY json_extract(value, '$.position'))))) END) AS snapshot,
              ?2
          FROM tasks t
          WHERE t.id = ?1 AND t.parent_id IS NULL
@@ -347,6 +340,7 @@ impl State {
     }
 
     /// Whether the current brief version is approved.
+    #[cfg(test)]
     pub(crate) fn approved(&self) -> bool {
         self.verdict
             .as_ref()
@@ -434,7 +428,7 @@ mod tests {
     }
 
     fn review(id: &str) -> Value {
-        json!([{"id": id, "type": "review", "description": "Confirm the outcome."}])
+        json!([{"id": id, "position":1,"title":"Outcome","verify_note":"Confirm the outcome."}])
     }
 
     async fn create(body: Value) -> i64 {
@@ -460,10 +454,12 @@ mod tests {
     async fn task_objective_brief_version_and_proof_lint(_app: Application) {
         project().await;
         let brief = "## Problem\n- Empty search\n## Expected outcome\n- No matches\n## Guardrails\n- Keep existing filters";
-        let task = create(json!({"project_id":1,"title":"Search","brief":brief})).await;
-        let existing = tasks::find(task).await.unwrap();
-        assert!(existing.objectives.is_none());
-        assert!(tasks::check_todo(&existing).await.is_err());
+        let body = json!({"project_id":1,"title":"Search","brief":brief});
+        assert_eq!(tasks::create(None, &body).await.unwrap_err().status, 422);
+        let task = create(
+            json!({"project_id":1,"title":"Search","brief":brief,"objectives":review("search")}),
+        )
+        .await;
         assert_eq!(record(task, Utc::now()).await.unwrap(), 1);
         let a =
             json!({"id":"empty","position":2,"title":"Empty input","verify_note":"Inspect query"});
@@ -473,9 +469,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated["todo_readiness"]["ready"], true);
-        tasks::check_todo(&tasks::find(task).await.unwrap())
-            .await
-            .unwrap();
+        tasks::check_todo(&tasks::find(task).await.unwrap()).unwrap();
         approve_for_test(task).await;
         tasks::update(task, &json!({"objectives":[b,a]}))
             .await
@@ -487,9 +481,12 @@ mod tests {
             .unwrap();
         assert_eq!(shown(task).await["state"], "pending");
         assert_eq!(current(task).await.unwrap(), Some(3));
-        let bad = tasks::update(task, &json!({"status":"todo","brief":"Draft"}))
-            .await
-            .unwrap_err();
+        let bad = tasks::update(
+            task,
+            &json!({"status":"todo","brief":"Draft","objectives":review("first")}),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(bad.code, "tasks.brief_invalid");
         assert_eq!(current(task).await.unwrap(), Some(3));
     }
@@ -498,7 +495,7 @@ mod tests {
     async fn brief_review_version_increments_on_edit(_app: Application) {
         project().await;
         let task = create(
-            json!({"project_id": 1, "title": "t", "brief": "b", "deliverables": review("one")}),
+            json!({"project_id": 1, "title": "t", "brief": "b", "objectives": review("one")}),
         )
         .await;
         assert_eq!(current(task).await.unwrap(), Some(1));
@@ -509,7 +506,7 @@ mod tests {
 
         tasks::update(task, &json!({"brief": "b2"})).await.unwrap();
         assert_eq!(current(task).await.unwrap(), Some(2));
-        tasks::update(task, &json!({"deliverables": review("two")}))
+        tasks::update(task, &json!({"objectives": review("two")}))
             .await
             .unwrap();
         assert_eq!(current(task).await.unwrap(), Some(3));
@@ -534,7 +531,7 @@ mod tests {
         assert_eq!(snapshots.len(), 4);
         let first: Value = serde_json::from_str(&snapshots[0]).unwrap();
         assert_eq!(first["brief"], "b");
-        assert_eq!(first["deliverables"][0]["id"], "one");
+        assert_eq!(first["objectives"][0]["id"], "one", "{first}");
         let last: Value = serde_json::from_str(&snapshots[3]).unwrap();
         assert_eq!(
             (last["title"].as_str(), last["brief"].as_str()),
@@ -562,7 +559,7 @@ mod tests {
     async fn brief_review_rejects_stale_verdict(_app: Application) {
         project().await;
         let task = create(
-            json!({"project_id": 1, "title": "t", "brief": "b", "deliverables": review("one")}),
+            json!({"project_id": 1, "title": "t", "brief": "b", "objectives": review("one")}),
         )
         .await;
         submit(task, submission(1, BriefVerdict::ChangesRequested))
@@ -613,69 +610,9 @@ mod tests {
     }
 
     #[laravel::test(app = crate::workflow::wake_tests::app)]
-    async fn brief_review_subtask_edit_invalidates_approval(_app: Application) {
-        project().await;
-        let task = create(json!({
-            "project_id": 1, "title": "t", "brief": "b",
-            "subtasks": [
-                {"title": "s1", "brief": "first", "deliverables": review("one")},
-                {"title": "s2", "brief": "second", "deliverables": review("two")},
-            ],
-        }))
-        .await;
-        let subtasks = crate::store::subtasks(task).await.unwrap();
-        let (first, second) = (subtasks[0].id, subtasks[1].id);
-        let mut version = 1;
-        for edit in [
-            (first, json!({"brief": "first, changed"})),
-            (second, json!({"deliverables": review("three")})),
-            (second, json!({"position": 1})),
-        ] {
-            submit(task, submission(version, BriefVerdict::Approved))
-                .await
-                .unwrap();
-            assert!(state(task).await.unwrap().approved());
-            tasks::update(edit.0, &edit.1).await.unwrap();
-            version += 1;
-            let after = state(task).await.unwrap();
-            assert_eq!(
-                (after.version, after.approved()),
-                (Some(version), false),
-                "{}",
-                edit.1
-            );
-        }
-        // Adding and deleting a subtask change the brief too.
-        submit(task, submission(version, BriefVerdict::Approved))
-            .await
-            .unwrap();
-        let added = create(json!({"parent_id": task, "title": "s3", "brief": "third", "deliverables": review("four")})).await;
-        assert_eq!(
-            state(task).await.unwrap(),
-            State {
-                version: Some(version + 1),
-                verdict: None
-            }
-        );
-        submit(task, submission(version + 1, BriefVerdict::Approved))
-            .await
-            .unwrap();
-        tasks::destroy(added).await.unwrap();
-        assert_eq!(
-            state(task).await.unwrap(),
-            State {
-                version: Some(version + 2),
-                verdict: None
-            }
-        );
-        let refused = submit(first, submission(1, BriefVerdict::Approved))
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, "tasks.not_a_task");
-    }
-
-    #[laravel::test(app = crate::workflow::wake_tests::app)]
-    async fn brief_review_create_ready_records_versioned_approval(_app: Application) {
+    async fn task_objective_brief_review_create_ready_records_versioned_approval(
+        _app: Application,
+    ) {
         project().await;
         let task = tasks::create_ready(
             1,
@@ -697,6 +634,12 @@ mod tests {
         // The group entered todo with its start queued, under that approval.
         let row = tasks::find(task).await.unwrap();
         assert_eq!(row.status, "todo");
+        assert_eq!(
+            row.objectives.as_deref(),
+            Some([crate::objective::review("review", "Confirm main is green.")].as_slice())
+        );
+        assert!(row.deliverables.is_none());
+        assert!(crate::store::subtasks(task).await.unwrap().is_empty());
         assert!(
             crate::store::start_record(task)
                 .await
@@ -738,11 +681,14 @@ mod tests {
     #[laravel::test(app = crate::workflow::wake_tests::app)]
     async fn queued_task_edit_optional_review_keeps_verdict_history(_app: Application) {
         project().await;
-        let blocker = create(json!({"project_id":1, "title":"First", "brief":"Draft"})).await;
+        let blocker = create(
+            json!({"project_id":1, "title":"First", "brief":"Draft","objectives":review("first")}),
+        )
+        .await;
         let task = create(json!({
             "project_id": 1, "title": "Fix",
             "brief": "## Problem\n- Error\n## Expected outcome\n- Success\n## Guardrails\n- No drift",
-            "deliverables": [{"id":"tests","type":"command","description":"Run tests","command":"cargo test"}],
+ "objectives": [{"id":"tests","position":1,"title":"Run tests","verify_command":"cargo test"}],
             "blocked_by": [blocker]
         })).await;
         for verdict in [BriefVerdict::Approved, BriefVerdict::ChangesRequested] {
@@ -814,7 +760,6 @@ mod tests {
                     title: "t",
                     brief: "b",
                     status,
-                    deliverables: None,
                     issue: None,
                     runner: None,
                     mode: None,

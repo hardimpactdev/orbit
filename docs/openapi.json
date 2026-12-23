@@ -4154,30 +4154,6 @@
                     "type": "string",
                     "maxLength": 255
                   },
-                  "task_orchestration": {
-                    "type": [
-                      "object",
-                      "null"
-                    ],
-                    "properties": {
-                      "implementer_agent": {
-                        "type": "string",
-                        "enum": [
-                          "per_subtask",
-                          "per_task_group"
-                        ]
-                      },
-                      "reviewer_agent": {
-                        "type": "string",
-                        "enum": [
-                          "per_subtask",
-                          "per_task_group"
-                        ]
-                      }
-                    },
-                    "additionalProperties": false,
-                    "description": "Requires the Tasks extension. Omitted members keep their current values. Use null to reset to the defaults."
-                  },
                   "task_models": {
                     "type": [
                       "object",
@@ -24199,11 +24175,11 @@
       },
       "post": {
         "operationId": "task-create",
-        "summary": "Create a task or append a subtask",
+        "summary": "Create a task",
         "tags": [
           "Tasks"
         ],
-        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide ordered objectives, task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Each objective needs a verification command, note or both. Without objectives, use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo. Creating a valid task in todo queues it immediately after runner admission. Brief review is optional. A top-level task can also be saved as a Backlog draft with provenance (`repo`, `base_ref` with `base_commit`, `excluded_changes`, `source_link`) and a caller-scoped `submission_id`. A draft stays in backlog, even when its `todo_readiness` is not ready, and nothing starts it. A `repo` other than the Project's GitHub repository is refused `422 tasks.repository_mismatch`. A draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one. The same caller retrying a `submission_id` with the same request gets the task the first request created; the same `submission_id` with another request is refused `409 tasks.submission_conflict`. Save and start (`start: true`, which needs a `submission_id`) saves the draft and records its requested start (`start_requested_at`) in the same transaction; after commit, the Gateway moves a valid requested task to todo once and retries promotion on restart. An invalid draft retains its request and readiness issues. Save and Save and start of one `submission_id` are the same task: switching between them, or retrying either, answers it without a duplicate, and a start once requested stays requested.",
+        "description": "Create a task with a nonempty ordered checklist. Tasks start in backlog by default. To enter todo, include Problem, Expected outcome and Guardrails with list items. Each objective needs a verification command, note or both. Resolve all `<Owner:` markers before moving to todo. Creating a valid task in todo queues it immediately after runner admission. Brief review is optional. A top-level task can also be saved as a Backlog draft with provenance (`repo`, `base_ref` with `base_commit`, `excluded_changes`, `source_link`) and a caller-scoped `submission_id`. A draft stays in backlog, even when its `todo_readiness` is not ready, and nothing starts it. A `repo` other than the Project's GitHub repository is refused `422 tasks.repository_mismatch`. A draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one. The same caller retrying a `submission_id` with the same request gets the task the first request created; the same `submission_id` with another request is refused `409 tasks.submission_conflict`. Save and start (`start: true`, which needs a `submission_id`) saves the draft and records its requested start (`start_requested_at`) in the same transaction; after commit, the Gateway moves a valid requested task to todo once and retries promotion on restart. An invalid draft retains its request and readiness issues. Save and Save and start of one `submission_id` are the same task: switching between them, or retrying either, answers it without a duplicate, and a start once requested stays requested.",
         "requestBody": {
           "required": true,
           "content": {
@@ -24211,19 +24187,16 @@
               "schema": {
                 "type": "object",
                 "required": [
+                  "project_id",
                   "title",
-                  "brief"
+                  "brief",
+                  "objectives"
                 ],
                 "properties": {
                   "project_id": {
                     "type": "integer",
                     "minimum": 1,
                     "description": "Required for a top-level task. If supplied with parent_id, it must match the parent\u2019s Project."
-                  },
-                  "parent_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "The parent task ID when appending a subtask."
                   },
                   "title": {
                     "type": "string",
@@ -24234,13 +24207,6 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 8000
-                  },
-                  "deliverables": {
-                    "type": "array",
-                    "items": {
-                      "$ref": "#/components/schemas/TaskDeliverable"
-                    },
-                    "description": "Each deliverable ID must be unique within its list."
                   },
                   "status": {
                     "type": "string",
@@ -24257,38 +24223,6 @@
                     "minimum": 1,
                     "maximum": 2147483647,
                     "description": "The GitHub issue the task\u2019s pull request closes."
-                  },
-                  "subtasks": {
-                    "type": "array",
-                    "items": {
-                      "type": "object",
-                      "required": [
-                        "title",
-                        "brief"
-                      ],
-                      "properties": {
-                        "title": {
-                          "type": "string",
-                          "minLength": 1,
-                          "maxLength": 160
-                        },
-                        "brief": {
-                          "type": "string",
-                          "minLength": 1,
-                          "maxLength": 8000
-                        },
-                        "deliverables": {
-                          "type": "array",
-                          "items": {
-                            "$ref": "#/components/schemas/TaskDeliverable"
-                          },
-                          "description": "Each deliverable ID must be unique within its list."
-                        }
-                      },
-                      "additionalProperties": false
-                    },
-                    "maxItems": 50,
-                    "description": "Subtasks of a new task. Use this field only when the task has no deliverables of its own."
                   },
                   "runner": {
                     "oneOf": [
@@ -24311,7 +24245,7 @@
                       "interactive",
                       null
                     ],
-                    "description": "Execution mode for a top-level task. Defaults to automated; interactive takes objectives or its own deliverables without subtasks."
+                    "description": "Execution mode. Defaults to automated. Editable in backlog."
                   },
                   "submission_id": {
                     "type": "string",
@@ -24373,29 +24307,17 @@
                     "items": {
                       "$ref": "#/components/schemas/TaskObjectiveInput"
                     },
-                    "description": "Complete checklist for a standalone task without deliverables or subtasks. IDs and positions must each be unique. Omit on update to keep the current checklist."
+                    "description": "Complete checklist in position order. IDs and positions must each be unique."
                   }
                 },
-                "additionalProperties": false,
-                "anyOf": [
-                  {
-                    "required": [
-                      "project_id"
-                    ]
-                  },
-                  {
-                    "required": [
-                      "parent_id"
-                    ]
-                  }
-                ]
+                "additionalProperties": false
               }
             }
           }
         },
         "responses": {
           "201": {
-            "description": "The created task or subtask.",
+            "description": "The created task.",
             "content": {
               "application/json": {
                 "schema": {
@@ -24405,50 +24327,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "oneOf": [
-                        {
-                          "$ref": "#/components/schemas/Task"
-                        },
-                        {
-                          "allOf": [
-                            {
-                              "$ref": "#/components/schemas/TaskSubtask"
-                            },
-                            {
-                              "type": "object",
-                              "required": [
-                                "project"
-                              ],
-                              "properties": {
-                                "project": {
-                                  "type": "object",
-                                  "required": [
-                                    "id",
-                                    "slug",
-                                    "name",
-                                    "code"
-                                  ],
-                                  "properties": {
-                                    "id": {
-                                      "type": "integer",
-                                      "minimum": 1
-                                    },
-                                    "slug": {
-                                      "type": "string"
-                                    },
-                                    "name": {
-                                      "type": "string"
-                                    },
-                                    "code": {
-                                      "type": "string"
-                                    }
-                                  }
-                                }
-                              }
-                            }
-                          ]
-                        }
-                      ]
+                      "$ref": "#/components/schemas/Task"
                     }
                   }
                 }
@@ -24466,7 +24345,7 @@
             }
           },
           "409": {
-            "description": "The extension is off, the parent cannot accept subtasks, or the `submission_id` was used for another request (`tasks.submission_conflict`).",
+            "description": "The extension is off or the `submission_id` was used for another request (`tasks.submission_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -24476,7 +24355,7 @@
             }
           },
           "422": {
-            "description": "Invalid task fields or readiness requirements, or a `repo` that is not the Project's repository (`tasks.repository_mismatch`). Field errors use `validation_failed`. Todo checks can refuse tasks.brief_invalid, tasks.command_deliverable_required, tasks.no_subtasks, tasks.one_subtask, tasks.no_open_subtasks or tasks.subtask_deliverables_missing.",
+            "description": "Invalid task fields or readiness requirements, or a `repo` that is not the Project's repository (`tasks.repository_mismatch`). Field errors use `validation_failed`. Todo requires a valid brief and objectives.",
             "content": {
               "application/json": {
                 "schema": {
@@ -24505,7 +24384,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Accepts one annotation batch for the Project's annotator task. HTTP only; there is no MCP tool. `entry: thread` is Entry 1, the owning Conn thread: it names `source_environment_id` and `source_thread_id`, the caller must reach that Conn environment and hold Gateway access, and the task records `orbit://thread/{environment}/{thread}` as its private source link. `entry: annotator` is Entry 2, an external Annotator: it names no thread. A Project holds one annotator task at a time. A batch that finds the Project free creates an interactive task in backlog with its start requested, in the same transaction that reserves the Project. After commit, promotion to todo checks the brief, evidence and runner. A refusal leaves the request in backlog. The title and brief come from `title` and `brief`, or from the annotations, cut to 160 and 8000 characters; without `deliverables` the task gets one review deliverable, `annotations-addressed`. A later batch goes to the reserved task by its stage: it waits while the task is in backlog or todo, without changing the brief, and goes as the first follow-up turn once the task edits; it goes as a turn while the task edits, waits while it works or is reviewed, goes as a correction round on an open pull request, and starts a new task once the reserved one has ended. The same `batch_id` with the same annotations answers its first placement; with other annotations it is refused `409 tasks.idempotency_conflict`.",
+        "description": "Accepts one annotation batch for the Project's annotator task. HTTP only; there is no MCP tool. `entry: thread` is Entry 1, the owning Conn thread: it names `source_environment_id` and `source_thread_id`, the caller must reach that Conn environment and hold Gateway access, and the task records `orbit://thread/{environment}/{thread}` as its private source link. `entry: annotator` is Entry 2, an external Annotator: it names no thread. A Project holds one annotator task at a time. A batch that finds the Project free creates an interactive task in backlog with its start requested, in the same transaction that reserves the Project. After commit, promotion to todo checks the brief, evidence and runner. A refusal leaves the request in backlog. The title and brief come from `title` and `brief`, or from the annotations, cut to 160 and 8000 characters; without `objectives` the task gets one review objective, `annotations-addressed`. A later batch goes to the reserved task by its stage: it waits while the task is in backlog or todo, without changing the brief, and goes as the first follow-up turn once the task edits; it goes as a turn while the task edits, waits while it works or is reviewed, goes as a correction round on an open pull request, and starts a new task once the reserved one has ended. The same `batch_id` with the same annotations answers its first placement; with other annotations it is refused `409 tasks.idempotency_conflict`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -24561,17 +24440,6 @@
                     "maxLength": 8000,
                     "description": "The task brief, when the batch creates the task."
                   },
-                  "deliverables": {
-                    "type": [
-                      "array",
-                      "null"
-                    ],
-                    "minItems": 1,
-                    "items": {
-                      "$ref": "#/components/schemas/TaskDeliverable"
-                    },
-                    "description": "The task's deliverables, when the batch creates the task."
-                  },
                   "source_environment_id": {
                     "type": "string",
                     "minLength": 1,
@@ -24585,6 +24453,14 @@
                     "maxLength": 80,
                     "pattern": "^[A-Za-z0-9._~:-]+$",
                     "description": "Entry 1 only, required there: the owning thread."
+                  },
+                  "objectives": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "$ref": "#/components/schemas/TaskObjectiveInput"
+                    },
+                    "description": "Complete checklist in position order. IDs and positions must each be unique."
                   }
                 },
                 "additionalProperties": false
@@ -25647,7 +25523,7 @@
             }
           },
           "422": {
-            "description": "Invalid task ID (`validation_failed`), the task's macOS runner names a node that does not exist or does not run macOS, or the task or Project has no valid `vm_template` (`validation.failed`; `details.node` names the node). An interactive task without a macOS runner whose Project is not web-serving is refused `tasks.macos_runner_required`. Todo checks can refuse tasks.brief_invalid, tasks.command_deliverable_required, tasks.no_subtasks, tasks.one_subtask, tasks.no_open_subtasks or tasks.subtask_deliverables_missing.",
+            "description": "Invalid task ID (`validation_failed`), the task's macOS runner names a node that does not exist or does not run macOS, or the task or Project has no valid `vm_template` (`validation.failed`; `details.node` names the node). An interactive task without a macOS runner whose Project is not web-serving is refused `tasks.macos_runner_required`. Todo requires a valid brief and objectives.",
             "content": {
               "application/json": {
                 "schema": {
@@ -26741,11 +26617,11 @@
       },
       "patch": {
         "operationId": "task-update",
-        "summary": "Update a task or subtask",
+        "summary": "Update a task",
         "tags": [
           "Tasks"
         ],
-        "description": "Edit title, brief, objectives or own deliverables in backlog or unreserved todo. The Gateway validates the complete resulting todo task atomically, including an edit combined with promotion. Omitted fields, ID, queue position, provenance and unchanged dependencies stay intact. Mode changes only in backlog. A subtask's title, brief, deliverables and position can change in backlog or while the subtask is still in todo and its task is open. Material edits record a new brief version. Brief review is optional. `blocked_by` changes in `backlog` and `todo` only (`409 tasks.blocked_by_locked` otherwise). A `todo` task whose start waits for its blockers (`start_waiting.code` `tasks.blocked`, also while flagged `blocker_ended`) still takes an update that changes only `blocked_by`; every other change of a reserved task stays refused with `409 tasks.provisioning`. Orbit looks at the start again at once: a resolved `blocker_ended` flag clears and the start goes ahead when every blocker completed.",
+        "description": "Edit title, brief, or objectives in backlog or unreserved todo. The Gateway validates the complete resulting todo task atomically, including an edit combined with promotion. Omitted fields, ID, queue position, provenance and unchanged dependencies stay intact. Mode changes only in backlog.",
         "requestBody": {
           "required": true,
           "content": {
@@ -26763,24 +26639,12 @@
                     "minLength": 1,
                     "maxLength": 8000
                   },
-                  "deliverables": {
-                    "type": "array",
-                    "items": {
-                      "$ref": "#/components/schemas/TaskDeliverable"
-                    },
-                    "description": "Each deliverable ID must be unique within its list."
-                  },
                   "status": {
                     "type": "string",
                     "enum": [
                       "backlog",
                       "todo"
                     ]
-                  },
-                  "position": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "The new subtask position. Positions start at 1."
                   },
                   "runner": {
                     "oneOf": [
@@ -26799,7 +26663,7 @@
                       "automated",
                       "interactive"
                     ],
-                    "description": "Changes a backlog task execution mode (`409 tasks.not_in_backlog` after backlog). An interactive task cannot have subtasks."
+                    "description": "Execution mode. Defaults to automated. Editable in backlog."
                   },
                   "blocked_by": {
                     "type": "array",
@@ -26817,7 +26681,7 @@
                     "items": {
                       "$ref": "#/components/schemas/TaskObjectiveInput"
                     },
-                    "description": "Complete checklist for a standalone task without deliverables or subtasks. IDs and positions must each be unique. Omit on update to keep the current checklist."
+                    "description": "Complete checklist in position order. IDs and positions must each be unique. Omit to keep the current checklist."
                   }
                 },
                 "additionalProperties": false,
@@ -26828,7 +26692,7 @@
         },
         "responses": {
           "200": {
-            "description": "The updated task or subtask, including the new brief version on a changed top-level task.",
+            "description": "The updated task with its current brief version.",
             "content": {
               "application/json": {
                 "schema": {
@@ -26838,50 +26702,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "oneOf": [
-                        {
-                          "$ref": "#/components/schemas/Task"
-                        },
-                        {
-                          "allOf": [
-                            {
-                              "$ref": "#/components/schemas/TaskSubtask"
-                            },
-                            {
-                              "type": "object",
-                              "required": [
-                                "project"
-                              ],
-                              "properties": {
-                                "project": {
-                                  "type": "object",
-                                  "required": [
-                                    "id",
-                                    "slug",
-                                    "name",
-                                    "code"
-                                  ],
-                                  "properties": {
-                                    "id": {
-                                      "type": "integer",
-                                      "minimum": 1
-                                    },
-                                    "slug": {
-                                      "type": "string"
-                                    },
-                                    "name": {
-                                      "type": "string"
-                                    },
-                                    "code": {
-                                      "type": "string"
-                                    }
-                                  }
-                                }
-                              }
-                            }
-                          ]
-                        }
-                      ]
+                      "$ref": "#/components/schemas/Task"
                     }
                   }
                 }
@@ -26905,7 +26726,7 @@
             }
           },
           "422": {
-            "description": "Invalid task fields or readiness requirements. Field errors use `validation_failed`. Todo checks can refuse tasks.brief_invalid, tasks.command_deliverable_required, tasks.no_subtasks, tasks.one_subtask, tasks.no_open_subtasks or tasks.subtask_deliverables_missing.",
+            "description": "Invalid task fields or readiness requirements. Field errors use `validation_failed`. Todo requires a valid brief and objectives.",
             "content": {
               "application/json": {
                 "schema": {
@@ -26928,14 +26749,14 @@
       },
       "delete": {
         "operationId": "task-destroy",
-        "summary": "Delete an unreserved todo task or a backlog subtask",
+        "summary": "Delete an unreserved todo task",
         "tags": [
           "Tasks"
         ],
-        "description": "Delete a top-level todo task before provisioning reserves it. A start request, blockers or a capacity wait alone do not prevent deletion. The Gateway emits task.deleted after commit. Dependants retain an unresolved blocker and show blocker_ended until blocked_by is corrected. Deleting a subtask requires a backlog parent and compacts sibling positions.",
+        "description": "Delete a top-level todo task before provisioning reserves it. A start request, blockers or a capacity wait alone do not prevent deletion. The Gateway emits task.deleted after commit. Dependants retain an unresolved blocker and show blocker_ended until blocked_by is corrected.",
         "responses": {
           "200": {
-            "description": "The task or subtask as it was before deletion.",
+            "description": "The task before deletion.",
             "content": {
               "application/json": {
                 "schema": {
@@ -26945,50 +26766,7 @@
                   ],
                   "properties": {
                     "data": {
-                      "oneOf": [
-                        {
-                          "$ref": "#/components/schemas/Task"
-                        },
-                        {
-                          "allOf": [
-                            {
-                              "$ref": "#/components/schemas/TaskSubtask"
-                            },
-                            {
-                              "type": "object",
-                              "required": [
-                                "project"
-                              ],
-                              "properties": {
-                                "project": {
-                                  "type": "object",
-                                  "required": [
-                                    "id",
-                                    "slug",
-                                    "name",
-                                    "code"
-                                  ],
-                                  "properties": {
-                                    "id": {
-                                      "type": "integer",
-                                      "minimum": 1
-                                    },
-                                    "slug": {
-                                      "type": "string"
-                                    },
-                                    "name": {
-                                      "type": "string"
-                                    },
-                                    "code": {
-                                      "type": "string"
-                                    }
-                                  }
-                                }
-                              }
-                            }
-                          ]
-                        }
-                      ]
+                      "$ref": "#/components/schemas/Task"
                     }
                   }
                 }
@@ -27002,7 +26780,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is off, provisioning reserved the todo task (tasks.provisioning), the top-level task is outside todo (tasks.not_a_subtask), or the subtask parent left backlog (tasks.not_in_backlog).",
+            "description": "The extension is off, provisioning reserved the task (tasks.provisioning) or the task is outside todo (tasks.not_ready).",
             "content": {
               "application/json": {
                 "schema": {
@@ -32977,9 +32755,6 @@
             "format": "date-time",
             "description": "UTC timestamp when the Project was last updated."
           },
-          "task_orchestration": {
-            "$ref": "#/components/schemas/TaskOrchestration"
-          },
           "task_models": {
             "allOf": [
               {
@@ -37720,32 +37495,6 @@
           }
         }
       },
-      "TaskOrchestration": {
-        "type": "object",
-        "required": [
-          "implementer_agent",
-          "reviewer_agent"
-        ],
-        "properties": {
-          "implementer_agent": {
-            "type": "string",
-            "enum": [
-              "per_subtask",
-              "per_task_group"
-            ],
-            "default": "per_subtask"
-          },
-          "reviewer_agent": {
-            "type": "string",
-            "enum": [
-              "per_subtask",
-              "per_task_group"
-            ],
-            "default": "per_task_group"
-          }
-        },
-        "description": "Present on project:show and project:update while the Tasks extension is enabled."
-      },
       "TaskAgentUsage": {
         "type": "object",
         "required": [
@@ -38472,7 +38221,7 @@
                     "string",
                     "null"
                   ],
-                  "description": "Repository-relative working directory for the command."
+                  "description": "Repository-relative working directory without parent segments. Requires verify_command."
                 },
                 "verify_note": {
                   "type": [
@@ -38487,7 +38236,7 @@
                 }
               },
               "additionalProperties": false,
-              "description": "One ordered acceptance criterion for the whole task."
+              "description": "One ordered acceptance criterion. Every new task requires a nonempty list."
             },
             "title": "Array_of_TaskObjective"
           },
@@ -39259,7 +39008,7 @@
               "null"
             ],
             "minimum": 1,
-            "description": "The task's current brief version. Every material edit of the task's title, brief, own deliverables or subtasks records the next version."
+            "description": "The current brief version. A material change to title, brief or objectives records a new version. Receipt progress leaves it unchanged."
           },
           "state": {
             "type": "string",
@@ -40791,7 +40540,7 @@
               "command",
               "verification"
             ],
-            "description": "`command` indicates a Project or objective command. `verification` indicates neither is set. Both kinds can include command deliverables."
+            "description": "A command check runs the Project command or objective commands. Verification checks the candidate checkout alone."
           },
           "commit": {
             "type": "string"
@@ -40812,7 +40561,7 @@
               "integer",
               "null"
             ],
-            "description": "Overall check exit code, or null if nothing ran. A failed objective or deliverable fails the check even if the Project command passed."
+            "description": "Overall exit code, or null if nothing ran. Any failed objective fails the check."
           },
           "summary": {
             "type": "string",
@@ -40917,7 +40666,7 @@
           },
           "deliverables": {
             "type": "array",
-            "description": "Command results in declaration order, without output. Empty if none were requested or no results could be verified.",
+            "description": "Historical command results only.",
             "items": {
               "type": "object",
               "required": [
@@ -42254,37 +42003,42 @@
           "position",
           "title"
         ],
-        "additionalProperties": false,
         "properties": {
           "id": {
             "type": "string",
-            "maxLength": 64,
-            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+            "description": "Stable slug used in delivery and review evidence.",
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+            "maxLength": 64
           },
           "position": {
             "type": "integer",
+            "description": "Unique positive ordering key within the task.",
             "minimum": 1,
             "maximum": 4294967295
           },
           "title": {
             "type": "string",
+            "description": "Outcome to assess.",
             "pattern": "\\S"
           },
           "area": {
             "type": "string",
+            "description": "Descriptive label only.",
             "pattern": "\\S"
           },
           "verify_command": {
             "type": "string",
+            "description": "Command to run in the task Instance on each candidate check.",
             "pattern": "\\S"
           },
           "directory": {
             "type": "string",
-            "pattern": "\\S",
-            "description": "Repository-relative directory without parent segments. Requires verify_command."
+            "description": "Repository-relative working directory without parent segments. Requires verify_command.",
+            "pattern": "\\S"
           },
           "verify_note": {
             "type": "string",
+            "description": "Instructions for independent review.",
             "pattern": "\\S"
           },
           "checked": {
@@ -42292,6 +42046,8 @@
             "const": false
           }
         },
+        "additionalProperties": false,
+        "description": "One ordered acceptance criterion. Every new task requires a nonempty list.",
         "anyOf": [
           {
             "required": [

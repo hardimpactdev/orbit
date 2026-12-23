@@ -28,13 +28,13 @@ fn caller(node: &str) -> Caller {
     Caller::Node(node.to_owned())
 }
 
-/// An incomplete draft: a one-subtask brief with no sections, which the move to todo would refuse.
+/// An incomplete draft: a brief with no sections, which the move to todo would refuse.
 fn draft() -> Value {
     json!({
         "project_id": 1,
         "title": "Save drafts",
         "brief": "Draft.",
-        "subtasks": [{"title": "Only", "brief": "x"}],
+        "objectives": [crate::objective::review("check","Inspect checkout")],
         "submission_id": SUBMISSION,
         "repo": "acme/shop",
         "base_ref": "main",
@@ -108,7 +108,7 @@ async fn an_incomplete_draft_is_saved_in_backlog_with_its_provenance(_app: Appli
         .iter()
         .map(|i| i["code"].as_str().unwrap())
         .collect();
-    assert!(codes.contains(&"tasks.one_subtask"), "{codes:?}");
+    assert!(codes.contains(&"tasks.brief_invalid"), "{codes:?}");
     // Nothing asked for a start.
     assert!(store::start_record(id).await.unwrap().is_none());
     assert_eq!(
@@ -191,7 +191,7 @@ async fn a_retry_answers_the_first_task_and_a_changed_request_conflicts(_app: Ap
     spelled["issue"] = Value::Null;
     let again = submit("operator", &spelled).await.unwrap();
     assert_eq!(again["id"].as_i64(), Some(first));
-    assert_eq!(count("tasks").await, 2, "the task and its one subtask");
+    assert_eq!(count("tasks").await, 1, "one task");
 
     let mut changed = draft();
     changed["title"] = json!("Another draft");
@@ -243,16 +243,11 @@ async fn a_draft_keeps_the_create_rules_and_checks_its_own_fields(_app: Applicat
     assert!(
         refused
             .message
-            .contains("either subtasks or its own deliverables")
+            .contains("deliverables: is not a task:create field")
     );
 
     let mut bad = draft();
     let fields = bad.as_object_mut().unwrap();
-    // Two subtasks, so the one-subtask refusal of a todo create does not answer first.
-    fields.insert(
-        "subtasks".into(),
-        json!([{"title": "a", "brief": "x"}, {"title": "b", "brief": "x"}]),
-    );
     fields.insert("status".into(), json!("todo"));
     fields.insert("submission_id".into(), json!(Uuid::nil().to_string()));
     fields.insert("repo".into(), json!("acme"));
@@ -285,7 +280,7 @@ async fn a_draft_keeps_the_create_rules_and_checks_its_own_fields(_app: Applicat
 #[laravel::test(app = crate::workflow::wake_tests::app)]
 async fn an_ordinary_create_is_unchanged(_app: Application) {
     project().await;
-    let created = tasks::create(None, &json!({"project_id": 1, "title": "t", "brief": "b"}))
+    let created = tasks::create(None, &json!({"project_id": 1, "title": "t", "brief": "b","objectives":[crate::objective::review("check","Inspect")]}))
         .await
         .unwrap();
     assert_eq!(created["provenance"], Value::Null);
@@ -350,7 +345,7 @@ async fn save_then_save_and_start_and_their_retries_are_one_task(_app: Applicati
         assert_eq!(again["id"].as_i64(), Some(id));
         assert_eq!(start_requested_at(id).await, Some(first));
     }
-    assert_eq!(count("tasks").await, 2, "the task and its one subtask");
+    assert_eq!(count("tasks").await, 1, "one task");
     assert_eq!(count("task_submissions").await, 1);
     assert_eq!(count("task_provenance").await, 1);
     assert_eq!(count("task_instances").await, 0);
@@ -441,7 +436,6 @@ async fn save_and_start_needs_a_submission_id_and_a_boolean(_app: Application) {
     assert!(refused.details.unwrap()["fields"]["start"].is_array());
     let mut todo = started();
     todo["status"] = json!("todo");
-    todo["subtasks"] = json!([{"title": "a", "brief": "x"}, {"title": "b", "brief": "x"}]);
     let refused = submit("operator", &todo).await.unwrap_err();
     assert!(refused.details.unwrap()["fields"]["status"].is_array());
     assert_eq!(count("tasks").await, 0);
@@ -461,5 +455,41 @@ fn source_links_are_opaque_references() {
         "line\nbreak",
     ] {
         assert!(!valid_source_link(link), "{link}");
+    }
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn task_objective_upgrade_preserves_waiting_start_dependencies_and_replay(_app: Application) {
+    project().await;
+    let blocker = tasks::create(
+        None,
+        &json!({
+            "project_id":1, "title":"First", "brief":"Draft",
+            "objectives":[crate::objective::review("review","Inspect result")]
+        }),
+    )
+    .await
+    .unwrap();
+    let mut request = started();
+    request["blocked_by"] = json!([blocker["id"]]);
+    let created = submit("operator", &request).await.unwrap();
+    let id = created["id"].as_i64().unwrap();
+    sql(r#"UPDATE tasks SET objectives=NULL, deliverables='[{"type":"command","id":"tests","description":"Tests","command":"true"}]' WHERE id=?1"#)
+        .unwrap().bind(id).statement().await.unwrap();
+    for _ in 0..2 {
+        crate::objective::run_upgrade().await;
+        let replay = submit("operator", &request).await.unwrap();
+        for field in [
+            "id",
+            "blocked_by",
+            "start_requested_at",
+            "brief_review",
+            "provenance",
+        ] {
+            assert_eq!(replay[field], created[field], "{field}");
+        }
+        assert_eq!(replay["objectives"][0]["id"], "tests");
+        assert_eq!(count("task_start_queue").await, 1);
+        assert_eq!(count("task_submissions").await, 1);
     }
 }

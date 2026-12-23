@@ -2,7 +2,7 @@
 title: "task:create"
 sidebarTitle: "task:create"
 openapi: "/openapi.json POST /api/v1/tasks"
-description: "Create a task or append a subtask."
+description: "Create a task with ordered objectives."
 ---
 
 For new work, describe the outcome in one brief and use [objectives](#objectives) alone for acceptance criteria. This example queues an automated task for a Project with a health endpoint test. Omit `status` to save it in `backlog` instead.
@@ -28,6 +28,7 @@ Use a `submission_id` to retry a save safely. Here the brief is incomplete, so t
 curl -s -X POST "$GATEWAY/api/v1/tasks" \
   -H "Content-Type: application/json" \
   -d '{ "project_id": 7, "title": "Add health endpoint", "brief": "Draft.",
+        "objectives": [{"id":"status","position":1,"title":"Return 200","verify_note":"Inspect the endpoint response."}],
         "submission_id": "0193f6d2-7a41-7c3e-9a55-3f1c2b7d8e90",
         "repo": "acme/shop", "base_ref": "main",
         "base_commit": "0123456789abcdef0123456789abcdef01234567",
@@ -39,7 +40,7 @@ To request a start for this submission, repeat the same body with `"start": true
 
 ## Objectives
 
-Use `objectives` to keep a checklist in one implementation session and one integrated review. Supply a nonempty list on the top-level task without `deliverables` or `subtasks`. Orbit returns it sorted by `position`.
+Every new task requires a nonempty `objectives` list, including a backlog draft. Orbit returns objectives sorted by `position`.
 
 | Field | Rule |
 | --- | --- |
@@ -79,7 +80,7 @@ Report only what you verified. Identify any skipped commands. Accepted delivery 
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Create in `todo`.** Supply a complete [brief and acceptance criteria](/api/task/update#behavior). Orbit checks readiness and runner admission before it saves anything. A valid task queues its start immediately with `brief_review.state` set to `pending`.
 - **Execution mode.** The default is `automated`. Choose `interactive` for user-directed edits followed by [Finish](/api/task/finish). See [runner admission](/api/task/start).
-- **Other supported criteria.** A task without objectives may have its own `deliverables`. Automated tasks can instead use `subtasks` with deliverables or append a subtask with `parent_id`. See [todo readiness](/api/task/update#behavior) for proof and subtask requirements.
+- **Legacy fields.** Sending `parent_id`, `subtasks` or `deliverables` returns `422 validation_failed`, even with a valid checklist or an empty or null value. Earlier tasks remain [readable](/api/task/show).
 - **MCP.** Use `task-create` on [POST /mcp](/api/mcp/tools) when `tasks` is enabled.
 
 ### Draft fields
@@ -102,6 +103,5 @@ Use these fields only for backlog submissions. Combining them with `status: todo
 | `409` | `tasks.submission_conflict` | The `submission_id` was already used for a different request. |
 | `422` | `validation_failed`, `validation.failed` | Missing or invalid fields or runner. |
 | `422` | `tasks.github_app_required` | The Project reads its repository through the GitHub CLI. Tasks publish through the GitHub App. |
-| `422` | `tasks.brief_invalid`, `tasks.command_deliverable_required` | The brief or proof fails the todo checks. |
-| `422` | `tasks.no_subtasks`, `tasks.one_subtask`, `tasks.subtask_deliverables_missing` | The work needs objectives, its own deliverables or at least two subtasks with deliverables. |
+| `422` | `tasks.brief_invalid` | The brief fails the todo checks. |
 | `422` | `tasks.repository_mismatch` | `repo` is not the Project's GitHub repository. |

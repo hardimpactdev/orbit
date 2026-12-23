@@ -7,37 +7,11 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 /// Maximum time for the guest command, including checkout verification.
 pub const TIMEOUT: Duration = Duration::from_secs(3600);
 
-/// One command may consume at most fifteen minutes of the shared hour.
-pub const COMMAND_LIMIT: Duration = Duration::from_secs(15 * 60);
-pub const DELIVERABLE_LIMIT: Duration = Duration::from_secs(60 * 60);
-/// Include the Project command, all deliverables and the order transport margin.
-pub const CHECK_BUDGET: Duration =
-    Duration::from_secs(TIMEOUT.as_secs() + DELIVERABLE_LIMIT.as_secs() + 30);
+/// Checkout, commands and order transport margin.
+pub const CHECK_BUDGET: Duration = Duration::from_secs(TIMEOUT.as_secs() + 30);
 
 /// Entry points that run the full Project check at the repository root.
 pub const REPORTING_COMMANDS: [&str; 2] = ["monorepo/task-check.sh", "./monorepo/task-check.sh"];
-
-/// A command in the current work, relative to the repository root.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Command {
-    pub id: String,
-    pub command: String,
-    pub directory: String,
-    pub covered: bool,
-}
-
-impl Command {
-    /// Compare with the application directory selected for this order.
-    pub fn covered_by(&self, project: Option<&str>, application: &str) -> bool {
-        let directory = std::path::Path::new(crate::INSTANCE_WORKSPACE).join(&self.directory);
-        project.is_some_and(|command| {
-            (command.trim() == self.command.trim()
-                && directory == std::path::Path::new(application))
-                || (directory == std::path::Path::new(crate::INSTANCE_WORKSPACE)
-                    && REPORTING_COMMANDS.contains(&self.command.trim()))
-        })
-    }
-}
 
 /// How one requested command settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,9 +85,8 @@ pub struct ObjectiveCommand {
 
 /// A Gateway-selected command and verified-delivery target.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Check {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub deliverables: Vec<Command>,
     pub instance_id: u64,
     pub candidate_commit: Commit,
     pub application: String,
@@ -133,7 +106,7 @@ pub struct Check {
 pub struct Checked {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliverables: Vec<CommandResult>,
-    /// The Project's own result when a deliverable changed the overall verdict.
+    /// The Project's own result when an objective changed the overall verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_exit_code: Option<i64>,
     pub exit_code: i64,
@@ -153,40 +126,6 @@ pub struct Checked {
 
 /// Maximum bytes in each redacted objective output tail.
 pub const OBJECTIVE_OUTPUT_BYTES: usize = 2048;
-impl Checked {
-    pub fn failed_command(&self) -> Option<&CommandRecord> {
-        self.deliverables
-            .iter()
-            .map(|answer| &answer.record)
-            .find(|record| record.status == CommandStatus::Failed)
-    }
-
-    /// Check the ordered reply against the commands sent, including the stop at the first failure.
-    pub fn answers(&self, commands: &[Command]) -> bool {
-        let project = self.project_exit_code.unwrap_or(self.exit_code);
-        let mut stopped = project != 0;
-        if commands.len() != self.deliverables.len() {
-            return false;
-        }
-        for (request, answer) in commands.iter().zip(&self.deliverables) {
-            let record = &answer.record;
-            if record.id != request.id || record.command != request.command || record.seconds < 0.0
-            {
-                return false;
-            }
-            match record.status {
-                CommandStatus::NotRun if stopped && record.exit_code.is_none() => {}
-                CommandStatus::Covered
-                    if !stopped && request.covered && record.exit_code.is_none() => {}
-                CommandStatus::Passed
-                    if !stopped && !request.covered && record.exit_code == Some(0) => {}
-                CommandStatus::Failed if !stopped && !request.covered => stopped = true,
-                _ => return false,
-            }
-        }
-        stopped == (self.exit_code != 0)
-    }
-}
 
 /// The most bytes of a raw report file an agent reads back.
 pub const REPORT_BYTES: usize = 256 * 1024;
@@ -369,13 +308,25 @@ mod tests {
     }
 
     #[test]
+    fn objective_check_rejects_legacy_orders_but_reads_old_results() {
+        for legacy in [json!([]), json!(null), json!([{"command":"true"}])] {
+            let order = json!({"instance_id":7,"candidate_commit":SHA,"application":"/srv/workspace",
+                "command":null,"objectives":[{"id":"test","command":"true"}],"deliverables":legacy});
+            assert!(serde_json::from_value::<Check>(order).is_err());
+        }
+        let reply = json!({"exit_code":7,"output":"","deliverables":[
+            {"id":"test","command":"exit 7","status":"failed","exit_code":7,"seconds":0.1,"output":"tail"}]});
+        let checked: Checked = serde_json::from_value(reply.clone()).unwrap();
+        assert_eq!(serde_json::to_value(checked).unwrap(), reply);
+    }
+
+    #[test]
     fn instance_check_deliverables_default_empty() {
         let order: Check = serde_json::from_value(json!({"instance_id":7,"candidate_commit":SHA,
             "application":"/srv/workspace","command":null}))
         .unwrap();
         let reply: Checked = serde_json::from_value(json!({"exit_code":0,"output":""})).unwrap();
-        assert!(order.deliverables.is_empty());
-        assert!(reply.deliverables.is_empty() && reply.answers(&order.deliverables));
+        assert!(order.objectives.is_empty() && reply.deliverables.is_empty());
         assert_eq!(reply.project_exit_code, None);
     }
 

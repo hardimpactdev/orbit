@@ -78,7 +78,7 @@ fn review(verdict: &str, head: &str) -> Review {
         json!({
             "verdict": verdict,
             "commit": head,
-            "blocking_findings": [],
+            "blocking_findings": [], "objective_evidence":[{"id":"test","evidence":"Reviewed checkout"}],
             "title": "Edit the page",
             "body": "Describe what changed.",
         })
@@ -95,14 +95,7 @@ fn review(verdict: &str, head: &str) -> Review {
 /// The round's reviewer returns `verdict` on `head`, with its receipt, as an observed review turn applies it.
 async fn reviewed(task: i64, verdict: &str, head: &str) {
     let mut workflow = store::workflow(task).await.unwrap().unwrap();
-    let reviewer = store::agent_for(
-        task,
-        task,
-        Role::Reviewer,
-        Role::Reviewer.scope(workflow.orchestration),
-    )
-    .await
-    .unwrap();
+    let reviewer = store::agent_for(task, Role::Reviewer).await.unwrap();
     let receipt = review(verdict, head);
     let run = format!("run-{verdict}-{head}");
     store::handoff(task, task, reviewer, &run, Receipt::Review(&receipt))
@@ -186,7 +179,10 @@ fn turns(fake: &Fake) -> usize {
 /// The round runs on the task itself after `base`, for `source`, still delivered as a finished interactive task.
 async fn top_level_round(task: i64, source: &str, base: &str) -> Workflow {
     let workflow = store::workflow(task).await.unwrap().unwrap();
-    assert_eq!(workflow.work, task);
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected an active agent")
+    };
+    assert_eq!(store::agent(active.id).await.unwrap().scope_id, task);
     assert_eq!(workflow.feedback_source.as_deref(), Some(source));
     assert_eq!(workflow.feedback_base, Some(commit(base)));
     assert_eq!(
@@ -196,13 +192,7 @@ async fn top_level_round(task: i64, source: &str, base: &str) -> Workflow {
             .and_then(|state| state.finished_commit.clone()),
         Some(commit(HEAD))
     );
-    assert!(matches!(
-        &workflow.step,
-        Step::Agent(ActiveAgent {
-            candidate: None,
-            ..
-        })
-    ));
+    assert!(active.candidate.is_none());
     workflow
 }
 
@@ -235,7 +225,7 @@ fn request(head: &str, feedback: &str) -> correction::Input {
 #[laravel::test(app = app)]
 async fn interactive_request_changes_is_refused_while_the_task_is_edited(_app: Application) {
     let group = interactive_idle().await;
-    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+    store::progress(group.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
     let fake = fake("awake").await;
@@ -258,14 +248,7 @@ async fn interactive_request_changes_is_refused_while_the_task_is_edited(_app: A
 #[laravel::test(app = app)]
 async fn task_review_boundary_interactive_correction_republishes_it(_app: Application) {
     let group = interactive_published().await;
-    let reviewer = store::agent_for(
-        group.id,
-        group.id,
-        Role::Reviewer,
-        Role::Reviewer.scope(TaskOrchestration::default()),
-    )
-    .await
-    .unwrap();
+    let reviewer = store::agent_for(group.id, Role::Reviewer).await.unwrap();
     let bind = |id: &str| AcceptedTaskTurn {
         environment_id: "env".into(),
         thread_id: format!("mcp:review:{id}"),
@@ -274,7 +257,6 @@ async fn task_review_boundary_interactive_correction_republishes_it(_app: Applic
     store::accept(reviewer, &bind("old")).await.unwrap();
     let check = |head: &str| task_checks::Observation {
         objective_results: vec![],
-        deliverables: Vec::new(),
         handoff: 1,
         commit: commit(head),
         kind: task_checks::Kind::Command,
@@ -557,7 +539,7 @@ async fn interactive_github_feedback_and_red_ci_are_ignored_while_the_task_is_ed
     _app: Application,
 ) {
     let group = interactive_idle().await;
-    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+    store::progress(group.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
     let before = serde_json::to_string(&store::workflow(group.id).await.unwrap().unwrap()).unwrap();
@@ -588,16 +570,9 @@ async fn interactive_annotator_batch_held_mid_finish_waits_through_a_rejection_t
     .await
     .unwrap();
     // task:finish froze candidate HEAD, which its reviewer now reviews.
-    let mut workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Reviewer,
-        Some(commit(HEAD)),
-        "Review.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(&group, Role::Reviewer, Some(commit(HEAD)), "Review.")
+        .await
+        .unwrap();
     workflow.interactive = Some(finished(1));
     store::save(group.id, &workflow).await.unwrap();
     let frozen = serde_json::to_string(&workflow).unwrap();
@@ -835,4 +810,129 @@ async fn interactive_linux_end_held_for_unsaved_work_keeps_the_copy_and_the_prev
             .unwrap()
             .is_some()
     );
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_restart_drains_one_historical_repair_into_the_warm_parent(
+    _app: Application,
+) {
+    let group = interactive_published().await;
+    let task = group.id;
+    let implementer = store::agent_for(task, Role::Implementer).await.unwrap();
+    store::accept(
+        implementer,
+        &orbit_extension::AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: "original-thread".into(),
+            run_id: "original".into(),
+        },
+    )
+    .await
+    .unwrap();
+    for (position, status) in [(1_i64, "completed"), (2, "todo")] {
+        let child = tasks_store::sql(
+            "INSERT INTO tasks(project_id,parent_id,position,status,title,brief,created_at,updated_at)
+             SELECT project_id,id,?2,?3,'Repair',?4,created_at,updated_at FROM tasks WHERE id=?1 RETURNING id",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(position)
+        .bind(status)
+        .bind(format!("Repair {position}"))
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap();
+        tasks_store::sql(
+            "INSERT INTO task_feedback_fixups(task_id,source,subtask_id) VALUES(?1,?2,?3)",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(format!("review:{position}"))
+        .bind(child)
+        .statement()
+        .await
+        .unwrap();
+    }
+    upgrade_twice().await;
+    assert!(!repair_allows_merge(task, &commit(HEAD)).await.unwrap());
+    let fake = fake("awake").await;
+    let host = fake.host();
+    reconcile(&host).await.unwrap();
+    let workflow = top_level_round(task, "review:2", HEAD).await;
+    assert!(turn_accepted(&workflow));
+    assert!(matches!(workflow.step,Step::Agent(active) if active.id==implementer));
+    assert!(matches!(fake.targets.lock().unwrap().as_slice(),
+        [rpc::TaskTurnTarget::Existing{thread_id} | rpc::TaskTurnTarget::Configure{thread_id,..}] if thread_id=="original-thread"));
+    assert!(fake.prompts.lock().unwrap()[0].contains("Repair 2"));
+    assert_eq!(
+        record_feedback(task, review_comment(2)).await.unwrap(),
+        FeedbackAdmission::Pending
+    );
+    dispatch_feedback(&*host, task).await.unwrap();
+    assert_eq!(turns(&fake), 1);
+    reviewed(task, "approved", NEW).await;
+    upgrade_twice().await;
+    assert_eq!(
+        fixups(task).await,
+        [
+            ("review:1".into(), false, true),
+            ("review:2".into(), false, true)
+        ]
+    );
+    assert_eq!(tasks_store::subtasks(task).await.unwrap().len(), 2);
+    assert_eq!(
+        record_feedback(task, review_comment(2)).await.unwrap(),
+        FeedbackAdmission::Ignored
+    );
+    assert_eq!(turns(&fake), 1);
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_adopts_an_already_dispatched_repair_once(_app: Application) {
+    let task = interactive_published().await.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    record_feedback(task, review_comment(5)).await.unwrap();
+    dispatch_feedback(&*host, task).await.unwrap();
+    let accepted = top_level_round(task, "review:5", HEAD).await;
+    assert!(turn_accepted(&accepted));
+
+    // The old workflow kept its dispatch and base on the group, with the source on the child.
+    let child = tasks_store::sql(
+        "INSERT INTO tasks(project_id,parent_id,position,status,title,brief,created_at,updated_at)
+         SELECT project_id,id,1,'running','Repair','Fix it',created_at,updated_at FROM tasks WHERE id=?1 RETURNING id",
+    )
+    .unwrap()
+    .bind(task)
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    for sql in [
+        "UPDATE task_feedback_fixups SET subtask_id=?2,brief=NULL WHERE task_id=?1",
+        "UPDATE task_workflows SET state=json_set(state,'$.work',?2,'$.feedback_source',NULL) WHERE task_id=?1",
+    ] {
+        tasks_store::sql(sql)
+            .unwrap()
+            .bind(task)
+            .bind(child)
+            .statement()
+            .await
+            .unwrap();
+    }
+    upgrade_twice().await;
+    let adopted = top_level_round(task, "review:5", HEAD).await;
+    assert_eq!(json!(adopted.step), json!(accepted.step));
+    assert_eq!(
+        feedback::request(task, "review:5")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Fix it")
+    );
+    dispatch_feedback(&*host, task).await.unwrap();
+    reviewed(task, "approved", NEW).await;
+    assert!(!feedback::pending(task).await.unwrap());
+    assert_eq!(turns(&fake), 1);
 }

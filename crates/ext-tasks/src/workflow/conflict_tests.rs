@@ -14,14 +14,7 @@ const OLD: &str = "0123456789abcdef0123456789abcdef01234569";
 async fn published_for_a_round() -> Row {
     let group = task_with_instance().await;
     approved(&group).await;
-    let implementer = store::agent_for(
-        group.id,
-        group.id,
-        Role::Implementer,
-        Role::Implementer.scope(TaskOrchestration::default()),
-    )
-    .await
-    .unwrap();
+    let implementer = store::agent_for(group.id, Role::Implementer).await.unwrap();
     store::accept(
         implementer,
         &AcceptedTaskTurn {
@@ -35,7 +28,7 @@ async fn published_for_a_round() -> Row {
     let delivery: Delivery = serde_json::from_value(json!({
         "candidate_commit": HEAD,
         "check_results": [],
-        "verification_summary": "Ready.",
+        "objective_evidence":[{"id":"test","evidence":"Checked checkout"}],"verification_summary": "Ready.",
     }))
     .unwrap();
     store::handoff(

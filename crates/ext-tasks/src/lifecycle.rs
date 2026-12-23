@@ -283,8 +283,11 @@ async fn group(id: i64) -> HostResult<Row> {
 /// Validate first starts against the current task. Recovery uses the existing Instance.
 pub(crate) async fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
     let status = tasks::status_of(task)?;
+    if status.active() {
+        crate::objective::require(task.objectives.as_deref())?;
+    }
     if status == TaskStatus::Todo {
-        return tasks::check_todo(task).await;
+        return tasks::check_todo(task);
     }
     if (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
         // A step whose task instance could not be woken: the start wakes it again and resumes the step.
@@ -470,7 +473,7 @@ pub(crate) async fn record_start_request(id: i64) -> HostResult<()> {
 
 /// Keep a malformed saved task actionable without interrupting recovery of the rest of the queue.
 pub(crate) async fn ready_to_queue(task: &Row) -> HostResult<bool> {
-    match tasks::check_todo(task).await {
+    match tasks::check_todo(task) {
         Ok(()) => Ok(true),
         Err(error) if error.status == 422 => {
             store::flag(

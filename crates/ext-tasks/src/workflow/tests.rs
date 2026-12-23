@@ -520,7 +520,6 @@ pub(super) async fn insert_task(parent: Option<(i64, i64)>) -> Row {
             title: "Work",
             brief: "Fix checkout",
             status: if parent.is_some() { "todo" } else { "running" },
-            deliverables: None,
             issue: None,
             runner: None,
             mode: None,
@@ -675,106 +674,6 @@ async fn check(task: i64) {
 }
 
 #[laravel::test(app = app)]
-async fn task_orchestration_reuses_the_configured_agents_across_subtasks(_app: Application) {
-    tasks_store::sql("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
-        .unwrap().statement().await.unwrap();
-
-    for &implementer_agent in AgentScope::ALL {
-        for &reviewer_agent in AgentScope::ALL {
-            let orchestration = TaskOrchestration {
-                implementer_agent,
-                reviewer_agent,
-            };
-            let group = insert_task(None).await;
-            let first = insert_task(Some((group.id, 1))).await;
-            let second = insert_task(Some((group.id, 2))).await;
-            let initial = queue(
-                &group,
-                &first,
-                orchestration,
-                Role::Implementer,
-                None,
-                "Implement first.",
-            )
-            .await
-            .unwrap();
-            store::save(group.id, &initial).await.unwrap();
-
-            let implementer = accept(
-                group.id,
-                "delivery-1",
-                Role::Implementer,
-                "Implement first.",
-            )
-            .await;
-            observe_receipt(group.id, &implementer, "delivery-1", &delivery()).await;
-            assert_eq!(store::agents(group.id, None).await.unwrap().len(), 1);
-            check(group.id).await;
-            let reviewer = accept(group.id, "review-1", Role::Reviewer, HEAD).await;
-            observe_receipt(group.id, &reviewer, "review-1", &changes_requested()).await;
-
-            let retry = accept(
-                group.id,
-                "delivery-2",
-                Role::Implementer,
-                "[regression] Empty carts crash.",
-            )
-            .await;
-            assert_eq!(retry, implementer);
-            observe_receipt(group.id, &retry, "delivery-2", &delivery()).await;
-            check(group.id).await;
-            let rereview = accept(group.id, "review-2", Role::Reviewer, HEAD).await;
-            assert_eq!(rereview, reviewer);
-            observe_receipt(group.id, &rereview, "review-2", &approved(HEAD)).await;
-            assert_eq!(tasks::find(first.id).await.unwrap().status, "completed");
-            assert_eq!(tasks::find(second.id).await.unwrap().status, "running");
-
-            let next = accept(
-                group.id,
-                "delivery-3",
-                Role::Implementer,
-                "Implement the requested work.",
-            )
-            .await;
-            assert_eq!(
-                next == implementer,
-                implementer_agent == AgentScope::PerTaskGroup,
-                "{orchestration:?}"
-            );
-            observe_receipt(group.id, &next, "delivery-3", &delivery()).await;
-            check(group.id).await;
-            let next_review = accept(group.id, "review-3", Role::Reviewer, HEAD).await;
-            assert_eq!(
-                next_review == reviewer,
-                reviewer_agent == AgentScope::PerTaskGroup,
-                "{orchestration:?}"
-            );
-            observe_receipt(group.id, &next_review, "review-3", &approved(HEAD)).await;
-            assert_eq!(tasks::find(second.id).await.unwrap().status, "completed");
-            assert_eq!(
-                tasks::find(group.id).await.unwrap().status,
-                "waiting_for_review"
-            );
-
-            let receipts = tasks_store::sql(
-                "SELECT kind, receipt FROM task_handoffs WHERE task_id = ?1 ORDER BY id",
-            )
-            .unwrap()
-            .bind(group.id)
-            .select()
-            .await
-            .unwrap();
-            assert_eq!(receipts.len(), 6);
-            let final_receipt: Review =
-                serde_json::from_str(&receipts[5].try_get::<String>(1).unwrap()).unwrap();
-            assert!(
-                matches!(final_receipt, Review::Approved { title, .. } if title == "Fix checkout")
-            );
-        }
-    }
-}
-
-#[laravel::test(app = app)]
 async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Application) {
     tasks_store::sql("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
         .unwrap()
@@ -785,8 +684,6 @@ async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Ap
     let group = insert_task(None).await;
     let initial = queue(
         &group,
-        &group,
-        TaskOrchestration::default(),
         Role::Reviewer,
         Some(Commit::parse(HEAD).unwrap()),
         &format!("Independently review checked commit {HEAD}."),
@@ -814,7 +711,7 @@ async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Ap
         .await
         .unwrap()
         .unwrap();
-    tasks::transaction(async { advance(group.id, &failed, turn).await })
+    Box::pin(tasks::transaction(advance(group.id, &failed, turn)))
         .await
         .unwrap();
     assert_eq!(
@@ -866,16 +763,9 @@ pub(super) async fn recovery_of(task: i64) -> Recovery {
 async fn prepare_start_requeues_terminal_missing_receipt_implementer(_app: Application) {
     project().await;
     let group = insert_task(None).await;
-    let initial = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Implement first.",
-    )
-    .await
-    .unwrap();
+    let initial = queue(&group, Role::Implementer, None, "Implement first.")
+        .await
+        .unwrap();
     store::save(group.id, &initial).await.unwrap();
     let (_, thread) = accept(
         group.id,
@@ -935,16 +825,9 @@ async fn prepare_start_requeues_terminal_missing_receipt_implementer(_app: Appli
 async fn a_settle_read_for_a_workflow_that_moved_on_decides_nothing(_app: Application) {
     project().await;
     let group = insert_task(None).await;
-    let initial = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Implement first.",
-    )
-    .await
-    .unwrap();
+    let initial = queue(&group, Role::Implementer, None, "Implement first.")
+        .await
+        .unwrap();
     store::save(group.id, &initial).await.unwrap();
     let (_, thread) = accept(
         group.id,
@@ -995,16 +878,9 @@ async fn a_settle_read_for_a_workflow_that_moved_on_decides_nothing(_app: Applic
 async fn a_receipt_from_a_later_run_hands_off_once_when_the_work_settles(_app: Application) {
     project().await;
     let group = insert_task(None).await;
-    let initial = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Implement first.",
-    )
-    .await
-    .unwrap();
+    let initial = queue(&group, Role::Implementer, None, "Implement first.")
+        .await
+        .unwrap();
     store::save(group.id, &initial).await.unwrap();
     let (agent, thread) = accept(
         group.id,
@@ -1070,16 +946,9 @@ async fn a_receipt_from_a_later_run_hands_off_once_when_the_work_settles(_app: A
 async fn a_refused_settle_wait_flags_the_task_with_conns_text(_app: Application) {
     project().await;
     let group = insert_task(None).await;
-    let initial = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Implement first.",
-    )
-    .await
-    .unwrap();
+    let initial = queue(&group, Role::Implementer, None, "Implement first.")
+        .await
+        .unwrap();
     store::save(group.id, &initial).await.unwrap();
     let (agent, thread) = accept(
         group.id,
@@ -1137,16 +1006,9 @@ async fn a_refused_settle_wait_flags_the_task_with_conns_text(_app: Application)
 async fn after_a_retry_an_earlier_runs_receipt_does_not_hand_off(_app: Application) {
     project().await;
     let group = insert_task(None).await;
-    let initial = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Implement first.",
-    )
-    .await
-    .unwrap();
+    let initial = queue(&group, Role::Implementer, None, "Implement first.")
+        .await
+        .unwrap();
     store::save(group.id, &initial).await.unwrap();
     let (_, thread) = accept(
         group.id,
@@ -1214,8 +1076,6 @@ async fn reconcile_resends_unacknowledged_pending_turns(_app: Application) {
     // A crash after this commit and before the Conn request leaves only the pending turn.
     let queued = queue(
         &group,
-        &group,
-        TaskOrchestration::default(),
         Role::Reviewer,
         Some(Commit::parse(HEAD).unwrap()),
         "Review.",
@@ -1256,22 +1116,13 @@ async fn active_workflows_include_reviewing_tasks(_app: Application) {
         (&waiting, Role::Implementer, None),
         (&done, Role::Implementer, None),
     ] {
-        let workflow = queue(
-            task,
-            task,
-            TaskOrchestration::default(),
-            role,
-            candidate,
-            "Go.",
-        )
-        .await
-        .unwrap();
+        let workflow = queue(task, role, candidate, "Go.").await.unwrap();
         store::save(task.id, &workflow).await.unwrap();
     }
-    store::progress(waiting.id, waiting.id, TaskStatus::WaitingForReview)
+    store::progress(waiting.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
-    store::progress(done.id, done.id, TaskStatus::Completed)
+    store::progress(done.id, TaskStatus::Completed)
         .await
         .unwrap();
 
@@ -1285,16 +1136,7 @@ async fn reconcile_flags_an_unpublished_merge_round(_app: Application) {
     project().await;
     let group = insert_task(None).await;
     let commit = Commit::parse(HEAD).unwrap();
-    let mut workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Go.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(&group, Role::Implementer, None, "Go.").await.unwrap();
     workflow.step = Step::Approved(commit.clone());
     store::save(group.id, &workflow).await.unwrap();
     // Every approval publishes: one that did not publish is flagged, and the restart replays it.
@@ -1349,13 +1191,12 @@ async fn set_role(task: i64, role: Role, value: Value) -> Value {
 async fn running_task(title: &'static str) -> i64 {
     tasks_store::insert(
         &tasks_store::New {
+            parent: None,
             objectives: None,
             project_id: 1,
-            parent: None,
             title,
             brief: "Fix the checkout",
             status: "running",
-            deliverables: None,
             issue: None,
             runner: None,
             mode: None,
@@ -1454,9 +1295,7 @@ async fn task_family_existing_thread_replay_can_correct_a_refused_effort(_app: A
 async fn a_role_without_a_choice_runs_the_builtin_default(_app: Application) {
     project().await;
     let id = running_task("Builtin").await;
-    let agent = store::agent_for(id, id, Role::Reviewer, AgentScope::PerTaskGroup)
-        .await
-        .unwrap();
+    let agent = store::agent_for(id, Role::Reviewer).await.unwrap();
     assert_eq!(
         freeze(id, agent, Uuid::new_v4()).await,
         TaskTurnTarget::New {
@@ -1484,9 +1323,7 @@ async fn a_task_override_beats_the_project_default_on_the_next_request(_app: App
     )
     .await
     .unwrap();
-    let implementer = store::agent_for(id, id, Role::Implementer, AgentScope::PerTaskGroup)
-        .await
-        .unwrap();
+    let implementer = store::agent_for(id, Role::Implementer).await.unwrap();
     assert_eq!(
         freeze(id, implementer, Uuid::new_v4()).await,
         TaskTurnTarget::New {
@@ -1530,9 +1367,7 @@ async fn a_change_after_turn_one_reconfigures_only_the_next_request(_app: Applic
     use crate::roles::TurnState::{Accepted, Refused};
     project().await;
     let id = running_task("After turn one").await;
-    let agent = store::agent_for(id, id, Role::Implementer, AgentScope::PerTaskGroup)
-        .await
-        .unwrap();
+    let agent = store::agent_for(id, Role::Implementer).await.unwrap();
     let first = Uuid::new_v4();
     assert!(matches!(
         freeze(id, agent, first).await,
@@ -1614,9 +1449,7 @@ async fn a_change_after_turn_one_reconfigures_only_the_next_request(_app: Applic
 async fn a_lost_acknowledgement_replays_its_frozen_selection(_app: Application) {
     project().await;
     let id = running_task("Lost ack").await;
-    let agent = store::agent_for(id, id, Role::Reviewer, AgentScope::PerTaskGroup)
-        .await
-        .unwrap();
+    let agent = store::agent_for(id, Role::Reviewer).await.unwrap();
     set_role(
         id,
         Role::Reviewer,
@@ -1654,12 +1487,8 @@ async fn a_request_id_is_scoped_to_its_agent(_app: Application) {
     project().await;
     let first = running_task("First").await;
     let second = running_task("Second").await;
-    let a = store::agent_for(first, first, Role::Implementer, AgentScope::PerTaskGroup)
-        .await
-        .unwrap();
-    let b = store::agent_for(second, second, Role::Implementer, AgentScope::PerTaskGroup)
-        .await
-        .unwrap();
+    let a = store::agent_for(first, Role::Implementer).await.unwrap();
+    let b = store::agent_for(second, Role::Implementer).await.unwrap();
     set_role(
         first,
         Role::Implementer,
@@ -1777,13 +1606,12 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
     // Interactive task pauses in InteractiveIdle with candidate instead of entering Checking.
     let interactive_id = tasks_store::insert(
         &tasks_store::New {
+            parent: None,
             objectives: None,
             project_id: 1,
-            parent: None,
             title: "Interactive Mac edit",
             brief: "Edit the macOS app",
             status: "running",
-            deliverables: None,
             issue: None,
             runner: None,
             mode: Some(crate::model::TaskMode::Interactive),
@@ -1803,7 +1631,7 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
     .await;
     assert_eq!(
         store::agent(agent_id).await.unwrap().scope,
-        AgentScope::PerTaskGroup
+        "per_task_group"
     );
     observe_receipt(
         interactive_id,
@@ -1843,13 +1671,12 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
     project().await;
     let id = tasks_store::insert(
         &tasks_store::New {
+            parent: None,
             objectives: None,
             project_id: 1,
-            parent: None,
             title: "Interactive lost ack",
             brief: "Edit the macOS app",
             status: "running",
-            deliverables: None,
             issue: None,
             runner: None,
             mode: Some(crate::model::TaskMode::Interactive),
@@ -1859,9 +1686,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
     )
     .await
     .unwrap();
-    let agent_id = store::agent_for(id, id, Role::Implementer, AgentScope::PerTaskGroup)
-        .await
-        .unwrap();
+    let agent_id = store::agent_for(id, Role::Implementer).await.unwrap();
     store::accept(
         agent_id,
         &AcceptedTaskTurn {
@@ -1874,8 +1699,6 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
     .unwrap();
     let req_id = Uuid::new_v4();
     let wf = Workflow {
-        work: id,
-        orchestration: TaskOrchestration::default(),
         check_failures: 0,
         last_failed_check_commit: None,
         same_failed_commit_streak: 0,
@@ -1988,8 +1811,6 @@ async fn each_approval_gets_a_new_identifier_and_every_approval_publishes(_app: 
     let review = || receipt::read::<Review>(&present(&approved(HEAD))).unwrap();
     let mut workflow = queue(
         &group,
-        &group,
-        TaskOrchestration::default(),
         Role::Reviewer,
         Some(Commit::parse(HEAD).unwrap()),
         "Review.",
@@ -2419,16 +2240,9 @@ fn a_buffered_request_without_a_run_is_not_awaiting_input() {
 async fn sibling_attention_survives_peer_finish(_app: Application) {
     project().await;
     let group = insert_task(None).await;
-    let initial = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Implement first.",
-    )
-    .await
-    .unwrap();
+    let initial = queue(&group, Role::Implementer, None, "Implement first.")
+        .await
+        .unwrap();
     store::save(group.id, &initial).await.unwrap();
     let implementer = accept(
         group.id,
@@ -2438,9 +2252,7 @@ async fn sibling_attention_survives_peer_finish(_app: Application) {
     )
     .await;
     // Sibling B waits for an answer.
-    let sibling = store::agent_for(group.id, group.id, Role::Reviewer, AgentScope::PerTaskGroup)
-        .await
-        .unwrap();
+    let sibling = store::agent_for(group.id, Role::Reviewer).await.unwrap();
     tasks::transaction(async {
         attention(group.id, sibling, AttentionReason::AgentQuestion).await
     })
@@ -2532,9 +2344,7 @@ async fn hub_task_models_precedence_and_frozen_turns(_app: Application) {
     use crate::roles;
     project().await;
     let id = running_task("Hub inheritance").await;
-    let agent = store::agent_for(id, id, Role::Implementer, AgentScope::PerTaskGroup)
-        .await
-        .unwrap();
+    let agent = store::agent_for(id, Role::Implementer).await.unwrap();
     let first = Uuid::new_v4();
     let frozen = freeze(id, agent, first).await;
     assert_eq!(
@@ -2630,9 +2440,7 @@ async fn task_family_inheritance_binds_both_roles_and_keeps_agy_effort(_app: App
             turn_model("claudeAgent", &required[1], Some("high")),
         ),
     ] {
-        let agent_id = store::agent_for(id, id, role, AgentScope::PerTaskGroup)
-            .await
-            .unwrap();
+        let agent_id = store::agent_for(id, role).await.unwrap();
         let agent = store::agent(agent_id).await.unwrap();
         let frozen = roles::freeze(&*fake, id, 1, &agent, "Fix".into(), Uuid::new_v4())
             .await
@@ -2734,10 +2542,10 @@ async fn task_objective_integrated_delivery_and_independent_review(_app: Applica
     );
     assert_eq!(evidence["reviews"][0]["commit"], HEAD);
     assert_eq!(store::agents(task, None).await.unwrap().len(), 2);
-    let fixup = feedback::append(&saved, "correction:1", "Correction", "Keep filters")
+    feedback::append(saved.id, "correction:1", "Keep filters")
         .await
         .unwrap();
-    assert_eq!(fixup.id, task);
+    assert!(feedback::pending(task).await.unwrap());
     assert!(tasks_store::subtasks(task).await.unwrap().is_empty());
 }
 

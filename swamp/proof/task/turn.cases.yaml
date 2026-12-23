@@ -58,8 +58,8 @@ cases:
 
                   **Guardrails:**
                   - Must hold: never fall back to Linux.
-                deliverables:
-                  - {id: tests, type: command, description: Targeted tests pass., command: cargo test}
+                objectives:
+                  - {id: tests, position: 1, title: Targeted tests pass., verify_command: cargo test}
               save: {data.id: interactive_id}
               expect:
                 status: 201
@@ -188,7 +188,7 @@ cases:
                 echo '<p>orbit-proof-marker-B</p>' >> public/orbit-proof.html
                 git add public/orbit-proof.html
                 git -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker B'
-                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker B","status":"passed"}],"verification_summary":"Marker B is beside marker A."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
+                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker B","status":"passed"}],"objective_evidence":[{"id":"tests","evidence":"Checked the proof fixture."}],"verification_summary":"Marker B is beside marker A."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
             - id: edit-a
               when: PROOF-EDIT-A
               run: |
@@ -198,7 +198,7 @@ cases:
                 echo '<p>orbit-proof-marker-A</p>' > public/orbit-proof.html
                 git add public/orbit-proof.html
                 git -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker A'
-                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker A","status":"passed"}],"verification_summary":"Marker A is on the proof page."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
+                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker A","status":"passed"}],"objective_evidence":[{"id":"tests","evidence":"Checked the proof fixture."}],"verification_summary":"Marker A is on the proof page."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
       - api:
           method: POST
           path: ai-router

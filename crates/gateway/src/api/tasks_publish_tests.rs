@@ -403,7 +403,7 @@ async fn checked_task(
         s,
         json!({
             "project_id": project, "title": "Fix checkout", "status": "todo", "brief": READY,
-            "deliverables": command(),
+            "objectives":command(),
         }),
     )
     .await["id"]
@@ -429,7 +429,7 @@ async fn checked_task(
         .unwrap()
         .branch
         .unwrap();
-    let delivery = json!({"candidate_commit": candidate, "check_results": [], "verification_summary": "Checked checkout"});
+    let delivery = json!({"candidate_commit": candidate, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Verified tests"}],"verification_summary": "Checked checkout"});
     observe(s, instance, "agent", "delivery", delivery).await;
     assert_eq!(
         settle_check(app, last_check().await).await.status,
@@ -468,7 +468,7 @@ async fn observe(s: &TestState, instance: u64, role: &str, event: &str, receipt:
 }
 
 fn review(commit: &str, title: &str, body: &str) -> Value {
-    json!({"commit": commit, "verdict": "approved", "blocking_findings": [], "title": title, "body": body})
+    json!({"commit": commit, "objective_evidence":[{"id":"tests","evidence":"Verified tests"}],"verdict": "approved", "blocking_findings": [], "title": title, "body": body})
 }
 
 async fn publication_result(app: &Application, s: &TestState, task: &Value) -> Value {

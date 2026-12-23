@@ -208,13 +208,14 @@ async fn gateway(app: &Application, factory: bool) -> (TestState, i64) {
 async fn published(project: i64, status: &str, approved: &str) -> (i64, i64) {
     let now = Utc::now();
     let task: i64 = db::sql(
-        "INSERT INTO tasks (project_id, title, brief, status, started_at, created_at, updated_at)
-         VALUES (?1, 'Fix checkout', 'Fix it.', ?2, ?3, ?3, ?3) RETURNING id",
+        "INSERT INTO tasks (project_id, title, brief, status, started_at, created_at, updated_at, objectives)
+         VALUES (?1, 'Fix checkout', 'Fix it.', ?2, ?3, ?3, ?3, ?4) RETURNING id",
     )
     .unwrap()
     .bind(project)
     .bind(status)
     .bind(db::ts(now))
+    .bind(super::review().to_string())
     .scalar()
     .await
     .unwrap()
@@ -1315,7 +1316,7 @@ async fn dependant(s: &TestState, blocker: i64) -> Value {
     let (status, body) = super::create(
         s,
         json!({"project_id": other, "title": "Builds on it", "brief": super::READY,
-            "deliverables": super::command(), "blocked_by": [blocker]}),
+            "objectives":super::command(), "blocked_by": [blocker]}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");

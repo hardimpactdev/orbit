@@ -28,13 +28,12 @@ cases:
     covers:
       - "GET /api/v1/tasks/{task}/history answers 200 with the task ID, archived_at null, no attempts and meta.next_cursor null for a task that ran no agent"
       - "the MCP tool task-history answers the same JSON as HTTP"
-      - "GET /api/v1/tasks/{task}/history on a subtask answers its own ID and no attempts"
       - "GET /api/v1/tasks/{task}/history refuses limit 0 and 21, a malformed cursor, attempt 0 and an unknown argument with 422 validation_failed"
       - "GET /api/v1/tasks/{task}/history refuses an invalid task ID with 422 validation_failed and an unknown one with 404 not_found"
       - "GET /api/v1/tasks/{task}/history with an attempt the task does not have answers 404 not_found"
       - "after task:archive the history answers archived_at set and no attempts"
       - "repeated reads start no Operation"
-    summary: Read a task's and a subtask's history over HTTP and MCP, refuse bad arguments, and read it again once the task is archived.
+    summary: Read a task's history over HTTP and MCP, refuse bad arguments, and read it again once the task is archived.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -42,12 +41,6 @@ cases:
       - task_fixture: {as: task, project_id: "${proj.id}", title: Proof history task}
     stages:
       - act:
-          - api:
-              method: POST
-              path: tasks
-              body: {parent_id: "${task.id}", title: Proof history subtask, brief: Verify the subtask read.}
-              save: {data.id: subtask_id}
-              expect: {status: 201, request: none}
           - api:
               method: GET
               path: "tasks/${task.id}/history"
@@ -69,15 +62,6 @@ cases:
                   - {path: data.task_id, equals: "${task.id}"}
                   - {path: data.attempts, len: 0}
                   - {path: meta.next_cursor, is_null: true}
-          - api:
-              method: GET
-              path: "tasks/${subtask_id}/history"
-              expect:
-                status: 200
-                request: none
-                json:
-                  - {path: data.task_id, equals: "${subtask_id}"}
-                  - {path: data.attempts, len: 0}
           - api:
               method: GET
               path: "tasks/${task.id}/history"

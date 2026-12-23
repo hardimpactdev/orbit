@@ -831,10 +831,10 @@ cases:
     covers: [archived, purge, refused, reassign, claim]
     timeout: 900
     summary: >-
-      Once task:archive ends a parent task, the annotation bound to its subtask keeps its comment and number with its
-      raw capture context emptied, and every write that names the archived task or subtask answers 409
+      Once task:archive ends a task, the annotation bound to the task keeps its comment and number with its
+      raw capture context emptied, and every write that names the archived task answers 409
       annotations.task_archived: a new intake bound to either, a claim, a completion, a release, a comment edit, a
-      reassignment out of the subtask and a
+      reassignment out of the task and a
       reassignment of an unbound annotation into it. The unbound annotation keeps its capture context and stays where
       it was.
     setup:
@@ -863,18 +863,12 @@ cases:
     act:
       - api:
           method: POST
-          path: tasks
-          body: {parent_id: "${task.id}", title: Proof archived annotation subtask, brief: Bind a pin.}
-          save: {data.id: subtask_id}
-          expect: {status: 201, request: none}
-      - api:
-          method: POST
           path: annotations
           as: app-prod
           body:
             environment_id: "${env_id}"
             thread_id: thread-archive
-            task_id: "${subtask_id}"
+            task_id: "${task.id}"
             capture: {environment_id: "${env_id}", capture_id: cap-archive-bound, comment: Bound, details: {selector: "#pay"}}
             target: {surface: chrome, origin: "https://proof-annotation-archive.example.com"}
           save: {data.id: bound_id}
@@ -920,7 +914,7 @@ cases:
           body:
             environment_id: "${env_id}"
             thread_id: thread-archive
-            task_id: "${subtask_id}"
+            task_id: "${task.id}"
             capture: {environment_id: "${env_id}", capture_id: cap-archive-late-subtask, comment: Late}
             target: {surface: chrome, origin: "https://proof-annotation-archive.example.com"}
           expect: {status: 409, code: annotations.task_archived, request: none}
@@ -967,7 +961,7 @@ cases:
             thread_id: thread-archive
             expected_revision: 1
             to: {environment_id: "${env_id}", thread_id: thread-archive-next}
-            task_id: "${subtask_id}"
+            task_id: "${task.id}"
           expect: {status: 409, code: annotations.task_archived, request: none}
     expect:
       - api:
@@ -990,6 +984,6 @@ cases:
               - {path: data.1.capture.origin, equals: "https://proof-annotation-archive.example.com"}
               - {path: data.1.binding.task_id, is_null: true}
       - sqlite_facts:
-          query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id IN (${task.id}, ${subtask_id})"
+          query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id = ${task.id}"
           expect:
-            - {path: count, equals: 2}
+            - {path: count, equals: 1}

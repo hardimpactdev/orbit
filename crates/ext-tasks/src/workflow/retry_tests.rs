@@ -558,13 +558,12 @@ async fn waiting_start() -> i64 {
     .unwrap();
     let id = tasks_store::insert(
         &tasks_store::New {
-            objectives: None,
-            project_id: 1,
             parent: None,
+            objectives: Some(&[crate::objective::review("look","Check totals.")]),
+            project_id: 1,
             title: "Work",
             brief: "## Problem\n- Fix checkout\n## Expected outcome\n- Works\n## Guardrails\n- Keep cart\n## Proof\n- Check totals",
             status: "todo",
-            deliverables: Some(&[crate::deliverable::Deliverable::Review { id: "look".into(), description: "Check totals.".into() }]),
             issue: None,
             runner: None,
             mode: None,
@@ -899,16 +898,9 @@ async fn the_end_of_a_hold_runs_a_failed_cleanup_of_a_task_still_at_work(_app: A
 #[laravel::test(app = app)]
 async fn a_restart_keeps_the_backoff_of_a_check_start_retry(_app: Application) {
     let group = task_with_instance().await;
-    let mut workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Fix it.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(&group, Role::Implementer, None, "Fix it.")
+        .await
+        .unwrap();
     workflow.step = Step::Checking {
         handoff: 1,
         commit: commit(HEAD),
