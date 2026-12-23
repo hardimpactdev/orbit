@@ -145,12 +145,20 @@ fn merge_app_with(
         .route("/pulls/{number}", get(pull).patch(close_pull))
         .route("/pulls/{number}/reviews", get(pull_reviews))
         .route("/pulls/{number}/merge", axum::routing::put(merge_pull))
+        .route(
+            "/branches/{branch}",
+            get(|| async { Json(json!({"protection":{}})) }),
+        )
         .route("/commits/{reference}", get(tip))
         .route("/commits/{sha}/check-runs", get(checks))
         .route("/commits/{sha}/status", get(statuses));
     let routes = Router::new()
-        .nest("/repos/acme/probe-project", repo.clone())
-        .nest("/repos/hardimpactdev/orbit", repo)
+        .nest("/repos/acme/probe-project", repo.clone().route("/rules/branches/{branch}", get(|| async { Json(json!([])) })))
+        .nest("/repos/hardimpactdev/orbit", repo.route("/rules/branches/main", get(|| async {
+            Json(json!([{"type":"required_status_checks","parameters":{
+                "required_status_checks":[{"context":"Required checks","integration_id":15368}]
+            }}]))
+        })))
         .route("/app/installations/5/access_tokens", post(mint))
         .route(
             "/installation/token",
@@ -173,6 +181,17 @@ fn merge_app_with(
         .route("/repositories/1/actions/runs/7/attempts/1/jobs", get(||async {Json(json!({
           "total_count":1,"jobs":[{"id":JOB,"run_id":7,"run_attempt":1,"name":"verify","head_sha":MOVED,
           "status":"completed","conclusion":"success","created_at":"2026-01-01T00:00:00Z"}]
+        }))}))
+        .route("/repositories/1/actions/runs/8", get(||async {Json(json!({
+          "id":8,"run_attempt":1,"repository":{"id":1},"workflow_id":2,"head_sha":MOVED,
+          "event":"pull_request","status":"in_progress","conclusion":null,
+          "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:01:00Z"
+        }))}))
+        .route("/repositories/1/actions/runs/8/attempts/1/jobs", get(||async {Json(json!({
+          "total_count":2,"jobs":[{"id":JOB,"run_id":8,"run_attempt":1,"name":"verify","head_sha":MOVED,
+          "status":"completed","conclusion":"success","created_at":"2026-01-01T00:00:00Z"},
+          {"id":JOB+1,"run_id":8,"run_attempt":1,"name":"optional","head_sha":MOVED,
+          "status":"in_progress","conclusion":null,"created_at":"2026-01-01T00:00:00Z"}]
         }))}))
         .route("/repositories/1/actions/jobs/{job}/logs", get(job_log))
         .layer(axum::middleware::from_fn_with_state(

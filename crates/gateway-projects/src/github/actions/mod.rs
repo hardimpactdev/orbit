@@ -812,20 +812,15 @@ pub async fn review_evidence(
         let run = client
             .run(i64::try_from(id).map_err(|_| ReadError::Unavailable)?)
             .await?;
+        let whole_run = checks.iter().any(|check| !check.required);
         if run.head_sha != head
-            || !run.completed()
-            || matches!(run.conclusion, None | Some(Conclusion::Unknown))
+            || (whole_run
+                && (!run.completed() || matches!(run.conclusion, None | Some(Conclusion::Unknown))))
         {
             return Err(ReadError::Unavailable);
         }
         let jobs = client.jobs(run.id, run.attempt).await?;
-        if jobs.len() != checks.len()
-            || jobs.iter().any(|j| {
-                j.head_sha != head
-                    || j.status != Status::Completed
-                    || matches!(j.conclusion, None | Some(Conclusion::Unknown))
-            })
-        {
+        if whole_run && jobs.len() != checks.len() {
             return Err(ReadError::Unavailable);
         }
         let mut seen = HashSet::new();
@@ -839,7 +834,11 @@ pub async fn review_evidence(
                 .ok_or(ReadError::Unavailable)?;
             let conclusion = serde_json::from_value::<Conclusion>(Value::String(check.conclusion))
                 .map_err(|_| ReadError::Unavailable)?;
-            if job.conclusion != Some(conclusion) {
+            if job.head_sha != head
+                || job.status != Status::Completed
+                || conclusion == Conclusion::Unknown
+                || job.conclusion != Some(conclusion)
+            {
                 return Err(ReadError::Unavailable);
             }
             let name = orbit_redact::redact_tail_bytes(&job.name, 160).replace(['\n', '\r'], " ");

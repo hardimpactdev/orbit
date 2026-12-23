@@ -257,6 +257,8 @@ impl GitHub {
             .route("/repos/acme/shop/pulls", get(list).post(open))
             .route("/repos/acme/shop/pulls/{number}", patch(edit).get(read_pull))
             .route("/users/{login}",get(||async { Json(json!({"id":18,"login":"orbit-acme[bot]","type":"Bot"})) }))
+            .route("/repos/acme/shop/rules/branches/main", get(|| async { Json(json!([])) }))
+            .route("/repos/acme/shop/branches/main", get(|| async { Json(json!({"protection":{}})) }))
             .route("/repos/acme/shop/commits/{sha}/check-runs",get(|RoutePath(sha):RoutePath<String>|async move{
                 Json(json!({"total_count":1,"check_runs":[{"name":"tests","head_sha":sha,"status":"completed","conclusion":"success"}]}))
             }))
