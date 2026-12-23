@@ -682,11 +682,14 @@ mod tests {
     #[test]
     fn runtime_parts_survive_all_roles_and_failed_orders_then_clear_on_success_or_skip() {
         use std::fs;
+        use std::os::unix::fs::DirBuilderExt as _;
+
         let mut ctx = ctx();
         let dir = tempfile::tempdir().unwrap();
         ctx.roles.state = dir.path().display().to_string();
         let cache = dir.path().join("runtime-parts");
-        fs::create_dir(&cache).unwrap();
+        // Match the role's cache mode even under the task runner's 0002 umask.
+        fs::DirBuilder::new().mode(0o755).create(&cache).unwrap();
         let part = cache.join(roles::pins::NODE.sha256);
         let seed = orbit_proto::station::StationIdentity {
             commit: "a".repeat(40),

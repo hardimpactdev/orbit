@@ -1281,6 +1281,11 @@ fn reclaim_only_regular_parts_and_abandoned_downloads() {
     for name in ["notes", ".download-unknown", &"z".repeat(64)] {
         fs::write(cache.join(name), "other").unwrap();
     }
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o775)).unwrap();
+    reclaim_parts(dir.path(), &cache, &[]);
+    assert!(interrupted.exists() && digest.exists());
+
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
     let alias = dir.path().join("alias");
     symlink(&cache, &alias).unwrap();
     reclaim_parts(dir.path(), &alias, &[]);
