@@ -884,7 +884,9 @@ mod tests {
     ) {
         let s = state(&app).await;
         let agent = s.bus.agent().unwrap();
-        node("dev", &[("app-dev", "active")]).await;
+        let now = Utc::now();
+        db::insert_node("dev", "10.44.0.5", &[], now).await.unwrap();
+        db::set_role("dev", "app-dev", "active", now).await.unwrap();
         node("services", &[("mail-dev", "active")]).await;
         db::vpn::set_wireguard_ip("services", Some("10.44.0.9".parse().unwrap()))
             .await
