@@ -1821,8 +1821,9 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
 #[laravel::test(app = app)]
 async fn each_approval_gets_a_new_identifier_and_every_approval_publishes(_app: Application) {
     project().await;
-    let group = insert_task(None).await;
-    let review = || receipt::read::<Review>(&present(&approved(HEAD))).unwrap();
+    let group = running_group().await;
+    let approval = super::review_guard_tests::approval_of(&Commit::parse(HEAD).unwrap());
+    let review = || receipt::read::<Review>(&present(&approval)).unwrap();
     let mut workflow = queue(
         &group,
         Role::Reviewer,
@@ -1862,6 +1863,15 @@ async fn each_approval_gets_a_new_identifier_and_every_approval_publishes(_app: 
     ));
     let held = held_approval(group.id).await.unwrap().unwrap();
     assert_eq!(held.approval_id.as_deref(), Some(second.as_str()));
+
+    // Even an already saved approval cannot publish without a safe checklist.
+    tasks_store::sql("UPDATE tasks SET objectives=NULL WHERE id=?1")
+        .unwrap()
+        .bind(group.id)
+        .statement()
+        .await
+        .unwrap();
+    assert!(!should_publish(group.id).await.unwrap());
 }
 
 /// Only the exact coded Conn Server refusal with a safe text becomes `<short code> <text>`; every
