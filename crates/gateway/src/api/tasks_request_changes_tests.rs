@@ -238,7 +238,11 @@ async fn started(app: &Application, s: &TestState, project: i64, task: &Value) -
 /// Ends the current implementer turn with a delivery of `commit` and settles its check.
 async fn deliver(app: &Application, conn: &FakeConn, instance: u64, commit: &str) -> db::Operation {
     conn.finish(instance, &conn.last(), delivery(commit)).await;
-    settle_check(app, last_check().await).await
+    let check = settle_check(app, last_check().await).await;
+    if check.status == db::Status::Succeeded {
+        super::resume_legacy_review(app, instance).await;
+    }
+    check
 }
 
 /// Delivers `commit`, then the reviewer approves it.

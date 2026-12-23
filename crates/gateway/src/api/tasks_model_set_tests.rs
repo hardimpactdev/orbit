@@ -535,7 +535,11 @@ async fn started(app: &Application, s: &TestState, project: i64, task: &Value) -
 /// Ends the current implementer turn with a delivery of `commit` and settles its check.
 async fn deliver(app: &Application, conn: &FakeConn, instance: u64, commit: &str) -> db::Operation {
     conn.finish(instance, &conn.last(), delivery(commit)).await;
-    settle_check(app, last_check().await).await
+    let check = settle_check(app, last_check().await).await;
+    if check.status == db::Status::Succeeded {
+        super::resume_legacy_review(app, instance).await;
+    }
+    check
 }
 
 /// A restart: pending Operations resume and the extension reconciles; background parks end first.
@@ -746,13 +750,14 @@ async fn a_change_after_turn_one_configures_the_thread_and_never_rewrites_histor
             "the first turn is untouched"
         );
 
-        // Turn three: nothing changed since turn two, so the thread is only continued. The same holds for the reviewer.
+        // Turn three: nothing changed since turn two, so the thread is only continued. The reviewer gets a fresh conversation.
         assert_eq!(
             deliver(&app, &conn, instance, C2).await.status,
             db::Status::Succeeded
         );
         let rereview = conn.last();
-        assert_eq!(rereview["target"]["type"], "existing", "{rereview}");
+        assert_eq!(rereview["target"]["type"], "new", "{rereview}");
+        assert_ne!(conn.thread(&rereview), conn.thread(&review));
         conn.finish(instance, &rereview, rejection(C2)).await;
         let third = conn.last();
         assert_eq!(third["target"]["type"], "existing", "{third}");
@@ -1484,7 +1489,7 @@ async fn unacknowledged_request_replays_its_recorded_selection(how: Unacknowledg
         assert_eq!(history(&reviewer), std::slice::from_ref(&a));
         assert_eq!(states(&reviewer), ["accepted"]);
 
-        // The new choice reaches the next reviewer turn only, as a configuration of the same thread.
+        // The new choice reaches the next reviewer turn only, in a fresh conversation.
         let first = conn.last();
         assert_eq!(first["request_id"], json!(request));
         let thread = conn.thread(&first);
@@ -1495,8 +1500,8 @@ async fn unacknowledged_request_replays_its_recorded_selection(how: Unacknowledg
             db::Status::Succeeded
         );
         let next = conn.last();
-        assert_eq!(next["target"]["type"], "configure", "{how:?}: {next}");
-        assert_eq!(next["target"]["thread_id"], json!(thread));
+        assert_eq!(next["target"]["type"], "new", "{how:?}: {next}");
+        assert_ne!(conn.thread(&next), thread);
         assert_eq!(next["target"]["model"], b, "{how:?}: {next}");
         let reviewer = agent(&s, &task, "reviewer").await;
         assert_eq!(history(&reviewer), [a, b]);

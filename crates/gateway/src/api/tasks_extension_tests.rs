@@ -1223,6 +1223,51 @@ async fn settle_check(app: &Application, id: uuid::Uuid) -> db::Operation {
     db::get_operation(id).await.unwrap().unwrap()
 }
 
+/// These relay fixtures have no repository. Verify that a failed export holds the
+/// reviewer, then load the pending review as saved by the previous Gateway. Its
+/// in-flight relay, model replay and unpublished approval must still work.
+async fn resume_legacy_review(app: &Application, instance: u64) {
+    let instance = i64::try_from(instance).unwrap();
+    let task = db::sql("SELECT task_id FROM task_instances WHERE instance_id = ?1")
+        .unwrap()
+        .bind(instance)
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap();
+    let state = app.resolve::<crate::AppState>().await;
+    let mut releases = state
+        .locks
+        .releases(Some(std::time::Duration::from_secs(10)));
+    while !db::sql(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND attention_reason = 'publish_failed')",
+    )
+    .unwrap()
+    .bind(task)
+    .scalar::<bool>()
+    .await
+    .unwrap()
+    .unwrap()
+    {
+        assert!(
+            releases.next().await,
+            "expected a failed export for task {task}"
+        );
+    }
+    settle_refused_park(app, instance).await;
+    task_settled(app, task).await;
+    for sql in [
+        "UPDATE task_workflows SET state = json_remove(state, '$.review.delivery')
+         WHERE task_id = ?1 AND json_extract(state, '$.review.delivery') IS NOT NULL",
+        "DELETE FROM task_retries WHERE task_id = ?1 AND kind = 'publish'",
+        "UPDATE tasks SET attention_reason = NULL, attention_since = NULL, attention_message = NULL
+         WHERE id = ?1 AND attention_reason = 'publish_failed'",
+    ] {
+        assert_eq!(db::sql(sql).unwrap().bind(task).update().await.unwrap(), 1);
+    }
+    crate::extensions::reconcile_runtime("tasks").await;
+}
+
 /// Waits for any background `park::schedule` attempt (and its refused `instance.sleep_frozen`
 /// Operation, if started) to settle so subsequent pull-count assertions and synchronous steps
 /// observe an awake, unlocked Instance.
@@ -1379,6 +1424,10 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
         s.bus.release_held();
         let check = settle_check(app, check_id).await;
         assert_eq!(check.status, expected);
+        if command == "composer check" {
+            assert_eq!(turns().len(), 1);
+            resume_legacy_review(app, instance).await;
+        }
         let turns = turns();
         let shown = show(s, task).await;
         match command {
@@ -2255,6 +2304,12 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     Some("sleep 600") => return Err(rpc::cancelled()),
                     _ => check_answer(params, 0, "ok"),
                 },
+                action::INSTANCE_TASK_EXPORT => {
+                    return Err(orbit_proto::ActionError::coded(
+                        "instance.export_failed",
+                        "No repository.",
+                    ));
+                }
                 action::INSTANCE_SLEEP_FROZEN => {
                     // This fixture tests synchronous recovery and exact `TASK_METRICS` pull counts
                     // across `turn_failed` / `missing_receipt` without parking; behave like a node
@@ -2679,6 +2734,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 "turn_finished and the handoff at the settle bypass the freshness window"
             );
             assert_eq!(settle_check(&app, last_check().await).await.status, db::Status::Succeeded);
+            resume_legacy_review(&app, u64::try_from(instance).unwrap()).await;
             let (status, listed) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
             assert_eq!(status, StatusCode::OK, "{listed}");
             assert_eq!(listed["data"][0]["usage"]["totals"]["turns"], finished_at);
