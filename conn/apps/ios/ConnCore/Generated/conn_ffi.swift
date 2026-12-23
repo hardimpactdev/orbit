@@ -854,11 +854,11 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func markThreadUnread(threadId: String) async throws 
     
     /**
-     * The composer's model chip and the thread settings sheet's model list for `thread_id`.
+     * The composer's model chip and the thread settings sheet's model list for a thread or draft.
      * `toggled` holds the sections the user folded or unfolded; `pending` is the row tapped but
      * not saved yet, as `(instance_id, model)`.
      */
-    func modelPicker(threadId: String, query: String, toggled: [String], pendingInstanceId: String?, pendingModel: String?) async  -> FfiModelPicker
+    func modelPicker(target: FfiModelPickerTarget, query: String, toggled: [String], pendingInstanceId: String?, pendingModel: String?) async  -> FfiModelPicker
     
     /**
      * Loads and subscribes to `thread_id`, emitting snapshots to [`CoreListener::on_thread`].
@@ -937,6 +937,15 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func respondUserInput(threadId: String, requestId: String, answers: [FfiUserInputSubmission]) async throws 
     
     /**
+     * Validate a local edit without creating a project, opening a thread or dispatching.
+     * Returns no choice if the catalog no longer allows the edit.
+     *
+     * # Errors
+     * Returns [`FfiError::Closed`] if disconnected.
+     */
+    func saveDraftModel(projectId: String?, selection: FfiDraftModel?, instanceId: String, model: String, changes: [String: String]) async throws  -> FfiDraftModel?
+    
+    /**
      * Save in the thread settings sheet: switches `thread_id` to `model` on provider
      * `instance_id` (`thread.model-selection.set`) only while the thread's catalog still offers
      * it (`commitPendingModel`).
@@ -961,7 +970,7 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
      *
      * Returns [`FfiError::Closed`] if disconnected.
      */
-    func scanThreadWorkspaceModels(threadId: String) async throws  -> UInt64?
+    func scanWorkspaceModels(target: FfiModelPickerTarget) async throws  -> UInt64?
     
     /**
      * Seek directly to a visible timeline item, or the live tail when absent.
@@ -1585,16 +1594,16 @@ open func markThreadUnread(threadId: String)async throws   {
 }
     
     /**
-     * The composer's model chip and the thread settings sheet's model list for `thread_id`.
+     * The composer's model chip and the thread settings sheet's model list for a thread or draft.
      * `toggled` holds the sections the user folded or unfolded; `pending` is the row tapped but
      * not saved yet, as `(instance_id, model)`.
      */
-open func modelPicker(threadId: String, query: String, toggled: [String], pendingInstanceId: String?, pendingModel: String?)async  -> FfiModelPicker  {
+open func modelPicker(target: FfiModelPickerTarget, query: String, toggled: [String], pendingInstanceId: String?, pendingModel: String?)async  -> FfiModelPicker  {
     return
         try!  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_conn_ffi_fn_method_conncore_model_picker(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(threadId),FfiConverterString.lower(query),FfiConverterSequenceString.lower(toggled),FfiConverterOptionString.lower(pendingInstanceId),FfiConverterOptionString.lower(pendingModel)
+                        self.uniffiCloneHandle(),FfiConverterTypeFfiModelPickerTarget_lower(target),FfiConverterString.lower(query),FfiConverterSequenceString.lower(toggled),FfiConverterOptionString.lower(pendingInstanceId),FfiConverterOptionString.lower(pendingModel)
                 )
             },
             pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
@@ -1801,6 +1810,29 @@ open func respondUserInput(threadId: String, requestId: String, answers: [FfiUse
 }
     
     /**
+     * Validate a local edit without creating a project, opening a thread or dispatching.
+     * Returns no choice if the catalog no longer allows the edit.
+     *
+     * # Errors
+     * Returns [`FfiError::Closed`] if disconnected.
+     */
+open func saveDraftModel(projectId: String?, selection: FfiDraftModel?, instanceId: String, model: String, changes: [String: String])async throws  -> FfiDraftModel?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_conncore_save_draft_model(
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(projectId),FfiConverterOptionTypeFfiDraftModel.lower(selection),FfiConverterString.lower(instanceId),FfiConverterString.lower(model),FfiConverterDictionaryStringString.lower(changes)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeFfiDraftModel.lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
      * Save in the thread settings sheet: switches `thread_id` to `model` on provider
      * `instance_id` (`thread.model-selection.set`) only while the thread's catalog still offers
      * it (`commitPendingModel`).
@@ -1853,12 +1885,12 @@ open func saveThreadModelOptions(threadId: String, instanceId: String, model: St
      *
      * Returns [`FfiError::Closed`] if disconnected.
      */
-open func scanThreadWorkspaceModels(threadId: String)async throws  -> UInt64?  {
+open func scanWorkspaceModels(target: FfiModelPickerTarget)async throws  -> UInt64?  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_conn_ffi_fn_method_conncore_scan_thread_workspace_models(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(threadId)
+                uniffi_conn_ffi_fn_method_conncore_scan_workspace_models(
+                        self.uniffiCloneHandle(),FfiConverterTypeFfiModelPickerTarget_lower(target)
                 )
             },
             pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
@@ -8542,6 +8574,67 @@ public func FfiConverterTypeFfiDeliverable_lift(_ buf: RustBuffer) throws -> Ffi
 #endif
 public func FfiConverterTypeFfiDeliverable_lower(_ value: FfiDeliverable) -> RustBuffer {
     return FfiConverterTypeFfiDeliverable.lower(value)
+}
+
+
+/**
+ * The exact choice committed locally by the sheet. No thread exists yet.
+ */
+public struct FfiDraftModel: Equatable, Hashable {
+    public var instanceId: String
+    public var model: String
+    public var options: [String: FfiModelValue]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(instanceId: String, model: String, options: [String: FfiModelValue]) {
+        self.instanceId = instanceId
+        self.model = model
+        self.options = options
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiDraftModel: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDraftModel: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDraftModel {
+        return
+            try FfiDraftModel(
+                instanceId: FfiConverterString.read(from: &buf), 
+                model: FfiConverterString.read(from: &buf), 
+                options: FfiConverterDictionaryStringTypeFfiModelValue.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDraftModel, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.instanceId, into: &buf)
+        FfiConverterString.write(value.model, into: &buf)
+        FfiConverterDictionaryStringTypeFfiModelValue.write(value.options, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDraftModel_lift(_ buf: RustBuffer) throws -> FfiDraftModel {
+    return try FfiConverterTypeFfiDraftModel.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDraftModel_lower(_ value: FfiDraftModel) -> RustBuffer {
+    return FfiConverterTypeFfiDraftModel.lower(value)
 }
 
 
@@ -19948,7 +20041,7 @@ public func FfiConverterTypeFfiChangeTone_lower(_ value: FfiChangeTone) -> RustB
 
 public enum FfiComposerTarget: Equatable, Hashable {
     
-    case new(projectId: String?
+    case new(projectId: String?, selection: FfiDraftModel?
     )
     case reply(threadId: String, mode: FfiSendMode
     )
@@ -19973,7 +20066,7 @@ public struct FfiConverterTypeFfiComposerTarget: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .new(projectId: try FfiConverterOptionString.read(from: &buf)
+        case 1: return .new(projectId: try FfiConverterOptionString.read(from: &buf), selection: try FfiConverterOptionTypeFfiDraftModel.read(from: &buf)
         )
         
         case 2: return .reply(threadId: try FfiConverterString.read(from: &buf), mode: try FfiConverterTypeFfiSendMode.read(from: &buf)
@@ -19987,9 +20080,10 @@ public struct FfiConverterTypeFfiComposerTarget: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .new(projectId):
+        case let .new(projectId,selection):
             writeInt(&buf, Int32(1))
             FfiConverterOptionString.write(projectId, into: &buf)
+            FfiConverterOptionTypeFfiDraftModel.write(selection, into: &buf)
             
         
         case let .reply(threadId,mode):
@@ -20961,6 +21055,82 @@ public func FfiConverterTypeFfiLinkRoute_lower(_ value: FfiLinkRoute) -> RustBuf
 
 
 /**
+ * A draft has a known scope even when General has no project yet.
+ */
+
+public enum FfiModelPickerTarget: Equatable, Hashable {
+    
+    case thread(threadId: String
+    )
+    case draft(projectId: String?, selection: FfiDraftModel?
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiModelPickerTarget: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiModelPickerTarget: FfiConverterRustBuffer {
+    typealias SwiftType = FfiModelPickerTarget
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiModelPickerTarget {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .thread(threadId: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .draft(projectId: try FfiConverterOptionString.read(from: &buf), selection: try FfiConverterOptionTypeFfiDraftModel.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiModelPickerTarget, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .thread(threadId):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(threadId, into: &buf)
+            
+        
+        case let .draft(projectId,selection):
+            writeInt(&buf, Int32(2))
+            FfiConverterOptionString.write(projectId, into: &buf)
+            FfiConverterOptionTypeFfiDraftModel.write(selection, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiModelPickerTarget_lift(_ buf: RustBuffer) throws -> FfiModelPickerTarget {
+    return try FfiConverterTypeFfiModelPickerTarget.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiModelPickerTarget_lower(_ value: FfiModelPickerTarget) -> RustBuffer {
+    return FfiConverterTypeFfiModelPickerTarget.lower(value)
+}
+
+
+
+/**
  * What Save did (`commitPendingModel`).
  */
 
@@ -21052,6 +21222,78 @@ public func FfiConverterTypeFfiModelSave_lift(_ buf: RustBuffer) throws -> FfiMo
 #endif
 public func FfiConverterTypeFfiModelSave_lower(_ value: FfiModelSave) -> RustBuffer {
     return FfiConverterTypeFfiModelSave.lower(value)
+}
+
+
+
+
+public enum FfiModelValue: Equatable, Hashable {
+    
+    case choice(value: String
+    )
+    case toggle(value: Bool
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiModelValue: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiModelValue: FfiConverterRustBuffer {
+    typealias SwiftType = FfiModelValue
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiModelValue {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .choice(value: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .toggle(value: try FfiConverterBool.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiModelValue, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .choice(value):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(value, into: &buf)
+            
+        
+        case let .toggle(value):
+            writeInt(&buf, Int32(2))
+            FfiConverterBool.write(value, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiModelValue_lift(_ buf: RustBuffer) throws -> FfiModelValue {
+    return try FfiConverterTypeFfiModelValue.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiModelValue_lower(_ value: FfiModelValue) -> RustBuffer {
+    return FfiConverterTypeFfiModelValue.lower(value)
 }
 
 
@@ -26816,6 +27058,30 @@ fileprivate struct FfiConverterOptionTypeFfiConversationRef: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiDraftModel: FfiConverterRustBuffer {
+    typealias SwiftType = FfiDraftModel?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiDraftModel.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiDraftModel.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiEncodedImage: FfiConverterRustBuffer {
     typealias SwiftType = FfiEncodedImage?
 
@@ -29892,6 +30158,32 @@ fileprivate struct FfiConverterDictionaryStringTypeFfiFeedDetail: FfiConverterRu
         return dict
     }
 }
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDictionaryStringTypeFfiModelValue: FfiConverterRustBuffer {
+    public static func write(_ value: [String: FfiModelValue], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for (key, value) in value {
+            FfiConverterString.write(key, into: &buf)
+            FfiConverterTypeFfiModelValue.write(value, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String: FfiModelValue] {
+        let len: Int32 = try readInt(&buf)
+        var dict = [String: FfiModelValue]()
+        dict.reserveCapacity(Int(len))
+        for _ in 0..<len {
+            let key = try FfiConverterString.read(from: &buf)
+            let value = try FfiConverterTypeFfiModelValue.read(from: &buf)
+            dict[key] = value
+        }
+        return dict
+    }
+}
 private let UNIFFI_RUST_FUTURE_POLL_READY: Int8 = 0
 private let UNIFFI_RUST_FUTURE_POLL_WAKE: Int8 = 1
 
@@ -30482,7 +30774,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_mark_thread_unread() != 59744) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_model_picker() != 26213) {
+    if (uniffi_conn_ffi_checksum_method_conncore_model_picker() != 22171) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_open_thread() != 64642) {
@@ -30515,13 +30807,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_respond_user_input() != 18282) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_conncore_save_draft_model() != 58986) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_conncore_save_thread_model() != 11309) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_save_thread_model_options() != 65498) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_scan_thread_workspace_models() != 38954) {
+    if (uniffi_conn_ffi_checksum_method_conncore_scan_workspace_models() != 9328) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_seek_history() != 43387) {

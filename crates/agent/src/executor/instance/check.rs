@@ -41,7 +41,16 @@ const LAUNCH: &str = r#"
 IFS= read -r -d '' script || :
 code=0
 (
+  tools="/opt/orbit-runtime/bin:$HOME/.cargo/bin:$HOME/.bun/bin:$HOME/.local/bin"
+  PATH="$tools:$PATH"
   if [[ -r "$1" ]]; then . "$1"; fi
+  # Preserve managed tool precedence, even when the profile replaces PATH.
+  IFS=: read -ra dirs <<< "$PATH:$tools"
+  PATH=
+  for dir in "${dirs[@]}"; do
+    if [[ $dir == /* && :$PATH: != *":$dir:"* ]]; then PATH=${PATH:+$PATH:}$dir; fi
+  done
+  export PATH
   exec /bin/bash -e /dev/fd/3
 ) 3< <(printf '%s' "$script") 2>&1 || code=$?
 if [[ ${2:-} == timed ]]; then
@@ -245,6 +254,7 @@ fn agent_argv(script: &str, args: &[&str]) -> Vec<String> {
         conn::check_environment()
             .into_iter()
             .chain([
+                ("LIBSQLITE3_FLAGS", "-DSQLITE_WITHOUT_ZONEMALLOC".to_owned()),
                 ("USER", "agent".to_owned()),
                 ("LOGNAME", "agent".to_owned()),
                 ("PATH", SYSTEM_PATH.to_owned()),
@@ -377,9 +387,9 @@ mod tests {
         limit: usize,
         _: super::Execution,
     ) -> Result<(i64, Vec<u8>), ActionError> {
-        let bash = argv.iter().position(|arg| arg == "/bin/bash").unwrap();
-        let mut child = Command::new(&argv[bash])
-            .args(&argv[bash + 1..])
+        let mut child = Command::new(&argv[4])
+            .args(&argv[5..])
+            .env("MODEL_KEY", "synthetic")
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -450,7 +460,7 @@ mod tests {
         assert_eq!(checked.exit_code, 7);
         assert_eq!(checked.output, "first");
         assert_eq!(checked.objective_results[0].output, "first");
-        assert_eq!(checked.objective_results[1].exit_code, 0);
+        assert_eq!(checked.objective_results.len(), 1);
     }
 
     #[test]
@@ -601,24 +611,51 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("workspace");
         std::fs::create_dir(&ws).unwrap();
-        let first = repository(&ws);
         let profile = dir.path().join("runtime.sh");
-        std::fs::write(
-            &profile,
-            "# Managed by Orbit.\nexport PATH=/opt/runtime/bin:$PATH VP_HOME=/opt/vp\n",
-        )
-        .unwrap();
-        let checked = check_with(
-            &ws,
-            profile.to_str().unwrap(),
-            &order(&ws, &first, None, "printf '%s %s' \"$PATH\" \"$VP_HOME\""),
-        )
-        .unwrap();
-        assert!(
-            checked.output.starts_with("/opt/runtime/bin:") && checked.output.ends_with(" /opt/vp"),
-            "{}",
-            checked.output
-        );
+        let home = dir.path();
+        for path in [".cargo/bin/cargo", "runtime/bin/tool", ".local/bin/tool"] {
+            let path = home.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink("/bin/true", path).unwrap();
+        }
+        let script = r#"test -z "${MODEL_KEY:-}"
+test "$CARGO_BUILD_JOBS" = 2
+test "$LIBSQLITE3_FLAGS" = -DSQLITE_WITHOUT_ZONEMALLOC
+test "$(command -v cargo)" = "$HOME/.cargo/bin/cargo"
+printf '%s %s' "$PATH" "$(command -v tool)""#;
+        for managed in [false, true] {
+            if managed {
+                std::fs::write(
+                    &profile,
+                    r#"export PATH="$HOME/runtime/bin:.:relative::$PATH""#,
+                )
+                .unwrap();
+            }
+            let mut argv = agent_argv(LAUNCH, &["orbit-check", profile.to_str().unwrap()]);
+            argv[6] = format!("HOME={}", home.display());
+            let (code, raw) = local(
+                &argv,
+                ws.to_str().unwrap(),
+                Some(script.as_bytes()),
+                Duration::from_secs(5),
+                4096,
+                super::Execution::Cancellable,
+            )
+            .unwrap();
+            assert_eq!(code, 0);
+            let output = String::from_utf8(raw).unwrap();
+            let (path, tool) = output.rsplit_once(' ').unwrap();
+            assert!(path.split(':').all(|dir| Path::new(dir).is_absolute()));
+            assert!(path.contains("/opt/orbit-runtime/bin:") && path.contains("/.bun/bin:"));
+            assert_eq!(
+                Path::new(tool),
+                home.join(if managed {
+                    "runtime/bin/tool"
+                } else {
+                    ".local/bin/tool"
+                })
+            );
+        }
     }
 
     #[test]
@@ -771,6 +808,7 @@ mod tests {
                 "XDG_RUNTIME_DIR=/run/user/2750",
                 "AGY_CLI_DISABLE_AUTO_UPDATE=true",
                 "CARGO_BUILD_JOBS=2",
+                "LIBSQLITE3_FLAGS=-DSQLITE_WITHOUT_ZONEMALLOC",
                 "USER=agent",
                 "LOGNAME=agent",
                 "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -811,13 +849,16 @@ cat report.json > "$ORBIT_CHECK_REPORT_PATH"
         git(ws, &["add", "-A"]);
         git(ws, &["commit", "-qm", "report"]);
         let head = git(ws, &["rev-parse", "HEAD"]);
-        let answer = check(
+        let mut order = order(
             ws,
             &head,
             None,
             r#"case "$(uname -s)" in Linux) exec monorepo/task-check.sh ;; esac"#,
         );
-        assert_eq!(answer.exit_code, 0);
+        order.objectives =
+            serde_json::from_value(json!([{"id":"failed","command":"exit 7"}])).unwrap();
+        let answer = check_with(ws, "/nonexistent/runtime.sh", &order).unwrap();
+        assert_eq!((answer.exit_code, answer.project_exit_code), (7, Some(0)));
         let report = answer.report.unwrap();
         assert_eq!(report.steps[0].seconds, Some(3.4));
         assert_eq!(report.steps[0].step, "test");

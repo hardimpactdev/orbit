@@ -662,7 +662,7 @@ uint64_t uniffi_conn_ffi_fn_method_conncore_mark_thread_unread(uint64_t ptr, Rus
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_MODEL_PICKER
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_MODEL_PICKER
-uint64_t uniffi_conn_ffi_fn_method_conncore_model_picker(uint64_t ptr, RustBuffer thread_id, RustBuffer query, RustBuffer toggled, RustBuffer pending_instance_id, RustBuffer pending_model
+uint64_t uniffi_conn_ffi_fn_method_conncore_model_picker(uint64_t ptr, RustBuffer target, RustBuffer query, RustBuffer toggled, RustBuffer pending_instance_id, RustBuffer pending_model
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_OPEN_THREAD
@@ -715,6 +715,11 @@ uint64_t uniffi_conn_ffi_fn_method_conncore_respond_approval(uint64_t ptr, RustB
 uint64_t uniffi_conn_ffi_fn_method_conncore_respond_user_input(uint64_t ptr, RustBuffer thread_id, RustBuffer request_id, RustBuffer answers
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SAVE_DRAFT_MODEL
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SAVE_DRAFT_MODEL
+uint64_t uniffi_conn_ffi_fn_method_conncore_save_draft_model(uint64_t ptr, RustBuffer project_id, RustBuffer selection, RustBuffer instance_id, RustBuffer model, RustBuffer changes
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SAVE_THREAD_MODEL
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SAVE_THREAD_MODEL
 uint64_t uniffi_conn_ffi_fn_method_conncore_save_thread_model(uint64_t ptr, RustBuffer thread_id, RustBuffer instance_id, RustBuffer model
@@ -725,9 +730,9 @@ uint64_t uniffi_conn_ffi_fn_method_conncore_save_thread_model(uint64_t ptr, Rust
 uint64_t uniffi_conn_ffi_fn_method_conncore_save_thread_model_options(uint64_t ptr, RustBuffer thread_id, RustBuffer instance_id, RustBuffer model, RustBuffer changes
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SCAN_THREAD_WORKSPACE_MODELS
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SCAN_THREAD_WORKSPACE_MODELS
-uint64_t uniffi_conn_ffi_fn_method_conncore_scan_thread_workspace_models(uint64_t ptr, RustBuffer thread_id
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SCAN_WORKSPACE_MODELS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SCAN_WORKSPACE_MODELS
+uint64_t uniffi_conn_ffi_fn_method_conncore_scan_workspace_models(uint64_t ptr, RustBuffer target
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_SEEK_HISTORY
@@ -2229,6 +2234,12 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_respond_user_input(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SAVE_DRAFT_MODEL
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SAVE_DRAFT_MODEL
+uint16_t uniffi_conn_ffi_checksum_method_conncore_save_draft_model(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SAVE_THREAD_MODEL
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SAVE_THREAD_MODEL
 uint16_t uniffi_conn_ffi_checksum_method_conncore_save_thread_model(void
@@ -2241,9 +2252,9 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_save_thread_model_options(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SCAN_THREAD_WORKSPACE_MODELS
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SCAN_THREAD_WORKSPACE_MODELS
-uint16_t uniffi_conn_ffi_checksum_method_conncore_scan_thread_workspace_models(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SCAN_WORKSPACE_MODELS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_SCAN_WORKSPACE_MODELS
+uint16_t uniffi_conn_ffi_checksum_method_conncore_scan_workspace_models(void
     
 );
 #endif

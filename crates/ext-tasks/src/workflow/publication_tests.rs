@@ -397,16 +397,20 @@ async fn failed_project_or_objective_check_never_exports_or_starts_review(_app: 
         .unwrap();
     store::save(task, &first).await.unwrap();
     let fake = fake("awake").await;
-    for (run, sha, project, objective, status) in [
-        ("project", HEAD, 1, 0, "passed"),
-        ("objective", NEWER, 0, 1, "failed"),
+    for (run, sha, results) in [
+        ("project", HEAD, json!([])),
+        (
+            "objective",
+            NEWER,
+            json!([{"id":"test","status":"failed","exit_code":1,"output":"checked","seconds":0.1}]),
+        ),
     ] {
         let head = commit(sha);
         crate::workflow::review_guard_tests::deliver(task, run, &head).await;
         let pending = pending_check(task).await.unwrap().unwrap();
         let checked = serde_json::from_value(json!({
-            "exit_code":project, "project_exit_code":project, "output":"checked",
-            "objective_results":[{"id":"test","status":status,"exit_code":objective,"output":"checked","seconds":0.1}]
+            "exit_code":1, "project_exit_code": (run == "objective").then_some(0), "output":"checked",
+            "objective_results":results
         })).unwrap();
         let (failure, _) = tasks::transaction(settle_and_record(
             task,

@@ -92,7 +92,7 @@ xcodebuild \
 Whenever you change an architectural boundary or operational flow:
 
 ```bash
-# 1. Rebuild docs/flows-data.js after editing any docs/flows/*.mmd diagram or page placement
+# 1. Rebuild docs/flows-data/<area>.js after editing any docs/flows/*.mmd diagram or page placement
 python3 docs/flows/build.py
 
 # 2. Validate Mintlify schema, MDX frontmatter, and internal links
@@ -105,5 +105,5 @@ npx --yes mint dev --port 5204
 ```
 
 <Tip>
-  Keep `docs/flows-data.js` committed alongside `.mmd` changes so Mintlify renders every interactive sequence diagram immediately without requiring a Python build hook at deploy time.
+  Keep `docs/flows-data/<area>.js` committed alongside `.mmd` changes so Mintlify renders every interactive sequence diagram immediately without requiring a Python build hook at deploy time.
 </Tip>

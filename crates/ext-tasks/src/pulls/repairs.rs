@@ -804,7 +804,7 @@ mod tests {
             assert!(repair.title.chars().count() <= MAX_TITLE_CHARS);
             assert!(repair.brief.chars().count() <= crate::tasks::BRIEF_MAX);
             let review = crate::objective::review("check", repair.review);
-            crate::brief::assert_leaves_backlog(&repair.brief, Some(&[review])).unwrap();
+            crate::brief::assert_leaves_backlog(&repair.brief, Some(&[review]), None).unwrap();
         }
     }
 }

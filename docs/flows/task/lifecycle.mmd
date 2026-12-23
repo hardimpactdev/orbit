@@ -129,12 +129,12 @@ sequenceDiagram
     else a new commit or no recorded starting commit
       G->>I: tasks.check · verify clean branch and candidate<br/>run Project task_check if configured
       %%> - Recovery preflight only verifies the checkout. Verify the clean checkout, branch, commit and any merge ancestry. Run the Project check if configured. Keep its own exit code and report.
-      loop Saved objective commands in position order, including checked items
-        I->>I: Resolve the directory inside the workspace and run once
-        %%> - Skip notes. Reject symlink escapes. Check for checkout drift between commands and at the end. Continue after ordinary nonzero exits, including a failed Project check.
+      loop While checks pass, take saved commands in position order, including checked items
+        I->>I: Resolve the directory inside the workspace and run or reuse a verified command
+        %%> - Skip notes. Reject symlink escapes. Check for checkout drift between commands and at the end. Stop at the first failure, including a failed Project check. Keep Project timings on objective failure. In the same physical directory, reuse an identical command or equivalent standalone root task script with zero seconds and a coverage note.
         %%> - A failing objective fails tasks.check even without a Project command. A timeout, launch error or incomplete or inconsistent evidence cannot pass.
       end
-      I-->>G: Project result and one result per requested command ID
+      I-->>G: Project result and ordered results through the first failure
       G->>D: Save check metadata and objective results once<br/>ID · status · exit code · bounded redacted output · seconds
       %%> - Reuse the same order on interrupted delivery. Keep raw logs out of the report.
       alt Missing, duplicate or unknown result

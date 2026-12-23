@@ -426,6 +426,7 @@ fn connects_with_pairing_code_receives_shell_and_opens_thread()
         path: path.to_string_lossy().into_owned(),
     };
     let create = || FfiComposerTarget::New {
+        selection: None,
         project_id: Some(project_id.clone()),
     };
     let submit = |target, key: &str, text: &str, file| {

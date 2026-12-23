@@ -1092,7 +1092,7 @@ cases:
     exclusive: true
     timeout: 1800
     covers:
-      - "A checked objective exits 7 without a Project command. The next command still runs and a note has no result."
+      - "A checked objective exits 7 without a Project command. The next command is skipped and a note has no result."
       - "The repair receives the failed ID. A new candidate passes both commands and keeps both checks in task evidence."
     summary: Deliver a failing file, then correct it in response to the failed objective.
     setup:
@@ -1158,11 +1158,9 @@ cases:
             json:
               - {path: data.evidence.checks, len: 2}
               - {path: data.evidence.checks.0.status, equals: failed}
-              - {path: data.evidence.checks.0.objective_results, len: 2}
+              - {path: data.evidence.checks.0.objective_results, len: 1}
               - {path: data.evidence.checks.0.objective_results.0.id, equals: content}
               - {path: data.evidence.checks.0.objective_results.0.exit_code, equals: 7}
-              - {path: data.evidence.checks.0.objective_results.1.id, equals: later}
-              - {path: data.evidence.checks.0.objective_results.1.output, equals: wrong}
               - {path: data.evidence.checks.1.status, equals: passed}
               - {path: data.evidence.checks.1.objective_results.0.status, equals: passed}
               - {path: data.evidence.checks.1.objective_results.1.output, equals: fixed}
@@ -1176,4 +1174,4 @@ cases:
               - {path: data.kind, equals: tasks.check}
               - {path: data.status, equals: failed}
               - {path: data.result.objective_results.0.status, equals: failed}
-              - {path: data.result.objective_results.1.status, equals: passed}
+              - {path: data.result.objective_results, len: 1}

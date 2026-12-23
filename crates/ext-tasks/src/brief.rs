@@ -38,9 +38,10 @@ pub(crate) struct Readiness {
 pub(crate) fn assert_leaves_backlog(
     brief: &str,
     objectives: Option<&[TaskObjective]>,
+    project_check: Option<&str>,
 ) -> Result<(), Refusal> {
     crate::objective::require(objectives)?;
-    let issues = group_brief_issues(brief);
+    let issues = todo_lint(brief, objectives, project_check);
     if issues.is_empty() {
         Ok(())
     } else {
@@ -48,7 +49,11 @@ pub(crate) fn assert_leaves_backlog(
     }
 }
 
-pub(crate) fn readiness(brief: &str, objectives: Option<&[TaskObjective]>) -> Readiness {
+pub(crate) fn readiness(
+    brief: &str,
+    objectives: Option<&[TaskObjective]>,
+    project_check: Option<&str>,
+) -> Readiness {
     let mut issues = Vec::new();
     if let Err(e) = crate::objective::require(objectives) {
         issues.push(Issue {
@@ -56,10 +61,14 @@ pub(crate) fn readiness(brief: &str, objectives: Option<&[TaskObjective]>) -> Re
             message: e.message,
         });
     }
-    issues.extend(group_brief_issues(brief).into_iter().map(|message| Issue {
-        code: "tasks.brief_invalid",
-        message,
-    }));
+    issues.extend(
+        todo_lint(brief, objectives, project_check)
+            .into_iter()
+            .map(|message| Issue {
+                code: "tasks.brief_invalid",
+                message,
+            }),
+    );
     Readiness {
         ready: issues.is_empty(),
         issues,
@@ -73,6 +82,63 @@ fn brief_invalid(issues: &[String]) -> Refusal {
         "The task brief does not meet the todo brief contract.",
     )
     .with_details(json!({"issues": issues, "required_template": REQUIRED_TEMPLATE}))
+}
+
+fn todo_lint(
+    brief: &str,
+    objectives: Option<&[TaskObjective]>,
+    project_check: Option<&str>,
+) -> Vec<String> {
+    let mut issues = group_brief_issues(brief);
+    if let Some(project) = project_check.and_then(suite) {
+        for (item, command) in crate::objective::commands(objectives) {
+            if suite(command).is_some_and(|check| project == Suite::Monorepo || project == check) {
+                issues.push(format!(
+                    "Objective {} repeats the Project task_check. Replace verify_command with a focused test or use verify_note for manual verification.",
+                    item.id
+                ));
+            }
+        }
+    }
+    issues
+}
+
+#[derive(PartialEq, Eq)]
+enum Suite {
+    Monorepo,
+    Server,
+    Workspace,
+}
+
+// Recognize direct invocations only. A path in an argument, a syntax check or a plan is not a run.
+fn suite(command: &str) -> Option<Suite> {
+    let words: Vec<_> = command.split_whitespace().collect();
+    let mut args = words.as_slice();
+    if let ["cd", "/srv/workspace", "&&", rest @ ..] = args {
+        args = rest;
+    }
+    if let ["exec", rest @ ..] = args {
+        args = rest;
+    }
+    if let ["bash" | "sh" | "python3" | "python", rest @ ..] = args {
+        args = rest;
+    }
+    let (program, flags) = args.split_first()?;
+    match program.strip_prefix("./").unwrap_or(program) {
+        "monorepo/task-check.sh" if !flags.contains(&"--plan") => Some(Suite::Monorepo),
+        "monorepo/check.py" if flags.first() == Some(&"run") => Some(Suite::Monorepo),
+        "conn/apps/server/tools/check.sh" if flags.is_empty() => Some(Suite::Server),
+        "cargo"
+            if flags.first() == Some(&"test")
+                && flags
+                    .iter()
+                    .take_while(|arg| !matches!(**arg, "--" | "&&" | "||" | "|" | ";"))
+                    .any(|arg| *arg == "--workspace") =>
+        {
+            Some(Suite::Workspace)
+        }
+        _ => None,
+    }
 }
 
 fn group_brief_issues(brief: &str) -> Vec<String> {
@@ -280,21 +346,69 @@ mod tests {
 
     #[test]
     fn a_complete_brief_with_a_checklist_leaves_backlog() {
-        assert!(assert_leaves_backlog(READY, Some(&[objective()])).is_ok());
-        assert!(readiness(READY, Some(&[objective()])).ready);
+        assert!(assert_leaves_backlog(READY, Some(&[objective()]), None).is_ok());
+        assert!(readiness(READY, Some(&[objective()]), None).ready);
+    }
+
+    #[test]
+    fn task_objective_full_checks_remain_readable_but_block_readiness_and_admission() {
+        let command_line = "cd /srv/workspace && exec monorepo/task-check.sh";
+        let project = Some(command_line);
+        for command in [
+            "monorepo/task-check.sh",
+            "./monorepo/task-check.sh",
+            "bash ./monorepo/task-check.sh",
+            "sh monorepo/task-check.sh",
+            "exec monorepo/task-check.sh",
+            command_line,
+            "monorepo/check.py run --strict",
+            "python3 monorepo/check.py run",
+            "conn/apps/server/tools/check.sh",
+            "bash conn/apps/server/tools/check.sh",
+            "cargo test --locked --workspace",
+        ] {
+            let items = crate::objective::from_stored(
+                &json!([{"id":"tests","position":1,"title":"Test","verify_command":command}])
+                    .to_string(),
+            )
+            .unwrap();
+            let issues = readiness(READY, Some(&items), project);
+            assert!(
+                !issues.ready && issues.issues[0].message.contains("focused test"),
+                "{command}"
+            );
+            assert_eq!(
+                code(assert_leaves_backlog(READY, Some(&items), project)),
+                "tasks.brief_invalid"
+            );
+            assert!(readiness(READY, Some(&items), None).ready);
+            assert!(assert_leaves_backlog(READY, Some(&items), None).is_ok());
+        }
+        for command in [
+            "bash -n conn/apps/server/tools/check.sh",
+            "monorepo/check.py plan --paths crates",
+            "monorepo/task-check.sh --plan",
+            "cargo test -p orbit-agent",
+            "cargo test -p orbit-agent && echo --workspace",
+            "cargo test -- --workspace",
+            "echo monorepo/task-check.sh",
+            "grep 'cargo test --workspace' README.md",
+        ] {
+            assert!(suite(command).is_none(), "{command}");
+        }
     }
 
     #[test]
     fn markdown_headings_count_as_sections() {
         let brief = "## Problem\n1. Broken.\n## Expected outcome\n* Works.\n### Guardrails: hold\n- Must hold: this.";
-        assert!(assert_leaves_backlog(brief, Some(&[objective()])).is_ok());
+        assert!(assert_leaves_backlog(brief, Some(&[objective()]), None).is_ok());
         let bold_after = "**Problem**:\n- a\n**Expected Outcome**:\n- b\n**GUARDRAILS:**\n- c";
-        assert!(assert_leaves_backlog(bold_after, Some(&[objective()])).is_ok());
+        assert!(assert_leaves_backlog(bold_after, Some(&[objective()]), None).is_ok());
     }
 
     #[test]
     fn a_missing_section_or_list_item_is_a_brief_issue() {
-        let refusal = assert_leaves_backlog("**Problem:**\nJust text.", Some(&[objective()]))
+        let refusal = assert_leaves_backlog("**Problem:**\nJust text.", Some(&[objective()]), None)
             .expect_err("refused");
         assert_eq!(refusal.code, "tasks.brief_invalid");
         let issues = refusal.details.unwrap()["issues"].clone();
@@ -312,7 +426,7 @@ mod tests {
     fn an_owner_marker_blocks_the_move() {
         let brief = format!("{READY}\n- <owner: Nick> decide this");
         assert_eq!(
-            code(assert_leaves_backlog(&brief, Some(&[objective()]))),
+            code(assert_leaves_backlog(&brief, Some(&[objective()]), None)),
             "tasks.brief_invalid"
         );
     }
@@ -321,7 +435,7 @@ mod tests {
     fn list_items_inside_a_code_fence_do_not_count() {
         let brief = "**Problem:**\n```\n- not a list item\n```\n**Expected outcome:**\n- b\n**Guardrails:**\n- c";
         assert_eq!(
-            code(assert_leaves_backlog(brief, Some(&[objective()]))),
+            code(assert_leaves_backlog(brief, Some(&[objective()]), None)),
             "tasks.brief_invalid"
         );
     }
