@@ -239,7 +239,7 @@ def orbit_tests(packages: list[str], doctests: list[str], workspace=None) -> lis
     env = {"CARGO_INCREMENTAL": "0"}
     if shutil.which("cargo-nextest"):
         # Cargo's build job limit doesn't bound nextest's child processes in an 8 GiB Instance.
-        argv = [*cargo, "nextest", "run", "--locked", "--profile", "ci", "--test-threads", "4", *selected]
+        argv = [*cargo, "nextest", "run", "--locked", "--profile", "ci", "--test-threads", "4", "--no-tests=pass", *selected]
         if ci_plan.PROOF in packages:
             argv.append("--ignore-default-filter")  # The ci profile normally excludes the proof crate.
     else:

@@ -2036,7 +2036,7 @@ class TaskCheckProfile(unittest.TestCase):
         with patch.object(check.shutil, "which", return_value="/tools/cargo-nextest"):
             ordinary, docs = check.orbit_tests(packages, ["orbit-proto"])
             self.assertEqual(ordinary.argv, ["dev/cargo.sh", "nextest", "run", "--locked", "--profile", "ci",
-                                             "--test-threads", "4", "-p", "orbit-agent", "-p", "orbit-proto"])
+                                             "--test-threads", "4", "--no-tests=pass", "-p", "orbit-agent", "-p", "orbit-proto"])
             self.assertEqual(docs.argv, ["dev/cargo.sh", "test", "--locked", "--doc", "-p", "orbit-proto"])
             self.assertEqual(check.orbit_tests(packages, []), [ordinary])
             proof, = check.orbit_tests([check.ci_plan.PROOF], [])
@@ -2053,20 +2053,32 @@ class TaskCheckProfile(unittest.TestCase):
             _, docs = check.orbit_tests(["orbit-agent", "orbit-proto"], ["orbit-proto"], WORKSPACE)
             self.assertEqual(docs.argv, ["dev/cargo.sh", "test", "--locked", "--doc", "-p", "orbit-proto"])
 
-    def test_failing_installed_nextest_never_retries_with_cargo_test(self):
+    def test_empty_nextest_runs_doctests_but_failure_stops_without_retry(self):
         with tempfile.TemporaryDirectory() as folder:
             cargo = Path(folder) / "cargo"
             nextest = Path(folder) / "cargo-nextest"
-            cargo.write_text('#!/bin/sh\necho "$1" >> "$LOG"\n[ "$1" != nextest ] || exec cargo-nextest "$@"\n')
-            nextest.write_text("#!/bin/sh\nexit 100\n")
+            cargo.write_text('#!/bin/sh\necho "$*" >> "$LOG"\n[ "$1" != nextest ] || exec cargo-nextest "$@"\n')
+            nextest.write_text("""#!/bin/sh
+case " $* " in
+    *" --no-tests=pass "*) exit "$TEST_STATUS" ;;
+    *) exit 4 ;;
+esac
+""")
             for tool in (cargo, nextest):
                 tool.chmod(0o755)
             log = Path(folder) / "invocations"
             with patch.dict(os.environ, PATH=folder, LOG=str(log)), patch.object(check, "orbit_cargo", return_value=(str(cargo),)):
-                steps = check.orbit_tests(["orbit-agent"], [])
-                code, out, document = self.strict_run(steps)
-            self.assertEqual((code, document["steps"][-1]["exit_code"]), (1, 100), out)
-            self.assertEqual(log.read_text().splitlines(), ["nextest"])
+                steps = check.orbit_tests(["orbit-proto"], ["orbit-proto"])
+                self.assertIn("--no-tests=pass", steps[0].argv)
+                for status in (0, 100):
+                    with self.subTest(status=status), patch.dict(os.environ, TEST_STATUS=str(status)):
+                        log.write_text("")
+                        code, out, document = self.strict_run(steps)
+                        self.assertEqual((code, document["steps"][-1]["exit_code"]), (int(status != 0), status), out)
+                        expected = [" ".join(steps[0].argv[1:])]
+                        if not status:
+                            expected.append("test --locked --doc -p orbit-proto")
+                        self.assertEqual(log.read_text().splitlines(), expected)
 
     def test_conn_cargo_flags_preserve_inherited_flags_without_printing_them(self):
         for tools in ((), ("mold",), ("mold", "ld.mold")):
@@ -2285,7 +2297,7 @@ class TaskCheckProfile(unittest.TestCase):
                 argv = ["dev/cargo.sh", "test", "--locked", *(a for n in direct for a in ("-p", n))]
                 if check.shutil.which("cargo-nextest"):
                     orbit["test"].argv = ["dev/cargo.sh", "nextest", "run", "--locked", "--profile", "ci",
-                                          "--test-threads", "4", *argv[3:]]
+                                          "--test-threads", "4", "--no-tests=pass", *argv[3:]]
                 else:
                     orbit["test"].argv = [*argv, "--lib", "--bins", "--tests"]
                 if live:
