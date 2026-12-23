@@ -12,12 +12,16 @@
 //!
 //! Check the descriptor against the Hub instance ID before sending a single-use token.
 
+mod udp;
+
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
+use screen_transport::{Barrier, MAX_PACKET, Offer, Packet};
 use serde::Deserialize;
 use tokio::sync::{Notify, mpsc};
 use url::Url;
@@ -254,6 +258,9 @@ struct Sequenced {
 #[derive(Debug, Default)]
 struct Outbox {
     next_seq: AtomicU64,
+    udp: AtomicBool,
+    packets_resent: AtomicU64,
+    frames_needing_keyframe: AtomicU64,
     /// The newest pointer move not sent yet.
     pending_move: Mutex<Option<Sequenced>>,
     move_ready: Notify,
@@ -264,7 +271,31 @@ struct Outbox {
     abort: Notify,
 }
 
+/// Transport observations since the previous sample on this session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScreenTransportStats {
+    /// True between the UDP ready and stop barriers.
+    pub udp: bool,
+    /// Received packets marked as retransmissions.
+    pub packets_resent: u64,
+    /// Frame losses that exhausted the repair window.
+    pub frames_needing_keyframe: u64,
+}
+
 impl ScreenCommandSender {
+    /// Read the current carrier and consume the interval counters.
+    #[must_use]
+    pub fn take_transport_stats(&self) -> ScreenTransportStats {
+        ScreenTransportStats {
+            udp: self.shared.udp.load(Ordering::Relaxed),
+            packets_resent: self.shared.packets_resent.swap(0, Ordering::Relaxed),
+            frames_needing_keyframe: self
+                .shared
+                .frames_needing_keyframe
+                .swap(0, Ordering::Relaxed),
+        }
+    }
+
     /// Queues `message`. A pointer move replaces a move not sent yet.
     ///
     /// # Errors
@@ -478,7 +509,10 @@ struct Descriptor {
 
 /// Verify the unauthenticated descriptor on the same origin as the socket.
 /// A redirect would let another service vouch for the one receiving the token.
-async fn verify_instance(base: &Url, expected: i64) -> Result<(), ScreenClientError> {
+async fn verify_instance(
+    base: &Url,
+    expected: i64,
+) -> Result<Option<SocketAddr>, ScreenClientError> {
     let descriptor = base
         .join("/.well-known/remote-control")
         .map_err(|err| ScreenClientError::InvalidUrl(err.to_string()))?;
@@ -495,6 +529,7 @@ async fn verify_instance(base: &Url, expected: i64) -> Result<(), ScreenClientEr
     if !response.status().is_success() {
         return Err(ScreenClientError::from_status(response.status().as_u16()));
     }
+    let peer = response.remote_addr();
     let actual = response
         .json::<Descriptor>()
         .await
@@ -509,7 +544,7 @@ async fn verify_instance(base: &Url, expected: i64) -> Result<(), ScreenClientEr
     if actual != expected {
         return Err(ScreenClientError::InstanceMismatch { expected, actual });
     }
-    Ok(())
+    Ok(peer)
 }
 
 /// Open one screen socket on the current Tokio runtime using a fresh Hub grant.
@@ -523,7 +558,9 @@ pub async fn connect_screen(
 ) -> Result<ScreenSession, ScreenClientError> {
     let ws_url = screen_ws_url(http_base_url)?;
     let handshake = async {
-        verify_instance(http_base_url, instance_id).await?;
+        // Pin both sockets to the peer that answered the descriptor, even
+        // for a name with multiple addresses. Keep the URL for TLS and Host.
+        let peer = verify_instance(http_base_url, instance_id).await?;
         let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {bearer_token}"))
             .map_err(|_| ScreenClientError::Unauthorized)?;
         auth.set_sensitive(true);
@@ -532,19 +569,24 @@ pub async fn connect_screen(
             .with_max_payload_read(MAX_SCREEN_FRAME_BYTES)
             .with_no_delay()
             .with_compression_level(yawc::CompressionLevel::none());
-        yawc::WebSocket::connect(ws_url)
+        let mut builder = yawc::WebSocket::connect(ws_url);
+        if let Some(peer) = peer {
+            builder = builder.with_tcp_address(peer);
+        }
+        builder
             .with_options(options)
             .with_request(request)
             .await
+            .map(|ws| (ws, peer))
             .map_err(|err| match err {
                 WebSocketError::InvalidStatusCode(status) => ScreenClientError::from_status(status),
                 other => ScreenClientError::Connection(other.to_string()),
             })
     };
-    let ws = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
+    let (ws, peer) = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
         .await
         .map_err(|_| ScreenClientError::Timeout)??;
-    Ok(spawn_session(ws))
+    Ok(spawn_session(ws, peer))
 }
 
 /// The `ws(s)://…/api/screen/ws` URL for a server's HTTP base.
@@ -681,10 +723,10 @@ pub async fn connect_host_screen(
     let ws = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
         .await
         .map_err(|_| ScreenClientError::Timeout)??;
-    Ok(spawn_session(ws))
+    Ok(spawn_session(ws, None))
 }
 
-fn spawn_session(ws: yawc::TcpWebSocket) -> ScreenSession {
+fn spawn_session(ws: yawc::TcpWebSocket, mut peer: Option<SocketAddr>) -> ScreenSession {
     let (events_tx, events_rx) = mpsc::channel(EVENT_CAPACITY);
     let (commands, mut outbox) = command_channel();
     let (mut ws_write, mut ws_read) = ws.split();
@@ -698,92 +740,157 @@ fn spawn_session(ws: yawc::TcpWebSocket) -> ScreenSession {
         // Deltas are dropped from the first one the consumer had no room for until the next IDR.
         let mut skipping_deltas = false;
         let mut writer_open = true;
-        let reason = loop {
-            tokio::select! {
-                frame = ws_read.next() => {
-                    let Some(frame) = frame else {
-                        break ScreenCloseReason::local("the screen socket closed");
-                    };
-                    last_inbound = tokio::time::Instant::now();
-                    let opcode = frame.opcode();
-                    if opcode == OpCode::Close {
-                        break ScreenCloseReason {
-                            code: frame.close_code().map(u16::from),
-                            reason: frame
-                                .close_reason()
-                                .ok()
-                                .flatten()
-                                .unwrap_or_default()
-                                .to_owned(),
+        let mut media: Option<udp::Receiver> = None;
+        let mut packet = [0; MAX_PACKET + 1];
+        let reason = 'session: loop {
+            let event = if let Some(bytes) = media.as_mut().and_then(udp::Receiver::pop) {
+                last_inbound = tokio::time::Instant::now();
+                match decode_ws_message(OpCode::Binary, bytes) {
+                    Ok(Some(event)) => event,
+                    _ => continue,
+                }
+            } else {
+                tokio::select! {
+                    packet_len = async { media.as_ref()?.socket.recv(&mut packet).await.ok() }, if media.is_some() => {
+                        let Some(len) = packet_len else {
+                            // A connected UDP socket may receive ICMP port-unreachable.
+                            media = None;
+                            shared.udp.store(false, Ordering::Relaxed);
+                            continue;
                         };
+                        if let Some(fragment) = Packet::parse(&packet[..len])
+                            && let Some(rx) = &mut media
+                            && rx.insert(fragment) {
+                            shared.packets_resent.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
                     }
-                    let event = match decode_ws_message(opcode, frame.into_payload()) {
-                        Ok(Some(event)) => event,
-                        Ok(None) => continue,
-                        Err(err) => {
-                            tracing::warn!("conn-client screen: dropped a message: {err}");
+                    () = async { if let Some(rx) = &media { rx.wake().await; } }, if media.is_some() && writer_open => {
+                        if let Some(rx) = &mut media {
+                            let (feedback, lost) = rx.feedback();
+                            if lost {
+                                shared.frames_needing_keyframe.fetch_add(1, Ordering::Relaxed);
+                                let _ = keyframe_sender.send(ScreenClientMessage::RequestKeyframe);
+                            }
+                            for report in feedback {
+                                let Ok(text) = serde_json::to_string(&report) else { continue; };
+                                if let Err(err) = send_unless_aborted(&mut ws_write, Frame::text(text), &shared.abort).await {
+                                    break 'session err.reason();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    frame = ws_read.next() => {
+                        let Some(frame) = frame else {
+                            break ScreenCloseReason::local("the screen socket closed");
+                        };
+                        last_inbound = tokio::time::Instant::now();
+                        let opcode = frame.opcode();
+                        if opcode == OpCode::Close {
+                            break ScreenCloseReason {
+                                code: frame.close_code().map(u16::from),
+                                reason: frame
+                                    .close_reason()
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            };
+                        }
+                        let payload = frame.into_payload();
+                        if media.is_some() && opcode == OpCode::Text && let Ok(barrier) = serde_json::from_slice::<Barrier>(&payload) {
+                            if barrier == Barrier::UdpStop {
+                                media = None;
+                                skipping_deltas = true;
+                                shared.udp.store(false, Ordering::Relaxed);
+                            } else if media.as_mut().is_some_and(|rx| rx.ready(barrier)) {
+                                shared.udp.store(true, Ordering::Relaxed);
+                            }
                             continue;
                         }
-                    };
-                    let delivered = match &event {
-                        ScreenClientEvent::Video { tag: ScreenTag::DeltaFrame, .. } => {
-                            if skipping_deltas {
+                        let offer = (opcode == OpCode::Text && peer.is_some()).then(|| Offer::parse_hello(&payload)).flatten();
+                        let event = match decode_ws_message(opcode, payload) {
+                            Ok(Some(event)) => event,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                tracing::warn!("conn-client screen: dropped an invalid message");
                                 continue;
                             }
-                            match events_tx.try_send(event) {
-                                Ok(()) => true,
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    skipping_deltas = true;
-                                    let _ = keyframe_sender.send(ScreenClientMessage::RequestKeyframe);
-                                    true
-                                }
-                                Err(mpsc::error::TrySendError::Closed(_)) => false,
+                        };
+                        if let Some(offer) = offer && let Some(addr) = peer.take() {
+                            media = udp::Receiver::bind(addr, offer).await.ok();
+                        }
+                        if media.as_mut().is_some_and(|rx| !rx.observe(&event)) { continue; }
+                        event
+                    }
+                    message = outbox.next(), if writer_open => {
+                        let Some(message) = message else {
+                            writer_open = false;
+                            let close = Frame::close(yawc::close::CloseCode::Normal, "");
+                            match send_unless_aborted(&mut ws_write, close, &shared.abort).await {
+                                Err(Interrupted::Aborted) => break ScreenCloseReason::local(ABORTED),
+                                Ok(()) | Err(Interrupted::Failed(_)) => continue,
                             }
+                        };
+                        let text = encode_text(&message);
+                        if let Err(err) =
+                            send_unless_aborted(&mut ws_write, Frame::text(text), &shared.abort).await
+                        {
+                            break err.reason();
                         }
-                        ScreenClientEvent::Video { tag: ScreenTag::KeyFrame, .. } => {
-                            skipping_deltas = false;
-                            events_tx.send(event).await.is_ok()
+                        continue;
+                    }
+                    () = shared.abort.notified() => {
+                        break ScreenCloseReason::local(ABORTED);
+                    }
+                    _ = ping.tick() => {
+                        if last_inbound.elapsed() >= IDLE_TIMEOUT {
+                            break ScreenCloseReason::local("the screen socket went quiet");
                         }
-                        _ => events_tx.send(event).await.is_ok(),
-                    };
-                    if !delivered {
-                        break ScreenCloseReason::local("the consumer went away");
-                    }
-                }
-                message = outbox.next(), if writer_open => {
-                    let Some(message) = message else {
-                        writer_open = false;
-                        let close = Frame::close(yawc::close::CloseCode::Normal, "");
-                        match send_unless_aborted(&mut ws_write, close, &shared.abort).await {
-                            Err(Interrupted::Aborted) => break ScreenCloseReason::local(ABORTED),
-                            Ok(()) | Err(Interrupted::Failed(_)) => continue,
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .ok()
+                            .and_then(|d| u64::try_from(d.as_millis()).ok());
+                        let text = encode_text(&ScreenClientMessage::Ping { ts });
+                        if let Err(err) =
+                            send_unless_aborted(&mut ws_write, Frame::text(text), &shared.abort).await
+                        {
+                            break err.reason();
                         }
-                    };
-                    let text = encode_text(&message);
-                    if let Err(err) =
-                        send_unless_aborted(&mut ws_write, Frame::text(text), &shared.abort).await
-                    {
-                        break err.reason();
+                        continue;
                     }
                 }
-                () = shared.abort.notified() => {
-                    break ScreenCloseReason::local(ABORTED);
-                }
-                _ = ping.tick() => {
-                    if last_inbound.elapsed() >= IDLE_TIMEOUT {
-                        break ScreenCloseReason::local("the screen socket went quiet");
+            };
+            let delivered = match &event {
+                ScreenClientEvent::Video {
+                    tag: ScreenTag::DeltaFrame,
+                    ..
+                } => {
+                    if skipping_deltas {
+                        continue;
                     }
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .and_then(|d| u64::try_from(d.as_millis()).ok());
-                    let text = encode_text(&ScreenClientMessage::Ping { ts });
-                    if let Err(err) =
-                        send_unless_aborted(&mut ws_write, Frame::text(text), &shared.abort).await
-                    {
-                        break err.reason();
+                    match events_tx.try_send(event) {
+                        Ok(()) => true,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            skipping_deltas = true;
+                            let _ = keyframe_sender.send(ScreenClientMessage::RequestKeyframe);
+                            true
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => false,
                     }
                 }
+                ScreenClientEvent::Video {
+                    tag: ScreenTag::KeyFrame,
+                    ..
+                } => {
+                    skipping_deltas = false;
+                    events_tx.send(event).await.is_ok()
+                }
+                _ => events_tx.send(event).await.is_ok(),
+            };
+            if !delivered {
+                break ScreenCloseReason::local("the consumer went away");
             }
         };
         shared.closed.store(true, Ordering::Release);
@@ -1490,5 +1597,348 @@ mod tests {
             ScreenProbeOutcome::from_result(Err(ScreenClientError::Timeout)),
             ScreenProbeOutcome::Rejected(ScreenProbeRejection::TimedOut)
         );
+    }
+    use screen_transport::{Feedback, Frame as MediaFrame, PAYLOAD};
+    use tokio::{
+        net::UdpSocket,
+        time::{Instant, timeout},
+    };
+
+    struct UdpStream {
+        ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        udp: UdpSocket,
+        session: ScreenSession,
+        frame: MediaFrame,
+    }
+
+    impl UdpStream {
+        async fn open() -> Self {
+            let mut stream = Self::offer().await;
+            stream.ready().await;
+            stream
+        }
+
+        async fn offer() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let udp = UdpSocket::bind(addr).await.unwrap();
+            let base = Url::parse(&format!("http://{addr}/")).unwrap();
+            let accept = async {
+                descriptor(&listener, 8).await;
+                let (tcp, _) = listener.accept().await.unwrap();
+                tcp.set_nodelay(true).unwrap();
+                tokio_tungstenite::accept_async(tcp).await.unwrap()
+            };
+            let (mut ws, session) = tokio::join!(accept, connect_screen(&base, "test", 8));
+            let offer = Offer::new([173; 24]);
+            let hello = offer.hello(r#"{"type":"hello","protocol_version":1,"control_granted":true,"tcc":{"screen_capture":true,"accessibility":true,"post_events":true},"secure_input":false,"screen_locked":false}"#).unwrap();
+            ws.send(Message::text(hello)).await.unwrap();
+            let mut bind = [0; 128];
+            let (len, peer) = timeout(Duration::from_secs(2), udp.recv_from(&mut bind))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(bind[..len] == offer.bind());
+            udp.connect(peer).await.unwrap();
+            let frame = MediaFrame {
+                session: offer.session,
+                epoch: 1,
+                first: 1,
+                id: 1,
+                sent_ms: 7,
+            };
+            let mut stream = Self {
+                ws,
+                udp,
+                session: session.unwrap(),
+                frame,
+            };
+            let event = stream.event().await;
+            assert!(matches!(
+                event,
+                ScreenClientEvent::Control(ScreenServerMessage::Hello { .. })
+            ));
+            assert!(!format!("{event:?}").contains("173"));
+            stream.config(1).await;
+            stream.record(b"avcc").await;
+            stream
+                .ws
+                .send(Message::binary(b"\x02initial".to_vec()))
+                .await
+                .unwrap();
+            stream.video(b"\x02initial").await;
+            stream
+        }
+
+        async fn event(&mut self) -> ScreenClientEvent {
+            timeout(Duration::from_secs(2), self.session.events.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn config(&mut self, epoch: u64) {
+            self.frame.epoch = epoch;
+            self.ws.send(Message::text(serde_json::json!({"type":"config","epoch":epoch,"display_id":1,"logical_width":1440,"logical_height":900,"encoded_width":1440,"encoded_height":900,"scale":1.0}).to_string())).await.unwrap();
+            assert!(
+                matches!(self.event().await,ScreenClientEvent::Control(ScreenServerMessage::Config{epoch:e,..}) if e==epoch)
+            );
+        }
+
+        async fn record(&mut self, data: &[u8]) {
+            let bytes = [&[1], data].concat();
+            self.ws.send(Message::binary(bytes.clone())).await.unwrap();
+            self.video(&bytes).await;
+        }
+
+        async fn ready(&mut self) {
+            let barrier = Barrier::UdpReady {
+                epoch: self.frame.epoch,
+                first: self.frame.first,
+            };
+            self.ws
+                .send(Message::text(serde_json::to_string(&barrier).unwrap()))
+                .await
+                .unwrap();
+        }
+
+        async fn video(&mut self, bytes: &[u8]) {
+            assert_eq!(
+                self.event().await,
+                ScreenClientEvent::Video {
+                    tag: ScreenTag::from_byte(bytes[0]).unwrap(),
+                    payload: Bytes::copy_from_slice(&bytes[1..])
+                }
+            );
+        }
+
+        async fn fragment(&self, id: u64, bytes: &[u8], index: u16, resent: bool) {
+            let mut buf = [0; MAX_PACKET];
+            let packet = MediaFrame { id, ..self.frame }
+                .packet(bytes, index, resent, &mut buf)
+                .unwrap();
+            self.udp.send(packet).await.unwrap();
+        }
+
+        async fn text(&mut self) -> String {
+            timeout(Duration::from_secs(2), self.ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .to_string()
+        }
+
+        async fn feedback(&mut self) -> Feedback {
+            serde_json::from_str(&self.text().await)
+                .expect("receiver feedback, no keyframe request")
+        }
+
+        async fn report(&mut self, last: u64) {
+            loop {
+                if let Feedback::UdpReport { session, frame } = self.feedback().await {
+                    assert_eq!((session, frame), (self.frame.session, last));
+                    return;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_no_ready_keeps_ws_video_and_input_and_ignores_unbound_media() {
+        let mut s = UdpStream::offer().await;
+        s.fragment(1, b"\x02unbound", 0, false).await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        s.ws.send(Message::binary(b"\x03still ws".to_vec()))
+            .await
+            .unwrap();
+        s.video(b"\x03still ws").await;
+        s.session
+            .commands
+            .send(ScreenClientMessage::ReleaseAll)
+            .unwrap();
+        assert_eq!(
+            s.text().await,
+            encode_text(&ScreenClientMessage::ReleaseAll)
+        );
+        assert_eq!(
+            s.session.commands.take_transport_stats(),
+            ScreenTransportStats::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_retries_missing_fragment_and_rejects_non_media_and_conflicting_headers() {
+        let mut s = UdpStream::open().await;
+        s.fragment(1, b"\x01injected record", 0, false).await;
+        let bytes = vec![2; PAYLOAD + 7];
+        s.fragment(1, &bytes, 0, false).await;
+        s.frame.sent_ms += 1;
+        s.fragment(1, &bytes, 1, false).await;
+        s.frame.sent_ms -= 1;
+        for _ in 0..2 {
+            assert_eq!(
+                s.feedback().await,
+                Feedback::UdpNack {
+                    session: s.frame.session,
+                    frame: 1,
+                    missing: Some([1, 1])
+                }
+            );
+        }
+        assert!(s.session.events.try_recv().is_err());
+        s.fragment(1, &bytes, 1, true).await;
+        s.video(&bytes).await;
+        s.report(1).await;
+    }
+
+    #[tokio::test]
+    async fn udp_hello_fragment_repair_duplicates_and_report() {
+        let mut s = UdpStream::open().await;
+        let mut bytes = vec![3; 2 * PAYLOAD + 12];
+        bytes[PAYLOAD + 12] = 9;
+        for i in [2, 0, 2] {
+            s.fragment(1, &bytes, i, false).await;
+        }
+        assert_eq!(
+            s.feedback().await,
+            Feedback::UdpNack {
+                session: s.frame.session,
+                frame: 1,
+                missing: Some([1, 1])
+            }
+        );
+        assert!(s.session.events.try_recv().is_err());
+        s.fragment(1, &bytes, 1, true).await;
+        s.video(&bytes).await;
+        s.report(1).await;
+        assert_eq!(
+            s.session.commands.take_transport_stats(),
+            ScreenTransportStats {
+                udp: true,
+                packets_resent: 1,
+                frames_needing_keyframe: 0
+            }
+        );
+        assert_eq!(s.session.commands.take_transport_stats().packets_resent, 0);
+    }
+
+    #[tokio::test]
+    async fn udp_whole_frame_gap_holds_complete_deltas_in_order() {
+        let mut s = UdpStream::open().await;
+        s.fragment(3, b"\x03third", 0, false).await;
+        s.fragment(2, b"\x03second", 0, false).await;
+        assert_eq!(
+            s.feedback().await,
+            Feedback::UdpNack {
+                session: s.frame.session,
+                frame: 1,
+                missing: None
+            }
+        );
+        assert!(s.session.events.try_recv().is_err());
+        s.fragment(1, b"\x03first", 0, true).await;
+        for expected in [b"\x03first".as_slice(), b"\x03second", b"\x03third"] {
+            s.video(expected).await;
+        }
+        s.report(3).await;
+    }
+
+    #[tokio::test]
+    async fn udp_unrecoverable_gap_requests_once_then_waits_for_a_keyframe() {
+        let mut s = UdpStream::open().await;
+        let start = Instant::now();
+        for id in 4..8 {
+            s.fragment(id, b"\x03blocked", 0, false).await;
+        }
+        let mut nacks = 0;
+        loop {
+            let text = s.text().await;
+            if text == encode_text(&ScreenClientMessage::RequestKeyframe) {
+                break;
+            }
+            assert!(matches!(
+                serde_json::from_str::<Feedback>(&text),
+                Ok(Feedback::UdpNack { .. })
+            ));
+            nacks += 1;
+        }
+        assert!(nacks >= 3);
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_millis(250));
+        s.fragment(8, b"\x03still blocked", 0, false).await;
+        assert!(
+            timeout(Duration::from_millis(160), s.ws.next())
+                .await
+                .is_err()
+        );
+        assert!(s.session.events.try_recv().is_err());
+        s.fragment(9, b"\x02recovered", 0, false).await;
+        s.video(b"\x02recovered").await;
+        assert_eq!(
+            s.session
+                .commands
+                .take_transport_stats()
+                .frames_needing_keyframe,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_early_media_waits_for_matching_epoch_and_repeated_decoder_record() {
+        let mut s = UdpStream::open().await;
+        let previous = s.frame;
+        s.frame.session ^= 1;
+        s.fragment(1, b"\x02wrong viewer", 0, false).await;
+        s.frame = MediaFrame {
+            epoch: 2,
+            first: 2,
+            ..previous
+        };
+        s.fragment(2, b"\x02new", 0, false).await;
+        s.config(2).await;
+        s.frame = previous;
+        s.fragment(1, b"\x02stale", 0, false).await;
+        s.frame = MediaFrame {
+            epoch: 2,
+            first: 2,
+            ..previous
+        };
+        s.record(b"hvcc").await;
+        assert!(s.session.events.try_recv().is_err());
+        s.ready().await;
+        s.video(b"\x02new").await;
+        s.frame.first = 3;
+        s.fragment(3, b"\x02next", 0, false).await;
+        s.record(b"hvcc-again").await;
+        s.ready().await;
+        s.video(b"\x02next").await;
+    }
+
+    #[tokio::test]
+    async fn udp_fallback_discards_late_packets_and_dependent_ws_deltas() {
+        let mut s = UdpStream::open().await;
+        s.fragment(1, b"\x03ok", 0, false).await;
+        s.video(b"\x03ok").await;
+        s.ws.send(Message::text(
+            serde_json::to_string(&Barrier::UdpStop).unwrap(),
+        ))
+        .await
+        .unwrap();
+        s.ws.send(Message::binary(b"\x03unsafe".to_vec()))
+            .await
+            .unwrap();
+        s.ws.send(Message::binary(b"\x02back".to_vec()))
+            .await
+            .unwrap();
+        s.video(b"\x02back").await;
+        s.fragment(2, b"\x03late", 0, false).await;
+        s.ws.send(Message::binary(b"\x03safe".to_vec()))
+            .await
+            .unwrap();
+        s.video(b"\x03safe").await;
+        assert!(!s.session.commands.take_transport_stats().udp);
     }
 }

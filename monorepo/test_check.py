@@ -712,6 +712,16 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertEqual(inputs, set(surfaces.REMOTE_CONTROL_INPUTS))
         self.assertIn("apps/remote-control/Cargo.lock", check.LOCKFILES)
 
+    def test_screen_transport_reaches_the_viewer_and_remote_control(self):
+        for path in ("contracts/screen-transport/Cargo.toml", "contracts/screen-transport/src/lib.rs"):
+            with self.subTest(path):
+                result = select(path)
+                self.assertTrue(result.contracts)
+                self.assertIn("conn-client", result.core)
+                self.assertEqual(heavy(result), {"remote-control", "conn-checks", "conn-gpui", "conn-ios"})
+                self.assertFalse(result.server or result.gateway_api)
+        self.assertEqual(heavy(select("contracts/screen-transport/PROVENANCE.md")), set())
+
     def test_the_products_share_no_path_dependency(self):
         # Conn reaches outside conn/ only into the neutral contracts/ workspace.
         shared = set()
@@ -720,7 +730,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(folder.startswith(("conn/", "contracts/")), folder)
                 if folder.startswith("contracts/"):
                     shared.add(folder)
-        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr"})
+        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr", "contracts/screen-transport"})
         # Orbit reaches contracts/ only for the operations its Gateway answers from (the shared ones
         # and the Hub's own) and the shared pure PR helpers. The crates sit below the root, so the root
         # workspace resolves them as members: plan.py plans and releases them like Orbit crates. The

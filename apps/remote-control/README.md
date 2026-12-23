@@ -32,7 +32,7 @@ Tasks "Remote Control 3", "6" and "7" rely on these values.
 
 | What | Value |
 | --- | --- |
-| Guest port | TCP 3780, on every IPv4 address. Only the VM's default gateway (the host) may connect. Any other peer is closed before a byte is read. |
+| Guest port | TCP and UDP 3780 on every IPv4 address. The service accepts only the VM's default gateway (the host). It closes other TCP connections and ignores other datagrams. |
 | Descriptor | `GET /.well-known/remote-control` → `{"instance_id": <u64>, "version": 1}`. `503 {"error": "not_configured"}` while `instance.json` is missing or invalid. |
 | Stream | `GET /screen/ws` with `Authorization: Bearer <Hub token>`. It carries the screen protocol of `conn-ws::screen`, copied in `src/protocol.rs`. |
 | Hub key | `~/.orbit/remote-control/hub.pub`: the Hub's 32-byte ed25519 public key as base64 (standard or URL-safe, padded or not) or 64 hex digits. Technician writes it. |
@@ -91,6 +91,14 @@ one viewer always controls, so `claim_control` changes nothing.
 - When the viewer's queue fills, delta frames are dropped until the next keyframe and one is requested. Keyframe
   requests are coalesced while one is unanswered.
 - A clipboard reply goes only to the viewer that asked for it. A replaced viewer's pending reply goes to no one.
+
+## Video transport
+
+Video starts on the authenticated WebSocket. When UDP is available, the service adds a fresh one-time offer to the viewer’s first `hello`. The client has 300 ms to bind from the gateway through the Technician’s private route. A missing offer or unsuccessful bind leaves video on the WebSocket. VM connections need a UDP relay on that route to use this option. Host Macs using Conn Server’s `/api/screen/ws` keep using the WebSocket.
+
+Only keyframes and deltas move to UDP. The WebSocket carries the decoder record, input, clipboard, requests and receiver reports. The [shared wire format](../../contracts/screen-transport/src/lib.rs) identifies the first frame after each decoder record, so even a keyframe that arrives ahead of its record waits for it. The viewer can request missing fragments or whole frames from the last 32 frames (up to 24 MiB). After 120 ms without repair it asks for one keyframe and skips dependent deltas.
+
+The viewer reports completed video every 125 ms while frames arrive. If the oldest unacknowledged frame reaches 500 ms, the service switches back to the WebSocket and asks the helper for a fresh keyframe. An idle screen with no outstanding frames can stay on UDP indefinitely. Each second, `screen_transport` logs the carrier, frames, packets and resends. Closing or replacing the viewer discards the binding and resend history.
 
 ## Coexisting with Factory
 

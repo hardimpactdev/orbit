@@ -19,6 +19,10 @@ grant's fields and types, not those values; the replay half is checked byte for 
 `conn-session.json` an Operation's id, timestamps and row ids and each error `message` are minted
 or worded per run: Orbit checks their form and compares every other field and key.
 
+## Remote Control video
+
+[screen-transport](screen-transport/src/lib.rs) defines the optional `udp_v1` hello extension, one-time bind, video datagrams and WebSocket feedback shared by [Remote Control](../apps/remote-control/README.md) and [conn-client](../conn/crates/conn-client/README.md). Each datagram carries a 44-byte header and up to 1,184 bytes of a tagged keyframe or delta. A WebSocket `udp_ready` message associates a stream of frame IDs with a config epoch and decoder record. The client sends `udp_nack` for missing ranges or whole frames and `udp_report` for completed frames. The service sends `udp_stop` before resuming WebSocket video.
+
 ## Gateway operations defined in Rust
 
 Seven Gateway operations are defined once, in Rust, and every side uses that definition directly:
@@ -359,4 +363,4 @@ python3 -m unittest contracts/test_check_boundaries.py
 python3 contracts/check_boundaries.py   # --offline once the dependencies are fetched
 ```
 
-`check_boundaries.py` runs `cargo metadata --locked` for the Orbit, contracts, Conn, Conn desktop and Conn Server workspaces. It fails when a lockfile is stale, when a package still comes from the retired orbit-php pin, when a contract crate depends on a product crate or a git source, when Orbit and Conn reach into each other's tree by path, or when a Conn workspace resolves `orbit-hub-operations`.
+`check_boundaries.py` runs `cargo metadata --locked` for the Orbit, Remote Control, contracts, Conn, Conn desktop and Conn Server workspaces. It fails when a lockfile is stale, when a package still comes from the retired orbit-php pin, when a contract crate depends on a product crate or a git source, when Orbit and Conn reach into each other's tree by path, or when a Conn workspace resolves `orbit-hub-operations`.

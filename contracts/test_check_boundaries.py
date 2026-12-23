@@ -28,6 +28,15 @@ class Boundaries(unittest.TestCase):
     def check(self, *packages):
         return cb.violations(ROOT, "x/Cargo.toml", {"packages": list(packages)})
 
+    def test_remote_control_uses_contracts_but_cannot_import_conn(self):
+        manifest = "apps/remote-control/Cargo.toml"
+        self.assertIn(manifest, cb.WORKSPACES)
+        deps = [path_dep("screen-transport", "contracts/screen-transport")]
+        server = package("remote-control", manifest, deps)
+        self.assertEqual(self.check(server), [])
+        deps.append(path_dep("conn-ws", "conn/apps/server/crates/conn-ws"))
+        self.assertIn("orbit reaches into conn", self.check(package("remote-control", manifest, deps))[0])
+
     def test_conn_may_use_contracts_and_its_own_crates(self):
         server = package(
             "conn-server",
