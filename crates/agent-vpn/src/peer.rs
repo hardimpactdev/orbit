@@ -588,7 +588,7 @@ fn apply_lan_phase(
 ) -> Result<Option<SettleOutcome>, String> {
     let code = match phase {
         LanPhase::Probe => "wireguard.lan_probe_failed",
-        LanPhase::Settle => "wireguard.lan_settle_failed",
+        LanPhase::Confirm | LanPhase::Settle => "wireguard.lan_settle_failed",
     };
     let Some(link) = host
         .kernel

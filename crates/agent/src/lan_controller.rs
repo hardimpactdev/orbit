@@ -3,10 +3,58 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use orbit_proto::lan_route::{ProbeOutcome, SettleOutcome};
+use orbit_proto::lan_route::{LanPhase, ProbeOutcome, SettleOutcome};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
+
+async fn wait_for_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// For engines that report handshake completions and the earliest outstanding
+/// probe deadline. A coalesced wake checks only probes with a handshake.
+/// Every update returns an absolute deadline, even after an order or route change.
+pub async fn run_with_confirmations<F, Fut>(
+    order_trigger: Arc<Notify>,
+    mut network_events: mpsc::Receiver<()>,
+    probe_confirmed: Arc<Notify>,
+    state_changed: Arc<Notify>,
+    shutdown: CancellationToken,
+    mut update: F,
+) where
+    F: FnMut(LanPhase) -> Fut,
+    Fut: Future<Output = Result<(Option<Instant>, bool), String>>,
+{
+    let mut deadline = None;
+    let mut phase = LanPhase::Probe;
+    loop {
+        match update(phase).await {
+            Ok((next, changed)) => {
+                deadline = next;
+                if changed || phase == LanPhase::Probe {
+                    state_changed.notify_one();
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, ?phase, "WireGuard LAN peer update failed");
+                if phase == LanPhase::Settle {
+                    deadline = None;
+                }
+            }
+        }
+        phase = tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = order_trigger.notified() => LanPhase::Probe,
+            Some(()) = network_events.recv() => LanPhase::Probe,
+            () = probe_confirmed.notified() => LanPhase::Confirm,
+            () = wait_for_deadline(deadline) => LanPhase::Settle,
+        };
+    }
+}
 
 /// Event-driven probe/settle state machine, parameterized for deterministic tests.
 pub async fn run<P, PFut, S, SFut>(
@@ -87,12 +135,7 @@ pub async fn run<P, PFut, S, SFut>(
                 }
                 state_changed.notify_one();
             }
-            () = async {
-                match settle_at {
-                    Some(at) => sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            () = wait_for_deadline(settle_at) => {
                 settle_at = None;
                 match settle().await {
                     Ok(SettleOutcome::Reprobing) => {
@@ -127,6 +170,41 @@ pub async fn run<P, PFut, S, SFut>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn lan_controller_confirmations_use_the_remaining_probes_deadline() {
+        let start = Instant::now();
+        let first = start + Duration::from_secs(10);
+        let later = first + Duration::from_secs(3);
+        let confirmed = Arc::new(Notify::new());
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_network, events) = mpsc::channel(1);
+        let task = tokio::spawn(run_with_confirmations(
+            Arc::default(),
+            events,
+            Arc::clone(&confirmed),
+            Arc::default(),
+            stop.clone(),
+            move |phase| {
+                tx.send((phase, Instant::now())).unwrap();
+                let deadline = match phase {
+                    LanPhase::Probe => Some(first),
+                    LanPhase::Confirm => Some(later),
+                    LanPhase::Settle => None,
+                };
+                std::future::ready(Ok((deadline, true)))
+            },
+        ));
+        assert_eq!(rx.recv().await, Some((LanPhase::Probe, start)));
+        let elapsed = Duration::from_secs(5);
+        tokio::time::advance(elapsed).await;
+        confirmed.notify_one();
+        assert_eq!(rx.recv().await, Some((LanPhase::Confirm, start + elapsed)));
+        assert_eq!(rx.recv().await, Some((LanPhase::Settle, later)));
+        stop.cancel();
+        task.await.unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn lan_controller_reprobing_arms_one_new_deadline() {

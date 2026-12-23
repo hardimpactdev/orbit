@@ -6,7 +6,6 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Condvar;
 use std::time::Duration;
 
-use base64::Engine as _;
 use boringtun::x25519::{PublicKey, StaticSecret};
 use libc::qos_class_t::{self, QOS_CLASS_UNSPECIFIED, QOS_CLASS_USER_INTERACTIVE};
 use tokio::sync::mpsc;
@@ -856,6 +855,31 @@ fn a_disconnect_does_not_wait_for_the_engine_to_resolve_its_endpoint() {
     assert_eq!(wg.connect("home").unwrap(), "utun41", "a retry connects");
 }
 
+async fn await_promotion(wg: &WireGuardManager, key: &str) {
+    use orbit_proto::state::WireGuardPeerPath;
+
+    let changed = Arc::new(Notify::new());
+    let stop = CancellationToken::new();
+    let task = controller(wg, Arc::clone(&changed), &stop);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            changed.notified().await;
+            let peers = wg.observe().unwrap().peers.unwrap();
+            if peers.iter().any(|peer| {
+                peer.public_key == key
+                    && peer.last_handshake_at.is_some()
+                    && peer.path == Some(WireGuardPeerPath::Lan)
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("controller promoted the authenticated LAN peer");
+    stop.cancel();
+    task.await.unwrap();
+}
+
 async fn with_promoted_peer(check: impl FnOnce(&WireGuardManager, &MockSysNet, &[String])) {
     let dir = tempfile::tempdir().unwrap();
     let sys = Arc::new(MockSysNet::default());
@@ -882,10 +906,8 @@ async fn with_promoted_peer(check: impl FnOnce(&WireGuardManager, &MockSysNet, &
     })
     .unwrap();
 
-    // Wait for handshake confirmation before settling. The engine expires a
-    // promoted peer without a session on its next timer tick.
     engine::tests::answer_lan_probe(&lan, KEY_C).await;
-    assert_eq!(wg.settle_lan_peers().unwrap(), SettleOutcome::Changed);
+    await_promotion(&wg, &key).await;
     assert_eq!(
         handle.snapshot().unwrap().live_lan_peers[0].promoted_ip,
         Some(ip)
@@ -1014,13 +1036,11 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
     mac_in.send(ping_hub_after.clone()).await.unwrap();
     assert_eq!(&next(&mut hub).await[4..], ping_hub_after.as_slice());
 
-    // While probing (before settle), traffic to 10.44.0.10 still goes to the hub.
+    // While the controller is stopped, traffic to 10.44.0.10 still goes to the hub.
     let ping_probing = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], b"while-probing");
     mac_in.send(ping_probing.clone()).await.unwrap();
     assert_eq!(&next(&mut hub).await[4..], ping_probing.as_slice());
 
-    // Wait for the probe handshake with `lan_peer_side` to complete (yielding so spawned loopback
-    // engines make progress on the current-thread test runtime), then settle.
     let lan_pub = public_of(KEY_C);
     let mut handshook = false;
     for _ in 0..400 {
@@ -1040,7 +1060,7 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
         handshook,
         "LAN peer probe handshake did not complete in time"
     );
-    assert_eq!(wg.settle_lan_peers().unwrap(), SettleOutcome::Changed);
+    await_promotion(&wg, &lan_pub).await;
 
     assert!(!wg.dir.join("lan-routes.json").exists());
     assert_eq!(sys.commands(), profile_commands);
@@ -1075,7 +1095,10 @@ async fn lan_peers_rebind_probe_promote_demote_and_preserve_hub_over_loopback() 
         out_interface: 4,
         source_ip: Some("172.20.10.3".parse().unwrap()),
     });
-    assert_eq!(wg.probe_lan_peers().unwrap(), ProbeOutcome::NeedsSettle);
+    assert_eq!(
+        wg.run_lan_phase(LanPhase::Probe).unwrap().outcome,
+        ProbeOutcome::NeedsSettle
+    );
     assert_eq!(sys.commands(), profile_commands);
     let ping_fallback = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 10], b"back-to-hub");
     mac_in.send(ping_fallback.clone()).await.unwrap();
@@ -1171,21 +1194,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
     let reply = wg.apply_lan_peers_order(&order).unwrap();
     assert_eq!(reply["listen_port"], fixed_port);
     let lan_pub = public_of(KEY_C);
-    let mut handshook = false;
-    for _ in 0..400 {
-        if wg.observe().is_some_and(|obs| {
-            obs.peers
-                .unwrap_or_default()
-                .iter()
-                .any(|p| p.public_key == lan_pub && p.last_handshake_at.is_some())
-        }) {
-            handshook = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(handshook);
-    assert_eq!(wg.settle_lan_peers().unwrap(), SettleOutcome::Changed);
+    await_promotion(&wg, &lan_pub).await;
 
     // Now inject a rebind failure and send an empty order (`listen_port: None, lan_peers: []`).
     fail_rebind.store(true, AtomicOrdering::SeqCst);
@@ -1312,25 +1321,7 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
     wg.apply_lan_peers_order(&order).unwrap();
 
     let lan_pub = public_of(KEY_C);
-    let mut handshook = false;
-    for _ in 0..400 {
-        if wg.observe().is_some_and(|obs| {
-            obs.peers
-                .unwrap_or_default()
-                .iter()
-                .any(|p| p.public_key == lan_pub && p.last_handshake_at.is_some())
-        }) {
-            handshook = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert!(
-        handshook,
-        "remote-initiated handshake did not complete in time"
-    );
-
-    assert_eq!(wg.settle_lan_peers().unwrap(), SettleOutcome::Changed);
+    await_promotion(&wg, &lan_pub).await;
     let obs = wg.observe().unwrap();
     let peers = obs.peers.unwrap();
     let lan_obs = peers.iter().find(|p| p.public_key == lan_pub).unwrap();
@@ -1350,4 +1341,276 @@ async fn remote_initiated_handshake_before_probe_promotes_and_preserves_hub_stat
     remote.cancel.cancel();
     hub.task.await.unwrap().unwrap();
     remote.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn lan_restart_static_peer_handshakes_at_start() {
+    use boringtun::noise::{Packet, Tunn};
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let hub = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = hub.local_addr().unwrap();
+    let client_cfg = format!(
+        "[Interface]\nPrivateKey = {KEY_A}\nAddress = 10.44.0.6/32\n\
+         [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.0/24\nEndpoint = {addr}\nPersistentKeepalive = 25\n",
+        public_of(KEY_B)
+    );
+    let hub_cfg = format!(
+        "[Interface]\nPrivateKey = {KEY_B}\nAddress = 10.44.0.1/32\n\
+         [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.6/32\n",
+        public_of(KEY_A)
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut client = spawn_side(&client_cfg, Some(addr), client);
+        // Leave the initiation queued for the real responder.
+        let mut buf = [0; 256];
+        let (len, _) = hub.peek_from(&mut buf).await.unwrap();
+        assert!(matches!(
+            Tunn::parse_incoming_packet(&buf[..len]),
+            Ok(Packet::HandshakeInit(_))
+        ));
+        let mut hub = spawn_side(&hub_cfg, None, hub);
+        let ping = ipv4_packet([10, 44, 0, 6], [10, 44, 0, 1], b"to hub");
+        let pong = ipv4_packet([10, 44, 0, 1], [10, 44, 0, 6], b"from hub");
+        client.to_engine.send(ping.clone()).await.unwrap();
+        assert_eq!(next(&mut hub).await[4..], ping);
+        hub.to_engine.send(pong.clone()).await.unwrap();
+        assert_eq!(next(&mut client).await[4..], pong);
+        for side in [client, hub] {
+            side.cancel.cancel();
+            side.task.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .expect("static initiation and bidirectional traffic within two seconds");
+}
+
+fn loopback_peer(key: String, port: u16, host: u8) -> orbit_proto::lan_route::LanPeer {
+    orbit_proto::lan_route::LanPeer {
+        name: format!("mac-{host}"),
+        public_key: key,
+        endpoint: format!("127.0.0.1:{port}"),
+        allowed_ips: format!("10.44.0.{host}/32"),
+    }
+}
+
+fn lan_manager(dir: &Path, key: &str, host: u8) -> (WireGuardManager, Ends) {
+    let (wg, ends) = mock_manager(dir, Arc::default());
+    // No reachable hub. Delivery proves the dynamic /32 won in both directions.
+    let profile = format!(
+        "[Interface]\nPrivateKey = {key}\nAddress = 10.44.0.{host}/32\n\
+         [Peer]\nPublicKey = {KEY_C}\nAllowedIPs = 10.44.0.0/24\n"
+    );
+    wg.import("home", None, &profile).unwrap();
+    wg.connect("home").unwrap();
+    (wg, ends)
+}
+
+fn controller(
+    wg: &WireGuardManager,
+    changed: Arc<Notify>,
+    stop: &CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(
+        wg.clone()
+            .run_lan_controller(mpsc::channel(1).1, changed, stop.clone()),
+    )
+}
+
+async fn restart_pair(restart: usize) {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let keys = [KEY_A, KEY_B];
+    let hosts = [6, 10];
+    let pair = [0, 1].map(|i| lan_manager(dirs[i].path(), keys[i], hosts[i]));
+    let ports = pair
+        .each_ref()
+        .map(|(wg, _)| wg.current_handle().unwrap().rebind_port(None).unwrap());
+    for (i, (wg, _)) in pair.iter().enumerate() {
+        let other = 1 - i;
+        wg.apply_lan_peers_order(&WireGuardLanPeers {
+            lan_ip: Some("192.168.1.180".parse().unwrap()),
+            listen_port: Some(ports[i]),
+            lan_peers: vec![loopback_peer(
+                public_of(keys[other]),
+                ports[other],
+                hosts[other],
+            )],
+        })
+        .unwrap();
+    }
+    let survivor = 1 - restart;
+    let (wg, ends) = &pair[restart];
+    let (other, other_ends) = &pair[survivor];
+    let stop = CancellationToken::new();
+    let old_stop = stop.child_token();
+    let old_controller = controller(wg, Arc::default(), &old_stop);
+    let survivor_controller = controller(other, Arc::default(), &stop);
+    let (old_tx, mut old_rx) = ends.lock().unwrap().pop().unwrap();
+    let (tx, mut rx) = other_ends.lock().unwrap().pop().unwrap();
+    let from = [10, 44, 0, hosts[survivor]];
+    let to = [10, 44, 0, hosts[restart]];
+    let stream = ipv4_packet(from, to, b"continuous");
+    let sender = tokio::spawn({
+        let stream = stream.clone();
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tick.tick().await;
+                if tx.send(stream.clone()).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert_eq!(old_rx.recv().await.unwrap()[4..], stream);
+        let before = ipv4_packet(to, from, b"before");
+        old_tx.send(before.clone()).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap()[4..], before);
+    })
+    .await
+    .expect("initial direct traffic both ways");
+
+    // Stop the controller and engine, leaving only the persisted profile and
+    // order for restore. The survivor keeps sending on its original session.
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        old_stop.cancel();
+        old_controller.await.unwrap();
+        let wg = wg.clone();
+        let restore = tokio::task::spawn_blocking(move || {
+            wg.shutdown();
+            wg.begin_restore().unwrap().run();
+            wg
+        })
+        .await
+        .unwrap();
+        let task = controller(&restore, Arc::default(), &stop);
+        let (new_tx, mut new_rx) = ends.lock().unwrap().pop().unwrap();
+        let after = ipv4_packet(to, from, b"after");
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let outbound = async {
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => new_tx.send(after.clone()).await.unwrap(),
+                    packet = rx.recv() => {
+                        assert_eq!(packet.unwrap()[4..], after);
+                        break;
+                    }
+                }
+            }
+        };
+        let (packet, ()) = tokio::join!(new_rx.recv(), outbound);
+        assert_eq!(packet.unwrap()[4..], stream);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        stop.cancel();
+        task.await.unwrap();
+    })
+    .await
+    .expect("both directions recovered within two seconds of shutdown");
+    sender.abort();
+    survivor_controller.await.unwrap();
+    wg.shutdown();
+    other.shutdown();
+}
+
+#[tokio::test]
+async fn lan_restart_restarted_side_recovers() {
+    restart_pair(0).await;
+}
+
+#[tokio::test]
+async fn lan_restart_survivor_side_recovers() {
+    restart_pair(1).await;
+}
+
+#[tokio::test]
+async fn lan_restart_unanswered_probe_keeps_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (wg, _ends) = lan_manager(dir.path(), KEY_A, 6);
+    let handle = wg.current_handle().unwrap();
+    let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    // An earlier silent probe forces a real deadline pass while the later
+    // unanswered peer must still be probing.
+    let mut order = WireGuardLanPeers {
+        lan_peers: vec![
+            loopback_peer(public_of(KEY_B), first.local_addr().unwrap().port(), 10),
+            loopback_peer(public_of(KEY_C), second.local_addr().unwrap().port(), 11),
+            loopback_peer(KEY_A.into(), port, 12),
+        ],
+        ..Default::default()
+    };
+    wg.apply_lan_peers_order(&order).unwrap();
+    let changed = Arc::new(Notify::new());
+    let stop = CancellationToken::new();
+    let task = controller(&wg, Arc::clone(&changed), &stop);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    order.lan_peers.push(loopback_peer(KEY_B.into(), port, 13));
+    let installed = Instant::now();
+    wg.apply_lan_peers_order(&order).unwrap();
+    wg.tunnel_up_notify().notify_one();
+    let key = lan_peers::decode_public_key(KEY_B).unwrap();
+    let probe = || {
+        handle
+            .snapshot()
+            .unwrap()
+            .live_lan_peers
+            .into_iter()
+            .find(|p| p.public_key == key)
+    };
+    let pending = probe().unwrap();
+    assert_eq!(pending.promoted_ip, None);
+    let pin = handle.lan_routes.lock().unwrap().probing_routes[KEY_B].clone();
+    // Leave enough separation to detect a deadline restarted at confirmation.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for (count, (socket, secret)) in [(&first, KEY_B), (&second, KEY_C)].into_iter().enumerate() {
+        engine::tests::answer_lan_probe(socket, secret).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.lan_routes.lock().unwrap().recorded_routes.len() != count + 1 {
+                changed.notified().await;
+            }
+        })
+        .await
+        .expect("each answer promoted immediately");
+        assert_eq!(probe().as_ref(), Some(&pending));
+        let routes = handle.lan_routes.lock().unwrap();
+        assert_eq!(routes.probing_routes[KEY_B], pin);
+        assert!(routes.probing_routes.contains_key(KEY_A));
+        assert_eq!(routes.recorded_routes[&public_of(secret)], pin);
+    }
+
+    let deadline = installed + LAN_PROBE_DEADLINE;
+    tokio::time::timeout_at(deadline.into(), async {
+        while handle
+            .lan_routes
+            .lock()
+            .unwrap()
+            .probing_routes
+            .contains_key(KEY_A)
+        {
+            changed.notified().await;
+        }
+    })
+    .await
+    .expect("earlier silent probe expired first");
+    assert_eq!(probe().as_ref(), Some(&pending));
+    assert_eq!(handle.lan_routes.lock().unwrap().probing_routes[KEY_B], pin);
+    tokio::time::timeout_at((deadline + Duration::from_millis(750)).into(), async {
+        while probe().is_some() {
+            changed.notified().await;
+        }
+    })
+    .await
+    .expect("later probe expired at its original deadline");
+    assert!(Instant::now() >= deadline);
+    let live = handle.snapshot().unwrap().live_lan_peers;
+    assert_eq!(live.len(), 2);
+    assert!(live.iter().all(|peer| peer.promoted_ip.is_some()));
+    assert!(handle.lan_routes.lock().unwrap().probing_routes.is_empty());
+    stop.cancel();
+    task.await.unwrap();
+    wg.shutdown();
 }
