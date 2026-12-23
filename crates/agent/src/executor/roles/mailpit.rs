@@ -50,7 +50,33 @@ pub fn configure(s: &Settings, target: Option<MailpitTarget>) -> Result<(), Stri
     let target = target
         .filter(|t| t.valid())
         .ok_or("mail requires a private WireGuard IPv4 address")?;
-    if binding(s) != Some(target) {
+    configure_at(
+        s,
+        target,
+        std::path::Path::new(&environment_file(s)),
+        &std::path::Path::new("/etc/systemd/system").join(unit(s)),
+    )
+}
+
+fn configure_at(
+    s: &Settings,
+    target: MailpitTarget,
+    env: &std::path::Path,
+    unit: &std::path::Path,
+) -> Result<(), String> {
+    let current = binding(s);
+    // The fleet install records its bind before writing either shared path, also on
+    // partial installs. Without that record these files belong to the bridge listener.
+    if current.is_none()
+        && (env.try_exists().map_err(|e| e.to_string())?
+            || unit.try_exists().map_err(|e| e.to_string())?)
+    {
+        return Err(
+            "Converge app-dev against another mail holder before replacing the local Mailpit."
+                .into(),
+        );
+    }
+    if current != Some(target) {
         super::write_private(
             &s.state,
             &format!("{}/mailpit-bind", s.state),
@@ -272,9 +298,6 @@ pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
         Step::RemoveUnit { unit: unit(s) },
         Step::Remove {
-            path: format!("{}/mailpit-bind", s.state),
-        },
-        Step::Remove {
             path: environment_file(s),
         },
         Step::Remove { path: binary(s) },
@@ -283,6 +306,10 @@ pub fn uninstall(s: &Settings) -> Vec<Step> {
         },
         Step::Remove { path: data(s) },
         Step::RemoveUser { name: user(s) },
+        // Keep ownership through an interrupted removal so a retry can finish it.
+        Step::Remove {
+            path: format!("{}/mailpit-bind", s.state),
+        },
     ]
 }
 
@@ -392,6 +419,36 @@ mod tests {
             std::fs::write(&path, bad).unwrap();
             assert!(State::load(dir.path().to_str().unwrap()).is_none());
         }
+    }
+
+    #[test]
+    fn the_holder_cannot_replace_the_bridge_listener_before_cutover() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = settings("orbit-test");
+        s.state = dir.path().display().to_string();
+        let env = dir.path().join("mailpit.env");
+        let unit = dir.path().join(unit(&s));
+        let target = MailpitTarget::new(Ipv4Addr::new(10, 44, 0, 9)).unwrap();
+        let local = "MP_SMTP_BIND_ADDR=10.253.0.1:1125\n";
+        std::fs::write(&env, local).unwrap();
+        assert!(configure_at(&s, target, &env, &unit).is_err());
+        assert_eq!(binding(&s), None);
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), local);
+        let remove = || super::super::uninstall("mail", &["app-dev".into()], false, &s);
+        assert!(
+            remove().is_empty(),
+            "clearing a refused role keeps local mail"
+        );
+        std::fs::remove_file(&env).unwrap();
+        std::fs::write(&unit, "local").unwrap();
+        assert!(configure_at(&s, target, &env, &unit).is_err());
+        assert_eq!(binding(&s), None);
+        std::fs::remove_file(&unit).unwrap();
+        configure_at(&s, target, &env, &unit).unwrap();
+        std::fs::write(&unit, "fleet").unwrap();
+        configure_at(&s, target, &env, &unit).unwrap();
+        assert_eq!(binding(&s), Some(target));
+        assert_eq!(remove(), uninstall(&s));
     }
 
     #[test]

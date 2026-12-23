@@ -164,7 +164,9 @@ sequenceDiagram
         GW->>N: Publish mailpit.&lt;suffix&gt; to loopback through Caddy
         Note over GW: Exact private DNS points to the mail Node
       end
-      opt app-dev converges
+      opt app-dev converges through node:converge
+        %%> - Runtime preparation during create, deploy or transfer does not start a mail cutover.
+        %%> - Frozen guests rebind on resume. Stopped nested guests rebind at boot so host convergence never mounts their storage.
         alt Active mail Node answers SMTP
           N->>N: Allow its WireGuard address and port, persist the target and retarget development proxies
           N->>N: After successful retargeting remove any per-Node Mailpit

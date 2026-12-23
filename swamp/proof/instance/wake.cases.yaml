@@ -123,3 +123,78 @@ cases:
           cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
           stdin: |
             test "$(curl --noproxy '*' -fsS http://127.0.0.1:8080/)" = 0.3.1
+
+  - id: frozen-mail-proxies-rebind-while-smtp-is-down
+    batch: mail-fleet
+    exclusive: true
+    covers: [mailpit, wake, recovery]
+    timeout: 1200
+    summary: A frozen guest skips cutover, wakes with the stored target during an outage and sends mail as soon as SMTP returns.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: '${proj.slug}', node: app-dev}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            for port in 1025 2525; do
+              unit="/etc/systemd/system/orbit-mail-$port.service"
+              sed -i 's/10\.232\.2\.13:1025/10.253.0.1:1125/' "$unit"
+              grep -F '10.253.0.1:1125' "$unit"
+            done
+            systemctl daemon-reload
+      - api:
+          method: POST
+          path: 'instances/${inst.id}/sleep'
+          operation_seconds: 180
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - node_sh:
+          on: app-dev
+          cmd: incus info --project orbit-instances "${inst.container}"
+          contains: ['Status: FROZEN']
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev], full: true}
+          operation_seconds: 480
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.roles.app-dev.mailpit_ready, equals: true}
+    act:
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            systemd-run --quiet --on-active=300 systemctl start orbit-mailpit.service &&
+            systemctl stop orbit-mailpit.service
+      - api:
+          method: POST
+          path: 'instances/${inst.id}/wake'
+          operation_seconds: 180
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            for port in 1025 2525; do
+              systemctl show -p ExecStart "orbit-mail-$port.service" | grep -F '10.232.2.13:1025'
+            done
+    expect:
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            systemctl start orbit-mailpit.service &&
+            curl --noproxy '*' --retry 10 --retry-connrefused --retry-delay 1 -fsS -o /dev/null http://127.0.0.1:8025/api/v1/messages
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- python3 -
+          stdin: |
+            import smtplib
+            for port in (1025, 2525):
+                with smtplib.SMTP("127.0.0.1", port, timeout=10) as smtp:
+                    smtp.sendmail("sender@example.test", "inbox@example.test", f"Subject: wake-${inst.id}-{port}\r\n\r\nhello")
+      - node_sh:
+          on: app-prod
+          cmd: curl --noproxy '*' -fsS http://127.0.0.1:8025/api/v1/messages
+          contains: ['wake-${inst.id}-1025', 'wake-${inst.id}-2525']

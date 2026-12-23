@@ -294,11 +294,15 @@ fn add_with(
     {
         s.save_station(&pin.identity)?;
     }
-    let mut out = report(role, "installed", steps);
+    let out = report(role, "installed", steps);
     if role == "app-dev" {
-        let target = serde_json::from_value(params["mailpit_target"].clone())
-            .map_err(|e| format!("invalid mailpit_target: {e}"))?;
-        out["mailpit_ready"] = json!(roles::mailpit::converge(&s, target)?);
+        // Only node.converge can acknowledge retirement and withdraw the local Route.
+        let target: Option<orbit_proto::MailpitTarget> =
+            serde_json::from_value(params["mailpit_target"].clone())
+                .map_err(|e| format!("invalid mailpit_target: {e}"))?;
+        if let Some(target) = target.filter(|t| roles::mailpit::answers(*t)) {
+            roles::mailpit::stage(&s, target)?;
+        }
     }
     sync_firewall(&s, ports)?;
     Ok(out)

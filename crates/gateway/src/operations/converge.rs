@@ -734,6 +734,11 @@ async fn apply(
             &state.github_api,
         )
         .await?;
+        // Only this path processes the agent's acknowledgement and withdraws the
+        // per-node Route. Runtime preparation also uses role_params.
+        if work.roles.iter().any(|role| role == "app-dev") {
+            params["mailpit_target"] = json!(db::mailpit_target().await.map_err(db_err)?);
+        }
         if work.provider_cli {
             params["provider_cli"] = json!(true);
         }
@@ -895,7 +900,6 @@ pub(crate) async fn role_params(
         );
     }
     if roles.iter().any(|r| r == "app-dev") {
-        params["mailpit_target"] = json!(db::mailpit_target().await.map_err(db_err)?);
         params["instances"] = json!(
             db::instances::development_addresses(&target.node)
                 .await

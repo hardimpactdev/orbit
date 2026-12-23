@@ -914,6 +914,12 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
             Part::ReleaseHost => instances::uninstall(s, runtime::Flavor::Production),
             Part::EgressProxy => egress::uninstall(s),
             Part::ModelForwarder => ai_forwarder::uninstall(s).into(),
+            // Clearing a refused mail assignment must not remove app-dev's bridge listener.
+            Part::Mailpit
+                if remaining.iter().any(|r| r == "app-dev") && mailpit::binding(s).is_none() =>
+            {
+                Vec::new()
+            }
             Part::Mailpit => mailpit::uninstall(s),
             Part::Varnish => varnish::uninstall(s),
         });

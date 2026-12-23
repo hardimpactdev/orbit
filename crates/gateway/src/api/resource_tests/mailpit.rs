@@ -208,9 +208,51 @@ async fn cutover_waits_for_the_agent_and_follows_the_active_holder(app: Applicat
         .await
         .unwrap();
     seed_ready_route(&s, "dev").await;
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        "/api/v1/nodes/dev/roles",
+        Some(json!({"role":"mail"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["error"]["code"], "validation.failed");
+    assert!(
+        body["error"]["details"]["role"]
+            .to_string()
+            .contains("Converge app-dev")
+    );
+    assert!(db::get_role("dev", "mail").await.unwrap().is_none());
+    assert!(agent.runs().is_empty());
+    assert_eq!(
+        routes::mailpit_on("dev").await.unwrap().unwrap().domain,
+        format!("mailpit.dev.{}", s.domain_suffix)
+    );
     for (holder, ready) in [(None, false), (Some("first"), false), (Some("next"), true)] {
         if let Some(node) = holder {
             db::set_role(node, "mail", "active", now).await.unwrap();
+        }
+        if ready {
+            // A create on a Node missing a runtime must leave cutover to the
+            // node operation that can withdraw the Route after acknowledgement.
+            let report = serde_json::from_value(json!({
+                "node":"dev", "observed_at":now, "roles":{}, "tools":{},
+                "settings":"", "runtimes":"stale"
+            }))
+            .unwrap();
+            s.node_states.record_receipt(report, now);
+            let result = crate::operations::converge::converge_runtimes(&s, "dev", None)
+                .await
+                .unwrap();
+            assert_eq!(result["runtimes"], "converged");
+            let run = agent
+                .runs()
+                .into_iter()
+                .rev()
+                .find(|r| r.kind == action::NODE_CONVERGE)
+                .unwrap();
+            assert!(run.params.get("mailpit_target").is_none());
+            assert!(routes::mailpit_on("dev").await.unwrap().is_some());
         }
         let (status, body) = call(
             &s,
@@ -239,6 +281,7 @@ async fn cutover_waits_for_the_agent_and_follows_the_active_holder(app: Applicat
         [
             Value::Null,
             json!({"address":"10.44.0.8","port":1025}),
+            Value::Null, // runtime preparation
             json!({"address":"10.44.0.9","port":1025})
         ]
     );

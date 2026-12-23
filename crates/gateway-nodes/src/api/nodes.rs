@@ -269,8 +269,25 @@ fn co_locate_dns(roles: &mut Vec<String>) {
     }
 }
 
-fn check_role_add_state(node: &str, role: &str, roles: &[db::Role]) -> ApiResult<()> {
+async fn check_role_add_state(
+    node: &str,
+    role: &str,
+    roles: &[db::Role],
+    suffix: &str,
+) -> ApiResult<()> {
     check_role_add_conflict(role, roles)?;
+    // Check before claiming the singleton, including when a queued add starts.
+    if role == "mail"
+        && roles.iter().any(|r| r.role == "app-dev")
+        && db::routes::mailpit_on(node)
+            .await?
+            .is_some_and(|route| route.domain != format!("mailpit.{suffix}"))
+    {
+        return Err(ApiError::validation(
+            "role",
+            "Converge app-dev against another mail holder before replacing this Node's local Mailpit.",
+        ));
+    }
     match roles
         .iter()
         .find(|r| r.role == role)
@@ -1336,7 +1353,7 @@ async fn role_add(
             "Role work requires its exact managed Node worker.",
         )?;
         check_role_add_singleton(&node, &role).await?;
-        check_role_add_state(&node, &role, &current_node.roles)?;
+        check_role_add_state(&node, &role, &current_node.roles, &state.domain_suffix).await?;
         let op = operations::record(&node, kind::ROLE_ADD, json!({"role": role})).await?;
         if op.status == db::Status::Running {
             if let Some(patch) = &body.settings {
@@ -1375,7 +1392,7 @@ async fn role_add(
                     "Role work requires its exact managed Node worker.",
                 )?;
                 check_role_add_singleton(&n2, &r2).await?;
-                check_role_add_state(&n2, &r2, &current_node.roles)?;
+                check_role_add_state(&n2, &r2, &current_node.roles, &s.domain_suffix).await?;
                 let mut forgot = false;
                 if let Some(patch) = &settings_patch {
                     let next = super::node_settings::apply_settings_patch(

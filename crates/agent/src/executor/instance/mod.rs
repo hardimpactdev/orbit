@@ -1342,6 +1342,7 @@ fn mail_proxy(
 pub(super) fn sync_mail(s: &Settings, target: orbit_proto::MailpitTarget) -> Result<bool, String> {
     let mut complete = true;
     for project in dev_projects(s) {
+        let nested = instances::hosts_nested(s) && project == nested_project(s);
         for guest in incus::list_containers(&project)? {
             let Some(id) = guest
                 .name
@@ -1354,28 +1355,37 @@ pub(super) fn sync_mail(s: &Settings, target: orbit_proto::MailpitTarget) -> Res
                 complete = false;
                 continue;
             };
-            match incus::instance(&project, &guest.name)?
-                .map(|c| c.status)
-                .as_deref()
-            {
-                Some("Running") => {
-                    let result = mail::install(s, &project, &guest.name, id, target)
-                        .map_err(|e| e.to_string())?;
-                    if result["status"] == "skipped" {
-                        complete = false;
-                        continue;
-                    }
-                    if result["status"] == "applied" || mailpit::applied(s) != Some(target) {
-                        mail::check(&project, &guest.name, 20).map_err(|e| e.to_string())?;
-                    }
+            let status = incus::instance(&project, &guest.name)?.map(|c| c.status);
+            complete &= sync_mail_guest(status.as_deref(), nested, |running| {
+                if !running {
+                    rebind::stopped_mail(s, &project, &guest.name, target)?;
+                    return Ok(true);
                 }
-                Some("Stopped") => rebind::stopped_mail(s, &project, &guest.name, target)?,
-                Some("Frozen") | None => {}
-                _ => complete = false,
-            }
+                let result = mail::install(s, &project, &guest.name, id, target)
+                    .map_err(|e| e.to_string())?;
+                if result["status"] == "skipped" {
+                    return Ok(false);
+                }
+                if result["status"] == "applied" || mailpit::applied(s) != Some(target) {
+                    mail::check(&project, &guest.name, 20).map_err(|e| e.to_string())?;
+                }
+                Ok(true)
+            })?;
         }
     }
     Ok(complete)
+}
+
+/// Frozen and stopped nested guests consume the stored target at wake or boot.
+fn sync_mail_guest(
+    status: Option<&str>,
+    nested: bool,
+    apply: impl FnOnce(bool) -> Result<bool, String>,
+) -> Result<bool, String> {
+    match instances::actionable_running_state(status, nested) {
+        Some(running) => apply(running),
+        None => Ok(matches!(status, None | Some("Frozen" | "Stopped"))),
+    }
 }
 
 /// Projects the mailer after the proxy is ready. Returns the receipt and whether the file changed.

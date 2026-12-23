@@ -3072,7 +3072,10 @@ fn is_host_level_incus_error(err: &str) -> bool {
 }
 
 /// Actionable container state for existing-container maintenance.
-fn actionable_running_state(status: Option<&str>, is_nested: bool) -> Option<bool> {
+pub(in crate::executor) fn actionable_running_state(
+    status: Option<&str>,
+    is_nested: bool,
+) -> Option<bool> {
     match status? {
         "Running" => Some(true),
         // Stopped nested containers carry inner storage volumes that Incus `/files` should not

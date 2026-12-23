@@ -207,6 +207,44 @@ pub fn forget(state: &str, id: u64) -> std::io::Result<()> {
     }
 }
 
+pub(super) fn resume(
+    s: &crate::executor::roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+) -> Result<(), String> {
+    let target = resume_target(
+        s,
+        |path| Ok(incus::pull_file(project, name, path)?.map(|(bytes, _)| bytes)),
+        super::mailpit::answers,
+    )?;
+    if let Some(target) = target {
+        install(s, project, name, id, target).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn resume_target(
+    s: &crate::executor::roles::Settings,
+    mut read: impl FnMut(&str) -> Result<Option<Vec<u8>>, String>,
+    healthy: impl FnOnce(orbit_proto::MailpitTarget) -> bool,
+) -> Result<Option<orbit_proto::MailpitTarget>, String> {
+    let Some(state) = super::mailpit::State::load(&s.state) else {
+        return Ok(None);
+    };
+    for port in PORTS {
+        let unit = unit_base(&s.prefix, port);
+        if read(&format!("/etc/systemd/system/{unit}.service"))?
+            .is_some_and(|bytes| bytes.starts_with(MARKER.as_bytes()))
+        {
+            return Ok(Some(state.target));
+        }
+    }
+    // A guest skipped at creation has no managed services. Do not introduce
+    // proxies to a removed holder solely because the Node kept its last target.
+    Ok(healthy(state.target).then_some(state.target))
+}
+
 pub(super) fn install(
     s: &crate::executor::roles::Settings,
     project: &str,
@@ -734,7 +772,63 @@ pub fn apply_mailer(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{mailpit, sync_mail_guest};
     use super::*;
+
+    #[test]
+    fn frozen_before_cutover_rebinds_during_an_outage_and_keeps_the_target_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::executor::roles::tests::settings("orbit-test");
+        s.state = dir.path().display().to_string();
+        let mut files = units(&s.prefix, "10.253.0.1", 1125);
+        let target = orbit_proto::MailpitTarget::new("10.44.0.9".parse().unwrap()).unwrap();
+        assert!(
+            sync_mail_guest(Some("Frozen"), false, |_| panic!("frozen guest touched")).unwrap()
+        );
+        mailpit::State {
+            target,
+            previous: None,
+            ready: true,
+        }
+        .save(&s.state)
+        .unwrap();
+        for online in [false, true] {
+            let to = resume_target(
+                &s,
+                |path| {
+                    Ok(files
+                        .iter()
+                        .find(|(unit, _)| path.ends_with(unit))
+                        .map(|(_, text)| text.as_bytes().to_vec()))
+                },
+                |_| online,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(to, target);
+            let wanted = units(&s.prefix, &to.address.to_string(), to.port);
+            assert_eq!(files == wanted, online);
+            files = wanted;
+            for (_, text) in files.iter().filter(|(unit, _)| unit.ends_with(".service")) {
+                assert!(text.contains("10.44.0.9:1025"));
+                assert!(!text.contains("10.253.0.1"));
+            }
+        }
+        assert_eq!(resume_target(&s, |_| Ok(None), |_| false).unwrap(), None);
+    }
+
+    #[test]
+    fn host_mail_sync_never_opens_files_on_stopped_nested_guests() {
+        assert!(
+            sync_mail_guest(Some("Stopped"), true, |_| panic!(
+                "Incus /files on a stopped nested guest"
+            ))
+            .unwrap()
+        );
+        assert!(sync_mail_guest(Some("Stopped"), false, |running| Ok(!running)).unwrap());
+        assert!(sync_mail_guest(Some("Running"), true, Ok).unwrap());
+        assert!(!sync_mail_guest(Some("Starting"), true, |_| panic!()).unwrap());
+    }
 
     #[test]
     fn unavailable_fleet_mail_skips_both_proxy_and_mailer() {
