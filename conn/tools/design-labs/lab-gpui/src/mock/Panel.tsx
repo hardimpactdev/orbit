@@ -18,12 +18,21 @@ const McpPanel = lazy(async () => ({ default: (await import("./McpPanel")).McpPa
 const DatabasePanel = lazy(async () => ({
   default: (await import("./DatabasePanel")).DatabasePanel,
 }));
-const workspacePanels = { Database: DatabasePanel, MCP: McpPanel, API: ApiPanel } as const;
+const DevicesPanel = lazy(async () => ({
+  default: (await import("./DevicesPanel")).DevicesPanel,
+}));
+const workspacePanels = {
+  Devices: DevicesPanel,
+  Database: DatabasePanel,
+  MCP: McpPanel,
+  API: ApiPanel,
+} as const;
 
 const panelIcons: Record<Panel, string> = {
   Tasks: "checklist",
   Files: "files",
   "Pull requests": "pull-request",
+  Devices: "phone",
   Database: "database",
   MCP: "mcp",
   API: "webhook",
@@ -202,7 +211,8 @@ export function SidePanel({
           <FilesPanel file={activeFile} reveal={reveal} onOpen={onFile} onAddSelection={onAddSelection} />
         )}
         {tabs.map((tab) => {
-          if (tab !== "Database" && tab !== "MCP" && tab !== "API") return null;
+          if (tab !== "Devices" && tab !== "Database" && tab !== "MCP" && tab !== "API")
+            return null;
           const Workspace = workspacePanels[tab];
           return (
             <div key={tab} hidden={tab !== shown} className="panel-workspace">

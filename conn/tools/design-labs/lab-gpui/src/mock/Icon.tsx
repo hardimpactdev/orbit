@@ -6,10 +6,12 @@ import openai from "../../../../../apps/gpui/crates/conn-assets/assets/icons/bra
 import antigravity from "../../../../../apps/gpui/crates/conn-assets/assets/icons/brand/antigravity.png";
 import grok from "../../../../../apps/gpui/crates/conn-assets/assets/icons/brand/grok.svg?raw";
 import claude from "../../../../../apps/gpui/crates/conn-assets/assets/icons/brand/claude.svg?raw";
+import apple from "./device-icons/apple.svg?raw";
+import android from "./device-icons/android.svg?raw";
 
 // Include only the native 16px glyphs drawn by the mock.
 const icons = import.meta.glob<string>(
-  "../../../../../apps/gpui/crates/conn-assets/assets/icons/superhero/16/solid/{webhook,idea,clock,plug,keyboard,terminal-window,files,wrap-lines,copy,play,clean,forward,lock,edit,shield-off,chevron-up,maximize,minimize,desktop,panel-menu,chart,apps,briefcase,computer-mini,computer-studio,cloud,laptop,server,switch,merge,file-diff,file-code,file-search,file-text,fork,refresh,chevrons-down-up,chevron-left,fast,list-add,reply,shield-check,device-rotate,external-link,table,folder-open,folder-git,layers,agent,arrow-up,add,branch,chevron-right,compose,folder-add,list,microphone,panel-bottom,pull-request,pull-request-draft,pull-request-closed,settings,usage,search,filter,sidebar-left,sidebar-right,terminal,thinking,star,checklist,folder,chevron-down,attach,send,ai,check,database,close,theme,reply-indent,delete,more-horizontal,error-circle,show,tool,scheduled,adjust,unplug,warning,link,thread,stop,info,help,circle-dot,pin,unpin,target,circle-dashed-dot,check-circle,clear-circle,pause,code,globe,file-tree,comment-text,arrow-left,chevrons-up-down}.svg",
+  "../../../../../apps/gpui/crates/conn-assets/assets/icons/superhero/16/solid/{webhook,idea,clock,plug,keyboard,terminal-window,files,wrap-lines,copy,play,clean,forward,lock,edit,shield-off,chevron-up,maximize,minimize,desktop,panel-menu,chart,apps,briefcase,computer-mini,computer-studio,cloud,laptop,server,switch,merge,file-diff,file-code,file-search,file-text,fork,refresh,chevrons-down-up,chevron-left,fast,list-add,reply,shield-check,device-rotate,external-link,table,folder-open,folder-git,layers,agent,arrow-up,arrow-up-right,add,branch,chevron-right,compose,folder-add,list,microphone,panel-bottom,pull-request,pull-request-draft,pull-request-closed,settings,usage,search,filter,sidebar-left,sidebar-right,terminal,thinking,star,checklist,folder,chevron-down,attach,send,ai,check,database,close,theme,theme-dark,theme-light,reply-indent,delete,more-horizontal,error-circle,show,tool,scheduled,adjust,unplug,warning,link,thread,stop,info,help,circle-dot,pin,unpin,target,circle-dashed-dot,check-circle,clear-circle,pause,code,globe,file-tree,comment-text,arrow-left,chevrons-up-down,camera,home,package,phone,picture-in-picture,power,remove,retry,spinner,type}.svg",
   { eager: true, import: "default", query: "?raw" },
 );
 const byName = Object.fromEntries(
@@ -21,6 +23,8 @@ const byName = Object.fromEntries(
     "conn-mark.svg": conn,
     "claude.svg": claude,
     "grok.svg": grok,
+    "apple.svg": apple,
+    "android.svg": android,
   }).map(([path, svg]) => [path.split("/").pop()!.slice(0, -4), svg]),
 );
 
