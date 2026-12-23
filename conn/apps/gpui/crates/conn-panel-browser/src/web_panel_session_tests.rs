@@ -5,6 +5,7 @@
 #![expect(clippy::panic, reason = "test helpers panic as assertions")]
 
 use super::*;
+use crate::isolated_surface::TestPageHost;
 use crate::panel_service::{CefHostIncarnation, RuntimeEvent};
 use crate::panel_session::{AutoService, PanelSessions};
 use conn_panel_service_proto::ServiceToShell;
@@ -621,6 +622,157 @@ fn record(document: u64, nav_seq: u64) -> crate::isolated_surface::PageRecord {
 }
 
 #[gpui_kit::test]
+fn visibility_is_sent_on_load_and_only_on_changes_afterward(cx: &mut TestAppContext) {
+    let service = AutoService::new();
+    install(cx, &service, None);
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    hosts[0].update(cx, |host, cx| {
+        host.set_visible(false, cx);
+        assert!(host.take_deliveries_for_test().is_empty());
+        host.surface_event_for_test(
+            &SurfaceEvent::PageLoaded {
+                url: host.target_url.clone(),
+            },
+            cx,
+        );
+        assert_eq!(
+            host.take_deliveries_for_test(),
+            ["bridge", "theme", "context", "visibility:false"]
+        );
+        for visible in [false, true, true, false, false] {
+            host.set_visible(visible, cx);
+        }
+        assert_eq!(
+            host.take_deliveries_for_test(),
+            ["visibility:true", "visibility:false"]
+        );
+    });
+}
+
+/// Park the placeholder before the bridge session arrives, without ever laying it out.
+fn mount_parked(
+    cx: &mut TestAppContext,
+    service: &Arc<AutoService>,
+    snapshot: Option<SessionSnapshot>,
+    attach: TestPageHost,
+) -> Entity<WebPanelHost> {
+    let ledger = snapshot.map(|snapshot| {
+        let session = snapshot.session_id;
+        service.leave_running(vec![snapshot]);
+        ledger_for(Some(service), &[("env:a\u{1f}orbit", session)])
+    });
+    service.set_manual(true);
+    install(cx, service, ledger.as_ref().map(|(_, path)| path.clone()));
+    cx.update(|cx| cx.set_global(attach));
+    let (_window, hosts) = mount(cx, vec![(remote_panel(), context("env:a"))]);
+    hosts[0].update(cx, |host, cx| {
+        assert!(host.session.is_none());
+        host.set_visible(false, cx);
+    });
+    service.set_manual(false);
+    service.release_held();
+    cx.run_until_parked();
+    hosts[0].read_with(cx, |host, cx| {
+        assert!(host.session.is_some());
+        let surface = host.surface.read(cx);
+        assert!(!surface.is_visible());
+        assert_eq!(surface.hidden_mode(), conn_web::HiddenMode::KeepRunning);
+        assert_eq!(
+            surface.unavailable_reason(),
+            None,
+            "no fresh view while parked"
+        );
+    });
+    hosts[0].clone()
+}
+
+#[gpui_kit::test]
+fn parked_recovery_claims_the_recorded_page_before_layout(cx: &mut TestAppContext) {
+    let snapshot = left_session(cx, remote_panel(), "env:a", None);
+    let service = AutoService::new();
+    let host = mount_parked(
+        cx,
+        &service,
+        Some(snapshot),
+        TestPageHost(|(incarnation, page)| {
+            let live = record(7, 3);
+            assert_eq!(Some(incarnation), live.incarnation);
+            assert_eq!(page, live.page);
+            Ok(live)
+        }),
+    );
+    host.read_with(cx, |host, _| {
+        assert!(host.page_loaded);
+        assert!(host.recovered.is_none());
+        assert_eq!(
+            host.take_deliveries_for_test(),
+            ["theme", "context", "visibility:false"]
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn missing_parked_page_waits_for_show_before_opening_a_fresh_view(cx: &mut TestAppContext) {
+    use conn_web::host_runtime::ReattachError;
+    for attach in [
+        TestPageHost(|_| Err(ReattachError::UnknownPage)),
+        TestPageHost(|_| Err(ReattachError::IncarnationChanged)),
+    ] {
+        let snapshot = left_session(cx, remote_panel(), "env:a", None);
+        let session = snapshot.session_id;
+        let service = AutoService::new();
+        let host = mount_parked(cx, &service, Some(snapshot), attach);
+        let saved = service
+            .session(session)
+            .unwrap_or_else(|| panic!("still attached"));
+        assert_eq!(saved.config.cef_page_id, None);
+        assert_eq!(saved.config.cef_host_incarnation, None);
+        host.update(cx, |host, cx| {
+            assert!(host.recovered.is_none());
+            assert!(!host.page_loaded);
+            assert!(!host.surface.read(cx).has_view());
+            assert!(host.take_deliveries_for_test().is_empty());
+            host.set_visible(true, cx);
+        });
+        cx.run_until_parked();
+        host.read_with(cx, |host, cx| {
+            let surface = host.surface.read(cx);
+            assert!(surface.is_visible());
+            assert!(host.page_loaded, "show loaded a new page");
+            assert_eq!(
+                host.take_deliveries_for_test(),
+                ["bridge", "theme", "context", "visibility:true"]
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn parked_sessions_without_a_recorded_page_stay_lazy(cx: &mut TestAppContext) {
+    let mut missing_page = left_session(cx, remote_panel(), "env:a", None);
+    missing_page.config.cef_page_id = None;
+    let mut missing_host = left_session(cx, remote_panel(), "env:a", None);
+    missing_host.config.cef_host_incarnation = None;
+    for snapshot in [None, Some(missing_page), Some(missing_host)] {
+        let service = AutoService::new();
+        let host = mount_parked(
+            cx,
+            &service,
+            snapshot,
+            TestPageHost(|_| panic!("no page to reclaim")),
+        );
+        host.read_with(cx, |host, cx| {
+            assert!(!host.page_loaded);
+            assert!(!host.surface.read(cx).has_view());
+            assert!(
+                host.recovered.is_none(),
+                "no pending record can mask the next load"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn a_recovered_page_with_the_same_document_keeps_nodes_and_webmcp(cx: &mut TestAppContext) {
     let snapshot = left_session(cx, remote_panel(), "env:a", None);
     let session = snapshot.session_id;
@@ -658,8 +810,8 @@ fn a_recovered_page_with_the_same_document_keeps_nodes_and_webmcp(cx: &mut TestA
         assert!(host.live_tools.is_some(), "the WebMCP catalog stays");
         assert_eq!(
             *host.deliveries_for_test.borrow(),
-            vec!["theme", "context"],
-            "theme and context again, no bridge or synthesized load"
+            ["theme", "context", "visibility:true"],
+            "current panel state without a bridge or synthesized load"
         );
     });
 }
@@ -739,7 +891,11 @@ fn a_recovered_page_that_navigated_or_failed_while_detached_revokes_nodes_and_re
             "({document}, {nav_seq})"
         );
         hosts[0].read_with(cx, |host, _| {
-            assert!(host.live_tools.is_none(), "WebMCP reset")
+            assert!(host.live_tools.is_none(), "WebMCP reset");
+            assert_eq!(
+                host.take_deliveries_for_test(),
+                ["bridge", "theme", "context", "visibility:true"]
+            );
         });
     }
 }
