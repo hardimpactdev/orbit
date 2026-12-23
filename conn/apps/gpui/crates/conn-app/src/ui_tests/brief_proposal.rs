@@ -17,25 +17,15 @@ const PRIVATE_OUTPUT: &str = "PRIVATE-TOOL-OUTPUT-9c1e";
 const PRIVATE_INPUT: &str = "PRIVATE-TOOL-INPUT-2b8d";
 const PRIVATE_ATTACHMENT: &str = "PRIVATE-ATTACHMENT-5d0c.png";
 
+fn proposal_fixture() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../../../../../crates/conn-state/tests/fixtures/brief_proposal.json"
+    ))
+    .expect("brief proposal fixture")
+}
+
 fn proposal_json() -> serde_json::Value {
-    json!({
-        "contract_version": 1,
-        "project": {"id": 78, "slug": "orbit", "name": "Orbit"},
-        "repo": "hardimpactdev/orbit",
-        "base_ref": "main",
-        "base_commit": BASE_COMMIT,
-        "title": TITLE,
-        "problem": ["Proposals vanish on restart."],
-        "expected_outcome": ["The feed rebuilds them."],
-        "guardrails": [{"kind": "must_hold", "text": "Never a task."}],
-        "subtasks": [
-            {"title": "Rebuild the feed", "slice": "conn-state", "deliverables": [
-                {"type": "command", "id": "state", "description": "State tests pass",
-                 "command": "cargo test -p conn-state", "directory": "."}]},
-            {"title": "Show the card", "slice": "conn-app", "deliverables": [
-                {"type": "review", "id": "card", "description": "The card shows"}]},
-        ],
-    })
+    proposal_fixture()["proposal"].take()
 }
 
 /// A `propose_orbit_task_brief` row carrying `proposal`, with private text in its input and in
@@ -212,12 +202,14 @@ fn brief_proposal_card_shows_only_the_validated_proposal(cx: &mut TestAppContext
     assert_eq!(subtasks[0].title, "1. Rebuild the feed");
     assert_eq!(subtasks[1].title, "2. Show the card");
     assert_eq!(model.readiness, expected.readiness);
+    assert_eq!(subtasks[1].deliverables, ["Review card: The card shows"]);
     assert!(
-        !model.readiness.ready,
-        "the review-only subtask needs a command or Proof"
+        model.readiness.ready,
+        "the review supplies a verification note"
     );
+    assert_eq!(model.readiness.issues.len(), 0);
     assert!(labelled(cx, window, &format!("Base commit {BASE_COMMIT}")));
-    assert!(labelled(cx, window, "Not ready · 1 issue"));
+    assert!(labelled(cx, window, "Ready for todo"));
     assert!(labelled(cx, window, "Edit brief"));
 
     let labels = card_labels(cx, window);
@@ -232,6 +224,19 @@ fn brief_proposal_card_shows_only_the_validated_proposal(cx: &mut TestAppContext
             })
         })
     }));
+}
+
+#[gpui_kit::test]
+fn brief_proposal_card_requires_a_criterion_for_each_area(cx: &mut TestAppContext) {
+    let mut proposal = proposal_json();
+    proposal["subtasks"][1]["deliverables"] = json!([]);
+    proposal["proof"] = json!(["Open the card on a Mac"]);
+    let (window, app) = mount(cx, thread_of(snapshot(Some(proposal), None)));
+    let model = model(cx, &app).expect("card model");
+    assert!(!model.readiness.ready, "Proof cannot replace an objective");
+    assert_eq!(model.readiness.issues.len(), 1);
+    assert_eq!(model.readiness.issues[0].code, "validation_failed");
+    assert!(labelled(cx, window, "Not ready · 1 issue"));
 }
 
 /// Edit opens the editor; each change is checked again and the preview and readiness follow it;
@@ -260,7 +265,8 @@ fn brief_proposal_edits_revalidate_and_cancel_restores_the_original(cx: &mut Tes
     set_field(cx, window, &app, "proof", "Open the card on a Mac");
     let edited = model(cx, &app).expect("model");
     assert!(edited.edited);
-    assert!(edited.readiness.ready, "a Proof step makes it ready");
+    assert_eq!(edited.readiness, original.readiness, "Proof is optional");
+    assert!(edited.readiness.ready);
     assert!(
         edited
             .brief
@@ -492,7 +498,7 @@ fn saved_reply(start_requested: bool) -> Option<(u16, serde_json::Value)> {
             "id": SAVED_TASK, "title": TITLE, "status": "backlog",
             "project": {"id": 78, "slug": "orbit", "name": "Orbit"},
             "todo_readiness": {"ready": false, "issues": [
-                {"code": "brief.subtasks", "message": "Review-only subtask needs a command."}]},
+                {"code": "tasks.brief_invalid", "message": "Task brief contains an unresolved <Owner: question marker."}]},
             "start_requested_at": if start_requested { json!("2026-12-19T10:00:00Z") } else { json!(null) },
         }}),
     ))
@@ -569,6 +575,13 @@ fn submission(
     )
 }
 
+fn assert_parent_objectives(body: &serde_json::Value) {
+    assert_eq!(body["objectives"], proposal_fixture()["objectives"]);
+    for field in ["parent_id", "subtasks", "deliverables"] {
+        assert!(body.get(field).is_none(), "unexpected legacy field {field}");
+    }
+}
+
 /// Save draft sends the validated card once, as a Backlog draft from the proposal's Project id
 /// with no source link while the chat names no environment, then locks the card and shows the
 /// saved task, Hub's own readiness and Open task.
@@ -596,7 +609,7 @@ fn brief_proposal_save_draft_sends_the_card_and_locks_it(cx: &mut TestAppContext
         body.get("source_link").is_none(),
         "no environment, no source link"
     );
-    assert!(body.get("subtasks").is_none() && body.get("deliverables").is_none());
+    assert_parent_objectives(body);
     let id = body["submission_id"].as_str().expect("an id");
     assert!(uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil()));
     for marker in [
@@ -619,7 +632,7 @@ fn brief_proposal_save_draft_sends_the_card_and_locks_it(cx: &mut TestAppContext
     assert!(labelled(
         cx,
         window,
-        "Hub brief.subtasks: Review-only subtask needs a command."
+        "Hub tasks.brief_invalid: Task brief contains an unresolved <Owner: question marker."
     ));
     assert!(!labelled(cx, window, "Start requested"));
     assert!(
@@ -647,6 +660,7 @@ fn brief_proposal_save_and_start_requests_the_start(cx: &mut TestAppContext) {
     click(cx, window, &app, "Save and start");
     settle(cx, window, &app, &hub, 1);
     let body = &hub.bodies()[0];
+    assert_parent_objectives(body);
     assert_eq!(body["start"], true);
     assert_eq!(
         body["source_link"],

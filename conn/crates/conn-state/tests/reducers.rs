@@ -3997,6 +3997,35 @@ fn inherited_document_uses_the_source_item_for_app_requests_after_reopening_and_
     }
 }
 
+/// The desktop card's grouped proposal contributes a command and a review note to one checklist.
+#[test]
+fn brief_proposal_card_readiness_uses_the_submitted_objectives() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/brief_proposal.json")).expect("card fixture");
+    let mut card = fixture["proposal"].clone();
+    let read = |value: &Value| {
+        conn_state::orbit_task_brief_proposal(
+            "mcp__conn__propose_orbit_task_brief",
+            &json!({"orbitTaskBriefProposal": value}),
+        )
+        .expect("validated card proposal")
+    };
+    let proposal = read(&card);
+    assert!(proposal.proof.is_none());
+    assert!(proposal.readiness.ready, "{:?}", proposal.readiness);
+    assert_eq!(
+        json!(proposal.submission_objectives()),
+        fixture["objectives"]
+    );
+
+    card["subtasks"][1]["deliverables"] = json!([]);
+    card["proof"] = json!(["Open the card on a Mac"]);
+    let incomplete = read(&card);
+    assert!(!incomplete.readiness.ready);
+    assert_eq!(incomplete.readiness.issues.len(), 1);
+    assert_eq!(incomplete.readiness.issues[0].code, "validation_failed");
+}
+
 /// A `propose_orbit_task_brief` turn item is rebuilt as the same proposal live, after a reopen and from a history
 /// page, and never becomes a task card or a task link.
 #[test]
