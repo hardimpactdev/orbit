@@ -103,6 +103,7 @@ test("binding rejects wrong PID, staged or live hash, checkout, candidate, world
   const w = {
     id: "op123456789abc",
     topology: "firewall",
+    image_fingerprint: "e".repeat(64),
     ips: {} as World["ips"],
     WORLD_API_URL: "",
     ...build,
@@ -121,6 +122,7 @@ test("binding rejects wrong PID, staged or live hash, checkout, candidate, world
   const binding = {
     ...build,
     world: w.id,
+    image_fingerprint: w.image_fingerprint,
     ips: w.ips,
     topology: w.topology,
     chart: "firewall-rule/create",
@@ -139,6 +141,7 @@ test("binding rejects wrong PID, staged or live hash, checkout, candidate, world
     { world: "other" },
     { build_sha: "stale" },
     { candidates: {} },
+    { image_fingerprint: "f".repeat(64) },
   ])
     expect(() => bind({ ...binding, ...change }, w, build, live)).toThrow();
 });

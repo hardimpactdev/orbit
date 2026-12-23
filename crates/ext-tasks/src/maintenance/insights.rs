@@ -3,7 +3,7 @@
 //!
 //! The report follows the archived Orbit's task insights. A row is one top-level task that ended (completed, failed or
 //! cancelled) or whose pull request merged. It counts at its merge when its pull request merged, as the per-Project
-//! summary counts merges, and otherwise when it ended. A number with no sample is null, never 0.
+//! summary counts merges, and otherwise when it ended. A share with no sample is null, never 0.
 //!
 //! - Touchless: a merged row whose verified deploy settled (or whose Project deploys nothing it verifies), whose merged
 //!   head Orbit produced, that no operator verb touched after it was ready ([`OPERATOR_VERBS`], from the Activities of
@@ -171,6 +171,11 @@ struct Summary {
     tasks: u64,
     completed: u64,
     merged: u64,
+    failed_deploys: u64,
+    settled_deploys: u64,
+    failed_deploy_share: Option<f64>,
+    maintenance_tasks: u64,
+    maintenance_share: Option<f64>,
     /// Every known token of the rows; null when no row's tokens are known.
     tokens: Option<u64>,
     tokens_per_merged_pr: Option<u64>,
@@ -402,6 +407,9 @@ struct Row {
     at: i64,
     completed: bool,
     merged: bool,
+    /// Failed or rolled back, over merges with a settled deploy only.
+    failed_deploy: Option<bool>,
+    work: Work,
     /// The model of the task's first implementer agent.
     model: Option<String>,
     /// The tokens of every agent of the task whose usage is known; null when none is.
@@ -421,6 +429,15 @@ struct Row {
     reviewed_subtasks: u64,
     /// Whether the row was touchless; null when it is not judged: an untracked task, or a merge waiting for its deploy.
     touchless: Option<bool>,
+}
+
+/// Only maintenance explicitly recorded for the task's own Project is identifiable.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Work {
+    #[default]
+    Other,
+    /// A Factory dependency round or a shared base branch CI repair.
+    AutomatedMaintenance,
 }
 
 /// What became of a merged row's deploy.
@@ -485,6 +502,7 @@ struct Facts {
     published: Option<i64>,
     deployed: Option<i64>,
     deploy: Option<Deploy>,
+    work: Work,
     /// `passed` or `failed`, the first conclusive CI result on the task's pull request.
     first_ci: Option<String>,
     /// A feedback fix-up, a conflict round, a failed Project check or an outside commit.
@@ -554,6 +572,12 @@ impl Facts {
             at: self.at,
             completed: self.end == End::Completed,
             merged,
+            failed_deploy: match (merged, self.deploy) {
+                (true, Some(Deploy::Failed)) => Some(true),
+                (true, Some(Deploy::Verified)) => Some(false),
+                _ => None,
+            },
+            work: self.work,
             model: self
                 .agents
                 .iter()
@@ -581,8 +605,14 @@ async fn rows(
 ) -> laravel::Result<Vec<Row>> {
     let rows = db
         .query(
-            "WITH groups AS (
-                SELECT t.id, t.status, t.track_touchless, t.external_commit, t.external_touch, t.ready_at,
+            "WITH maintenance AS (
+                SELECT r.project_id, j.value AS task_id
+                FROM factory_maintenance_rounds r, json_each(r.task_ids) j
+                WHERE j.type = 'integer' AND (?1 IS NULL OR r.project_id = ?1)
+                UNION ALL
+                SELECT project_id, task_id FROM task_main_repairs WHERE ?1 IS NULL OR project_id = ?1
+             ), groups AS (
+                SELECT t.id, t.project_id, t.status, t.track_touchless, t.external_commit, t.external_touch, t.ready_at,
                        CAST(round(unixepoch(t.ready_at, 'subsec') * 1000) AS INTEGER) AS ready,
                        CAST(round(unixepoch(t.merged_at, 'subsec') * 1000) AS INTEGER) AS merged,
                        CAST(round(unixepoch(t.deployed_at, 'subsec') * 1000) AS INTEGER) AS deployed,
@@ -637,7 +667,8 @@ async fn rows(
                           AND v.method <> 'SYSTEM' AND v.http_status BETWEEN 200 AND 299
                           AND unixepoch(v.created_at, 'subsec') >= unixepoch(groups.ready_at, 'subsec')),
                     external_commit = 1,
-                    external_touch = 1
+                    external_touch = 1,
+                    (project_id, id) IN (SELECT project_id, task_id FROM maintenance)
              FROM groups
              WHERE at >= ?2 AND at < ?3
              ORDER BY id",
@@ -681,6 +712,11 @@ async fn rows(
                 },
                 external_commit: row.try_get(15)?,
                 external_touch: row.try_get(16)?,
+                work: if row.try_get(17)? {
+                    Work::AutomatedMaintenance
+                } else {
+                    Work::Other
+                },
             }
             .row())
         })
@@ -722,8 +758,17 @@ fn summary(rows: &[&Row]) -> Summary {
         .collect();
     let tokens = (!known.is_empty()).then(|| known.iter().filter_map(|row| row.tokens).sum());
     let wasted: u64 = known.iter().filter_map(|row| row.wasted).sum();
+    let tasks = count(rows, |_| true);
+    let failed_deploys = count(&merged, |row| row.failed_deploy == Some(true));
+    let settled_deploys = count(&merged, |row| row.failed_deploy.is_some());
+    let maintenance_tasks = count(rows, |row| row.work == Work::AutomatedMaintenance);
     Summary {
-        tasks: count(rows, |_| true),
+        tasks,
+        failed_deploys,
+        settled_deploys,
+        failed_deploy_share: share(failed_deploys, settled_deploys),
+        maintenance_tasks,
+        maintenance_share: share(maintenance_tasks, tasks),
         completed: count(rows, |row| row.completed),
         merged: count(&merged, |_| true),
         tokens,
@@ -1189,6 +1234,44 @@ mod tests {
             (summary.delivery_time_ms, summary.deploy_wait_ms),
             (Some(6000), Some(2000))
         );
+    }
+
+    #[test]
+    fn deploys_require_settled_merges_but_maintenance_counts_all_rows() {
+        let merge = |deploy| {
+            Facts {
+                merged: Some(5000),
+                deploy: Some(deploy),
+                ..Facts::default()
+            }
+            .row()
+        };
+        let verified = merge(Deploy::Verified);
+        let failed = merge(Deploy::Failed);
+        let abandoned = Facts {
+            end: End::Abandoned,
+            deploy: Some(Deploy::Failed),
+            work: Work::AutomatedMaintenance,
+            ..Facts::default()
+        }
+        .row();
+        let mixed = summary(&[
+            &verified,
+            &failed,
+            &merge(Deploy::Failed),
+            &merge(Deploy::Pending),
+            &merge(Deploy::Untracked),
+            &abandoned,
+        ]);
+        assert_eq!((mixed.failed_deploys, mixed.settled_deploys), (2, 3));
+        assert_eq!(mixed.failed_deploy_share, Some(2.0 / 3.0));
+        assert_eq!((mixed.maintenance_tasks, mixed.tasks), (1, 6));
+        assert_eq!(mixed.maintenance_share, Some(1.0 / 6.0));
+        let zero = summary(&[&verified]);
+        assert_eq!(zero.failed_deploy_share, Some(0.0));
+        assert_eq!(zero.maintenance_share, Some(0.0));
+        assert_eq!(summary(&[&abandoned]).failed_deploy_share, None);
+        assert_eq!(summary(&[]), Summary::default());
     }
 
     #[test]

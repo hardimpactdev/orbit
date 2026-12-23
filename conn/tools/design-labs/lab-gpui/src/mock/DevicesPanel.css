@@ -1,0 +1,2091 @@
+/* Conn GPUI Device panel (`conn-panel-device`) mock, built from a few shared primitives.
+
+   Layout rules (one grid for every state):
+   - Spacing scale 4 / 8 / 12 / 16 / 24. Panel gutter 16; content column max 576 (native
+     `max_w(576)`), so toolbar, banners and list share one left and right edge at every width.
+   - Vertical rhythm: 16 from the toolbar or panel top to the first block, 8 between banners,
+     8 from a section header to its card, 24 between sections.
+   - Cards: 12 radius, 1px hairline, 12 inner padding. Rows: min 56 tall (10 + 20/16 two-line
+     copy + 10) or 44 for one line, 32 tile, 12 tile-to-text gap, so row text starts 56 into
+     every card; settings under a switch indent another 24.
+   - Controls: 32 toolbar (`chrome::toolbar_group`), 28 rows and cards (`styled_button`),
+     24 in section headers and banners (`icon_button`). Trailing controls end on the content edge
+     and center on the first text line.
+   - Type: 16/24 semibold page title, 14/20 semibold toolbar and section titles, 13/20 medium row
+     titles and body, 12/16 secondary. Inline title + meta + status share one baseline, 8 apart.
+   - Surfaces from conn-theme: cards one small step from the panel with a hairline, no tinted
+     fills. Status is a colored dot or icon plus colored text. */
+
+.devices-panel {
+  container: devices / inline-size;
+
+  /* Grid */
+  --dev-gutter: 16px;
+  --dev-content-max: 576px;
+  --dev-inline: max(var(--dev-gutter), calc((100% - var(--dev-content-max)) / 2));
+  --dev-pad: 12px;
+  --dev-tile-size: 32px;
+  --dev-text-x: calc(var(--dev-pad) + var(--dev-tile-size) + 12px);
+  --dev-card-radius: 12px;
+  --dev-field-radius: 8px;
+  --dev-pill: 9999px;
+  --dev-rail-width: 56px;
+
+  /* Surfaces (dark): conn-theme `shell_*` derivations from the sidebar and foreground. */
+  --dev-bg: var(--bg);
+  --dev-card: color-mix(in oklab, var(--native-sidebar) 96%, var(--ink));
+  --dev-card-border: color-mix(in oklab, var(--native-sidebar) 87%, var(--ink));
+  --dev-divider: color-mix(in oklab, var(--native-sidebar) 90%, var(--ink));
+  --dev-control: color-mix(in oklab, var(--native-sidebar) 91%, var(--ink));
+  --dev-control-hover: color-mix(in oklab, var(--native-sidebar) 85%, var(--ink));
+  --dev-control-border: color-mix(in oklab, var(--native-sidebar) 82%, var(--ink));
+  --dev-highlight: color-mix(in srgb, var(--ink) 8%, transparent);
+  --dev-field: color-mix(in oklab, var(--native-sidebar) 92%, var(--ink));
+  --dev-seg-track: var(--native-canvas);
+  --dev-seg-selected: color-mix(in oklab, var(--native-sidebar) 82%, var(--ink));
+  --dev-seg-shadow: none;
+  --dev-pop: var(--pop);
+
+  /* Text: `foreground`, `muted_foreground_raised` (muted 88% toward foreground). */
+  --dev-text: var(--ink);
+  --dev-muted: color-mix(in oklab, var(--muted) 88%, var(--ink));
+  --dev-faint: var(--muted);
+
+  /* Roles */
+  --dev-primary: var(--native-accent, var(--ink));
+  --dev-primary-fg: var(--native-accentForeground, var(--bg));
+  --dev-primary-disabled: color-mix(in srgb, var(--dev-primary) 72%, var(--dev-card));
+  --dev-success: var(--status-success, #00bc7d);
+  --dev-warning: var(--native-warningForeground, #fbbf24);
+  --dev-error: var(--native-errorForeground, #f87171);
+  --dev-progress: var(--dev-primary);
+  --dev-switch-on: var(--native-accent, var(--ink));
+  --dev-switch-off: color-mix(in oklab, var(--native-input, var(--line)) 85%, var(--ink));
+  --dev-dropdown-shadow: 0 18px 44px -18px rgb(0 0 0 / 0.8);
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--dev-bg);
+  color: var(--dev-text);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.desktop[data-theme="light"] .devices-panel {
+  /* Light: cards a small step brighter than the panel, hairline borders. */
+  --dev-card: var(--native-surface, #fff);
+  --dev-card-border: color-mix(in oklab, var(--native-sidebar) 88%, var(--ink));
+  --dev-divider: color-mix(in oklab, var(--native-sidebar) 92%, var(--ink));
+  --dev-control: var(--native-sidebar);
+  --dev-control-hover: color-mix(in oklab, var(--native-sidebar) 95%, var(--ink));
+  --dev-control-border: color-mix(in oklab, var(--native-sidebar) 84%, var(--ink));
+  --dev-highlight: color-mix(in srgb, var(--ink) 6%, transparent);
+  --dev-field: var(--native-surface, #fff);
+  --dev-seg-track: color-mix(in oklab, var(--native-sidebar) 94%, var(--ink));
+  --dev-seg-selected: var(--native-surface, #fff);
+  --dev-seg-shadow: 0 1px 2px rgb(0 0 0 / 0.1);
+  --dev-muted: color-mix(in oklab, var(--muted) 80%, var(--ink));
+  --dev-primary-disabled: color-mix(in srgb, var(--dev-primary) 82%, var(--dev-card));
+  /* emerald-700: conn-theme's emerald success, dark enough for text on white. */
+  --dev-success: oklch(0.508 0.118 165.612);
+  --dev-switch-off: color-mix(in oklab, var(--native-input, var(--line)) 55%, var(--ink));
+  --dev-dropdown-shadow: 0 16px 40px -18px rgb(0 0 0 / 0.35);
+}
+
+/* Resets: lab-wide `.panel h2` / `.panel p` rules must not reach the panel. */
+.devices-panel :where(button, input, select) {
+  font: inherit;
+  color: inherit;
+}
+
+.devices-panel :is(h2, p, ol) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font: inherit;
+}
+
+.devices-panel .dev-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.devices-panel .dev-spin .icon {
+  animation: dev-spin 1s linear infinite;
+}
+
+@keyframes dev-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.dev-truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-anchor,
+.dev-rail-anchor {
+  position: relative;
+}
+
+/* ── Buttons (Conn `styled_button`, `chrome::toolbar_group`, `chrome::icon_button`) ─────────
+   Pill surface = `shell_control` fill + `shell_divider_header` hairline, `foreground` label,
+   14px muted glyph, 6px gap. Sizes: 32 toolbar, 28 default, 24 compact. */
+
+.dev-btn {
+  --h: 28px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  height: var(--h);
+  padding: 0 10px;
+  border-radius: var(--dev-pill);
+  border: 1px solid var(--dev-control-border);
+  background: var(--dev-control);
+  color: var(--dev-text);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.dev-btn .icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--dev-muted);
+}
+
+.dev-btn:hover:not(:disabled) {
+  background: var(--dev-control-hover);
+}
+
+.dev-btn:hover:not(:disabled) .icon {
+  color: var(--dev-text);
+}
+
+.dev-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.dev-btn[data-size="lg"] {
+  --h: 32px;
+  padding: 0 12px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.dev-btn[data-size="sm"] {
+  --h: 24px;
+  padding: 0 8px;
+  gap: 4px;
+}
+
+/* Primary: `primary` fill, `primary_foreground` label and glyph alike. */
+.dev-btn[data-variant="primary"] {
+  background: var(--dev-primary);
+  border-color: var(--dev-primary);
+  color: var(--dev-primary-fg);
+}
+
+.dev-btn[data-variant="primary"] .icon,
+.dev-btn[data-variant="primary"]:hover:not(:disabled) .icon {
+  color: var(--dev-primary-fg);
+}
+
+.dev-btn[data-variant="primary"]:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--dev-primary) 90%, var(--dev-primary-fg));
+}
+
+/* `theme::disabled_primary`: keeps a primary fill, muted, with a legible label. */
+.dev-btn[data-variant="primary"]:disabled {
+  opacity: 1;
+  background: var(--dev-primary-disabled);
+  border-color: transparent;
+}
+
+.dev-btn[data-variant="ghost"] {
+  background: transparent;
+  border-color: transparent;
+}
+
+.dev-btn[data-variant="ghost"]:hover:not(:disabled) {
+  background: var(--dev-highlight);
+}
+
+/* `ToolbarGroup`: one pill holding related actions, 2–3px even inset. */
+.dev-btn-group {
+  --h: 28px;
+  --inset: 2px;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  height: var(--h);
+  padding: 0 var(--inset);
+  border-radius: var(--dev-pill);
+  border: 1px solid var(--dev-control-border);
+  background: var(--dev-control);
+  color: var(--dev-text);
+}
+
+.dev-btn-group[data-size="lg"] {
+  --h: 32px;
+  --inset: 3px;
+}
+
+.dev-btn-group > :is(.dev-btn, .dev-icon-btn) {
+  --h: calc(var(--h) - 2px - 2 * var(--inset));
+  height: var(--h);
+}
+
+.dev-btn-group > .dev-btn {
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+}
+
+.dev-btn-group > .dev-btn:hover:not(:disabled) {
+  background: var(--dev-highlight);
+}
+
+.dev-btn-group[data-size="lg"] > .dev-btn {
+  padding: 0 9px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.dev-btn-group > .dev-icon-btn {
+  width: var(--h);
+}
+
+.dev-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--dev-pill);
+  color: var(--dev-muted);
+  background: transparent;
+  cursor: pointer;
+}
+
+.dev-icon-btn:hover:not(:disabled),
+.dev-icon-btn[aria-expanded="true"] {
+  background: var(--dev-highlight);
+  color: var(--dev-text);
+}
+
+.dev-icon-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.dev-icon-btn .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.dev-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.dev-actions[data-align="end"] {
+  justify-content: flex-end;
+}
+
+.dev-actions[data-align="center"] {
+  justify-content: center;
+}
+
+/* ── Switch (`controls::pill_switch`) ─────────────────────────────────────────────────── */
+
+.dev-switch {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px;
+  border-radius: var(--dev-pill);
+  background: var(--dev-switch-off);
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.dev-switch[data-size="default"] {
+  width: 30px;
+  height: 18px;
+}
+
+.dev-switch[data-size="small"] {
+  width: 26px;
+  height: 16px;
+}
+
+.dev-switch[aria-checked="true"] {
+  background: var(--dev-switch-on);
+  justify-content: flex-end;
+}
+
+.dev-switch[aria-checked="false"] {
+  justify-content: flex-start;
+}
+
+.dev-switch:disabled {
+  opacity: 0.64;
+  cursor: default;
+}
+
+.dev-switch-thumb {
+  border-radius: var(--dev-pill);
+  background: var(--dev-bg);
+}
+
+.dev-switch[data-size="default"] .dev-switch-thumb {
+  width: 14px;
+  height: 14px;
+}
+
+.dev-switch[data-size="small"] .dev-switch-thumb {
+  width: 12px;
+  height: 12px;
+}
+
+.dev-switch-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.dev-switch-text {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-muted);
+  white-space: nowrap;
+}
+
+/* Two labeled switches side by side (Screen, Simulators). */
+.dev-switches {
+  gap: 16px;
+}
+
+/* ── Segmented control: darker track, lighter selected segment, 2px even inset ─────────── */
+
+.dev-seg {
+  --h: 28px;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  height: var(--h);
+  padding: 0 2px;
+  border-radius: var(--dev-pill);
+  border: 1px solid var(--dev-control-border);
+  background: var(--dev-seg-track);
+}
+
+.dev-seg > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: calc(var(--h) - 6px);
+  padding: 0 10px;
+  border-radius: var(--dev-pill);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--dev-muted);
+  cursor: pointer;
+}
+
+.dev-seg > button:hover:not([aria-pressed="true"]):not(:disabled) {
+  color: var(--dev-text);
+}
+
+.dev-seg > button[aria-pressed="true"] {
+  background: var(--dev-seg-selected);
+  color: var(--dev-text);
+  box-shadow: var(--dev-seg-shadow);
+}
+
+.dev-seg > button:disabled {
+  cursor: default;
+}
+
+/* ── Inputs ───────────────────────────────────────────────────────────────────────────── */
+
+.dev-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--dev-field-radius);
+  background: var(--dev-field);
+  border: 1px solid var(--dev-control-border);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-text);
+  outline: none;
+}
+
+.dev-input::placeholder {
+  color: var(--dev-faint);
+}
+
+.dev-input:focus {
+  border-color: var(--native-focus, var(--ink));
+}
+
+.dev-select-wrap {
+  position: relative;
+  flex: none;
+}
+
+.dev-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 112px;
+  height: 28px;
+  padding: 0 10px 0 12px;
+  border-radius: var(--dev-pill);
+  background: var(--dev-control);
+  border: 1px solid var(--dev-control-border);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-text);
+  cursor: pointer;
+}
+
+.dev-select-trigger[data-placeholder="true"] {
+  color: var(--dev-muted);
+}
+
+.dev-select-trigger:hover:not(:disabled) {
+  background: var(--dev-control-hover);
+}
+
+.dev-select-trigger span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-select-trigger .icon {
+  width: 12px;
+  height: 12px;
+  color: var(--dev-muted);
+}
+
+/* ── Menus and popovers (`ui.rs` device_dropdown_menu) ────────────────────────────────── */
+
+.dev-menu {
+  position: absolute;
+  z-index: 20;
+  min-width: 164px;
+  max-width: 280px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--dev-pop);
+  border: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
+  box-shadow: var(--dev-dropdown-shadow);
+  display: flex;
+  flex-direction: column;
+}
+
+.dev-menu[data-anchor="left-of-rail"] {
+  top: 0;
+  right: 36px;
+}
+
+.dev-menu[data-anchor="below-end"] {
+  top: calc(100% + 4px);
+  right: 0;
+}
+
+.dev-menu[data-anchor="below-start"] {
+  top: calc(100% + 4px);
+  left: 0;
+}
+
+.dev-menu-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  gap: 8px;
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  color: var(--dev-text);
+  cursor: pointer;
+}
+
+.dev-menu-row:hover {
+  background: var(--dev-highlight);
+}
+
+.dev-menu-row[data-checked="true"] {
+  background: var(--dev-highlight);
+}
+
+/* On the lighter popover surface the error role is lifted toward the foreground for AA. */
+.dev-menu-row[data-destructive="true"],
+.dev-menu-row[data-destructive="true"] .icon {
+  color: color-mix(in oklab, var(--dev-error) 82%, var(--ink));
+}
+
+.desktop[data-theme="light"] .dev-menu-row[data-destructive="true"],
+.desktop[data-theme="light"] .dev-menu-row[data-destructive="true"] .icon {
+  color: var(--dev-error);
+}
+
+.dev-menu-row .icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--dev-muted);
+}
+
+.dev-menu-row-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-menu-row-check {
+  display: inline-flex;
+  flex: none;
+  width: 14px;
+}
+
+.dev-menu-row-check .icon {
+  color: var(--dev-text);
+}
+
+.dev-menu-sep {
+  height: 1px;
+  margin: 4px 8px;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.dev-node-menu {
+  min-width: 248px;
+}
+
+.dev-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 20;
+  width: 280px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--dev-pop);
+  border: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
+  box-shadow: var(--dev-dropdown-shadow);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-muted);
+}
+
+/* ── Page structure: toolbar, banners, scroll column ──────────────────────────────────── */
+
+.dev-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  min-height: 49px;
+  padding: 8px var(--dev-inline);
+  border-bottom: 1px solid var(--line);
+}
+
+.dev-toolbar-title {
+  flex: 1 1 auto;
+}
+
+.dev-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--dev-text);
+}
+
+.dev-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: none;
+  padding: 16px var(--dev-inline) 0;
+}
+
+.dev-scroll {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px var(--dev-inline) 24px;
+}
+
+.dev-scroll[data-center="true"] > * {
+  margin-block: auto;
+}
+
+.dev-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  width: 100%;
+}
+
+.dev-stack[data-center="true"] {
+  align-items: center;
+  text-align: center;
+}
+
+/* ── Inline text run: title, meta, status on one baseline, 8px apart ──────────────────── */
+
+.dev-inline {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dev-inline > * {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-inline > :first-child {
+  flex-shrink: 1;
+  min-width: 3ch;
+}
+
+.dev-inline > .dev-meta {
+  flex-shrink: 100;
+}
+
+.dev-inline > :is(.dev-status, .dev-badge, .dev-status-glyph) {
+  flex: none;
+  overflow: visible;
+}
+
+.dev-meta {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 400;
+  color: var(--dev-muted);
+}
+
+/* Status: colored dot + colored label, no fill. Dot centered on the label's line box. */
+.dev-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--dev-tone, var(--dev-muted));
+}
+
+/* The label carries the baseline, so a status lines up with the text it follows. */
+.dev-status > :not(.dev-dot) {
+  align-self: baseline;
+}
+
+.dev-status[data-dot-only="true"] {
+  align-self: center;
+}
+
+.dev-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--dev-pill);
+  background: currentColor;
+}
+
+[data-tone="success"] {
+  --dev-tone: var(--dev-success);
+}
+
+[data-tone="warning"] {
+  --dev-tone: var(--dev-warning);
+}
+
+[data-tone="error"] {
+  --dev-tone: var(--dev-error);
+}
+
+[data-tone="muted"] {
+  --dev-tone: var(--dev-muted);
+}
+
+[data-tone="progress"] {
+  --dev-tone: var(--dev-progress);
+}
+
+.dev-status-glyph {
+  display: inline-flex;
+  align-self: center;
+  color: var(--dev-tone, var(--dev-muted));
+}
+
+.dev-status-glyph .icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* Neutral tag (host kind): hairline, no fill, shorter than the line it sits on. */
+.dev-badge {
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--dev-card-border);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--dev-muted);
+}
+
+/* ── Status line: 16px icon slot + 12/16 text (banners, progress, loading) ────────────── */
+
+.dev-status-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--dev-tone, var(--dev-muted));
+}
+
+.dev-status-icon .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.dev-status-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-muted);
+}
+
+.dev-status-line[data-tone="error"] {
+  color: var(--dev-error);
+}
+
+.dev-strong {
+  font-weight: 500;
+  color: var(--dev-text);
+}
+
+/* Lines under a status line start on its text, past the 16px icon slot and 8px gap. */
+.dev-status-indent {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding-left: 24px;
+}
+
+.dev-note {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-muted);
+}
+
+/* ── Section: header (24 tall) + card, 8 apart ─────────────────────────────────────────── */
+
+.dev-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.dev-section-intro {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dev-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.dev-section-head > .dev-inline {
+  flex: 1 1 auto;
+}
+
+.dev-section-head[data-wrap="true"] {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.dev-section-icon {
+  display: flex;
+  flex: none;
+  color: var(--dev-muted);
+}
+
+.dev-section-icon .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.dev-section-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--dev-text);
+}
+
+.dev-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: none;
+  margin-left: auto;
+}
+
+/* ── Card + rows ───────────────────────────────────────────────────────────────────────── */
+
+.dev-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  overflow: hidden;
+  border-radius: var(--dev-card-radius);
+  border: 1px solid var(--dev-card-border);
+  background: var(--dev-card);
+  text-align: left;
+}
+
+.dev-card[data-variant="dashed"] {
+  border-style: dashed;
+  background: transparent;
+}
+
+.dev-row,
+.dev-row-block {
+  position: relative;
+}
+
+.dev-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 56px;
+  padding: 10px var(--dev-pad);
+  text-align: left;
+}
+
+/* Dividers between rows; indented rows divide from the text column. */
+:is(.dev-row, .dev-row-block) + :is(.dev-row, .dev-row-block)::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: var(--dev-divider);
+}
+
+.dev-row[data-indent="true"] {
+  padding-left: var(--dev-text-x);
+}
+
+.dev-row[data-indent="true"]::before {
+  left: var(--dev-text-x) !important;
+}
+
+/* Second level (a setting under a switch, e.g. Allow agents under Simulators). */
+.dev-row[data-indent="2"] {
+  padding-left: calc(var(--dev-text-x) + 24px);
+}
+
+.dev-row[data-indent="2"]::before {
+  left: calc(var(--dev-text-x) + 24px) !important;
+}
+
+/* One-line rows (a title and a switch): 12 + 20 + 12. */
+.dev-row[data-size="compact"] {
+  min-height: 44px;
+  padding-block: 12px;
+}
+
+.dev-row[data-align="start"] {
+  align-items: flex-start;
+}
+
+.dev-row[data-align="start"] > .dev-row-actions {
+  margin-top: -4px;
+}
+
+.dev-row[data-align="start"] > .dev-switch {
+  margin-top: 1px;
+}
+
+/* Extra lines inside a row's copy (readiness, versions, a fix action). */
+.dev-row-lines {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.dev-row-lines > .dev-actions {
+  margin-top: 4px;
+}
+
+.dev-row[data-interactive="true"] {
+  cursor: pointer;
+}
+
+.dev-row[data-interactive="true"]:hover {
+  background: var(--dev-highlight);
+}
+
+.dev-tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--dev-tile-size);
+  height: var(--dev-tile-size);
+  border-radius: 8px;
+  border: 1px solid var(--dev-card-border);
+  color: var(--dev-muted);
+}
+
+.dev-tile .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.dev-tile[data-tone] {
+  color: var(--dev-tone);
+}
+
+.dev-tile[data-size="lg"] {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  background: var(--dev-card);
+}
+
+.dev-tile[data-size="lg"] .icon {
+  width: 24px;
+  height: 24px;
+}
+
+.dev-row-copy {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.dev-row-title {
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--dev-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-row-sub {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-row-title[data-wrap="true"],
+.dev-row-sub[data-wrap="true"] {
+  white-space: normal;
+}
+
+.dev-row-sub[data-tone="error"] {
+  color: var(--dev-error);
+}
+
+.dev-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin-left: auto;
+}
+
+.dev-row-chevron {
+  width: 24px;
+  justify-content: center;
+  color: var(--dev-muted);
+}
+
+.dev-row-chevron .icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* Extra content under a row, on the row's text column. */
+.dev-row-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 var(--dev-pad) 12px var(--dev-text-x);
+}
+
+.dev-row.dev-actions {
+  gap: 8px;
+  min-height: 0;
+  padding-block: 12px;
+}
+
+.dev-row.dev-kv-group {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.dev-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-muted);
+}
+
+.dev-kv .dev-mono {
+  color: var(--dev-text);
+}
+
+.dev-kv-value {
+  color: var(--dev-muted);
+}
+
+.dev-avail-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-muted);
+}
+
+.dev-avail-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.dev-avail-item .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.dev-avail-item[data-ok="true"] .icon {
+  color: var(--dev-success);
+}
+
+.dev-versions {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 6px;
+  white-space: normal;
+}
+
+.dev-versions > span {
+  white-space: nowrap;
+}
+
+.dev-versions > span:not(:last-child)::after {
+  content: " ·";
+}
+
+/* Prose inside a card row (needs-xcode): title, body and numbered steps on one text edge. */
+.dev-prose {
+  gap: 8px;
+}
+
+.dev-prose-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--dev-text);
+}
+
+.devices-panel .dev-prose p {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dev-muted);
+}
+
+.dev-prose strong {
+  font-weight: 500;
+  color: var(--dev-text);
+}
+
+.devices-panel .dev-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  list-style: none;
+  counter-reset: dev-step;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dev-text);
+}
+
+.dev-steps li {
+  display: flex;
+  gap: 4px;
+  counter-increment: dev-step;
+}
+
+.dev-steps li::before {
+  content: counter(dev-step) ".";
+  flex: none;
+  width: 14px;
+  color: var(--dev-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.dev-prose .dev-actions {
+  padding-top: 4px;
+}
+
+/* ── Banners: neutral surface, colored status icon, actions centered on the first line ─── */
+
+.dev-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px var(--dev-pad);
+  border-radius: var(--dev-card-radius);
+  border: 1px solid var(--dev-card-border);
+  background: var(--dev-card);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-text);
+}
+
+.dev-banner[data-tone="neutral"] {
+  --dev-tone: var(--dev-muted);
+}
+
+.dev-banner-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+
+.dev-banner[data-tone="error"] .dev-banner-body:not(:has(.dev-banner-title)) {
+  color: var(--dev-error);
+}
+
+.dev-banner-title {
+  font-weight: 500;
+  color: var(--dev-text);
+}
+
+.dev-banner-title ~ * {
+  color: var(--dev-muted);
+}
+
+.dev-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-block: -4px;
+}
+
+/* ── Empty / error picker ──────────────────────────────────────────────────────────────── */
+
+.dev-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: 384px;
+}
+
+.dev-empty-icon {
+  display: flex;
+  color: var(--dev-muted);
+}
+
+.dev-empty-icon .icon {
+  width: 24px;
+  height: 24px;
+}
+
+.devices-panel .dev-empty-copy {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dev-muted);
+}
+
+.devices-panel .dev-empty-copy[data-tone="error"] {
+  color: var(--dev-error);
+}
+
+/* ── Onboarding hero (no-devices, enabling) ────────────────────────────────────────────── */
+
+.dev-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  max-width: 400px;
+  margin-inline: auto;
+  text-align: center;
+}
+
+.dev-hero-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.devices-panel .dev-hero-title {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+  color: var(--dev-text);
+}
+
+.devices-panel .dev-hero-desc {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dev-muted);
+}
+
+.dev-hero > .dev-card {
+  text-align: left;
+}
+
+/* ── Forms (host editors) ──────────────────────────────────────────────────────────────── */
+
+.dev-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.dev-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--dev-text);
+}
+
+.dev-field[data-width="port"] {
+  flex: 0 0 108px;
+}
+
+.dev-form-row {
+  display: flex;
+  gap: 12px;
+  width: 100%;
+}
+
+.dev-form-row > * {
+  flex: 1;
+  min-width: 0;
+}
+
+/* ── Loading / stream error (`ui.rs` device_loading_view) ─────────────────────────────── */
+
+.dev-loading-view {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  padding: 24px var(--dev-gutter);
+}
+
+.dev-loading-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  max-width: 320px;
+  gap: 12px;
+}
+
+.dev-loading-title-block {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.dev-loading-name {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--dev-text);
+}
+
+.dev-loading-desc {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-muted);
+}
+
+.dev-loading-inner > .dev-status-line {
+  text-align: left;
+}
+
+.dev-loading-progress {
+  display: flex;
+  width: 96px;
+  gap: 4px;
+}
+
+.dev-loading-bar {
+  height: 4px;
+  flex: 1;
+  border-radius: var(--dev-pill);
+  background: var(--dev-control-border);
+}
+
+.dev-loading-bar[data-active="true"] {
+  background: color-mix(in srgb, var(--ink) 60%, transparent);
+}
+
+/* ── Setup wizard (`setup.rs`): a card on the card surface, 16 inner padding ──────────── */
+
+.dev-setup-card {
+  max-width: var(--dev-content-max);
+}
+
+.dev-setup-header {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px;
+}
+
+.dev-setup-title {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+  color: var(--dev-text);
+}
+
+.dev-setup-subtitle {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dev-muted);
+}
+
+.dev-setup-steps {
+  --h: 36px;
+  display: flex;
+  width: 100%;
+  margin-top: 12px;
+}
+
+.dev-setup-steps > .dev-setup-step {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 0 12px 0 4px;
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.dev-setup-step-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-setup-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--dev-pill);
+  border: 1px solid var(--dev-control-border);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--dev-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.dev-setup-badge[data-state="current"] {
+  border-color: var(--dev-primary);
+  color: var(--dev-text);
+}
+
+.dev-setup-badge[data-state="completed"] {
+  border-color: var(--dev-primary);
+  background: var(--dev-primary);
+  color: var(--dev-primary-fg);
+}
+
+.dev-setup-badge .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.dev-setup-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  border-top: 1px solid var(--dev-divider);
+}
+
+.dev-setup-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dev-setup-section-title {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--dev-text);
+}
+
+.dev-setup-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dev-muted);
+}
+
+.dev-setup-row > .dev-switch {
+  margin-top: 1px;
+}
+
+.dev-card-inset {
+  background: transparent;
+}
+
+.dev-setup-footer {
+  padding: 12px 16px;
+  border-top: 1px solid var(--dev-divider);
+}
+
+/* ── Active device workspace (`workspace.rs`) ─────────────────────────────────────────── */
+
+.dev-workspace {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+}
+
+.dev-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.dev-stage-notice {
+  padding: 8px var(--dev-gutter);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-muted);
+}
+
+.dev-screen-area {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+}
+
+.dev-viewport {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: var(--dev-gutter) calc(var(--dev-rail-width) + 8px) var(--dev-gutter) var(--dev-gutter);
+}
+
+.dev-viewport[data-annotating="true"] {
+  cursor: crosshair;
+}
+
+.dev-screen-frame {
+  position: relative;
+  height: 100%;
+  max-height: 100%;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dev-screen-img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: 100%;
+  object-fit: contain;
+  /* The shadow follows the drawn screen, not the letterboxed image box. */
+  filter: drop-shadow(0 12px 20px rgb(0 0 0 / 0.3));
+  transition: transform 200ms ease;
+}
+
+.dev-screen-img[data-landscape="true"] {
+  transform: rotate(-90deg) scale(0.72);
+}
+
+.dev-pin {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 22px;
+  height: 22px;
+  border-radius: var(--dev-pill);
+  background: var(--dev-primary);
+  color: var(--dev-primary-fg);
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid var(--dev-bg);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 0.35);
+}
+
+.dev-stream-overlay {
+  position: absolute;
+  inset: 0;
+  right: var(--dev-rail-width);
+  display: flex;
+  background: var(--dev-bg);
+}
+
+/* Floating controls rail (`workspace.rs` render_controls_rail) */
+
+.dev-rail-wrap {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: var(--dev-rail-width);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 8px 12px 0;
+  pointer-events: none;
+}
+
+.dev-rail-pill {
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--dev-pill);
+  border: 1px solid var(--dev-control-border);
+  background: var(--dev-control);
+}
+
+.dev-rail-divider {
+  width: 16px;
+  height: 1px;
+  margin: 4px 0;
+  flex: none;
+  background: var(--dev-control-border);
+}
+
+.dev-rail-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--dev-pill);
+  color: var(--dev-muted);
+  cursor: pointer;
+}
+
+.dev-rail-btn:hover:not(:disabled) {
+  background: var(--dev-highlight);
+  color: var(--dev-text);
+}
+
+.dev-rail-btn[aria-pressed="true"] {
+  background: var(--dev-seg-selected);
+  color: var(--dev-text);
+}
+
+.dev-rail-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.dev-rail-btn .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.dev-rail-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: var(--dev-pill);
+  background: var(--dev-primary);
+  color: var(--dev-primary-fg);
+  font-size: 9px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.dev-ann-popover {
+  position: absolute;
+  top: 0;
+  right: 36px;
+  z-index: 20;
+  width: 264px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--dev-pop);
+  border: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
+  box-shadow: var(--dev-dropdown-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dev-ann-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--dev-text);
+}
+
+.dev-ann-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--dev-card);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dev-text);
+}
+
+.dev-ann-num {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--dev-pill);
+  background: var(--dev-primary);
+  color: var(--dev-primary-fg);
+  font-size: 10px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Device tools drawer (`workspace.rs` render_tools_panel): 288 wide, 16 gutter, 28 controls. */
+
+.dev-tools {
+  display: flex;
+  flex-direction: column;
+  width: 288px;
+  flex: none;
+  height: 100%;
+  min-height: 0;
+  border-left: 1px solid var(--dev-card-border);
+  background: var(--dev-card);
+}
+
+.dev-tools-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 49px;
+  flex: none;
+  padding: 8px 12px 8px var(--dev-gutter);
+  border-bottom: 1px solid var(--dev-divider);
+}
+
+.dev-tools-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--dev-text);
+}
+
+.dev-tools-title .icon {
+  width: 16px;
+  height: 16px;
+  color: var(--dev-muted);
+}
+
+.dev-tools-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.dev-tools-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px var(--dev-gutter);
+  border-bottom: 1px solid var(--dev-divider);
+}
+
+.dev-tools-section[data-last="true"] {
+  border-bottom: 0;
+}
+
+.dev-tools-section-title {
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--dev-text);
+}
+
+.dev-tools-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dev-text);
+}
+
+.dev-tools-row .dev-select-trigger {
+  width: 144px;
+}
+
+.dev-tools-fg-app {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dev-muted);
+  font-size: 12px;
+}
+
+.dev-tools-section > :is(.dev-btn-group, .dev-actions) {
+  align-self: flex-start;
+}
+
+.dev-tools-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.dev-tools-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.dev-event-log-toggle {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 8px;
+  padding: 12px var(--dev-gutter);
+  border-bottom: 1px solid var(--dev-divider);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--dev-text);
+  cursor: pointer;
+}
+
+.dev-event-log-toggle .icon {
+  width: 14px;
+  height: 14px;
+  margin-left: auto;
+  color: var(--dev-muted);
+}
+
+.dev-event-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 256px;
+  overflow-y: auto;
+  padding: 8px var(--dev-gutter) 12px;
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.dev-event-log-entry {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
+
+.dev-event-log-time {
+  flex: none;
+  color: var(--dev-muted);
+}
+
+.dev-event-log-msg {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dev-text);
+}
+
+/* ── Mac VM screen (`vm_screen.rs`): toolbar groups on the panel toolbar grid ──────────── */
+
+.dev-vm-screen {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.dev-vm-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 8px;
+  padding: 0 12px;
+}
+
+.dev-vm-display {
+  gap: 8px;
+  padding: 0 7px 0 12px;
+  font-size: 13px;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.dev-vm-platform-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--dev-muted);
+}
+
+.dev-vm-platform-icon .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.dev-vm-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--dev-text);
+}
+
+.dev-vm-viewport {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--dev-bg);
+}
+
+.dev-vm-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.dev-vm-img[data-mode="fit"] {
+  object-fit: contain;
+  padding: 12px;
+}
+
+/* ── Narrow panel (≤ 480): keep one line per row ───────────────────────────────────────── */
+
+@container devices (max-width: 480px) {
+  .dev-toolbar .dev-meta {
+    display: none;
+  }
+
+  /* Toolbar buttons with a glyph drop their label and become 32px icon pills. */
+  .dev-toolbar .dev-btn[data-collapse="true"] {
+    width: 32px;
+    padding: 0;
+  }
+
+  .dev-toolbar .dev-btn[data-collapse="true"] > .dev-btn-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .dev-section-head[data-wrap="true"] > .dev-section-actions {
+    flex-basis: 100%;
+    justify-content: flex-start;
+    margin-left: 0;
+  }
+
+  /* Rows that carry several lines put their actions under the copy instead of squeezing it. */
+  .dev-row[data-stack="narrow"] {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .dev-row[data-stack="narrow"] > .dev-row-copy {
+    flex-basis: 100%;
+  }
+
+  .dev-row[data-stack="narrow"] > .dev-tile + .dev-row-copy {
+    flex-basis: calc(100% - var(--dev-tile-size) - 12px);
+  }
+
+  .dev-row[data-stack="narrow"] > .dev-row-actions {
+    margin: 0;
+  }
+
+  /* Under a tile, wrapped actions start on the row's text column. */
+  .dev-row[data-stack="narrow"] > .dev-tile ~ .dev-row-actions {
+    margin-left: calc(var(--dev-tile-size) + 12px);
+  }
+
+  .dev-setup-steps > .dev-setup-step:not([aria-pressed="true"]) {
+    flex: none;
+    padding-right: 4px;
+  }
+
+  .dev-setup-steps > .dev-setup-step:not([aria-pressed="true"]) .dev-setup-step-label {
+    display: none;
+  }
+}
+
+/* The tools drawer floats over the screen, beside the rail, when the stage gets too narrow. */
+@container devices (max-width: 560px) {
+  .dev-tools {
+    position: absolute;
+    top: 8px;
+    bottom: 8px;
+    right: var(--dev-rail-width);
+    z-index: 5;
+    width: min(288px, calc(100% - var(--dev-rail-width) - 8px));
+    height: auto;
+    border: 1px solid var(--dev-card-border);
+    border-radius: var(--dev-card-radius);
+    box-shadow: var(--dev-dropdown-shadow);
+    overflow: hidden;
+  }
+}

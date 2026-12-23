@@ -96,6 +96,86 @@ cases:
             request: none
     expect: []
 
+  - id: task-insights-settled-deploys-and-maintenance
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "Failed and rolled-back merges count against settled merges, with zero for a verified-only window"
+      - "A finished dependency round and a shared base CI repair count once per task against all reported tasks"
+      - "An empty bucket has zero counts and null shares"
+    summary: Check both shares for one Project with four current tasks and a previous verified merge.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
+      - project_fixture: {as: sample, type: generic}
+      # Seed only the disposable Project on the proof clone. No real release or repository is needed.
+      - node_sh:
+          on: gateway
+          cmd: python3 - "${sample.id}"
+          stdin: |
+            import json, sqlite3, sys
+            project = int(sys.argv[1])
+            with sqlite3.connect('/var/lib/orbit/gateway.db', timeout=30) as db:
+                ids = []
+                for outcome, age in [('failed', 2), ('rolled_back', 2), ('verified', 2), (None, 2), ('verified', 30)]:
+                    at = db.execute("SELECT datetime('now', ?)", (f'-{age} hours',)).fetchone()[0]
+                    ids.append(db.execute("""
+                        INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at, ended_at,
+                                           merged_at, deploy_outcome, deployed_at)
+                        VALUES (?, 'Example', 'Example', 'completed', ?, ?, ?, ?, ?, ?)
+                    """, (project, at, at, at, at if outcome else None, outcome,
+                          at if outcome == 'verified' else None)).lastrowid)
+                db.execute("""
+                    INSERT INTO factory_maintenance_rounds (project_id, week, task_ids, finished_at)
+                    VALUES (?, '2026-W01', ?, CURRENT_TIMESTAMP)
+                """, (project, json.dumps([ids[0]])))
+                db.execute("""
+                    INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
+                    VALUES (?, 'main', 'base', 'build', ?, CURRENT_TIMESTAMP),
+                           (?, 'main', 'base', 'test', ?, CURRENT_TIMESTAMP)
+                """, (project, ids[0], project, ids[3]))
+    act:
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 24h, project_id: "${sample.id}"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.current.tasks, equals: 4}
+              - {path: data.current.failed_deploys, equals: 2}
+              - {path: data.current.settled_deploys, equals: 3}
+              - {path: data.current.failed_deploy_share, equals: 0.6666666666666666}
+              - {path: data.current.maintenance_tasks, equals: 2}
+              - {path: data.current.maintenance_share, equals: 0.5}
+              - {path: data.previous.tasks, equals: 1}
+              - {path: data.previous.failed_deploys, equals: 0}
+              - {path: data.previous.settled_deploys, equals: 1}
+              - {path: data.previous.maintenance_tasks, equals: 0}
+              - {path: data.previous.failed_deploy_share, equals: 0}
+              - {path: data.previous.maintenance_share, equals: 0}
+              - {path: data.hourly.0.failed_deploys, equals: 0}
+              - {path: data.hourly.0.settled_deploys, equals: 0}
+              - {path: data.hourly.0.failed_deploy_share, is_null: true}
+              - {path: data.hourly.0.maintenance_tasks, equals: 0}
+              - {path: data.hourly.0.maintenance_share, is_null: true}
+      - api:
+          method: GET
+          path: task-insights
+          query: {period: 7d, project_id: "${sample.id}"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.current.failed_deploy_share, equals: 0.5}
+              - {path: data.current.maintenance_share, equals: 0.4}
+              - {path: data.daily.0.failed_deploy_share, is_null: true}
+              - {path: data.daily.0.maintenance_share, is_null: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
   - id: instance-dependencies-reads-active-dev-instance
     batch: prod-fleet
     exclusive: true

@@ -6,7 +6,7 @@ use conn_gateway_api::contract;
 use conn_gateway_api::ops::{
     CONTRACT_OPERATION_IDS, ConnEnvironmentUnregister, ConnMeProfile, ConnProfileCreate,
     ConnProfileList, ConnProfileSettingsPatch, ConnProfileSettingsShow, OPERATION_IDS,
-    OperationCancel, ProjectList, RealtimeAuth, RealtimeShow, RemoteControlToken,
+    OperationCancel, ProjectList, RealtimeAuth, RealtimeShow, RemoteControlToken, TaskInsights,
     UNSUPPORTED_OPERATION_IDS,
 };
 use conn_gateway_api::{AuthKind, DecodeError, GatewayOperation, Method, types};
@@ -67,6 +67,39 @@ where
 {
     let decoded = O::decode_success(status, &bytes(answer))?;
     Ok(serde_json::to_value(decoded).expect("re-encodes"))
+}
+
+#[test]
+fn task_insights_decodes_with_and_without_deploy_and_maintenance_fields() {
+    let mut summary = json!({
+        "tasks": 4, "completed": 4, "merged": 3, "tokens": null, "tokens_per_merged_pr": null,
+        "lead_time_ms": null, "delivery_time_ms": null, "deploy_wait_ms": null,
+        "pr_merge_wait_ms": null, "pr_first_pass": null, "wasted_share": null, "review_rounds": null
+    });
+    let report = |numbers: &Value| {
+        let mut day = numbers.clone();
+        day["date"] = json!("2026-12-20");
+        json!({"data": {
+            "period": "7d", "from": "2026-12-14T00:00:00Z", "to": "2026-12-21T00:00:00Z",
+            "current": numbers, "previous": numbers, "daily": [day], "hourly": [],
+            "weekly": [], "projects": [], "breakdowns": {"model": []}
+        }})
+    };
+    let older = report(&summary);
+    assert_eq!(
+        round_trip::<TaskInsights>(200, &older).expect("decode older report"),
+        older
+    );
+    summary["failed_deploys"] = json!(2);
+    summary["settled_deploys"] = json!(3);
+    summary["failed_deploy_share"] = json!(2.0 / 3.0);
+    summary["maintenance_tasks"] = json!(1);
+    summary["maintenance_share"] = json!(0.25);
+    let measured = report(&summary);
+    assert_eq!(
+        round_trip::<TaskInsights>(200, &measured).expect("decode measured report"),
+        measured
+    );
 }
 
 #[test]

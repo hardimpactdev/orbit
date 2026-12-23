@@ -23999,7 +23999,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Reports task delivery for the period and the period before it, with trends, a breakdown by implementer model, and the per-Project summary. A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. It also reports the open tasks now and the attention flags raised in the period. Every number with no sample is null. Merges are recorded from signed GitHub deliveries while Factory is enabled.",
+        "description": "Reports task delivery for the period and the period before it, with trends, a breakdown by implementer model, and the per-Project summary. A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. It also reports the open tasks now and the attention flags raised in the period. Current, previous, daily and hourly summaries include deploy failure and automated maintenance shares. Counts start at zero. Shares are fractions, null without samples and zero for a measured zero. Merges are recorded from signed GitHub deliveries while Factory is enabled.",
         "parameters": [
           {
             "name": "period",
@@ -39646,6 +39646,39 @@
             "minimum": 0,
             "description": "Rows whose pull request merged."
           },
+          "failed_deploys": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Merged tasks whose latest known deploy failed or rolled back."
+          },
+          "settled_deploys": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Merged tasks whose latest known deploy was verified, failed or rolled back. Excludes pending and untracked deploys."
+          },
+          "failed_deploy_share": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Fraction of settled deploys that failed or rolled back (failed_deploys / settled_deploys). Null when no deploy settled."
+          },
+          "maintenance_tasks": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Distinct reported tasks in their Project's Factory dependency rounds (including finished rounds) or shared base branch CI repairs."
+          },
+          "maintenance_share": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Fraction of all reported tasks spent on automated maintenance (maintenance_tasks / tasks), including unmerged rows. Null when there are no rows."
+          },
           "tokens": {
             "type": [
               "integer",
@@ -39730,7 +39763,7 @@
             "description": "Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Gateway release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Gateways."
           }
         },
-        "description": "The numbers of the rows in one window. Medians use the nearest rank."
+        "description": "The numbers of the rows in one window. Medians use the nearest rank. Older Gateways may omit the deploy counts, maintenance count and their shares."
       },
       "TaskInsights": {
         "type": "object",
