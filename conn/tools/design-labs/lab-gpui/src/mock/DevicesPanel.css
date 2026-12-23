@@ -1967,9 +1967,9 @@
   padding-top: 4px;
 }
 
-/* First-run No hub connected empty state (`no-hub`) */
+/* Orbit per-node onboarding, node-grouped list, needs-xcode & manage views */
 
-.dev-no-hub {
+.dev-orbit-onboarding {
   display: flex;
   flex: 1;
   min-height: 0;
@@ -1978,16 +1978,17 @@
   align-items: center;
   justify-content: center;
   overflow-y: auto;
-  padding: 28px 24px;
+  padding: 28px 20px;
 }
 
-.dev-no-hub-inner {
+.dev-orbit-onboarding-inner {
   display: flex;
   flex-direction: column;
   align-items: center;
   text-align: center;
-  max-width: 340px;
+  max-width: 440px;
   width: 100%;
+  margin: auto 0;
   gap: 16px;
 }
 
@@ -2012,6 +2013,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  max-width: 360px;
 }
 
 .dev-no-hub-title {
@@ -2029,22 +2031,334 @@
   color: var(--muted);
 }
 
-.dev-no-hub-actions {
+.dev-no-hub-footnote {
+  margin: 0;
+  max-width: 380px;
+  font-size: 12px;
+  line-height: 17px;
+  color: color-mix(in srgb, var(--muted) 86%, transparent);
+}
+
+.dev-orbit-node-list {
+  text-align: left;
+}
+
+.dev-orbit-node-row {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+}
+
+.dev-orbit-node-row + .dev-orbit-node-row {
+  border-top: 1px solid var(--line);
+}
+
+.dev-orbit-node-row[data-busy="true"] {
+  background: color-mix(in srgb, var(--dev-primary) 5%, transparent);
+}
+
+.dev-orbit-node-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.dev-orbit-node-title {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
 }
 
-.dev-no-hub-actions .dev-btn {
-  height: 32px;
-}
-
-.dev-no-hub-footnote {
-  margin: 0;
-  max-width: 300px;
+.dev-orbit-node-model {
   font-size: 12px;
-  line-height: 17px;
-  color: color-mix(in srgb, var(--muted) 82%, transparent);
+  line-height: 16px;
+  color: var(--muted);
+}
+
+.dev-orbit-node-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+}
+
+.dev-orbit-node-meta[data-tone="warning"] {
+  color: var(--dev-warning);
+}
+
+.dev-node-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--dev-pill);
+  flex: none;
+  background: var(--muted);
+}
+
+.dev-node-dot[data-tone="online"] {
+  background: var(--dev-success);
+}
+
+.dev-node-dot[data-tone="starting"] {
+  background: var(--dev-primary);
+}
+
+.dev-node-dot[data-tone="warning"] {
+  background: var(--dev-warning-dot);
+}
+
+.dev-node-dot[data-tone="muted"] {
+  background: color-mix(in srgb, var(--muted) 55%, transparent);
+}
+
+.dev-orbit-enable-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  cursor: pointer;
+}
+
+.dev-orbit-enable-label {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.dev-orbit-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-left: 44px;
+}
+
+.dev-orbit-progress-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.dev-orbit-progress-line .icon {
+  width: 12px;
+  height: 12px;
+  color: var(--muted);
+}
+
+.dev-orbit-progress-text {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.dev-orbit-progress-detail {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* Node-grouped device list (`list`, `node-offline`) */
+
+.dev-node-header {
+  gap: 6px;
+}
+
+.dev-node-header-model {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+}
+
+.dev-node-header-end {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+}
+
+.dev-node-menu {
+  min-width: 244px;
+  max-width: 280px;
+}
+
+.dev-readiness-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: var(--dev-pill);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  color: var(--muted);
+}
+
+.dev-readiness-pill[data-tone="online"] {
+  background: color-mix(in srgb, var(--dev-success) 14%, transparent);
+  color: var(--dev-success);
+}
+
+.dev-readiness-pill[data-tone="warning"] {
+  background: color-mix(in srgb, var(--dev-warning-dot) 14%, transparent);
+  color: var(--dev-warning);
+}
+
+.dev-readiness-pill[data-tone="starting"] {
+  background: color-mix(in srgb, var(--dev-primary) 14%, transparent);
+  color: var(--dev-primary);
+}
+
+.dev-node-collapsed {
+  overflow: visible;
+}
+
+.dev-node-collapsed[data-tone="warning"] {
+  border-color: color-mix(in srgb, var(--dev-warning-dot) 32%, var(--line));
+  background: color-mix(in srgb, var(--dev-warning-dot) 5%, var(--dev-card));
+}
+
+.dev-node-collapsed[data-tone="offline"] {
+  opacity: 0.78;
+}
+
+.dev-node-collapsed-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+}
+
+.dev-node-disabled-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  opacity: 0.72;
+  border-style: dashed;
+  background: color-mix(in srgb, var(--dev-card) 55%, transparent);
+  transition: opacity 120ms ease;
+}
+
+.dev-node-disabled-row:hover {
+  opacity: 0.96;
+}
+
+/* Needs Xcode state (`needs-xcode`) */
+
+.dev-xcode-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  border-radius: var(--dev-card-radius);
+  border: 1px solid color-mix(in srgb, var(--dev-warning-dot) 34%, var(--line));
+  background: var(--dev-card);
+  overflow: hidden;
+}
+
+.dev-xcode-card-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--dev-warning-dot) 6%, transparent);
+}
+
+.dev-xcode-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+}
+
+.dev-xcode-heading {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.dev-xcode-copy {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--muted);
+}
+
+.dev-xcode-copy strong {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.dev-xcode-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--ink);
+}
+
+.dev-xcode-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.dev-android-note {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--muted);
+}
+
+/* Manage device nodes (`manage`) */
+
+.dev-manage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dev-manage-node-card {
+  gap: 0;
+  overflow: hidden;
+}
+
+.dev-manage-node-card > .dev-settings-row {
+  border-bottom: 0;
+}
+
+.dev-manage-node-card > .dev-manage-node-section + .dev-settings-row {
+  border-top: 1px solid var(--line);
+}
+
+.dev-manage-node-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--ink) 2%, transparent);
+}
+
+.dev-manage-tools-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--muted);
 }

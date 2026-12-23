@@ -13,6 +13,32 @@
 export type DevicePlatform = "ios" | "android";
 export type HostKind = "local" | "ssh" | "eas" | "simlock";
 export type DeviceHostStatus = "disabled" | "idle" | "installing" | "starting" | "ready" | "failed";
+export type OrbitNodeReadiness =
+  | "disabled"
+  | "starting"
+  | "ready"
+  | "xcode_missing"
+  | "android_sdk_missing"
+  | "offline";
+
+export interface OrbitMacNode {
+  id: string;
+  name: string;
+  model: string;
+  note?: string;
+  online: boolean;
+  lastSeen?: string;
+  devicesEnabled: boolean;
+  agentAccess: boolean;
+  readiness: OrbitNodeReadiness;
+  readinessDetail?: string;
+  iosReady: boolean;
+  androidReady: boolean;
+  tools: {
+    deviceHubVersion: string;
+    agentDeviceVersion: string;
+  };
+}
 export type DeviceAppearance = "light" | "dark";
 export type DeviceTextSize = "small" | "default" | "large" | "extra-large";
 export type DeviceLiquidGlass = "clear" | "tinted";
@@ -114,17 +140,22 @@ export interface DeviceAnnotationPin {
 
 export const DEVICES_STATES = [
   "list",
-  "list-warnings",
-  "no-hub",
-  "empty",
-  "setup",
+  "no-devices",
+  "enabling",
+  "needs-xcode",
+  "node-offline",
+  "manage",
   "stream",
   "stream-tools",
   "vm-stream",
   "loading",
-  "error",
   "stream-error",
-  "hosts",
+  "legacy-list",
+  "legacy-list-warnings",
+  "legacy-empty",
+  "legacy-setup",
+  "legacy-error",
+  "legacy-hosts",
 ] as const;
 
 export type DevicesStateId = (typeof DEVICES_STATES)[number];
@@ -182,6 +213,115 @@ export const LOCATION_PRESETS: readonly { label: string; lat: number; lon: numbe
   { label: "London", lat: 51.5074, lon: -0.1278 },
   { label: "Stockholm", lat: 59.3293, lon: 18.0686 },
   { label: "Tokyo", lat: 35.6762, lon: 139.6503 },
+];
+
+export const INITIAL_ORBIT_NODES: OrbitMacNode[] = [
+  {
+    id: "mini",
+    name: "mini",
+    model: "Mac mini",
+    note: "Always-on",
+    online: true,
+    devicesEnabled: true,
+    agentAccess: true,
+    readiness: "ready",
+    iosReady: true,
+    androidReady: true,
+    tools: {
+      deviceHubVersion: "0.22.1",
+      agentDeviceVersion: "0.21.36",
+    },
+  },
+  {
+    id: "studio",
+    name: "studio",
+    model: "Mac Studio",
+    online: true,
+    lastSeen: "14m ago",
+    devicesEnabled: true,
+    agentAccess: true,
+    readiness: "xcode_missing",
+    readinessDetail: "Install Xcode from the App Store and open it once to finish setup.",
+    iosReady: false,
+    androidReady: true,
+    tools: {
+      deviceHubVersion: "0.22.1",
+      agentDeviceVersion: "0.21.36",
+    },
+  },
+  {
+    id: "nick",
+    name: "nick",
+    model: "MacBook Pro",
+    note: "Nick's laptop",
+    online: true,
+    devicesEnabled: false,
+    agentAccess: false,
+    readiness: "disabled",
+    iosReady: true,
+    androidReady: false,
+    tools: {
+      deviceHubVersion: "0.22.1",
+      agentDeviceVersion: "0.21.36",
+    },
+  },
+];
+
+export const INITIAL_ORBIT_DEVICES: DeviceSummary[] = [
+  {
+    hostId: "mini",
+    id: "orbit-mini-iphone-16-pro",
+    platform: "ios",
+    name: "iPhone 16 Pro",
+    version: "iOS 18.4",
+    booted: true,
+    physical: false,
+  },
+  {
+    hostId: "mini",
+    id: "orbit-mini-physical-iphone",
+    platform: "ios",
+    name: "Nick's iPhone 16 Pro",
+    version: "iOS 18.4",
+    booted: true,
+    physical: true,
+  },
+  {
+    hostId: "mini",
+    id: "orbit-mini-ipad-pro",
+    platform: "ios",
+    name: "iPad Pro 13-inch (M4)",
+    version: "iOS 18.4",
+    booted: false,
+    physical: false,
+  },
+  {
+    hostId: "mini",
+    id: "orbit-mini-pixel-9-pro",
+    platform: "android",
+    name: "Pixel 9 Pro",
+    version: "Android 15",
+    booted: true,
+    physical: false,
+  },
+  {
+    hostId: "studio",
+    id: "orbit-studio-pixel-8a",
+    platform: "android",
+    name: "Pixel 8a",
+    version: "Android 14",
+    booted: false,
+    physical: false,
+  },
+  {
+    hostId: "nick",
+    id: "orbit-nick-iphone-16",
+    platform: "ios",
+    name: "iPhone 16",
+    version: "iOS 18.4",
+    booted: false,
+    physical: false,
+  },
 ];
 
 export const INITIAL_HOSTS: DeviceHost[] = [

@@ -14,6 +14,8 @@ import {
   INITIAL_DEVICE_SETTINGS,
   INITIAL_EVENT_LOG,
   INITIAL_HOSTS,
+  INITIAL_ORBIT_DEVICES,
+  INITIAL_ORBIT_NODES,
   INITIAL_VMS,
   IOS_PERMISSIONS,
   LOCATION_PRESETS,
@@ -33,6 +35,8 @@ import {
   type DeviceSummary,
   type DeviceTextSize,
   type DevicesStateId,
+  type OrbitMacNode,
+  type OrbitNodeReadiness,
   type PlatformAvailability,
   type VmCandidate,
 } from "./devicesFixture";
@@ -203,7 +207,15 @@ export function DevicesPanel() {
     "Empty reason",
     ["none found", "hub disabled"],
     "none found",
-    view === "empty",
+    view === "legacy-empty",
+  );
+  const enablingStage = useLabChoice(
+    "Devices",
+    "enablingStage",
+    "Enabling step",
+    ["installing", "starting"],
+    "installing",
+    view === "enabling",
   );
   const loadingVariant = useLabChoice(
     "Devices",
@@ -214,11 +226,17 @@ export function DevicesPanel() {
     view === "loading",
   );
 
-  // Interactive fixture state
+  // Orbit-managed Mac node state (new model)
+  const [orbitNodes, setOrbitNodes] = useState<OrbitMacNode[]>(INITIAL_ORBIT_NODES);
+  const [orbitDevices, setOrbitDevices] = useState<DeviceSummary[]>(INITIAL_ORBIT_DEVICES);
+  const [openNodeMenu, setOpenNodeMenu] = useState<string | null>(null);
+  const [checkingXcode, setCheckingXcode] = useState(false);
+
+  // Interactive legacy fixture state
   const [hosts, setHosts] = useState<DeviceHost[]>(INITIAL_HOSTS);
   const [devices, setDevices] = useState<DeviceSummary[]>(INITIAL_DEVICES);
   const [vms] = useState<VmCandidate[]>(INITIAL_VMS);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(INITIAL_DEVICES[0]!.id);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(INITIAL_ORBIT_DEVICES[0]!.id);
   const [selectedVmKey, setSelectedVmKey] = useState<string>(INITIAL_VMS[0]!.key);
   const [hubEnabled, setHubEnabled] = useState(true);
   const [agentAccess, setAgentAccess] = useState(true);
@@ -271,16 +289,26 @@ export function DevicesPanel() {
     if (view === "stream-tools") setToolsOpen(true);
     else if (view === "stream") setToolsOpen(false);
     setMenu(null);
+    setOpenNodeMenu(null);
     setHostEditor("overview");
   }, [view]);
 
   const activeDevice =
-    devices.find((d) => d.id === selectedDeviceId) ?? devices[0] ?? INITIAL_DEVICES[0]!;
+    orbitDevices.find((d) => d.id === selectedDeviceId) ??
+    devices.find((d) => d.id === selectedDeviceId) ??
+    orbitDevices[0] ??
+    INITIAL_ORBIT_DEVICES[0]!;
+  const activeOrbitNode = orbitNodes.find((n) => n.id === activeDevice.hostId);
   const activeHost = hosts.find((h) => h.id === activeDevice.hostId);
+  const activeHostLabel = activeOrbitNode?.name ?? activeHost?.label ?? "Device host";
+  const activeHostKind = activeOrbitNode ? "ssh" : activeHost?.kind;
   const activeVm = vms.find((v) => v.key === selectedVmKey) ?? vms[0]!;
 
   function openDevice(device: DeviceSummary) {
     setSelectedDeviceId(device.id);
+    setOrbitDevices((prev) =>
+      prev.map((d) => (d.id === device.id ? { ...d, booted: true } : d)),
+    );
     setDevices((prev) =>
       prev.map((d) => (d.id === device.id ? { ...d, booted: true } : d)),
     );
@@ -290,8 +318,43 @@ export function DevicesPanel() {
   }
 
   function powerOffDevice(device: DeviceSummary) {
+    setOrbitDevices((prev) =>
+      prev.map((d) => (d.id === device.id ? { ...d, booted: false } : d)),
+    );
     setDevices((prev) =>
       prev.map((d) => (d.id === device.id ? { ...d, booted: false } : d)),
+    );
+  }
+
+  function toggleOrbitNodeDevices(nodeId: string) {
+    setOrbitNodes((prev) =>
+      prev.map((node) => {
+        if (node.id !== nodeId) return node;
+        const nextEnabled = !node.devicesEnabled;
+        const nextReadiness: OrbitNodeReadiness = !nextEnabled
+          ? "disabled"
+          : !node.online
+            ? "offline"
+            : !node.iosReady
+              ? "xcode_missing"
+              : !node.androidReady
+                ? "android_sdk_missing"
+                : "ready";
+        return {
+          ...node,
+          devicesEnabled: nextEnabled,
+          agentAccess: nextEnabled ? node.agentAccess : false,
+          readiness: nextReadiness,
+        };
+      }),
+    );
+  }
+
+  function toggleOrbitNodeAgents(nodeId: string) {
+    setOrbitNodes((prev) =>
+      prev.map((node) =>
+        node.id === nodeId ? { ...node, agentAccess: !node.agentAccess } : node,
+      ),
     );
   }
 
@@ -300,8 +363,8 @@ export function DevicesPanel() {
     navigateDevicesState("vm-stream");
   }
 
-  // 1. Setup wizard (`setup.rs`)
-  if (view === "setup") {
+  // 1. Legacy Setup wizard (`setup.rs`)
+  if (view === "legacy-setup") {
     return (
       <div className="devices-panel">
         <div className="dev-setup-scroll">
@@ -433,7 +496,7 @@ export function DevicesPanel() {
                 <button
                   type="button"
                   className="dev-btn dev-btn-outline-sm"
-                  onClick={() => navigateDevicesState("list")}
+                  onClick={() => navigateDevicesState("legacy-list")}
                 >
                   Cancel
                 </button>
@@ -460,7 +523,7 @@ export function DevicesPanel() {
                   type="button"
                   className="dev-btn dev-btn-primary-sm"
                   disabled={!setupHubEnabled}
-                  onClick={() => navigateDevicesState("list")}
+                  onClick={() => navigateDevicesState("legacy-list")}
                 >
                   Done
                 </button>
@@ -472,8 +535,8 @@ export function DevicesPanel() {
     );
   }
 
-  // 2. Hosts & setup config view (`hosts.rs`)
-  if (view === "hosts") {
+  // 2. Legacy Hosts & setup config view (`hosts.rs`)
+  if (view === "legacy-hosts") {
     const isOverview = hostEditor === "overview";
     const title =
       hostEditor === "overview"
@@ -492,7 +555,7 @@ export function DevicesPanel() {
             type="button"
             className="dev-btn dev-btn-compact"
             onClick={() => {
-              if (isOverview) navigateDevicesState("list");
+              if (isOverview) navigateDevicesState("legacy-list");
               else setHostEditor("overview");
             }}
           >
@@ -540,7 +603,7 @@ export function DevicesPanel() {
                       className="dev-btn dev-btn-compact"
                       onClick={() => {
                         setSetupStep(0);
-                        navigateDevicesState("setup");
+                        navigateDevicesState("legacy-setup");
                       }}
                     >
                       Setup wizard
@@ -925,51 +988,380 @@ export function DevicesPanel() {
     );
   }
 
-  // 2b. First-run No hub connected state (`no-hub`)
-  if (view === "no-hub") {
+  // 2b. New Orbit first-run & enabling states (`no-devices`, `enabling`)
+  if (view === "no-devices" || view === "enabling") {
+    const isEnabling = view === "enabling";
+    const progressLabel =
+      enablingStage === "starting" ? "Starting…" : "Installing device tools…";
+    const progressDetail =
+      enablingStage === "starting"
+        ? "Connecting to device hub on mini"
+        : "expo-device-hub 0.22.1, agent-device 0.21.36, Node";
+
     return (
       <div className="devices-panel">
-        <div className="dev-no-hub">
-          <div className="dev-no-hub-inner">
+        <div className="dev-orbit-onboarding">
+          <div className="dev-orbit-onboarding-inner">
             <div className="dev-no-hub-tile" aria-hidden="true">
               <Icon name="phone" />
             </div>
             <div className="dev-no-hub-copy">
-              <h2 className="dev-no-hub-title">No device hub connected</h2>
+              <h2 className="dev-no-hub-title">Enable devices on a Mac</h2>
               <p className="dev-no-hub-desc">
-                Preview and control iOS simulators, Android emulators, and remote devices right
-                beside your thread. Connect a device hub to get started.
+                Preview and control iOS simulators, physical iPhones, and Android emulators right
+                beside your thread. Choose a Mac node to turn devices on.
               </p>
             </div>
-            <div className="dev-no-hub-actions">
-              <button
-                type="button"
-                className="dev-btn dev-btn-primary-sm"
-                onClick={() => {
-                  setSetupStep(0);
-                  setSetupHubEnabled(false);
-                  navigateDevicesState("setup");
-                }}
-              >
-                <Icon name="plug" />
-                Set up device hub
-              </button>
-              <button
-                type="button"
-                className="dev-btn dev-btn-outline-sm"
-                onClick={() => {
-                  setHostEditor("overview");
-                  navigateDevicesState("hosts");
-                }}
-              >
-                <Icon name="server" />
-                Add remote host
-              </button>
+
+            <div className="dev-card dev-orbit-node-list" role="list" aria-label="Mac nodes">
+              {INITIAL_ORBIT_NODES.map((node) => {
+                const activeEnabling = isEnabling && node.id === "mini";
+                return (
+                  <div
+                    key={node.id}
+                    className="dev-orbit-node-row"
+                    data-busy={activeEnabling || undefined}
+                    role="listitem"
+                  >
+                    <div className="dev-orbit-node-main">
+                      <span className="dev-row-icon">
+                        <Icon name="apple" />
+                      </span>
+                      <div className="dev-row-copy">
+                        <div className="dev-orbit-node-title">
+                          <span className="dev-row-name">{node.name}</span>
+                          <span className="dev-orbit-node-model">{node.model}</span>
+                        </div>
+                        <div className="dev-orbit-node-meta">
+                          <span
+                            className="dev-node-dot"
+                            data-tone={activeEnabling ? "starting" : "online"}
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {activeEnabling
+                              ? progressLabel
+                              : node.note
+                                ? `Online · ${node.note}`
+                                : "Online"}
+                          </span>
+                        </div>
+                      </div>
+                      <label className="dev-orbit-enable-control">
+                        <span className="dev-orbit-enable-label">Enable devices</span>
+                        <Switch
+                          checked={activeEnabling}
+                          disabled={activeEnabling}
+                          label={`Enable devices on ${node.name}`}
+                          onToggle={() => {
+                            if (!isEnabling) navigateDevicesState("enabling");
+                          }}
+                        />
+                      </label>
+                    </div>
+
+                    {activeEnabling && (
+                      <div className="dev-orbit-progress" role="status">
+                        <div className="dev-orbit-progress-line">
+                          <span className="dev-spin">
+                            <Icon name="spinner" />
+                          </span>
+                          <span className="dev-orbit-progress-text">{progressLabel}</span>
+                          <span className="dev-orbit-progress-detail dev-mono">
+                            {progressDetail}
+                          </span>
+                        </div>
+                        <div className="dev-loading-progress" aria-hidden="true">
+                          <span className="dev-loading-bar" data-active="true" />
+                          <span
+                            className="dev-loading-bar"
+                            data-active={enablingStage === "starting" || undefined}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
+
             <p className="dev-no-hub-footnote">
-              Runs expo-device-hub on this machine, or connects over SSH, Expo Simulators, or
-              Simlock.
+              Orbit installs and runs the device tools on that Mac. You only need Xcode.
             </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 2c. New Orbit `needs-xcode` state (`studio` enabled, Xcode missing)
+  if (view === "needs-xcode") {
+    const studioNode = orbitNodes.find((n) => n.id === "studio") ?? INITIAL_ORBIT_NODES[1]!;
+    const studioAndroid = orbitDevices.filter(
+      (d) => d.hostId === "studio" && d.platform === "android",
+    );
+
+    return (
+      <div className="devices-panel">
+        <div className="dev-hosts-header">
+          <button
+            type="button"
+            className="dev-btn dev-btn-compact"
+            onClick={() => navigateDevicesState("list")}
+          >
+            <Icon name="chevron-left" />
+            Devices
+          </button>
+          <div className="dev-hosts-title">{studioNode.name}</div>
+          <button
+            type="button"
+            className="dev-btn dev-btn-compact"
+            onClick={() => navigateDevicesState("manage")}
+          >
+            <Icon name="settings" />
+            Manage
+          </button>
+        </div>
+
+        <div className="dev-picker-scroll">
+          <div className="dev-picker-container">
+            <div className="dev-xcode-card" role="region" aria-label="Xcode required">
+              <div className="dev-xcode-card-head">
+                <span className="dev-row-icon">
+                  <Icon name="apple" />
+                </span>
+                <div className="dev-row-copy">
+                  <div className="dev-orbit-node-title">
+                    <span className="dev-row-name">{studioNode.name}</span>
+                    <span className="dev-orbit-node-model">{studioNode.model}</span>
+                  </div>
+                  <div className="dev-orbit-node-meta" data-tone="warning">
+                    <span className="dev-node-dot" data-tone="warning" aria-hidden="true" />
+                    <span>Xcode missing</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="dev-xcode-card-body">
+                <div className="dev-xcode-heading">Install Xcode to use iOS simulators</div>
+                <p className="dev-xcode-copy">
+                  Orbit installed the device tools on <strong>{studioNode.name}</strong>, but Xcode
+                  was not found.
+                </p>
+                <ol className="dev-xcode-steps">
+                  <li>Install Xcode from the Mac App Store on {studioNode.name}.</li>
+                  <li>Open Xcode once to accept the license and finish simulator setup.</li>
+                </ol>
+                <div className="dev-xcode-actions">
+                  <button
+                    type="button"
+                    className="dev-btn dev-btn-primary-sm"
+                    disabled={checkingXcode}
+                    onClick={() => {
+                      setCheckingXcode(true);
+                      window.setTimeout(() => setCheckingXcode(false), 900);
+                    }}
+                  >
+                    {checkingXcode ? (
+                      <span className="dev-spin">
+                        <Icon name="spinner" />
+                      </span>
+                    ) : (
+                      <Icon name="refresh" />
+                    )}
+                    {checkingXcode ? "Checking…" : "Check again"}
+                  </button>
+                  <button
+                    type="button"
+                    className="dev-btn dev-btn-outline-sm"
+                    onClick={() => navigateDevicesState("manage")}
+                  >
+                    Manage nodes
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <section className="dev-group" aria-label="Android on studio">
+              <div className="dev-group-header">
+                <Icon name="android" />
+                <span className="dev-group-title">Android still works on {studioNode.name}</span>
+              </div>
+              <div className="dev-android-note">
+                Missing Xcode only blocks iOS simulators. Android emulators remain available
+                whenever the Android SDK is installed on this Mac.
+              </div>
+              {studioAndroid.length > 0 && (
+                <div className="dev-card">
+                  {studioAndroid.map((device) => (
+                    <div key={device.id} className="dev-device-row">
+                      <span className="dev-row-icon">
+                        <Icon name="android" />
+                      </span>
+                      <div className="dev-row-copy">
+                        <div className="dev-row-name">{device.name}</div>
+                        <div className="dev-row-sub">
+                          {device.version} · {device.booted ? "Running" : "Stopped"}
+                        </div>
+                      </div>
+                      <div className="dev-row-actions">
+                        <button
+                          type="button"
+                          className="dev-btn dev-btn-outline-sm"
+                          onClick={() => openDevice(device)}
+                        >
+                          <Icon name={device.booted ? "arrow-up-right" : "play"} />
+                          {device.booted ? "Open" : "Start"}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 2d. New Orbit `manage` settings / sources view
+  if (view === "manage") {
+    return (
+      <div className="devices-panel">
+        <div className="dev-hosts-header">
+          <button
+            type="button"
+            className="dev-btn dev-btn-compact"
+            onClick={() => navigateDevicesState("list")}
+          >
+            <Icon name="chevron-left" />
+            Devices
+          </button>
+          <div className="dev-hosts-title">Manage device nodes</div>
+        </div>
+
+        <div className="dev-hosts-scroll">
+          <div className="dev-hosts-inner">
+            <div className="dev-hosts-section">
+              <div className="dev-hosts-section-title">Orbit Mac nodes</div>
+              <div className="dev-settings-row-sub">
+                Flip devices on for any Mac connected to Orbit. Orbit Agent installs and updates
+                the device tools automatically — you only need Xcode (and optionally the Android
+                SDK).
+              </div>
+
+              <div className="dev-manage-list">
+                {orbitNodes.map((node) => {
+                  const readinessBadge = !node.devicesEnabled
+                    ? { tone: "muted", label: "Disabled" }
+                    : node.readiness === "ready"
+                      ? { tone: "online", label: "Ready" }
+                      : node.readiness === "xcode_missing"
+                        ? { tone: "warning", label: "Xcode missing" }
+                        : node.readiness === "android_sdk_missing"
+                          ? { tone: "warning", label: "Android SDK missing" }
+                          : node.readiness === "offline"
+                            ? {
+                                tone: "muted",
+                                label: node.lastSeen ? `Offline · ${node.lastSeen}` : "Offline",
+                              }
+                            : { tone: "starting", label: "Starting…" };
+
+                  return (
+                    <div key={node.id} className="dev-settings-card dev-manage-node-card">
+                      <div className="dev-settings-row">
+                        <span className="dev-row-icon">
+                          <Icon name="apple" />
+                        </span>
+                        <div className="dev-settings-row-copy">
+                          <div className="dev-orbit-node-title">
+                            <span className="dev-settings-row-title">{node.name}</span>
+                            <span className="dev-orbit-node-model">{node.model}</span>
+                            <span
+                              className="dev-readiness-pill"
+                              data-tone={readinessBadge.tone}
+                            >
+                              <span
+                                className="dev-node-dot"
+                                data-tone={readinessBadge.tone}
+                                aria-hidden="true"
+                              />
+                              {readinessBadge.label}
+                            </span>
+                          </div>
+                          <div className="dev-settings-row-sub">
+                            {node.note ? `${node.note} · ` : ""}
+                            {node.online ? "Node online" : `Offline (${node.lastSeen ?? "unreachable"})`}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={node.devicesEnabled}
+                          label={`Enable devices on ${node.name}`}
+                          onToggle={() => toggleOrbitNodeDevices(node.id)}
+                        />
+                      </div>
+
+                      {node.devicesEnabled && (
+                        <>
+                          <div className="dev-manage-node-section">
+                            <div className="dev-avail-row">
+                              <span
+                                className="dev-avail-item"
+                                data-ok={node.iosReady || undefined}
+                              >
+                                <Icon name={node.iosReady ? "check" : "remove"} />
+                                {node.iosReady ? "iOS ready" : "Xcode missing"}
+                              </span>
+                              <span
+                                className="dev-avail-item"
+                                data-ok={node.androidReady || undefined}
+                              >
+                                <Icon name={node.androidReady ? "check" : "remove"} />
+                                {node.androidReady ? "Android ready" : "Android SDK missing"}
+                              </span>
+                              {node.readiness === "xcode_missing" && (
+                                <button
+                                  type="button"
+                                  className="dev-btn dev-btn-micro"
+                                  onClick={() => navigateDevicesState("needs-xcode")}
+                                >
+                                  How to fix
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="dev-manage-tools-line dev-mono">
+                              <span>expo-device-hub {node.tools.deviceHubVersion}</span>
+                              <span>·</span>
+                              <span>agent-device {node.tools.agentDeviceVersion}</span>
+                            </div>
+                          </div>
+
+                          <div className="dev-settings-row">
+                            <div className="dev-settings-row-copy">
+                              <div className="dev-settings-row-title">
+                                Allow agents to use devices
+                              </div>
+                              <div className="dev-settings-row-sub">
+                                Let agent sessions boot, inspect, and control devices on{" "}
+                                {node.name}.
+                              </div>
+                            </div>
+                            <Switch
+                              checked={node.agentAccess}
+                              size="small"
+                              label={`Allow agents to use devices on ${node.name}`}
+                              onToggle={() => toggleOrbitNodeAgents(node.id)}
+                            />
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -1047,14 +1439,14 @@ export function DevicesPanel() {
                   <DeviceLoadingView
                     icon={devicePlatformIcon(activeDevice.platform)}
                     name={activeDevice.name}
-                    description={`${activeHost?.label ?? "Device host"} · ${activeDevice.version}`}
+                    description={`${activeHostLabel} · ${activeDevice.version}`}
                     stage="stream"
                     message="Connecting video…"
                   />
                 </div>
                 <ControlsRail
                   device={activeDevice}
-                  hostKind={activeHost?.kind}
+                  hostKind={activeHostKind}
                   settings={settings}
                   toolsOpen={false}
                   menu={null}
@@ -1083,8 +1475,8 @@ export function DevicesPanel() {
       <div className="devices-panel">
         <DeviceLoadingView
           icon={isStarting ? "apple" : "phone"}
-          name={isStarting ? "iPhone 16" : "Devices"}
-          description={isStarting ? "Mac mini · iOS 18.4" : undefined}
+          name={isStarting ? "iPhone 16 Pro" : "Devices"}
+          description={isStarting ? "mini · iOS 18.4" : undefined}
           stage="opening"
           message={isStarting ? "Starting device…" : "Finding devices…"}
         />
@@ -1145,7 +1537,7 @@ export function DevicesPanel() {
                     <DeviceLoadingView
                       icon={devicePlatformIcon(activeDevice.platform)}
                       name={activeDevice.name}
-                      description={`${activeHost?.label ?? "Device host"} · ${activeDevice.version}`}
+                      description={`${activeHostLabel} · ${activeDevice.version}`}
                       stage="stream"
                       message="Video stream disconnected: device hub closed the connection."
                       isError
@@ -1165,7 +1557,7 @@ export function DevicesPanel() {
 
               <ControlsRail
                 device={activeDevice}
-                hostKind={activeHost?.kind}
+                hostKind={activeHostKind}
                 settings={settings}
                 toolsOpen={toolsOpen}
                 menu={menu}
@@ -1747,10 +2139,311 @@ export function DevicesPanel() {
     );
   }
 
-  // 6. Picker states (`list`, `list-warnings`, `empty`, `error`)
-  const isErrorState = view === "error";
-  const isEmptyState = view === "empty";
-  const showWarnings = view === "list-warnings";
+  // 6. New Orbit node-grouped Device list (`list`, `node-offline`)
+  if (view === "list" || view === "node-offline") {
+    const isOfflineDemo = view === "node-offline";
+    const displayNodes: OrbitMacNode[] = orbitNodes.map((node) =>
+      isOfflineDemo && node.id === "studio"
+        ? {
+            ...node,
+            online: false,
+            devicesEnabled: true,
+            readiness: "offline",
+            lastSeen: "14m ago",
+          }
+        : node,
+    );
+
+    const enabledNodes = displayNodes.filter((n) => n.devicesEnabled);
+    const disabledNodes = displayNodes.filter((n) => !n.devicesEnabled);
+
+    return (
+      <div
+        className="devices-panel"
+        onClick={() => openNodeMenu && setOpenNodeMenu(null)}
+      >
+        <div className="dev-hosts-header">
+          <div className="dev-hosts-title">Devices</div>
+          <button
+            type="button"
+            className="dev-icon-pill"
+            aria-label="Refresh devices"
+            data-tip="Refresh devices"
+          >
+            <Icon name="refresh" />
+          </button>
+          <button
+            type="button"
+            className="dev-btn dev-btn-compact"
+            onClick={() => navigateDevicesState("manage")}
+          >
+            <Icon name="settings" />
+            Manage
+          </button>
+        </div>
+
+        <div className="dev-picker-scroll" aria-label="Device list">
+          <div className="dev-picker-container">
+            {/* Enabled Orbit Mac nodes */}
+            {enabledNodes.map((node) => {
+              const nodeDevices = orbitDevices
+                .filter((d) => d.hostId === node.id)
+                .sort((a, b) => {
+                  if (a.booted !== b.booted) return a.booted ? -1 : 1;
+                  return a.name.localeCompare(b.name);
+                });
+              const menuOpen = openNodeMenu === node.id;
+
+              const nodeMenu = (
+                <div className="dev-rail-anchor" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="dev-icon-pill"
+                    aria-label={`${node.name} actions`}
+                    aria-expanded={menuOpen}
+                    data-tip="Node options"
+                    onClick={() => setOpenNodeMenu((cur) => (cur === node.id ? null : node.id))}
+                  >
+                    <Icon name="more-horizontal" />
+                  </button>
+                  {menuOpen && (
+                    <div className="dev-menu dev-node-menu" data-anchor="below-end">
+                      <button
+                        type="button"
+                        className="dev-menu-row"
+                        role="menuitemcheckbox"
+                        aria-checked={node.agentAccess}
+                        onClick={() => toggleOrbitNodeAgents(node.id)}
+                      >
+                        <Icon name="agent" />
+                        <span className="dev-menu-row-label">Allow agents to use devices</span>
+                        <span className="dev-menu-row-check">
+                          {node.agentAccess && <Icon name="check" />}
+                        </span>
+                      </button>
+                      <div className="dev-menu-sep" />
+                      <button
+                        type="button"
+                        className="dev-menu-row"
+                        data-destructive="true"
+                        onClick={() => {
+                          setOpenNodeMenu(null);
+                          toggleOrbitNodeDevices(node.id);
+                        }}
+                      >
+                        <Icon name="power" />
+                        <span className="dev-menu-row-label">Disable devices on this Mac</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+
+              // Collapsed single warning row when Xcode is missing
+              if (node.readiness === "xcode_missing") {
+                return (
+                  <section key={node.id} className="dev-group" aria-label={node.name}>
+                    <div className="dev-card dev-node-collapsed" data-tone="warning">
+                      <div className="dev-node-collapsed-row">
+                        <span className="dev-row-icon">
+                          <Icon name="apple" />
+                        </span>
+                        <div className="dev-row-copy">
+                          <div className="dev-orbit-node-title">
+                            <span className="dev-row-name">{node.name}</span>
+                            <span className="dev-orbit-node-model">{node.model}</span>
+                            <span className="dev-readiness-pill" data-tone="warning">
+                              <span className="dev-node-dot" data-tone="warning" aria-hidden="true" />
+                              Needs Xcode
+                            </span>
+                          </div>
+                          <div className="dev-row-sub">
+                            Install Xcode and open it once to use iOS simulators on {node.name}.
+                          </div>
+                        </div>
+                        <div className="dev-row-actions">
+                          <button
+                            type="button"
+                            className="dev-btn dev-btn-outline-xs"
+                            onClick={() => navigateDevicesState("needs-xcode")}
+                          >
+                            Fix
+                          </button>
+                          {nodeMenu}
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                );
+              }
+
+              // Collapsed single row when enabled node is offline
+              if (node.readiness === "offline") {
+                return (
+                  <section key={node.id} className="dev-group" aria-label={node.name}>
+                    <div className="dev-card dev-node-collapsed" data-tone="offline">
+                      <div className="dev-node-collapsed-row">
+                        <span className="dev-row-icon">
+                          <Icon name="apple" />
+                        </span>
+                        <div className="dev-row-copy">
+                          <div className="dev-orbit-node-title">
+                            <span className="dev-row-name">{node.name}</span>
+                            <span className="dev-orbit-node-model">{node.model}</span>
+                            <span className="dev-readiness-pill" data-tone="muted">
+                              <span className="dev-node-dot" data-tone="muted" aria-hidden="true" />
+                              Offline
+                            </span>
+                          </div>
+                          <div className="dev-row-sub">
+                            Last seen {node.lastSeen ?? "recently"} · Devices resume automatically
+                            when {node.name} reconnects.
+                          </div>
+                        </div>
+                        <div className="dev-row-actions">{nodeMenu}</div>
+                      </div>
+                    </div>
+                  </section>
+                );
+              }
+
+              // Ready (or android_sdk_missing) Mac node with its devices
+              return (
+                <section key={node.id} className="dev-group" aria-label={node.name}>
+                  <div className="dev-group-header dev-node-header">
+                    <Icon name="apple" />
+                    <span className="dev-group-title">{node.name}</span>
+                    <span className="dev-node-header-model">{node.model}</span>
+                    <span
+                      className="dev-node-dot"
+                      data-tone="online"
+                      title="Ready"
+                      aria-label="Ready"
+                    />
+                    <div className="dev-node-header-end">{nodeMenu}</div>
+                  </div>
+                  <div className="dev-card">
+                    {nodeDevices.map((device) => {
+                      const kindLabel = device.physical
+                        ? "Physical iPhone"
+                        : device.platform === "ios"
+                          ? "Simulator"
+                          : "Emulator";
+                      const stateLabel = device.physical
+                        ? "Connected"
+                        : device.booted
+                          ? "Running"
+                          : "Stopped";
+                      const subtitle = `${kindLabel} · ${device.version} · ${stateLabel}`;
+                      const canPowerOff = device.booted && !device.physical;
+                      return (
+                        <div key={device.id} className="dev-device-row">
+                          <span className="dev-row-icon">
+                            <Icon name={devicePlatformIcon(device.platform)} />
+                          </span>
+                          <div className="dev-row-copy">
+                            <div className="dev-row-name">{device.name}</div>
+                            <div className="dev-row-sub">{subtitle}</div>
+                          </div>
+                          <div className="dev-row-actions">
+                            {canPowerOff && (
+                              <button
+                                type="button"
+                                className="dev-icon-pill"
+                                aria-label="Power off device"
+                                data-tip="Power off device"
+                                onClick={() => powerOffDevice(device)}
+                              >
+                                <Icon name="power" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="dev-btn dev-btn-outline-sm"
+                              onClick={() => openDevice(device)}
+                            >
+                              <Icon name={device.booted ? "arrow-up-right" : "play"} />
+                              {device.booted ? "Open" : "Start"}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })}
+
+            {/* Dim disabled Mac node rows at the bottom of the Mac nodes */}
+            {disabledNodes.map((node) => (
+              <div key={node.id} className="dev-card dev-node-disabled-row">
+                <span className="dev-row-icon">
+                  <Icon name="apple" />
+                </span>
+                <div className="dev-row-copy">
+                  <div className="dev-row-name">Enable devices on {node.name}</div>
+                  <div className="dev-row-sub">
+                    {node.model}
+                    {node.note ? ` · ${node.note}` : ""} · Online
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="dev-btn dev-btn-outline-xs"
+                  onClick={() => toggleOrbitNodeDevices(node.id)}
+                >
+                  Enable
+                </button>
+              </div>
+            ))}
+
+            {/* Virtual Machines section (`vm_screen.rs`) */}
+            <section className="dev-group" aria-label="Virtual Machines">
+              <div className="dev-group-header">
+                <Icon name="desktop" />
+                <span className="dev-group-title">Virtual Machines</span>
+                <button type="button" className="dev-btn dev-btn-compact">
+                  <Icon name="refresh" />
+                  Refresh
+                </button>
+              </div>
+              <div className="dev-card">
+                {vms.map((vm) => {
+                  const parts = [vm.host];
+                  if (vm.current) parts.push("this thread");
+                  parts.push("Screen ready");
+                  return (
+                    <button
+                      key={vm.key}
+                      type="button"
+                      className="dev-vm-row"
+                      onClick={() => openVm(vm)}
+                    >
+                      <span className="dev-row-icon">
+                        <Icon name={vmPlatformIcon(vm)} />
+                      </span>
+                      <span className="dev-row-copy">
+                        <span className="dev-row-name">{vm.label}</span>
+                        <span className="dev-row-sub">{parts.join(" · ")}</span>
+                      </span>
+                      <span className="dev-vm-row-arrow">
+                        <Icon name="arrow-up-right" />
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 7. Legacy picker states (`legacy-list`, `legacy-list-warnings`, `legacy-empty`, `legacy-error`)
+  const isErrorState = view === "legacy-error";
+  const isEmptyState = view === "legacy-empty";
+  const showWarnings = view === "legacy-list-warnings";
   const grouped = isEmptyState || isErrorState ? [] : groupDevicesByPlatform(devices);
   const showVms = !isEmptyState && !isErrorState;
 
@@ -1829,7 +2522,7 @@ export function DevicesPanel() {
                   <button
                     type="button"
                     className="dev-btn dev-btn-compact"
-                    onClick={() => navigateDevicesState("list")}
+                    onClick={() => navigateDevicesState("legacy-list")}
                   >
                     Retry
                   </button>
@@ -1923,7 +2616,7 @@ export function DevicesPanel() {
               <button
                 type="button"
                 className="dev-btn dev-btn-outline-sm"
-                onClick={() => navigateDevicesState("list")}
+                onClick={() => navigateDevicesState("legacy-list")}
               >
                 Retry
               </button>
@@ -2001,7 +2694,7 @@ export function DevicesPanel() {
               <button
                 type="button"
                 className="dev-btn dev-btn-outline-sm"
-                onClick={() => navigateDevicesState("setup")}
+                onClick={() => navigateDevicesState("legacy-setup")}
               >
                 <Icon name="settings" />
                 Set up devices
@@ -2015,7 +2708,7 @@ export function DevicesPanel() {
                 type="button"
                 className="dev-btn dev-btn-outline-sm"
                 data-tip="Look for running Mac VMs with screen sharing"
-                onClick={() => navigateDevicesState("list")}
+                onClick={() => navigateDevicesState("legacy-list")}
               >
                 <Icon name="desktop" />
                 Find VMs
@@ -2024,7 +2717,7 @@ export function DevicesPanel() {
             <button
               type="button"
               className="dev-btn dev-btn-compact"
-              onClick={() => navigateDevicesState("hosts")}
+              onClick={() => navigateDevicesState("legacy-hosts")}
             >
               <Icon name="server" />
               Hosts &amp; setup
