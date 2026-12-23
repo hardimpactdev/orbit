@@ -887,6 +887,32 @@ pub(crate) mod fake {
 
     use super::*;
 
+    /// Run immediate socket rebinds alone. A concurrent fork in another test
+    /// can keep a TCP or UDP socket open until exec or exit, even after the
+    /// route closes it. Isolation preserves the first-attempt bind assertion.
+    pub(crate) fn isolated_socket_test(check: fn()) {
+        const CHILD: &str = "ORBIT_TEST_VMPAL_SOCKET_CHILD";
+        let thread = std::thread::current();
+        let name = thread.name().expect("libtest test name");
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            check();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(CHILD, name)
+            .args(["--exact", name])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{name} exited with {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     /// Sockets tests bound on private endpoints, each waiting for the route that binds its address.
     static CLAIMS: Mutex<Vec<(SocketAddrV4, TcpSocket)>> = Mutex::new(Vec::new());
 
@@ -1553,36 +1579,9 @@ mod tests {
         }
     }
 
-    // The relay closes and immediately rebinds its UDP port even during activation.
-    // A concurrent fork (for example a scaleset isolation probe) can inherit the
-    // descriptor until exec or exit. Run each case alone so the release checks
-    // still require an immediate bind, with no grace period or retries.
-    fn isolated_udp_test(check: fn()) {
-        const CHILD: &str = "ORBIT_TEST_UDP_RELAY_CHILD";
-        let thread = std::thread::current();
-        let name = thread.name().expect("libtest test name");
-        if std::env::var(CHILD).as_deref() == Ok(name) {
-            check();
-            return;
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .env(CHILD, name)
-            .args(["--exact", name])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
-            "{name} exited with {}\n{stdout}\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
     #[test]
     fn udp_relay_held_queue_is_discarded_and_two_viewers_get_their_own_replies() {
-        isolated_udp_test(check_held_queue);
+        isolated_socket_test(check_held_queue);
     }
 
     fn check_held_queue() {
@@ -1611,7 +1610,7 @@ mod tests {
 
     #[test]
     fn udp_relay_scoped_and_global_drop_end_both_carriers_and_refuse_until_expiry() {
-        isolated_udp_test(check_drop_peer);
+        isolated_socket_test(check_drop_peer);
     }
 
     fn check_drop_peer() {
@@ -1651,7 +1650,7 @@ mod tests {
 
     #[test]
     fn udp_relay_replacement_and_teardown_release_every_socket() {
-        isolated_udp_test(check_replacement_and_teardown);
+        isolated_socket_test(check_replacement_and_teardown);
     }
 
     fn check_replacement_and_teardown() {
@@ -1674,7 +1673,7 @@ mod tests {
 
     #[test]
     fn udp_relay_requires_current_running_clone_ownership_and_stops_on_address_change() {
-        isolated_udp_test(check_guest_ownership);
+        isolated_socket_test(check_guest_ownership);
     }
 
     fn check_guest_ownership() {
@@ -1721,7 +1720,7 @@ mod tests {
 
     #[test]
     fn udp_relay_late_host_proof_cannot_authorize_a_reconnected_guest() {
-        isolated_udp_test(check_late_host_proof);
+        isolated_socket_test(check_late_host_proof);
     }
 
     fn check_late_host_proof() {
@@ -1751,7 +1750,7 @@ mod tests {
 
     #[test]
     fn udp_relay_missing_bridge_disables_udp_alone() {
-        isolated_udp_test(check_missing_bridge);
+        isolated_socket_test(check_missing_bridge);
     }
 
     fn check_missing_bridge() {
@@ -1776,7 +1775,7 @@ mod tests {
 
     #[test]
     fn udp_relay_limits_flows_without_evicting_active_viewers() {
-        isolated_udp_test(check_flow_limit);
+        isolated_socket_test(check_flow_limit);
     }
 
     fn check_flow_limit() {
@@ -1795,7 +1794,7 @@ mod tests {
 
     #[test]
     fn udp_relay_idle_expiry_counts_guest_video_and_releases_the_flow() {
-        isolated_udp_test(check_idle_expiry);
+        isolated_socket_test(check_idle_expiry);
     }
 
     #[tokio::main(flavor = "current_thread", start_paused = true)]
@@ -1853,7 +1852,7 @@ mod tests {
 
     #[test]
     fn udp_relay_occupied_port_keeps_remote_control_tcp_and_conn_working() {
-        isolated_udp_test(check_occupied_port);
+        isolated_socket_test(check_occupied_port);
     }
 
     fn check_occupied_port() {

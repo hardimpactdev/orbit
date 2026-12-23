@@ -1254,6 +1254,10 @@ mod tests {
 
     #[test]
     fn remote_control_routes_recover_at_agent_start_and_an_old_clone_gets_only_conn() {
+        route::fake::isolated_socket_test(check_remote_control_route_recovery);
+    }
+
+    fn check_remote_control_route_recovery() {
         let Some((_, listen)) = stand_in() else {
             return;
         };
