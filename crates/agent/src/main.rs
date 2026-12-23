@@ -564,6 +564,9 @@ async fn serve() -> anyhow::Result<()> {
         nats_credentials: config.nats_credentials,
         nats_url: config.nats_url.clone(),
         journal_dir: journal_dir.clone(),
+        model_forwarding: tokio::sync::watch::Sender::new(
+            executor::roles::ai_forwarder::initially_enabled(&config.roles),
+        ),
         roles: config.roles,
         nats: Some(executor::Nats {
             client: client.clone(),

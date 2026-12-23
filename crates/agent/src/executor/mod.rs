@@ -66,6 +66,8 @@ pub struct Context {
     pub nats: Option<Nats>,
     /// The NATS subject prefix (`ORBIT_SUBJECT_PREFIX`), which also names this node's object buckets.
     pub subject_prefix: String,
+    /// Host forwarding is enabled and app-dev is installed.
+    pub model_forwarding: tokio::sync::watch::Sender<bool>,
     /// Enables the registry subscription after the websocket listener comes up.
     pub websocket_enabled: tokio::sync::watch::Sender<bool>,
     /// Whether the registry observer has installed a fresh snapshot for Reverb.
@@ -409,6 +411,7 @@ pub(crate) mod tests {
                 },
             },
             nats: None,
+            model_forwarding: tokio::sync::watch::Sender::new(false),
             websocket_enabled: tokio::sync::watch::Sender::new(false),
             websocket_ready: tokio::sync::watch::channel(false).1,
             subject_prefix: "orbit".into(),
