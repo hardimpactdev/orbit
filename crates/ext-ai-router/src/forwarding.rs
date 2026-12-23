@@ -15,7 +15,7 @@ use axum::{
     body::{Body, Bytes},
     http::{HeaderValue, Response, StatusCode, Uri, header},
 };
-use laravel::{container::Inject, crypt::Encrypted, routing::Router};
+use laravel::{container::Inject, crypt::Encrypted, http::middleware::LimitBody, routing::Router};
 use orbit_ai_forwarder::{
     CredentialDecision, CredentialRequest, Guards, RELAY_PATH, Route, Snapshot, request_headers,
     response_headers, route,
@@ -44,8 +44,10 @@ impl Default for Relay {
 
 pub(crate) fn routes(router: &mut Router) {
     let path = format!("{RELAY_PATH}/{{*model_path}}");
-    router.get(&path, forward);
-    router.post(&path, forward);
+    // Match MAX_JSON in the node's AI forwarder (crates/ai-forwarder/src/http.rs).
+    let limit = LimitBody::megabytes(32);
+    router.get(&path, forward).middleware(limit);
+    router.post(&path, forward).middleware(limit);
 }
 
 async fn forward(

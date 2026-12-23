@@ -2,9 +2,9 @@ use std::{net::SocketAddr, time::Duration};
 
 use axum::{
     Extension, Json, Router,
-    body::Bytes,
-    extract::{ConnectInfo, RawQuery},
-    http::{HeaderMap, Method, StatusCode},
+    body::{Body, Bytes},
+    extract::{ConnectInfo, DefaultBodyLimit, RawQuery},
+    http::{HeaderMap, Method, StatusCode, header},
     routing::{get, post},
 };
 use futures::{FutureExt as _, StreamExt as _};
@@ -20,6 +20,7 @@ use tokio::{
     sync::{oneshot, watch},
     time::timeout,
 };
+use tower::ServiceExt as _;
 
 use super::*;
 use crate::{api::tests::GatewayRequests as _, db, nats_auth::tests::Live};
@@ -398,6 +399,101 @@ async fn register(name: &str, platform: &str, app_dev: bool) -> String {
     }
     db::set_nats_key(name, &key.public_key()).await.unwrap();
     orbit_ai_forwarder::node_proof(&key, "alt", name).unwrap()
+}
+
+async fn relay_post(body: Bytes, content_length: usize) -> (StatusCode, Option<Bytes>) {
+    let listener = bind().await;
+    let upstream = listener.local_addr().unwrap();
+    let (capture, received) = watch::channel(None);
+    let fake = Router::new()
+        .route(
+            "/proxy/v1/responses",
+            post(async move |body: Bytes| {
+                capture.send(Some(body)).unwrap();
+                StatusCode::CREATED
+            }),
+        )
+        .layer(DefaultBodyLimit::disable());
+    let server = tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+
+    let app = crate::app::testing_with(|state| state.subject_prefix = "alt".into());
+    let peer: SocketAddr = "10.44.0.50:1234".parse().unwrap();
+    let proof = app
+        .scope(async || {
+            let proof = register(NODE, "linux", true).await;
+            db::access::set_address(NODE, Some(&peer.ip().to_string()))
+                .await
+                .unwrap();
+            db::extensions::set("ai-router", true).await.unwrap();
+            let saved = FillValue::<Encrypted<String>>::fill(KEY.to_owned())
+                .await
+                .unwrap();
+            db::sql(
+                "INSERT INTO ai_router_setups
+                 (id, router_url, management_key, client_key, created_at, updated_at)
+                 VALUES (1, ?1, ?2, ?2, '', '')",
+            )
+            .unwrap()
+            .bind(format!("http://{upstream}/proxy"))
+            .bind(saved)
+            .statement()
+            .await
+            .unwrap();
+            proof
+        })
+        .await;
+    let request = axum::http::Request::post(format!("{RELAY_PATH}/v1/responses"))
+        .header(NODE_PROOF, proof)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, content_length)
+        .body(Body::from(body))
+        .unwrap();
+    let response = app
+        .into_router()
+        .layer(Extension(ConnectInfo(peer)))
+        .oneshot(request)
+        .await
+        .unwrap();
+    server.abort();
+    (response.status(), received.borrow().clone())
+}
+
+async fn assert_relayed(body: Bytes) {
+    let (status, received) = relay_post(body.clone(), body.len()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(
+        received == Some(body),
+        "upstream must receive the original bytes"
+    );
+}
+
+fn model_body(size: usize) -> Bytes {
+    let mut body = vec![b' '; size];
+    let json = br#"{"model":"test","input":"hello"}"#;
+    body[..json.len()].copy_from_slice(json);
+    Bytes::from(body)
+}
+
+#[tokio::test]
+async fn relay_body_above_default_reaches_upstream_unchanged() {
+    assert_relayed(model_body(3 * 1024 * 1024)).await;
+}
+
+#[tokio::test]
+async fn relay_body_accepts_exactly_32_mib() {
+    assert_relayed(model_body(32 * 1024 * 1024)).await;
+}
+
+#[tokio::test]
+async fn relay_body_over_32_mib_is_refused_before_forwarding() {
+    let (status, received) = relay_post(Bytes::new(), 32 * 1024 * 1024 + 1).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(received.is_none(), "oversized request reached the upstream");
+}
+
+#[tokio::test]
+async fn relay_body_small_post_still_passes_through() {
+    assert_relayed(model_body(64)).await;
 }
 
 #[tokio::test]
