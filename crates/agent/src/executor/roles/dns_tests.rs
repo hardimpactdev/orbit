@@ -359,12 +359,16 @@ fn retirement_keeps_the_zone_while_the_service_process_lives() {
 // With a stand-in `orbit-dns` on loopback: it binds the zone's addresses on one port and answers from the zone file, as
 // the service does, or from a fixed stale zone.
 
-/// A port free for UDP and TCP on loopback right now.
+/// The stand-in must release and rebind its port across service transitions. Use the
+/// shared TCP allocator below the ephemeral range so parallel `:0` binds cannot take
+/// it in between. The dual-listener test also needs UDP on both loopback addresses.
 fn free_port() -> u16 {
     loop {
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = udp.local_addr().unwrap().port();
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        let port = orbit_caddy::live_test_support::free_port();
+        if ["127.0.0.1", "127.0.0.2"]
+            .into_iter()
+            .all(|address| std::net::UdpSocket::bind((address, port)).is_ok())
+        {
             return port;
         }
     }
