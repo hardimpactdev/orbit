@@ -94,8 +94,6 @@ conn-pull-requests = { workspace = true, features = ["test-util"] }
 conn-terminal = { workspace = true, features = ["test-util"] }
 # examples/replay_server.rs: the scripted provider instead of Claude.
 conn-engine = { workspace = true, features = ["fake-provider"] }
-# examples/t3_fixture_replay.rs: T3's recorded Grok fixtures on T3's own ACP replay agent.
-conn-provider-acp = { workspace = true, features = ["fixture-replay"] }
 # Paused clock: tests wait for "all tasks idle" instead of real time.
 tokio = { workspace = true, features = ["test-util"] }
 

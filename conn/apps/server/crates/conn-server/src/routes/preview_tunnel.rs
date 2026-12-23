@@ -66,7 +66,6 @@ fn is_served(port: u16) -> bool {
 }
 
 pub(super) fn router() -> Router<AppState> {
-    // A literal path, so tools/bump-report.mjs sees the route.
     Router::new().route("/api/preview/tunnel", get(tunnel))
 }
 

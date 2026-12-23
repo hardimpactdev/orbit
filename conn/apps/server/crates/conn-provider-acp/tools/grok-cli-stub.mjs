@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// A stub `grok` CLI for the status probe check (tools/probe-conformance.mjs). A wrapper script
+// A stub `grok` CLI for the status probe check. A wrapper script
 // runs it as `node grok-cli-stub.mjs --stub-config <file> <the caller's argv...>`.
 //
 // It records, to the config's `log` (one JSON line each): its argv, environment and working

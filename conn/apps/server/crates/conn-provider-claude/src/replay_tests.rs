@@ -2339,6 +2339,64 @@ fn claude_auth_failure_keeps_cli_and_api_key_guidance_and_preserves_forbidden_de
 }
 
 #[test]
+fn a_claude_401_fails_only_the_first_turn_and_the_next_reply_survives() {
+    use conn_provider::TurnStatus;
+
+    let mut mapper = Mapper::new(FixedEnv::default(), SESSION);
+    let thread = provider_thread("auth-recovery");
+    let mut terminals = Vec::new();
+    let mut replies = Vec::new();
+    for (n, frames) in [
+        (
+            1,
+            vec![
+                json!({"type":"system","subtype":"init","apiKeySource":"none","session_id":"auth-recovery"}),
+                json!({"type":"assistant","uuid":"a1","error":"authentication_failed",
+                "message":{"id":"m1","model":"<synthetic>","content":[]}}),
+                json!({"type":"result","subtype":"success","is_error":true,
+                "terminal_reason":"api_error","api_error_status":401,"result":"Unauthorized"}),
+            ],
+        ),
+        (
+            2,
+            vec![
+                json!({"type":"assistant","uuid":"a2","message":{"id":"m2","model":"claude-sonnet-4-6",
+                "content":[{"type":"text","text":"Recovered"}]}}),
+                json!({"type":"result","subtype":"success","result":"Recovered"}),
+            ],
+        ),
+    ] {
+        mapper.begin_turn(&turn_input(n, &thread, "hello", "full-access"), "default");
+        for frame in frames {
+            for out in mapper.handle(Inbound::from_value(frame)) {
+                match out {
+                    Out::Event(ProviderEvent::TurnTerminal(t)) => terminals.push(t),
+                    Out::Event(ProviderEvent::TurnItemUpdated { turn_item }) => {
+                        let item = to_json(&turn_item);
+                        if item["type"] == "assistant_message" {
+                            replies.push(item["text"].clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(terminals.len(), n as usize, "one terminal per turn");
+    }
+    assert_eq!(terminals[0].status, TurnStatus::Failed);
+    let failure = to_json(terminals[0].failure.as_ref().expect("401 failure"));
+    assert_eq!(failure["code"], "api_error_401");
+    assert_eq!(failure["class"], "provider_error");
+    assert_eq!(
+        failure["message"],
+        "Claude could not authenticate. For subscription login, run `claude auth login` on this environment's machine, then start a new thread. For API-key authentication, check this instance's configured credentials."
+    );
+    assert_eq!(terminals[1].status, TurnStatus::Completed);
+    assert!(terminals[1].failure.is_none());
+    assert_eq!(replies.last(), Some(&json!("Recovered")));
+}
+
+#[test]
 fn auto_fallback_is_once_per_matching_native_session_on_an_auto_user_turn() {
     let mut m = Mapper::new(FixedEnv::default(), SESSION);
     let mut out = Vec::new();

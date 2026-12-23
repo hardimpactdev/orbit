@@ -9,6 +9,32 @@ fn all_frames(fixture: &Fixture) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn app_server_receives_the_declared_client_and_capabilities_before_thread_setup() {
+    let f = Fixture::open("handshake", &script("null", &[]), Duration::from_secs(1)).await;
+    let frames = all_frames(&f);
+    f.finish().await;
+    assert_eq!(frames[0]["method"], "initialize");
+    assert_eq!(
+        frames[0]["params"],
+        json!({
+            "clientInfo": {
+                "name": crate::launch::CLIENT_NAME,
+                "title": crate::launch::CLIENT_NAME,
+                "version": crate::launch::CLIENT_VERSION,
+            },
+            "capabilities": {
+                "experimentalApi": true,
+                "optOutNotificationMethods": ["turn/diff/updated"],
+                "extensions": {
+                    "io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}
+                },
+            },
+        })
+    );
+    assert_eq!(frames[1]["method"], "initialized");
+}
+
+#[tokio::test]
 async fn workspace_mcp_and_delegated_start_receive_their_own_thread_identity() {
     let cases = r#"    *'"method":"config/read"'*) emit "{\"id\":$id,\"result\":{\"config\":{\"mcp_servers\":{\"local\":{\"command\":\"tool\"},\"web\":{\"url\":\"http://localhost\"},\"ignored.name\":{\"command\":\"tool\"}}}}}" ;;"#;
     let f = Fixture::open(

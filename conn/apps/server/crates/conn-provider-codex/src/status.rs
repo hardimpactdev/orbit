@@ -65,7 +65,7 @@ const PREFERRED_DEFAULT_MODELS: [&str; 4] = [
 ];
 const DEFAULT_SERVICE_TIER: &str = "default";
 
-/// The model catalog from T3's bundled manifest (`tools/gen-model-catalog.mjs`).
+/// Conn’s bundled Codex model catalog.
 const MODEL_CATALOG: &str = include_str!("model_catalog.json");
 
 /// What the probe reads from the instance's `providerInstances` entry beyond the launch
@@ -815,9 +815,8 @@ fn catalog(now_ms: i64, manifest: &conn_provider::LiveManifest) -> Option<Value>
     Some(catalog)
 }
 
-/// A manifest's `providers.codex` in the shape of `model_catalog.json` (the mapping of
-/// `tools/gen-model-catalog.mjs`). `None` where `resolveProviderCatalog` returns `null`: a
-/// repeated slug, a missing profile, or a default that is not listed.
+/// Map `providers.codex` to the shape of `model_catalog.json`. Reject repeated slugs,
+/// missing profiles and defaults absent from the model list.
 fn resolve_catalog(section: &Value) -> Option<Value> {
     let profiles = section.get("profiles");
     let mut slugs: Vec<&str> = Vec::new();

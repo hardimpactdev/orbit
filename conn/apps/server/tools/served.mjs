@@ -1,5 +1,4 @@
-// What the Conn Server serves, read from its sources and its binary. Used by
-// tools/bump-report.mjs and crates/conn-server/tools/capabilities-check.mjs.
+// Read registered methods from source and the running server for the capability check.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";

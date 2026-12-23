@@ -1,9 +1,8 @@
 # conn-provider-codex
 
 The Codex provider for Conn Server. It drives `codex app-server` (JSON-RPC on stdio) and
-implements `Provider` and `Session` from `conn-provider`. Reference behaviour:
-`CodexAdapterV2.ts` in the upstream T3 checkout. `PROTOCOL.md` maps the protocol and the event
-mapping.
+implements `Provider` and `Session` from `conn-provider`. See `PROTOCOL.md` for the
+protocol and event mapping.
 
 ## Layout
 
@@ -18,7 +17,7 @@ mapping.
 | `mapper::subagents` | Subagents: `collabAgentToolCall`, `subAgentActivity`, child threads and turns |
 | `session`  | `Session`: one native thread per session, a driver task, the 50/400 ms text flushes |
 | `text_generation` | `Provider::generate_text`: `codex mcp list`, then `codex exec` (`CodexTextGeneration.ts`) |
-| `status`   | The status probe and the `ServerProvider` entry (`checkCodexProviderStatus`), with the model catalog from T3's manifest: the one the server accepted last (`conn_provider::LiveManifest`), else the bundled one (`model_catalog.json`, generated) |
+| `status` | The status probe and `ServerProvider` entry use the latest accepted manifest (`conn_provider::LiveManifest`) or the bundled `model_catalog.json`. |
 
 Ids, line framing and the process supervisor come from `conn-provider-support`.
 
@@ -38,7 +37,7 @@ most 32 frames) and delivered after it. If the process
 dies, open turns end as failed, and the next call starts a new process and resumes the thread
 (`thread/resume`).
 
-## Launch (matches the TS server)
+## Launch
 
 - **Instance settings:** `CodexProvider::for_instance` builds the provider for one
   `providerInstances` entry (`CodexConfig::with_instance`), as `CodexDriver.ts` 188-221 and
@@ -198,19 +197,8 @@ against 11.4 MiB with it off; no Codex process is left after it. The real CLI ad
 start and, for a ChatGPT account, up to 3 s for its catalog refresh, for one short-lived
 `codex app-server` process (not measured: no check runs the real CLI).
 
-Proof: `tools/probe-conformance/run.mjs` (in `tools/audit.sh`) runs T3's own function and
-ours against a stub `codex` (`stub-codex.mjs`) in 17 scenarios: disabled, missing binary (a
-path and a bare name on a PATH without it), an old CLI without `app-server`, a hang, a failed
-`initialize`, signed out with and without a home, ChatGPT with and without the cache refresh,
-an API key with custom models, Orbit's router, a failed `skills/list`, a model list that
-never answers, a failed usage read, and an instance with a `~` binary, launch arguments from
-its environment, a sensitive variable and an identity. All equal: the entry, and per run the
-argv, environment, folder, every stdin line (ids aside; the concurrent reads after
-`account/read` grouped by method, since their order is timing on both sides) and the signals
-it got. Both sides are
-sealed (T3's in `sealedNodeEnv` with the fetch guard; both probe with `PATH=/usr/bin:/bin`).
-The plan and effort labels and the preferred default models are copied by hand;
-`gen-model-catalog.mjs --check` (in `tools/audit.sh`) holds the catalog.
+The tests in `src/status.rs` cover model selection, CLI versions and applying a live
+manifest. Conn maintains [the bundled catalog](../../docs/upkeep.md#model-catalogs) by hand.
 
 Not ported, on purpose: the version advisory (a registry lookup), the managed setup mode and
 shadow homes, and the watch on `auth.json` that probes again after `codex login` outside T3
@@ -303,12 +291,8 @@ ordinary `turn/start`.
   `/mcp`, `conn-server/tests/codex_background_wait.rs` (with the idle reaper on a 300 ms
   limit).
 
-The notice text is `conn_provider_support::notification`, shared with Claude. Proof:
-conformance scenarios `subagentWake` and `commandWake` (T3's recordings with the child or the
-command moved behind the root turn's end, and a wake turn; T3's adapter offers are logged and
-compared with our events: text, notice, delivery; both servers send the same wake
-`turn/start`), the
-replay of all 21 recordings with `completionWake`, unit tests
+The notice text is `conn_provider_support::notification`, shared with Claude. Coverage
+includes recorded events with `completionWake`, the provider tests
 `a_command_that_ends_after_its_turn_wakes_the_agent_once`,
 `a_stopped_turns_command_asks_for_no_wake`, `a_closed_thread_ends_a_settled_turns_commands`,
 `a_subagent_wakes_its_parent_only_after_a_completed_root_turn`, and the engine's
@@ -320,56 +304,17 @@ replay of all 21 recordings with `completionWake`, unit tests
 - `turn.terminal` has no `failureItemOrdinal` or `retryStartedAt`: the trait has no field.
 - Capabilities switch off what is listed above.
 
-### Codex MCP and device comparison
+### Codex MCP and device coverage
 
-From `conn/apps/server`, use the prepared T3 checkout in a disposable copy or
-overlay. The harness writes a temporary test there. Set `CONN_T3_CHECKOUT` to
-that copy. Use the same sealed, offline debug example for both revisions.
-`CONN_CHECK_BINARIES`, when set, must contain `conn-provider-codex/conformance`.
+The tests in `src/context.rs` check the instructions sent in `additionalContext` against
+frozen samples with reviewed Conn changes. `src/launch.rs` checks the split between
+`conn` and `conn-direct`. The server integration tests exercise browser and device
+settings for main and child threads through a stub app-server.
 
 ```sh
 cargo test --locked --offline -p conn-provider-codex
-cargo build --locked --offline -p conn-provider-codex --example conformance
-node --test crates/conn-provider-codex/tools/conformance.test.mjs
-node crates/conn-provider-codex/tools/conformance.mjs mcp device
+cargo test --locked --offline -p conn-server --test mcp_shared_codex_runtime
 ```
-
-These two fresh turns use the simple fixture, Codex with `gpt-6-luna` and no
-explicit effort. Each side must capture one process, seven frames in order,
-a successful stub exit and one completed turn. The target also reads
-`supportsRestartSteerReceipts` from the adapter. This cached flag produces no
-app-server request. The example reports that it does not replay the read.
-Neither turn tests restart behavior, model decisions or live tool execution.
-
-The [reviewed fragments](testdata/mcp-context.json) cover T3
-`318b6bcd5274b74baa2c5803e60539405dd0f87c`. A string must appear on both
-sides. A pair gives the exact T3 and Conn text in that order. An empty string
-requires absence on that side. The device fragments follow the browser text
-only in `device`. The comparator consumes every fragment and requires both
-entries to end there. It checks key order, application kind and the 4,000-byte
-limit separately. Review changes by hand. Keep the original TS samples in
-`testdata/instructions.json` unchanged.
-
-| Area | Reviewed differences |
-| --- | --- |
-| Launch and identity | Each harness has its own parent PATH and HOME. Each child appends only its own `HOME/.local/bin`. T3 declares 0.1.16 at the target. Conn keeps 0.1.10. Both must send their declared version. |
-| MCP registration | `t3-code` and `t3-code-direct` correspond to `conn` and `conn-direct`. The first disabled or enabled tool is the product's thread wait tool, followed by `delegate_task`. The remaining server settings and headers are compared. |
-| Orchestration 01 | Conn uses its own names, files General threads under Orbit projects and forbids native timers for polling. Only already-requested children beyond native slots go to `delegate_task` for that reason. |
-| Orchestration 02 | Conn uses its thread tools, `conn_environment_links`, the destination environment's thread ID and `target.environmentId` for delegates. Orbit owns sessions and grants. Conn omits self-service linking, handoff, MCP configuration, app theme routing and sidebar changes. This provider change grants no Desktop access. |
-| Orchestration 03 | Conn spells out file paths and publication, keeps original local images within 10 MiB each and 25 MiB per inlined page, and prefers `preview_run` with snapshot and action fallback for multi-step work. |
-| Runtime | Conn names its own file viewer, uses `watch_pull_request`, bans native timers for PR waits and requires listed PR and CI tools. T3's user-requested forge CLI exception does not apply. |
-| Browser | Conn prefers multi-step runs and compact snapshots. Typing uses `submit: true` only for an intended Enter. Browser-off main threads omit both the preview bullet and browser tools. |
-| Device | Conn maps the listed `id` to `deviceId`, spells out bound commands, retry and session rules, and keeps device operation in the main thread. T3 tells a delegate to open the device. Conn children retain headless `html_preview` and ask the parent for publication, secrets and Desktop operations. |
-
-`RAW` keeps the product and harness differences visible, including the paired
-`t3_code_*` and `conn_*` keys. Bodies and header values stay redacted.
-`OPEN` means a comparison failed (exit 1). Incomplete evidence takes precedence
-(exit 2). The target has 18 RAW and zero OPEN rows per scenario. The historical
-`1068d8a6c6902353630c825fb45878b9c0ac43f1` comparison stays red with 7 OPEN
-in `mcp` and 8 in `device`. Both differ in PATH, the direct header,
-`threadSource` and four instruction entries. Device wording also differs.
-These are differences against the reviewed target. In particular, the old PR
-wording already agrees with Conn's listed-tool policy.
 
 ## Stop that Codex never confirms
 
@@ -409,42 +354,12 @@ Typed upstream definitions were measured and not used:
 ## Tests
 
 ```sh
-node crates/conn-provider-codex/tools/conformance.mjs  # the wire check
-node crates/conn-provider-codex/tools/gen-model-catalog.mjs --check
-node crates/conn-provider-codex/tools/probe-conformance/run.mjs
 cargo test -p conn-provider-codex                                                # offline
 cargo test -p conn-provider-codex live_ -- --ignored --test-threads=1 --nocapture  # real CLI
-node tools/capture-ts-events.mjs   # regenerate testdata, offline
 ```
 
-- `tools/conformance.mjs` (in `tools/audit.sh`) proves the launch and the wire equal to the
-  T3 server's. A stub `codex` (`tools/codex-stub.mjs`) records argv, environment, every stdin
-  line and the shutdown signals, and replays a recording. The same scenarios run through the
-  T3 server's real `CodexAdapterV2` spawn path and through this crate
-  (`examples/conformance.rs` replays the TS adapter's calls). It compares argv, the
-  environment, every frame, shutdown order and timing, and rollback and fork answers; for
-  every fixture with a Codex recording it also asserts each `expect_outbound` frame with the
-  TS replay driver's normalization. `elicitation` runs T3's approval recording with the
-  command approval swapped for a form elicitation. `login` starts each side with a stand-in
-  login shell (TS: `fixPath`; Rust: the start-up `hydrate`) and checks the `codex` found on its
-  `PATH` and the `PATH`, `__MISE_DIFF` and `JAVA_HOME` the child got. A subagent's model
-  reads are compared as a set (both servers send them from a background task; T3's test kit
-  answers them, so recordings never hold them). `subagentStop` cuts T3's `subagent_v2`
-  recording after the child's turn started and stops the run: both send `turn/interrupt` to
-  the root, then the child. `titleListed` and `titleFallback` run T3's own
-  `makeCodexTextGeneration().generateThreadTitle` and our `generate_text` (with T3's prompt
-  and schema): the `mcp list` and `exec` argv (temp files compared by their shape),
-  environment, folder, stdin bytes, schema file and answer must be equal. Known differences
-  are listed in it with their reason. `instanceSettings`, `instanceLaunchEnv` and
-  `titleInstance` give both sides the same `providerInstances` entry (launch args; an
-  environment with a plain, a sensitive and an originator value; `T3CODE_CODEX_LAUNCH_ARGS`
-  from the instance; a title with an instance environment). A `~` binary path is not run
-  there: the check keeps the shell's `HOME`, so it would point into the real home; a unit
-  test and the server's `instances-flow.mjs` (`homePath` with `~`) cover the expansion.
-  Rerun on every Codex CLI or pinned-commit change.
-- `src/replay_tests.rs` replays 21 of the TS test kit's 25 Codex recordings (all that do not
-  need rollback, fork or a transformed transcript; the six subagent recordings included) and compares every event with
-  the TS adapter's output for the same lines, after the normalizations listed there. Replies
+- `src/replay_tests.rs` replays recorded Codex sessions, including subagents, and checks
+  emitted events against the frozen results after the normalizations listed there. Replies
   to approvals and questions must equal the recorded frames.
 - `session::tests` drives a whole session against a scripted fake app-server: a turn, an
   approval, an interrupt, close and process exit.

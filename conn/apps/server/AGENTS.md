@@ -3,40 +3,32 @@
 Paths and commands here start in `conn/apps/server/`. Read `docs/status.md` first: it says what is proven, what is not, and what is left, in order.
 Update it with every merged step.
 
-The **Conn Server**: a Rust server for Conn clients. It serves the same client contract as the
-**upstream T3 server** with a far smaller
-memory footprint: about 4.5 MiB idle against about 300 MiB. The T3 server stays as upstream
-has it. This server is our own. One server runs in each Orbit container; never design for one
-shared server.
+Conn Server serves the desktop and iOS clients. Each Orbit container runs its own Rust server.
 
 Read `README.md` before you change code. It gives the crates, the three interfaces (Provider,
 Engine, method table), the wire, and the checks. Each crate has its own `README.md`.
 
 ## Rules
 
-1. **Own implementation.** Reproduce behaviour at three boundaries: the client contract,
-   `/mcp`, and the provider protocols. Read the TypeScript server to learn what a caller
-   expects, then design in Rust. Never translate the Effect code.
+1. **Own implementation.** Design in Rust around the client contract, `/mcp` and the
+   provider protocols. Check observable behavior with native tests and recordings.
 2. **Memory first.** One tokio thread, no worker pools. Blocking work runs on
    `spawn_blocking`, never on the runtime thread; `std::fs`, `std::process`, SQLite, `flock`
    and `fsync` count. No cache, buffer, map or queue that grows without bound. Measure before
    and after a change that holds state.
-3. **Providers: only the official way, and exactly as the T3 server does.** See
-   [Providers](#providers). A difference from the T3 server in how we start or talk to an
-   agent is a defect, not a design choice.
+3. **Use official provider interfaces.** Check launch and protocol changes against the
+   vendor's CLI or SDK. See [Providers](#providers).
 4. **Maintained crates.** Prefer a popular, actively maintained crate over our own code when
    its measured cost in binary size and memory is small and it fits the one-thread runtime.
    Check a crate's state on crates.io, not from memory. State each new dependency and why.
 5. **A panic stops the server** (`panic = "abort"`). No `unwrap`, `expect`, indexing or
    slicing on a path that outside input can reach: a client, a provider, `git` output, a file,
    a stored row. `unsafe` is forbidden in our code.
-6. **Parity is proven, not assumed.** Each feature has a check against the TypeScript server
-   or a recording of the real client. A method we do not serve stays unregistered and answers
+6. **Test each feature** with a native regression or a client recording.
+   A method we do not serve stays unregistered and answers
    "not supported". A capability is advertised only when the server serves it.
-7. **Drift is found by the audit.** The files once generated from the Conn monorepo are
-   hand-owned now (README.md, "Frozen files"). Upstream changes to their sources reach the
-   audit (`tools/audit.sh`, `tools/upkeep/followed-files.txt`), not CI. Change a frozen file
-   by hand, with a test.
+7. **Edit frozen files by hand.** Conn owns the files in [Frozen files](README.md#frozen-files).
+   Test each change. Follow the [catalog procedure](docs/upkeep.md#model-catalogs) for models.
 8. **Checks stay green.** Run `tools/check.sh` before you say that work is done. On a Mac it
    proves macOS only: the compiler and clippy never see code marked for Linux
    (`#[cfg(target_os = "linux")]`). CI runs the same checks on Linux, so read the CI result
@@ -48,37 +40,32 @@ Engine, method table), the wire, and the checks. Each crate has its own `README.
 
 ## Providers
 
-The T3 server is the specification for every provider: the executable, argv, environment,
-identity markers, the first handshake, every request we send, the system prompt text, and the
-shutdown. Follow it byte for byte where a provider can see it.
+Check the executable, arguments, environment, identity markers, handshake, requests,
+prompt text and shutdown against the supported vendor interface.
 
-| Provider | The official way, as the T3 server uses it | Here |
+| Provider | Official interface | Here |
 | --- | --- | --- |
-| Claude | Anthropic's Claude Agent SDK (`@anthropic-ai/claude-agent-sdk`), at the T3 server's version | `crates/conn-provider-claude` and the SDK host (`helpers/sdk-host`), a small Node program that the Rust server starts with the first session and stops after the last |
+| Claude | Anthropic's Claude Agent SDK (`@anthropic-ai/claude-agent-sdk`) | `crates/conn-provider-claude` and the SDK host (`helpers/sdk-host`), a small Node program that the Rust server starts with the first session and stops after the last |
 | Codex | `codex app-server`, JSON-RPC over stdio | `crates/conn-provider-codex` |
 | Cursor, OpenCode, Muse | The vendor's SDK | Not built. They go in the same Node helper. |
-| Grok, Kiro, fx, Antigravity, ACP registry | ACP (Agent Client Protocol) over stdio | `crates/conn-provider-acp`: Grok built and offered by the server (off until settings enable it, as in T3), with `/compact`, background work and subagents; Antigravity (the `agy` CLI) built and offered, off until settings enable it (gaps in the crate README); subagents carried over to a later turn, Kiro, fx and the registry not built. Proofs: its `tools/conformance.mjs`, `tools/antigravity-conformance.mjs`, `tools/probe-conformance.mjs`, the replay in `cargo test`, and the engine's fixture replay |
+| Grok, Kiro, fx, Antigravity, ACP registry | ACP (Agent Client Protocol) over stdio | `crates/conn-provider-acp` offers Grok and Antigravity (`agy`) when enabled in settings. See the crate README for coverage. |
 | Pi | | Out of scope. |
 
 - Never write a vendor SDK's private protocol by hand, and never set an SDK's identity markers
-  by hand. If the T3 server uses an SDK, we use that SDK.
+  by hand.
 - Never read, store or pass on a provider's credentials, and never call a provider's API from
   the server. Only the official binary or SDK does that.
-- Review SDK and CLI pin changes against the upstream provider checkpoint.
-- A change to a provider needs a comparison of what we send with what the T3 server sends for
-  the same input, from recordings or a stub executable. Reading the code is not proof.
+- Review CLI and SDK changes against vendor release notes. Exercise the affected behavior
+  with native replay tests or a recording stub. Keep a focused regression for each fix.
 - The Node helper is the SDK host, `helpers/sdk-host` (protocol in its `PROTOCOL.md`). It runs
   every vendor SDK; a new SDK provider is one more driver module there, not a second helper.
-- The proofs for Claude: `crates/conn-provider-claude/tools/conformance/run.sh` (a stub CLI
-  records argv, environment and stdin from both servers; they must be equal) and
-  `tools/t3-replay/run.sh` (the T3 server's own Claude transcripts against our session). Rerun
-  both on every SDK or CLI change, and after porting an upstream provider fix.
+- For Claude, install the pinned SDK in `helpers/sdk-host` and run the Claude provider tests
+  and the server's instance flow with recording stubs.
 
 ## Safety
 
 - **Never touch a real T3 home.** The `conn-server` binary's default base folder is `~/.t3`,
-  like `t3`. Every test, script and manual run passes `--state-dir <a temp folder>`. A
-  TypeScript server started for a comparison gets its own temp `T3CODE_HOME` and a free port.
+  like `t3`. Every test, script and manual run passes `--state-dir <a temp folder>`.
 - Never change Claude, Codex or other provider settings or credentials on the machine, and
   never read them, nor `gh` or `git` settings, in a check. **The canary check holds this
   rule**: `tools/canary.mjs`, the last check in `tools/check.sh`. Every check runs with a
@@ -115,17 +102,15 @@ shutdown. Follow it byte for byte where a provider can see it.
   skill in a PR when you find a new build or disk pitfall.
 - Stop every process you start, by PID. Never `killall` or `pkill`.
 - Never read or change the working tree of a shared Conn checkout. Work in your own checkout
-  or worktree. Give the audit a dedicated upstream checkout for its temporary adapter tests.
+  or worktree.
 
 ## Commands
 
 ```sh
 tools/check.sh                                   # every check that needs no model or TypeScript
-CONN_T3_CHECKOUT="$(tools/t3-checkout.sh --install)" && export CONN_T3_CHECKOUT
-tools/audit.sh                                   # optional upstream provider comparisons
+cargo test --locked --offline -p conn-provider-acp -p conn-provider-claude -p conn-provider-codex
 cargo run -p conn-server -- --state-dir /tmp/conn-state <dir>   # sealed; <dir> is a project; CONN_UNSEALED=1 for a real login
 (cd helpers/sdk-host && npm ci)                  # once, so Claude can run from a checkout
-crates/conn-provider-claude/tools/conformance/run.sh
 ```
 
 `tools/check.sh` runs format, clippy with warnings as errors, the tests, the decode check,
@@ -144,14 +129,12 @@ Keep provider instructions and composer context in sync.
   and drains asynchronously; drop joins synchronous commit execution before it returns. Keep
   the commit callback independent of Tokio and provider state; SQLite interrupt alone is not
   a commit fence.
-- Run native checks in `apps/server`. The optional provider audit reads a separate,
-  pinned checkout of upstream T3 through `CONN_T3_CHECKOUT`. Its checkpoint and commands
-  are in `docs/upkeep.md`.
+- Run native checks in `apps/server`.
 - Generated files: `crates/conn-gateway-api/src/{types,ops}.rs`, from Orbit's
   `docs/openapi.json` and the crate's `operations.txt`; never edit them by hand. The
   contract, the `/mcp` catalog and texts, the upstream tables and the instruction texts are
   hand-owned (README.md, "Frozen files").
-- `docs/upkeep.md` says how the Conn Server follows upstream and what to do when a check is red.
+- `docs/upkeep.md` covers catalog updates and troubleshooting failed checks.
   `docs/scope.md` says what the server serves and what it skips by decision.
 
 ## Where things go
@@ -164,11 +147,10 @@ Keep provider instructions and composer context in sync.
 | A part that must stop | one line in `stop_in_order` in `crates/conn-server/src/serve.rs` | say why it sits where it does |
 | An engine command or event | `crates/conn-engine` (`commands/`, `runner.rs`, `store/`) | prove it with an engine test |
 | An `/mcp` tool | `crates/conn-mcp/src/tools/` and its row in the hand-owned catalog | a `conn-mcp` test |
-| A provider | a crate that implements `Provider` and `Session` from `crates/conn-provider`; shared parts go in `crates/conn-provider-support` | replay tests against the T3 adapter's events, and the comparison in [Providers](#providers) |
+| A provider | a crate that implements `Provider` and `Session` from `crates/conn-provider`; shared parts go in `crates/conn-provider-support` | native session replay and status tests (see [Providers](#providers)) |
 | A settings rule | `crates/conn-server/src/settings.rs` | a test there |
 | A capability or `ServerConfig` flag | `capabilities` / `config_flags` in `crates/conn-server/src/environment.rs`; a capability also has its row in `crates/conn-server/tools/capabilities.json` | advertise only what the server serves. The `capabilities` check fails when a registered method's capability is off without a reason, or one is on with nothing registered; it does not read the `ServerConfig` flags |
 | A source control rule the engine needs too | `crates/conn-source-control-core`: text in, text out | the engine depends on no feature crate |
-| A part that follows upstream files | a pathspec in `tools/upkeep/followed-files.txt` | the audit's report (`tools/bump-report.mjs`) then prints that part's upstream commits |
 | A helper two crates need (time, hex, base64, HMAC, atomic file write, ids) | `crates/conn-support`: small shared helpers (`base64`, `sha2`, `uuid`, `getrandom`, etc.), no async, no state | a test there |
 | A dependency | the workspace `Cargo.toml` | state why and what it costs; `cargo deny` must pass |
 

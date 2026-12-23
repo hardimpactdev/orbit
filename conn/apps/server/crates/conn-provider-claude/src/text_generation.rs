@@ -9,7 +9,7 @@
 //! `structured_output` of the JSON envelope (or of the last `result` message of a list).
 //! An investigating request (a review guide) gets read-only tools in place of `--tools ""`
 //! (`--tools`, `--allowedTools`, `--disallowedTools`, `--setting-sources ""`) and its own
-//! deadline; `probe-conformance` compares its argv with T3's.
+//! deadline.
 //!
 //! The environment is the Claude process environment (`mergeClaudeProcessEnvironment`, then
 //! `makeClaudeEnvironment`). An image title uses a stream-json user message and falls back to text when the CLI rejects it.

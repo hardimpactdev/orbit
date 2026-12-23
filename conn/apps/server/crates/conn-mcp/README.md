@@ -281,8 +281,7 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
 - `conn_environment_links` is hidden only where the server has no peer links, an inert copy
   (`src/links-hidden.txt`). There is no Labs setting for it. Orbit handles node grants and
   sessions; agents cannot create or forget links, so
-  `conn_environment_unlink` is not served (it stays in `fixtures/t3-tool-names.txt` and
-  `tools/upkeep/mcp-tools.json`, which follow T3).
+  `conn_environment_unlink` is absent from the served tools.
   `conn_environment_preferences_update` patches the settings; `conn_environment_read` reports them
   over T3's defaults (`src/preference-defaults.json`).
 - Remote delegation (`src/remote_tasks.rs`, T3's `RemoteDelegation.ts`): `delegate_task` with
@@ -386,8 +385,7 @@ is the cost that grows. It also always answers over SSE. Ours is about 300 lines
   flow including idempotent launch and send; read-only clients; an agent's credential, its
   delegated task and its wake; every result checked against the tool's TS `outputSchema`; the
   catalog equal to `fixtures/ts-tools-list.json`; bounded credentials and sessions.
-- Upstream changes to the T3 toolkits reach the audit's report through
-  `tools/upkeep/followed-files.txt`; port them by hand.
+- Edit the tool catalog by hand and test each changed schema and handler.
 
 ## Agent wiring
 

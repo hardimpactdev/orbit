@@ -225,35 +225,23 @@ that list.
   "Reply with OK." to one model. A thread title is generated for the first message of a thread
   launched with `generateTitle`, and on `regenerateTitle`, when the title model
   (`textGenerationModelSelection`, or the project's override) is a text generator.
-- **Agent title models.** The default title model is Codex, and Claude can be chosen; the T3
-  server then asks that provider's CLI or SDK (`ClaudeTextGeneration.ts`,
-  `CodexTextGeneration.ts`, also Antigravity, Grok and OpenCode). This server asks the
-  provider instance through `Provider::generate_text` (the prompt, T3's output schema text
-  generated as `TITLE_OUTPUT_SCHEMA`, the whole selection, the thread's folder and its image
-  attachments). Codex implements it (`codex mcp list`, then `codex exec`, as T3; proven by the
-  Codex conformance check, `titleListed` and `titleFallback`). A provider that does not
-  (Claude, for now, and Grok) fails the request without a call: a first title keeps its seed
-  (a short `titleRegeneration` shows), a regenerate reports "This server generates titles
-  only with a text generator. Choose one as the title model in Settings." Not built: T3's
-  fallback to another provider when the chosen one is unusable
-  (`fallbackTextGenerationModelSelection`).
+- **Agent title models.** When the selection names a provider, the server sends the prompt,
+  output schema, model selection, working folder and image attachments through
+  `Provider::generate_text`. Codex runs `codex mcp list --json` before `codex exec`.
+  Claude uses its CLI. Grok and Antigravity use ACP. If the provider cannot generate
+  text, the first title keeps its seed and a manual regeneration reports an error.
 - **The key.** In the T3 server's secret store, `<state>/secrets/text-generator-<b64url
   id>-<b64url "apiKey">.bin`, as every settings secret (see `docs/conn-only-areas.md`,
   "Settings secrets"). A secret provider reference cannot be read (no secret provider here)
   and fails with T3's `SettingsSecretUnresolvedError` text. Only the request header holds the
   key (`conn_source_control::Secret`); no `Debug`, error or log shows it.
-- **Proofs.** 22 unit tests (the cases of `TextGenerators.test.ts` on a loopback stub, the
-  title retries on a paused clock, the project override); the client's decoders accept both
-  answers (`effect-client.mjs`, until the TypeScript checks were removed); `textgen-diff.mjs`
-  (in `tools/audit.sh`) runs T3's own code and
-  ours against one loopback stub: 102 comparisons of answers, request method, path, headers
-  and body bytes, prompts, thread contexts, sanitized titles and the model order.
+- **Tests.** `cargo test -p conn-text-generation` exercises the request shapes on a loopback
+  stub, title retries on a paused clock and the project override.
 - **Headers.** Each request carries what Node's fetch adds for the T3 server: `accept: */*`,
   `accept-language: *`, `sec-fetch-mode: cors`, `user-agent: node`, `accept-encoding: gzip,
   deflate`, `connection: keep-alive` (this client still opens one connection per request).
   A gzip or deflate answer (zlib or raw) is decoded off the runtime thread; more than 8 MiB
-  after decoding reads as an answer it could not read. `textgen-diff.mjs` compares all
-  headers but `host` and `content-length`, and has gzip, deflate and raw deflate answers.
+  after decoding reads as an answer it could not read.
 - **Title context.** Assistant quotes (`[Assistant quote](t3-citation://v1/...)`) become their
   text and comment (`assistantCitationsToPlainText`, `text_generation/citations.rs`).
 - **Fallback.** None is needed here: T3 falls back to another model only when the chosen

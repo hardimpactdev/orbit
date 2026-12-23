@@ -1,14 +1,13 @@
 #!/usr/bin/env node
-// A stub ACP agent for the conformance check. A wrapper script runs it as
+// A recording ACP agent. A wrapper script runs it as
 // `node acp-stub.mjs --stub-config <file> <the client's argv...>`.
 //
 // It records, to the config's `log` (one JSON line each): its argv, environment and working
-// folder; every stdin line exactly as written; the end of stdin; signals. It answers by
-// running the T3 server's own replay agent (`apps/server/scripts/acp-replay-agent.ts`) on the
-// config's transcript, so the client sees the recorded agent. No real agent starts.
+// folder, stdin lines, end of stdin and signals. The configured replay agent answers
+// from the transcript.
 //
-// Two processes, so a close is always recorded. Both servers end an ACP agent with SIGKILL to
-// its process group right after they end its stdin; a recorder inside that group could die
+// Two processes keep the recording alive when the client sends SIGKILL to
+// its process group after closing stdin. A recorder inside that group could die
 // before it saw the end of input, and the record would depend on the machine's load.
 // - The stub (the client's child, in the client's process group) records its start and the
 //   signals it can catch, and starts the worker.
@@ -66,7 +65,7 @@ function worker() {
       // The workspace as the recording's `<workspace>` stands for it: the config's, when the
       // caller knows the path as the server wrote it (a temp folder can differ from its real path).
       T3_ACP_REPLAY_WORKSPACE: config.workspace ?? process.cwd(),
-      // A flavor without T3 replay fixtures answers with T3's mock agent in its profile.
+      // A mock agent can take extra settings for the requested profile.
       ...(config.agentEnv ?? {}),
     },
     stdio: ["pipe", "pipe", "inherit"],

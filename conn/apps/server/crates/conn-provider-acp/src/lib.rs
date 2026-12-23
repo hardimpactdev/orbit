@@ -183,7 +183,7 @@ async fn initialize_probe_in(
     }
 }
 
-/// A T3 replay step releases the actual deferred-finalize timer the adapter scheduled.
+/// Lets a replay step release the deferred-finalize timer the adapter scheduled.
 #[cfg(feature = "fixture-replay")]
 pub type DeferredFinalizeGate =
     tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>;
@@ -201,12 +201,10 @@ pub struct AcpConfig {
     /// The server's workspace (`host.paths.cwd`), where `grok inspect` looks for skills.
     pub workspace_cwd: Option<PathBuf>,
     /// `ACP_TEXT_FLUSH_INTERVAL` (50 ms): streamed text that changed after its first emission
-    /// goes out this long later. `None` holds it until its segment closes, as T3's paused test
-    /// clock does; only replays of T3's fixtures set that.
+    /// goes out this long later. Replays use `None` to hold text until its segment closes.
     pub text_flush_interval: Option<Duration>,
     /// `ACP_DEFERRED_FINALIZE_DEBOUNCE` (3 s): a turn whose background work ended finalizes
-    /// this long after the last change. Replays of T3's fixtures shorten it, as T3's test
-    /// clock skips it.
+    /// this long after the last change. Replays shorten the delay.
     pub finalize_debounce: Duration,
     #[cfg(feature = "fixture-replay")]
     pub deferred_finalize_gate: Option<DeferredFinalizeGate>,
@@ -615,7 +613,7 @@ impl Provider for AcpProvider {
     }
 }
 
-/// For the conformance example and the replay tests: T3 call inputs as trait inputs.
+/// Convert recorded calls to trait inputs for replay tests and memory measurements.
 #[doc(hidden)]
 pub mod testing {
     use conn_contract::from_json;

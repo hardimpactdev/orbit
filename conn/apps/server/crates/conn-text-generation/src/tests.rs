@@ -105,6 +105,44 @@ async fn a_turned_off_generator_fails_without_a_call() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn keyless_model_list_sends_fetch_headers_and_normalizes_model_ids() {
+    let stub = Stub::start(|_| {
+        let reply = json!({"data": [
+            {"id":" b "}, {"id":"A","name":"Model A"}, {"id":""}, {"id":"a-1"}
+        ]});
+        (200, reply.to_string())
+    })
+    .await;
+    let f = fixture("keyless", generator(&stub.base, json!({})));
+    let list = f
+        .generators
+        .list_models(input(json!({"id":ID})))
+        .await
+        .unwrap();
+    assert_eq!(
+        conn_contract::to_json(&list.models),
+        json!([{"id":"A","name":"Model A"}, {"id":"a-1","name":"a-1"}, {"id":"b","name":"b"}])
+    );
+    let sent = stub.taken();
+    let [request] = sent.as_slice() else {
+        panic!("expected exactly one model list request");
+    };
+    assert_eq!(request.method, "GET");
+    assert_eq!(request.path, "/v1/models");
+    assert_eq!(request.header("authorization"), None);
+    for (name, value) in [
+        ("accept", "*/*"),
+        ("accept-language", "*"),
+        ("sec-fetch-mode", "cors"),
+        ("user-agent", "node"),
+        ("accept-encoding", "gzip, deflate"),
+        ("connection", "keep-alive"),
+    ] {
+        assert_eq!(request.header(name), Some(value), "{name}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn lists_once_per_config_following_anthropic_pages_until_refreshed() {
     let stub = Stub::start(|request| {
         assert!(request.path.starts_with("/v1/models?limit=1000"), "{}", request.path);

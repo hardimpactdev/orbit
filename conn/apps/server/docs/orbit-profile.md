@@ -161,8 +161,8 @@ for Claude and Codex, so the binary, home, launch arguments, environment and `en
 container's settings name did not apply, and the task copies' `claudeLow` … `claudeMax`
 instances did not exist. They are built now, from the settings written before the first
 start and again on each change, as the T3 server builds them [code,
-`R/crates/conn-server/src/instances.rs`; proof, `R/crates/conn-server/tools/instances-flow.mjs`
-and the Claude and Codex conformance checks]. Claude also uses each instance’s `customModels`
+`R/crates/conn-server/src/instances.rs`; proof, `R/crates/conn-server/tools/instances-flow.mjs`].
+Claude also uses each instance’s `customModels`
 for model discovery and selection and applies its `autoCompactWindow` when starting a query.
 
 **Closed on 2026-11-15: the Codex status probe.** Each Codex instance is probed as the T3
@@ -171,9 +171,8 @@ server probes it: its own `codex app-server` with its binary, home and environme
 bad `CODEX_HOME` or a signed-out account now shows in the provider list, not at the first
 turn; in a container the entry is `ready` with the router as its endpoint and no usage. The
 probe's process ends after it; an idle container starts no Codex process [code,
-`R/crates/conn-provider-codex/src/status.rs`; proof,
-`R/crates/conn-provider-codex/tools/probe-conformance/run.mjs`, 17 of 17 equal, and
-`instances-flow.mjs`]. Also on 2026-11-15: a Stop that abandons a Codex start stops the turn
+`R/crates/conn-provider-codex/src/status.rs` and its tests, `instances-flow.mjs`].
+Also on 2026-11-15: a Stop that abandons a Codex start stops the turn
 when its `turn/start` reached Codex anyway (Nick's decision; the T3 server leaves it running).
 
 **The brief's facts, checked against Orbit's code and docs:**
@@ -241,8 +240,8 @@ verdicts per item: **C** for a container and **H** for a host (the Mac with the 
 and the headless mini). The full per-item tables are in appendices A to C. They are
 checked against `R/crates/conn-contract/methods.json`, the running method table
 (`R/crates/conn-server/src/table.rs`, built by `serve`), `R/crates/conn-mcp/tools.implemented`
-and the router (`R/crates/conn-server/src/http.rs` and `src/routes/`). HTTP contract names
-come from `R/tools/upkeep/http-routes.json`. Served counts describe this tree; C/H verdicts
+and the router (`R/crates/conn-server/src/http.rs` and `src/routes/`). Served counts describe
+this tree. C/H verdicts
 and size measurements retain the dated research framing. The current contract also has
 `server.getSettings`, which is unserved and unclassified here; only the full-parity total
 includes it. Section 11 proposes what to hide or remove, independently of what is served.
@@ -555,8 +554,7 @@ musl build is 22.9 MB at `958e748` [measured, Beast, 2026-11-15]; it was 15.7 MB
 
 ## 6. Upkeep, with numbers
 
-**Method.** `R/tools/upkeep/churn.mjs` (added with this document) reads
-`tools/upkeep/followed-files.txt`. It counts non-merge commits and changed lines (added plus
+**Method.** The study counted non-merge commits and changed lines (added plus
 deleted), with test files left out, over the 30 days before the pin (2026-10-15 to
 2026-11-14). The monorepo's history is complete (not shallow). The totals are 5,772
 non-merge commits in 30 days, about 192 a day; 96 of them are from ForkBot [measured].

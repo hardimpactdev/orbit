@@ -1074,7 +1074,7 @@ impl<E: Env> Mapper<E> {
             Inbound::Notification { method, params } => {
                 // Thread-level frames do not adopt: a resumed thread reports the previous
                 // turn's token usage before the new turn starts, and that turn id must not
-                // bind the new turn (found by the conformance check, `provider_thread_resume`).
+                // bind the new turn (see the `provider_thread_resume` recording).
                 if method != "turn/started" && !method.starts_with("thread/") {
                     self.adopt_pending(&params, &mut out);
                 }

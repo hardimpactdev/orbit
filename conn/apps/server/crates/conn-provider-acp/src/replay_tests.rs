@@ -1,13 +1,8 @@
-//! The T3 test kit's ACP transcripts through our whole session, against an in-memory agent
-//! that applies T3's replay rules (`replay_agent`), and the events compared with what T3's
-//! adapter emitted for the same transcript.
+//! Replay the checked-in ACP transcripts through the whole session with an in-memory agent.
 //!
-//! `testdata/<flavor>/<fixture>.json` comes from `tools/capture-ts-events.mjs`: the
-//! transcript as T3's harness handed it to its replay agent, every adapter call the
-//! orchestrator made, and every event. The test replays those calls in order: each waits until
-//! the agent and the session are idle, as the orchestrator waits for the events that cause
-//! it. Streamed text is held until its segment closes (`flush_interval: None`), as T3's paused
-//! test clock holds it.
+//! Each `testdata/<flavor>/<fixture>.json` holds the transcript, adapter calls and expected
+//! events. Replay calls in order, waiting for the agent and session to settle between calls.
+//! Hold streamed text until its segment closes (`flush_interval: None`).
 //!
 //! Normalized before comparing (both sides): timestamps become `<now>` (T3's test clock and
 //! ours differ); the random uuid in runtime request and plan ids becomes `<uuid>`.

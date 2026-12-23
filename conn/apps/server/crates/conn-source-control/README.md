@@ -156,10 +156,7 @@ selectors, project predicates and thread link keys. URLs use the WHATWG parser (
 Unclaimed remotes use T3's `unknownRemoteProvider` fallback. Local paths have no host.
 GitHub's `/owner/repo/pull/number` URL parser still accepts any HTTP host, as T3 does.
 
-Until the TypeScript checks were removed, `registry-diff.mjs` compared this registry with T3's
-own GitHub definition and core code on every GitHub test literal and a fixed grid. Upstream
-changes to GitHub and core now reach the audit's report through
-`tools/upkeep/followed-files.txt`.
+Exercise registry changes with `cargo test -p conn-source-control`.
 
 ## Provider detection
 

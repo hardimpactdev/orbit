@@ -1,8 +1,7 @@
-//! The live heap one idle ACP session holds on our side: a Grok session against the stub agent
-//! of `tools/conformance.mjs`, after one finished turn.
+//! Measure one idle Grok session against a stub agent after a finished turn.
 //!
-//! `node crates/conn-provider-acp/tools/conformance.mjs --keep simple` keeps a work folder with
-//! a `plan.json`; then
+//! Each entry in the plan’s `scenarios` array needs `name`, `golden` (recording path),
+//! `workspace` and `binary` (stub agent path).
 //! `cargo run -p conn-provider-acp --example idle_memory -- <work>/plan.json [scenario]`.
 //!
 //! Prints the live heap bytes before the session opens, while it is idle after the turn, and

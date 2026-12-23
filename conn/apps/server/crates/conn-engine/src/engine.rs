@@ -90,14 +90,12 @@ pub struct EngineConfig {
     /// batch children of a bound thread, Phase 2G-3). On by default since activation (2G-8);
     /// set it to `false` to refuse new bindings. Saved bindings resolve either way.
     pub folder_launch: bool,
-    /// Laid over every turn's runtime policy, as T3's `RuntimePolicy.layerWithOverride`. The
-    /// server sets none; the T3 fixture replay sets the fixture's policy.
+    /// Optional policy overrides for every turn. The server leaves these unset.
     pub runtime_policy_override: Option<RuntimePolicyOverride>,
-    /// Sees every live command output chunk as `(turn item id, chunk)`, as T3's test kit taps
-    /// `CommandOutputHub.append`. The server sets none.
+    /// Observes each live command output chunk as `(turn item id, chunk)` during tests.
     pub command_output_tap: Option<CommandOutputTap>,
-    /// Every stored timestamp and the idle release read it. Default: the system clock. A
-    /// replay sets a [`crate::ManualClock`], as T3's tests run on Effect's `TestClock`.
+    /// Stored timestamps and idle release use the system clock unless a test supplies a
+    /// [`crate::ManualClock`].
     pub clock: Arc<dyn crate::Clock>,
     /// The zone a command time without one is read in, as V8 reads the host's zone once at
     /// start. Default: the system's.
@@ -972,8 +970,7 @@ impl SqliteEngine {
     }
 
     /// One page of the whole event log after `after`, oldest first, as
-    /// `OrchestrationV2StoredEvent` rows. For tools that check the log against T3's own
-    /// assertions (the `t3_fixture_replay` example); clients read the streams.
+    /// `OrchestrationV2StoredEvent` rows. Clients read the streams.
     pub async fn stored_events(&self, after: u64, limit: usize) -> Result<Vec<Value>, String> {
         self.inner
             .read(move |store| store.stored_events_after(after, limit))
@@ -981,8 +978,6 @@ impl SqliteEngine {
     }
 
     /// Whether the provider accepted the run's turn start (`Session::start_turn` returned).
-    /// The fixture replay waits for it where T3's harness waits for a running provider turn,
-    /// which T3 stores only after the start was accepted.
     pub async fn run_start_accepted(&self, run_id: &str) -> bool {
         let run_id = run_id.to_owned();
         self.inner

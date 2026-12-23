@@ -64,7 +64,7 @@ function runtimeVariables() {
   };
 }
 
-/** Also hides upstream host CLIs: comparisons still start the full T3 server. */
+/** Provider and host executables excluded from the sealed PATH. */
 export const HOST_CLIS = [
   "claude", "codex", "grok", "gh", "glab", "fj", "tea", "az", "cafe", "origin",
   "cursor-agent", "opencode", "kiro-cli", "jj",
@@ -131,7 +131,7 @@ export function sealedEnvTemp() {
 }
 
 /**
- * The environment for T3's own code that a proof runs (vitest in the upstream checkout): only
+ * Node tools and the SDK host inherit only
  * `RUNTIME_VARIABLES` from the shell, a fresh HOME and a stand-in shell, so no `ANTHROPIC_*`,
  * `CLAUDE_*`, token or other variable of the shell reaches it, and `os.homedir()` finds no
  * real home. `dir` must be a fresh temp folder the check removes.
@@ -182,7 +182,7 @@ export function cargoBuildEnv(dir) {
  * What cargo sets for a binary it runs, and what libtest and std read: these pass the cargo
  * runner (`tools/cargo-runner.mjs`). No `CARGO_HOME`, no registry token. Also macOS's
  * `__CF_USER_TEXT_ENCODING` (uid and text encoding): without it the system adds it to the
- * binary's children, and the conformance checks see a variable the parent never had.
+ * binary's children, changing the environment a recording stub sees.
  */
 const CARGO_RUN_VARIABLE =
   /^(__CF_USER_TEXT_ENCODING|CARGO|CARGO_(PKG_\w+|BIN_\w+|CRATE_NAME|MANIFEST_DIR|MANIFEST_PATH|PRIMARY_PACKAGE|TARGET_TMPDIR)|RUST_(BACKTRACE|LIB_BACKTRACE|LOG|MIN_STACK|TEST_\w+)|DYLD_FALLBACK_LIBRARY_PATH|LD_LIBRARY_PATH)$/;
