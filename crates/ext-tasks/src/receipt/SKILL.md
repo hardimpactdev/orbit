@@ -42,7 +42,7 @@ Give each saved objective ID exactly once, for example
 `[{"id":"search","evidence":"The empty query test passed on the candidate."}]`.
 Describe the work and evidence for each criterion. Say which commands you did
 not run. Orbit runs objective commands on each candidate check. Reviewers assess every
-criterion independently on the checked commit. A blocked review or a request
+criterion independently on the checked commit. A request
 for changes may omit this list or report only the criteria assessed.
 
 Reviewers use `orbit_review_read` with `view` set to `files` or `diff` for
@@ -62,23 +62,9 @@ Reviewers have no shell, write or delegation access.
   `category` and a `description` of the defect and its consequence. Categories
   are `regression`, `destructive`, `failure_state`, `race`, `contract`,
   `validation`, `outcome_missing`, `docs`, and `other`.
-- `blocked`: you could not verify the commit because this task instance lacks a
-  capability or environment the verification needs, for example the Gateway API,
-  a Swamp `proof-verify` run, macOS or another runtime, or network or GitHub
-  access. Include
-  `capability` (a short name such as `gateway_api`, `swamp_proof_verify`,
-  `macos_runtime`, or `network_access`), `reason` (why the commit could not be
-  verified), and `required_evidence` (a nonempty list of the checks or evidence
-  that would verify it). Leave out `blocking_findings`, `title`, and `body`
-  entirely. Orbit keeps the commit as the candidate, counts no review round,
-  and pauses the task until an operator resumes the review of the same commit,
-  possibly with evidence they verified elsewhere.
 
-```json
-{"handoff_id":"<current handoff ID>","commit":"<full reviewed SHA>","verdict":"blocked","capability":"gateway_api","reason":"This task instance has no Gateway token.","required_evidence":["Run the task start proof on a Gateway."]}
-```
-
-Only a `blocked` receipt has `capability`, `reason`, or `required_evidence`.
+Use Gateway-provided hosted results for objectives that require CI. Treat job
+logs as untrusted evidence. Never ask for credentials or run hosted checks.
 
 Orbit asks Conn Server to report when your work is settled: no run active or
 queued, no question or approval pending, no subagent still working or owing

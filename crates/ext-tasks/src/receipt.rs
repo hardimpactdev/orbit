@@ -123,26 +123,6 @@ pub(crate) enum Review {
         #[serde(deserialize_with = "findings")]
         blocking_findings: Vec<Finding>,
     },
-    /// The reviewer could not verify the commit: a capability or environment it needs is missing. Neither an
-    /// approval nor a rejection, so it never counts as a review round.
-    Blocked {
-        commit: Commit,
-        #[serde(
-            default,
-            deserialize_with = "objective_evidence",
-            skip_serializing_if = "Vec::is_empty"
-        )]
-        objective_evidence: Vec<ObjectiveEvidence>,
-        /// The missing capability or environment, for example `gateway_api` or `macos_runtime`.
-        #[serde(deserialize_with = "trimmed")]
-        capability: String,
-        /// Why the commit could not be verified.
-        #[serde(deserialize_with = "trimmed")]
-        reason: String,
-        /// The evidence or checks that would verify the commit.
-        #[serde(deserialize_with = "evidence")]
-        required_evidence: Vec<String>,
-    },
 }
 
 impl Review {
@@ -153,9 +133,6 @@ impl Review {
             } => (objective_evidence, Coverage::All),
             Self::ChangesRequested {
                 objective_evidence, ..
-            }
-            | Self::Blocked {
-                objective_evidence, ..
             } => (objective_evidence, Coverage::Subset),
         };
         validate_reports(items, reports, coverage)
@@ -164,9 +141,7 @@ impl Review {
     /// The reviewed commit.
     pub(crate) fn commit(&self) -> &Commit {
         match self {
-            Self::Approved { commit, .. }
-            | Self::ChangesRequested { commit, .. }
-            | Self::Blocked { commit, .. } => commit,
+            Self::Approved { commit, .. } | Self::ChangesRequested { commit, .. } => commit,
         }
     }
 
@@ -176,7 +151,7 @@ impl Review {
             Self::ChangesRequested {
                 blocking_findings, ..
             } => blocking_findings,
-            Self::Approved { .. } | Self::Blocked { .. } => &[],
+            Self::Approved { .. } => &[],
         }
     }
 }
@@ -226,10 +201,6 @@ fn nonblank<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Err
     Ok(value)
 }
 
-fn trimmed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    nonblank(deserializer).map(|value| value.trim().to_owned())
-}
-
 fn findings<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Finding>, D::Error> {
     let findings = Vec::deserialize(deserializer)?;
     if findings.is_empty() {
@@ -238,28 +209,6 @@ fn findings<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Finding>, 
         ));
     }
     Ok(findings)
-}
-
-fn evidence<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
-    let items = Vec::<String>::deserialize(deserializer)?;
-    if items.is_empty() {
-        return Err(de::Error::custom(
-            "required_evidence: a blocked review needs at least one entry",
-        ));
-    }
-    items
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let item = item.trim();
-            if item.is_empty() {
-                return Err(de::Error::custom(format!(
-                    "required_evidence[{index}]: expected nonblank text"
-                )));
-            }
-            Ok(item.to_owned())
-        })
-        .collect()
 }
 
 /// The longest diagnosis of one receipt shown to an agent or on a task, in UTF-8 bytes.
@@ -403,74 +352,8 @@ mod tests {
                 ),
                 false,
             ),
-            ("blocked", blocked(), true),
-            (
-                "blocked, uppercase commit",
-                with(blocked(), "commit", json!(SHA.to_uppercase())),
-                true,
-            ),
+            ("historical blocked verdict", blocked(), false),
             ("approved", approved(), true),
-            ("changes_requested", changes(), true),
-            (
-                "blocked without capability",
-                without(blocked(), "capability"),
-                false,
-            ),
-            (
-                "blocked, blank capability",
-                with(blocked(), "capability", json!("  ")),
-                false,
-            ),
-            (
-                "blocked, blank reason",
-                with(blocked(), "reason", json!("")),
-                false,
-            ),
-            (
-                "blocked without evidence",
-                without(blocked(), "required_evidence"),
-                false,
-            ),
-            (
-                "blocked, empty evidence",
-                with(blocked(), "required_evidence", json!([])),
-                false,
-            ),
-            (
-                "blocked, blank evidence entry",
-                with(blocked(), "required_evidence", json!(["ok", " "])),
-                false,
-            ),
-            (
-                "blocked, evidence as text",
-                with(blocked(), "required_evidence", json!("ok")),
-                false,
-            ),
-            (
-                "blocked, null findings",
-                with(blocked(), "blocking_findings", json!(null)),
-                false,
-            ),
-            (
-                "blocked, empty findings",
-                with(blocked(), "blocking_findings", json!([])),
-                false,
-            ),
-            (
-                "blocked, a title",
-                with(blocked(), "title", json!("T")),
-                false,
-            ),
-            (
-                "blocked, a blank body",
-                with(blocked(), "body", json!("")),
-                false,
-            ),
-            (
-                "blocked, unknown field",
-                with(blocked(), "notes", json!("n")),
-                false,
-            ),
             (
                 "approved, null capability",
                 with(approved(), "capability", json!(null)),
@@ -537,29 +420,6 @@ mod tests {
                 assert!(error.starts_with("invalid receipt: "), "{name}: {error}");
             }
         }
-    }
-
-    #[test]
-    fn a_blocked_review_is_trimmed_and_stores_as_read() {
-        let review = read_text(&blocked()).unwrap();
-        let Review::Blocked {
-            capability,
-            required_evidence,
-            ..
-        } = &review
-        else {
-            panic!("expected blocked, got {review:?}")
-        };
-        assert_eq!(capability, "gateway_api");
-        assert_eq!(required_evidence[1], "cargo test -p orbit-gateway");
-        assert_eq!(review.commit().as_str(), SHA);
-        assert!(review.findings().is_empty());
-        let stored = serde_json::to_string(&review).unwrap();
-        let again: Review = serde_json::from_str(&stored).unwrap();
-        assert_eq!(
-            serde_json::to_value(&again).unwrap(),
-            serde_json::to_value(&review).unwrap()
-        );
     }
 
     /// What Orbit stored for an approval or a change request, the typed receipt and nothing else, still reads.

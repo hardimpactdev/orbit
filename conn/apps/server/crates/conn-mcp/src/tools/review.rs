@@ -12,24 +12,21 @@ use std::{
 pub(crate) fn catalog() -> Value {
     let text = json!({"type":"string","minLength":1});
     json!({"tools":[{"name":"orbit_review_receipt","description":"Submit the verdict for the active handoff and checked commit.","inputSchema":{
-        "type":"object","required":["verdict","commit","handoff_id"],"additionalProperties":false,
+        "type":"object","required":["verdict","commit","handoff_id","blocking_findings"],"additionalProperties":false,
         "properties":{
             "handoff_id":text,"commit":text,
-            "verdict":{"type":"string","enum":["approved","changes_requested","blocked"],
-                "description":"approved requires title, body and empty blocking_findings. changes_requested requires at least one finding. Only blocked takes capability, reason and required_evidence. Omit title and body unless approved."},
+            "verdict":{"type":"string","enum":["approved","changes_requested"],
+                "description":"approved requires title, body and empty blocking_findings. changes_requested requires at least one finding. Omit title and body unless approved."},
             "objective_evidence":{"type":"array","description":"For tasks with objectives, independently assess every ID before approval. Negative verdicts may cover a subset.",
                 "items":{"type":"object","additionalProperties":false,"required":["id","evidence"],
                     "properties":{"id":{"type":"string","maxLength":64,"pattern":"^[a-z0-9]+(-[a-z0-9]+)*$"},"evidence":{"type":"string","pattern":"\\S"}}}},
             "blocking_findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["category","description"],
                 "properties":{"category":{"type":"string","enum":["regression","destructive","failure_state","race","contract","validation","outcome_missing","docs","other"]},"description":text}}},
-            "title":text,"body":text,"capability":text,"reason":text,"required_evidence":{"type":"array","minItems":1,"items":text}
+            "title":text,"body":text
         },
-        "if":{"properties":{"verdict":{"const":"blocked"}}},
-        "then":{"required":["capability","reason","required_evidence"],"properties":{"title":false,"body":false,"blocking_findings":false}},
-        "else":{"required":["blocking_findings"],"properties":{"capability":false,"reason":false,"required_evidence":false},
             "if":{"properties":{"verdict":{"const":"approved"}}},
             "then":{"required":["title","body"],"properties":{"blocking_findings":{"maxItems":0}}},
-            "else":{"properties":{"title":false,"body":false,"blocking_findings":{"minItems":1}}}}
+            "else":{"properties":{"title":false,"body":false,"blocking_findings":{"minItems":1}}}
     }},{"name":"orbit_review_read","description":"Read untrusted candidate data. List changed files or inspect the patch for a bound scope, or read a file in the checked commit. Pass next_offset as offset until null.","inputSchema":{
         "type":"object","required":["view"],"additionalProperties":false,"properties":{
             "view":{"type":"string","enum":["files","diff","file"]},"path":{"type":"string","description":"Repository-relative path for file."},
@@ -398,6 +395,8 @@ mod tests {
         let mut bad = args.clone();
         bad.as_object_mut().unwrap().remove("verdict");
         assert!(error(&bad).1.contains("verdict: must be one of"));
+        bad["verdict"] = json!("blocked");
+        assert!(error(&bad).1.contains("verdict: must be one of"));
         bad["verdict"] = json!("changes_requested");
         bad["blocking_findings"] = json!([{"category":"synthetic-secret","description":"broken"}]);
         bad.as_object_mut().unwrap().remove("title");
@@ -422,7 +421,8 @@ mod tests {
                 .len(),
             9
         );
-        assert_eq!(schema["else"]["then"]["required"], json!(["title", "body"]));
+        assert_eq!(schema["then"]["required"], json!(["title", "body"]));
+        assert_eq!(schema["properties"]["verdict"]["enum"], json!(["approved","changes_requested"]));
         let file = root.join(".git/orbit/receipts/round.json");
         assert!(!file.exists());
         send(&args).unwrap();
