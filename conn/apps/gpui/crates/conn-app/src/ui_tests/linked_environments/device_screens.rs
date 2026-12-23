@@ -88,12 +88,18 @@ impl GatewayTransport for Hub {
         request: GatewayRequest,
     ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
         let data = match request.path.as_str() {
-            "/nodes" => json!([{"name":"studio","platform":"macos","host":"studio","online":true}]),
+            "/nodes" => json!([
+                {"name":"studio","platform":"macos","host":"studio","online":true},
+                {"name":"mini","platform":"macos","host":"mini.local","online":true,
+                    "settings":{"remote_control":true},"remote_control":"ready"},
+                {"name":"opted-out","platform":"macos","host":"off.local","online":true,
+                    "settings":{"remote_control":false},"remote_control":"ready"}
+            ]),
             "/projects" => json!([]),
             "/instances" => json!([{"id":42,"name":"task-42","node":"studio","status":"active",
                 "power":"awake","remote_control":"ready",
                 "conn":{"environment_id":"factory","url":"http://127.0.0.1:9"}}]),
-            "/instances/42/remote-control/token" => {
+            "/instances/42/remote-control/token" | "/nodes/mini/remote-control/token" => {
                 return Box::pin(async {
                     Ok(GatewayResponse {
                         status: 403,
@@ -122,6 +128,54 @@ fn wait_until(cx: &mut TestAppContext, mut ready: impl FnMut(&mut TestAppContext
         assert!(Instant::now() < deadline, "timed out waiting for Devices");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[gpui_kit::test]
+fn hub_host_device_row_needs_no_connection_or_vm_and_coexists_with_both(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app) = mount_app(cx);
+    let hub = OrbitFleetClient::new(Arc::new(Hub));
+    let registry = RT.block_on(hub.list_nodes(None)).unwrap();
+    assert!(registry.nodes.is_empty() && registry.inventory.is_empty());
+    let (_events, rx) = tokio::sync::broadcast::channel(4);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.follow_fleet_for_test(hub.clone(), rx, cx);
+            app.set_fleet_for_test(registry);
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+        })
+    });
+    wait_until(cx, |cx| labelled(cx, window, "Open mini screen"));
+    assert!(!labelled(cx, window, "Open opted-out screen"));
+    assert!(!labelled(cx, window, "Open mini screen via Conn Server"));
+    assert!(!labelled(cx, window, "Open task-42 screen"));
+
+    let mini = Server::new("mini-config");
+    let mut fleet = RT.block_on(hub.list_fleet(None)).unwrap();
+    fleet.nodes.push(node_target("mini"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_fleet_for_test(fleet);
+            app.connect_linked_for_test("mini", mini.config.clone(), cx);
+            app.set_linked_config_for_test("mini", server_config_of("mini-config"));
+        })
+    });
+    wait_until(cx, |cx| {
+        labelled(cx, window, "Open mini screen via Conn Server")
+    });
+    assert!(labelled(cx, window, "Open mini screen"));
+    assert!(labelled(cx, window, "Open task-42 screen"));
+    assert!(!labelled(cx, window, "Open opted-out screen"));
+    assert_eq!(mini.screens.load(Ordering::SeqCst), 1);
+    click_row(cx, window, "Open mini screen", MouseButton::Left);
+    wait_until(cx, |cx| labelled(cx, window, "access removed"));
+    assert_eq!(
+        mini.screens.load(Ordering::SeqCst),
+        1,
+        "no fallback on denial"
+    );
 }
 
 #[gpui_kit::test]
@@ -160,7 +214,9 @@ fn device_lists_a_connected_node_without_hub_inventory_and_beside_a_vm(cx: &mut 
             app.select_right_panel_tab(RightPanelTab::Device, cx)
         })
     });
-    wait_until(cx, |cx| labelled(cx, window, "Open mini screen"));
+    wait_until(cx, |cx| {
+        labelled(cx, window, "Open mini screen via Conn Server")
+    });
     assert_eq!(mini.screens.load(Ordering::SeqCst), 1);
     assert_eq!(factory.screens.load(Ordering::SeqCst), 0);
 
@@ -175,7 +231,7 @@ fn device_lists_a_connected_node_without_hub_inventory_and_beside_a_vm(cx: &mut 
         })
     });
     // The test app has inventory but no Hub client until we install it below.
-    assert!(labelled(cx, window, "Open mini screen"));
+    assert!(labelled(cx, window, "Open mini screen via Conn Server"));
     assert!(!labelled(cx, window, "Open task-42 screen"));
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -185,7 +241,7 @@ fn device_lists_a_connected_node_without_hub_inventory_and_beside_a_vm(cx: &mut 
         })
     });
     wait_until(cx, |cx| labelled(cx, window, "Open task-42 screen"));
-    assert!(labelled(cx, window, "Open mini screen"));
+    assert!(labelled(cx, window, "Open mini screen via Conn Server"));
     assert_eq!(factory.screens.load(Ordering::SeqCst), 0);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -196,7 +252,9 @@ fn device_lists_a_connected_node_without_hub_inventory_and_beside_a_vm(cx: &mut 
             );
         })
     });
-    wait_until(cx, |cx| !labelled(cx, window, "Open mini screen"));
+    wait_until(cx, |cx| {
+        !labelled(cx, window, "Open mini screen via Conn Server")
+    });
     assert!(labelled(cx, window, "Open task-42 screen"));
     click_row(cx, window, "Open task-42 screen", MouseButton::Left);
     wait_until(cx, |cx| labelled(cx, window, "access removed"));
@@ -233,7 +291,9 @@ fn device_only_probes_a_primary_server_identified_as_a_node(cx: &mut TestAppCont
         });
         cx.run_until_parked();
     }
-    wait_until(cx, |cx| labelled(cx, window, "Open mini screen"));
+    wait_until(cx, |cx| {
+        labelled(cx, window, "Open mini screen via Conn Server")
+    });
     assert_eq!(
         server.screens.load(Ordering::SeqCst),
         1,

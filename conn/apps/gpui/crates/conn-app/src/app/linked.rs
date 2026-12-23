@@ -1450,8 +1450,8 @@ impl ConnApp {
         }
     }
 
-    /// Hosts come from held Node connections. Only the Hub can list a VM,
-    /// even when Commander already holds its Factory connection for a thread.
+    /// Hub screens come from the registry and inventory. Only the interim
+    /// Conn Server route depends on a held Node connection.
     fn screen_candidates(&mut self) -> Vec<conn_panel_device::ScreenTarget> {
         use conn_panel_device::{HostScreenCandidate, ScreenCandidate, ScreenTarget};
 
@@ -1495,9 +1495,19 @@ impl ConnApp {
                 connection,
             }));
         }
-        if !self.orbit.fleet.inventory.is_empty()
+        if !(self.orbit.fleet.registry_nodes.is_empty() && self.orbit.fleet.inventory.is_empty())
             && let Some(hub) = self.orbit.fleet_client()
         {
+            let current_node = self
+                .orbit
+                .fleet
+                .nodes
+                .iter()
+                .find(|target| target.server_id == current)
+                .and_then(|target| target.node_name());
+            candidates.extend(self.orbit.fleet.registry_nodes.iter().filter_map(|node| {
+                ScreenTarget::hub_host(node, current_node, &hub, crate::live::RT.handle())
+            }));
             candidates.extend(self.orbit.fleet.screen_discovery_instances().map(|vm| {
                 ScreenTarget::Instance(ScreenCandidate {
                     label: vm.name.clone(),
