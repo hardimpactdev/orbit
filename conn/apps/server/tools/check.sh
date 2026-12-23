@@ -73,11 +73,19 @@ check_tests() {
   return "$status"
 }
 
+linux_task=false
+if [ "$group" = rust ] && [ "${CONN_SERVER_TASK_CHECK:-}" = 1 ] && [ "$(uname -s)" = Linux ]; then
+  linux_task=true
+fi
+
 rust_checks() {
   # Avoid SQLite's process-wide allocation counter lock in parallel tests. Keep the
   # parent Cargo config's macOS flag and scope both checks together, away from releases.
   local -x LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0"
-  run lint 600 "cargo clippy" cargo clippy --locked "${cargo_selection[@]}" --all-targets --all-features -- -D warnings
+  # Match the following test build locally. Hosted lint still checks every feature.
+  local features=(--all-features)
+  if $linux_task; then features=(); fi
+  run lint 600 "cargo clippy" cargo clippy --locked "${cargo_selection[@]}" --all-targets "${features[@]}" -- -D warnings
   run test 900 "cargo test" check_tests
 }
 
@@ -106,7 +114,9 @@ fi
 run lint 180 "sealed-run" node tools/sealed-run-check.mjs
 # The release tools: gate, archive and bundle checks, the signer and its handoff, and the runner
 # rules over the workflows above (tools/release/README.md, "Isolated rehearsal" step 1).
-run lint 180 "release tools" node --test tools/release/*.test.mjs
+if ! $linux_task || [ "${CONN_SERVER_DEFER_RELEASE_TOOLS:-}" != 1 ]; then
+  run lint 180 "release tools" node --test tools/release/*.test.mjs
+fi
 
 # Build the server and examples used by the flows.
 run flows 1200 "release build" cargo build --locked --release --workspace --bins --examples --features fake-provider

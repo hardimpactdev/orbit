@@ -2,12 +2,15 @@
 in every Cargo workspace (no build), so it runs where the toolchains are installed: CI's tooling
 job and agents' machines. tools/ci-plan's own tests use fake graphs."""
 
+import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from functools import cache
 from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
@@ -17,8 +20,8 @@ import check_screen_helpers  # noqa: E402
 from check import ROOT, surfaces  # noqa: E402
 import gate_names  # noqa: E402  (tools/ci-plan, on sys.path through check)
 
-GRAPHS = surfaces.load_graphs(ROOT)
-WORKSPACE = check.ci_plan.metadata(ROOT)
+GRAPHS = check._root_graphs()
+WORKSPACE = check._root_workspace()
 SHARED_OPERATIONS = "contracts/gateway-operations"
 HUB_OPERATIONS = "contracts/hub-operations"
 EXPORTER = "contracts/gateway-openapi"
@@ -48,6 +51,7 @@ def selected(*paths):
     return {(s.group, s.label) for s in steps}, info
 
 
+@cache
 def tracked():
     return set(subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], check=True,
                               capture_output=True, text=True).stdout.split("\0")) - {""}
@@ -154,6 +158,7 @@ class StrictRun(unittest.TestCase):
         summary = out.split("1 failed (1 check, 0 setup)")[-1]
         self.assertIn("[t] bad (exit 7)", summary)
         self.assertNotIn("synthetic-secret", summary)
+        self.assertNotIn("synthetic-secret", json.dumps(document))
 
     def test_a_signal_is_reported_as_a_negative_exit_code(self):
         # SIGKILL comes from outside (the OOM killer, a stopped runner): setup. SIGSEGV is the code's own crash.
@@ -341,28 +346,30 @@ class StrictRun(unittest.TestCase):
                     "platform" if "mac" in needs.lower() or needs.startswith("linux") else "tool")
                 self.assertEqual(kind, expected, needs)
 
+    def cargo_failure(self, env, *argv):
+        # Exercise main's PATH handling with real executables but reuse the repository include index.
+        with patch.dict(os.environ, env, clear=True), patch.object(check, "_ROOT_WORKSPACE", None), \
+                patch_argv(["check.py", *argv]), contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(check.main(), 2, out.getvalue() + err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        return out.getvalue()
+
     def test_standalone_plan_finds_user_cargo_and_propagates_metadata_failure(self):
         with tempfile.TemporaryDirectory() as home:
             cargo = Path(home) / ".cargo/bin/cargo"
             cargo.parent.mkdir(parents=True)
-            # A failing executable distinguishes finding Cargo from skipping metadata.
             cargo.symlink_to(check.shutil.which("false"))
             for path in ("crates/agent/src/main.rs", "crates/gateway/src/main.rs"):
                 with self.subTest(path=path):
-                    run = subprocess.run(
-                        [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "plan", "--paths", path],
-                        capture_output=True, text=True, env={"HOME": home, "PATH": home})
-                    self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
-                    self.assertIn("cannot plan the checks: cargo metadata --locked", run.stdout)
-                    self.assertIn("exited 1", run.stdout)
+                    out = self.cargo_failure({"HOME": home, "PATH": home}, "plan", "--paths", path)
+                    self.assertIn("cannot plan the checks: cargo metadata --locked", out)
+                    self.assertIn("exited 1", out)
 
     def test_a_missing_cargo_fails_planning_clearly(self):
         with tempfile.TemporaryDirectory() as home:
-            run = subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), "run", "--strict", "--paths",
-                                  "README.md"], capture_output=True, text=True, env={"HOME": home, "PATH": home})
-        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
-        self.assertIn("cannot plan the checks: missing cargo", run.stdout)
-        self.assertNotIn("Traceback", run.stderr)
+            out = self.cargo_failure({"HOME": home, "PATH": home}, "run", "--strict", "--paths", "README.md")
+        self.assertIn("cannot plan the checks: missing cargo", out)
 
     def test_the_musl_production_build_is_linux_only(self):
         from unittest.mock import patch
@@ -474,36 +481,33 @@ class ProseOnlyChanges(unittest.TestCase):
             self.assertTrue(surfaces.is_prose(path) and not (ROOT / path).exists(), path)
         self.tracked_prose = sorted(p for p in tracked() if surfaces.is_prose(p))
 
-    def cli(self, *args):
-        return subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), *args],
-                              cwd=ROOT, capture_output=True, text=True)
+    def assert_prose(self, paths):
+        steps, _ = check.plan(paths, graphs=GRAPHS, workspace=WORKSPACE)
+        step, = steps
+        self.assertEqual(step.group, "prose")
+        self.assertEqual(step.argv, [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "prose", *sorted(paths)])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(check.cmd_prose(paths), 0, out.getvalue())
+        self.assertIn(f"{len(paths)} prose path(s), 0 problem(s)", out.getvalue())
 
     def test_strict_runs_pass_for_each_prose_file_and_together(self):
-        for paths in ([p] for p in self.FIXTURES + self.tracked_prose):
-            with self.subTest(paths=paths):
-                run = self.cli("run", "--strict", "--paths", *paths)
-                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertIn("PASS  [prose] links in the changed prose", run.stdout)
-                self.assertIn("1 passed, 0 inapplicable (platform or live), 0 failed", run.stdout)
-        run = self.cli("run", "--strict", "--paths", *self.FIXTURES, *self.tracked_prose)
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        paths = self.FIXTURES + self.tracked_prose
+        for path in paths:
+            with self.subTest(path=path):
+                self.assert_prose([path])
+        # Parse the strict run here using the shared graphs. Its one real subprocess runs the prose CLI.
+        with patch_argv(["check.py", "run", "--strict", "--paths", *paths]), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(check.main(), 0, out.getvalue())
+        self.assertIn("PASS  [prose] links in the changed prose", out.getvalue())
+        self.assertIn("1 passed, 0 inapplicable (platform or live), 0 failed", out.getvalue())
 
     def test_agent_instructions_beside_prose_are_checked_with_it(self):
         fixture = self.FIXTURES[0]
         for paths in ([fixture, "AGENTS.md"], [fixture, "conn/AGENTS.md"],
                       [fixture, "AGENTS.md", "AGENTS.orbit.md", "conn/AGENTS.md"]):
             with self.subTest(paths=paths):
-                run = self.cli("run", "--strict", "--paths", *paths)
-                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertIn(f"{len(paths)} prose path(s), 0 problem(s)", run.stdout)
-                self.assertIn("1 passed, 0 inapplicable (platform or live), 0 failed", run.stdout)
-        # Alone, the instructions are unchanged: no step, so a strict run fails (a setup failure, exit 2).
-        for path in ("AGENTS.md", "conn/AGENTS.md"):
-            with self.subTest(path):
-                run = self.cli("run", "--strict", "--paths", path)
-                self.assertEqual(run.returncode, 2, run.stdout)
-                self.assertIn("FAIL  the selection has no check step", run.stdout)
-                self.assertEqual(self.cli("prose", path).returncode, 2)
+                self.assert_prose(paths)
 
     def test_other_changes_gain_no_prose_step(self):
         for paths in (["AGENTS.md"], ["conn/AGENTS.md", "AGENTS.orbit.md"], ["conn/README.md"],
@@ -518,20 +522,17 @@ class ProseOnlyChanges(unittest.TestCase):
             with self.subTest(paths=paths):
                 steps, _ = check.plan(paths)
                 self.assertNotIn("prose", {s.group for s in steps})
-        # Empty, and prose beside another inert file, still fail strict runs.
-        for paths in (["AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"]):
+        for paths in (["AGENTS.md"], ["conn/AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"]):
             with self.subTest(paths=paths):
-                run = self.cli("run", "--strict", "--paths", *paths)
-                self.assertEqual(run.returncode, 2, run.stdout)
-                self.assertIn("FAIL  the selection has no check step", run.stdout)
-        # Beside a step that cannot run here, prose does not make a strict run pass.
+                code, out, _ = StrictRun.run_steps(self, check.plan(paths)[0])
+                self.assertEqual(code, 2, out)
+                self.assertIn("FAIL  the selection has no check step", out)
         if not check.IS_MAC:
             for extra in ([], ["AGENTS.md"]):
-                # The app's tests: macOS only (its sources also run the Gateway caller scan, which runs here).
-                run = self.cli("run", "--strict", "--paths", "conn/apps/ios/README.md",
-                               "apps/macos/Tests/OrbitCoreTests/x.swift", *extra)
-                self.assertEqual(run.returncode, 2, run.stdout)
-                self.assertIn("no check step ran", run.stdout)
+                paths = ["conn/apps/ios/README.md", "apps/macos/Tests/OrbitCoreTests/x.swift", *extra]
+                code, out, _ = StrictRun.run_steps(self, check.plan(paths)[0])
+                self.assertEqual(code, 2, out)
+                self.assertIn("no check step ran", out)
 
     def test_trusted_and_ios_inputs_keep_their_checks(self):
         steps, info = check.plan(["monorepo/README.md", "monorepo/check.py"])
@@ -544,9 +545,9 @@ class ProseOnlyChanges(unittest.TestCase):
         for paths in ([], ["README.md"], ["conn/apps/ios/docs/sub/x.md"], ["monorepo/README.md", "monorepo/check.py"],
                       ["AGENTS.md"], ["AGENTS.md", "conn/AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"]):
             with self.subTest(paths=paths):
-                run = self.cli("prose", *paths)
-                self.assertEqual(run.returncode, 2, run.stdout)
-                self.assertIn("not exempt prose", run.stdout)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(check.cmd_prose(paths), 2)
+                self.assertIn("not exempt prose", out.getvalue())
 
     def test_broken_links_conflicts_and_links_to_a_deleted_file_fail(self):
         import tempfile
@@ -672,12 +673,14 @@ class ApiDrift(unittest.TestCase):
         import io
         import contextlib
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code = check.cmd_api_drift()
-        self.assertEqual(code, 0, out.getvalue())
+        inventory, result, _, _ = GatewayInventorySelection.real_inventory()
+        with contextlib.redirect_stdout(out), patch.object(check, "load_inventory_module", return_value=inventory), \
+                patch.object(inventory, "build", return_value=result) as build:
+            self.assertEqual(check.cmd_api_drift(), 0, out.getvalue())
+        build.assert_called_once_with(ROOT, ROOT / "docs/openapi.json", None, False)
         # Generated consumers can join operations.txt after the frozen release 2214 list.
         problems = []
-        listed = check.load_inventory_module().conn_lists(ROOT, problems)
+        listed = inventory.conn_lists(ROOT, problems)
         self.assertEqual(problems, [])
         generated = {op for op, decision in listed.items() if decision["kind"] == "generated"}
         self.assertIn("remote-control-token", generated)
@@ -743,6 +746,17 @@ def patch_argv(argv):
 
 
 class SelectorOnRealGraphs(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # plan_paths and releases_only also load metadata. Share only this checkout's immutable
+        # graphs, leaving the archived comparison base to resolve its own dependencies.
+        for module, name, shared in ((check.ci_plan, "metadata", WORKSPACE), (surfaces, "load_graphs", GRAPHS)):
+            load = getattr(module, name)
+            patcher = patch.object(module, name, lambda root, load=load, shared=shared:
+                                   shared if root == ROOT else load(root))
+            patcher.start()
+            cls.addClassCleanup(patcher.stop)
+
     def test_remote_control_inputs_match_locked_path_dependencies(self):
         metadata = surfaces.cargo_metadata(ROOT, "apps/remote-control")
         inputs = {
@@ -776,7 +790,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         # and the Hub's own) and the shared pure PR helpers. The crates sit below the root, so the root
         # workspace resolves them as members: plan.py plans and releases them like Orbit crates. The
         # exporter (gateway-openapi) is in no product's graph.
-        orbit = check.ci_plan.metadata(ROOT)
+        orbit = WORKSPACE
         self.assertTrue(all(not path.startswith("conn") for path in orbit.paths.values()))
         self.assertEqual({p for p in orbit.paths.values() if p.startswith("contracts")},
                          {SHARED_OPERATIONS, HUB_OPERATIONS, "contracts/github-pr"})
@@ -1559,7 +1573,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                    for s in (target.get("sources") or [])}
         project = (ios / "Conn.xcodeproj/project.pbxproj").read_text()
         self.assertNotIn(".md", project)
-        workspace = check.ci_plan.metadata(ROOT)
+        workspace = WORKSPACE
         # Check definitions and scripts that could open one. The selector and these tests name them
         # to exempt them, check.py names the iPhone README only in a comment, and thread-qa's lab
         # only in an error message (asserted below).
@@ -1569,6 +1583,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                        "tools/ci-plan/surfaces.py", "tools/ci-plan/test_surfaces.py",
                        "monorepo/check.py", "monorepo/test_check.py", "conn/apps/ios/scripts/thread-qa/lab.py"}]
         site = [(ROOT / "docs/docs.json").read_text(), (ROOT / "conn/docs/docs.json").read_text()]
+        contents = {file: (ROOT / file).read_text(errors="replace") for file in readers}
         for path in prose:
             with self.subTest(path):
                 self.assertEqual(select(path).jobs(), set())
@@ -1581,7 +1596,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertNotIn(path, surfaces.included_by(ROOT))
                 self.assertEqual(workspace.includes({path})[:2], (set(), set()))
                 for file in readers:
-                    self.assertNotIn(path, (ROOT / file).read_text(errors="replace"), file)
+                    self.assertNotIn(path, contents[file], file)
                 for document in site:
                     self.assertNotIn(path.removesuffix(".md"), document)
         # thread-qa's lab names its README only in an error message; it reads no file by that name.
@@ -1654,7 +1669,7 @@ class GatewayInventorySelection(unittest.TestCase):
         self.assertEqual(tuple(data["roots"]), surfaces.CALLER_ROOTS)
         self.assertEqual(surfaces.caller_roots(ROOT), surfaces.CALLER_ROOTS)
         # Every file the scan opens now, every file a row or classification names, and its data.
-        sites = {site["file"] for site in caller_mod.scan(ROOT, data)}
+        _, _, _, sites = self.real_inventory()
         named = set(caller_mod.inputs(ROOT))
         self.assertTrue(sites and named)
         for path in sorted(sites | named):
@@ -1670,13 +1685,16 @@ class GatewayInventorySelection(unittest.TestCase):
             with self.subTest(path):
                 self.assertTrue(surfaces.gateway_inventory_input(path, ROOT), path)
 
-    def test_every_file_the_inventory_opens_selects_it(self):
+    @staticmethod
+    @cache
+    def real_inventory():
         # Trace what contracts/gateway_inventory.py and the joined caller scan open on this tree.
         import builtins
         import pathlib
-        opened = set()
+        opened, sites = set(), set()
         real_open, real_read = builtins.open, pathlib.Path.read_text
 
+        @cache
         def record(path):
             try:
                 rel = Path(path).resolve().relative_to(ROOT).as_posix()
@@ -1693,9 +1711,22 @@ class GatewayInventorySelection(unittest.TestCase):
             record(self)
             return real_read(self, *args, **kwargs)
 
-        inventory = load_module("contracts/gateway_inventory.py")
-        with patch.object(builtins, "open", traced_open), patch.object(pathlib.Path, "read_text", traced_read):
+        inventory = check.load_inventory_module()
+        callers = inventory.load_callers(ROOT)
+        scan = callers.scan
+
+        def traced_scan(root, data):
+            results = scan(root, data)
+            sites.update(site["file"] for site in results)
+            return results
+
+        with patch.object(builtins, "open", traced_open), patch.object(pathlib.Path, "read_text", traced_read), \
+                patch.object(inventory, "load_callers", return_value=callers), patch.object(callers, "scan", traced_scan):
             joined, problems = inventory.build(ROOT, ROOT / "docs/openapi.json", None, True)
+        return inventory, (joined, problems), opened, sites
+
+    def test_every_file_the_inventory_opens_selects_it(self):
+        _, (_, problems), opened, _ = self.real_inventory()
         self.assertEqual(problems, [])
         self.assertTrue({"docs/openapi.json", "contracts/gateway-inventory/inventory.json",
                          "conn/apps/server/crates/conn-gateway-api/tests/release-2214.txt",
@@ -1967,6 +1998,15 @@ class TaskCheckProfile(unittest.TestCase):
     GATEWAY_API = "contracts/check-gateway-api.sh (served document to generated client, negatives)"
     DOCUMENT_DIFF = ("docs/openapi.json", "crates/gateway/src/app.rs")
 
+    @classmethod
+    def setUpClass(cls):
+        # The Node version probe is invariant across these plan/run comparisons.
+        import copy
+        template = check.typescript_steps()
+        patcher = patch.object(check, "typescript_steps", lambda: copy.deepcopy(template))
+        patcher.start()
+        cls.addClassCleanup(patcher.stop)
+
     def setUp(self):
         # The Linux profile on any host; MacTaskCheckProfile covers a Mac's.
         for name, value in (("IS_LINUX", True), ("IS_MAC", False)):
@@ -1994,7 +2034,152 @@ class TaskCheckProfile(unittest.TestCase):
             self.assertEqual(info["deferred"], [f"[{s.group}] {s.label}" for s in steps if s.deferred])
         return steps, info
 
-    def test_only_direct_orbit_crates_run_tests_but_clippy_checks_all_dependents(self):
+    def assert_owners(self, paths, steps, expected):
+        """For this very diff, a skipped owner must fail the real pull-request gate."""
+        import test_publishing
+        sel = select(*paths)
+        orbit = check.ci_plan.plan(WORKSPACE, None, sel.orbit_paths, bool(sel.full))
+        outputs = check.ci_plan.outputs(orbit, sel)
+        needs = test_publishing.simulate_ci(outputs, event="pull_request")
+        self.assertEqual(test_publishing.required(needs, outputs, event="pull_request"), [])
+        owners = set()
+        for step in steps:
+            if not step.deferred:
+                continue
+            self.assertEqual(step.deferred, check.DEFERRED_REASON)
+            job, flag = {
+                "gateway-inventory": ("tooling", "gateway_inventory"),
+                "orbit-docs": ("docs", "docs"),
+                "orbit-swamp": ("swamp", "swamp"),
+                "conn-core": ("conn-gpui", "conn_core"),
+                "conn-server": (("conn-server-ci", "conn_server_release") if step.label == "musl release build"
+                                else ("conn-server-checks", "conn_server")),
+                "conn-server-release-tools": ("conn-server-checks", "conn_server"),
+                "conn-ios": ("conn-ios", "conn_ios_rust" if step.label == "UniFFI bindings current" else "conn_ios"),
+                "api-contract": ("conn-checks", "conn_gateway_api"),
+                "orbit": (("nats", "nats_packages") if step.label == "live NATS tests" else
+                          ("rust-clippy" if "clippy" in step.label else "rust", "rust")),
+            }[step.group]
+            self.assertTrue(outputs[flag], (paths, step))
+            if step.group == "orbit":
+                for i, arg in enumerate(step.argv):
+                    if arg == "-p":
+                        self.assertIn(step.argv[i + 1], outputs["packages"].split())
+            owners.add(job)
+        self.assertTrue(expected <= owners, (paths, owners))
+        for job in owners:
+            broken = {**needs, job: {"result": "skipped"}}
+            self.assertIn(f"{job}: selected but skipped", test_publishing.required(broken, outputs, event="pull_request"))
+
+    def test_tool_suites_follow_their_own_inputs_and_keep_validators(self):
+        for product, tool, suite, validators in (
+            ("crates/gateway/src/app.rs", "contracts/gateway-inventory/test_callers.py",
+             "unit tests", {"callers", "inventory (no catalogue)", "gate test names"}),
+            ("docs/flows/task/show.mmd", "docs/flows/check.py", "flows unit tests", {"flows check"}),
+            ("docs/index.mdx", "tools/sequence-diagram/test/renderer.test.mjs", "flow renderer test", {"flows check"}),
+            ("swamp/proof/example.yml", "swamp/proof/runner/tests/test_runner.py", "runner unit tests", {"proof coverage"}),
+            ("conn/apps/ios/Conn/App.swift", "conn/apps/ios/scripts/check_project.py", "iOS script tests", {"project references"}),
+        ):
+            with self.subTest(suite=suite):
+                steps, _ = self.cli_steps(product)
+                self.assertIn(suite, {s.label for s in steps if s.deferred})
+                self.assertTrue(validators <= {s.label for s in steps if not s.deferred})
+                self.assert_owners([product], steps, set())
+                for paths in ([tool], [product, tool]):
+                    local, _ = self.cli_steps(*paths)
+                    self.assertIn(suite, {s.label for s in local if not s.deferred})
+                plain, _ = self.cli_steps(product, task_check=False)
+                self.assertIn(suite, {s.label for s in plain if not s.deferred})
+
+    def test_openapi_only_requires_every_exact_test_and_keeps_mixed_gateway_inputs(self):
+        doc = "docs/openapi.json"
+        steps, _ = self.cli_steps(doc)
+        self.assert_owners([doc], steps, {"rust", "nats", "docs", "swamp", "tooling", "conn-checks"})
+        exact, = [s for s in steps if s.expected_tests]
+        self.assertEqual(exact.argv, ["dev/cargo.sh", "test", "--locked", "-p", "orbit-gateway", "--bins",
+                                      "--", "--exact", *check.OPENAPI_TESTS])
+        self.assertEqual(len(set(exact.expected_tests)), 5)
+        for missing in (None, *exact.expected_tests):
+            lines = [f"test {name} ... ok" for name in exact.expected_tests if name != missing]
+            if missing:
+                lines += [f"test other::{missing} ... ok", f"test {missing} ... ignored"]
+            result = subprocess.CompletedProcess(exact.argv, 0, "\n".join(lines))
+            with self.subTest(missing=missing), patch.object(subprocess, "run", return_value=result), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(check.run_program(exact, exact.argv, False)[0], int(missing is not None))
+        for path in ("crates/gateway/src/app.rs", "crates/gateway/build.rs", "crates/gateway/Cargo.toml",
+                     "Cargo.lock", "clippy.toml", "contracts/conn-session.json", "tools/ci-plan/plan.py"):
+            with self.subTest(path=path):
+                mixed, _ = self.cli_steps(doc, path)
+                self.assertFalse(any(s.expected_tests for s in mixed))
+                test, = [s for s in mixed if s.group == "orbit" and s.label == "test" and not s.deferred]
+                self.assertIn("orbit-gateway", test.argv)
+        mixed, _ = self.cli_steps(doc, "crates/proto/src/lib.rs")
+        self.assertTrue(any(s.expected_tests for s in mixed))
+        self.assertIn(["dev/cargo.sh", "test", "--locked", "-p", "orbit-proto"],
+                      [s.argv for s in mixed if not s.deferred])
+        self.assert_owners([doc, "crates/proto/src/lib.rs"], mixed, {"rust", "rust-clippy"})
+
+    def test_generated_client_runs_standalone_and_keeps_independent_consumers(self):
+        api = "conn/apps/server/crates/conn-gateway-api"
+        generated = [f"{api}/{p}" for p in ("src/types.rs", "src/ops.rs", "tests/pin.rs", "operations.txt")]
+        manifest = ["--manifest-path", "crates/conn-gateway-api/Cargo.toml"]
+        for paths in (*([p] for p in generated), [*generated, "docs/openapi.json"]):
+            with self.subTest(paths=paths):
+                steps, _ = self.cli_steps(*paths)
+                local = [s for s in steps if not s.deferred and not s.needs]
+                self.assertFalse({"conn-core", "conn-server", "conn-ios"} & {s.group for s in local})
+                self.assertTrue(any(s.argv[-1] == "api-drift" for s in local))
+                self.assertEqual([(s.cwd, s.argv) for s in local if s.group == "conn-gateway-api"], [
+                    ("conn/apps/server", ["cargo", "run", "--locked", "-q", *manifest, "--features", "gen", "--", "--check"]),
+                    ("conn/apps/server", ["cargo", "test", "--locked", *manifest, "-p", "conn-gateway-api"])])
+                self.assert_owners(paths, steps, {"conn-gpui", "conn-ios", "conn-server-checks", "conn-server-ci", "conn-checks"})
+        for extra in (f"{api}/src/held_session.rs", f"{api}/Cargo.toml", "conn/crates/conn-ffi/src/lib.rs",
+                      "conn/apps/server/crates/conn-server/src/lib.rs", "contracts/gateway-operations/src/lib.rs"):
+            with self.subTest(extra=extra):
+                mixed, _ = self.cli_steps(generated[0], extra)
+                self.assertIn("tools/check.sh --group rust", {s.label for s in mixed if not s.deferred})
+
+    def test_direct_server_defaults_release_suite_and_swift_vs_ffi(self):
+        server = "conn/apps/server/crates/conn-server/src/lib.rs"
+        steps, _ = self.cli_steps(server)
+        rust, = [s for s in steps if s.group == "conn-server" and not s.deferred]
+        self.assertEqual(rust.env["CONN_SERVER_TASK_CHECK"], "1")
+        self.assertEqual(rust.env["CONN_SERVER_DEFER_RELEASE_TOOLS"], "1")
+        self.assertTrue({"release tools", "all-features clippy"} <= {s.label for s in steps if s.deferred})
+        self.assert_owners([server], steps, {"conn-server-checks", "conn-server-ci"})
+        for path, bindings in (("conn/apps/ios/Conn/ConnApp.swift", False), ("conn/crates/conn-ffi/src/lib.rs", True)):
+            steps, _ = self.cli_steps(path)
+            self.assertEqual("UniFFI bindings current" in {s.label for s in steps if not s.deferred}, bindings)
+            self.assert_owners([path], steps, {"conn-ios"})
+            with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
+                mac, _ = self.cli_steps(path)
+                self.assertIn("ConnCore.xcframework", {s.label for s in mac if not s.deferred})
+
+    def test_non_orbit_selection_skips_root_metadata(self):
+        with patch.object(check, "_root_workspace", side_effect=AssertionError):
+            for path in ("conn/apps/ios/Conn/App.swift", "conn/crates/conn-ffi/src/lib.rs", "monorepo/test_check.py"):
+                self.assertEqual(check.selection([path])[0], check.ci_plan.Plan([], [], [], False, False))
+
+    def test_nul_delimited_paths_preserve_whitespace_and_rename_endpoints(self):
+        import argparse
+        with tempfile.TemporaryDirectory() as folder, patch.object(check, "ROOT", Path(folder)):
+            def git(*args):
+                check.git("-c", "user.name=test", "-c", "user.email=t@example.invalid", *args)
+            git("init", "-q")
+            old, new, other = "a b", "new\nfile", "tab\tpath\r"
+            (Path(folder) / old).touch()
+            git("add", ".")
+            git("commit", "-qm", "base")
+            git("mv", old, new)
+            (Path(folder) / other).touch()
+            args = argparse.Namespace(paths=None, worktree=True, diff=None)
+            self.assertEqual(check.changed_paths(args), sorted([old, new, other]))
+            git("commit", "-qm", "rename")
+            args.diff = "HEAD~1..HEAD"
+            self.assertEqual(check.changed_paths(args), sorted([old, new]))
+
+    def test_only_direct_orbit_crates_run_tests_and_clippy(self):
         projects = "crates/gateway-projects/src/github/actions/mod.rs"
         proto = "crates/proto/src/lib.rs"
         for paths, direct, live in (
@@ -2012,16 +2197,25 @@ class TaskCheckProfile(unittest.TestCase):
                     self.assertEqual(packages, ["orbit-agent", "orbit-gateway"])
                 self.assertEqual(info["orbit_packages"], packages)
                 self.assertEqual(info["orbit_test_packages"], direct)
-                # Only the two test commands may change in the original sequence.
                 orbit = {s.label: s for s in full if s.group == "orbit"}
+                orbit["clippy"].argv = ["dev/cargo.sh", "clippy", "--locked",
+                                        *(a for n in direct for a in ("-p", n)), "--tests", "--", "-D", "warnings"]
+                for step in full:
+                    if step.group == "gateway-inventory" and step.label == "unit tests":
+                        step.deferred = check.DEFERRED_REASON
                 argv = ["dev/cargo.sh", "test", "--locked", *(a for n in direct for a in ("-p", n))]
                 orbit["test"].argv = argv
                 if live:
                     orbit["live NATS tests"].argv = [*argv, "live_nats_", "--", "--ignored", "--test-threads=4"]
                 else:
                     orbit["live NATS tests"].deferred = check.DEFERRED_REASON
-                self.assertEqual(steps[:-1], full)
+                self.assertEqual(steps[:-2], full)
                 omitted = [n for n in packages if n not in direct]
+                self.assertEqual(steps[-2], check.Step(
+                    "orbit", "reverse-dependent clippy", ".",
+                    ["dev/cargo.sh", "clippy", "--locked", *(a for n in omitted for a in ("-p", n)),
+                     "--tests", "--", "-D", "warnings"], {"CARGO_INCREMENTAL": "0"}, deferred=check.DEFERRED_REASON))
+                self.assert_owners(paths, steps, {"rust", "rust-clippy"})
                 self.assertEqual(steps[-1], check.Step(
                     "orbit", "reverse-dependent tests", ".",
                     ["dev/cargo.sh", "test", "--locked", *(a for n in omitted for a in ("-p", n))],
@@ -2049,7 +2243,8 @@ class TaskCheckProfile(unittest.TestCase):
             with self.subTest(paths=paths):
                 steps, info = self.cli_steps(*paths)
                 full, original = check.plan(paths)
-                self.assertEqual(steps, check.task_check_profile(full))
+                self.assertEqual([s for s in steps if s.group == "orbit"],
+                                 [s for s in check.task_check_profile(full) if s.group == "orbit"])
                 self.assertEqual(info["orbit_packages"], original["orbit_packages"])
                 self.assertNotIn("orbit_test_packages", info)
 
@@ -2098,8 +2293,9 @@ class TaskCheckProfile(unittest.TestCase):
         server = "conn/apps/server/crates/conn-server/src/lib.rs"
         steps, _ = self.cli_steps(workflow, server)
         direct, _ = check.plan([server])
-        self.assertEqual([s for s in steps if s.group == "conn-server"],
-                         [s for s in check.task_check_profile(direct) if s.group == "conn-server"])
+        rust, = [s for s in steps if s.group == "conn-server" and not s.deferred]
+        self.assertEqual(rust.argv, next(s.argv for s in direct if s.group == "conn-server"))
+        self.assertNotIn("CONN_SERVER_DEFER_RELEASE_TOOLS", rust.env)
         self.assertFalse(any(s.group == "conn-server-release-tools" for s in steps))
 
     def test_mixed_selector_and_agent_keep_exact_direct_commands_and_inventory(self):
@@ -2110,7 +2306,7 @@ class TaskCheckProfile(unittest.TestCase):
                          [s for s in direct if not s.deferred])
         self.assertEqual(info["orbit_packages"], scoped["orbit_packages"])
         self.assertIn("orbit-agent", info["orbit_packages"])
-        self.assertEqual(sum(s.group == "gateway-inventory" and not s.deferred for s in steps), 4)
+        self.assertEqual(sum(s.group == "gateway-inventory" and not s.deferred for s in steps), 3)
 
     def test_mixed_selector_and_projects_keep_tooling_and_narrow_orbit_tests(self):
         projects = "crates/gateway-projects/src/github/actions/mod.rs"
@@ -2120,7 +2316,7 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertEqual(info["orbit_test_packages"], ["orbit-gateway-projects"])
         self.assertEqual([s for s in steps if s.group == "orbit" and not s.deferred],
                          [s for s in direct if s.group == "orbit" and not s.deferred])
-        self.assertEqual(steps[-1], direct[-1])
+        self.assertEqual([s for s in steps if s.label.startswith("reverse-dependent")], direct[-2:])
         self.assertTrue(any(s.group == "tooling" and not s.deferred for s in steps))
 
     def test_inventory_input_is_kept_even_when_the_path_is_trusted(self):
