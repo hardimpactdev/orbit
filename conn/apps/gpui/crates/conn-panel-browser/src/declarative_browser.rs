@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use conn_panel_proto::{
-    BrowserCmd, ColorScheme, HostSlotKind, IconName, MenuItem, PanelInbound, PanelOutbound,
-    UiEventKind, UiNode, decode_line, encode_line,
+    BrowserCmd, ColorScheme, HostSlotKind, IconName, PanelInbound, PanelOutbound, UiEventKind,
+    UiNode, decode_line, encode_line,
 };
 use conn_process::OwnedChild;
 use conn_state::{AnnotationRecord, BrowserTabId};
@@ -35,6 +35,7 @@ use conn_ui::RT;
 use conn_ui::text::sanitize_single_line;
 use conn_ui::theme::MONO_FONT;
 use conn_web::{NewTabRequest, Rect as WebRect};
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -54,8 +55,7 @@ use conn_annotations::AnnotationAction;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar::WebToolbarEvent;
 use conn_ui::a11y::ConnA11yExt as _;
-use conn_ui::chrome::dropdown_glass_shadow;
-use conn_ui::chrome::{self, ConnTooltipExt as _, FloatingSurfaceExt as _};
+use conn_ui::chrome::{self, ConnTooltipExt as _};
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
 
@@ -78,7 +78,6 @@ const TOOLBAR_INNER_PADDING_PX: f32 = 3.0;
 const TOOLBAR_BUTTON_SIZE_PX: f32 = 24.0;
 const NAV_ICON_SIZE_PX: f32 = 14.0;
 const UI_TEXT_PX: f32 = 13.0;
-const UI_LINE_HEIGHT_PX: f32 = 20.0;
 
 /// Events emitted by [`DeclarativeBrowserPanel`] so `RightPanel` and `ConnApp` keep the tab strip,
 /// saved thread layout, annotations queue, Laravel SQL handoff, and `preview_host` in sync.
@@ -298,7 +297,7 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 
 /// Maps a protocol [`IconName`] onto Conn's embedded superheroicons 16/solid asset path.
 #[must_use]
-const fn icon_asset(icon: IconName) -> &'static str {
+pub(super) const fn icon_asset(icon: IconName) -> &'static str {
     match icon {
         IconName::ArrowLeft => "superhero/arrow-left.svg",
         IconName::ArrowRight => "superhero/arrow-right.svg",
@@ -313,8 +312,6 @@ const fn icon_asset(icon: IconName) -> &'static str {
         IconName::Sun => "superhero/theme-light.svg",
         IconName::Moon => "superhero/theme-dark.svg",
         IconName::RotateCw => "superhero/rotate-forward.svg",
-        IconName::MoreVertical => "superhero/more-vertical.svg",
-        IconName::CommentText => "superhero/comment-text.svg",
         IconName::Key => "superhero/key.svg",
     }
 }
@@ -390,7 +387,6 @@ pub struct DeclarativeBrowserPanel {
     child_error: Option<String>,
     restart_count: u64,
     tree: Option<UiNode>,
-    open_menu_id: Option<String>,
     inputs: HashMap<String, ManagedInput>,
     surfaces: HashMap<String, SurfaceEntry>,
     /// Live surfaces ordered least-recently-shown to most-recently-shown for bounded eviction.
@@ -463,7 +459,6 @@ impl DeclarativeBrowserPanel {
             child_error: None,
             restart_count: 0,
             tree: None,
-            open_menu_id: None,
             inputs: HashMap::new(),
             surfaces: HashMap::new(),
             surfaces_by_use: Vec::new(),
@@ -488,7 +483,6 @@ impl DeclarativeBrowserPanel {
     fn release(&mut self) {
         self._mtime_watcher = None;
         self.child = None;
-        self.open_menu_id = None;
         self.tab_surfaces.clear();
         self.tab_owners.clear();
         self.active_tab_id = None;
@@ -736,24 +730,15 @@ impl DeclarativeBrowserPanel {
             };
             let mut should_notify = false;
             let mut nav_to_send = None;
-            let mut close_overflow = false;
             if let Some(entry) = this.surfaces.get_mut(&sid_obs) {
                 if entry.last_nav_state.as_ref() != Some(&nav_state) {
                     entry.last_nav_state = Some(nav_state.clone());
                     nav_to_send = Some(nav_state);
                 }
                 if entry.last_chrome != chrome {
-                    if (chrome.queue_open && !entry.last_chrome.queue_open)
-                        || (chrome.vault_open && !entry.last_chrome.vault_open)
-                    {
-                        close_overflow = true;
-                    }
                     entry.last_chrome = chrome;
                     should_notify = true;
                 }
-            }
-            if close_overflow && this.open_menu_id.take().is_some() {
-                should_notify = true;
             }
             if let Some(msg) = nav_to_send {
                 this.send_to_child(msg);
@@ -941,7 +926,6 @@ impl DeclarativeBrowserPanel {
             && self.active_surface_id.as_deref() != Some(surface_id.as_str())
         {
             self.active_surface_id = Some(surface_id.clone());
-            self.open_menu_id = None;
             if self.surfaces.contains_key(&surface_id) {
                 self.touch_surface_use(&surface_id);
             }
@@ -1130,7 +1114,6 @@ impl DeclarativeBrowserPanel {
             self.pending_surface_urls.remove(&surface_id);
             if self.active_surface_id.as_deref() == Some(surface_id.as_str()) {
                 self.active_surface_id = None;
-                self.open_menu_id = None;
             }
             self.send_to_child(PanelInbound::UiEvent {
                 id: format!("tab.close:{surface_id}"),
@@ -1314,9 +1297,6 @@ impl DeclarativeBrowserPanel {
 
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<'_, Self>) {
         self.visible = visible;
-        if !visible {
-            self.open_menu_id = None;
-        }
         self.sync_surface_visibility(cx);
         if visible {
             self.refresh_active_surface_context(cx);
@@ -1348,7 +1328,6 @@ impl DeclarativeBrowserPanel {
         self.thread_id = thread_id;
         self.project_id = project_id;
         self.workspace_root = workspace_root;
-        self.open_menu_id = None;
         self.refresh_active_surface_context(cx);
         self.send_to_child(PanelInbound::ContextChanged {
             owner_key: self.owner_key.clone(),
@@ -1376,7 +1355,6 @@ impl DeclarativeBrowserPanel {
     pub fn restart_child(&mut self, cx: &mut Context<'_, Self>) {
         self.restart_count = self.restart_count.saturating_add(1);
         self.child = None;
-        self.open_menu_id = None;
         self.spawn_child(cx);
         cx.notify();
     }
@@ -1610,8 +1588,7 @@ impl DeclarativeBrowserPanel {
     ) {
         match command {
             BrowserCmd::OpenExternal { url } => {
-                // The panel offers the row for these URLs only; the host checks again, so no other
-                // scheme reaches the system.
+                // Recheck the URL at the host boundary before handing it to the system.
                 #[cfg(not(any(test, feature = "test-support")))]
                 if conn_panel_proto::opens_in_system_browser(&url) {
                     cx.open_url(&url);
@@ -1875,7 +1852,7 @@ impl DeclarativeBrowserPanel {
                 }
                 row.into_any_element()
             }
-            UiNode::PillGroup { children, .. } => self.render_pill_group(children, window, cx),
+            UiNode::PillGroup { children } => self.render_pill_group(children, window, cx),
             UiNode::Spacer => div().flex_1().into_any_element(),
             UiNode::Divider => div()
                 .w(px(1.0))
@@ -1899,15 +1876,6 @@ impl DeclarativeBrowserPanel {
                 *spinning,
                 cx,
             ),
-            UiNode::MenuButton {
-                id,
-                icon,
-                tooltip,
-                items,
-            } => self.render_menu_button(id, *icon, tooltip.as_deref(), items, cx),
-            UiNode::HostSlot { kind } => self
-                .render_host_slot(*kind, cx)
-                .unwrap_or_else(|| div().into_any_element()),
             UiNode::Button {
                 id,
                 label,
@@ -1971,16 +1939,6 @@ impl DeclarativeBrowserPanel {
         let control_bg = to_hsla(self.tokens.shell_control);
         let default_border = to_hsla(self.tokens.shell_divider_header);
 
-        let active_browser = self.active_browser();
-        let has_annotations_slot = children.iter().any(|child| {
-            matches!(
-                child,
-                UiNode::HostSlot {
-                    kind: HostSlotKind::Annotations
-                }
-            )
-        });
-
         let mut pill = h_flex()
             .flex_shrink_0()
             .h(px(TOOLBAR_HEIGHT_PX))
@@ -1996,16 +1954,7 @@ impl DeclarativeBrowserPanel {
             pill = pill.child(self.render_node(child, false, window, cx));
         }
 
-        let mut anchor = div().relative().flex_shrink_0().child(pill);
-
-        if has_annotations_slot
-            && let Some(browser) = active_browser
-            && let Some(popover) = browser.update(cx, |b, cx| b.render_annotations_popover(cx))
-        {
-            anchor = anchor.child(popover);
-        }
-
-        anchor.into_any_element()
+        pill.into_any_element()
     }
 
     fn render_host_slot(
@@ -2015,9 +1964,6 @@ impl DeclarativeBrowserPanel {
     ) -> Option<AnyElement> {
         let browser = self.active_browser()?;
         match kind {
-            HostSlotKind::Annotations => {
-                Some(browser.update(cx, |b, cx| b.render_annotations_button(cx)))
-            }
             HostSlotKind::VaultButton => browser.update(cx, |b, cx| b.render_vault_slot(cx)),
         }
     }
@@ -2067,6 +2013,7 @@ impl DeclarativeBrowserPanel {
         let ax_id = SharedString::from(format!("declarative-browser.{id}"));
         let mut btn = div()
             .id(el_id)
+            .test_support()
             .a11y_button(ax_id, ax_label)
             .flex()
             .flex_shrink_0()
@@ -2082,7 +2029,8 @@ impl DeclarativeBrowserPanel {
         }
 
         if disabled {
-            btn.into_any_element()
+            btn.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                .into_any_element()
         } else {
             let click_id = id.to_owned();
             btn.cursor_pointer()
@@ -2092,135 +2040,6 @@ impl DeclarativeBrowserPanel {
                 }))
                 .into_any_element()
         }
-    }
-
-    fn render_menu_button(
-        &self,
-        id: &str,
-        icon: IconName,
-        tooltip: Option<&str>,
-        items: &[MenuItem],
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let fg = to_hsla(self.tokens.foreground);
-        let muted = to_hsla(self.tokens.muted_foreground);
-        let hover = to_hsla(self.tokens.shell_highlight);
-        let text_color = to_hsla(self.tokens.popover_foreground);
-        let is_open = self.open_menu_id.as_deref() == Some(id);
-
-        let menu_id_for_click = id.to_owned();
-        let mut trigger = div()
-            .id(SharedString::from(format!("decl-menu-trigger-{id}")))
-            .a11y_button(
-                SharedString::from(format!("declarative-browser.{id}")),
-                tooltip.unwrap_or("More").to_owned(),
-            )
-            .size(px(TOOLBAR_BUTTON_SIZE_PX))
-            .rounded(px(9999.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .when(is_open, |el| el.bg(hover))
-            .hover(move |s| s.bg(hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.open_menu_id.as_deref() == Some(menu_id_for_click.as_str()) {
-                    this.open_menu_id = None;
-                } else {
-                    if let Some(browser) = this.active_browser() {
-                        browser.update(cx, |b, cx| b.dismiss_chrome_popovers(cx));
-                    }
-                    this.open_menu_id = Some(menu_id_for_click.clone());
-                }
-                cx.notify();
-            }))
-            .child(superhero_icon(
-                icon_asset(icon),
-                NAV_ICON_SIZE_PX,
-                if is_open { fg } else { muted },
-            ));
-
-        if let Some(tip) = tooltip {
-            trigger = trigger.conn_tooltip(tip.to_owned(), &self.tokens);
-        }
-
-        let mut wrapper = div().relative().flex_shrink_0().child(trigger);
-
-        if is_open {
-            let mut popup = v_flex()
-                .id(SharedString::from(format!("decl-menu-popup-{id}")))
-                .a11y(
-                    gpui_kit::Role::Menu,
-                    SharedString::from(format!("declarative-browser.{id}.menu")),
-                    tooltip.unwrap_or("Browser menu").to_owned(),
-                )
-                .min_w(px(200.0))
-                .p(px(4.0))
-                .rounded(px(12.0))
-                .bg(to_hsla(self.tokens.popover))
-                .border_1()
-                .border_color(to_hsla(self.tokens.foreground.with_alpha(0.08)))
-                .shadow(vec![dropdown_glass_shadow(&self.tokens)])
-                .floating_surface()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.open_menu_id = None;
-                    cx.notify();
-                }));
-
-            for item in items {
-                let item_id = item.id.clone();
-                let mut row = div()
-                    .id(SharedString::from(format!("decl-menu-item-{}", item.id)))
-                    .a11y_button(
-                        SharedString::from(format!("declarative-browser.{}", item.id)),
-                        item.label.clone(),
-                    )
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_h(px(28.0))
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(8.0))
-                    .text_size(px(UI_TEXT_PX))
-                    .line_height(px(UI_LINE_HEIGHT_PX))
-                    .text_color(text_color)
-                    .when(!item.disabled, |el| {
-                        el.cursor_pointer()
-                            .hover(move |s| s.bg(hover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_menu_id = None;
-                                this.send_ui_event(item_id.clone(), UiEventKind::Click);
-                                cx.notify();
-                            }))
-                    })
-                    .when(item.disabled, |el| el.opacity(0.5));
-
-                if let Some(item_icon) = item.icon {
-                    row = row.child(superhero_icon(
-                        icon_asset(item_icon),
-                        NAV_ICON_SIZE_PX,
-                        muted,
-                    ));
-                }
-                row = row.child(item.label.clone());
-                popup = popup.child(row);
-            }
-
-            wrapper = wrapper.child(
-                conn_ui::overlay::deferred(
-                    div()
-                        .absolute()
-                        .top(px(TOOLBAR_BUTTON_SIZE_PX + TOOLBAR_INNER_PADDING_PX + 7.0))
-                        .right(px(-(TOOLBAR_INNER_PADDING_PX + 1.0)))
-                        .child(popup),
-                )
-                .with_priority(3),
-            );
-        }
-
-        wrapper.into_any_element()
     }
 
     fn render_button(
@@ -2358,7 +2177,7 @@ impl DeclarativeBrowserPanel {
     /// Builds the default 3-pill declarative toolbar tree for `surface_id` while the child is
     /// starting up (or in deterministic `cfg(test)` runs without an external child process).
     fn default_toolbar_tree(&self, surface_id: &str, cx: &App) -> UiNode {
-        let (url_draft, loading, can_go_back, can_go_forward, scheme, has_openable_url) = self
+        let (url_draft, loading, can_go_back, can_go_forward, scheme) = self
             .surfaces
             .get(surface_id)
             .and_then(
@@ -2378,7 +2197,6 @@ impl DeclarativeBrowserPanel {
                             can_go_back,
                             can_go_forward,
                             appearance.unwrap_or(ColorScheme::System),
-                            !blank,
                         ))
                     }
                     _ => None,
@@ -2386,14 +2204,8 @@ impl DeclarativeBrowserPanel {
             )
             .unwrap_or_default();
 
-        let (appearance_icon, appearance_tooltip) = match scheme {
-            ColorScheme::System => (
-                IconName::ComputerDesktop,
-                "Appearance: System (click for Dark)",
-            ),
-            ColorScheme::Dark => (IconName::Moon, "Appearance: Dark (click for Light)"),
-            ColorScheme::Light => (IconName::Sun, "Appearance: Light (click for System)"),
-        };
+        let (appearance_icon, appearance_tooltip) = scheme.toggle_presentation();
+        let has_openable_url = conn_panel_proto::opens_in_system_browser(&url_draft);
 
         UiNode::Column {
             gap: 0.0,
@@ -2405,7 +2217,6 @@ impl DeclarativeBrowserPanel {
                     border_bottom: true,
                     children: vec![
                         UiNode::PillGroup {
-                            accent_when_annotating: false,
                             children: vec![
                                 UiNode::IconButton {
                                     id: "nav.back".to_owned(),
@@ -2443,7 +2254,6 @@ impl DeclarativeBrowserPanel {
                             trailing_slot: Some(HostSlotKind::VaultButton),
                         },
                         UiNode::PillGroup {
-                            accent_when_annotating: true,
                             children: vec![
                                 UiNode::IconButton {
                                     id: "appearance.toggle".to_owned(),
@@ -2453,27 +2263,21 @@ impl DeclarativeBrowserPanel {
                                     disabled: false,
                                     spinning: false,
                                 },
-                                UiNode::HostSlot {
-                                    kind: HostSlotKind::Annotations,
+                                UiNode::IconButton {
+                                    id: "nav.devtools".into(),
+                                    icon: IconName::Code,
+                                    tooltip: Some("Open DevTools".into()),
+                                    active: false,
+                                    disabled: false,
+                                    spinning: false,
                                 },
-                                UiNode::MenuButton {
-                                    id: "browser.more".to_owned(),
-                                    icon: IconName::MoreVertical,
-                                    tooltip: Some("More".to_owned()),
-                                    items: vec![
-                                        MenuItem {
-                                            id: "nav.devtools".to_owned(),
-                                            label: "Open DevTools".to_owned(),
-                                            icon: Some(IconName::Code),
-                                            disabled: false,
-                                        },
-                                        MenuItem {
-                                            id: "nav.external".to_owned(),
-                                            label: "Open in system browser".to_owned(),
-                                            icon: Some(IconName::ExternalLink),
-                                            disabled: !has_openable_url,
-                                        },
-                                    ],
+                                UiNode::IconButton {
+                                    id: "nav.external".into(),
+                                    icon: IconName::ExternalLink,
+                                    tooltip: Some("Open in system browser".into()),
+                                    active: false,
+                                    disabled: !has_openable_url,
+                                    spinning: false,
                                 },
                             ],
                         },
@@ -2496,7 +2300,7 @@ impl Render for DeclarativeBrowserPanel {
         }
         let body = if let Some(tree) = self.tree.clone() {
             // Ensure the active BrowserPanel surface exists before rendering the toolbar row so
-            // inline HostSlots (Annotations + Vault) immediately bind to it on the first frame.
+            // the Vault slot can bind to it on the first frame.
             if let Some(surface_id) = find_browser_slot(&tree) {
                 self.ensure_surface(surface_id, window, cx);
             }
@@ -2585,7 +2389,7 @@ fn find_browser_slot(node: &UiNode) -> Option<&str> {
         UiNode::BrowserSlot { surface_id } => Some(surface_id.as_str()),
         UiNode::Column { children, .. }
         | UiNode::Row { children, .. }
-        | UiNode::PillGroup { children, .. } => children.iter().find_map(find_browser_slot),
+        | UiNode::PillGroup { children } => children.iter().find_map(find_browser_slot),
         _ => None,
     }
 }
@@ -2735,8 +2539,6 @@ mod tests {
             IconName::Sun,
             IconName::Moon,
             IconName::RotateCw,
-            IconName::MoreVertical,
-            IconName::CommentText,
             IconName::Key,
         ];
         for icon in icons {
@@ -2787,93 +2589,40 @@ mod tests {
             .unwrap_or_else(|err| panic!("failed opening test window: {err}"))
         });
 
-        let sample_tree = |url_val: &str| UiNode::Column {
-            gap: 0.0,
-            children: vec![
-                UiNode::Row {
-                    gap: 8.0,
-                    padding_x: 8.0,
-                    padding_y: 7.5,
-                    border_bottom: true,
-                    children: vec![
-                        UiNode::PillGroup {
-                            accent_when_annotating: false,
-                            children: vec![
-                                UiNode::IconButton {
-                                    id: "nav.back".into(),
-                                    icon: IconName::ArrowLeft,
-                                    tooltip: Some("Back".into()),
-                                    active: false,
-                                    disabled: true,
-                                    spinning: false,
-                                },
-                                UiNode::IconButton {
-                                    id: "nav.reload".into(),
-                                    icon: IconName::Refresh,
-                                    tooltip: Some("Reload".into()),
-                                    active: false,
-                                    disabled: false,
-                                    spinning: true,
-                                },
-                            ],
-                        },
-                        UiNode::TextInput {
-                            id: "url.input".into(),
-                            value: url_val.into(),
-                            // The child can send a multiline hint for this single-line field.
-                            placeholder: "Search\r\nor enter URL".into(),
-                            submit_id: Some("url.submit".into()),
-                            trailing_slot: Some(HostSlotKind::VaultButton),
-                        },
-                        UiNode::PillGroup {
-                            accent_when_annotating: true,
-                            children: vec![
-                                UiNode::IconButton {
-                                    id: "appearance.toggle".into(),
-                                    icon: IconName::Moon,
-                                    tooltip: Some("Appearance: Dark".into()),
-                                    active: true,
-                                    disabled: false,
-                                    spinning: false,
-                                },
-                                UiNode::HostSlot {
-                                    kind: HostSlotKind::Annotations,
-                                },
-                                UiNode::MenuButton {
-                                    id: "browser.more".into(),
-                                    icon: IconName::MoreVertical,
-                                    tooltip: Some("More".into()),
-                                    items: vec![
-                                        MenuItem {
-                                            id: "nav.devtools".into(),
-                                            label: "Open DevTools".into(),
-                                            icon: Some(IconName::Code),
-                                            disabled: false,
-                                        },
-                                        MenuItem {
-                                            id: "nav.external".into(),
-                                            label: "Open in system browser".into(),
-                                            icon: Some(IconName::ExternalLink),
-                                            disabled: false,
-                                        },
-                                    ],
-                                },
-                            ],
-                        },
-                    ],
-                },
-                UiNode::BrowserSlot {
-                    surface_id: "default:tab-1".into(),
-                },
-            ],
+        let mut sample_tree =
+            cx.read(|cx| panel.read(cx).default_toolbar_tree("default:tab-1", cx));
+        let UiNode::Column { children, .. } = &mut sample_tree else {
+            panic!("root column")
         };
+        let UiNode::Row { children, .. } = &mut children[0] else {
+            panic!("toolbar row")
+        };
+        let [
+            UiNode::PillGroup { .. },
+            UiNode::TextInput {
+                placeholder,
+                trailing_slot: Some(HostSlotKind::VaultButton),
+                ..
+            },
+            UiNode::PillGroup { children: actions },
+        ] = children.as_mut_slice()
+        else {
+            panic!("expected navigation, address with Vault, and actions");
+        };
+        // The child can send a multiline hint for this single-line field.
+        *placeholder = "Search\r\nor enter URL".into();
+        assert!(matches!(actions.as_slice(), [
+            UiNode::IconButton { id: appearance, .. },
+            UiNode::IconButton { id: devtools, icon: IconName::Code, disabled: false, .. },
+            UiNode::IconButton { id: external, icon: IconName::ExternalLink, disabled: true, .. },
+        ] if appearance == "appearance.toggle" && devtools == "nav.devtools" && external == "nav.external"));
 
         cx.update(|cx| {
             panel.update(cx, |p, cx| {
                 p.sync_annotations(Vec::new(), Default::default(), true, Default::default(), cx);
                 p.handle_child_outbound(
                     PanelOutbound::Render {
-                        tree: sample_tree(""),
+                        tree: sample_tree.clone(),
                     },
                     cx,
                 );
@@ -2882,15 +2631,35 @@ mod tests {
         cx.update_window(window, |_, w, cx| w.render_frame(cx))
             .unwrap_or_else(|err| panic!("render frame 1 failed: {err}"));
 
-        // Open the overflow MenuButton and verify popup renders cleanly.
-        cx.update(|cx| {
+        let (tx, mut clicks) = mpsc::unbounded_channel();
+        cx.update_window(window, |_, w, cx| {
+            panel.update(cx, |p, _| p.set_inbound_observer_for_test(tx));
+            assert_eq!(
+                w.find("decl-icon-nav.devtools").label(),
+                Some("Open DevTools")
+            );
+            assert_eq!(
+                w.find("decl-icon-nav.external").label(),
+                Some("Open in system browser")
+            );
+            w.click("decl-icon-nav.external", cx);
+            assert!(
+                clicks.try_recv().is_err(),
+                "a disabled button sends nothing"
+            );
+            w.click("decl-icon-nav.devtools", cx);
+            assert_eq!(
+                clicks.try_recv().expect("DevTools click"),
+                PanelInbound::UiEvent {
+                    id: "nav.devtools".into(),
+                    kind: UiEventKind::Click,
+                }
+            );
             panel.update(cx, |p, cx| {
-                p.open_menu_id = Some("browser.more".to_owned());
-                cx.notify();
+                p.handle_browser_command("default:tab-1", BrowserCmd::OpenDevTools, cx)
             });
-        });
-        cx.update_window(window, |_, w, cx| w.render_frame(cx))
-            .unwrap_or_else(|err| panic!("render frame with open menu failed: {err}"));
+        })
+        .expect("rendered toolbar");
 
         // Simulate user typing into the host InputState while child re-renders with the same value.
         let input_entity = cx.read(|cx| {
@@ -2915,12 +2684,7 @@ mod tests {
 
         cx.update(|cx| {
             panel.update(cx, |p, cx| {
-                p.handle_child_outbound(
-                    PanelOutbound::Render {
-                        tree: sample_tree(""),
-                    },
-                    cx,
-                );
+                p.handle_child_outbound(PanelOutbound::Render { tree: sample_tree }, cx);
             });
         });
         cx.update_window(window, |_, w, cx| w.render_frame(cx))

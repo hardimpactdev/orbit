@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
 use conn_panel_proto::{
-    BrowserCmd, ColorScheme, HostSlotKind, IconName, MenuItem, PanelInbound, PanelOutbound,
-    UiEventKind, UiNode, decode_line, encode_line,
+    BrowserCmd, ColorScheme, HostSlotKind, IconName, PanelInbound, PanelOutbound, UiEventKind,
+    UiNode, decode_line, encode_line,
 };
 
 const DEFAULT_OWNER: &str = "default";
@@ -396,17 +396,9 @@ impl BrowserPanelApp {
             };
         };
 
-        let (appearance_icon, appearance_tooltip) = match active.appearance {
-            ColorScheme::System => (
-                IconName::ComputerDesktop,
-                "Appearance: System (click for Dark)",
-            ),
-            ColorScheme::Dark => (IconName::Moon, "Appearance: Dark (click for Light)"),
-            ColorScheme::Light => (IconName::Sun, "Appearance: Light (click for System)"),
-        };
+        let (appearance_icon, appearance_tooltip) = active.appearance.toggle_presentation();
 
         let nav_pill = UiNode::PillGroup {
-            accent_when_annotating: false,
             children: vec![
                 UiNode::IconButton {
                     id: "nav.back".to_owned(),
@@ -451,7 +443,6 @@ impl BrowserPanelApp {
         };
 
         let actions_pill = UiNode::PillGroup {
-            accent_when_annotating: true,
             children: vec![
                 UiNode::IconButton {
                     id: "appearance.toggle".to_owned(),
@@ -461,27 +452,21 @@ impl BrowserPanelApp {
                     disabled: false,
                     spinning: false,
                 },
-                UiNode::HostSlot {
-                    kind: HostSlotKind::Annotations,
+                UiNode::IconButton {
+                    id: "nav.devtools".into(),
+                    icon: IconName::Code,
+                    tooltip: Some("Open DevTools".into()),
+                    active: false,
+                    disabled: false,
+                    spinning: false,
                 },
-                UiNode::MenuButton {
-                    id: "browser.more".to_owned(),
-                    icon: IconName::MoreVertical,
-                    tooltip: Some("More".to_owned()),
-                    items: vec![
-                        MenuItem {
-                            id: "nav.devtools".to_owned(),
-                            label: "Open DevTools".to_owned(),
-                            icon: Some(IconName::Code),
-                            disabled: false,
-                        },
-                        MenuItem {
-                            id: "nav.external".to_owned(),
-                            label: "Open in system browser".to_owned(),
-                            icon: Some(IconName::ExternalLink),
-                            disabled: !active.has_openable_url(),
-                        },
-                    ],
+                UiNode::IconButton {
+                    id: "nav.external".into(),
+                    icon: IconName::ExternalLink,
+                    tooltip: Some("Open in system browser".into()),
+                    active: false,
+                    disabled: !active.has_openable_url(),
+                    spinning: false,
                 },
             ],
         };
@@ -733,7 +718,7 @@ mod tests {
             "toolbar must have exactly [nav_pill, address_bar, actions_pill]"
         );
         assert!(
-            matches!(&toolbar[0], UiNode::PillGroup { accent_when_annotating: false, children } if children.len() == 3),
+            matches!(&toolbar[0], UiNode::PillGroup { children } if children.len() == 3),
             "left pill must hold back/forward/reload"
         );
         assert!(
@@ -746,55 +731,55 @@ mod tests {
             ),
             "center pill must be the address bar with VaultButton trailing slot"
         );
-        let UiNode::PillGroup {
-            accent_when_annotating: true,
-            children: actions,
-        } = &toolbar[2]
-        else {
-            panic!("right pill must be PillGroup with accent_when_annotating");
+        let UiNode::PillGroup { children: actions } = &toolbar[2] else {
+            panic!("right pill must be a PillGroup");
         };
-        assert_eq!(
-            actions.len(),
-            3,
-            "right pill must hold theme toggle, Annotations HostSlot, and overflow MenuButton"
-        );
-        assert!(
-            matches!(
-                &actions[0],
-                UiNode::IconButton {
-                    id,
-                    icon: IconName::ComputerDesktop,
-                    ..
-                } if id == "appearance.toggle"
+        let expected = [
+            (
+                "appearance.toggle",
+                IconName::ComputerDesktop,
+                "Appearance: System (click for Dark)",
             ),
-            "system appearance toggle must use the computer-desktop icon"
-        );
-        assert!(
-            matches!(
-                &actions[1],
-                UiNode::HostSlot {
-                    kind: HostSlotKind::Annotations
+            ("nav.devtools", IconName::Code, "Open DevTools"),
+            (
+                "nav.external",
+                IconName::ExternalLink,
+                "Open in system browser",
+            ),
+        ];
+        assert_eq!(actions.len(), expected.len());
+        for (button, (id, icon, tooltip)) in actions.iter().zip(expected) {
+            assert_eq!(
+                button,
+                &UiNode::IconButton {
+                    id: id.into(),
+                    icon,
+                    tooltip: Some(tooltip.into()),
+                    active: false,
+                    disabled: id == "nav.external",
+                    spinning: false,
                 }
-            ),
-            "middle action must be Annotations HostSlot"
-        );
-        assert!(
-            matches!(&actions[2], UiNode::MenuButton { id, items, .. } if id == "browser.more" && items.len() == 2),
-            "rightmost action must be overflow MenuButton with DevTools + Open in system browser"
+            );
+        }
+        assert_eq!(
+            app.handle(PanelInbound::UiEvent {
+                id: "nav.devtools".into(),
+                kind: UiEventKind::Click,
+            }),
+            vec![PanelOutbound::BrowserCommand {
+                surface_id: "thread-a:tab-1".into(),
+                command: BrowserCmd::OpenDevTools,
+            }]
         );
     }
 
-    /// The "Open in system browser" row of a tab at `typed`: whether it is offered, and what a
-    /// click on it sends.
-    fn open_external_row(typed: &str) -> (bool, Vec<PanelOutbound>) {
-        fn external_item(node: &UiNode) -> Option<&MenuItem> {
+    fn open_external_button(typed: &str) -> (bool, Vec<PanelOutbound>) {
+        fn external_enabled(node: &UiNode) -> Option<bool> {
             match node {
-                UiNode::MenuButton { items, .. } => {
-                    items.iter().find(|item| item.id == "nav.external")
-                }
+                UiNode::IconButton { id, disabled, .. } if id == "nav.external" => Some(!disabled),
                 UiNode::Column { children, .. }
                 | UiNode::Row { children, .. }
-                | UiNode::PillGroup { children, .. } => children.iter().find_map(external_item),
+                | UiNode::PillGroup { children } => children.iter().find_map(external_enabled),
                 _ => None,
             }
         }
@@ -818,9 +803,7 @@ mod tests {
                 _ => None,
             })
             .expect("a Render after the address is submitted");
-        let offered = !external_item(tree)
-            .expect("the row is in the menu")
-            .disabled;
+        let offered = external_enabled(tree).expect("inline external button");
         let sent = app.handle(PanelInbound::UiEvent {
             id: "nav.external".into(),
             kind: UiEventKind::Click,
@@ -829,9 +812,9 @@ mod tests {
     }
 
     #[test]
-    fn open_in_system_browser_is_offered_and_sent_for_web_pages_and_local_html_only() {
-        for url in ["https://example.com/a", "file:///Users/me/report.html"] {
-            let (offered, sent) = open_external_row(url);
+    fn open_in_system_browser_is_enabled_and_sent_only_for_web_pages() {
+        for url in ["https://example.com/a", "http://localhost:3000"] {
+            let (offered, sent) = open_external_button(url);
             assert!(offered, "{url}");
             assert_eq!(
                 sent,
@@ -846,10 +829,11 @@ mod tests {
             "conn://thread/env-1/thr-1",
             "conn-dev://workspace/",
             "data:text/html,<p>x</p>",
+            "file:///Users/me/report.html",
             "file:///Applications/Calculator.app",
             "about:blank",
         ] {
-            let (offered, sent) = open_external_row(url);
+            let (offered, sent) = open_external_button(url);
             assert!(!offered, "{url}");
             assert!(sent.is_empty(), "{url}: {sent:?}");
         }
