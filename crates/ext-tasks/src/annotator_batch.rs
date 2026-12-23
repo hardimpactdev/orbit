@@ -397,7 +397,8 @@ mod tests {
         assert!(brief.contains("[The batch was cut here to fit the brief.]"));
         // A fence longer than any tilde run in the batch keeps the brief's own sections.
         assert!(brief.contains("\n~~~~~text\n"), "{brief}");
-        let ready = crate::brief::assert_leaves_backlog(&brief, Some(&default_deliverables()), &[]);
+        let ready =
+            crate::brief::assert_leaves_backlog(&brief, None, Some(&default_deliverables()), &[]);
         assert!(ready.is_ok(), "{ready:?}");
     }
 

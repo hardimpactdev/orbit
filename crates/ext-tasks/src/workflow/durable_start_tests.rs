@@ -25,6 +25,7 @@ async fn task(status: &str, name: &str) -> i64 {
     .unwrap();
     let id = tasks_store::insert(
         &tasks_store::New {
+            objectives: None,
             project_id: 1,
             parent: None,
             title: "Work",
@@ -478,6 +479,7 @@ async fn queued_group() -> (i64, i64) {
         subtasks.push(
             tasks_store::insert(
                 &tasks_store::New {
+                    objectives: None,
                     project_id: 1,
                     parent: Some((id, position)),
                     title: "Part",

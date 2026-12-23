@@ -229,6 +229,7 @@ async fn task(provenance: Option<(&str, &str)>) -> i64 {
     .unwrap();
     let id = store::insert(
         &store::New {
+            objectives: None,
             project_id: 1,
             parent: None,
             title: "Work",

@@ -1650,6 +1650,7 @@ async fn task_with_instance() -> Row {
     .unwrap();
     let id = tasks_store::insert(
         &tasks_store::New {
+            objectives: None,
             project_id: 1,
             parent: None,
             title: "Work",
@@ -2387,6 +2388,7 @@ pub(super) async fn interactive_started() -> Row {
     .unwrap();
     let id = tasks_store::insert(
         &tasks_store::New {
+            objectives: None,
             project_id: 1,
             parent: None,
             title: "Edit the page",
@@ -3629,6 +3631,7 @@ async fn an_unreadable_workflow_state_falls_back_to_updated_at_without_failing_r
     for state in ["{\"work\": ", &bad_time.to_string()] {
         let id = tasks_store::insert(
             &tasks_store::New {
+                objectives: None,
                 project_id: 1,
                 parent: None,
                 title: "Broken",

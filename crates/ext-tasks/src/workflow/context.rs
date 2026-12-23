@@ -418,6 +418,22 @@ fn pins(out: &mut String, facts: &Facts) {
     }
 }
 
+/// Show the same ordered criteria to both roles, with distinct reporting instructions.
+pub(super) fn objectives(
+    items: &[orbit_hub_operations::task::TaskObjective],
+    candidate: Option<&Commit>,
+) -> String {
+    let role = if candidate.is_some() {
+        "Independently assess each criterion on the checked candidate. Ignore checked flags as proof. Approval requires your own evidence for every ID. For blocked or changes_requested, report only what you could assess."
+    } else {
+        "Deliver all objectives together. Report your progress and evidence for every ID in the delivery receipt."
+    };
+    format!(
+        "Objectives in position order:\n{}\n{role} Use objective_evidence as an array of objects with id and nonblank evidence, one per ID. Orbit does not execute objective commands. Never claim an unrun command passed.\n",
+        json!(items)
+    )
+}
+
 /// The completed subtasks of a whole-task turn, whose deliverables stay acceptance criteria.
 pub(super) fn completed(subtasks: &[Completed]) -> String {
     let mut out = String::from(

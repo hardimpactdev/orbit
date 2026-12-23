@@ -90,7 +90,8 @@ sequenceDiagram
       %%> - a review counts only with state `changes_requested` on a commit; a review comment or conversation comment counts only when it starts with `/fix` and a request
       %%> - the reviewer's GitHub account ID is on the repository's trusted list (`ORBIT_TASKS_GITHUB_REVIEWERS`); exactly one task published this pull request number; the pull request is open, on the task's branch, and its head is the published commit; anything else is ignored
       %%> - each review or comment counts once: a redelivery of feedback already recorded changes nothing
-      G->>D: Append a fixup subtask<br/>Address trusted GitHub feedback
+      %%> - Interactive tasks and tasks with objectives keep each fixup on the task. Other tasks get a fixup subtask.
+      G->>D: Record a fixup round<br/>Address trusted GitHub feedback
       G->>GH: Withdraw the pull request from the merge queue<br/>only when it is queued
       %%> What it does:
       %%> - the webhook answers once the round is recorded and the pull request is withdrawn; the round's turn goes out in its own internal Operation, `tasks.feedback_dispatch`, under the task lock; when the task instance sleeps it only records a wake request and lets go of the lock, so a second delivery is recorded at once and the wake's end sends the round or flags `wake_failed`
@@ -118,7 +119,7 @@ sequenceDiagram
       %%> - when the task has at least one concrete failing check (not a summary job such as `Required checks` or `Plan`) and each is red on the tip of the pull request's base branch too, no round starts: the task waits with `last_admission_refusal` `tasks.pr_merge.main_red` for one shared repair task per check, which the first such pull request opens (internal Operation `tasks.main_repair`) and every other one reuses; a shared repair task's own pull request is never held, and its repair ends when Tasks finishes its task (`tasks.main_repair_finish`), so a later failure opens a new one
       %%> - red CI on the published head that is only CI infrastructure starts no round and spends none of the three: when every concrete failing GitHub Actions job ended `cancelled`, `timed_out`, `startup_failure` or `stale` (or, with no concrete failing job, every failing check did, as when a workflow failed to start) and no commit status failed, the task waits with `last_admission_refusal` `tasks.pr_merge.ci_infra_failure` while a rerun runs; a green rerun admits the pull request and clears it, a rerun with a real failure starts the normal round and clears it, and one with a real failure the task does not act on (ignored or past its rounds) takes admission's own refusal instead. One real failure beside cancelled jobs, such as a fail-fast matrix, is code; a task already waiting with `tasks.pr_merge.main_red` keeps that refusal; a merge group or an eviction is never infrastructure only
       alt fewer than three red CI rounds on the task
-        G->>D: Append a fixup subtask<br/>Fix red CI · failing checks · log tails · head commit
+        G->>D: Record a fixup round<br/>Fix red CI · failing checks · log tails · head commit
         %%> What it does:
         %%> - the Gateway lists failing checks with their details pages and includes bounded, redacted log tails for up to three failing GitHub Actions jobs. A shared repair gets the failing job's log tail on the base commit. An unavailable log never stops the round
       else three red CI rounds already ran

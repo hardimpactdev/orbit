@@ -13,6 +13,7 @@ use orbit_extension::{
     live::{self, Audience, LiveEvent, RecordId},
     task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback},
 };
+use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::{
     conn::{Event, LineDiff, Observation, ReceiptFile, ThreadActivity, Usage},
     instance_check::{Checked, Commit, MergeRound},
@@ -702,7 +703,13 @@ impl ActiveAgent {
 
     /// What `event` does to this agent's turn. A settle decides on `receipts`: the files [`read_receipts`] read for
     /// this agent's handoff IDs.
-    fn observe(&mut self, event: &Event, mode: ObserveMode, receipts: &Receipts) -> Transition {
+    fn observe(
+        &mut self,
+        event: &Event,
+        mode: ObserveMode,
+        receipts: &Receipts,
+        objectives: &[TaskObjective],
+    ) -> Transition {
         let Turn::Accepted {
             run_id,
             requests,
@@ -790,7 +797,7 @@ impl ActiveAgent {
                 // The first receipt that is present but unusable is the one the agent is told about.
                 let mut diagnosis = None;
                 for (id, file) in files {
-                    match decide(self.candidate.as_ref(), mode, id, file) {
+                    match decide(self.candidate.as_ref(), mode, id, file, objectives) {
                         Ok(valid) => {
                             if mode == ObserveMode::InteractiveEditing {
                                 *terminal = true;
@@ -846,13 +853,21 @@ fn decide(
     mode: ObserveMode,
     id: &str,
     file: &ReceiptFile,
+    objectives: &[TaskObjective],
 ) -> Result<Transition, String> {
     let id = id.to_owned();
+    let delivery = || {
+        let delivery = receipt::read::<Delivery>(file)?;
+        delivery.validate_objectives(objectives)?;
+        Ok(delivery)
+    };
     match candidate {
-        _ if mode == ObserveMode::InteractiveEditing => receipt::read::<Delivery>(file)
-            .map(|delivery| Transition::InteractiveEnded(Some((id, delivery)))),
-        None => receipt::read(file).map(|delivery| Transition::Deliver(id, delivery)),
+        _ if mode == ObserveMode::InteractiveEditing => {
+            delivery().map(|delivery| Transition::InteractiveEnded(Some((id, delivery))))
+        }
+        None => delivery().map(|delivery| Transition::Deliver(id, delivery)),
         Some(expected) => receipt::read::<Review>(file).and_then(|review| {
+            review.validate_objectives(objectives)?;
             if review.commit() == expected {
                 Ok(Transition::Review(id, review))
             } else {
@@ -875,6 +890,7 @@ async fn read_receipts<'a>(
     candidate: Option<&Commit>,
     mode: ObserveMode,
     handoffs: impl Iterator<Item = &'a String>,
+    objectives: &[TaskObjective],
 ) -> HostResult<Vec<(String, ReceiptFile)>> {
     let mut receipts = Vec::new();
     for id in handoffs {
@@ -888,7 +904,7 @@ async fn read_receipts<'a>(
                 handoff,
             })
             .await?;
-        let usable = decide(candidate, mode, id, &file).is_ok();
+        let usable = decide(candidate, mode, id, &file, objectives).is_ok();
         receipts.push((id.clone(), file));
         if usable {
             break;
@@ -952,6 +968,13 @@ fn prompt(group: &Row, work: &Row, instruction: &str, facts: &Facts) -> String {
     let mut prompt = format!("{instruction}\n\nTask: {}\n{}\n", group.title, group.brief);
     if work.id != group.id {
         let _ = write!(prompt, "\nSubtask: {}\n{}\n", work.title, work.brief);
+    }
+    if let Some(items) = &group.objectives {
+        let _ = write!(
+            prompt,
+            "\n{}",
+            context::objectives(items, facts.candidate.as_ref())
+        );
     }
     if let Some(items) = work.deliverables.as_ref() {
         let _ = write!(prompt, "\nDeliverables:\n{}\n", json!(items));
@@ -2056,6 +2079,11 @@ fn dispatch_inner<'a>(
                                     active.candidate.as_ref(),
                                     mode,
                                     handoffs,
+                                    tasks::find(task)
+                                        .await?
+                                        .objectives
+                                        .as_deref()
+                                        .unwrap_or_default(),
                                 )
                                 .await?
                             }
@@ -2445,6 +2473,11 @@ async fn prepare(
     {
         return Ok(None);
     }
+    let objectives = if matches!(observation.event, Event::WorkSettled { .. }) {
+        tasks::find(task).await?.objectives.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let fetched;
     let receipts = match receipts {
         SettleReceipts::Read(receipts) => receipts,
@@ -2459,6 +2492,7 @@ async fn prepare(
                         active.candidate.as_ref(),
                         mode,
                         active.handoffs.iter().rev(),
+                        &objectives,
                     )
                     .await?
                 }
@@ -2467,7 +2501,7 @@ async fn prepare(
             &fetched
         }
     };
-    let transition = active.observe(&observation.event, mode, receipts);
+    let transition = active.observe(&observation.event, mode, receipts, &objectives);
     Ok(
         (!matches!(transition, Transition::Ignore)).then_some(ObservedTurn {
             workflow,
@@ -2883,6 +2917,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
         Review::ChangesRequested {
             commit,
             blocking_findings,
+            ..
         } => {
             let prompt = findings_prompt(&commit, &blocking_findings);
             queue_repair(&group, workflow, prompt).await?;
@@ -2910,6 +2945,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             capability,
             reason,
             required_evidence,
+            ..
         } => {
             // Neither an approval nor a rejection: the workflow pauses on the same candidate with its rounds, its
             // correction or conflict round and its reviewer, and the reviewer's next turn waits for `task:start`.
@@ -3724,18 +3760,19 @@ async fn settle_missed(
     }
     let mut receipts = None;
     if !settled {
+        let objectives = tasks::find(task).await?.objectives.unwrap_or_default();
         let read = read_receipts(
             &**host,
             instance,
             active.candidate.as_ref(),
             mode,
             active.handoffs.iter().rev(),
+            &objectives,
         )
         .await?;
-        if !read
-            .iter()
-            .any(|(id, file)| decide(active.candidate.as_ref(), mode, id, file).is_ok())
-        {
+        if !read.iter().any(|(id, file)| {
+            decide(active.candidate.as_ref(), mode, id, file, &objectives).is_ok()
+        }) {
             return Ok(false);
         }
         receipts = Some(read);
@@ -5453,9 +5490,13 @@ fn check_buffered_activity(buffered: &[BufferedObservation]) -> HostResult<()> {
 
 /// Read the exact handoff file after settlement, outside the workflow transaction.
 /// A missing receipt is expected when recovering an unacknowledged initial dispatch.
-async fn check_recovery_receipt(host: &dyn Host, plan: &RecoverFinishPlan) -> HostResult<()> {
-    if plan.settlement_id.is_none() {
-        return Ok(());
+async fn check_recovery_receipt(
+    host: &dyn Host,
+    plan: &RecoverFinishPlan,
+    objectives: Option<&[TaskObjective]>,
+) -> HostResult<Option<Delivery>> {
+    if plan.settlement_id.is_none() && objectives.is_none() {
+        return Ok(None);
     }
     let file = host
         .task_receipt(TaskReceipt {
@@ -5463,8 +5504,8 @@ async fn check_recovery_receipt(host: &dyn Host, plan: &RecoverFinishPlan) -> Ho
             handoff: plan.pending_request_id,
         })
         .await?;
-    if matches!(file, ReceiptFile::Missing) {
-        return Ok(());
+    if matches!(file, ReceiptFile::Missing) && objectives.is_none() {
+        return Ok(None);
     }
     let delivery = receipt::read::<Delivery>(&file)
         .map_err(|error| Refusal::conflict("tasks.recovery_conflict", error))?;
@@ -5479,7 +5520,10 @@ async fn check_recovery_receipt(host: &dyn Host, plan: &RecoverFinishPlan) -> Ho
             ),
         ));
     }
-    Ok(())
+    delivery
+        .validate_objectives(objectives.unwrap_or_default())
+        .map_err(|error| Refusal::conflict("tasks.recovery_conflict", error))?;
+    Ok(objectives.map(|_| delivery))
 }
 
 async fn plan_interactive_finish_recovery(
@@ -5917,7 +5961,7 @@ pub(crate) async fn check_interactive_finish(
 ) -> HostResult<()> {
     if let FinishPlan::Recover(plan) = plan_interactive_finish(task, input).await? {
         let _ = recovery_target(host, task, &plan).await?;
-        check_recovery_receipt(host, &plan).await?;
+        check_recovery_receipt(host, &plan, task.objectives.as_deref()).await?;
     }
     Ok(())
 }
@@ -5963,7 +6007,8 @@ pub(crate) async fn interactive_finish(
                 ));
             }
             let _ = recovery_target(&**host, &group, &plan).await?;
-            check_recovery_receipt(&**host, &plan).await?;
+            let delivery =
+                check_recovery_receipt(&**host, &plan, group.objectives.as_deref()).await?;
             let committed = tasks::transaction(async {
                 let fresh = tasks::find(task).await?;
                 match plan_interactive_finish(&fresh, &input).await? {
@@ -5986,7 +6031,10 @@ pub(crate) async fn interactive_finish(
                 interactive.finished_commit = Some(plan.commit.clone());
                 interactive.recovered_request_id = Some(plan.pending_request_id);
                 workflow.step = Step::Checking {
-                    handoff: RECOVERED_HANDOFF,
+                    handoff: match delivery {
+                        Some(ref receipt) => store::handoff(task, task, plan.agent_id, &plan.pending_request_id.to_string(), Receipt::Delivery(receipt)).await?,
+                        None => RECOVERED_HANDOFF,
+                    },
                     commit: plan.commit.clone(),
                     operation: None,
                 };

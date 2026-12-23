@@ -969,3 +969,98 @@ cases:
           expect:
             - {path: rows.0.handoffs, equals: 0}
             - {path: rows.0.checks, equals: 0}
+
+  - id: ordered-objectives-on-one-queued-task
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "The task read and list show objectives in position order with no synthetic work."
+      - "Note-only proof admits a blocked todo. An objective edit invalidates approval and an invalid combined edit leaves dependencies intact."
+    summary: Create, inspect, promote and edit a single checklist without starting a copy.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-task-objectives}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Search
+                brief: |
+                  ## Problem
+                  - Search fails.
+                  ## Expected outcome
+                  - Return results.
+                  ## Guardrails
+                  - Keep filters.
+                objectives:
+                  - {id: tests, position: 2, title: Results, verify_command: "cargo test search", directory: "."}
+                  - {id: empty, position: 1, title: Empty query, verify_note: Inspect the response.}
+              save: {data.id: task_id}
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.objectives.0.id, equals: empty}
+                  - {path: data.objectives.1.checked, equals: false}
+                  - {path: data.subtasks, equals: []}
+                  - {path: data.deliverables, is_null: true}
+                  - {path: data.todo_readiness.ready, equals: true}
+        expect:
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.objectives.0.id, equals: empty}
+                  - {path: data.0.objectives.1.id, equals: tests}
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body: {project_id: "${proj.id}", title: Blocker, brief: Draft}
+              save: {data.id: blocker_id}
+              expect: {status: 201, request: none}
+          - api:
+              method: POST
+              path: "tasks/${task_id}/brief-reviews"
+              body: {version: 1, verdict: approved, reviewer: proof-reviewer}
+              expect: {status: 200, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body:
+                status: todo
+                blocked_by: ["${blocker_id}"]
+                objectives:
+                  - {id: empty, position: 1, title: Empty query, verify_note: Inspect the response.}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.brief_review.version, equals: 2}
+                  - {path: data.brief_review.state, equals: pending}
+                  - {path: data.status, equals: todo}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {blocked_by: [], objectives: [{id: bad, position: 1, title: Missing proof}]}
+              expect: {status: 422, code: validation_failed, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.objectives.0.id, equals: empty}
+                  - {path: data.start_waiting.blocker_ids.0, equals: "${blocker_id}"}
+                  - {path: data.brief_review.version, equals: 2}
+          - unchanged: {since: act, what: [operations]}

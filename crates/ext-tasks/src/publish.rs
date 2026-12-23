@@ -384,6 +384,7 @@ mod tests {
         let first = Utc::now();
         let task = store::insert(
             &store::New {
+                objectives: None,
                 project_id: 1,
                 parent: None,
                 title: "t",
@@ -444,6 +445,7 @@ mod tests {
             .unwrap();
         store::insert(
             &store::New {
+                objectives: None,
                 project_id: 1,
                 parent: None,
                 title: "t",
@@ -513,6 +515,7 @@ mod tests {
         let task = project_and_task("waiting_for_review").await;
         let legacy = store::insert(
             &store::New {
+                objectives: None,
                 project_id: 1,
                 parent: None,
                 title: "legacy",
@@ -593,6 +596,7 @@ mod tests {
         let now = Utc::now();
         let task = store::insert(
             &store::New {
+                objectives: None,
                 project_id: 1,
                 parent: None,
                 title: "t",

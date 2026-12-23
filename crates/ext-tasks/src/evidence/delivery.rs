@@ -747,6 +747,7 @@ mod tests {
         run("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')", &[]).await;
         let task = crate::store::insert(
             &crate::store::New {
+                objectives: None,
                 project_id: 1,
                 parent: None,
                 title: "t",

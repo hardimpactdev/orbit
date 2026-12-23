@@ -2,7 +2,7 @@
 //! their JSON. The HTTP routes and the MCP tools both call these.
 //!
 //! A task is prepared in `backlog`, freely. It moves to `todo` only under the todo brief contract ([`crate::brief`]):
-//! with deliverables of its own, or with two or more subtasks that each have deliverables. Entering `todo` queues the
+//! with objectives, its own deliverables or two or more subtasks that each have deliverables. Entering `todo` queues the
 //! task's start in the same transaction ([`lifecycle::enter_todo`]). Queued work stays editable until reservation.
 //! Subtasks keep their own lifecycle.
 
@@ -11,7 +11,9 @@ use orbit_extension::{
     Caller, ConnEnvironmentAccess, Host, Refusal,
     live::{self, Audience, LiveEvent, RecordId},
 };
-use orbit_hub_operations::task::{HubTaskState, TaskAction, TaskPower, TaskSetup, TaskStation};
+use orbit_hub_operations::task::{
+    HubTaskState, TaskAction, TaskObjective, TaskPower, TaskSetup, TaskStation,
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -185,6 +187,7 @@ async fn task_view(
     let readiness = if status == TaskStatus::Backlog {
         Some(brief::readiness(
             &r.brief,
+            r.objectives.as_deref(),
             r.deliverables.as_deref(),
             &contract_subtasks(&subtasks)?,
         ))
@@ -250,6 +253,9 @@ async fn task_view(
         "last_activity_at": last_activity_at(r, &subtasks, live_progress),
         "archived_at": time(r.archived_at),
     });
+    if let Some(items) = &r.objectives {
+        view["objectives"] = json!(items);
+    }
     if let Some(reader) = reader {
         if r.mode.is_interactive()
             && let Some(binding) = binding.as_ref()
@@ -615,6 +621,13 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
     if map.contains_key("parent_id") {
         return create_subtask(map).await;
     }
+    if map.contains_key("objectives")
+        && (map.contains_key("deliverables") || map.contains_key("subtasks"))
+    {
+        return Err(crate::validation(
+            "objectives: supply a standalone checklist without subtasks or deliverables",
+        ));
+    }
     if map.contains_key("deliverables") && map.contains_key("subtasks") {
         return Err(crate::validation(
             "subtasks: a task takes either subtasks or its own deliverables, not both",
@@ -642,6 +655,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
             "issue",
             "runner",
             "deliverables",
+            "objectives",
             "subtasks",
             "blocked_by",
             "submission_id",
@@ -711,6 +725,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
     };
     // A runner refusal keeps its own `validation.failed` code, so it does not join the field errors.
     let runner = runner::field(map)?.and_then(runner::Change::runner);
+    let objectives = crate::objective::parse(&mut e, map.get("objectives"));
     let own = optional_deliverables(&mut e, "deliverables", map.get("deliverables"));
     let subtasks = parse_subtasks(&mut e, map.get("subtasks"));
     let blocked_by = dependencies::parse(&mut e, map.get("blocked_by"));
@@ -754,6 +769,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
             mode,
             issue,
             runner,
+            objectives,
             deliverables: own,
             subtasks: subtasks.unwrap_or_default(),
             blocked_by: blocked_by.unwrap_or_default(),
@@ -788,6 +804,7 @@ struct NewTaskGroup {
     mode: TaskMode,
     issue: Option<i64>,
     runner: Option<Runner>,
+    objectives: Option<Vec<TaskObjective>>,
     deliverables: Option<Vec<Deliverable>>,
     subtasks: Vec<NewSubtask>,
     /// The top-level tasks this task waits for before it starts.
@@ -818,6 +835,7 @@ pub(crate) async fn create_ready(
         mode: TaskMode::Automated,
         issue: None,
         runner: None,
+        objectives: None,
         deliverables: Some(vec![Deliverable::Review {
             id: "review".into(),
             description: draft.review.into(),
@@ -847,6 +865,7 @@ pub(crate) async fn create_annotator_task(
         mode: TaskMode::Interactive,
         issue: None,
         runner: None,
+        objectives: None,
         deliverables: Some(deliverables),
         subtasks: Vec::new(),
         blocked_by: Vec::new(),
@@ -879,6 +898,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
         mode,
         issue,
         runner,
+        objectives,
         deliverables,
         subtasks,
         blocked_by,
@@ -906,12 +926,18 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
                 open: true,
             })
             .collect();
-        brief::assert_leaves_backlog(&brief, deliverables.as_deref(), &contract)?;
+        brief::assert_leaves_backlog(
+            &brief,
+            objectives.as_deref(),
+            deliverables.as_deref(),
+            &contract,
+        )?;
     }
     dependencies::validate(None, &blocked_by).await?;
     let now = Utc::now();
     let id = store::insert(
         &New {
+            objectives: objectives.as_deref(),
             project_id,
             parent: None,
             title: &title,
@@ -929,6 +955,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
     for (position, s) in (1_i64..).zip(&subtasks) {
         store::insert(
             &New {
+                objectives: None,
                 project_id,
                 parent: Some((id, position)),
                 title: &s.title,
@@ -1060,6 +1087,9 @@ async fn create_subtask(map: &Map<String, Value>) -> Result<Value, Refusal> {
         // A task with deliverables of its own does its work itself; an outcome found later is a new task. In backlog,
         // an empty list of its own gives way to the first subtask.
         let now = Utc::now();
+        if parent.objectives.is_some() {
+            return Err(Refusal::conflict("tasks.own_work", "A task with objectives cannot take subtasks."));
+        }
         if let Some(own) = &parent.deliverables {
             if status != TaskStatus::Backlog || !own.is_empty() {
                 return Err(Refusal::conflict(
@@ -1086,6 +1116,7 @@ async fn create_subtask(map: &Map<String, Value>) -> Result<Value, Refusal> {
             + 1;
         let id = store::insert(
             &New {
+                objectives: None,
                 project_id: parent.project_id,
                 parent: Some((parent.id, position)),
                 title: &title,
@@ -1132,6 +1163,7 @@ struct Changes {
     mode: Option<TaskMode>,
     position: Option<i64>,
     runner: Option<runner::Change>,
+    objectives: Option<Vec<TaskObjective>>,
     deliverables: Option<Vec<Deliverable>>,
     /// The new `blocked_by` list, replacing the old one; empty clears it.
     blocked_by: Option<Vec<i64>>,
@@ -1147,6 +1179,7 @@ impl Changes {
             && self.mode.is_none()
             && self.position.is_none()
             && self.runner.is_none()
+            && self.objectives.is_none()
             && self.deliverables.is_none()
     }
 }
@@ -1171,6 +1204,7 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
             "status",
             "mode",
             "deliverables",
+            "objectives",
             "runner",
             "blocked_by",
         ]
@@ -1232,6 +1266,7 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
             }
         },
     };
+    let objectives = crate::objective::parse(&mut e, map.get("objectives"));
     let deliverables = optional_deliverables(&mut e, "deliverables", map.get("deliverables"));
     let blocked_by = if subtask {
         None
@@ -1247,6 +1282,7 @@ fn parse_changes(map: &Map<String, Value>, parent: Option<i64>) -> Result<Change
         mode,
         position,
         runner,
+        objectives,
         deliverables,
         blocked_by,
     })
@@ -1331,6 +1367,7 @@ async fn promote_requested(task: Row) -> Result<(), Refusal> {
 pub(crate) async fn check_todo(task: &Row) -> Result<(), Refusal> {
     brief::assert_leaves_backlog(
         &task.brief,
+        task.objectives.as_deref(),
         task.deliverables.as_deref(),
         &contract_subtasks(&store::subtasks(task.id).await?)?,
     )
@@ -1393,7 +1430,21 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
         }
         task.mode = mode;
     }
+    if let Some(objectives) = c.objectives {
+        if !matches!(current, TaskStatus::Backlog | TaskStatus::Todo) {
+            return Err(not_in_backlog());
+        }
+        if !subtasks.is_empty() || task.deliverables.as_ref().is_some_and(|d| !d.is_empty()) {
+            return Err(crate::validation(
+                "objectives: a checklist requires a standalone task without deliverables",
+            ));
+        }
+        task.objectives = Some(objectives);
+    }
     if let Some(deliverables) = c.deliverables {
+        if task.objectives.is_some() {
+            return Err(crate::validation("deliverables: this task has objectives"));
+        }
         if !subtasks.is_empty() {
             return Err(Refusal::conflict(
                 "tasks.deliverables_locked",
@@ -1447,6 +1498,7 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
     if status_of(&task)? == TaskStatus::Todo {
         brief::assert_leaves_backlog(
             &task.brief,
+            task.objectives.as_deref(),
             task.deliverables.as_deref(),
             &contract_subtasks(&subtasks)?,
         )?;

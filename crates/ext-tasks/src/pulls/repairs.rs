@@ -807,7 +807,7 @@ mod tests {
                 id: "check".into(),
                 description: repair.review.into(),
             };
-            crate::brief::assert_leaves_backlog(&repair.brief, Some(&[review]), &[]).unwrap();
+            crate::brief::assert_leaves_backlog(&repair.brief, None, Some(&[review]), &[]).unwrap();
         }
     }
 }

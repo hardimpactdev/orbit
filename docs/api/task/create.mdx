@@ -10,7 +10,12 @@ Create a new task for a Project, or append a subtask to an existing parent task.
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/tasks" \
   -H "Content-Type: application/json" \
-  -d '{ "project": "acme", "title": "Add health endpoint" }'
+  -d '{ "project_id": 7, "title": "Add health endpoint",
+        "brief": "## Problem\n- No health check\n## Expected outcome\n- GET /up returns 200\n## Guardrails\n- Keep the response private",
+        "objectives": [
+          {"id":"status","position":1,"title":"Return 200","verify_command":"cargo test health"},
+          {"id":"privacy","position":2,"title":"Hide details","area":"Gateway","verify_note":"Inspect the response for private data."}
+        ] }'
 ```
 
 Save a Backlog draft that is safe to retry:
@@ -39,12 +44,29 @@ curl -s -X POST "$GATEWAY/api/v1/tasks" \
         "source_link": "conn:thread/0193f6d2" }'
 ```
 
+## Objectives
+
+Use `objectives` to keep a checklist in one implementation session and one integrated review. Supply a nonempty list on the top-level task without `deliverables` or `subtasks`. Orbit returns it sorted by `position`.
+
+| Field | Rule |
+| --- | --- |
+| `id` | Unique stable slug of up to 64 characters. Use lowercase letters and digits with single hyphens between words. |
+| `position` | Unique positive integer. Gaps are allowed. |
+| `title` | Nonblank outcome to assess. |
+| `area` | Optional descriptive label. It has no effect on routing. |
+| `verify_command` | Command to display. Orbit does not execute it. |
+| `directory` | Optional working directory for a command, relative to the repository. Use `.` for the root. Absolute paths and parent segments are invalid. |
+| `verify_note` | Instructions for the independent reviewer. |
+| `checked` | Starts false. Only an accepted delivery can mark the objective checked. |
+
+Each objective needs a nonblank `verify_command`, a nonblank `verify_note` or both. Notes alone satisfy the proof requirement. Omit unused fields. Invalid lists return `422 validation_failed`.
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
-- **Create in `todo`.** Supply a complete [brief and deliverables](/api/task/update#behavior). Orbit checks readiness and runner admission before it saves anything. A valid task queues its start immediately with `brief_review.state` set to `pending`.
-- **Execution mode**: Defaults to `mode: automated`. Set `mode: interactive` to opt into user-directed interactive turns, on a macOS runner when one is set, otherwise on a restricted Linux copy with a private preview for a web-serving Project (see [`task:start`](/api/task/start)). Interactive tasks take their own deliverables, never subtasks.
+- **Create in `todo`.** Supply a complete [brief and acceptance criteria](/api/task/update#behavior). Orbit checks readiness and runner admission before it saves anything. A valid task queues its start immediately with `brief_review.state` set to `pending`.
+- **Execution mode**: Defaults to `mode: automated`. Set `mode: interactive` to opt into user-directed interactive turns, on a macOS runner when one is set, otherwise on a restricted Linux copy with a private preview for a web-serving Project (see [`task:start`](/api/task/start)). Interactive tasks take objectives or their own deliverables.
 - **Backlog draft**: A top-level task can carry where its brief came from: `repo` (the Project's GitHub repository, `owner/name`), `base_ref` with the full lower-case `base_commit` it pointed to, `excluded_changes`, and `source_link`, a private opaque reference to its source, such as a Conn thread. A draft is saved in `backlog` with no start, even when its `todo_readiness` is not ready, and its own deliverables and subtasks still exclude each other. `task:show` and `task:list` return it as `provenance`, and show `source_link` only to a caller with Gateway access. `base_ref` and `base_commit` are provenance only: they do not pin the task's checkout.
 - **Source link**: A source link holds only letters, digits and `. _ ~ : / -`, so it carries no credentials, query tokens or transcript text, and it authorizes nothing. Saving a draft with a source link needs Gateway access, so a task instance cannot submit one (`403 node_access.required`).
 - **Repository**: A `repo` other than the Project's GitHub repository, compared without case, is refused `422 tasks.repository_mismatch`.
@@ -62,5 +84,5 @@ curl -s -X POST "$GATEWAY/api/v1/tasks" \
 | `409` | `tasks.submission_conflict` | The `submission_id` was already used for a different request. |
 | `422` | `validation_failed`, `validation.failed` | Missing or invalid fields or runner. |
 | `422` | `tasks.brief_invalid`, `tasks.command_deliverable_required` | The brief or proof fails the todo checks. |
-| `422` | `tasks.no_subtasks`, `tasks.one_subtask`, `tasks.subtask_deliverables_missing` | The work needs its own deliverables or at least two subtasks with deliverables. |
+| `422` | `tasks.no_subtasks`, `tasks.one_subtask`, `tasks.subtask_deliverables_missing` | The work needs objectives, its own deliverables or at least two subtasks with deliverables. |
 | `422` | `tasks.repository_mismatch` | `repo` is not the Project's GitHub repository. |

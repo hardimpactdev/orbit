@@ -64,9 +64,9 @@ fn end(agent: &mut ActiveAgent, run: &str, file: ReceiptFile) -> Transition {
         "{run}:wake-{}",
         SETTLES.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
-    agent.observe(&finished(run), ObserveMode::Automated, &[]);
+    agent.observe(&finished(run), ObserveMode::Automated, &[], &[]);
     let (settle, files) = settled(&result, &[(run, file)]);
-    agent.observe(&settle, ObserveMode::Automated, &files)
+    agent.observe(&settle, ObserveMode::Automated, &files, &[])
 }
 
 /// Orbit's next prompt to `agent` (a nudge or a retry) was accepted as `run`, with `run` as its handoff ID too.
@@ -179,15 +179,15 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
         request_id: request.into(),
     };
     assert!(matches!(
-        implementer.observe(&input("old-run"), ObserveMode::Automated, &[]),
+        implementer.observe(&input("old-run"), ObserveMode::Automated, &[], &[]),
         Transition::Ignore
     ));
     assert!(matches!(
-        implementer.observe(&input("run-1"), ObserveMode::Automated, &[]),
+        implementer.observe(&input("run-1"), ObserveMode::Automated, &[], &[]),
         Transition::Attention(AttentionReason::AgentQuestion)
     ));
     assert!(matches!(
-        implementer.observe(&input("run-1"), ObserveMode::Automated, &[]),
+        implementer.observe(&input("run-1"), ObserveMode::Automated, &[], &[]),
         Transition::Ignore
     ));
     assert!(matches!(
@@ -197,20 +197,21 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
                 run_id: Some("run-1".into())
             },
             ObserveMode::Automated,
+            &[],
             &[]
         ),
         Transition::Attention(AttentionReason::Approval)
     ));
     assert!(matches!(
-        implementer.observe(&clear("other"), ObserveMode::Automated, &[]),
+        implementer.observe(&clear("other"), ObserveMode::Automated, &[], &[]),
         Transition::Ignore
     ));
     assert!(matches!(
-        implementer.observe(&clear("approval"), ObserveMode::Automated, &[]),
+        implementer.observe(&clear("approval"), ObserveMode::Automated, &[], &[]),
         Transition::Attention(AttentionReason::AgentQuestion)
     ));
     assert!(matches!(
-        implementer.observe(&clear("question"), ObserveMode::Automated, &[]),
+        implementer.observe(&clear("question"), ObserveMode::Automated, &[], &[]),
         Transition::Resume
     ));
 
@@ -252,11 +253,11 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
         error_code: None,
     };
     assert!(matches!(
-        failed.observe(&failure, ObserveMode::Automated, &[]),
+        failed.observe(&failure, ObserveMode::Automated, &[], &[]),
         Transition::Failed(message) if message == "The agent turn failed in Conn (provider)."
     ));
     assert!(matches!(
-        failed.observe(&failure, ObserveMode::Automated, &[]),
+        failed.observe(&failure, ObserveMode::Automated, &[], &[]),
         Transition::Ignore
     ));
 }
@@ -268,16 +269,16 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
 fn a_receipt_written_after_the_run_ended_waits_for_work_settled() {
     let mut implementer = active(None);
     assert!(matches!(
-        implementer.observe(&finished("run-1"), ObserveMode::Automated, &[]),
+        implementer.observe(&finished("run-1"), ObserveMode::Automated, &[], &[]),
         Transition::Ended
     ));
     assert!(matches!(
-        implementer.observe(&finished("run-1"), ObserveMode::Automated, &[]),
+        implementer.observe(&finished("run-1"), ObserveMode::Automated, &[], &[]),
         Transition::Ignore
     ));
     // The wake's run ends (recorded as part of this turn); the receipt is in place now.
     assert!(matches!(
-        implementer.observe(&finished("wake-1"), ObserveMode::Automated, &[]),
+        implementer.observe(&finished("wake-1"), ObserveMode::Automated, &[], &[]),
         Transition::Ended
     ));
     assert!(!implementer.nudged);
@@ -289,7 +290,7 @@ fn a_receipt_written_after_the_run_ended_waits_for_work_settled() {
         ],
     );
     assert!(matches!(
-        implementer.observe(&done.0, ObserveMode::Automated, &done.1),
+        implementer.observe(&done.0, ObserveMode::Automated, &done.1, &[]),
         Transition::Deliver(..)
     ));
     assert!(!implementer.nudged);
@@ -297,11 +298,16 @@ fn a_receipt_written_after_the_run_ended_waits_for_work_settled() {
     // The same holds for an interactive turn: it ends when the work settles.
     let mut interactive = active(None);
     assert!(matches!(
-        interactive.observe(&finished("run-1"), ObserveMode::InteractiveEditing, &[]),
+        interactive.observe(
+            &finished("run-1"),
+            ObserveMode::InteractiveEditing,
+            &[],
+            &[]
+        ),
         Transition::Ended
     ));
     assert!(matches!(
-        interactive.observe(&done.0, ObserveMode::InteractiveEditing, &done.1),
+        interactive.observe(&done.0, ObserveMode::InteractiveEditing, &done.1, &[]),
         Transition::InteractiveEnded(Some(_))
     ));
 }
@@ -316,7 +322,7 @@ fn work_settled_before_the_accepted_run_ended_changes_nothing() {
         settled("run-1", &[("run-1", present(&delivery()))]),
     ] {
         assert!(matches!(
-            implementer.observe(&early.0, ObserveMode::Automated, &early.1),
+            implementer.observe(&early.0, ObserveMode::Automated, &early.1, &[]),
             Transition::Ignore
         ));
     }
@@ -341,10 +347,10 @@ fn work_settled_before_the_accepted_run_ended_changes_nothing() {
 #[test]
 fn settled_without_a_receipt_nudges_once_then_flags_missing_receipt() {
     let mut implementer = active(None);
-    implementer.observe(&finished("run-1"), ObserveMode::Automated, &[]);
+    implementer.observe(&finished("run-1"), ObserveMode::Automated, &[], &[]);
     let others = settled("run-1", &[("wake-1", present(&delivery()))]);
     assert!(matches!(
-        implementer.observe(&others.0, ObserveMode::Automated, &others.1),
+        implementer.observe(&others.0, ObserveMode::Automated, &others.1, &[]),
         Transition::Nudge(_)
     ));
     implementer.queue_prompt("write the receipt".into());
@@ -367,25 +373,25 @@ fn settled_without_a_receipt_nudges_once_then_flags_missing_receipt() {
 fn a_repeated_settle_for_the_same_result_run_decides_once() {
     let mut implementer = active(None);
     let first = settled("wake-1", &[("run-1", ReceiptFile::Missing)]);
-    implementer.observe(&finished("run-1"), ObserveMode::Automated, &[]);
+    implementer.observe(&finished("run-1"), ObserveMode::Automated, &[], &[]);
     assert!(matches!(
-        implementer.observe(&first.0, ObserveMode::Automated, &first.1),
+        implementer.observe(&first.0, ObserveMode::Automated, &first.1, &[]),
         Transition::Nudge(_)
     ));
     implementer.queue_prompt("write the receipt".into());
     assert!(matches!(
-        implementer.observe(&first.0, ObserveMode::Automated, &first.1),
+        implementer.observe(&first.0, ObserveMode::Automated, &first.1, &[]),
         Transition::Ignore
     ));
     dispatch(&mut implementer, "run-2");
-    implementer.observe(&finished("run-2"), ObserveMode::Automated, &[]);
+    implementer.observe(&finished("run-2"), ObserveMode::Automated, &[], &[]);
     assert!(matches!(
-        implementer.observe(&first.0, ObserveMode::Automated, &first.1),
+        implementer.observe(&first.0, ObserveMode::Automated, &first.1, &[]),
         Transition::Ignore
     ));
     let (settle, files) = settled("run-2", &[("run-2", present(&delivery()))]);
     assert!(matches!(
-        implementer.observe(&settle, ObserveMode::Automated, &files),
+        implementer.observe(&settle, ObserveMode::Automated, &files, &[]),
         Transition::Deliver(..)
     ));
 }
@@ -401,40 +407,40 @@ fn a_refused_wait_applies_only_to_its_own_turn_end() {
     };
     let mut implementer = active(None);
     assert!(matches!(
-        implementer.observe(&refusal("run-1"), ObserveMode::Automated, &[]),
+        implementer.observe(&refusal("run-1"), ObserveMode::Automated, &[], &[]),
         Transition::Ignore
     ));
-    implementer.observe(&finished("run-1"), ObserveMode::Automated, &[]);
+    implementer.observe(&finished("run-1"), ObserveMode::Automated, &[], &[]);
     assert!(matches!(
-        implementer.observe(&refusal("run-1"), ObserveMode::Automated, &[]),
+        implementer.observe(&refusal("run-1"), ObserveMode::Automated, &[], &[]),
         Transition::Failed(message) if message.ends_with("unknown tool")
     ));
     assert!(matches!(
-        implementer.observe(&refusal("run-1"), ObserveMode::Automated, &[]),
+        implementer.observe(&refusal("run-1"), ObserveMode::Automated, &[], &[]),
         Transition::Ignore
     ));
 
     // The nudge's turn: run-1's leftover refusal arrives while run-2 runs, and after it ended.
     let mut nudged = active(None);
-    nudged.observe(&finished("run-1"), ObserveMode::Automated, &[]);
+    nudged.observe(&finished("run-1"), ObserveMode::Automated, &[], &[]);
     nudged.queue_prompt("write the receipt".into());
     dispatch(&mut nudged, "run-2");
     assert!(matches!(
-        nudged.observe(&refusal("run-1"), ObserveMode::Automated, &[]),
+        nudged.observe(&refusal("run-1"), ObserveMode::Automated, &[], &[]),
         Transition::Ignore
     ));
-    nudged.observe(&finished("run-2"), ObserveMode::Automated, &[]);
+    nudged.observe(&finished("run-2"), ObserveMode::Automated, &[], &[]);
     assert!(matches!(
-        nudged.observe(&refusal("run-1"), ObserveMode::Automated, &[]),
+        nudged.observe(&refusal("run-1"), ObserveMode::Automated, &[], &[]),
         Transition::Ignore
     ));
     // A wake of run-2 ends; the wait after it is refused: that is this turn's.
     assert!(matches!(
-        nudged.observe(&finished("wake-2"), ObserveMode::Automated, &[]),
+        nudged.observe(&finished("wake-2"), ObserveMode::Automated, &[], &[]),
         Transition::Ended
     ));
     assert!(matches!(
-        nudged.observe(&refusal("wake-2"), ObserveMode::Automated, &[]),
+        nudged.observe(&refusal("wake-2"), ObserveMode::Automated, &[], &[]),
         Transition::Failed(_)
     ));
 }
@@ -452,7 +458,7 @@ fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
         ));
         agent.queue_prompt("write the receipt".into());
         dispatch(&mut agent, "run-2");
-        agent.observe(&finished("run-2"), ObserveMode::Automated, &[]);
+        agent.observe(&finished("run-2"), ObserveMode::Automated, &[], &[]);
         agent
     };
     for named in ["run-1", "run-2"] {
@@ -460,7 +466,7 @@ fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
         let done = settled("wake-9", &[(named, present(&delivery()))]);
         assert!(
             matches!(
-                agent.observe(&done.0, ObserveMode::Automated, &done.1),
+                agent.observe(&done.0, ObserveMode::Automated, &done.1, &[]),
                 Transition::Deliver(run, _) if run == named
             ),
             "{named}"
@@ -476,7 +482,7 @@ fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
         ],
     );
     assert!(matches!(
-        agent.observe(&both.0, ObserveMode::Automated, &both.1),
+        agent.observe(&both.0, ObserveMode::Automated, &both.1, &[]),
         Transition::Deliver(run, _) if run == "run-2"
     ));
     // An earlier step's run (another ActiveAgent's) and an undispatched run: refused.
@@ -485,7 +491,7 @@ fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
         let done = settled("wake-9", &[(foreign, present(&delivery()))]);
         assert!(
             matches!(
-                agent.observe(&done.0, ObserveMode::Automated, &done.1),
+                agent.observe(&done.0, ObserveMode::Automated, &done.1, &[]),
                 Transition::MissingReceipt(_)
             ),
             "{foreign}"
@@ -493,10 +499,10 @@ fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
     }
     // A review still has to name the candidate, whichever dispatched run it is named after.
     let mut reviewer = active(Commit::parse(HEAD));
-    reviewer.observe(&finished("run-1"), ObserveMode::Automated, &[]);
+    reviewer.observe(&finished("run-1"), ObserveMode::Automated, &[], &[]);
     let wrong = settled("wake-1", &[("run-1", present(&approved(OTHER)))]);
     assert!(matches!(
-        reviewer.observe(&wrong.0, ObserveMode::Automated, &wrong.1),
+        reviewer.observe(&wrong.0, ObserveMode::Automated, &wrong.1, &[]),
         Transition::Nudge(_)
     ));
 }
@@ -508,6 +514,7 @@ pub(super) fn app() -> Application {
 pub(super) async fn insert_task(parent: Option<(i64, i64)>) -> Row {
     let id = tasks_store::insert(
         &tasks_store::New {
+            objectives: None,
             project_id: 1,
             parent,
             title: "Work",
@@ -1339,6 +1346,7 @@ async fn set_role(task: i64, role: Role, value: Value) -> Value {
 async fn running_task(title: &'static str) -> i64 {
     tasks_store::insert(
         &tasks_store::New {
+            objectives: None,
             project_id: 1,
             parent: None,
             title,
@@ -1766,6 +1774,7 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
     // Interactive task pauses in InteractiveIdle with candidate instead of entering Checking.
     let interactive_id = tasks_store::insert(
         &tasks_store::New {
+            objectives: None,
             project_id: 1,
             parent: None,
             title: "Interactive Mac edit",
@@ -1831,6 +1840,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
     project().await;
     let id = tasks_store::insert(
         &tasks_store::New {
+            objectives: None,
             project_id: 1,
             parent: None,
             title: "Interactive lost ack",
@@ -2076,9 +2086,9 @@ fn settle(agent: &mut ActiveAgent, receipts: &[(&str, ReceiptFile)]) -> Transiti
         "{run}:settle-{}",
         SETTLES.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
-    agent.observe(&finished(&run), ObserveMode::Automated, &[]);
+    agent.observe(&finished(&run), ObserveMode::Automated, &[], &[]);
     let (settle, files) = settled(&result, receipts);
-    agent.observe(&settle, ObserveMode::Automated, &files)
+    agent.observe(&settle, ObserveMode::Automated, &files, &[])
 }
 
 /// Only a receipt under a handoff ID Orbit printed in the prompt counts; one named after the Conn run does not.
@@ -2226,9 +2236,14 @@ fn a_review_of_the_wrong_commit_names_both_commits() {
 fn an_interactive_turn_ends_with_an_absent_or_unusable_receipt() {
     let end_interactive = |receipts: &[(&str, ReceiptFile)]| {
         let mut agent = handed_off(None);
-        agent.observe(&finished("run-1"), ObserveMode::InteractiveEditing, &[]);
+        agent.observe(
+            &finished("run-1"),
+            ObserveMode::InteractiveEditing,
+            &[],
+            &[],
+        );
         let (settle, files) = settled("run-1", receipts);
-        agent.observe(&settle, ObserveMode::InteractiveEditing, &files)
+        agent.observe(&settle, ObserveMode::InteractiveEditing, &files, &[])
     };
     assert!(matches!(
         end_interactive(&[]),
@@ -2275,7 +2290,7 @@ fn requests_need_their_own_run_and_resolve_independently() {
     for run in [None, Some(""), Some("   "), Some("stale-run")] {
         assert!(
             matches!(
-                agent.observe(&input("unmatched", run), ObserveMode::Automated, &[]),
+                agent.observe(&input("unmatched", run), ObserveMode::Automated, &[], &[]),
                 Transition::Ignore
             ),
             "{run:?}"
@@ -2287,13 +2302,19 @@ fn requests_need_their_own_run_and_resolve_independently() {
                     run_id: run.map(Into::into),
                 },
                 ObserveMode::Automated,
+                &[],
                 &[]
             ),
             Transition::Ignore
         ));
     }
     assert!(matches!(
-        agent.observe(&input("first", Some("run-1")), ObserveMode::Automated, &[]),
+        agent.observe(
+            &input("first", Some("run-1")),
+            ObserveMode::Automated,
+            &[],
+            &[]
+        ),
         Transition::Attention(AttentionReason::AgentQuestion)
     ));
     assert!(matches!(
@@ -2303,6 +2324,7 @@ fn requests_need_their_own_run_and_resolve_independently() {
                 run_id: Some("run-1".into()),
             },
             ObserveMode::Automated,
+            &[],
             &[]
         ),
         Transition::Attention(AttentionReason::Approval)
@@ -2310,7 +2332,12 @@ fn requests_need_their_own_run_and_resolve_independently() {
     // Reconnect replay of both open requests.
     for request in ["first", "second"] {
         assert!(matches!(
-            agent.observe(&input(request, Some("run-1")), ObserveMode::Automated, &[]),
+            agent.observe(
+                &input(request, Some("run-1")),
+                ObserveMode::Automated,
+                &[],
+                &[]
+            ),
             Transition::Ignore
         ));
     }
@@ -2321,6 +2348,7 @@ fn requests_need_their_own_run_and_resolve_independently() {
                 request_id: "unmatched".into()
             },
             ObserveMode::Automated,
+            &[],
             &[]
         ),
         Transition::Ignore
@@ -2332,6 +2360,7 @@ fn requests_need_their_own_run_and_resolve_independently() {
                 request_id: "first".into()
             },
             ObserveMode::Automated,
+            &[],
             &[]
         ),
         Transition::Attention(AttentionReason::Approval)
@@ -2342,6 +2371,7 @@ fn requests_need_their_own_run_and_resolve_independently() {
                 request_id: "second".into()
             },
             ObserveMode::Automated,
+            &[],
             &[]
         ),
         Transition::Resume
@@ -2628,4 +2658,117 @@ async fn task_family_inheritance_binds_both_roles_and_keeps_agy_effort(_app: App
         roles::required_models(&*fake, id, 1).await.unwrap(),
         ["gpt-6.10-astra", "grok-4.7"]
     );
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_integrated_delivery_and_independent_review(_app: Application) {
+    tasks_store::sql("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')").unwrap().statement().await.unwrap();
+    let mut group = insert_task(None).await;
+    assert!(group.objectives.is_none());
+    group.objectives = Some(serde_json::from_value(json!([
+        {"id":"second","position":2,"title":"Test queries","verify_command":"cargo test queries","directory":"api"},
+        {"id":"first","position":1,"title":"Empty search","area":"Gateway","verify_note":"Inspect empty results"}
+    ])).unwrap());
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let task = group.id;
+    let version = crate::brief_review::record(task, Utc::now()).await.unwrap();
+    queue_first_turn(task, None).await.unwrap();
+    let Step::Agent(ActiveAgent {
+        turn: Turn::Pending {
+            prompt: Some(prompt),
+            ..
+        },
+        ..
+    }) = store::workflow(task).await.unwrap().unwrap().step
+    else {
+        panic!("missing objective prompt")
+    };
+    assert!(prompt.find("Empty search").unwrap() < prompt.find("Test queries").unwrap());
+    assert!(
+        prompt.contains("cargo test queries")
+            && prompt.contains("does not execute objective commands")
+    );
+    let implementer = accept(task, "delivery", Role::Implementer, "objective_evidence").await;
+    let reports = json!([{"id":"second","evidence":"Queries passed locally"},{"id":"first","evidence":"Rendered empty results"}]);
+    let mut delivered = delivery();
+    delivered["objective_evidence"] = reports.clone();
+    observe_receipt(task, &implementer, "delivery", &delivered).await;
+    let saved = tasks::find(task).await.unwrap();
+    assert_eq!(
+        crate::brief_review::record(task, Utc::now()).await.unwrap(),
+        version
+    );
+    assert!(
+        saved
+            .objectives
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|item| item.checked)
+    );
+    assert!(tasks_store::subtasks(task).await.unwrap().is_empty());
+    let evidence = crate::evidence::of(task, None).await.unwrap();
+    assert_eq!(evidence["deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(evidence["deliveries"][0]["objective_evidence"], reports);
+    assert_eq!(evidence["checks"], json!([]));
+    assert_eq!(evidence["reviews"], json!([]));
+    check(task).await;
+    let reviewer = accept(
+        task,
+        "review",
+        Role::Reviewer,
+        "Independently assess each criterion",
+    )
+    .await;
+    assert_ne!(reviewer.0, implementer.0);
+    let mut approval = approved(HEAD);
+    approval["objective_evidence"] = json!([{"id":"first","evidence":"Checked empty results in diff"},{"id":"second","evidence":"Inspected query coverage"}]);
+    observe_receipt(task, &reviewer, "review", &approval).await;
+    let evidence = crate::evidence::of(task, None).await.unwrap();
+    assert_eq!(
+        evidence["reviews"][0]["objective_evidence"],
+        approval["objective_evidence"]
+    );
+    assert_eq!(evidence["reviews"][0]["commit"], HEAD);
+    assert_eq!(store::agents(task, None).await.unwrap().len(), 2);
+    let fixup = feedback::append(&saved, "correction:1", "Correction", "Keep filters")
+        .await
+        .unwrap();
+    assert_eq!(fixup.id, task);
+    assert!(tasks_store::subtasks(task).await.unwrap().is_empty());
+}
+
+#[test]
+fn task_objective_receipts_require_exact_ids_and_pinned_approval() {
+    let items: Vec<TaskObjective> = serde_json::from_value(json!([
+        {"id":"a","position":1,"title":"A","verify_note":"inspect"},
+        {"id":"b","position":2,"title":"B","verify_command":"test"}
+    ]))
+    .unwrap();
+    let candidate = Commit::parse(HEAD).unwrap();
+    let a = json!({"id":"a","evidence":"inspected"});
+    let b = json!({"id":"b","evidence":"passed"});
+    let mode = ObserveMode::Automated;
+    for (mut receipt, expected) in [(delivery(), None), (approved(HEAD), Some(&candidate))] {
+        assert!(decide(expected, mode, "run", &present(&receipt), &items).is_err());
+        assert!(decide(expected, mode, "run", &present(&receipt), &[]).is_ok());
+        for invalid in [
+            json!([a]),
+            json!([a, a]),
+            json!([a,{"id":"foreign","evidence":"text"}]),
+            json!([a,{"id":"b","evidence":" "}]),
+        ] {
+            receipt["objective_evidence"] = invalid;
+            assert!(decide(expected, mode, "run", &present(&receipt), &items).is_err());
+        }
+    }
+    let mut stale = approved(OTHER);
+    stale["objective_evidence"] = json!([a, b]);
+    assert!(decide(Some(&candidate), mode, "run", &present(&stale), &items).is_err());
+    let mut changes = changes_requested();
+    changes["objective_evidence"] = json!([a]);
+    let blocked = json!({"commit":HEAD,"verdict":"blocked","capability":"network","reason":"offline","required_evidence":["live check"]});
+    for review in [changes, blocked] {
+        assert!(decide(Some(&candidate), mode, "run", &present(&review), &items).is_ok());
+    }
 }

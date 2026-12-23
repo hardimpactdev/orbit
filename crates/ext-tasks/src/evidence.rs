@@ -36,7 +36,7 @@ pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
                     continue;
                 };
                 let receipt = serde_json::to_value(&receipt).unwrap_or_default();
-                deliveries.push(json!({
+                let mut delivery = json!({
                     "handoff_id": handoff.id,
                     "subtask_id": subtask,
                     "agent_id": handoff.agent,
@@ -45,7 +45,11 @@ pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
                     "reported_checks": receipt["check_results"],
                     "verification_summary": receipt["verification_summary"],
                     "created_at": handoff.created_at,
-                }));
+                });
+                if let Some(reports) = receipt.get("objective_evidence") {
+                    delivery["objective_evidence"] = reports.clone();
+                }
+                deliveries.push(delivery);
             }
             "review" => {
                 let Ok(receipt) = serde_json::from_str::<Review>(&handoff.receipt) else {

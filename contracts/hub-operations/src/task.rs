@@ -201,3 +201,31 @@ pub enum DeliveryStageState {
     /// The stage does not apply to this revision.
     NotApplicable,
 }
+
+/// One ordered acceptance criterion for the whole task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TaskObjective {
+    /// Stable slug used in delivery and review evidence.
+    pub id: String,
+    /// Unique positive ordering key within the task.
+    pub position: u32,
+    /// Outcome to assess.
+    pub title: String,
+    /// Descriptive label only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    /// Suggested command. Orbit does not execute it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
+    /// Repository-relative working directory for the command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+    /// Instructions for independent review.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_note: Option<String>,
+    /// The implementer reported this objective in an accepted delivery. Independent review is still required.
+    #[serde(default)]
+    pub checked: bool,
+}

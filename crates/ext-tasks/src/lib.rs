@@ -74,6 +74,7 @@ mod merge;
 mod merged;
 mod metrics;
 mod model;
+mod objective;
 mod park;
 mod pricing;
 mod publish;
@@ -1035,6 +1036,7 @@ mod tests {
     async fn task(parent: Option<(i64, i64)>) -> i64 {
         store::insert(
             &store::New {
+                objectives: None,
                 project_id: 1,
                 parent,
                 title: "t",
@@ -1389,6 +1391,7 @@ mod tests {
     async fn requested(project: i64) -> i64 {
         let id = store::insert(
             &store::New {
+                objectives: None,
                 project_id: project,
                 parent: None,
                 title: "t",
@@ -1672,6 +1675,7 @@ mod tests {
     async fn ready_task(status: &str, ready_at: Option<i64>, t0: chrono::DateTime<Utc>) -> i64 {
         store::insert(
             &store::New {
+                objectives: None,
                 project_id: 1,
                 parent: None,
                 title: "t",
