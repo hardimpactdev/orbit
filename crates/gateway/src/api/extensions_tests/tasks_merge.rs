@@ -1097,16 +1097,24 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
         assert_eq!(settled(&app, id, task).await.result.unwrap()["outcome"], "already_published");
+        crate::extensions::settle_background().await;
 
         observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [],
             "title": "Ready after conflict resolution", "body": "Reviewed"
         })).await;
+        // Recovery and review each schedule a CI read. Finish both while the head is still pending
+        // so only the explicit green delivery below can mark it ready and start admission.
+        crate::extensions::settle_background().await;
         // With auto_merge on, the repaired head still needs ordinary admission: green CI on the new head.
         assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.not_ready"));
+        let before = webhook::operations("tasks.pr_merge").await;
         github.lock().unwrap().moved_green = true;
         queue.task_published(task).await.unwrap();
-        for op in webhook::operations("tasks.pr_merge").await {settled(&app,op.id,task).await;}
+        let admission = webhook::operations("tasks.pr_merge").await.into_iter()
+            .find(|op| !before.iter().any(|old| old.id == op.id))
+            .expect("green CI starts admission for the reviewed head");
+        assert_eq!(settled(&app, admission.id, task).await.status, db::Status::Succeeded);
         assert_eq!(github.lock().unwrap().ready_calls,1);
         assert_eq!(github.lock().unwrap().queued, [61]);
         assert_operations_hold_none_of(&[TOKEN, READ_TOKEN]).await;
