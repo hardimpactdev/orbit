@@ -564,6 +564,9 @@ fn an_unheld_profile_retries_until_the_peer_holds_it() {
     let hello = command.hello.clone();
     let holder = std::thread::spawn(move || {
         assert_no_frame(&server);
+        // A concurrent spawn can keep the listener alive until exec. Unlink our
+        // probe socket under the host lock so bind_with_lock can't reconnect to it.
+        std::fs::remove_file(lock.dir().join(ipc::SOCKET_FILE)).expect("unlink probe socket");
         drop(server);
         profile.lock().expect("take profile after the first probe");
         let server = IpcServer::bind_with_lock(&lock, PeerRequirement::SameUser).expect("bind");
