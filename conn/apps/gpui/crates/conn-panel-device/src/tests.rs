@@ -1022,10 +1022,12 @@ fn find_vms_with_zero_candidates_shows_no_mac_vms_found(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn a_displaced_viewer_stays_disconnected_when_the_panel_reopens(cx: &mut TestAppContext) {
-    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let rt = idle_runtime();
     let (window, panel) = mount(cx);
     let vm = vm_candidate(&rt);
     open_vm(cx, window, &panel, vm.clone());
+    // Let the panel's receivers wait on the stream before the viewer is displaced.
+    cx.run_until_parked();
     cx.update(|cx| {
         panel.update(cx, |p, cx| {
             let status =
