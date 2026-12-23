@@ -1468,14 +1468,30 @@ fn a_failed_reconnect_settles_suspended_panels(cx: &mut TestAppContext) {
         requests + 2,
         "one reconnect, then one start for the new session, and no loop"
     );
-    // The next start works: the panel asks again when it is used.
+    // The next start works: showing or reloading the panel opens a new session automatically.
     service.set_connect_fails(false);
-    hosts[0].update(cx, |host, cx| host.session_lost(cx));
+    hosts[0].update(cx, |host, cx| host.set_visible(true, cx));
     cx.run_until_parked();
     assert!(
         hosts[0]
             .read_with(cx, |host, _| host.session_id())
-            .is_some()
+            .is_some(),
+        "showing a panel whose session failed to open retries open_session"
+    );
+
+    // Reloading after another failed reconnect also recovers without requiring session_lost.
+    service.set_connect_fails(true);
+    service.inject_link_drop();
+    cx.run_until_parked();
+    assert_eq!(hosts[0].read_with(cx, |host, _| host.session_id()), None);
+    service.set_connect_fails(false);
+    hosts[0].update(cx, |host, cx| host.reload(cx));
+    cx.run_until_parked();
+    assert!(
+        hosts[0]
+            .read_with(cx, |host, _| host.session_id())
+            .is_some(),
+        "reloading a panel with no session reopens its bridge session"
     );
 }
 

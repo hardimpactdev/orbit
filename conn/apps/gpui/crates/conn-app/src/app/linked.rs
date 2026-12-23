@@ -2139,6 +2139,7 @@ impl ConnApp {
         self.linked.shells.ensure(environment_id, label);
         self.linked.shells.restore(environment_id, shell);
         self.remerge_linked_shells();
+        self.schedule_recovered_panel_retry(cx);
         cx.notify();
     }
 
@@ -3598,6 +3599,7 @@ impl ConnApp {
                 if synchronized {
                     self.linked_shell_synced(&environment_id, true);
                     self.schedule_kept(cx);
+                    self.schedule_recovered_panel_retry(cx);
                 }
                 if change.snapshot_required
                     && let Some(connection) = self.linked_connection(&environment_id)
@@ -3606,6 +3608,7 @@ impl ConnApp {
                 }
                 if !change.threads_changed.is_empty() {
                     self.resubscribe_ended_threads();
+                    self.schedule_recovered_panel_retry(cx);
                 }
                 let changed = change.projects_changed || !change.threads_changed.is_empty();
                 if !changed {

@@ -34,7 +34,14 @@ impl ConnApp {
         self.panel_addons = std::sync::Arc::clone(&shared);
         self.right_panel
             .update(cx, |panel, _| panel.set_addons_for_test(shared));
+        self.schedule_recovered_panel_retry(cx);
         cx.notify();
+    }
+
+    pub(crate) fn pending_recovered_panel_owners_for_test(
+        &self,
+    ) -> std::collections::BTreeSet<String> {
+        self.pending_recovered_panel_owners.clone()
     }
 
     /// The route controls the header shows: panel id, active address, default address and

@@ -418,6 +418,10 @@ pub(crate) struct ConnApp {
     /// The other threads' right panels; `right_panel_tabs` and `layout.right_panel_open` hold
     /// the shown thread's (`rightPanelStore.byThreadKey`).
     thread_panels: ThreadPanels,
+    /// Recovered panel-service session keys (`"<environment>:<thread>\u{1f}<panel id>"`) whose
+    /// owner thread or add-on catalog was not loaded yet when recovery fired; retried as shells
+    /// and add-ons sync while the sessions remain recorded.
+    pending_recovered_panel_owners: std::collections::BTreeSet<String>,
     /// Where every thread's panel is saved, and its pending and last writes.
     panel_saves: thread_panels::PanelSaves,
     /// Hosts the browser tabs for agents, as T3's desktop does (`hostDesktopTab`).
@@ -1229,6 +1233,7 @@ impl ConnApp {
             orbit_project_instances: HashMap::new(),
             panel_route_menu_open: false,
             thread_panels: ThreadPanels::default(),
+            pending_recovered_panel_owners: std::collections::BTreeSet::new(),
             panel_saves: thread_panels::PanelSaves::new(thread_panels::thread_panels_file_path()),
             preview_host: crate::preview_host::PreviewHost::new(
                 crate::live::RT.handle().clone(),

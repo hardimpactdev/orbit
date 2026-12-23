@@ -918,3 +918,161 @@ fn a_discarded_drafts_browser_goes_when_undo_expires(cx: &mut TestAppContext) {
         "an expired discard releases the draft's browser"
     );
 }
+
+/// Recovered panel sessions whose owner thread arrives after `PanelSessions::on_recovered` fires
+/// (for example during a handover before linked shells sync) are retried as shells update instead
+/// of being dropped and expiring after `UNCLAIMED_GRACE`.
+#[gpui_kit::test]
+fn a_recovered_panel_waits_for_its_linked_thread_and_mounts_once_the_shell_syncs(
+    cx: &mut TestAppContext,
+) {
+    use conn_panel_browser::addons::{PanelAddon, PanelAddonManifest};
+    use conn_panel_browser::panel_service::{
+        BridgeSessionId, HostCompatInputs, SessionConfig, SessionLedger, SessionSnapshot,
+    };
+    use conn_panel_browser::panel_session::{
+        AutoService, PanelSessions, ServiceTransport as _, UNCLAIMED_GRACE,
+    };
+    use conn_panel_browser::web_panel::WebPanelConfig;
+
+    let (window, app) = mount_two_thread_app(cx);
+    let mini_shell = linked_mini_shell("/work/mini", "Mini Mission Control");
+    let linked_thread = mini_shell
+        .threads
+        .iter()
+        .find(|t| t.title == "Mini Mission Control")
+        .map(|t| t.id.clone())
+        .expect("linked thread");
+    let owner_key = format!("mini:{linked_thread}\u{1f}orbit");
+    let orphan_key = "mini:missing-thread\u{1f}orbit".to_owned();
+
+    let addon = PanelAddon {
+        manifest: PanelAddonManifest {
+            id: "orbit".to_owned(),
+            name: "Mission Control".to_owned(),
+            icon: Some("orbit".to_owned()),
+            entry: None,
+            url: Some("https://mission-control.test".to_owned()),
+            dev_url: None,
+            preview_url: None,
+            profile_origins: Some(std::collections::BTreeSet::from([
+                "https://mission-control.test".to_owned(),
+            ])),
+            orbit_project: Some("orbit-panel".to_owned()),
+            orbit_route: None,
+            needs_project: false,
+            capabilities: vec!["api.send".to_owned()],
+            tools: Vec::new(),
+            webmcp: false,
+            order: None,
+            settings: None,
+        },
+        root_dir: None,
+        entry_rel_path: None,
+        bundled: false,
+        synced: true,
+        placeholder: None,
+    };
+    let panel_cfg = WebPanelConfig::for_addon(&addon);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_panel_addons_for_test(vec![addon], cx);
+        });
+    });
+
+    let service = AutoService::new();
+    let recovered_id = BridgeSessionId(42);
+    let orphan_id = BridgeSessionId(43);
+    let snapshot_for = |id: BridgeSessionId, key: &str| {
+        let port = 49_000 + id.0 as u16;
+        let base_url = format!("http://127.0.0.1:{port}");
+        let fingerprint = HostCompatInputs::for_config(&panel_cfg, Some(&base_url)).fingerprint();
+        let config: SessionConfig = serde_json::from_value(json!({
+            "panel_id": "orbit",
+            "registration_id": "orbit",
+            "is_remote": true,
+            "mounted_origin": "https://mission-control.test",
+            "capabilities": { "api_send": true },
+            "owner_panel_key": key,
+            "host_compat_fingerprint": fingerprint,
+        }))
+        .expect("valid session config");
+        SessionSnapshot {
+            session_id: id,
+            port,
+            bearer_token: format!("tok-{}", id.0),
+            config,
+        }
+    };
+    service.leave_running(vec![
+        snapshot_for(recovered_id, &owner_key),
+        snapshot_for(orphan_id, &orphan_key),
+    ]);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ledger_path = dir.path().join("panel-sessions.json");
+    let mut ledger = SessionLedger {
+        service: Some(service.identity()),
+        sessions: std::collections::BTreeMap::new(),
+    };
+    ledger.sessions.insert(owner_key, recovered_id);
+    ledger.sessions.insert(orphan_key.clone(), orphan_id);
+    ledger.save(&ledger_path).expect("save ledger");
+
+    cx.update(|cx| {
+        PanelSessions::install(service.clone(), Some(ledger_path), cx);
+        let weak = app.downgrade();
+        PanelSessions::on_recovered(cx, move |owners, cx| {
+            let owners = owners.clone();
+            let weak = weak.clone();
+            let _ = window.update(cx, move |_, window, cx| {
+                let _ = weak.update(cx, |app, cx| {
+                    app.mount_recovered_panels(&owners, window, cx);
+                });
+            });
+        });
+    });
+
+    // Trigger recovery before `"mini"` has synced: both owners wait in pending_recovered_panel_owners.
+    service.recover();
+    render_frames(cx, window);
+    assert_eq!(
+        cx.update(|cx| app.read(cx).pending_recovered_panel_owners_for_test().len()),
+        2,
+        "unready recovered owners are retained instead of dropped"
+    );
+
+    // Once `"mini"` syncs, its recovered panel mounts automatically while the missing thread waits.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.add_linked_shell_for_test("mini", "mini", mini_shell, cx);
+        });
+    });
+    render_frames(cx, window);
+    assert_eq!(
+        cx.update(|cx| app.read(cx).pending_recovered_panel_owners_for_test()),
+        std::collections::BTreeSet::from([orphan_key]),
+        "the linked thread's panel mounted as soon as its shell arrived"
+    );
+    assert!(
+        service.session(recovered_id).is_some(),
+        "the recovered session was claimed before expiry"
+    );
+
+    // Once UNCLAIMED_GRACE elapses, the orphan is closed and pruned on the next retry.
+    cx.executor().advance_clock(UNCLAIMED_GRACE);
+    render_frames(cx, window);
+    assert!(
+        service.session(orphan_id).is_none(),
+        "the unclaimed orphan expired"
+    );
+    let _ = cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.retry_pending_recovered_panels(window, cx));
+    });
+    assert!(
+        cx.update(|cx| app
+            .read(cx)
+            .pending_recovered_panel_owners_for_test()
+            .is_empty()),
+        "expired recovered keys are pruned"
+    );
+}
