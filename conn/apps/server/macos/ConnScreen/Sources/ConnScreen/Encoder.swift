@@ -35,16 +35,15 @@ private let encoderOutputCallback: VTCompressionOutputCallback = { refcon, sourc
 /// the session holds a reference to it until then.
 final class VideoEncoder: @unchecked Sendable {
     enum Settings {
-        case quality(keyFrame: Float, delta: Float)
-        // References for the offline PSNR test.
+        case quality(refresh: Float, inter: Float)
         case baseline
         case realTimeControl
 
-        // Preserve the text that later frames reference. A single high target for
-        // every frame cost 79 Mbit/s while scrolling in EncoderQualityTests.
-        static func shipping(for codec: VideoCodec) -> Settings {
-            .quality(keyFrame: 0.93, delta: codec == .hevc ? 0.89 : 0.70)
-        }
+        // The real-time candidate passed the PSNR and bitrate checks but took
+        // longer to encode on macOS 27. Keep the 20 Mbit/s baseline in production.
+        static let shipping = Settings.baseline
+        static let realTimeCandidate = Settings.quality(refresh: 0.98, inter: 0.80)
+        static let refreshInterval = 8
     }
 
     // At 20 Mbit/s, real-time encoding alone loses detail on Retina text.
@@ -67,6 +66,8 @@ final class VideoEncoder: @unchecked Sendable {
     let codec: VideoCodec
     private let preferHardware: Bool
     private let settings: Settings
+    private let applyQuality: (VTCompressionSession, Float) -> OSStatus
+    private var framesSinceRefresh = 0
     private var currentQuality: Float?
     private(set) var qualityStatus: OSStatus?
     private(set) var realTimeEnabled = false
@@ -81,7 +82,10 @@ final class VideoEncoder: @unchecked Sendable {
         fps: Int,
         codec: VideoCodec = .h264,
         preferHardware: Bool = true,
-        settings: Settings? = nil,
+        settings: Settings = .shipping,
+        applyQuality: @escaping (VTCompressionSession, Float) -> OSStatus = { session, target in
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: target))
+        },
         output: @escaping (Output) -> Void
     ) {
         self.width = width
@@ -89,7 +93,8 @@ final class VideoEncoder: @unchecked Sendable {
         self.fps = fps
         self.codec = codec
         self.preferHardware = preferHardware
-        self.settings = settings ?? .shipping(for: codec)
+        self.settings = settings
+        self.applyQuality = applyQuality
         self.output = output
     }
 
@@ -153,12 +158,17 @@ final class VideoEncoder: @unchecked Sendable {
         set(created, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: Self.targetBitRate))
         set(created, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
         if case .quality = settings, realTime {
-            // HEVC can reference every other frame while still delivering the full
-            // frame rate. The hardware H.264 encoder rejects BaseLayerFrameRate.
-            let layerReady = codec != .hevc || set(
-                created, kVTCompressionPropertyKey_BaseLayerFrameRate, NSNumber(value: Double(fps) / 2)
-            ) == noErr
-            if !realTimeEnabled || !layerReady {
+            // Both encoders can predict from alternate frames at full output fps.
+            // VideoToolbox advertises the H.264 property by name only.
+            let layerKey = codec == .hevc
+                ? kVTCompressionPropertyKey_BaseLayerFrameRate
+                : "AverageNonDroppableFrameRate" as CFString
+            guard realTimeEnabled,
+                  set(created, layerKey, NSNumber(value: Double(fps) / 2)) == noErr,
+                  codec != .hevc || set(
+                    created, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanFalse
+                  ) == noErr
+            else {
                 invalidate()
                 return open(settings: .baseline)
             }
@@ -193,9 +203,7 @@ final class VideoEncoder: @unchecked Sendable {
 
     private func setQuality(_ session: VTCompressionSession, _ target: Float) -> Bool {
         if currentQuality == target { return true }
-        let status = VTSessionSetProperty(
-            session, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: target)
-        )
+        let status = applyQuality(session, target)
         qualityStatus = status
         guard Self.useRealTime(qualityStatus: status) else {
             connLog("encoder rejected Quality (OSStatus \(status)), using RealTime=false")
@@ -207,8 +215,11 @@ final class VideoEncoder: @unchecked Sendable {
 
     /// Queues one frame. The result arrives through `output`.
     func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, forceKeyFrame: Bool) -> OSStatus {
-        if let session, realTimeEnabled, case let .quality(keyFrame, delta) = settings,
-           !setQuality(session, forceKeyFrame ? keyFrame : delta) {
+        // Refresh new text on every fourth base-layer frame, even during long
+        // runs without a forced keyframe. The GOP and frame rate stay unchanged.
+        if forceKeyFrame { framesSinceRefresh = 0 }
+        if let session, realTimeEnabled, case let .quality(refresh, inter) = settings,
+           !setQuality(session, framesSinceRefresh == 0 ? refresh : inter) {
             // A rejected change leaves the old target in force. Reopen without
             // Quality so the baseline rate controller owns this and later frames.
             let requireHardware = usingHardwareAcceleration
@@ -231,6 +242,9 @@ final class VideoEncoder: @unchecked Sendable {
             sourceFrameRefcon: frameRefcon,
             infoFlagsOut: nil
         )
+        if status == noErr && realTimeEnabled {
+            framesSinceRefresh = (framesSinceRefresh + 1) % Settings.refreshInterval
+        }
         // With RealTime=false, the software encoder can buffer a frame until a later one
         // arrives, stalling a single-in-flight pipeline on the first frame. Flush up to `pts`.
         if status == noErr && !usingHardwareAcceleration {
@@ -252,6 +266,7 @@ final class VideoEncoder: @unchecked Sendable {
             VTCompressionSessionInvalidate(session)
             self.session = nil
             currentQuality = nil
+            framesSinceRefresh = 0
         }
         retainedSelf?.release()
         retainedSelf = nil

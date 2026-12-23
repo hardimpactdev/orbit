@@ -10,17 +10,30 @@ import XCTest
 private let width = 2004
 private let height = 2408
 private let fps = 60
-private let frameCount = 120
+private let shortRun = 120
 private let maxShippingMbps = 30.0
 private let pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
 
 final class EncoderQualityTests: XCTestCase {
+    func testDefaultEncoderRetainsBaseline() {
+        for codec in [VideoCodec.hevc, .h264] {
+            let encoder = VideoEncoder(width: width, height: height, fps: fps, codec: codec) { _ in }
+            defer { encoder.invalidate() }
+            XCTAssertEqual(encoder.open(), noErr)
+            XCTAssertTrue(encoder.usingHardwareAcceleration)
+            XCTAssertFalse(encoder.realTimeEnabled)
+            XCTAssertNil(encoder.qualityStatus)
+        }
+    }
+
     func testRealTimeOnlyWhenQualityTargetAccepted() {
         XCTAssertTrue(VideoEncoder.useRealTime(qualityStatus: noErr))
         XCTAssertFalse(VideoEncoder.useRealTime(qualityStatus: -12900))
 
         for codec in [VideoCodec.hevc, .h264] {
-            let encoder = VideoEncoder(width: width, height: height, fps: fps, codec: codec) { _ in }
+            let encoder = VideoEncoder(
+                width: width, height: height, fps: fps, codec: codec, settings: .realTimeCandidate
+            ) { _ in }
             defer { encoder.invalidate() }
             XCTAssertEqual(encoder.open(), noErr)
             XCTAssertEqual(encoder.qualityStatus, noErr, codec.rawValue)
@@ -28,27 +41,72 @@ final class EncoderQualityTests: XCTestCase {
         }
     }
 
-    func testH264FallbackOpensInHardwareWithNewSettings() throws {
-        for scene in [Scene.typing, .scrolling] {
-            _ = try measureScene(scene, settings: .shipping(for: .h264), codec: .h264)
+    func testRejectedQualityChangeReopensOnceInHardware() throws {
+        for codec in [VideoCodec.hevc, .h264] {
+            var attempts = 0
+            let ready = DispatchSemaphore(value: 0)
+            let outputs = OSAllocatedUnfairLock(initialState: [VideoEncoder.Output]())
+            let encoder = VideoEncoder(
+                width: width, height: height, fps: fps, codec: codec, settings: .realTimeCandidate,
+                applyQuality: { session, target in
+                    attempts += 1
+                    guard attempts == 1 else { return -12900 }
+                    return VTSessionSetProperty(
+                        session, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: target)
+                    )
+                }
+            ) { output in
+                outputs.withLock { $0.append(output) }
+                ready.signal()
+            }
+            defer { encoder.invalidate() }
+            XCTAssertEqual(encoder.open(), noErr)
+            XCTAssertTrue(encoder.realTimeEnabled)
+            let page = try TextPage(scene: .typing)
+            for index in 0..<3 {
+                let pts = CMTime(value: Int64(index), timescale: Int32(fps))
+                XCTAssertEqual(try encoder.encode(page.frame(index), pts: pts, forceKeyFrame: index == 0), noErr)
+                guard ready.wait(timeout: .now() + 5) == .success else { throw GateError.missingFrame(index) }
+                let output = try XCTUnwrap(outputs.withLock { $0.popLast() })
+                guard case .frame(let frame) = output else { throw GateError.encode(index, output) }
+                XCTAssertEqual(frame.isKeyFrame, index < 2)
+                XCTAssertEqual(encoder.realTimeEnabled, index == 0)
+                XCTAssertTrue(encoder.usingHardwareAcceleration)
+            }
+            XCTAssertEqual(encoder.qualityStatus, -12900)
+            XCTAssertEqual(attempts, 2)
         }
+    }
+
+    func testH264FallbackOpensInHardwareWithNewSettings() throws {
+        try checkQuality(codec: .h264)
     }
 
     func testHEVCRetinaTextQuality() throws {
+        try checkQuality(codec: .hevc)
+    }
+
+    private func checkQuality(codec: VideoCodec) throws {
         var caughtRegression = false
-        for scene in [Scene.typing, .scrolling] {
-            let baseline = try measureScene(scene, settings: .baseline)
-            let shipping = try measureScene(scene, settings: .shipping(for: .hevc))
-            let control = try measureScene(scene, settings: .realTimeControl)
-            XCTAssertGreaterThanOrEqual(shipping, baseline - 0.5, "\(scene)")
-            if control < baseline - 0.5 { caughtRegression = true }
+        for scene in Scene.allCases {
+            let baseline = try measureScene(scene, settings: .baseline, codec: codec)
+            let candidate = try measureScene(scene, settings: .realTimeCandidate, codec: codec)
+            let control = try measureScene(scene, settings: .realTimeControl, codec: codec)
+            for i in baseline.indices {
+                let label = "\(codec.rawValue) \(scene) after \(baseline[i].frames) frames"
+                XCTAssertGreaterThanOrEqual(candidate[i].even, baseline[i].even - 0.5, label + " even")
+                XCTAssertGreaterThanOrEqual(candidate[i].odd, baseline[i].odd - 0.5, label + " odd")
+                XCTAssertLessThanOrEqual(baseline[i].mbps, maxShippingMbps, label + " baseline")
+                XCTAssertLessThanOrEqual(candidate[i].mbps, maxShippingMbps, label + " real-time")
+                if control[i].odd < baseline[i].odd - 0.5 { caughtRegression = true }
+            }
         }
-        XCTAssertTrue(caughtRegression, "Scenes must detect the loss from RealTime alone")
+        XCTAssertTrue(caughtRegression, "Scenes must detect the loss from RealTime alone for \(codec.rawValue)")
     }
 
     private func measureScene(
-        _ scene: Scene, settings: VideoEncoder.Settings, codec: VideoCodec = .hevc
-    ) throws -> Double {
+        _ scene: Scene, settings: VideoEncoder.Settings, codec: VideoCodec
+    ) throws -> [Score] {
         let page = try TextPage(scene: scene)
         let ready = DispatchSemaphore(value: 0)
         let outputs = OSAllocatedUnfairLock(initialState: [VideoEncoder.Output]())
@@ -73,7 +131,8 @@ final class EncoderQualityTests: XCTestCase {
         defer { if let decoder { VTDecompressionSessionInvalidate(decoder) } }
         var metrics = StreamMetrics(startNanos: 0)
         var samples = [Double]()
-        for index in 0..<frameCount {
+        var scores = [Score]()
+        for index in 0..<scene.frameCount {
             try autoreleasepool {
                 let source = try page.frame(index)
                 let pts = CMTime(value: Int64(index), timescale: Int32(fps))
@@ -102,33 +161,60 @@ final class EncoderQualityTests: XCTestCase {
                 }
                 let payload = frame.frame.dropFirst(ScreenProtocol.lengthPrefixBytes + 1)
                 let decoded = try decode(payload, format: format, pts: pts, session: XCTUnwrap(decoder))
-                if (index + 1).isMultiple(of: 10) {
+                // Keep every tenth frame and score its neighbour separately so
+                // neither temporal layer can hide a regression in the other.
+                if index % 10 >= 8 {
                     samples.append(try psnrY(source, decoded))
                 }
                 metrics.recordFrame(
                     payloadBytes: payload.count, encodeNanos: frame.encodeNanos, isKeyFrame: frame.isKeyFrame
                 )
             }
+            let count = index + 1
+            // Keep the original two-second check while the same stream converges.
+            if count == shortRun || count == scene.frameCount {
+                XCTAssertEqual(metrics.framesOut, count)
+                XCTAssertEqual(samples.count, count / 5)
+                let score = Score(samples: samples, metrics: metrics, count: count)
+                scores.append(score)
+                var snapshot = metrics
+                let stats = try XCTUnwrap(snapshot.flushSummary(
+                    nowNanos: UInt64(count) * 1_000_000_000 / UInt64(fps),
+                    hardwareEncoder: encoder.usingHardwareAcceleration, codec: codec
+                ))
+                print("\(scene) \(count) \(settings) PSNR-Y=\(score) dB \(stats)")
+            }
         }
         encoder.completeFrames()
         XCTAssertTrue(outputs.withLock { $0.isEmpty })
-        XCTAssertEqual(metrics.framesOut, frameCount)
-        XCTAssertEqual(samples.count, frameCount / 10)
-        let mean = samples.reduce(0, +) / Double(samples.count)
-        // Use the media duration, independent of how fast the test runs.
-        let seconds = Double(frameCount) / Double(fps)
+        XCTAssertEqual(metrics.framesOut, scene.frameCount)
         if case .quality = settings {
             XCTAssertEqual(encoder.qualityStatus, noErr)
             XCTAssertTrue(encoder.realTimeEnabled)
-            let mbps = Double(metrics.outputBytes) * 8 / (seconds * 1_000_000)
-            XCTAssertLessThanOrEqual(mbps, maxShippingMbps, "\(codec.rawValue) \(scene) Mbit/s")
         }
-        let stats = try XCTUnwrap(metrics.flushSummary(
-            nowNanos: UInt64(seconds * 1_000_000_000),
-            hardwareEncoder: encoder.usingHardwareAcceleration, codec: codec
-        ))
-        print("\(scene) \(settings) PSNR-Y=\(String(format: "%.2f", mean)) dB \(stats)")
-        return mean
+        return scores
+    }
+
+    private struct Score: CustomStringConvertible {
+        let frames: Int
+        let even: Double
+        let odd: Double
+        let mbps: Double
+
+        init(samples: [Double], metrics: StreamMetrics, count: Int) {
+            func mean(_ offset: Int) -> Double {
+                stride(from: offset, to: samples.count, by: 2).reduce(0.0) { $0 + samples[$1] }
+                    / Double(samples.count / 2)
+            }
+            frames = count
+            even = mean(0)
+            odd = mean(1)
+            mbps = Double(metrics.outputBytes) * 8 * Double(fps) / Double(count) / 1_000_000
+        }
+
+        var description: String {
+            String(format: "%.2f (even %.2f, odd %.2f)", (even + odd) / 2, even, odd)
+        }
     }
 
     private enum GateError: Error {
@@ -188,12 +274,14 @@ final class EncoderQualityTests: XCTestCase {
     }
 }
 
-private enum Scene {
-    case typing, scrolling
+private enum Scene: CaseIterable {
+    case typing, scrolling, pageChange
+
+    var frameCount: Int { self == .scrolling ? 600 : shortRun }
 }
 
-/// Draw a two-pane document once at 2x. Move the viewport by three pixels per frame
-/// or append one glyph to the editor above the document.
+/// Draw a two-pane document at 2x. Page changes reveal an entirely new viewport
+/// after the opening keyframe, without requesting a second keyframe.
 private final class TextPage {
     private let scene: Scene
     private let context: CGContext
@@ -202,7 +290,7 @@ private final class TextPage {
 
     init(scene: Scene) throws {
         self.scene = scene
-        let rows = height + 3 * frameCount
+        let rows = scene == .pageChange ? 2 * height : height + 3 * scene.frameCount
         context = try XCTUnwrap(CGContext(
             data: nil, width: width, height: rows, bitsPerComponent: 8, bytesPerRow: width * 4,
             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue
@@ -251,7 +339,12 @@ private final class TextPage {
             draw(String(letters[index % letters.count]), x: 18 + index % 60 * 16, y: 28 + index / 60 * 32,
                  font: .monospacedSystemFont(ofSize: 24, weight: .light), color: .black)
         }
-        let offset = scene == .scrolling ? index * 3 : 0
+        let offset: Int
+        switch scene {
+        case .typing: offset = 0
+        case .scrolling: offset = index * 3
+        case .pageChange: offset = index == 0 ? 0 : height
+        }
         var pixels: CVPixelBuffer?
         let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]] as CFDictionary
         XCTAssertEqual(CVPixelBufferCreate(nil, width, height, pixelFormat, attributes, &pixels), kCVReturnSuccess)
