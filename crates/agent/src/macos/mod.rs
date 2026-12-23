@@ -6,6 +6,7 @@ pub(crate) mod app_install;
 pub(crate) mod app_sign;
 pub mod config;
 pub mod host;
+pub(crate) mod ios_delivery;
 pub mod ipc;
 pub mod lan_peers;
 mod metrics;

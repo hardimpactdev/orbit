@@ -19,13 +19,16 @@ use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
+use orbit_proto::ios_delivery::{
+    MACOS_IOS_DELIVERY_CAPABILITY, is_valid_device_alias as is_valid_ios_device_alias,
+    is_valid_repository,
+};
 use orbit_proto::macos_app_install::{ApprovedMacApp, MacAppInstallScope};
 use orbit_proto::macos_signing::{
     ApprovedBinary, ApprovedBundle, MACOS_APP_INSTALL_CAPABILITY, MACOS_APP_SIGN_CAPABILITY,
     is_valid_apple_team_id, is_valid_binary_filename, is_valid_bundle_identifier,
     is_valid_target_id,
 };
-use orbit_proto::polar_release::MACOS_IOS_DELIVERY_CAPABILITY;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -424,6 +427,66 @@ impl AppleSigningPolicy {
     }
 }
 
+/// Default `Info.plist` key pinning the source Git commit on iOS app bundles.
+const DEFAULT_IOS_COMMIT_PLIST_KEY: &str = "OrbitAppCommit";
+
+/// Safari Web Extension `NSExtensionPointIdentifier` (the sole extension point permitted to
+/// declare `allowed_safari_js` entries).
+pub(crate) const SAFARI_WEB_EXTENSION_POINT: &str = "com.apple.Safari.web-extension";
+
+/// Nested `.appex` extension policy declared under `[[apps.extensions]]` in `ios-delivery.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IosExtensionPolicy {
+    pub(crate) bundle_name: String,
+    pub(crate) bundle_id: String,
+    pub(crate) executable_name: String,
+    pub(crate) extension_point: String,
+    pub(crate) profile_path: String,
+    pub(crate) xcent_path: String,
+    #[serde(default)]
+    pub(crate) required_app_groups: Vec<String>,
+    #[serde(default)]
+    pub(crate) required_keychain_access_groups: Vec<String>,
+    #[serde(default)]
+    pub(crate) requires_autofill_credential_provider: bool,
+    #[serde(default)]
+    pub(crate) allowed_resource_bundles: Vec<String>,
+    #[serde(default)]
+    pub(crate) allowed_safari_js: Vec<String>,
+}
+
+fn default_ios_commit_plist_key() -> String {
+    DEFAULT_IOS_COMMIT_PLIST_KEY.to_owned()
+}
+
+/// Generic iOS app delivery policy declared under `[[apps]]` in `ios-delivery.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IosAppPolicy {
+    pub(crate) id: String,
+    pub(crate) allowed_devices: Vec<String>,
+    pub(crate) allowed_repositories: Vec<String>,
+    pub(crate) bundle_name: String,
+    pub(crate) bundle_id: String,
+    pub(crate) executable_name: String,
+    #[serde(default = "default_ios_commit_plist_key")]
+    pub(crate) commit_plist_key: String,
+    pub(crate) baseline_build_number: u64,
+    pub(crate) profile_path: String,
+    pub(crate) xcent_path: String,
+    #[serde(default)]
+    pub(crate) required_app_groups: Vec<String>,
+    #[serde(default)]
+    pub(crate) required_keychain_access_groups: Vec<String>,
+    #[serde(default)]
+    pub(crate) requires_autofill_credential_provider: bool,
+    #[serde(default)]
+    pub(crate) extra_required_plist_values: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) extensions: Vec<IosExtensionPolicy>,
+}
+
 /// Root-owned `ios-delivery.toml` (`schema = 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -432,6 +495,8 @@ pub(crate) struct IosDeliveryPolicy {
     pub(crate) identity: IosDeliveryIdentity,
     #[serde(default)]
     pub(crate) devices: BTreeMap<String, IosDeliveryDevice>,
+    #[serde(default)]
+    pub(crate) apps: Vec<IosAppPolicy>,
 }
 
 /// `[identity]` section of `ios-delivery.toml`.
@@ -452,6 +517,8 @@ pub(crate) struct IosDeliveryDevice {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) udid: Option<String>,
+    #[serde(default)]
+    pub(crate) coredevice_id: Option<String>,
 }
 
 fn default_ios_certificate_class() -> String {
@@ -493,7 +560,7 @@ impl IosDeliveryPolicy {
             );
         }
         for (alias, device) in &self.devices {
-            if !is_valid_device_alias(alias) {
+            if !is_valid_ios_device_alias(alias) {
                 return Err(format!(
                     "ios-delivery.toml device alias {alias:?} is invalid"
                 ));
@@ -510,11 +577,35 @@ impl IosDeliveryPolicy {
                     "ios-delivery.toml devices.{alias}.udid has invalid format"
                 ));
             }
+            if let Some(core_id) = &device.coredevice_id
+                && Uuid::parse_str(core_id).is_err()
+            {
+                return Err(format!(
+                    "ios-delivery.toml devices.{alias}.coredevice_id must be a valid UUID"
+                ));
+            }
         }
-        if self.primary_device().is_none() {
+        if self.apps.is_empty() && self.primary_device().is_none() {
             return Err(
                 "ios-delivery.toml with multiple devices must declare [devices.primary]".into(),
             );
+        }
+
+        let mut seen_app_ids = BTreeSet::new();
+        for app in &self.apps {
+            if !is_valid_target_id(&app.id) {
+                return Err(format!(
+                    "ios-delivery.toml apps[].id {:?} is not a valid target_id",
+                    app.id
+                ));
+            }
+            if !seen_app_ids.insert(app.id.as_str()) {
+                return Err(format!(
+                    "ios-delivery.toml declares duplicate app id {:?}",
+                    app.id
+                ));
+            }
+            validate_ios_app_policy(app, &self.identity.team_id, &self.devices)?;
         }
         Ok(())
     }
@@ -530,6 +621,37 @@ impl IosDeliveryPolicy {
             return self.devices.iter().next().map(|(k, v)| (k.as_str(), v));
         }
         None
+    }
+
+    /// Looks up a configured iOS app target by its opaque `id`.
+    #[must_use]
+    pub(crate) fn app(&self, id: &str) -> Option<&IosAppPolicy> {
+        self.apps.iter().find(|a| a.id == id)
+    }
+
+    /// Looks up a configured iOS device by its opaque alias.
+    #[must_use]
+    pub(crate) fn device(&self, alias: &str) -> Option<&IosDeliveryDevice> {
+        self.devices.get(alias)
+    }
+
+    /// Returns the advertised opaque target map (`app.id` -> sorted opaque `device_alias`es).
+    ///
+    /// Never exposes UDIDs, CoreDevice IDs, device names, Team IDs, or profile paths.
+    #[must_use]
+    pub(crate) fn advertised_targets(&self) -> BTreeMap<String, Vec<String>> {
+        let mut out = BTreeMap::new();
+        for app in &self.apps {
+            let devices: Vec<String> = app
+                .allowed_devices
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            out.insert(app.id.clone(), devices);
+        }
+        out
     }
 }
 
@@ -683,6 +805,7 @@ pub(crate) struct LocalNodeCapabilities {
     pub(crate) apple_signing_team_id: Option<String>,
     pub(crate) apple_signing_targets: Vec<String>,
     pub(crate) app_install_targets: Vec<String>,
+    pub(crate) ios_delivery_targets: BTreeMap<String, Vec<String>>,
 }
 
 /// Returns the deduplicated sorted list of opaque signing target IDs advertised by a node with
@@ -749,9 +872,10 @@ pub(crate) fn discover_local_capabilities_with_security(
     }
 
     match load_ios_delivery_with_security(state_dir, enforce_root_ownership) {
-        Ok(Some(_)) => {
+        Ok(Some(policy)) => {
             caps.capabilities
                 .push(MACOS_IOS_DELIVERY_CAPABILITY.to_owned());
+            caps.ios_delivery_targets = policy.advertised_targets();
         }
         Ok(None) => {}
         Err(err) => {
@@ -1082,17 +1206,6 @@ fn is_valid_device_name(name: &str) -> bool {
         && !name.chars().any(|ch| (ch as u32) < 0x20 || ch == '\x7f')
 }
 
-fn is_valid_device_alias(alias: &str) -> bool {
-    (1..=64).contains(&alias.len())
-        && alias
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-        && alias
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-}
-
 fn is_valid_ios_udid(udid: &str) -> bool {
     let bytes = udid.as_bytes();
     match bytes.len() {
@@ -1161,6 +1274,272 @@ fn is_valid_safari_js_filename(name: &str) -> bool {
         && !name.contains("..")
         && !name.starts_with('.')
         && !name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+fn is_valid_appex_dir_name(name: &str) -> bool {
+    name.len() > 6
+        && name.len() <= 128
+        && name.ends_with(".appex")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.starts_with('.')
+        && name.trim() == name
+        && !name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+fn is_valid_resource_bundle_name(name: &str) -> bool {
+    name.len() > 7
+        && name.len() <= 128
+        && name.ends_with(".bundle")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.starts_with('.')
+        && name.trim() == name
+        && !name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+fn is_valid_ios_profile_rel_path(path: &str) -> bool {
+    is_valid_relative_path(path) && path.ends_with(".mobileprovision")
+}
+
+fn is_valid_ios_xcent_rel_path(path: &str) -> bool {
+    is_valid_relative_path(path) && (path.ends_with(".xcent") || path.ends_with(".entitlements"))
+}
+
+fn is_valid_ios_app_group(group: &str) -> bool {
+    let Some(rest) = group.strip_prefix("group.") else {
+        return false;
+    };
+    !rest.is_empty()
+        && group.len() <= 255
+        && !group.contains('*')
+        && !group.contains("..")
+        && !rest.starts_with('.')
+        && !rest.ends_with('.')
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn is_valid_ios_keychain_access_group(group: &str, team_id: &str) -> bool {
+    if group.len() > 255 || group.contains('*') {
+        return false;
+    }
+    let team_prefix = format!("{team_id}.");
+    let rest = if let Some(r) = group.strip_prefix(&team_prefix) {
+        r
+    } else if let Some(r) = group.strip_prefix("$(AppIdentifierPrefix)") {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('.')
+        && !rest.ends_with('.')
+        && !rest.contains("..")
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn validate_ios_app_policy(
+    app: &IosAppPolicy,
+    team_id: &str,
+    devices: &BTreeMap<String, IosDeliveryDevice>,
+) -> Result<(), String> {
+    let ctx = format!("ios-delivery.toml apps[{:?}]", app.id);
+    if app.allowed_devices.is_empty() {
+        return Err(format!("{ctx}: allowed_devices must be non-empty"));
+    }
+    let mut seen_devices = BTreeSet::new();
+    for alias in &app.allowed_devices {
+        if !devices.contains_key(alias) {
+            return Err(format!(
+                "{ctx}: allowed_devices references unknown device alias {alias:?}"
+            ));
+        }
+        if !seen_devices.insert(alias.as_str()) {
+            return Err(format!(
+                "{ctx}: allowed_devices lists duplicate device alias {alias:?}"
+            ));
+        }
+    }
+    if app.allowed_repositories.is_empty() {
+        return Err(format!("{ctx}: allowed_repositories must be non-empty"));
+    }
+    let mut seen_repos = BTreeSet::new();
+    for repo in &app.allowed_repositories {
+        if !is_valid_repository(repo) {
+            return Err(format!(
+                "{ctx}: allowed_repositories entry {repo:?} must match owner/repo"
+            ));
+        }
+        if !seen_repos.insert(repo.as_str()) {
+            return Err(format!(
+                "{ctx}: allowed_repositories lists duplicate repository {repo:?}"
+            ));
+        }
+    }
+    if !is_valid_app_dir_name(&app.bundle_name) {
+        return Err(format!(
+            "{ctx}: invalid bundle_name {:?} (must be a safe *.app filename)",
+            app.bundle_name
+        ));
+    }
+    if !is_valid_bundle_identifier(&app.bundle_id) {
+        return Err(format!("{ctx}: invalid bundle_id {:?}", app.bundle_id));
+    }
+    if !is_valid_binary_filename(&app.executable_name) {
+        return Err(format!(
+            "{ctx}: invalid executable_name {:?}",
+            app.executable_name
+        ));
+    }
+    if !is_valid_plist_key(&app.commit_plist_key) {
+        return Err(format!(
+            "{ctx}: invalid commit_plist_key {:?}",
+            app.commit_plist_key
+        ));
+    }
+    if app.baseline_build_number == 0 {
+        return Err(format!("{ctx}: baseline_build_number must be >= 1"));
+    }
+    if !is_valid_ios_profile_rel_path(&app.profile_path) {
+        return Err(format!(
+            "{ctx}: profile_path {:?} must be a safe relative *.mobileprovision path",
+            app.profile_path
+        ));
+    }
+    if !is_valid_ios_xcent_rel_path(&app.xcent_path) {
+        return Err(format!(
+            "{ctx}: xcent_path {:?} must be a safe relative *.xcent or *.entitlements path",
+            app.xcent_path
+        ));
+    }
+    for group in &app.required_app_groups {
+        if !is_valid_ios_app_group(group) {
+            return Err(format!(
+                "{ctx}: required_app_groups entry {group:?} must start with 'group.' and contain no wildcards"
+            ));
+        }
+    }
+    for kag in &app.required_keychain_access_groups {
+        if !is_valid_ios_keychain_access_group(kag, team_id) {
+            return Err(format!(
+                "{ctx}: required_keychain_access_groups entry {kag:?} must start with '{team_id}.' or '$(AppIdentifierPrefix)' without wildcards"
+            ));
+        }
+    }
+    for (k, v) in &app.extra_required_plist_values {
+        if !is_valid_plist_key(k) {
+            return Err(format!(
+                "{ctx}: extra_required_plist_values has invalid key {k:?}"
+            ));
+        }
+        if v.is_empty() || v.len() > 512 || v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!(
+                "{ctx}: extra_required_plist_values[{k:?}] has invalid string value"
+            ));
+        }
+    }
+
+    let expected_ext_prefix = format!("{}.", app.bundle_id);
+    let mut seen_ext_names_lower = BTreeSet::new();
+    let mut seen_ext_bundle_ids = BTreeSet::new();
+    for ext in &app.extensions {
+        let ectx = format!("{ctx}.extensions[{:?}]", ext.bundle_name);
+        if !is_valid_appex_dir_name(&ext.bundle_name) {
+            return Err(format!(
+                "{ectx}: bundle_name must be a safe *.appex filename"
+            ));
+        }
+        if !seen_ext_names_lower.insert(ext.bundle_name.to_ascii_lowercase()) {
+            return Err(format!(
+                "{ctx}: duplicate or case-colliding extension bundle_name {:?}",
+                ext.bundle_name
+            ));
+        }
+        if !is_valid_bundle_identifier(&ext.bundle_id)
+            || !ext.bundle_id.starts_with(&expected_ext_prefix)
+        {
+            return Err(format!(
+                "{ectx}: bundle_id {:?} must be a valid bundle identifier prefixed by {expected_ext_prefix:?}",
+                ext.bundle_id
+            ));
+        }
+        if !seen_ext_bundle_ids.insert(ext.bundle_id.as_str()) {
+            return Err(format!(
+                "{ctx}: duplicate extension bundle_id {:?}",
+                ext.bundle_id
+            ));
+        }
+        if !is_valid_binary_filename(&ext.executable_name) {
+            return Err(format!(
+                "{ectx}: invalid executable_name {:?}",
+                ext.executable_name
+            ));
+        }
+        if !is_valid_bundle_identifier(&ext.extension_point) {
+            return Err(format!(
+                "{ectx}: invalid extension_point {:?}",
+                ext.extension_point
+            ));
+        }
+        if !is_valid_ios_profile_rel_path(&ext.profile_path) {
+            return Err(format!(
+                "{ectx}: profile_path {:?} must be a safe relative *.mobileprovision path",
+                ext.profile_path
+            ));
+        }
+        if !is_valid_ios_xcent_rel_path(&ext.xcent_path) {
+            return Err(format!(
+                "{ectx}: xcent_path {:?} must be a safe relative *.xcent or *.entitlements path",
+                ext.xcent_path
+            ));
+        }
+        for group in &ext.required_app_groups {
+            if !is_valid_ios_app_group(group) {
+                return Err(format!(
+                    "{ectx}: required_app_groups entry {group:?} must start with 'group.' and contain no wildcards"
+                ));
+            }
+        }
+        for kag in &ext.required_keychain_access_groups {
+            if !is_valid_ios_keychain_access_group(kag, team_id) {
+                return Err(format!(
+                    "{ectx}: required_keychain_access_groups entry {kag:?} must start with '{team_id}.' or '$(AppIdentifierPrefix)' without wildcards"
+                ));
+            }
+        }
+        let mut seen_bundles_lower = BTreeSet::new();
+        for rb in &ext.allowed_resource_bundles {
+            if !is_valid_resource_bundle_name(rb) {
+                return Err(format!(
+                    "{ectx}: allowed_resource_bundles entry {rb:?} must be a safe *.bundle filename"
+                ));
+            }
+            if !seen_bundles_lower.insert(rb.to_ascii_lowercase()) {
+                return Err(format!(
+                    "{ectx}: duplicate allowed_resource_bundles entry {rb:?}"
+                ));
+            }
+        }
+        if !ext.allowed_safari_js.is_empty() && ext.extension_point != SAFARI_WEB_EXTENSION_POINT {
+            return Err(format!(
+                "{ectx}: allowed_safari_js is only permitted when extension_point == {SAFARI_WEB_EXTENSION_POINT:?}"
+            ));
+        }
+        for js in &ext.allowed_safari_js {
+            if !is_valid_safari_js_filename(js) {
+                return Err(format!(
+                    "{ectx}: allowed_safari_js entry {js:?} must be a safe top-level *.js filename"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates a policy entitlement map, unconditionally rejecting all hard-coded forbidden
@@ -2527,5 +2906,330 @@ executable = "acme-app"
 "#;
         write_policy(dir.path(), APP_INSTALL_POLICY_FILE, bad_id, 0o600);
         assert!(load_app_install_with_security(dir.path(), false).is_err());
+    }
+
+    #[test]
+    fn ios_delivery_parses_generic_apps_and_extensions_and_advertises_opaque_aliases_only() {
+        let dir = private_dir();
+        let valid_toml = r#"
+schema = 1
+
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Apple Development"
+config_dir = "acme-ios-signing"
+
+[devices.primary-phone]
+name = "Acme Test Phone"
+udid = "00008110-001234567890001E"
+coredevice_id = "11111111-2222-3333-4444-555555555555"
+
+[devices.qa-phone]
+name = "Acme QA Phone"
+
+[[apps]]
+id = "acme-simple"
+allowed_devices = ["qa-phone", "primary-phone"]
+allowed_repositories = ["acme/simple-ios"]
+bundle_name = "Simple.app"
+bundle_id = "com.example.simple.ios"
+executable_name = "Simple"
+baseline_build_number = 10
+profile_path = "simple.mobileprovision"
+xcent_path = "simple-release.xcent"
+
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["primary-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme.app"
+bundle_id = "com.example.acme.ios"
+executable_name = "Acme"
+commit_plist_key = "AcmeAppCommit"
+baseline_build_number = 100
+profile_path = "profiles/acme.mobileprovision"
+xcent_path = "xcent/acme.entitlements"
+required_app_groups = ["group.com.example.acme.shared"]
+required_keychain_access_groups = ["TEAM123456.com.example.acme.shared", "$(AppIdentifierPrefix)com.example.acme.store"]
+requires_autofill_credential_provider = false
+
+[apps.extra_required_plist_values]
+CFBundleDisplayName = "Acme"
+
+[[apps.extensions]]
+bundle_name = "AcmeAutoFill.appex"
+bundle_id = "com.example.acme.ios.autofill"
+executable_name = "AcmeAutoFill"
+extension_point = "com.apple.authentication-services-credential-provider-ui"
+profile_path = "profiles/acme-autofill.mobileprovision"
+xcent_path = "xcent/acme-autofill.xcent"
+required_app_groups = ["group.com.example.acme.shared"]
+required_keychain_access_groups = ["TEAM123456.com.example.acme.shared"]
+requires_autofill_credential_provider = true
+
+[[apps.extensions]]
+bundle_name = "AcmeSafari.appex"
+bundle_id = "com.example.acme.ios.safari"
+executable_name = "AcmeSafari"
+extension_point = "com.apple.Safari.web-extension"
+profile_path = "profiles/acme-safari.mobileprovision"
+xcent_path = "xcent/acme-safari.xcent"
+required_app_groups = ["group.com.example.acme.shared"]
+allowed_resource_bundles = ["WebAssets.bundle"]
+allowed_safari_js = ["background.js", "content.js"]
+"#;
+        write_policy(dir.path(), IOS_DELIVERY_POLICY_FILE, valid_toml, 0o600);
+        let parsed = load_ios_delivery_with_security(dir.path(), false)
+            .expect("valid generic ios-delivery.toml")
+            .expect("present");
+        assert_eq!(parsed.apps.len(), 2);
+        let simple = parsed.app("acme-simple").expect("acme-simple");
+        assert_eq!(simple.commit_plist_key, "OrbitAppCommit");
+        assert!(simple.extensions.is_empty());
+
+        let acme = parsed.app("acme-ios").expect("acme-ios");
+        assert_eq!(acme.commit_plist_key, "AcmeAppCommit");
+        assert_eq!(acme.extensions.len(), 2);
+        assert_eq!(
+            acme.extensions[1].allowed_safari_js,
+            ["background.js", "content.js"]
+        );
+
+        // Capability discovery exposes ONLY opaque app.id -> sorted device_aliases.
+        let caps = discover_local_capabilities_with_security(dir.path(), false);
+        assert!(
+            caps.capabilities
+                .contains(&MACOS_IOS_DELIVERY_CAPABILITY.to_owned())
+        );
+        assert_eq!(
+            caps.ios_delivery_targets,
+            BTreeMap::from([
+                ("acme-ios".to_owned(), vec!["primary-phone".to_owned()]),
+                (
+                    "acme-simple".to_owned(),
+                    vec!["primary-phone".to_owned(), "qa-phone".to_owned()]
+                ),
+            ])
+        );
+        let serialized = serde_json::to_string(&caps.ios_delivery_targets).expect("json");
+        assert!(!serialized.contains("00008110"));
+        assert!(!serialized.contains("11111111"));
+        assert!(!serialized.contains("Acme Test Phone"));
+        assert!(!serialized.contains("TEAM123456"));
+    }
+
+    #[test]
+    fn ios_delivery_rejects_invalid_apps_extensions_paths_and_entitlement_groups() {
+        let dir = private_dir();
+        let assert_rejected = |label: &str, toml: &str| {
+            write_policy(dir.path(), IOS_DELIVERY_POLICY_FILE, toml, 0o600);
+            assert!(
+                load_ios_delivery_with_security(dir.path(), false).is_err(),
+                "expected invalid ios-delivery.toml ({label}) to be rejected"
+            );
+        };
+
+        let header = r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Apple Development"
+config_dir = "acme-ios-signing"
+[devices.primary-phone]
+name = "Acme Test Phone"
+"#;
+
+        // 1. Unknown device alias in allowed_devices.
+        assert_rejected(
+            "unknown device alias",
+            &format!(
+                r#"{header}
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["ghost-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme.app"
+bundle_id = "com.example.acme.ios"
+executable_name = "Acme"
+baseline_build_number = 1
+profile_path = "acme.mobileprovision"
+xcent_path = "acme.xcent"
+"#
+            ),
+        );
+
+        // 2. Duplicate app IDs.
+        assert_rejected(
+            "duplicate app id",
+            &format!(
+                r#"{header}
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["primary-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme.app"
+bundle_id = "com.example.acme.ios"
+executable_name = "Acme"
+baseline_build_number = 1
+profile_path = "acme.mobileprovision"
+xcent_path = "acme.xcent"
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["primary-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme2.app"
+bundle_id = "com.example.acme2.ios"
+executable_name = "Acme2"
+baseline_build_number = 1
+profile_path = "acme2.mobileprovision"
+xcent_path = "acme2.xcent"
+"#
+            ),
+        );
+
+        // 3. Extension bundle_id not prefixed by app.bundle_id.
+        assert_rejected(
+            "unprefixed extension bundle_id",
+            &format!(
+                r#"{header}
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["primary-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme.app"
+bundle_id = "com.example.acme.ios"
+executable_name = "Acme"
+baseline_build_number = 1
+profile_path = "acme.mobileprovision"
+xcent_path = "acme.xcent"
+[[apps.extensions]]
+bundle_name = "Bad.appex"
+bundle_id = "com.other.evil.ext"
+executable_name = "Bad"
+extension_point = "com.apple.authentication-services-credential-provider-ui"
+profile_path = "bad.mobileprovision"
+xcent_path = "bad.xcent"
+"#
+            ),
+        );
+
+        // 4. allowed_safari_js on non-Safari extension point.
+        assert_rejected(
+            "safari js on non-safari extension",
+            &format!(
+                r#"{header}
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["primary-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme.app"
+bundle_id = "com.example.acme.ios"
+executable_name = "Acme"
+baseline_build_number = 1
+profile_path = "acme.mobileprovision"
+xcent_path = "acme.xcent"
+[[apps.extensions]]
+bundle_name = "AcmeAutoFill.appex"
+bundle_id = "com.example.acme.ios.autofill"
+executable_name = "AcmeAutoFill"
+extension_point = "com.apple.authentication-services-credential-provider-ui"
+profile_path = "af.mobileprovision"
+xcent_path = "af.xcent"
+allowed_safari_js = ["content.js"]
+"#
+            ),
+        );
+
+        // 5. Path traversal / absolute path in profile_path and xcent_path.
+        for (prof, xcent) in [
+            ("../escape.mobileprovision", "acme.xcent"),
+            ("/etc/acme.mobileprovision", "acme.xcent"),
+            ("acme.mobileprovision", "../escape.xcent"),
+            ("acme.mobileprovision", "acme.plist"),
+        ] {
+            assert_rejected(
+                "bad profile/xcent path",
+                &format!(
+                    r#"{header}
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["primary-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme.app"
+bundle_id = "com.example.acme.ios"
+executable_name = "Acme"
+baseline_build_number = 1
+profile_path = {prof:?}
+xcent_path = {xcent:?}
+"#
+                ),
+            );
+        }
+
+        // 6. Invalid required_app_groups and required_keychain_access_groups (including wildcards).
+        for bad_group in ["com.example.no.group.prefix", "group.*", "group."] {
+            assert_rejected(
+                "bad app group",
+                &format!(
+                    r#"{header}
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["primary-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme.app"
+bundle_id = "com.example.acme.ios"
+executable_name = "Acme"
+baseline_build_number = 1
+profile_path = "acme.mobileprovision"
+xcent_path = "acme.xcent"
+required_app_groups = [{bad_group:?}]
+"#
+                ),
+            );
+        }
+        for bad_kag in [
+            "*",
+            "TEAM123456.*",
+            "OTHER99999.com.example.acme",
+            "$(AppIdentifierPrefix)*",
+        ] {
+            assert_rejected(
+                "bad keychain group",
+                &format!(
+                    r#"{header}
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["primary-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme.app"
+bundle_id = "com.example.acme.ios"
+executable_name = "Acme"
+baseline_build_number = 1
+profile_path = "acme.mobileprovision"
+xcent_path = "acme.xcent"
+required_keychain_access_groups = [{bad_kag:?}]
+"#
+                ),
+            );
+        }
+
+        // 7. baseline_build_number = 0 rejected.
+        assert_rejected(
+            "zero baseline",
+            &format!(
+                r#"{header}
+[[apps]]
+id = "acme-ios"
+allowed_devices = ["primary-phone"]
+allowed_repositories = ["acme/mobile-app"]
+bundle_name = "Acme.app"
+bundle_id = "com.example.acme.ios"
+executable_name = "Acme"
+baseline_build_number = 0
+profile_path = "acme.mobileprovision"
+xcent_path = "acme.xcent"
+"#
+            ),
+        );
     }
 }

@@ -161,6 +161,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         apple_signing_team_id: None,
         apple_signing_targets: Vec::new(),
         app_install_targets: Vec::new(),
+        ios_delivery_targets: BTreeMap::new(),
     }
 }
 

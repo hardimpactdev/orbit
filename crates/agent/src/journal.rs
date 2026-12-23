@@ -48,6 +48,7 @@ pub fn at_most_once(kind: &str) -> bool {
             | action::CI_SCALESET_RUN
             | action::MACOS_APP_SIGN
             | action::MACOS_POLAR_RELEASE
+            | action::MACOS_IOS_DELIVERY
     )
 }
 
@@ -69,6 +70,10 @@ fn interrupted(kind: &str) -> ActionError {
         action::MACOS_POLAR_RELEASE => ActionError::coded(
             "operation.interrupted",
             "macos.polar_release was interrupted before completion; inspect state or send a fresh order with a new id",
+        ),
+        action::MACOS_IOS_DELIVERY => ActionError::coded(
+            "operation.interrupted",
+            "macos.ios_delivery was interrupted before completion; inspect state or send a fresh order with a new id",
         ),
         _ => ActionError::coded(
             "operation.interrupted",
@@ -438,6 +443,43 @@ mod tests {
             journal
                 .recall(done_id, action::MACOS_POLAR_RELEASE)
                 .unwrap(),
+            Recall::Answer(receipt)
+        );
+    }
+
+    #[test]
+    fn a_started_macos_ios_delivery_is_fenced_and_a_finished_one_replays_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        assert!(at_most_once(action::MACOS_IOS_DELIVERY));
+
+        let id = "op.macos.ios-delivery.0";
+        assert_eq!(
+            journal.recall(id, action::MACOS_IOS_DELIVERY).unwrap(),
+            Recall::New
+        );
+        journal.start(id, action::MACOS_IOS_DELIVERY).unwrap();
+        let Recall::Answer(answer) = journal.recall(id, action::MACOS_IOS_DELIVERY).unwrap() else {
+            panic!("a started macos.ios_delivery resumed");
+        };
+        assert!(!answer.ok);
+        assert_eq!(answer.error_code.as_deref(), Some("operation.interrupted"));
+        assert_eq!(
+            journal.recall(id, action::MACOS_IOS_DELIVERY).unwrap(),
+            Recall::Answer(answer)
+        );
+
+        let done_id = "op.macos.ios-delivery.1";
+        let receipt = ActionResult::success(
+            uuid::Uuid::new_v4(),
+            serde_json::json!({"phase": "prepared", "build_number": "101"}),
+        );
+        journal.start(done_id, action::MACOS_IOS_DELIVERY).unwrap();
+        journal
+            .put(done_id, action::MACOS_IOS_DELIVERY, &receipt)
+            .unwrap();
+        assert_eq!(
+            journal.recall(done_id, action::MACOS_IOS_DELIVERY).unwrap(),
             Recall::Answer(receipt)
         );
     }
