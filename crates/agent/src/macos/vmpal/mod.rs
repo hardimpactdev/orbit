@@ -204,6 +204,11 @@ pub(crate) fn sweep_converge_orphans(
     run_as: Option<u32>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Vec<String>, String> {
+    // A create can hold the lock for minutes. Honour cancellation before
+    // queueing, as well as in SystemHost when each command runs.
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("cancelled".into());
+    }
     let _exclusive = exclusive();
     lifecycle::sweep_converge_orphans(&SystemHost::with_cancel(run_as, Some(cancel)))
 }
@@ -1987,9 +1992,19 @@ mod tests {
 
     #[test]
     fn a_cancelled_sweep_runs_nothing_and_returns_at_once() {
-        let started = Instant::now();
-        let error = sweep_converge_orphans(None, Arc::new(AtomicBool::new(true))).unwrap_err();
-        assert_eq!(error, "cancelled");
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // A running VM operation must not delay an already cancelled sweep.
+        let guard = exclusive();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = sweep_converge_orphans(None, Arc::new(AtomicBool::new(true)));
+            send.send(result).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(1));
+        drop(guard);
+        worker.join().unwrap();
+        assert_eq!(
+            result.expect("sweep waited for the VM lock").unwrap_err(),
+            "cancelled"
+        );
     }
 }

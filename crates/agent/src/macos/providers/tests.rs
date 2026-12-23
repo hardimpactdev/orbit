@@ -592,14 +592,30 @@ fn mac_provider_host_prune_retains_previous_and_in_use_releases() {
         .unwrap();
     }
     let dir = root.join("grok");
-    let open = fs::File::open(dir.join("1.0.0/grok")).unwrap();
     assert_eq!(
         fs::read_link(dir.join("previous")).unwrap(),
         Path::new("1.1.0")
     );
+    // Darwin's proc_listpidspath can miss an open file when other threads in
+    // the holder close unrelated descriptors during its scan. Give the open
+    // file a private process with a stable descriptor table, like a CLI user.
+    let mut holder = Command::new("/bin/sh")
+        .args(["-ec", r#"exec 3<"$1"; echo ready; read -r release"#, "sh"])
+        .arg(dir.join("1.0.0/grok"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(holder.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready, "ready\n");
     releases::prune(&root, &[pin]);
-    assert!(dir.join("1.0.0/grok").is_file());
-    drop(open);
+    let retained = dir.join("1.0.0/grok").is_file();
+    writeln!(holder.stdin.take().unwrap(), "release").unwrap();
+    assert!(holder.wait().unwrap().success());
+    assert!(retained);
     releases::prune(&root, &[pin]);
     assert!(!dir.join("1.0.0").exists());
     for name in ["previous", "current"] {
