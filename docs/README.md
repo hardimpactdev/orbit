@@ -11,7 +11,7 @@ This site covers Orbit. For Conn or a cross-product change, start at the [reposi
 - `tech-stack.mdx`: Rust workspace crates, runtime tools, and checks
 - `decisions.mdx`: Architecture decision record (ADR) lifecycle
 - `api/` and `openapi.json`: Versioned HTTP API reference
-- `flows/`: One Mermaid flow chart per operation (`<family>/<command>.mmd`). `flow.js` and `flow.css` draw the charts that pages place, from `flows-data.js`.
+- `flows/`: One Mermaid flow chart per operation (`<family>/<command>.mmd`). `flow.js` and `flow.css` draw the charts that pages place, from `flows-data/<area>.js`. Commit the generated scripts with the charts. Mintlify loads them in any order, and each script adds its charts to the page.
 
 ## Local preview
 
@@ -52,7 +52,7 @@ The exporter works offline and reads no Gateway. It refuses an owned route the d
 A chart is drawn and agreed before its operation is implemented. After editing a chart or its placement on a page, run from the repository root:
 
 ```bash
-python3 docs/flows/build.py     # writes docs/flows-data.js
+python3 docs/flows/build.py     # writes docs/flows-data/<area>.js and removes stale scripts
 python3 docs/flows/check.py     # the data is current, the renderer draws every line, proofs name real charts
 python3 -m unittest discover -s docs/flows
 node --test docs/flows/render_test.mjs

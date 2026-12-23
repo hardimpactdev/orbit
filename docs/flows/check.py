@@ -3,7 +3,7 @@
 
 Fails when:
 
-- docs/flows-data.js is not what `docs/flows/build.py` writes now;
+- a generated area script is missing, stale or unexpected, or docs/flows-data.js remains;
 - a page places a chart that has no `docs/flows/<path>.mmd`;
 - a chart has a line the renderer (docs/sequence-diagram.js) does not draw: an arrow outside its `ARROWS` list, an unknown
   statement, a participant that is not declared, an unbalanced block, or a lane tone or icon it has no style for;
