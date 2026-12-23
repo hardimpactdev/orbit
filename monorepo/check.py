@@ -1118,6 +1118,12 @@ def main() -> int:
     pn = sub.add_parser("panels", help="run the steps for these panel folders (relative to conn/); CI's panel job")
     pn.add_argument("folders", nargs="*")
     args = ap.parse_args()
+    # Standalone plans run outside task-check.sh in a task Instance. Keep the
+    # launcher's Cargo first and let locked metadata find rustup's proxy too.
+    if args.cmd == "plan" and not shutil.which("cargo"):
+        cargo_bin = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo") / "bin"
+        if cargo_bin.is_absolute() and shutil.which("cargo", path=str(cargo_bin)):
+            os.environ["PATH"] = os.pathsep.join([*os.get_exec_path(), str(cargo_bin)])
     if args.cmd == "workspaces":
         return cmd_workspaces()
     if args.cmd == "verify-import":
