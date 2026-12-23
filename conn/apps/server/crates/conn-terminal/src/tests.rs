@@ -831,7 +831,7 @@ async fn close_idle_closes_only_shells_at_their_prompt() {
         &manager,
         "t11",
         "background",
-        "kill $! && { wait $!; echo REAPED-$((40+2)); }\n",
+        "job=$! && kill \"$job\" && { wait \"$job\"; echo REAPED-$((40+2)); }\n",
     )
     .await;
     output_contains(&mut streams[3], "REAPED-42").await;
