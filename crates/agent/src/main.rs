@@ -67,9 +67,6 @@ mod mac_ios_delivery;
 #[path = "macos/lan_peers.rs"]
 mod mac_lan_peers;
 #[cfg(all(test, not(target_os = "macos")))]
-#[path = "macos/polar_release.rs"]
-mod mac_polar_release;
-#[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/policy_config.rs"]
 mod mac_policy_config;
 // The native macOS CI Scale Set runner uses an injected Unix host boundary: Linux builds it for its tests only.

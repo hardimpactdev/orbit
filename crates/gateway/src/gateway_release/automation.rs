@@ -14,9 +14,9 @@ use tokio::{
 use uuid::Uuid;
 
 use super::app_delivery;
+use super::ios_delivery as ios_auto;
 use super::macos_signing::auto as macos_auto;
 use super::macos_signing::chromium as chromium_auto;
-use super::polar as polar_auto;
 use super::records::{self, Admission, Record, Trigger};
 use super::station as station_auto;
 use super::{Outcome, agent_assets, release_id};
@@ -513,7 +513,7 @@ async fn audit(
 }
 
 pub(crate) async fn wake() {
-    polar_auto::polar_wake().notify_one();
+    ios_auto::ios_delivery_wake().notify_one();
     station_auto::notify_webhook();
     if let Ok(release) = super::service().await {
         release.wake.notify_one();
@@ -585,9 +585,11 @@ pub(crate) async fn webhook(
 
     let current = state().await?;
     if current.running() || (matches_orbit && current.can_auto_heal_fleet_pause()) {
-        if matches_orbit && current.running() {
-            polar_auto::polar_wake().notify_one();
-            station_auto::notify_webhook();
+        if current.running() {
+            ios_auto::ios_delivery_wake().notify_one();
+            if matches_orbit {
+                station_auto::notify_webhook();
+            }
         }
         release.wake.notify_one();
         return Ok(true);
@@ -796,6 +798,153 @@ async fn reconcile_configured_external_pipelines(
     overall
 }
 
+async fn reconcile_configured_ios_pipelines(
+    gateway: &AppState,
+    release: &super::Service,
+    target_agent_sha: Option<&str>,
+    gate: &SigningGate,
+    retry: impl Fn(&github::GitHubError) -> bool + Copy,
+) -> ios_auto::IosDeliveryReconcileOutcome {
+    use orbit_gateway_core::release_pipelines::{
+        PipelineKind, ReleasePipeline, list_enabled_release_pipelines,
+    };
+
+    let records = match list_enabled_release_pipelines().await {
+        Ok(records) => records,
+        Err(err) => {
+            tracing::warn!(%err, "could not load configured iOS delivery release pipelines");
+            return ios_auto::IosDeliveryReconcileOutcome::idle();
+        }
+    };
+
+    let mut groups: BTreeMap<(String, String, String), Vec<ReleasePipeline>> = BTreeMap::new();
+    for record in records {
+        let pipeline = record.pipeline;
+        if pipeline.kind != PipelineKind::IosDevice || pipeline.ios_delivery.is_none() {
+            continue;
+        }
+        let key = (
+            pipeline.source.repository.to_ascii_lowercase(),
+            pipeline.source.branch.clone(),
+            pipeline.source.workflow_path.clone(),
+        );
+        groups.entry(key).or_default().push(pipeline);
+    }
+
+    let mut overall = ios_auto::IosDeliveryReconcileOutcome::idle();
+    for ((_repo_lower, branch, workflow_path), pipelines) in groups {
+        let Some(first) = pipelines.first() else {
+            continue;
+        };
+        let repository = first.source.repository.clone();
+        let check_name = if first
+            .source
+            .gate_jobs
+            .iter()
+            .any(|job| job == DEFAULT_CHECK)
+        {
+            DEFAULT_CHECK.to_owned()
+        } else {
+            first
+                .source
+                .gate_jobs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_CHECK.to_owned())
+        };
+        let settings = match ReleaseSettings::new(&repository, check_name) {
+            Ok(settings) => settings,
+            Err(err) => {
+                tracing::warn!(
+                    %repository,
+                    %err,
+                    "skipping iOS delivery pipeline group with invalid GitHub settings"
+                );
+                continue;
+            }
+        };
+
+        let contracts: Vec<CiPipelineContract> = pipelines
+            .iter()
+            .map(CiPipelineContract::from_release_pipeline)
+            .collect();
+        let pipeline_ids: Vec<String> =
+            pipelines.iter().map(|p| p.id.as_str().to_owned()).collect();
+        let watermarks = ios_auto::settled_watermarks_for_ids(&pipeline_ids)
+            .await
+            .unwrap_or_default();
+
+        let inspection = match github::retry_webhook_read(
+            || async {
+                time::timeout(
+                    CHECK_TIMEOUT,
+                    settings.inspect_pipelines_since(
+                        &gateway.github_api,
+                        &branch,
+                        &workflow_path,
+                        &contracts,
+                        &watermarks,
+                    ),
+                )
+                .await
+                .unwrap_or(Err(github::GitHubError::Unavailable))
+            },
+            retry,
+        )
+        .await
+        {
+            Ok(inspection) => inspection,
+            Err(error) => {
+                tracing::warn!(
+                    %repository,
+                    %branch,
+                    %workflow_path,
+                    %error,
+                    "could not check configured CI iOS delivery inputs"
+                );
+                overall.merge(ios_auto::IosDeliveryReconcileOutcome::retry_after(
+                    Instant::now() + ios_auto::INSPECT_RETRY_BACKOFF,
+                ));
+                continue;
+            }
+        };
+
+        let pipeline_refs: Vec<&ReleasePipeline> = pipelines.iter().collect();
+        let group_outcome = match ios_auto::reconcile_pipelines(
+            gateway,
+            target_agent_sha,
+            &pipeline_refs,
+            &inspection,
+            &ios_auto::IosDeliveryReconcileOptions::default(),
+            || async {
+                let current = release
+                    .settings
+                    .current()
+                    .ok()
+                    .map(|version| version.commit);
+                gate.open(current.as_deref()).await
+            },
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                tracing::error!(
+                    %repository,
+                    %branch,
+                    %workflow_path,
+                    %err,
+                    "automatic iOS delivery pipeline reconcile failed"
+                );
+                ios_auto::IosDeliveryReconcileOutcome::idle()
+            }
+        };
+        overall.merge(group_outcome);
+    }
+
+    overall
+}
+
 async fn wait(wake: &Notify, fallback: &mut Option<Interval>, webhook_configured: bool) {
     if webhook_configured {
         *fallback = None;
@@ -831,7 +980,7 @@ enum Work {
         deadline: Instant,
         presence: macos_auto::MiniPresenceSnapshot,
     },
-    RetryPolar {
+    RetryIosDelivery {
         deadline: Instant,
     },
     /// A deferred busy-swap fleet retry is due at this instant.
@@ -864,7 +1013,7 @@ enum WaitFor {
         deadline: Instant,
         presence: macos_auto::MiniPresenceSnapshot,
     },
-    PolarRetry(Instant),
+    IosDeliveryRetry(Instant),
     FleetRetry(Instant),
     SourceRetry(Instant),
     MacosRollout {
@@ -890,7 +1039,7 @@ fn work_to_wait_for(work: Work) -> Option<WaitFor> {
         Work::RetryMacosSigning { deadline, presence } => {
             Some(WaitFor::MacosSigningRetry { deadline, presence })
         }
-        Work::RetryPolar { deadline } => Some(WaitFor::PolarRetry(deadline)),
+        Work::RetryIosDelivery { deadline } => Some(WaitFor::IosDeliveryRetry(deadline)),
         Work::RetryFleet(deadline) => Some(WaitFor::FleetRetry(deadline)),
         Work::RetrySource(deadline) => Some(WaitFor::SourceRetry(deadline)),
         Work::WaitForMacosRollout {
@@ -986,7 +1135,7 @@ impl WaitFor {
                 }
                 Ok(())
             }
-            Self::PolarRetry(deadline)
+            Self::IosDeliveryRetry(deadline)
             | Self::FleetRetry(deadline)
             | Self::SourceRetry(deadline) => {
                 time::sleep_until(deadline).await;
@@ -1261,7 +1410,6 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
             tokio::sync::OnceCell<Option<github::release::SigningInspection>>,
         > = Arc::new(tokio::sync::OnceCell::new());
         let shared_for_signing = Arc::clone(&shared_signing_inspection);
-        let shared_for_polar = Arc::clone(&shared_signing_inspection);
         let result = tick_inner(
             &gateway,
             || {
@@ -1574,55 +1722,14 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 ))
             },
             async |target_agent_sha, gate| {
-                let signing_inspection = shared_for_polar
-                    .get_or_init(|| async {
-                        let watermarks = macos_auto::settled_watermarks(&gateway)
-                            .await
-                            .unwrap_or_default();
-                        match github::retry_webhook_read(
-                            || async {
-                                time::timeout(
-                                    CHECK_TIMEOUT,
-                                    release.source.inspect_signing_inputs_since(
-                                        &gateway.github_api,
-                                        &watermarks,
-                                    ),
-                                )
-                                .await
-                                .unwrap_or(Err(github::GitHubError::Unavailable))
-                            },
-                            retry,
-                        )
-                        .await
-                        {
-                            Ok(inspection) => Some(inspection),
-                            Err(error) => {
-                                tracing::warn!(%error, "could not check CI signing inputs on main");
-                                None
-                            }
-                        }
-                    })
-                    .await;
-                let Some(inspection) = signing_inspection.as_ref() else {
-                    return Ok(polar_auto::PolarReconcileOutcome::RetryAfter(
-                        Instant::now() + polar_auto::INSPECT_RETRY_BACKOFF,
-                    ));
-                };
-                polar_auto::reconcile(
+                Ok(reconcile_configured_ios_pipelines(
                     &gateway,
+                    &release,
                     target_agent_sha.as_deref(),
-                    inspection,
-                    false,
-                    || async {
-                        let current = release
-                            .settings
-                            .current()
-                            .ok()
-                            .map(|version| version.commit);
-                        gate.open(current.as_deref()).await
-                    },
+                    &gate,
+                    retry,
                 )
-                .await
+                .await)
             },
         )
         .await;
@@ -1752,7 +1859,7 @@ where
         resolve_pin,
         async |_| Ok(fleet::MigrationEligibility::Eligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
     )
     .await
 }
@@ -1760,7 +1867,7 @@ where
 #[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "injectable GitHub, pin, migration, signing, and Polar hooks for deterministic tests"
+    reason = "injectable GitHub, pin, migration, signing, and iOS delivery hooks for deterministic tests"
 )]
 async fn tick_with_signing<I, A, P, M, MF, S, R>(
     gateway: &AppState,
@@ -1770,7 +1877,7 @@ async fn tick_with_signing<I, A, P, M, MF, S, R>(
     resolve_pin: impl FnMut(String, github::release::Platform) -> P + Send,
     darwin_migration_eligibility: M,
     reconcile_signing: impl FnOnce(Option<String>, SigningGate) -> S + Send,
-    reconcile_polar: impl FnOnce(Option<String>, SigningGate) -> R + Send,
+    reconcile_ios_delivery: impl FnOnce(Option<String>, SigningGate) -> R + Send,
 ) -> Result<Work>
 where
     I: Future<Output = github::Result<Inspection>> + Send,
@@ -1779,7 +1886,7 @@ where
     M: FnMut(String) -> MF + Send,
     MF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
     S: Future<Output = Result<macos_auto::ReconcileOutcome>> + Send,
-    R: Future<Output = Result<polar_auto::PolarReconcileOutcome>> + Send,
+    R: Future<Output = Result<ios_auto::IosDeliveryReconcileOutcome>> + Send,
 {
     tick_with_signing_gates(
         gateway,
@@ -1790,7 +1897,7 @@ where
         darwin_migration_eligibility,
         async |_| Ok(fleet::MigrationEligibility::Ineligible),
         reconcile_signing,
-        reconcile_polar,
+        reconcile_ios_delivery,
     )
     .await
 }
@@ -1799,7 +1906,7 @@ where
 #[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "injectable GitHub, pin, migration, app-bundle, signing, and Polar hooks for deterministic tests"
+    reason = "injectable GitHub, pin, migration, app-bundle, signing, and iOS delivery hooks for deterministic tests"
 )]
 async fn tick_with_signing_gates<I, A, P, M, MF, B, BF, S, R>(
     gateway: &AppState,
@@ -1810,7 +1917,7 @@ async fn tick_with_signing_gates<I, A, P, M, MF, B, BF, S, R>(
     darwin_migration_eligibility: M,
     darwin_app_bundle_eligibility: B,
     reconcile_signing: impl FnOnce(Option<String>, SigningGate) -> S + Send,
-    reconcile_polar: impl FnOnce(Option<String>, SigningGate) -> R + Send,
+    reconcile_ios_delivery: impl FnOnce(Option<String>, SigningGate) -> R + Send,
 ) -> Result<Work>
 where
     I: Future<Output = github::Result<Inspection>> + Send,
@@ -1821,7 +1928,7 @@ where
     B: FnMut(String) -> BF + Send,
     BF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
     S: Future<Output = Result<macos_auto::ReconcileOutcome>> + Send,
-    R: Future<Output = Result<polar_auto::PolarReconcileOutcome>> + Send,
+    R: Future<Output = Result<ios_auto::IosDeliveryReconcileOutcome>> + Send,
 {
     tick_inner(
         gateway,
@@ -1838,16 +1945,16 @@ where
         darwin_migration_eligibility,
         darwin_app_bundle_eligibility,
         reconcile_signing,
-        reconcile_polar,
+        reconcile_ios_delivery,
     )
     .await
 }
 
 /// Read GitHub outside each transaction and fence admissions against concurrent control and release changes,
-/// then reconcile automatic macOS release signing and Polar delivery when enabled, adopted, unpaused, and idle.
+/// then reconcile automatic macOS release signing and iOS delivery when enabled, adopted, unpaused, and idle.
 #[expect(
     clippy::too_many_arguments,
-    reason = "injectable GitHub, pin, migration, app-bundle, signing, and Polar hooks for deterministic tests"
+    reason = "injectable GitHub, pin, migration, app-bundle, signing, and iOS delivery hooks for deterministic tests"
 )]
 async fn tick_inner<I, A, P, M, MF, B, BF, S, R>(
     gateway: &AppState,
@@ -1858,7 +1965,7 @@ async fn tick_inner<I, A, P, M, MF, B, BF, S, R>(
     darwin_migration_eligibility: M,
     darwin_app_bundle_eligibility: B,
     reconcile_signing: impl FnOnce(Option<String>, SigningGate) -> S + Send,
-    reconcile_polar: impl FnOnce(Option<String>, SigningGate) -> R + Send,
+    reconcile_ios_delivery: impl FnOnce(Option<String>, SigningGate) -> R + Send,
 ) -> Result<Work>
 where
     I: Future<Output = std::result::Result<Inspection, InspectError>> + Send,
@@ -1869,7 +1976,7 @@ where
     B: FnMut(String) -> BF + Send,
     BF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
     S: Future<Output = Result<macos_auto::ReconcileOutcome>> + Send,
-    R: Future<Output = Result<polar_auto::PolarReconcileOutcome>> + Send,
+    R: Future<Output = Result<ios_auto::IosDeliveryReconcileOutcome>> + Send,
 {
     let before = state().await?;
     if let Some(work) = fleet::settle(&before.fleet).await? {
@@ -2109,22 +2216,17 @@ where
     if !gate.open().await? {
         return Ok(Work::Idle);
     }
-    // macOS signing and Polar wait on the macOS Technician target, which under a promotion is the
-    // promoted `technician-darwin-arm64` entry rather than the Linux one.
+    // macOS signing and iOS delivery wait on the macOS Technician target, which under a promotion
+    // is the promoted `technician-darwin-arm64` entry rather than the Linux one.
     let macos_agent_sha = rollout.darwin_sha.clone().or(agent_sha);
-    let polar_outcome = match reconcile_polar(macos_agent_sha.clone(), gate.signing()).await {
+    let ios_outcome = match reconcile_ios_delivery(macos_agent_sha.clone(), gate.signing()).await {
         Ok(outcome) => outcome,
         Err(error) => {
-            tracing::warn!(%error, "could not reconcile automated Polar delivery");
-            polar_auto::PolarReconcileOutcome::Idle
+            tracing::warn!(%error, "could not reconcile automated iOS delivery");
+            ios_auto::IosDeliveryReconcileOutcome::idle()
         }
     };
-    let polar_retry = match polar_outcome {
-        polar_auto::PolarReconcileOutcome::RetryAfter(deadline) => Some(deadline),
-        polar_auto::PolarReconcileOutcome::Idle | polar_auto::PolarReconcileOutcome::Started(_) => {
-            None
-        }
-    };
+    let ios_retry = ios_outcome.retry_after;
     if !gate.open().await? {
         return Ok(Work::Idle);
     }
@@ -2147,7 +2249,7 @@ where
     };
     Ok(combine_walker_work(
         signing_work,
-        polar_retry,
+        ios_retry,
         rollout.macos_wait,
     ))
 }
@@ -2189,31 +2291,31 @@ fn merge_reconcile_outcomes(
 
 fn combine_walker_work(
     signing_work: Work,
-    polar_retry: Option<Instant>,
+    ios_retry: Option<Instant>,
     macos_wait: fleet::MacosWait,
 ) -> Work {
     if matches!(signing_work, Work::Recheck) {
         return Work::Recheck;
     }
-    let merged = match polar_retry {
+    let merged = match ios_retry {
         None => signing_work,
-        Some(polar_deadline) => match signing_work {
-            Work::Idle => Work::RetryPolar {
-                deadline: polar_deadline,
+        Some(ios_deadline) => match signing_work {
+            Work::Idle => Work::RetryIosDelivery {
+                deadline: ios_deadline,
             },
             Work::WaitForMiniPresence(presence) => Work::RetryMacosSigning {
-                deadline: polar_deadline,
+                deadline: ios_deadline,
                 presence,
             },
             Work::RetryMacosSigning { deadline, presence } => Work::RetryMacosSigning {
-                deadline: deadline.min(polar_deadline),
+                deadline: deadline.min(ios_deadline),
                 presence,
             },
             Work::Busy(nodes) => Work::BusyWithDeadline {
                 nodes,
-                deadline: polar_deadline,
+                deadline: ios_deadline,
             },
-            Work::WaitForMacosSigning => Work::WaitForMacosSigningWithDeadline(polar_deadline),
+            Work::WaitForMacosSigning => Work::WaitForMacosSigningWithDeadline(ios_deadline),
             other => other,
         },
     };
@@ -2230,7 +2332,7 @@ fn combine_walker_work(
                 signing: None,
                 deadline: macos_deadline,
             },
-            Work::RetryPolar { deadline } => Work::WaitForMacosRollout {
+            Work::RetryIosDelivery { deadline } => Work::WaitForMacosRollout {
                 nodes,
                 presence,
                 signing: None,
@@ -2301,7 +2403,7 @@ where
             },
             async |_| Ok(fleet::MigrationEligibility::Eligible),
             reconcile_signing,
-            async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+            async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
         )
         .await?,
         Work::Gateway(_)
@@ -2460,7 +2562,9 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
-    async fn both_signing_and_polar_walkers_run_safely_and_merge_retry_deadlines(app: Application) {
+    async fn both_signing_and_ios_delivery_walkers_run_safely_and_merge_retry_deadlines(
+        app: Application,
+    ) {
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -2471,13 +2575,13 @@ mod tests {
         change(Change::Enable).await.unwrap();
 
         let signing_calls = Arc::new(AtomicUsize::new(0));
-        let polar_calls = Arc::new(AtomicUsize::new(0));
+        let ios_calls = Arc::new(AtomicUsize::new(0));
         let earlier = Instant::now() + Duration::from_secs(15);
         let later = Instant::now() + Duration::from_secs(90);
         let snap = macos_auto::snapshot_mini_presence(&gateway);
 
         let sc = Arc::clone(&signing_calls);
-        let pc = Arc::clone(&polar_calls);
+        let ic = Arc::clone(&ios_calls);
         let work = tick_with_signing(
             &gateway,
             || Some(CURRENT.into()),
@@ -2498,15 +2602,15 @@ mod tests {
                 })
             },
             async move |_, _| {
-                pc.fetch_add(1, Ordering::SeqCst);
-                Ok(polar_auto::PolarReconcileOutcome::RetryAfter(earlier))
+                ic.fetch_add(1, Ordering::SeqCst);
+                Ok(ios_auto::IosDeliveryReconcileOutcome::retry_after(earlier))
             },
         )
         .await
         .unwrap();
 
         assert_eq!(signing_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(polar_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ios_calls.load(Ordering::SeqCst), 1);
         match work {
             Work::RetryMacosSigning { deadline, .. } => assert_eq!(deadline, earlier),
             other => {
@@ -2514,7 +2618,7 @@ mod tests {
             }
         }
 
-        // A Polar walker error must never block signing or pause release automation.
+        // An iOS delivery walker error must never block signing or pause release automation.
         let work = tick_with_signing(
             &gateway,
             || Some(CURRENT.into()),
@@ -2528,7 +2632,7 @@ mod tests {
             async |_, _| panic!("unexpected pin lookup"),
             async |_| Ok(fleet::MigrationEligibility::Eligible),
             async |_, _| Ok(macos_auto::ReconcileOutcome::WaitForMiniSigning),
-            async |_, _| Err(laravel::Error::msg("transient polar db hiccup")),
+            async |_, _| Err(laravel::Error::msg("transient ios delivery db hiccup")),
         )
         .await
         .unwrap();
@@ -2695,7 +2799,7 @@ mod tests {
             async |_| Ok(fleet::MigrationEligibility::Eligible),
             async |_| Ok(fleet::MigrationEligibility::Ineligible),
             async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-            async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+            async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
         )
         .await
         .unwrap();
@@ -2753,7 +2857,7 @@ mod tests {
             async |_| Ok(fleet::MigrationEligibility::Eligible),
             async |_| Ok(fleet::MigrationEligibility::Ineligible),
             async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-            async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+            async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
         )
         .await
         .unwrap();
@@ -2803,7 +2907,7 @@ mod tests {
             async |_| Ok(fleet::MigrationEligibility::Eligible),
             async |_| Ok(fleet::MigrationEligibility::Ineligible),
             async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
-            async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+            async |_, _| Ok(ios_auto::IosDeliveryReconcileOutcome::idle()),
         )
         .await
         .unwrap();
@@ -2925,8 +3029,8 @@ mod tests {
         _app: Application,
     ) {
         use orbit_gateway_core::release_pipelines::{
-            NodeSelector, PipelineKind, PipelineSigning, PipelineSource, PipelineStorage,
-            ReleasePipeline, upsert_release_pipeline,
+            NodeSelector, PipelineIosDelivery, PipelineKind, PipelineSigning, PipelineSource,
+            PipelineStorage, ReleasePipeline, upsert_release_pipeline,
         };
         use orbit_proto::macos_signing::TargetId;
 
@@ -2972,6 +3076,41 @@ mod tests {
         upsert_release_pipeline(&make_pipeline("acme-app", "acme/desktop-app", "main", true))
             .await
             .expect("upsert enabled");
+        upsert_release_pipeline(&ReleasePipeline {
+            id: TargetId::parse("acme-ios").expect("ios id"),
+            kind: PipelineKind::IosDevice,
+            enabled: true,
+            source: PipelineSource {
+                repository: "acme/mobile-app".into(),
+                branch: "main".into(),
+                workflow_path: ".github/workflows/ios.yml".into(),
+                gate_jobs: vec!["Required checks".into()],
+                build_job: "Build Acme iOS".into(),
+                attest_job: "Attest Acme iOS".into(),
+                verify_job: "Verify Acme iOS".into(),
+                verify_steps: vec!["Verify build provenance attestation".into()],
+                verified_artifact_prefix: "acme-ios-verified".into(),
+                stage_artifact_prefix: None,
+                unpinned_bootstrap_step: None,
+                build_job_implies_signing_intent: true,
+                build_after_checks_verdict: true,
+                allowed_build_runner_labels: vec![],
+                max_inner_payload_bytes: None,
+            },
+            signing: None,
+            storage: None,
+            delivery: None,
+            ios_delivery: Some(PipelineIosDelivery {
+                target_id: TargetId::parse("acme-ios").expect("target"),
+                device_alias: "primary-phone".into(),
+                node_selector: NodeSelector::default(),
+                cooldown_secs: 900,
+                debounce_secs: 120,
+                debounce_max_wait_secs: 360,
+            }),
+        })
+        .await
+        .expect("upsert enabled ios_device");
         upsert_release_pipeline(&make_pipeline(
             "acme-disabled",
             "acme/disabled-app",
@@ -2983,21 +3122,24 @@ mod tests {
 
         let release = super::super::service().await.unwrap();
 
-        // 1. Enabled external repo CheckSuite success on matching branch wakes automation.
-        let woke = webhook(
-            &release,
-            &GitHubWebhookSignal {
-                repository: "acme/desktop-app".into(),
-                event: GitHubWebhookEvent::CheckSuite {
-                    branch: Some("main".into()),
-                    conclusion: "success".into(),
-                    sha: HEAD.into(),
+        // 1. Enabled external repo CheckSuite success on matching branch wakes automation
+        //    (both macos_app and ios_device pipelines).
+        for repo in ["acme/desktop-app", "acme/mobile-app"] {
+            let woke = webhook(
+                &release,
+                &GitHubWebhookSignal {
+                    repository: repo.into(),
+                    event: GitHubWebhookEvent::CheckSuite {
+                        branch: Some("main".into()),
+                        conclusion: "success".into(),
+                        sha: HEAD.into(),
+                    },
                 },
-            },
-        )
-        .await
-        .unwrap();
-        assert!(woke);
+            )
+            .await
+            .unwrap();
+            assert!(woke, "expected webhook wake for {repo}");
+        }
 
         // 2. Enabled external repo CheckRun success on matching gate job wakes automation.
         let woke_check = webhook(

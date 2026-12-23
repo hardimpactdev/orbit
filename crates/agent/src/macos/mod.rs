@@ -11,7 +11,6 @@ pub mod ipc;
 pub mod lan_peers;
 mod metrics;
 pub mod nats;
-pub(crate) mod polar_release;
 pub(crate) mod policy_config;
 mod providers;
 pub(crate) use providers::template::provider_guest;

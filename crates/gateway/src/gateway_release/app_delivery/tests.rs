@@ -31,10 +31,10 @@ use uuid::Uuid;
 use super::*;
 use crate::api::tests::state;
 use crate::bus::{Bus, fake::Agent};
-use crate::gateway_release::polar::polar_lock_key;
+use crate::gateway_release::ios_delivery::delivery_lock_key;
 
 const SIGNING_HOST: &str = "signer-mac";
-const POLAR_HOST: &str = "workstation-mac";
+const DELIVERY_HOST: &str = "workstation-mac";
 const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 
 const COMMIT_V1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -238,7 +238,7 @@ async fn noop_when_s3_release_storage_is_unconfigured(app: Application) {
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -251,7 +251,7 @@ async fn noop_when_s3_release_storage_is_unconfigured(app: Application) {
     assert!(report.errors.is_empty());
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
     assert!(
-        macos_app_deliveries::get(POLAR_HOST, "commander")
+        macos_app_deliveries::get(DELIVERY_HOST, "commander")
             .await
             .unwrap()
             .is_none()
@@ -286,7 +286,7 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -324,7 +324,7 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
     let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
     assert!(r1.s3_configured);
     assert_eq!(r1.target_revision.as_deref(), Some(COMMIT_V1));
-    assert_eq!(r1.installed, vec![POLAR_HOST]);
+    assert_eq!(r1.installed, vec![DELIVERY_HOST]);
     assert!(r1.errors.is_empty(), "errors: {:?}", r1.errors);
 
     // Verify order details & zero secret persistence in SQLite.
@@ -346,7 +346,7 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
         assert!(ord.expected_cef_runtime.is_some());
     }
 
-    let ledger_v1 = macos_app_deliveries::get(POLAR_HOST, "commander")
+    let ledger_v1 = macos_app_deliveries::get(DELIVERY_HOST, "commander")
         .await
         .unwrap()
         .expect("ledger row");
@@ -368,7 +368,7 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
     let idemp = idb::find(
         IDEMPOTENCY_CALLER,
         action::MACOS_APP_INSTALL,
-        &idempotency_key(ApprovedMacApp::Commander, POLAR_HOST, COMMIT_V1),
+        &idempotency_key(ApprovedMacApp::Commander, DELIVERY_HOST, COMMIT_V1),
     )
     .await
     .unwrap()
@@ -377,7 +377,7 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
 
     // Pass 2: Already-converged node is skipped cleanly with zero extra dispatches.
     let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(1))).await;
-    assert_eq!(r2.skipped_up_to_date, vec![POLAR_HOST]);
+    assert_eq!(r2.skipped_up_to_date, vec![DELIVERY_HOST]);
     assert!(r2.installed.is_empty());
     assert_eq!(seen_orders.lock().expect("lock").len(), 1);
 
@@ -387,7 +387,7 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
     publish_commander_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t_early).await;
 
     let r_early = reconcile_with_options(&gateway, &test_opts(t_early)).await;
-    assert_eq!(r_early.cooldown_deferred, vec![POLAR_HOST]);
+    assert_eq!(r_early.cooldown_deferred, vec![DELIVERY_HOST]);
     assert_eq!(
         r_early.next_cooldown_wake,
         Some(Duration::from_secs(10 * 60))
@@ -397,12 +397,12 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
 
     let t2 = t0 + TimeDelta::minutes(15);
     let r3 = reconcile_with_options(&gateway, &test_opts(t2)).await;
-    assert_eq!(r3.installed, vec![POLAR_HOST]);
+    assert_eq!(r3.installed, vec![DELIVERY_HOST]);
     assert!(r3.cooldown_deferred.is_empty());
     assert!(r3.next_cooldown_wake.is_none());
     assert_eq!(seen_orders.lock().expect("lock").len(), 2);
 
-    let ledger_v2 = macos_app_deliveries::get(POLAR_HOST, "commander")
+    let ledger_v2 = macos_app_deliveries::get(DELIVERY_HOST, "commander")
         .await
         .unwrap()
         .expect("ledger row");
@@ -436,7 +436,7 @@ async fn defers_busy_nodes_without_burning_attempts_and_recovers_when_idle(app: 
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -452,25 +452,25 @@ async fn defers_busy_nodes_without_burning_attempts_and_recovers_when_idle(app: 
     )
     .await;
 
-    // Hold Polar lock on `nick` and MacosSigning lock on `mini`.
-    let polar_claim = gateway
+    // Hold iOS delivery lock on the delivery host and MacosSigning lock on the signing host.
+    let delivery_claim = gateway
         .locks
-        .try_claim([polar_lock_key(POLAR_HOST)])
-        .expect("claim polar lock");
+        .try_claim([delivery_lock_key(DELIVERY_HOST)])
+        .expect("claim delivery lock");
     let signing_claim = gateway
         .locks
         .try_claim([Key::new(ResourceKind::MacosSigning, SIGNING_HOST)])
         .expect("claim signing lock");
 
     let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
-    assert_eq!(r1.deferred_busy, vec![POLAR_HOST, SIGNING_HOST]);
+    assert_eq!(r1.deferred_busy, vec![DELIVERY_HOST, SIGNING_HOST]);
     assert!(r1.installed.is_empty());
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
 
     // Repeat busy deferral must NOT burn attempts.
     let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(30))).await;
-    assert_eq!(r2.deferred_busy, vec![POLAR_HOST, SIGNING_HOST]);
-    for node in [POLAR_HOST, SIGNING_HOST] {
+    assert_eq!(r2.deferred_busy, vec![DELIVERY_HOST, SIGNING_HOST]);
+    for node in [DELIVERY_HOST, SIGNING_HOST] {
         let row = macos_app_deliveries::get(node, "commander")
             .await
             .unwrap()
@@ -480,11 +480,11 @@ async fn defers_busy_nodes_without_burning_attempts_and_recovers_when_idle(app: 
     }
 
     // Release locks -> both nodes immediately converge!
-    drop(polar_claim);
+    drop(delivery_claim);
     drop(signing_claim);
 
     let r3 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(1))).await;
-    assert_eq!(r3.installed, vec![POLAR_HOST, SIGNING_HOST]);
+    assert_eq!(r3.installed, vec![DELIVERY_HOST, SIGNING_HOST]);
     assert_eq!(dispatches.load(Ordering::SeqCst), 2);
 }
 
@@ -520,7 +520,7 @@ async fn backs_off_after_three_failures_redacts_presigned_url_and_resets_on_new_
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -532,7 +532,7 @@ async fn backs_off_after_three_failures_redacts_presigned_url_and_resets_on_new_
         let r = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(i64::from(i))))
             .await;
         assert_eq!(r.failed.len(), 1);
-        let row = macos_app_deliveries::get(POLAR_HOST, "commander")
+        let row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
             .await
             .unwrap()
             .unwrap();
@@ -563,17 +563,17 @@ async fn backs_off_after_three_failures_redacts_presigned_url_and_resets_on_new_
 
     // 4th attempt 5 minutes later (inside 15m backoff window) MUST be skipped!
     let r_backoff = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(5))).await;
-    assert_eq!(r_backoff.skipped_backoff, vec![POLAR_HOST]);
+    assert_eq!(r_backoff.skipped_backoff, vec![DELIVERY_HOST]);
     assert_eq!(attempts.load(Ordering::SeqCst), 3);
 
     // Publishing a newer V2 revision MUST immediately bypass backoff and reset attempts!
     let t_new = t0 + TimeDelta::minutes(6);
     publish_commander_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t_new).await;
     let r_v2 = reconcile_with_options(&gateway, &test_opts(t_new)).await;
-    assert_eq!(r_v2.installed, vec![POLAR_HOST]);
+    assert_eq!(r_v2.installed, vec![DELIVERY_HOST]);
     assert_eq!(attempts.load(Ordering::SeqCst), 4);
 
-    let row = macos_app_deliveries::get(POLAR_HOST, "commander")
+    let row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
         .await
         .unwrap()
         .unwrap();
@@ -606,7 +606,7 @@ async fn backoff_expires_after_15_minutes_and_retries_same_revision(app: Applica
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -620,7 +620,7 @@ async fn backoff_expires_after_15_minutes_and_retries_same_revision(app: Applica
 
     // After 16 minutes (> 15m backoff), same revision retries and succeeds!
     let r_retry = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(16))).await;
-    assert_eq!(r_retry.installed, vec![POLAR_HOST]);
+    assert_eq!(r_retry.installed, vec![DELIVERY_HOST]);
     assert_eq!(attempts.load(Ordering::SeqCst), 4);
 }
 
@@ -644,7 +644,7 @@ async fn single_flight_prevents_concurrent_double_dispatch_to_same_node(app: App
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -661,14 +661,14 @@ async fn single_flight_prevents_concurrent_double_dispatch_to_same_node(app: App
 
     // Concurrent reconcile while task1 is in flight MUST skip cleanly without double-dispatching!
     let r2 = reconcile_with_options(&g2, &test_opts(t0)).await;
-    assert_eq!(r2.skipped_in_flight, vec![POLAR_HOST]);
+    assert_eq!(r2.skipped_in_flight, vec![DELIVERY_HOST]);
     assert!(r2.deferred_busy.is_empty());
     assert!(r2.installed.is_empty());
 
     // Release task1's receipt and verify exactly 1 dispatch happened total.
     gateway.bus.release_held();
     let r1 = task1.await.expect("task1");
-    assert_eq!(r1.installed, vec![POLAR_HOST]);
+    assert_eq!(r1.installed, vec![DELIVERY_HOST]);
     assert_eq!(dispatches.load(Ordering::SeqCst), 1);
 }
 
@@ -681,7 +681,7 @@ async fn interrupt_release_unblocks_running_delivery_after_restart(app: Applicat
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -689,7 +689,7 @@ async fn interrupt_release_unblocks_running_delivery_after_restart(app: Applicat
     .await;
 
     let op = operations::record(
-        POLAR_HOST,
+        DELIVERY_HOST,
         action::MACOS_APP_INSTALL,
         json!({
             "app": "commander",
@@ -700,7 +700,7 @@ async fn interrupt_release_unblocks_running_delivery_after_restart(app: Applicat
     .expect("record op");
     assert!(
         macos_app_deliveries::claim_running(
-            POLAR_HOST,
+            DELIVERY_HOST,
             "commander",
             COMMIT_V1,
             &op.id.to_string(),
@@ -714,7 +714,7 @@ async fn interrupt_release_unblocks_running_delivery_after_restart(app: Applicat
     // Simulate Gateway restart interrupting the running operation.
     operations::interrupt::release(&op).await.unwrap();
 
-    let row = macos_app_deliveries::get(POLAR_HOST, "commander")
+    let row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
         .await
         .unwrap()
         .unwrap();
@@ -868,7 +868,7 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -891,7 +891,7 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
     assert_eq!(r1.target_revision.as_deref(), Some(COMMIT_V1));
     let sta1 = &r1.apps[&ApprovedMacApp::Station];
     assert_eq!(sta1.target_revision.as_deref(), Some(COMMIT_V1));
-    assert_eq!(sta1.installed, vec![POLAR_HOST, SIGNING_HOST]);
+    assert_eq!(sta1.installed, vec![DELIVERY_HOST, SIGNING_HOST]);
     assert!(
         r1.apps[&ApprovedMacApp::Commander]
             .target_revision
@@ -913,7 +913,7 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
         }
     }
 
-    for node in [POLAR_HOST, SIGNING_HOST] {
+    for node in [DELIVERY_HOST, SIGNING_HOST] {
         let row = macos_app_deliveries::get(node, "station")
             .await
             .unwrap()
@@ -948,7 +948,7 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
     let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(1))).await;
     assert_eq!(
         r2.apps[&ApprovedMacApp::Station].skipped_up_to_date,
-        vec![POLAR_HOST, SIGNING_HOST]
+        vec![DELIVERY_HOST, SIGNING_HOST]
     );
     assert_eq!(seen_orders.lock().expect("lock").len(), 2);
 
@@ -967,7 +967,7 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
     let r_early = reconcile_with_options(&gateway, &test_opts(t_early)).await;
     assert_eq!(
         r_early.apps[&ApprovedMacApp::Station].cooldown_deferred,
-        vec![POLAR_HOST, SIGNING_HOST]
+        vec![DELIVERY_HOST, SIGNING_HOST]
     );
     assert_eq!(
         r_early.next_cooldown_wake,
@@ -978,9 +978,9 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
     let r3 = reconcile_with_options(&gateway, &test_opts(t2)).await;
     assert_eq!(
         r3.apps[&ApprovedMacApp::Station].installed,
-        vec![POLAR_HOST, SIGNING_HOST]
+        vec![DELIVERY_HOST, SIGNING_HOST]
     );
-    for node in [POLAR_HOST, SIGNING_HOST] {
+    for node in [DELIVERY_HOST, SIGNING_HOST] {
         let row = macos_app_deliveries::get(node, "station")
             .await
             .unwrap()
@@ -1026,7 +1026,7 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -1037,7 +1037,7 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
     let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
     assert_eq!(
         r1.apps[&ApprovedMacApp::Commander].installed,
-        vec![POLAR_HOST]
+        vec![DELIVERY_HOST]
     );
     assert_eq!(r1.apps[&ApprovedMacApp::Station].failed.len(), 1);
     assert_eq!(
@@ -1046,7 +1046,7 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
         "a pre-Station agent rejection retries; it never pauses rollout"
     );
 
-    let cmd_row = macos_app_deliveries::get(POLAR_HOST, "commander")
+    let cmd_row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
         .await
         .unwrap()
         .unwrap();
@@ -1058,7 +1058,7 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
         let r = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(i))).await;
         assert_eq!(
             r.apps[&ApprovedMacApp::Commander].skipped_up_to_date,
-            vec![POLAR_HOST]
+            vec![DELIVERY_HOST]
         );
         assert_eq!(r.apps[&ApprovedMacApp::Station].failed.len(), 1);
     }
@@ -1068,7 +1068,7 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
     let r_backoff = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(5))).await;
     assert_eq!(
         r_backoff.apps[&ApprovedMacApp::Station].skipped_backoff,
-        vec![POLAR_HOST]
+        vec![DELIVERY_HOST]
     );
     assert_eq!(station_attempts.load(Ordering::SeqCst), 3);
 
@@ -1077,10 +1077,10 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
     let r_ok = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(16))).await;
     assert_eq!(
         r_ok.apps[&ApprovedMacApp::Station].installed,
-        vec![POLAR_HOST]
+        vec![DELIVERY_HOST]
     );
     assert_eq!(station_attempts.load(Ordering::SeqCst), 4);
-    let sta_row = macos_app_deliveries::get(POLAR_HOST, "station")
+    let sta_row = macos_app_deliveries::get(DELIVERY_HOST, "station")
         .await
         .unwrap()
         .unwrap();
@@ -1125,7 +1125,7 @@ async fn a_terminal_station_install_failure_stops_station_delivery_to_every_mac_
                 order.app.as_builtin().expect("builtin app"),
             ))
             .or_default() += 1;
-        if node == POLAR_HOST && order.app == ApprovedMacApp::Station {
+        if node == DELIVERY_HOST && order.app == ApprovedMacApp::Station {
             return Err(ActionError::coded(
                 orbit_proto::macos_app_install::error_code::VERIFY_FAILED,
                 "codesign verification failed",
@@ -1147,7 +1147,7 @@ async fn a_terminal_station_install_failure_stops_station_delivery_to_every_mac_
     configure_s3_storage().await;
     publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
     publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 20_000_000, t0, true).await;
-    for (name, ip) in [(POLAR_HOST, "10.44.0.12"), (SIGNING_HOST, "10.44.0.13")] {
+    for (name, ip) in [(DELIVERY_HOST, "10.44.0.12"), (SIGNING_HOST, "10.44.0.13")] {
         setup_macos_node(&gateway, &agent, name, ip, true, Some(AGENT_COMMIT)).await;
     }
 
@@ -1157,17 +1157,17 @@ async fn a_terminal_station_install_failure_stops_station_delivery_to_every_mac_
     let station = &r1.apps[&ApprovedMacApp::Station];
     assert_eq!(station.failed.len(), 1);
     assert_eq!(station.skipped_paused, vec![SIGNING_HOST]);
-    assert_eq!(count(POLAR_HOST, ApprovedMacApp::Station), 1);
+    assert_eq!(count(DELIVERY_HOST, ApprovedMacApp::Station), 1);
     assert_eq!(count(SIGNING_HOST, ApprovedMacApp::Station), 0);
     assert_eq!(
         r1.apps[&ApprovedMacApp::Commander].installed,
-        vec![POLAR_HOST, SIGNING_HOST]
+        vec![DELIVERY_HOST, SIGNING_HOST]
     );
     assert_eq!(
         rollout_pause().await,
         Some((
             "mac_install_failed".to_owned(),
-            Some(POLAR_HOST.to_owned()),
+            Some(DELIVERY_HOST.to_owned()),
             Some(orbit_proto::macos_app_install::error_code::VERIFY_FAILED.to_owned()),
         ))
     );
@@ -1184,13 +1184,13 @@ async fn a_terminal_station_install_failure_stops_station_delivery_to_every_mac_
         let r = reconcile_with_options(&gateway, &opts).await;
         assert_eq!(
             r.apps[&ApprovedMacApp::Station].skipped_paused,
-            vec![POLAR_HOST, SIGNING_HOST],
+            vec![DELIVERY_HOST, SIGNING_HOST],
             "{:?}",
             opts.now
         );
         assert!(r.apps[&ApprovedMacApp::Station].failed.is_empty());
     }
-    assert_eq!(count(POLAR_HOST, ApprovedMacApp::Station), 1);
+    assert_eq!(count(DELIVERY_HOST, ApprovedMacApp::Station), 1);
     assert_eq!(count(SIGNING_HOST, ApprovedMacApp::Station), 0);
     assert_eq!(rollout_pause().await.unwrap().0, "mac_install_failed");
 
@@ -1202,7 +1202,7 @@ async fn a_terminal_station_install_failure_stops_station_delivery_to_every_mac_
         .unwrap();
     let r = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(17))).await;
     assert_eq!(r.apps[&ApprovedMacApp::Station].failed.len(), 1);
-    assert_eq!(count(POLAR_HOST, ApprovedMacApp::Station), 2);
+    assert_eq!(count(DELIVERY_HOST, ApprovedMacApp::Station), 2);
     assert_eq!(count(SIGNING_HOST, ApprovedMacApp::Station), 0);
     assert_eq!(rollout_pause().await.unwrap().0, "mac_install_failed");
 }
@@ -1229,7 +1229,7 @@ async fn a_commander_install_failure_never_pauses_rollout(app: Application) {
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -1238,7 +1238,10 @@ async fn a_commander_install_failure_never_pauses_rollout(app: Application) {
 
     let r = reconcile_with_options(&gateway, &test_opts(t0)).await;
     assert_eq!(r.apps[&ApprovedMacApp::Commander].failed.len(), 1);
-    assert_eq!(r.apps[&ApprovedMacApp::Station].installed, vec![POLAR_HOST]);
+    assert_eq!(
+        r.apps[&ApprovedMacApp::Station].installed,
+        vec![DELIVERY_HOST]
+    );
     assert_eq!(rollout_pause().await, None);
 }
 
@@ -1346,7 +1349,7 @@ async fn cooldown_coalesces_intermediate_commits_and_jumps_straight_to_latest_af
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -1356,7 +1359,7 @@ async fn cooldown_coalesces_intermediate_commits_and_jumps_straight_to_latest_af
     // First-ever install (`installed_at.is_none()`) bypasses cooldown immediately!
     publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
     let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
-    assert_eq!(r1.installed, vec![POLAR_HOST]);
+    assert_eq!(r1.installed, vec![DELIVERY_HOST]);
     assert!(r1.cooldown_deferred.is_empty());
     assert!(r1.next_cooldown_wake.is_none());
 
@@ -1365,25 +1368,25 @@ async fn cooldown_coalesces_intermediate_commits_and_jumps_straight_to_latest_af
     publish_commander_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t_v2).await;
     let r_v2 = reconcile_with_options(&gateway, &test_opts(t_v2)).await;
     assert!(r_v2.installed.is_empty());
-    assert_eq!(r_v2.cooldown_deferred, vec![POLAR_HOST]);
+    assert_eq!(r_v2.cooldown_deferred, vec![DELIVERY_HOST]);
     assert_eq!(r_v2.next_cooldown_wake, Some(Duration::from_secs(12 * 60)));
 
     let t_v3 = t0 + TimeDelta::minutes(8);
     publish_commander_release(COMMIT_V3, "0.9.3", ARCHIVE_SHA_V3, 52_000_000, t_v3).await;
     let r_v3 = reconcile_with_options(&gateway, &test_opts(t_v3)).await;
     assert!(r_v3.installed.is_empty());
-    assert_eq!(r_v3.cooldown_deferred, vec![POLAR_HOST]);
+    assert_eq!(r_v3.cooldown_deferred, vec![DELIVERY_HOST]);
     assert_eq!(r_v3.next_cooldown_wake, Some(Duration::from_secs(7 * 60)));
 
     let t_v4 = t0 + TimeDelta::minutes(12);
     publish_commander_release(COMMIT_V4, "0.9.4", ARCHIVE_SHA_V4, 53_000_000, t_v4).await;
     let r_v4 = reconcile_with_options(&gateway, &test_opts(t_v4)).await;
     assert!(r_v4.installed.is_empty());
-    assert_eq!(r_v4.cooldown_deferred, vec![POLAR_HOST]);
+    assert_eq!(r_v4.cooldown_deferred, vec![DELIVERY_HOST]);
     assert_eq!(r_v4.next_cooldown_wake, Some(Duration::from_secs(3 * 60)));
 
     // Verify ledger was NOT mutated into failure/busy and zero attempts were burned.
-    let mid_row = macos_app_deliveries::get(POLAR_HOST, "commander")
+    let mid_row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
         .await
         .unwrap()
         .expect("ledger row");
@@ -1395,7 +1398,7 @@ async fn cooldown_coalesces_intermediate_commits_and_jumps_straight_to_latest_af
     // Exactly at +15m, cooldown expires and jumps straight from V1 -> V4 (skipping V2 & V3)!
     let t_ready = t0 + TimeDelta::minutes(15);
     let r_ready = reconcile_with_options(&gateway, &test_opts(t_ready)).await;
-    assert_eq!(r_ready.installed, vec![POLAR_HOST]);
+    assert_eq!(r_ready.installed, vec![DELIVERY_HOST]);
     assert!(r_ready.cooldown_deferred.is_empty());
     assert!(r_ready.next_cooldown_wake.is_none());
 
@@ -1404,7 +1407,7 @@ async fn cooldown_coalesces_intermediate_commits_and_jumps_straight_to_latest_af
         vec![COMMIT_V1.to_owned(), COMMIT_V4.to_owned()],
         "must skip intermediate V2 and V3 and jump straight to latest V4"
     );
-    let final_row = macos_app_deliveries::get(POLAR_HOST, "commander")
+    let final_row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
         .await
         .unwrap()
         .expect("ledger row");
@@ -1425,13 +1428,13 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
 
     let t0 = Utc::now();
     configure_s3_storage().await;
-    // Register signing host offline at t0 so expected_team_id resolves while only POLAR_HOST is
+    // Register signing host offline at t0 so expected_team_id resolves while only DELIVERY_HOST is
     // eligible for delivery; SIGNING_HOST comes online at t1 below.
     setup_macos_node(&gateway, &agent, SIGNING_HOST, "10.44.0.11", false, None).await;
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -1443,7 +1446,7 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
     let r0 = reconcile_with_options(&gateway, &test_opts(t0)).await;
     assert_eq!(
         r0.apps[&ApprovedMacApp::Commander].installed,
-        vec![POLAR_HOST]
+        vec![DELIVERY_HOST]
     );
 
     // At t0 + 5m: bring mini online (first-ever Commander install) AND publish Station V1
@@ -1463,11 +1466,11 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
     );
     assert_eq!(
         r1.apps[&ApprovedMacApp::Commander].skipped_up_to_date,
-        vec![POLAR_HOST]
+        vec![DELIVERY_HOST]
     );
     assert_eq!(
         r1.apps[&ApprovedMacApp::Station].installed,
-        vec![POLAR_HOST, SIGNING_HOST]
+        vec![DELIVERY_HOST, SIGNING_HOST]
     );
 
     // At t0 + 10m: publish Commander V2 and Station V2.
@@ -1483,7 +1486,7 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
     assert!(r2.installed.is_empty());
     assert_eq!(
         r2.apps[&ApprovedMacApp::Commander].cooldown_deferred,
-        vec![POLAR_HOST, SIGNING_HOST]
+        vec![DELIVERY_HOST, SIGNING_HOST]
     );
     assert_eq!(
         r2.apps[&ApprovedMacApp::Commander].next_cooldown_wake,
@@ -1491,7 +1494,7 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
     );
     assert_eq!(
         r2.apps[&ApprovedMacApp::Station].cooldown_deferred,
-        vec![POLAR_HOST, SIGNING_HOST]
+        vec![DELIVERY_HOST, SIGNING_HOST]
     );
     assert_eq!(
         r2.apps[&ApprovedMacApp::Station].next_cooldown_wake,
@@ -1505,7 +1508,7 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
     let r3 = reconcile_with_options(&gateway, &test_opts(t3)).await;
     assert_eq!(
         r3.apps[&ApprovedMacApp::Commander].installed,
-        vec![POLAR_HOST]
+        vec![DELIVERY_HOST]
     );
     assert_eq!(
         r3.apps[&ApprovedMacApp::Commander].cooldown_deferred,
@@ -1513,7 +1516,7 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
     );
     assert_eq!(
         r3.apps[&ApprovedMacApp::Station].cooldown_deferred,
-        vec![POLAR_HOST, SIGNING_HOST]
+        vec![DELIVERY_HOST, SIGNING_HOST]
     );
     assert_eq!(r3.next_cooldown_wake, Some(Duration::from_secs(5 * 60)));
 
@@ -1526,7 +1529,7 @@ async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: 
     );
     assert_eq!(
         r4.apps[&ApprovedMacApp::Station].installed,
-        vec![POLAR_HOST, SIGNING_HOST]
+        vec![DELIVERY_HOST, SIGNING_HOST]
     );
     assert!(r4.next_cooldown_wake.is_none());
 }
@@ -1546,7 +1549,7 @@ async fn force_override_bypasses_app_delivery_cooldown_immediately(app: Applicat
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -1555,7 +1558,7 @@ async fn force_override_bypasses_app_delivery_cooldown_immediately(app: Applicat
 
     publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
     let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
-    assert_eq!(r1.installed, vec![POLAR_HOST]);
+    assert_eq!(r1.installed, vec![DELIVERY_HOST]);
 
     // Publish hotfix V2 only 1 minute later.
     let t_hotfix = t0 + TimeDelta::minutes(1);
@@ -1563,7 +1566,7 @@ async fn force_override_bypasses_app_delivery_cooldown_immediately(app: Applicat
 
     // Normal reconcile defers with 14m remaining.
     let r_normal = reconcile_with_options(&gateway, &test_opts(t_hotfix)).await;
-    assert_eq!(r_normal.cooldown_deferred, vec![POLAR_HOST]);
+    assert_eq!(r_normal.cooldown_deferred, vec![DELIVERY_HOST]);
     assert_eq!(
         r_normal.next_cooldown_wake,
         Some(Duration::from_secs(14 * 60))
@@ -1573,11 +1576,11 @@ async fn force_override_bypasses_app_delivery_cooldown_immediately(app: Applicat
     let mut forced_opts = test_opts(t_hotfix);
     forced_opts.force = true;
     let r_forced = reconcile_with_options(&gateway, &forced_opts).await;
-    assert_eq!(r_forced.installed, vec![POLAR_HOST]);
+    assert_eq!(r_forced.installed, vec![DELIVERY_HOST]);
     assert!(r_forced.cooldown_deferred.is_empty());
     assert!(r_forced.next_cooldown_wake.is_none());
 
-    let row = macos_app_deliveries::get(POLAR_HOST, "commander")
+    let row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
         .await
         .unwrap()
         .expect("row");
@@ -1678,7 +1681,7 @@ async fn future_skewed_installed_at_treats_cooldown_as_expired(app: Application)
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -1688,7 +1691,7 @@ async fn future_skewed_installed_at_treats_cooldown_as_expired(app: Application)
     // Install V1 with a future-skewed wall clock (simulating NTP/RTC stepping backward later).
     publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
     let r1 = reconcile_with_options(&gateway, &test_opts(skewed_future)).await;
-    assert_eq!(r1.installed, vec![POLAR_HOST]);
+    assert_eq!(r1.installed, vec![DELIVERY_HOST]);
 
     // Publish V2 and reconcile at `t0` (`now < installed_at`): cooldown MUST be treated as
     // expired rather than stalling for 2h + 15m!
@@ -1701,7 +1704,7 @@ async fn future_skewed_installed_at_treats_cooldown_as_expired(app: Application)
     )
     .await;
     let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(10))).await;
-    assert_eq!(r2.installed, vec![POLAR_HOST]);
+    assert_eq!(r2.installed, vec![DELIVERY_HOST]);
     assert!(r2.cooldown_deferred.is_empty());
     assert!(r2.next_cooldown_wake.is_none());
 }
@@ -1778,7 +1781,7 @@ async fn orbit_app_auto_delivers_to_nick_and_mini_and_respects_cooldown(app: App
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -1798,7 +1801,7 @@ async fn orbit_app_auto_delivers_to_nick_and_mini_and_respects_cooldown(app: App
     let orbit_r1 = r1.apps.get(&ApprovedMacApp::Orbit).expect("orbit report");
     assert_eq!(orbit_r1.target_revision.as_deref(), Some(COMMIT_V1));
     assert_eq!(orbit_r1.installed.len(), 2);
-    assert!(orbit_r1.installed.contains(&POLAR_HOST.to_owned()));
+    assert!(orbit_r1.installed.contains(&DELIVERY_HOST.to_owned()));
     assert!(orbit_r1.installed.contains(&SIGNING_HOST.to_owned()));
 
     {
@@ -2166,7 +2169,7 @@ async fn skips_pass_without_marking_failed_when_signing_team_id_unavailable(app:
     setup_macos_node(
         &gateway,
         &agent,
-        POLAR_HOST,
+        DELIVERY_HOST,
         "10.44.0.12",
         true,
         Some(AGENT_COMMIT),
@@ -2187,7 +2190,7 @@ async fn skips_pass_without_marking_failed_when_signing_team_id_unavailable(app:
     );
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
     assert!(
-        macos_app_deliveries::get(POLAR_HOST, "commander")
+        macos_app_deliveries::get(DELIVERY_HOST, "commander")
             .await
             .unwrap()
             .is_none(),
@@ -2199,7 +2202,7 @@ async fn skips_pass_without_marking_failed_when_signing_team_id_unavailable(app:
     register_offline_signing_identity(&gateway, &agent).await;
     let r2 = reconcile_with_options(&gateway, &test_opts(t0)).await;
     assert!(r2.errors.is_empty(), "errors: {:?}", r2.errors);
-    assert_eq!(r2.installed, vec![POLAR_HOST]);
+    assert_eq!(r2.installed, vec![DELIVERY_HOST]);
     assert_eq!(dispatches.load(Ordering::SeqCst), 1);
 }
 
