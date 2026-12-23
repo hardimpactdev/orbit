@@ -292,12 +292,12 @@ mod macos {
                 let stopped = match flag {
                     Ok(()) => daemon::run(&config, &host_lock, backend, ready),
                     Err(err) => {
-                        backend.shutdown();
+                        backend.shutdown(&config.log);
                         return Err(format!("SIGTERM: {err}").into());
                     }
                 };
                 // The socket is gone; now Chromium, which releases the profile when it is done.
-                stopped.backend.shutdown();
+                stopped.backend.shutdown(&config.log);
                 stopped.result
             }
         };

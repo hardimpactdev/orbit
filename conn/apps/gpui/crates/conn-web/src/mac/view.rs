@@ -26,7 +26,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_char};
 use std::fmt;
 use std::os::raw::c_int;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type FrameCallback = Arc<dyn Fn() + Send + Sync>;
@@ -2711,12 +2711,28 @@ pub(crate) fn offer_tab(slot: &OpenTabSlot, decision: crate::popup::Decision) ->
     c_int::from(decision.cancel)
 }
 
+// The runtime is process-wide. CEF keeps its client alive across close_browser(1), even
+// after the view and its host signal sink are gone. Count the paired UI-thread callbacks.
+static LIVE_BROWSERS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn live_browser_count() -> usize {
+    LIVE_BROWSERS.load(Ordering::Relaxed)
+}
+
 wrap_life_span_handler! {
     struct ViewLifeSpan {
         shared: Arc<Shared>,
     }
 
     impl LifeSpanHandler {
+        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+            LIVE_BROWSERS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            LIVE_BROWSERS.fetch_sub(1, Ordering::Relaxed);
+        }
+
         // OSR cannot show native popup windows: a new-tab link goes to the host as a browser
         // tab, and every popup is suppressed.
         fn on_before_popup(
