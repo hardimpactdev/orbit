@@ -46,6 +46,12 @@ AGENT_SHARD_PACKAGES = frozenset({
     "orbit-agent", "orbit-agent-tools", "orbit-agent-vpn", "orbit-caddy", "orbit-command",
     "orbit-firewall", "orbit-host", "orbit-incus", "orbit-power", PROOF,
 })
+EXT_SHARD_PACKAGES = frozenset({
+    "orbit-ext-ai-router", "orbit-ext-analytics", "orbit-ext-conn", "orbit-ext-documents",
+    "orbit-ext-factory", "orbit-ext-metrics", "orbit-ext-probe", "orbit-ext-probe-dependent",
+    "orbit-ext-tasks", "orbit-ext-upcloud", "orbit-ext-vault", "orbit-extension",
+    "orbit-github-repository", "orbit-broker-handoff", "orbit-hub-operations",
+})
 NATS_CORE_PACKAGES = frozenset({
     "orbit-gateway-core", "orbit-gateway-projects", "orbit-gateway-schedules",
     "orbit-gateway-websockets",
@@ -289,36 +295,29 @@ def closure(seeds, graph):
 
 
 def rust_shards(packages, doctests, nightly):
-    """Partition affected Orbit Rust tests into 1-4 balanced hosted shards.
+    """Partition affected Orbit Rust tests into 1-7 balanced hosted shards.
 
-    - `gateway-1` / `gateway-2`: `orbit-gateway` alone is >53% of test CPU-s, split 50/50 by
+    - `gateway-1`..`gateway-4`: `orbit-gateway` alone is >53% of test CPU-s, split 4-way by
       nextest hash partition while sharing one `ci-dev-gateway` cache (only `gateway-1` saves).
-    - `agent`: agent/node/firewall/power/incus crates (~25% of test CPU-s), compiles no gateway.
-    - `crates`: every remaining workspace crate (~22% of test CPU-s) plus `core_yaml_nightly`.
+    - `agent`: agent/node/firewall/power/incus crates, compiles no gateway.
+    - `ext`: extension crates (`orbit-ext-tasks`, etc.), compiles no `orbit-gateway-core` tests.
+    - `crates`: every remaining workspace crate plus `core_yaml_nightly`.
     """
     pkg_set = set(packages)
     doc_set = set(doctests)
     shards = []
     if "orbit-gateway" in pkg_set:
         gw_docs = "orbit-gateway" if "orbit-gateway" in doc_set else ""
-        shards.append({
-            "id": "gateway-1",
-            "packages": "orbit-gateway",
-            "doctests": gw_docs,
-            "partition": "hash:1/2",
-            "nightly": False,
-            "cache_key": "gateway",
-            "save_cache": True,
-        })
-        shards.append({
-            "id": "gateway-2",
-            "packages": "orbit-gateway",
-            "doctests": "",
-            "partition": "hash:2/2",
-            "nightly": False,
-            "cache_key": "gateway",
-            "save_cache": False,
-        })
+        for idx in range(1, 5):
+            shards.append({
+                "id": f"gateway-{idx}",
+                "packages": "orbit-gateway",
+                "doctests": gw_docs if idx == 1 else "",
+                "partition": f"hash:{idx}/4",
+                "nightly": False,
+                "cache_key": "gateway",
+                "save_cache": idx == 1,
+            })
     agent_pkgs = [p for p in packages if p in AGENT_SHARD_PACKAGES]
     if agent_pkgs:
         agent_docs = [p for p in doctests if p in AGENT_SHARD_PACKAGES]
@@ -331,9 +330,22 @@ def rust_shards(packages, doctests, nightly):
             "cache_key": "agent",
             "save_cache": True,
         })
-    crate_pkgs = [p for p in packages if p != "orbit-gateway" and p not in AGENT_SHARD_PACKAGES]
+    ext_pkgs = [p for p in packages if p in EXT_SHARD_PACKAGES]
+    if ext_pkgs:
+        ext_docs = [p for p in doctests if p in EXT_SHARD_PACKAGES]
+        shards.append({
+            "id": "ext",
+            "packages": " ".join(ext_pkgs),
+            "doctests": " ".join(ext_docs),
+            "partition": "",
+            "nightly": False,
+            "cache_key": "ext",
+            "save_cache": True,
+        })
+    excluded = AGENT_SHARD_PACKAGES | EXT_SHARD_PACKAGES | {"orbit-gateway"}
+    crate_pkgs = [p for p in packages if p not in excluded]
     if crate_pkgs or nightly:
-        crate_docs = [p for p in doctests if p != "orbit-gateway" and p not in AGENT_SHARD_PACKAGES]
+        crate_docs = [p for p in doctests if p not in excluded]
         shards.append({
             "id": "crates",
             "packages": " ".join(crate_pkgs),
@@ -347,15 +359,20 @@ def rust_shards(packages, doctests, nightly):
 
 
 def nats_shards(packages):
-    """Partition affected live NATS packages into 1-2 balanced shards (`core` vs `bins`)."""
+    """Partition affected live NATS packages into 1-3 balanced shards (`core`, `agent-bin`, `gateway-bin`)."""
     nats_pkgs = [p for p in packages if p in NATS_PACKAGES]
     core_pkgs = [p for p in nats_pkgs if p in NATS_CORE_PACKAGES]
     bin_pkgs = [p for p in nats_pkgs if p not in NATS_CORE_PACKAGES]
     shards = []
     if core_pkgs:
         shards.append({"id": "core", "packages": " ".join(core_pkgs)})
-    if bin_pkgs:
-        shards.append({"id": "bins", "packages": " ".join(bin_pkgs)})
+    if "orbit-agent" in bin_pkgs:
+        shards.append({"id": "agent-bin", "packages": "orbit-agent"})
+    if "orbit-gateway" in bin_pkgs:
+        shards.append({"id": "gateway-bin", "packages": "orbit-gateway"})
+    other_bins = [p for p in bin_pkgs if p not in ("orbit-agent", "orbit-gateway")]
+    if other_bins:
+        shards.append({"id": "bins", "packages": " ".join(other_bins)})
     return shards
 
 
