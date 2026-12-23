@@ -484,6 +484,7 @@ pub fn thread_params(
         if let Some(conn) = config["mcp_servers.conn"].as_object_mut() {
             conn.remove("disabled_tools");
             conn.insert("enabled_tools".into(), json!(conn_provider::REVIEW_TOOLS));
+            conn.insert("default_tools_approval_mode".into(), json!("approve"));
         }
         if let Some(config) = config.as_object_mut() {
             config
@@ -1120,6 +1121,8 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
             &thread_params(Some("t1"), None, &ThreadModel::default(), &[server, other])["config"];
         let main = &config["mcp_servers.conn"];
         let direct = &config["mcp_servers.conn-direct"];
+        assert!(main.get("default_tools_approval_mode").is_none());
+        assert!(direct.get("default_tools_approval_mode").is_none());
         assert_eq!(
             main["disabled_tools"],
             json!(["conn_thread_wait", "delegate_task"])
@@ -1396,6 +1399,10 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
         );
         assert!(load["config"].get("mcp_servers.conn-direct").is_none());
         assert_eq!(
+            load["config"]["mcp_servers.conn"]["default_tools_approval_mode"],
+            "approve"
+        );
+        assert_eq!(
             load["config"]["mcp_servers.conn"]["enabled_tools"],
             json!(["orbit_review_receipt", "orbit_review_read"])
         );
@@ -1428,7 +1435,9 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
             json!({"type":"readOnly","networkAccess":false})
         );
         assert_eq!(turn["approvalPolicy"], "never");
-        assert_eq!(load_permissions(&policy)["sandbox"], "read-only");
+        let permissions = load_permissions(&policy);
+        assert_eq!(permissions["sandbox"], "read-only");
+        assert_eq!(permissions["approvalPolicy"], "never");
     }
 
     #[test]
