@@ -1495,6 +1495,31 @@ mod tests {
     }
 
     #[test]
+    fn app_download_drift_alone_dispatches_one_ordinary_order_without_provider_work() {
+        for app in ["app-dev", "app-prod"] {
+            let desired = Desired {
+                roles: vec![app.into()],
+                ..Default::default()
+            };
+            let mut state = observed();
+            state.roles = BTreeMap::from([(app.into(), role(true))]);
+            state
+                .roles
+                .get_mut(app)
+                .unwrap()
+                .drift
+                .push("reclaim runtime downloads".into());
+            let work = plan(&desired, Some(&state), None, false);
+            assert!(work.has_node_work());
+            assert_eq!(work.roles, [app]);
+            assert!(!work.provider_cli);
+
+            state.roles.get_mut(app).unwrap().drift.clear();
+            assert!(plan(&desired, Some(&state), None, false).is_empty());
+        }
+    }
+
+    #[test]
     fn provider_cli_host_dispatches_only_pending_nodes_without_roles() {
         let mut state = observed();
         let wanted = Desired::default();

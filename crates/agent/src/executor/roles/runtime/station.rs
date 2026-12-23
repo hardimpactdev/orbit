@@ -510,6 +510,39 @@ mod tests {
     }
 
     #[test]
+    fn url_less_seed_survives_until_the_station_is_published() {
+        let _guard = super::super::stub_runs();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("runtime");
+        let cache = tmp.path().join("runtime-parts");
+        fs::create_dir(&cache).unwrap();
+        let archive = valid_station_tarball(tmp.path(), "station");
+        let mut pin = identity(&sha256_of(&archive));
+        pin.bytes = fs::metadata(&archive).unwrap().len();
+        let seed = cache.join(&pin.sha256);
+        fs::rename(archive, &seed).unwrap();
+        let reclaim = || super::super::reclaim_parts(&root, &cache, &[Some(&pin)]);
+        reclaim();
+        assert!(seed.is_file());
+        let fetch = || {
+            crate::executor::roles::runner::fetch_station(
+                &root,
+                &pin.sha256,
+                &pin.sha256,
+                pin.bytes,
+                None,
+                &seed,
+            )
+        };
+        assert_eq!(fetch(), Ok(false));
+        assert_eq!(install(&root, &pin.sha256, &seed), Ok(true));
+        reclaim();
+        assert!(!seed.exists());
+        assert_eq!(fetch(), Ok(false));
+        assert_eq!(install(&root, &pin.sha256, &seed), Ok(false));
+    }
+
+    #[test]
     fn station_installs_keyed_by_sha256_digest_do_not_collide_or_prune() {
         let _guard = super::super::stub_runs();
         let tmp = tempfile::tempdir().unwrap();
@@ -586,7 +619,6 @@ mod tests {
         assert_eq!(
             super::super::prune_with(
                 &root,
-                &cache_dir,
                 &keep,
                 &proc_dir,
                 &no_incus.join("unix.socket"),
