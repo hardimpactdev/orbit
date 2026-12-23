@@ -372,6 +372,87 @@ async fn a_wake_with_nothing_left_to_do_parks_again(_app: Application) {
 }
 
 #[laravel::test(app = app)]
+async fn wake_repark_running_task_with_nothing_to_run_parks(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    mac_vm(&fake, group.id).await;
+    failed_turn(&fake, group.id).await;
+    assert!(consider(&fake, group.id).await);
+    fake.calls.lock().unwrap().clear();
+
+    // The wake resumes the existing step without task:start queuing a replacement turn.
+    wake::retry(group.id).await.unwrap();
+    woken(&fake).await;
+
+    assert_eq!(
+        fake.calls(),
+        ["instance_wake", "task_history", "instance_sleep_frozen"]
+    );
+    assert_eq!(fake.power(), "asleep");
+    let binding = tasks_store::task_instance(group.id).await.unwrap().unwrap();
+    assert!(!binding.slot_held);
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Running);
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+}
+
+#[laravel::test(app = app)]
+async fn wake_repark_running_task_with_pending_turn_stays_awake(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("asleep").await;
+    // A missing acknowledgement leaves the turn pending even after dispatch.
+    *fake.turn_refusal.lock().unwrap() =
+        Some(Refusal::new(503, "conn.unavailable", "No acknowledgement."));
+    start_claimed(&fake.host(), group.id, None).await.unwrap();
+    woken(&fake).await;
+
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    assert!(turn_pending(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+    assert_eq!(fake.power(), "awake");
+}
+
+#[laravel::test(app = app)]
+async fn wake_repark_inspection_wake_stays_awake(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    explicit_request(&fake.host(), group.id, Uuid::new_v4())
+        .await
+        .unwrap();
+    woken(&fake).await;
+
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    assert_eq!(fake.power(), "awake");
+}
+
+#[laravel::test(app = app)]
+async fn wake_repark_interactive_task_stays_awake(_app: Application) {
+    let group = interactive_started().await;
+    let fake = fake("awake").await;
+    failed_turn(&fake, group.id).await;
+    *fake.power.lock().unwrap() = "asleep";
+    wake::retry(group.id).await.unwrap();
+    woken(&fake).await;
+
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    assert_eq!(fake.power(), "awake");
+}
+
+#[laravel::test(app = app)]
+async fn wake_repark_waiting_for_review_still_parks(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    wake::retry(group.id).await.unwrap();
+    woken(&fake).await;
+
+    assert_eq!(fake.calls(), ["instance_wake", "instance_sleep_frozen"]);
+    assert_eq!(fake.power(), "asleep");
+}
+
+#[laravel::test(app = app)]
 async fn a_wake_for_a_fixup_round_does_not_park_while_the_round_runs(_app: Application) {
     let group = task_with_instance().await;
     published(&group).await;
@@ -855,23 +936,21 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     assert!(fake.calls().contains(&"instance_check"));
 }
 
-#[laravel::test(app = app)]
-async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
-    let group = task_with_instance().await;
-    let fake = fake("awake").await;
-    let host = fake.host();
-    start_claimed(&host, group.id, None).await.unwrap();
-    edit(group.id, |workflow| {
-        let Step::Agent(active) = &mut workflow.step else {
-            panic!("expected active agent");
+async fn failed_turn(fake: &Arc<Fake>, task: i64) {
+    start_claimed(&fake.host(), task, None).await.unwrap();
+    edit(task, |workflow| {
+        let Step::Agent(ActiveAgent {
+            turn: Turn::Accepted { terminal, .. },
+            ..
+        }) = &mut workflow.step
+        else {
+            panic!("expected an accepted turn");
         };
-        if let Turn::Accepted { terminal, .. } = &mut active.turn {
-            *terminal = true;
-        }
+        *terminal = true;
     })
     .await;
     tasks_store::flag(
-        group.id,
+        task,
         AttentionReason::TurnFailed,
         Some("The agent turn failed in Conn."),
         Utc::now(),
@@ -879,6 +958,14 @@ async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     .await
     .unwrap();
     fake.calls.lock().unwrap().clear();
+}
+
+#[laravel::test(app = app)]
+async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    failed_turn(&fake, group.id).await;
 
     assert!(consider(&fake, group.id).await);
     assert_eq!(fake.calls(), ["task_history", "instance_sleep_frozen"]);
