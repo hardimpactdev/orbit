@@ -1,7 +1,7 @@
-//! HTTP, WebSocket and optional UDP video on guest port 3780.
+//! HTTP, WebSocket and optional UDP video on port 3780.
 //!
-//! - `GET /.well-known/remote-control`: `{"instance_id": n, "version": 1}`, `503` while
-//!   `instance.json` is missing or invalid.
+//! - `GET /.well-known/remote-control` names the node or Instance and descriptor version.
+//!   An invalid or missing identity returns `503`.
 //! - `GET /screen/ws`: the screen stream. `Authorization: Bearer <Hub token>` opens it; see
 //!   [`crate::auth`]. The socket carries the screen protocol ([`crate::protocol`]) as Factory's
 //!   `/api/screen/ws` does.
@@ -9,17 +9,16 @@
 //! | Status | Body `error` | When |
 //! | --- | --- | --- |
 //! | `400` | | Not a WebSocket upgrade. |
-//! | `401` | [`Refusal::code`] | No token, a token the gate refuses, or no valid `hub.pub` and `instance.json`. |
+//! | `401` | [`Refusal::code`] | No token, a token the gate refuses, or missing trust or host link. |
 //! | `403` | `screen_disabled` | `screen.json` has the screen view off. |
 //! | `502` | `helper_unavailable` | The helper's socket did not accept. |
 //!
 //! An open socket closes with [`CLOSE_REPLACED`](crate::hub::CLOSE_REPLACED) when a newer viewer
-//! takes over, `4401` when `hub.pub` or `instance.json` change from what admitted it, `4403` when
+//! takes over, `4401` when trust or host access ends, `4403` when
 //! the screen view is turned off, `1011` when the helper goes away and `1008` when the viewer does
 //! not read.
 //!
-//! Connections from any address other than the VM's default gateway are closed before a byte is
-//! read ([`crate::gateway`]).
+//! The host checks its WireGuard subnet and a guest checks its gateway before reading any bytes.
 
 mod udp;
 
@@ -71,6 +70,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Service {
     pub hub: Arc<Hub>,
     pub gate: Gate,
+    pub host: Option<crate::host::Access>,
     pub snapshot: watch::Receiver<Snapshot>,
 }
 
@@ -91,22 +91,41 @@ pub async fn serve(
     filter: PeerFilter,
     service: Arc<Service>,
 ) -> std::io::Result<()> {
+    let socket = tokio::net::UdpSocket::bind(listener.local_addr()?)
+        .await
+        .inspect_err(|error| eprintln!("remote-control: UDP unavailable, using WebSocket: {error}"))
+        .ok();
+    serve_bound(listener, filter, service, socket).await
+}
+
+pub(crate) async fn serve_bound(
+    listener: TcpListener,
+    filter: PeerFilter,
+    service: Arc<Service>,
+    socket: Option<tokio::net::UdpSocket>,
+) -> std::io::Result<()> {
     let filter = Arc::new(filter);
     let mut app = router(service);
-    match tokio::net::UdpSocket::bind(listener.local_addr()?).await {
-        Ok(socket) => {
-            app = app.layer(Extension(Arc::new(Endpoint {
-                socket,
-                filter: filter.clone(),
-            })))
-        }
-        Err(error) => eprintln!("remote-control: UDP unavailable, using WebSocket: {error}"),
+    if let Some(socket) = socket {
+        app = app.layer(Extension(Arc::new(Endpoint {
+            socket,
+            filter: filter.clone(),
+        })));
     }
     let listener = Filtered {
         inner: listener,
         filter,
     };
-    axum::serve(listener, app).await
+    axum::serve(listener, app.into_make_service_with_connect_info::<Peer>()).await
+}
+
+#[derive(Clone, Copy)]
+struct Peer(std::net::IpAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Filtered>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, Filtered>) -> Self {
+        Self(stream.remote_addr().ip().to_canonical())
+    }
 }
 
 /// A listener that closes every connection `filter` does not allow before reading from it.
@@ -127,7 +146,9 @@ impl axum::serve::Listener for Filtered {
                         let _ = stream.set_nodelay(true);
                         return (stream, peer);
                     }
-                    eprintln!("remote-control: refused a connection from {peer}: not the gateway");
+                    eprintln!(
+                        "remote-control: refused a connection from {peer}: outside allowed network"
+                    );
                     drop(stream);
                 }
                 Err(error) => {
@@ -167,7 +188,16 @@ fn error(status: StatusCode, code: &str) -> Response {
 
 /// `GET /.well-known/remote-control`.
 async fn descriptor(State(service): State<Arc<Service>>) -> Response {
-    let instance = service.snapshot.borrow().instance.clone();
+    let snapshot = service.snapshot.borrow();
+    if let Some(node) = &snapshot.node {
+        return match node {
+            Ok(node) => {
+                Json(json!({"node":node.node,"version":DESCRIPTOR_VERSION})).into_response()
+            }
+            Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "not_configured"),
+        };
+    }
+    let instance = snapshot.instance.clone();
     match instance {
         Ok(instance_id) => {
             Json(json!({ "instance_id": instance_id, "version": DESCRIPTOR_VERSION }))
@@ -180,6 +210,7 @@ async fn descriptor(State(service): State<Arc<Service>>) -> Response {
 /// `GET /screen/ws`.
 async fn screen_ws(
     State(service): State<Arc<Service>>,
+    axum::extract::ConnectInfo(Peer(peer)): axum::extract::ConnectInfo<Peer>,
     endpoint: Option<Extension<Arc<Endpoint>>>,
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -188,15 +219,30 @@ async fn screen_ws(
         return (StatusCode::BAD_REQUEST, "Bad Request").into_response();
     };
     let snapshot = service.snapshot.borrow().clone();
+    let Some(snapshot) = snapshot.current_for_admission().await else {
+        return error(StatusCode::UNAUTHORIZED, "not_configured");
+    };
     let trust = snapshot.trust();
     let header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     let admitted = match auth::bearer(header) {
         None => Err(Refusal::Missing),
-        Some(token) => service.gate.admit(token, trust.as_ref(), now_ms()),
+        Some(token) => match &service.host {
+            Some(host) => snapshot
+                .identity()
+                .ok_or(Refusal::NotConfigured)
+                .and_then(|id| {
+                    host.admit(&service.gate, token, &id, peer, now_ms())
+                        .map(|(node, admission)| (node, Some(admission)))
+                }),
+            None => service
+                .gate
+                .admit(token, trust.as_ref(), now_ms())
+                .map(|claims| (claims.node, None)),
+        },
     };
-    let claims = match admitted {
+    let (viewer, admission) = match admitted {
         Ok(claims) => claims,
         Err(refusal) => {
             eprintln!("remote-control: refused a viewer: {}", refusal.code());
@@ -206,34 +252,45 @@ async fn screen_ws(
     if !snapshot.enabled() {
         return error(StatusCode::FORBIDDEN, "screen_disabled");
     }
-    let handle = match service.hub.join(&snapshot.socket()).await {
+    let mut files = service.snapshot.clone();
+    let identity = snapshot.identity();
+    let viewer_ip = admission.as_ref().map(|a| a.peer.into());
+    let mut revoked = Box::pin(async move {
+        let link = async {
+            match admission {
+                Some(admission) => admission.revoked().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = files.wait_for(|s| s.trust() != trust || s.identity() != identity) => {}
+            () = link => {}
+        }
+        (CLOSE_REVOKED, CLOSE_REVOKED_REASON)
+    });
+    let path = snapshot.socket();
+    let joined = tokio::select! {
+        biased;
+        _ = &mut revoked => return error(StatusCode::UNAUTHORIZED, "access_revoked"),
+        result = service.hub.join(&path) => result,
+    };
+    let handle = match joined {
         Ok(handle) => handle,
         Err(JoinError::Dial(error_)) => {
             eprintln!("remote-control: the helper is unreachable: {error_}");
             return error(StatusCode::BAD_GATEWAY, "helper_unavailable");
         }
     };
-    eprintln!(
-        "remote-control: viewer from node {} ({}) connected",
-        claims.node, claims.wireguard_ip
-    );
-    let mut files = service.snapshot.clone();
+    eprintln!("remote-control: viewer from node {viewer} connected");
     upgrade
         .max_message_size(MAX_CLIENT_MESSAGE_BYTES)
         .max_write_buffer_size(SEND_HIGH_WATER_BYTES + MAX_SCREEN_FRAME_BYTES)
         .write_buffer_size(0)
         .on_upgrade(move |socket| async move {
-            let stop = async move {
-                // The key or Instance that admitted this viewer changed or became invalid.
-                if files.wait_for(|s| s.trust() != trust).await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-                (CLOSE_REVOKED, CLOSE_REVOKED_REASON)
-            };
-            pump(socket, &handle, stop, endpoint.map(|e| e.0)).await;
+            pump(socket, &handle, revoked, endpoint.map(|e| e.0), viewer_ip).await;
             // Leaves the hub: after the last viewer, the helper link goes.
             drop(handle);
-            eprintln!("remote-control: viewer from node {} left", claims.node);
+            eprintln!("remote-control: viewer from node {viewer} left");
         })
 }
 
@@ -243,11 +300,12 @@ async fn pump(
     handle: &ViewerHandle,
     stop: impl Future<Output = (u16, &'static str)>,
     endpoint: Option<Arc<Endpoint>>,
+    viewer_ip: Option<std::net::IpAddr>,
 ) {
     let (mut client_tx, mut client_rx) = socket.split();
     let close = {
         let (reports, feedback) = mpsc::channel(64);
-        let down = udp::send(&mut client_tx, handle, endpoint, feedback);
+        let down = udp::send(&mut client_tx, handle, endpoint, feedback, viewer_ip);
         let up = async {
             while let Some(Ok(message)) = client_rx.next().await {
                 match message {

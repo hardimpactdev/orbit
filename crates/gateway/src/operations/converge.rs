@@ -680,11 +680,31 @@ async fn apply(
             .latest(&target.node)
             .and_then(|s| s.role_settings);
         if full || digest != Some(settings.digest()) {
+            let mut params = json!({"roles": [], "full": full, "settings": settings});
+            if settings.remote_control == Some(true) {
+                let network = crate::access::WireGuardNetwork::configured();
+                let address = db::get_node(&target.node)
+                    .await
+                    .map_err(db_err)?
+                    .and_then(|node| node.wireguard_ip)
+                    .and_then(|ip| network.address(&ip));
+                let Some(std::net::IpAddr::V4(wireguard_ip)) = address else {
+                    return Err("Remote Control needs a registered WireGuard IPv4 address".into());
+                };
+                params["host_identity"] = json!(orbit_proto::host_link::Identity {
+                    target: orbit_proto::host_link::Node {
+                        node: target.node.clone(),
+                        wireguard_ip,
+                        wireguard_network: network.cidr(),
+                    },
+                    hub_key: state.nats_keys.remote_control_public_key(),
+                });
+            }
             let res = send_order(
                 state,
                 &target.node,
                 action::NODE_CONVERGE,
-                json!({"roles": [], "full": full, "settings": settings}),
+                params,
                 orders.roles,
             )
             .await?;

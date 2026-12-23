@@ -8,6 +8,8 @@ sequenceDiagram
   participant C as HTTP<br/>API
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
+  participant H as Mac<br/>Remote Control
+  participant T as Technician
   C->>G: Request one host connection<br/>POST /api/v1/nodes/{node}/remote-control/token
   %%> Request:
   %%> - HTTP only, with no body. No MCP tool receives a token.
@@ -35,5 +37,26 @@ sequenceDiagram
       G-->>C: 200 no-store<br/>data.token · data.expires_at · data.url
       %%> Result:
       %%> - Connect to port 3780 on the target node's WireGuard address.
+      H->>T: Connect over a local Unix socket
+      alt unknown console user or wrong signing team or bundle
+        T--xH: Refuse the link
+      else authenticated service and matching identity
+        T-->>H: Admit the service and replay active refusals
+        H->>T: Report helper readiness
+      end
+      C->>H: Upgrade /screen/ws with the token
+      alt outside WireGuard
+        H--xC: Close before reading
+      else missing link or identity, invalid token, revoked or mismatched address
+        H--xC: 401
+      else screen off or helper unavailable
+        H--xC: 403 or 502
+      else valid single-use node token from its signed address
+        H-->>C: Replace prior viewer (4409) and offer UDP to this address only
+        opt link or trust lost, peer revoked or screen turned off
+          H--xC: Stop UDP and close WebSocket (4401 or 4403)
+          %%> - An unscoped drop_peer blocks that address for 70 seconds. An Instance-specific order affects only that VM.
+        end
+      end
     end
   end

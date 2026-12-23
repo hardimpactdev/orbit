@@ -13,9 +13,10 @@ use remote_control::{
 };
 
 const USAGE: &str = "usage:
-  orbit-remote-control [serve] [--listen <addr:port>] [--gateway <ip>] [--home <dir>]
-      Serve guest port 3780 to the VM's default gateway (or to --gateway only).
-  orbit-remote-control install [--app <Orbit Remote Control.app>]
+  orbit-remote-control [serve] [--host] [--listen <addr:port>] [--gateway <ip>] [--home <dir>]
+      Serve the host WireGuard address on port 3780 with --host or node.json.
+      In a VM, allow the default gateway or --gateway on the guest listener.
+  orbit-remote-control install [--host] [--app <Orbit Remote Control.app>]
       Install and load the service's and the helper's LaunchAgents for this user.
   orbit-remote-control --version";
 
@@ -59,6 +60,8 @@ fn flags<'a>(args: &'a [String], known: &[&str]) -> Option<Vec<(&'a str, &'a str
 }
 
 fn run_serve(args: &[String], started_ms: i64) -> i32 {
+    let host = args.first().is_some_and(|s| s == "--host");
+    let args = if host { &args[1..] } else { args };
     let Some(flags) = flags(args, &["--listen", "--gateway", "--home"]) else {
         eprintln!("{USAGE}");
         return 2;
@@ -95,7 +98,24 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
         }
     };
     let result = runtime.block_on(async move {
-        let (snapshot, _watching) = watch::spawn(Paths::under(&home))?;
+        let paths = Paths::host(&home);
+        let host = host || paths.node.as_ref().is_some_and(
+            |p| !matches!(p.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+        );
+        let paths = if host { paths } else { Paths::under(&home) };
+        let (snapshot, _watching) = watch::spawn(paths)?;
+        let service = Arc::new(Service {
+            hub: Hub::new(snapshot.clone()),
+            gate: Gate::new(started_ms),
+            host: host.then(Default::default),
+            snapshot,
+        });
+        if host {
+            return tokio::select! {
+                result = remote_control::host::serve(service) => result,
+                () = terminated() => Ok(()),
+            };
+        }
         let filter = match gateway {
             Some(ip) => PeerFilter::Only(ip),
             None => tokio::task::spawn_blocking(PeerFilter::default_gateway)
@@ -107,11 +127,6 @@ fn run_serve(args: &[String], started_ms: i64) -> i32 {
             "orbit-remote-control: listening on {}",
             listener.local_addr()?
         );
-        let service = Arc::new(Service {
-            hub: Hub::new(snapshot.clone()),
-            gate: Gate::new(started_ms),
-            snapshot,
-        });
         #[cfg(target_os = "macos")]
         tokio::spawn(remote_control::link::start(service.clone()));
         tokio::select! {
@@ -152,6 +167,10 @@ fn usage_error(message: &str) -> i32 {
 }
 
 fn run_install(args: &[String]) -> i32 {
+    let (mode, args) = match args.split_first() {
+        Some((arg, rest)) if arg == "--host" => (install::Mode::Host, rest),
+        _ => (install::Mode::Vm, args),
+    };
     let Some(flags) = flags(args, &["--app"]) else {
         eprintln!("{USAGE}");
         return 2;
@@ -179,7 +198,7 @@ fn run_install(args: &[String]) -> i32 {
         }
         Ok(status.success())
     };
-    match install::install(&app, &home, uid, launchctl) {
+    match install::install_mode(&app, &home, uid, launchctl, mode) {
         Ok(message) => {
             println!("{message}");
             0

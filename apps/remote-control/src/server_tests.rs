@@ -69,14 +69,30 @@ fn now_secs() -> i64 {
 }
 
 async fn start(setup: Setup) -> Harness {
+    start_in_mode(setup, false).await
+}
+
+async fn start_in_mode(setup: Setup, host: bool) -> Harness {
     let home = tempfile::tempdir().unwrap();
-    let paths = Paths::under(home.path());
+    let paths = if host {
+        Paths::host(home.path())
+    } else {
+        Paths::under(home.path())
+    };
     let key = key(7);
     crate::config::create_private_dir(paths.default_socket.parent().unwrap()).unwrap();
     crate::config::create_private_dir(paths.hub_key.parent().unwrap()).unwrap();
     if setup.trusted {
         std::fs::write(&paths.hub_key, key_text(&key)).unwrap();
-        std::fs::write(&paths.instance, format!(r#"{{"instance_id": {INSTANCE}}}"#)).unwrap();
+        if let Some(node) = &paths.node {
+            std::fs::write(
+                node,
+                br#"{"node":"mini","wireguard_ip":"10.44.0.9","wireguard_network":"10.44.0.0/24"}"#,
+            )
+            .unwrap();
+        } else {
+            std::fs::write(&paths.instance, format!(r#"{{"instance_id": {INSTANCE}}}"#)).unwrap();
+        }
     }
     if setup.enabled {
         std::fs::write(&paths.screen, r#"{"enabled": true}"#).unwrap();
@@ -84,6 +100,7 @@ async fn start(setup: Setup) -> Harness {
     let (snapshot, watching) = crate::watch::spawn(paths.clone()).unwrap();
     let service = Arc::new(Service {
         hub: Hub::new(snapshot.clone()),
+        host: host.then(Default::default),
         // Started two seconds ago, so tokens issued now are after the start.
         gate: Gate::new((now_secs() - 2) * 1000),
         snapshot,
@@ -107,7 +124,30 @@ impl Harness {
     /// A fresh valid token.
     fn token(&self) -> String {
         let jti = self.jti.fetch_add(1, Ordering::SeqCst);
-        token(&self.key, INSTANCE, now_secs(), &format!("jti-{jti}"))
+        if self.service.host.is_some() {
+            self.node_token("mini", READY.peer, jti)
+        } else {
+            token(&self.key, INSTANCE, now_secs(), &format!("jti-{jti}"))
+        }
+    }
+
+    fn node_token(&self, target: &str, peer: &str, jti: usize) -> String {
+        use ed25519_dalek::Signer as _;
+        use orbit_proto::remote_control::{NODE_VERSION, NodeClaims, Scope, encode_node};
+        let now = now_secs();
+        encode_node(
+            &NodeClaims {
+                v: NODE_VERSION,
+                target_node: target.into(),
+                node: "studio".into(),
+                wireguard_ip: peer.into(),
+                scope: Scope::Control,
+                iat: now,
+                exp: now + 60,
+                jti: format!("host-{jti}"),
+            },
+            |body| self.key.sign(body).to_bytes(),
+        )
     }
 
     fn socket_path(&self) -> PathBuf {
@@ -1215,7 +1255,7 @@ async fn udp_filter_rejects_even_a_valid_bind_from_a_non_gateway() {
         .await
         .unwrap();
     assert!(
-        timeout(Duration::from_millis(50), endpoint.bind(&offer))
+        timeout(Duration::from_millis(50), endpoint.bind(&offer, None))
             .await
             .is_err()
     );
@@ -1346,4 +1386,146 @@ async fn udp_close_revoke_and_disable_cancel_video_and_resends() {
             .await;
         expect_no_packets(&viewer.socket).await;
     }
+}
+
+use orbit_proto::host_link::{self, Command};
+use tokio::net::UnixStream;
+
+async fn technician(server: &Harness) -> (UnixStream, UnixListener) {
+    let path = server.socket_path().with_file_name("tech.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let service = server.service.clone();
+    let node = service.snapshot.borrow().identity().unwrap().target;
+    tokio::spawn(async move {
+        service
+            .host
+            .as_ref()
+            .unwrap()
+            .follow(&node, service.snapshot.clone(), || {
+                UnixStream::connect(path.clone())
+            })
+            .await;
+    });
+    (activate(server, &listener).await, listener)
+}
+
+async fn activate(server: &Harness, listener: &UnixListener) -> UnixStream {
+    let (mut technician, _) = listener.accept().await.unwrap();
+    let identity = server.service.snapshot.borrow().identity().unwrap();
+    host_link::write(&mut technician, &Command::Activate { identity })
+        .await
+        .unwrap();
+    let _: orbit_proto::state::NodeRemoteControlStatus =
+        host_link::read(&mut technician).await.unwrap();
+    technician
+}
+
+#[tokio::test]
+async fn host_and_vm_reject_each_others_tokens_and_host_checks_the_signed_source() {
+    let vm = start(READY).await;
+    let host = start_in_mode(READY, true).await;
+    let valid = host.token();
+    assert_eq!(refusal(vm.open(Some(&valid)).await).await.0, 401);
+    assert_eq!(refusal(host.open(Some(&valid)).await).await.0, 401);
+    let (_link, _listener) = technician(&host).await;
+    assert_eq!(
+        host.get("/.well-known/remote-control").await,
+        (200, json!({"version":1,"node":"mini"}))
+    );
+    for bad in [
+        vm.token(),
+        host.node_token("other", READY.peer, 22),
+        host.node_token("mini", "10.44.0.13", 23),
+    ] {
+        assert_eq!(refusal(host.open(Some(&bad)).await).await.0, 401);
+    }
+    let _helper = FakeHelper::listen(&host.socket_path());
+    let mut viewer = host.open(Some(&valid)).await.unwrap();
+    assert_eq!(
+        refusal(host.open(Some(&valid)).await).await,
+        (401, "replayed".into())
+    );
+    let mut replacement = host.viewer().await;
+    assert_eq!(close_code(&mut viewer).await, CLOSE_REPLACED);
+    std::fs::remove_file(host.paths.node.as_ref().unwrap()).unwrap();
+    assert_eq!(refusal(host.open(Some(&host.token())).await).await.0, 401);
+    assert_eq!(close_code(&mut replacement).await, CLOSE_REVOKED);
+    assert_eq!(refusal(host.open(Some(&host.token())).await).await.0, 401);
+}
+
+#[tokio::test]
+async fn host_drop_peer_and_link_loss_cancel_tcp_and_udp_and_recover() {
+    for revoke in [true, false] {
+        let host = start_in_mode(READY, true).await;
+        let (mut link, listener) = technician(&host).await;
+        let helper = FakeHelper::listen(&host.socket_path());
+        let mut viewer = UdpViewer::open(&host).await;
+        assert_eq!(next_binary(&mut viewer.ws).await, b"\x02idr-1");
+        viewer.bind().await;
+        helper.send(video_frame(ScreenTag::DeltaFrame, b"live"));
+        viewer.packet().await;
+        if revoke {
+            host_link::write(
+                &mut link,
+                &Command::DropPeer {
+                    peer_ip: READY.peer.parse().unwrap(),
+                    remaining_ms: 70_000,
+                },
+            )
+            .await
+            .unwrap();
+        } else {
+            drop(link);
+        }
+        assert_eq!(close_code(&mut viewer.ws).await, CLOSE_REVOKED);
+        let _ = helper
+            .to_server
+            .send(video_frame(ScreenTag::DeltaFrame, b"late"));
+        expect_no_packets(&viewer.socket).await;
+        assert_eq!(refusal(host.open(Some(&host.token())).await).await.0, 401);
+        if revoke {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(69)).await;
+            assert_eq!(refusal(host.open(Some(&host.token())).await).await.0, 401);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::time::resume();
+            host.viewer().await;
+        } else {
+            let stale = host.token();
+            timeout(Duration::from_secs(2), async {
+                let _link = activate(&host, &listener).await;
+                assert_eq!(
+                    refusal(host.open(Some(&stale)).await).await,
+                    (401, "issued_before_start".into())
+                );
+                // The Hub issues tokens at whole-second precision.
+                tokio::time::sleep(Duration::from_millis(1001 - now_ms() as u64 % 1000)).await;
+                host.viewer().await;
+            })
+            .await
+            .expect("host did not recover after Technician restart");
+        }
+    }
+}
+
+#[tokio::test]
+async fn host_udp_bind_ignores_another_address_even_with_correct_offer() {
+    let endpoint = Endpoint {
+        socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        filter: Arc::new(PeerFilter::Only(READY.peer.parse().unwrap())),
+    };
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let offer = Offer::new([173; 24]);
+    other
+        .send_to(&offer.bind(), endpoint.socket.local_addr().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        timeout(
+            Duration::from_millis(50),
+            endpoint.bind(&offer, Some("10.44.0.8".parse().unwrap()))
+        )
+        .await
+        .is_err()
+    );
 }

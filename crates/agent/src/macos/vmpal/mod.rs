@@ -347,7 +347,16 @@ pub(crate) fn session_revoke(guest: &SystemGuest, params: &Value) -> Result<Valu
 ///
 /// # Errors
 /// `remote_control.params_invalid` when `peer_ip` is not an IPv4 address or `instance_id` is not an Instance id.
+#[cfg(test)]
 pub(crate) fn drop_peer(routes: &Routes, params: &Value) -> Result<Value, ActionError> {
+    drop_peer_with_host(routes, params, |_| {})
+}
+
+pub(crate) fn drop_peer_with_host(
+    routes: &Routes,
+    params: &Value,
+    host: impl FnOnce(Ipv4Addr),
+) -> Result<Value, ActionError> {
     let invalid = |message: &str| ActionError::coded("remote_control.params_invalid", message);
     let peer = params["peer_ip"]
         .as_str()
@@ -360,6 +369,9 @@ pub(crate) fn drop_peer(routes: &Routes, params: &Value) -> Result<Value, Action
                 .ok_or_else(|| invalid("instance_id must be an Instance id"))?,
         ),
     };
+    if instance.is_none() {
+        host(peer);
+    }
     let dropped = routes.drop_peer(instance, peer);
     Ok(serde_json::json!({"dropped": dropped}))
 }
