@@ -405,7 +405,7 @@ mod tests {
         reconcile.await.unwrap().unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn annotation_door_refuses_a_peer_that_does_not_own_the_credential() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 

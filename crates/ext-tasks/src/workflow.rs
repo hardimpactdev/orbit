@@ -675,8 +675,8 @@ enum Transition {
     Resume,
     /// The accepted run ended; the agent may still be at work.
     Ended,
-    /// Conn refused to report when the work settles; its text.
-    Refused(String),
+    /// A terminal failure with the operator's `turn_failed` message.
+    Failed(String),
     /// No usable receipt after the turn's work settled: why, for the one nudge.
     Nudge(String),
     /// Still no usable receipt after the nudge: why, for the `missing_receipt` attention.
@@ -749,10 +749,12 @@ impl ActiveAgent {
                 })
             }
             Event::TurnFailed {
-                run_id: observed, ..
+                run_id: observed,
+                error_class,
+                error_code,
             } if !*terminal && observed == run_id => {
                 *terminal = true;
-                Transition::Attention(AttentionReason::TurnFailed)
+                Transition::Failed(conn_failure(error_class.as_deref(), error_code.as_deref()))
             }
             Event::TurnFinished { run_id: observed } if observed == run_id => {
                 if *ended {
@@ -827,7 +829,7 @@ impl ActiveAgent {
                 message,
             } if !*terminal && *ended && (refused == run_id || later.contains(refused)) => {
                 *terminal = true;
-                Transition::Refused(message.clone())
+                Transition::Failed(message.clone())
             }
             _ => Transition::Ignore,
         }
@@ -1154,7 +1156,7 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
                 .as_ref()
                 .is_some_and(|state| state.last_request.is_some());
             let rejected = workflow.review.rejected.clone();
-            let round = workflow.merge_round.is_some() || workflow.feedback_base.is_some();
+            let round = workflow.in_round();
             if let Step::Agent(active) = &mut workflow.step
                 && let Turn::Accepted { terminal, .. } = active.turn
                 && ((terminal && retry.is_some())
@@ -1615,7 +1617,7 @@ pub(crate) async fn repair_allows_merge(task: i64, commit: &Commit) -> HostResul
         return Ok(false);
     }
     Ok(store::workflow(task).await?.is_none_or(|workflow| {
-        (workflow.merge_round.is_none() && workflow.feedback_base.is_none())
+        !workflow.in_round()
             || matches!(workflow.step, Step::Approved(approved) if approved == *commit)
     }))
 }
@@ -2493,6 +2495,21 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
         tracing::info!(task, event = %observation.event_id, "Task workflow moved on; observation dropped");
         return Ok(());
     }
+    // A delivery of the starting commit is a failed turn, never a handoff or a check repair.
+    let transition = match transition {
+        Transition::Deliver(_, receipt)
+            if !workflow.in_round()
+                && store::checkout(task).await?.is_some_and(|checkout| {
+                    checkout.base.as_ref() == Some(&receipt.candidate_commit)
+                }) =>
+        {
+            let summary = receipt::bounded(receipt.verification_summary().trim());
+            Transition::Failed(format!(
+                "The delivery names the task's starting commit, so nothing changed. {summary}"
+            ))
+        }
+        other => other,
+    };
     let Step::Agent(active) = &mut workflow.step else {
         return Err(store::invalid_record(
             "task observation has no active agent",
@@ -2513,19 +2530,17 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
     }
     match transition {
         Transition::Ignore => return Ok(()),
-        Transition::Attention(reason) => {
-            if reason == AttentionReason::TurnFailed {
-                crate::retries::done(task, crate::retries::RetryKind::StalledTurn).await?;
-            }
-            attention(task, active.id, reason).await?;
-        }
+        Transition::Attention(reason) => attention(task, active.id, reason).await?,
         Transition::Resume => {
             store::state(active.id, AgentState::Working).await?;
             recompute_attention(task).await?;
         }
         // Saved below: a later settle decides on the receipt.
         Transition::Ended => {}
-        Transition::Refused(message) => {
+        Transition::Failed(message) => {
+            if let Turn::Accepted { terminal, .. } = &mut active.turn {
+                *terminal = true;
+            }
             crate::retries::done(task, crate::retries::RetryKind::StalledTurn).await?;
             flag_agent(
                 task,
@@ -2693,6 +2708,19 @@ fn credential_refusal(
     })
 }
 
+const TURN_FAILED_MESSAGE: &str = "The agent turn failed in Conn.";
+
+/// Show only the bounded details Conn supplied, in class then code order.
+fn conn_failure(class: Option<&str>, code: Option<&str>) -> String {
+    let [class, code] = [class, code].map(|value| receipt::bounded(value.unwrap_or_default()));
+    let details = match (class.trim(), code.trim()) {
+        ("", "") => return TURN_FAILED_MESSAGE.to_owned(),
+        ("", value) | (value, "") => value.to_owned(),
+        (class, code) => format!("{class}: {code}"),
+    };
+    format!("{} ({details}).", TURN_FAILED_MESSAGE.trim_end_matches('.'))
+}
+
 /// A short, printable model, effort or review capability refusal for `turn_failed`.
 fn conn_refusal(error: &Refusal) -> Option<String> {
     let code = match error.code {
@@ -2721,7 +2749,7 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
             "An agent is waiting for approval in Conn.",
         ),
         AttentionReason::MissingReceipt => (AgentState::Failed, MISSING_RECEIPT_MESSAGE),
-        AttentionReason::TurnFailed => (AgentState::Failed, "The agent turn failed in Conn."),
+        AttentionReason::TurnFailed => (AgentState::Failed, TURN_FAILED_MESSAGE),
         AttentionReason::CheckFailed => (AgentState::Failed, "The Project check failed."),
         AttentionReason::PublishFailed => (AgentState::Failed, "The task publication failed."),
         AttentionReason::StartFailed => (AgentState::Failed, "The task start failed."),
@@ -3025,10 +3053,14 @@ impl Workflow {
         })
     }
 
+    fn in_round(&self) -> bool {
+        self.merge_round.is_some() || self.feedback_base.is_some()
+    }
+
     /// The commits a turn of this workflow's piece of work compares in its context.
     fn pins(&self) -> Pins<'_> {
         Pins {
-            round: self.merge_round.is_some() || self.feedback_base.is_some(),
+            round: self.in_round(),
             rejected: self.review.rejected.as_ref(),
             check: None,
         }

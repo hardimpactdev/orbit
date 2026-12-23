@@ -267,6 +267,23 @@ class GitHubTests(unittest.TestCase):
                  for name in github.TRUSTED if name.startswith(".github/workflows/") and name != github.WORKFLOW]
         self.assertTrue(self.proved(calls=every))
 
+    def test_tree_proof_binds_one_linux_build_path_even_when_the_blob_is_unchanged(self):
+        old = ".github/workflows/station-linux-build.yml"
+        new = ".github/workflows/conn-server-linux-build.yml"
+        calls = [{"path": f"example/orbit/{new}@{MERGE}", "sha": MERGE, "ref": "refs/pull/132/merge"}]
+        self.assertFalse(self.proved(calls=calls))
+        self.assertFalse(self.proved(head_changes={new: f"main:{old}"}))
+        original = github.object_at
+
+        def renamed(tree, path, entries):
+            if path == old:
+                return None
+            return original(tree, old if path == new else path, entries)
+
+        with patch.object(github, "object_at", renamed):
+            self.assertTrue(self.proved(calls=calls))
+            self.assertFalse(self.proved(calls=calls, merge_changes={old: "forged"}))
+
     def test_a_merge_group_into_main_proves_the_tree_its_commit_tested(self):
         group = {"event": "merge_group", "head": None, "head_is_tree": True,
                  "head_branch": "gh-readonly-queue/main/pr-7-abc"}
@@ -1990,6 +2007,39 @@ class StationProtectedChecksTests(unittest.TestCase):
                                            "sha": MAIN_SHA, "ref": "gh-readonly-queue/main/pr-148"}])
         self.assertEqual(self.check(queue)[0]["merge_group"]["run_id"], 502)
 
+    def test_linux_conn_server_requires_matching_publisher_build_and_checks(self):
+        ref = f"{REPO}/.github/workflows/conn-server-linux.yml@refs/heads/main"
+        call = {"path": f"{REPO}/.github/workflows/conn-server-linux-build.yml@{MAIN_SHA}", "sha": MAIN_SHA}
+        jobs = self.passing()[:3] + [
+            {"name": f"Linux Conn Server archive / {name}", "conclusion": "success"}
+            for name in ("Linux Conn Server archive", "Linux Conn Server archive (reproduce)",
+                         "Linux Conn Server archive reproducibility", "Release selection graphs")
+        ]
+        queue = self.queue()
+        queue.group(503, MAIN_SHA, calls=[call], jobs=jobs)
+        self.refuses(queue)
+        with patch.dict(self.ENV, GITHUB_WORKFLOW_REF=ref):
+            self.assertEqual(self.check(queue)[0]["merge_group"]["run_id"], 503)
+            for calls, rows in ((None, jobs), ([call], self.passing()), ([call], jobs + self.passing()[3:]),
+                                ([call], jobs[:-1] + self.passing()[-1:]),
+                                ([dict(call, path=call["path"] + "-forged")], jobs)):
+                mixed = self.queue()
+                mixed.group(503, MAIN_SHA, calls=calls, jobs=rows)
+                self.refuses(mixed)
+        for forged in (ref + "-forged", ref.replace("linux.yml", "linux-build.yml"),
+                       ref.replace(REPO, "fork/orbit")):
+            with self.assertRaises(github.StationError) as failure:
+                github.station_trusted_run(MAIN_SHA, self.ENV | {"GITHUB_WORKFLOW_REF": forged})
+            self.assertNotIn(forged, str(failure.exception))
+
+    def test_forged_workflow_diagnostics_omit_untrusted_refs(self):
+        marker = "synthetic-private-value"
+        queue = self.queue()
+        queue.group(503, MAIN_SHA, calls=[{"path": f"{REPO}/{github.STATION.build}@{marker}", "sha": MAIN_SHA}])
+        with self.assertRaises(github.StationError) as failure:
+            self.check(queue)
+        self.assertNotIn(marker, str(failure.exception))
+
     def test_a_busy_batched_queue_binds_the_group_that_tested_the_released_bytes(self):
         queue = self.queue()
         # Other groups of a busy queue: other trees, one of them later and failed.
@@ -3007,6 +3057,20 @@ class StationBuildTests(unittest.TestCase):
                                  "workflow": github.STATION_WORKFLOW,
                                  "sha256": hashlib.sha256(b"station bytes").hexdigest(),
                                  "asset": f"orbit-station-{self.SHA}-linux-x86_64.tar.gz"})
+
+    def test_publisher_jobs_must_match_the_workflow(self):
+        workflow = ".github/workflows/conn-server-linux.yml"
+        jobs = {"Select Linux Conn Server": ["success"], "Verify Linux Conn Server archive": ["success"]}
+        found = self.resolve([self.run_record(path=workflow)], jobs)
+        self.assertTrue(found["selected"])
+        self.assertEqual(found["workflow"], workflow)
+        with self.assertRaises(github.StationError):
+            self.resolve([self.run_record()], jobs)
+        with self.assertRaises(github.StationError):
+            self.resolve([self.run_record(path=workflow + "@main")], jobs, wait=0)
+        jobs["Verify Linux Station archive"] = jobs.pop("Verify Linux Conn Server archive")
+        with self.assertRaises(github.StationError):
+            self.resolve([self.run_record(path=workflow)], jobs)
 
     def test_nothing_published_is_reported_not_invented(self):
         found = self.resolve([self.run_record()], {"Select Linux Station": ["success"],

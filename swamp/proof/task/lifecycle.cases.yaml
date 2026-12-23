@@ -904,3 +904,68 @@ cases:
               - {path: data.start_waiting, is_null: true}
               - {path: data.hub.available_actions, equals: [start, cancel]}
               - {path: data.runner, is_null: true}
+
+  - id: starting-commit-delivery-fails-the-turn-without-a-check
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 1800
+    covers:
+      - "A delivery of the recorded starting commit outside a merge or fix-up round flags turn_failed with the implementer's summary"
+      - "The task keeps one failed implementer turn, no handoff and no tasks.check Operation"
+    summary: Have the scripted implementer leave HEAD unchanged and deliver it when the task enters todo.
+    setup:
+      - candidate_station: {as: station}
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - model_stub:
+          as: model
+          rules:
+            - id: unchanged
+              when: "PROOF-UNCHANGED"
+              run: |
+                cd /srv/workspace
+                printf '{"check_results":[],"verification_summary":"No changes or commits made."}' | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${model.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect: {status: 200}
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: true, task_slots: 1}
+          expect: {status: 200}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: PROOF-UNCHANGED}
+    act:
+      - api:
+          method: GET
+          path: "tasks/${task.id}"
+          until_seconds: 1200
+          expect:
+            status: 200
+            json:
+              - {path: data.status, equals: running}
+              - {path: data.attention.reason, equals: turn_failed}
+              - {path: data.attention.message, equals: "The delivery names the task's starting commit, so nothing changed. No changes or commits made."}
+    expect:
+      - api:
+          method: GET
+          path: "tasks/${task.id}/agents"
+          expect:
+            status: 200
+            json:
+              - {path: data.0.state, equals: failed}
+              - {path: data.0.turns, len: 1}
+      - sqlite_facts:
+          query: >-
+            SELECT (SELECT COUNT(*) FROM task_handoffs WHERE task_id = ${task.id}) AS handoffs,
+                   (SELECT COUNT(*) FROM operations WHERE kind = 'tasks.check'
+                    AND json_extract(params, '$.task_id') = ${task.id}) AS checks
+          expect:
+            - {path: rows.0.handoffs, equals: 0}
+            - {path: rows.0.checks, equals: 0}

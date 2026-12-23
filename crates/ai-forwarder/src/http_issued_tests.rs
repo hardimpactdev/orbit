@@ -423,3 +423,62 @@ async fn a_guarded_container_without_its_policy_is_refused_and_an_unrestricted_o
 
 #[path = "annotation_door_tests.rs"]
 mod annotation_door;
+
+#[tokio::test]
+async fn proxy_identity_refusal_logs_peer_claim_and_reason_without_credential() {
+    use tracing_subscriber::fmt::writer::{MakeWriter as _, MakeWriterExt as _};
+
+    // Callsite interest is cached process-wide. Only collect this runtime's events.
+    static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    let thread = std::thread::current().id();
+    let writer = (|| LOG.make_writer()).with_filter(move |_| std::thread::current().id() == thread);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(writer)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    let cases = [
+        (PeerIdentity::Unavailable, 503, "model_peer_unavailable"),
+        (PeerIdentity::Unknown, 403, "model_peer_unknown"),
+        (
+            PeerIdentity::Container("instance-8".into()),
+            403,
+            "model_key_mismatch",
+        ),
+    ];
+    let mut headers = hyper::HeaderMap::new();
+    headers.insert(
+        "authorization",
+        "Bearer instance-7.synthetic-secret".parse().unwrap(),
+    );
+    // A parallel test can register the refusal callsite first.
+    std::thread::spawn(|| {
+        let peer = "10.1.0.5".parse().unwrap();
+        assert!(super::bind_peer("instance-8", peer, &PeerIdentity::Unknown).is_some());
+    })
+    .join()
+    .unwrap();
+    for (identity, status, _) in &cases {
+        let identity = identity.clone();
+        let forwarder =
+            Forwarder::bridge(Hub::default(), Hub::default(), || Box::pin(async { None }))
+                .unwrap()
+                .with_peer_identity(move |_| Box::pin(std::future::ready(identity.clone())));
+        let refused = forwarder
+            .authenticate(&headers, "10.1.0.4".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), *status);
+    }
+    let bytes = LOG.lock().unwrap();
+    let log = std::str::from_utf8(&bytes).unwrap();
+    assert_eq!(log.lines().count(), cases.len());
+    for (line, (_, _, reason)) in log.lines().zip(cases) {
+        assert!(line.contains("10.1.0.4"));
+        assert!(line.contains("instance-7"));
+        assert!(line.contains(reason));
+    }
+    assert!(!log.contains("synthetic-secret"));
+}

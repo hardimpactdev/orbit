@@ -26,6 +26,8 @@ use gpui_kit::Keystroke;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 
+use super::vm_stream_stats::FrameStamp;
+
 /// Access units waiting for the decoder before deltas are dropped.
 const DECODE_QUEUE: usize = 8;
 /// Status and control events waiting for the panel.
@@ -288,24 +290,40 @@ impl VmConfig {
 #[derive(Debug)]
 pub(super) struct VmFrame {
     pub(super) epoch: u64,
-    pub(super) frame: SurfaceFrame,
+    pub(super) surface: SurfaceFrame,
+    pub(super) stamp: FrameStamp,
+}
+
+#[derive(Debug, Default)]
+struct SlotState {
+    // The slot outlives individual decoders across socket reconnects.
+    sequence: u64,
+    newest: Option<VmFrame>,
 }
 
 /// The newest decoded frame. Storing replaces a frame the panel has not taken, so a slow
 /// panel drops stale frames (their buffers go back to the decoder's pool) instead of queueing.
 #[derive(Debug, Default)]
-pub(super) struct VmFrameSlot(Mutex<Option<VmFrame>>);
+pub(super) struct VmFrameSlot(Mutex<SlotState>);
 
 impl VmFrameSlot {
-    fn store(&self, frame: VmFrame) {
-        if let Ok(mut guard) = self.0.lock() {
-            *guard = Some(frame);
+    fn store(&self, epoch: u64, surface: SurfaceFrame) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.sequence += 1;
+            slot.newest = Some(VmFrame {
+                epoch,
+                surface,
+                stamp: FrameStamp {
+                    sequence: slot.sequence,
+                    decoded_at: Instant::now(),
+                },
+            });
         }
     }
 
     /// Takes the newest frame, leaving the slot empty.
     pub(super) fn take(&self) -> Option<VmFrame> {
-        self.0.lock().ok().and_then(|mut guard| guard.take())
+        self.0.lock().ok().and_then(|mut slot| slot.newest.take())
     }
 }
 
@@ -920,10 +938,7 @@ impl DecodeWorker {
                     match dec.decode_avcc_surface(&sample) {
                         Ok(Some(frame)) => {
                             awaiting_keyframe = false;
-                            self.slot.store(VmFrame {
-                                epoch: packet.epoch,
-                                frame,
-                            });
+                            self.slot.store(packet.epoch, frame);
                             let _ = self.wake.try_send(());
                         }
                         Ok(None) => {

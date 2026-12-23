@@ -7,8 +7,8 @@
 # instance the caller saw in a read's `hub.instance_id` (null for an unassigned task, an unbound copy and a task that is
 # gone, so no wake can name it).
 #
-# The admitted path runs on a task instance that an operator put to sleep, as `task:start` proves it: a flagged `running`
-# task never parks on its own, so nothing wakes the task instance before the proof asks. Reads leave it asleep and start
+# The admitted path wakes a sleeping task instance for inspection alone. No step has requested a wake, so the wake
+# resumes nothing and starts no new sleep Operation. Reads before the wake leave the task instance asleep and start
 # nothing; a wake that names another task instance is refused with 409 tasks.instance_unavailable and records nothing
 # (its request_id is then still free); one `task:wake` that names the right task instance wakes it with one `tasks.wake`
 # Operation (`woken`) and one `instance.wake`, sends no turn and leaves the task and its flag as they were; the same
@@ -762,6 +762,13 @@ cases:
                 SELECT COUNT(*) AS n FROM operations WHERE kind = 'instance.wake'
                 AND json_extract(params, '$.instance_id') = ${copy}
               expect: [{path: rows.0.n, equals: 1}]
+          # An inspection wake must not request another sleep, even one the node would refuse.
+          - sqlite_facts:
+              query: >-
+                SELECT COUNT(*) AS n FROM operations WHERE kind = 'instance.sleep'
+                AND json_extract(params, '$.instance_id') = ${copy}
+                AND created_at >= (SELECT created_at FROM operations WHERE id = '${wake_op}')
+              expect: [{path: rows.0.n, equals: 0}]
       # The wake sent no turn: after it the agent is the agent it was, in the same Conn conversation and state, the
       # workflow row waits on it, and no agent, handoff, Conn session Operation or held session appeared or changed.
       - act:

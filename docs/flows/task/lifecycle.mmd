@@ -125,14 +125,17 @@ sequenceDiagram
     %%> - For each role, the Gateway checks the task override (`task:model-set`), the Project default (`task_models`), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
     %%> - The Gateway freezes each selection when it builds the turn request. Later changes apply to the next turn.
     I-->>G: Delivery receipt<br/>candidate commit
-    alt delivery names the commit the reviewer last rejected on this work
+    alt delivery names the recorded starting commit outside a merge or fix-up round
+      G->>D: End the turn and flag turn_failed<br/>nothing changed · no handoff or Project check
+      %%> The message includes a short, single-line summary from the receipt. This also applies after a review or a nudge. The Instance can park and waits for `task:start` to resend the turn.
+    else delivery names the commit the reviewer last rejected on this work
       Note over G: Refuse without running the check<br/>nothing changed since the review
       %%> What it does:
       %%> - refuses the delivery the same way a fix-up or a correction that names an unchanged commit is refused: a failed `tasks.check` with the reason "Nothing changed since the review. Deliver a new commit that addresses the findings."
       %%> - the refusal counts as a failed check: the implementer gets the reason and the reviewer's last findings again, and the next failed check after three repairs in a row flags `needs_attention` with reason `check_failed`
       %%> - it is not a review round: the round count below does not change
       G->>I: Back to the implementer<br/>reason · last findings · failed check counted
-    else a new commit
+    else a new commit or no recorded starting commit
       G->>I: Run the Project check<br/>tasks.check
       %%> What it does:
       %%> - a failed check sends the commit, exit code, named step results when available and a bounded, redacted output tail to the implementer. After three consecutive failed repairs the task needs attention with reason `check_failed`
@@ -181,6 +184,7 @@ sequenceDiagram
   end
   %%> What it does:
   %%> - an agent question, an approval request, a failed turn, or a turn that ends twice without a valid receipt flags `needs_attention` with its reason; the status stays, and the operator answers in Conn or retries with `task:start` (a first watchdog stall also records one automatic `stalled_turn` retry before parking for `task:start`)
+  %%> - when Conn reports a failed turn, `turn_failed` includes the error class and code Conn supplied, each shortened to one printable line. With neither, the message is "The agent turn failed in Conn." Only `task:start` resends the turn
   %%> - the watchdog allows 30 minutes without progress for live runs and unsettled background work. Command output, output file growth, changes to durable work and child thread progress reset the timer when Conn reports them, even if thread counts and the Git diff stay flat
   %%> - every turn's prompt names its handoff ID, the dispatch's Conn request ID, and the receipt instructions for its role; after the work settles, the Gateway reads the receipt from the node under the step's handoff IDs, newest first, one exact file per call; the 5-minute watchdog decides a settle the Gateway missed the same way (see `task/park-and-wake`)
   %%> - the one nudge and the `missing_receipt` message say why the receipt was unusable, with its ID: missing, invalid JSON or a field error, too large, or a review of another commit (both SHAs)

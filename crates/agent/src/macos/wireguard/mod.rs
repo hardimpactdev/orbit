@@ -274,6 +274,8 @@ pub struct WireGuardManager {
     dir: PathBuf,
     active: Slot,
     backend: Backend,
+    #[cfg(test)]
+    engine_hooks: tests::EngineHooks,
 }
 
 impl std::fmt::Debug for WireGuardManager {
@@ -291,6 +293,8 @@ impl WireGuardManager {
             active: slot_for(&dir),
             dir,
             backend: Backend::host(),
+            #[cfg(test)]
+            engine_hooks: tests::EngineHooks::default(),
         }
     }
 
@@ -805,6 +809,8 @@ impl WireGuardManager {
                 let resolve = Arc::clone(&self.backend.resolve);
                 let bind_socket = Arc::clone(&self.backend.bind_socket);
                 let lan_trigger = self.tunnel_up_notify();
+                #[cfg(test)]
+                let hooks = self.engine_hooks.clone();
                 move || {
                     let engine = EngineParts {
                         endpoints,
@@ -815,6 +821,8 @@ impl WireGuardManager {
                         control: cmd_rx,
                         lan_trigger,
                         bound_fixed_port,
+                        #[cfg(test)]
+                        hooks,
                     };
                     run_engine(&id, &cfg, engine, cancel, &teardown);
                 }
@@ -920,6 +928,18 @@ struct EngineParts {
     control: tokio_mpsc::UnboundedReceiver<EngineCommand>,
     lan_trigger: Arc<Notify>,
     bound_fixed_port: Option<u16>,
+    #[cfg(test)]
+    hooks: tests::EngineHooks,
+}
+
+fn request_engine_qos(set: impl FnOnce(libc::qos_class_t, i32) -> i32) {
+    let error = set(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    if error != 0 {
+        tracing::warn!(
+            err = %io::Error::from_raw_os_error(error),
+            "could not set user-interactive QoS for the WireGuard engine thread"
+        );
+    }
 }
 
 /// The engine thread: its own runtime, so the tunnel runs whatever the caller's context. A fatal device error
@@ -932,6 +952,21 @@ fn run_engine(
     cancel: CancellationToken,
     teardown: &Teardown,
 ) {
+    // The current-thread runtime drives all packet I/O on the caller of block_on.
+    let set_qos = |class, priority| {
+        // SAFETY: This changes only the calling thread, with a valid class and relative priority.
+        unsafe { libc::pthread_set_qos_class_self_np(class, priority) }
+    };
+    #[cfg(test)]
+    let _subscriber = parts
+        .hooks
+        .dispatch
+        .as_ref()
+        .map(tracing::dispatcher::set_default);
+    #[cfg(test)]
+    let set_qos = parts.hooks.set_qos.unwrap_or(set_qos);
+    request_engine_qos(set_qos);
+
     let EngineParts {
         endpoints,
         opened,
@@ -941,6 +976,8 @@ fn run_engine(
         control,
         lan_trigger,
         bound_fixed_port,
+        #[cfg(test)]
+        hooks,
     } = parts;
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -949,6 +986,10 @@ fn run_engine(
             let result = rt.block_on(async {
                 let tun = opened.into_device()?;
                 let udp = tokio::net::UdpSocket::from_std(udp)?;
+                #[cfg(test)]
+                if let Some(report) = hooks.report_qos {
+                    let _ = report.send(tests::current_qos());
+                }
                 Engine::new(cfg, &endpoints, tun, udp)
                     .resolving_with(resolve)
                     .with_control(control, bound_fixed_port, bind_socket, lan_trigger)

@@ -72,10 +72,16 @@ pub const COMPONENTS: [(&str, &str, &str); 10] = [
 ];
 
 /// Artifacts another workflow's run builds (`release_manifest.EXTERNAL_PRODUCERS`).
-pub const EXTERNAL_PRODUCERS: [(&str, &str); 1] = [(
-    "station-linux-x86_64",
-    ".github/workflows/station-linux.yml",
-)];
+pub const EXTERNAL_PRODUCERS: [(&str, &str); 2] = [
+    (
+        "station-linux-x86_64",
+        ".github/workflows/station-linux.yml",
+    ),
+    (
+        "station-linux-x86_64",
+        ".github/workflows/conn-server-linux.yml",
+    ),
+];
 
 /// Artifacts CI may defer, and the reasons it may give (`release_manifest.PENDING_POLICY`).
 pub const PENDING_POLICY: [(&str, &[&str]); 2] = [
@@ -410,13 +416,6 @@ fn alternate_id(name: &str) -> Option<&'static str> {
         })
 }
 
-fn external_producer(name: &str) -> Option<&'static str> {
-    EXTERNAL_PRODUCERS
-        .iter()
-        .find(|(artifact, _)| *artifact == logical_artifact(name))
-        .map(|(_, workflow)| *workflow)
-}
-
 fn pending_reasons(name: &str) -> Option<&'static [&'static str]> {
     PENDING_POLICY
         .iter()
@@ -477,7 +476,9 @@ fn verify_entry(
     )?;
     let mut build = build.clone();
     if let Some(workflow) = build.remove("workflow")
-        && external_producer(name).is_none_or(|expected| workflow != expected)
+        && !EXTERNAL_PRODUCERS
+            .iter()
+            .any(|&(artifact, path)| artifact == logical_artifact(name) && workflow == path)
     {
         return refuse(
             Refusal::Artifacts,
