@@ -3,11 +3,11 @@ use laravel::db::default_connection;
 use orbit_extension::{HostResult, Refusal, task_merge::TaskMergePolicy};
 use serde_json::{Map, Value, json};
 
-pub(super) const AUTO_MERGE: &str = "auto_merge";
-pub(super) const MAINTENANCE: &str = "maintenance";
+pub(crate) const AUTO_MERGE: &str = "auto_merge";
+pub(crate) const MAINTENANCE: &str = "maintenance";
 const OFF: &str = "off";
 
-/// The Factory's merge queue policy, which Tasks reads to admit a pull request: `auto_merge` and dependency groups.
+/// The Project's merge queue policy covers `auto_merge` and dependency groups.
 pub(super) struct Policy;
 
 impl TaskMergePolicy for Policy {
@@ -20,7 +20,7 @@ impl TaskMergePolicy for Policy {
     }
 
     fn dependency_group(&self, project: i64, task: i64) -> BoxFuture<'_, HostResult<Vec<i64>>> {
-        Box::pin(crate::dependency::group(project, task))
+        Box::pin(super::dependency::group(project, task))
     }
 
     fn register_dependency_group(
@@ -28,7 +28,7 @@ impl TaskMergePolicy for Policy {
         project: i64,
         tasks: Vec<i64>,
     ) -> BoxFuture<'_, HostResult<()>> {
-        Box::pin(async move { crate::dependency::register(project, &tasks).await })
+        Box::pin(async move { super::dependency::register(project, &tasks).await })
     }
 }
 
@@ -67,7 +67,7 @@ pub(super) async fn maintained_projects() -> HostResult<Vec<i64>> {
         .collect()
 }
 
-pub(super) async fn show(project: i64) -> HostResult<Map<String, Value>> {
+pub(crate) async fn show(project: i64) -> HostResult<Map<String, Value>> {
     let row = default_connection()
         .map_err(database_error)?
         .query("SELECT auto_merge, maintenance FROM factory_project_settings WHERE project_id = ?1")
@@ -88,9 +88,12 @@ pub(super) async fn show(project: i64) -> HostResult<Map<String, Value>> {
     ]))
 }
 
-pub(super) async fn update(project: i64, changes: &Map<String, Value>) -> HostResult<()> {
+pub(crate) async fn update(project: i64, changes: &Map<String, Value>) -> HostResult<()> {
     let auto_merge = setting(changes, AUTO_MERGE)?;
     let maintenance = setting(changes, MAINTENANCE)?;
+    if auto_merge.is_none() && maintenance.is_none() {
+        return Ok(());
+    }
     default_connection()
         .map_err(database_error)?
         .query(
@@ -110,7 +113,7 @@ pub(super) async fn update(project: i64, changes: &Map<String, Value>) -> HostRe
     Ok(())
 }
 
-pub(super) async fn remove(project: i64) -> HostResult<()> {
+pub(crate) async fn remove(project: i64) -> HostResult<()> {
     default_connection()
         .map_err(database_error)?
         .query("DELETE FROM factory_project_settings WHERE project_id = ?1")
@@ -136,9 +139,5 @@ fn setting(changes: &Map<String, Value>, key: &str) -> HostResult<Option<&'stati
 }
 
 fn database_error(_: laravel::Error) -> Refusal {
-    Refusal::new(
-        500,
-        "internal",
-        "Could not access Factory Project settings.",
-    )
+    Refusal::new(500, "internal", "Could not access Project settings.")
 }

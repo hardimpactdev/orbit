@@ -2,8 +2,7 @@
 //! task pull request ([`reactive`]), trusted reviewer feedback and red CI rounds ([`red_ci`]), the failures and holds
 //! it remembers between reads ([`state`]), the shared repairs of a red base branch ([`repairs`]) and queue admission.
 //!
-//! Every reaction needs only the Tasks extension. Queue admission also needs the Factory's [`TaskMergePolicy`]: the
-//! Project's `auto_merge` and its declared dependency groups.
+//! Queue admission uses the Project's `auto_merge` setting and declared dependency groups.
 
 use std::sync::{Arc, OnceLock};
 
@@ -29,8 +28,6 @@ mod state;
 
 pub(crate) use red_ci::TrustedReviewers;
 
-/// The extension that owns [`TaskMergePolicy`].
-const FACTORY: &str = "factory";
 pub(super) const TASKS: &str = crate::SLUG;
 
 /// The GitHub account whose own same-repository pull requests to the default branch count as reviewed: Orbit's owner,
@@ -710,41 +707,26 @@ fn green_ci(repository: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> b
         && statuses.iter().all(|status| status.state == "success")
 }
 
-/// Refuses unless the Tasks extension is enabled: every reaction needs it, and nothing else.
+/// Every pull request reaction requires Tasks.
 pub(super) async fn enabled(host: &dyn Host) -> HostResult<()> {
     if !host.extension_enabled(TASKS).await? {
-        return Err(disabled(TASKS));
+        return Err(Refusal::conflict(
+            "extension.disabled",
+            "The tasks extension is disabled.",
+        ));
     }
     Ok(())
 }
 
-/// Refuses unless queue admission can run: Tasks and the Factory, which owns `auto_merge`, are both enabled.
-async fn admission_enabled(host: &dyn Host) -> HostResult<()> {
-    enabled(host).await?;
-    if !host.extension_enabled(FACTORY).await? {
-        return Err(disabled(FACTORY));
-    }
-    Ok(())
-}
-
-fn disabled(extension: &str) -> Refusal {
-    Refusal::conflict(
-        "extension.disabled",
-        format!("The {extension} extension is disabled."),
-    )
-}
-
-/// The Factory's merge queue policy. Refused as `extension.disabled` when the Factory is disabled or not installed.
 async fn host_policy(host: &dyn Host) -> HostResult<Arc<dyn TaskMergePolicy>> {
-    admission_enabled(host).await?;
+    enabled(host).await?;
     laravel::resolve::<dyn TaskMergePolicy>()
         .await
         .map(Into::into)
-        .map_err(|_| disabled(FACTORY))
+        .map_err(service_error)
 }
 
-/// Whether Project `project` admits pull requests to the merge queue: never while the Factory is disabled or not
-/// installed.
+/// Whether the Project admits pull requests to the merge queue.
 pub(super) async fn auto_merge(host: &dyn Host, project: i64) -> HostResult<bool> {
     match host_policy(host).await {
         Ok(policy) => policy.auto_merge(project).await,
@@ -753,7 +735,7 @@ pub(super) async fn auto_merge(host: &dyn Host, project: i64) -> HostResult<bool
     }
 }
 
-/// Every Project with `auto_merge` on; none while the Factory is disabled or not installed.
+/// Every Project with `auto_merge` on; none while Tasks is disabled.
 pub(super) async fn auto_merge_projects(host: &dyn Host) -> HostResult<Vec<i64>> {
     match host_policy(host).await {
         Ok(policy) => policy.auto_merge_projects().await,
@@ -762,7 +744,7 @@ pub(super) async fn auto_merge_projects(host: &dyn Host) -> HostResult<Vec<i64>>
     }
 }
 
-/// The dependency group `task` belongs to, in merge order; none while the Factory is disabled or not installed.
+/// The dependency group `task` belongs to, in merge order; none while Tasks is disabled.
 pub(super) async fn dependency_group(
     host: &dyn Host,
     project: i64,
@@ -776,8 +758,7 @@ pub(super) async fn dependency_group(
 }
 
 async fn auto_merge_enabled(host: &dyn Host, project: i64) -> HostResult<()> {
-    admission_enabled(host).await?;
-    if !auto_merge(host, project).await? {
+    if !host_policy(host).await?.auto_merge(project).await? {
         return Err(Refusal::conflict(
             "tasks.pr_merge.auto_merge_off",
             "The Project has auto_merge off.",

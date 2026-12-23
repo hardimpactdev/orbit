@@ -270,7 +270,7 @@ async fn listing(s: &TestState) -> Value {
 }
 
 #[tokio::test]
-async fn factory_runners_register_reconcile_share_places_and_teardown() {
+async fn tasks_runners_register_reconcile_share_places_and_teardown() {
     let fixture = Shared::default();
     let app = app(&fixture);
     app.scope(async || {
@@ -286,7 +286,7 @@ async fn factory_runners_register_reconcile_share_places_and_teardown() {
         let project = create_project(&s).await;
         record_serving().await;
         store_app(TEST_KEY).await;
-        enable_factory(&s).await;
+        enable_tasks(&s).await;
         assert!(tool_names(&s).await.contains(&TOOL.to_owned()));
         let now = Utc::now();
         db::insert_node(NODE, "10.44.0.42", &[], now).await.unwrap();
@@ -418,7 +418,7 @@ async fn runner_fixture(s: &TestState, app: &Application) -> (Arc<dyn Host>, i64
     let project = create_project(s).await;
     record_serving().await;
     store_app(TEST_KEY).await;
-    enable_factory(s).await;
+    enable_tasks(s).await;
     let now = Utc::now();
     db::insert_node(NODE, "10.44.0.42", &[], now).await.unwrap();
     let agent = s.bus.agent().unwrap();
@@ -437,7 +437,7 @@ async fn runner_fixture(s: &TestState, app: &Application) -> (Arc<dyn Host>, i64
 }
 
 #[tokio::test]
-async fn factory_runner_release_frees_the_place_when_the_restart_fails() {
+async fn tasks_runner_release_frees_the_place_when_the_restart_fails() {
     let fixture = Shared::default();
     let app = app(&fixture);
     app.scope(async || {
@@ -470,12 +470,21 @@ async fn factory_runner_release_frees_the_place_when_the_restart_fails() {
 }
 
 #[tokio::test]
-async fn factory_runner_teardown_proceeds_when_the_repository_is_gone() {
+async fn tasks_runner_teardown_proceeds_when_the_repository_is_gone() {
     let fixture = Shared::default();
     let app = app(&fixture);
     app.scope(async || {
         let s = state(&app).await;
         let (host, _) = runner_fixture(&s, &app).await;
+        assert_eq!(
+            patch_project(&s, json!({"maintenance": "on"})).await.0,
+            StatusCode::OK
+        );
+        let (status, body) = call(&s, Method::DELETE, PROJECT, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(code(&body), "ci.project_has_runners");
+        let (_, project) = call(&s, Method::GET, PROJECT, None).await;
+        assert_eq!(project["data"]["maintenance"], "on");
         fixture.lock().unwrap().gone = true;
 
         assert_eq!(

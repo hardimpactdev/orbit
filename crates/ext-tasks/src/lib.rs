@@ -1,5 +1,5 @@
 //! The tasks extension (`tasks`, which needs `ai-router`): task and subtask records, the todo brief contract,
-//! `needs_attention` and the `task_orchestration` Project setting.
+//! CI runners, delivery insights, dependency checks and Project maintenance.
 //!
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
@@ -14,7 +14,7 @@
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`),
 //!   `/resolve-conflicts` (`task:resolve-conflicts`) and `/wake` (`task:wake`).
 //! - MCP exposes the same routes and JSON.
-//! - Project settings: `task_orchestration`, `task_models`, `task_check`, `task_execution` and `task_runner`, shown by `project:show` and set with `project:update`.
+//! - Project settings: `task_orchestration`, `task_models`, `task_check`, `task_execution`, `task_runner`, `auto_merge` and `maintenance`, shown by `project:show` and set with `project:update`.
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
 //!   history goes with it.
 
@@ -70,6 +70,7 @@ mod feedback;
 mod feedback_fixup_migration;
 mod groups;
 mod lifecycle;
+mod maintenance;
 mod merge;
 mod merged;
 mod metrics;
@@ -153,7 +154,7 @@ impl Extension for Tasks {
     }
 
     fn description(&self) -> &'static str {
-        "Tasks: records with subtasks and deliverables, the todo brief contract, needs_attention and the task_orchestration Project setting."
+        "Tasks: task records, subtasks, deliverables, merge policy, CI runners, insights and Project maintenance."
     }
 
     fn dependencies(&self) -> &'static [&'static str] {
@@ -162,6 +163,7 @@ impl Extension for Tasks {
 
     fn configure(&self, config: &mut laravel::config::Config, env: &laravel::config::Env) {
         config.set(pulls::TrustedReviewers::from_env(env));
+        maintenance::configure(config, env);
     }
 
     fn live_event_types(&self) -> orbit_extension::live::EventTypes {
@@ -216,6 +218,7 @@ impl Extension for Tasks {
         route.patch("task-models:update", "/task-models", task_models_update);
         route.get("model-price:list", "/model-prices", pricing::list);
         route.post("model-price:create", "/model-prices", pricing::create);
+        maintenance::routes(route);
     }
 
     fn conn_instances(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
@@ -287,7 +290,8 @@ impl Extension for Tasks {
                 // The shared Mac FIFO drains once, so a wake a restart lost still runs.
                 queue::wake_queued(&host).await?;
             }
-            relay::invalidate(&*host).await
+            relay::invalidate(&*host).await?;
+            maintenance::reconcile().await
         })
     }
 
@@ -326,7 +330,7 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 3] = [
+        static WORK: [ScheduledWork; 5] = [
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
@@ -342,6 +346,14 @@ impl Extension for Tasks {
                 // hourly GitHub rate limit.
                 period: pulls::RECONCILE_PERIOD,
                 tick: || Box::pin(PullRequestReactions.reconcile_tick()),
+            },
+            ScheduledWork {
+                period: std::time::Duration::from_hours(1),
+                tick: || Box::pin(maintenance::observe::tick()),
+            },
+            ScheduledWork {
+                period: std::time::Duration::from_hours(1),
+                tick: || Box::pin(maintenance::routine::tick()),
             },
         ];
         &WORK
@@ -454,6 +466,7 @@ impl Extension for Tasks {
     }
 
     fn services(&self, services: &mut Registrar) {
+        maintenance::services(services);
         services.instance(queue::Queues::default());
         services.instance(lifecycle::Starts::default());
         services.instance(wake::WakeState::default());
@@ -480,6 +493,8 @@ impl Extension for Tasks {
             check::SETTING,
             runner::EXECUTION,
             runner::PROJECT_SETTING,
+            maintenance::settings::AUTO_MERGE,
+            maintenance::settings::MAINTENANCE,
         ]
     }
 
@@ -487,7 +502,8 @@ impl Extension for Tasks {
         Box::pin(async move {
             let current = store::orchestration(project).await?;
             let placement = runner::project(project).await?;
-            Ok(Map::from_iter([
+            let mut settings = maintenance::settings::show(project).await?;
+            settings.extend([
                 (TaskOrchestration::NAME.to_owned(), current.view()),
                 (
                     roles::PROJECT_SETTING.to_owned(),
@@ -505,7 +521,8 @@ impl Extension for Tasks {
                     runner::PROJECT_SETTING.to_owned(),
                     runner::view(placement.runner.as_ref()),
                 ),
-            ]))
+            ]);
+            Ok(settings)
         })
     }
 
@@ -526,6 +543,7 @@ impl Extension for Tasks {
                 check::set_command(project, value).await?;
             }
             runner::set_project(project, &changes).await?;
+            maintenance::settings::update(project, &changes).await?;
             if changes.contains_key(runner::EXECUTION)
                 || changes.contains_key(runner::PROJECT_SETTING)
             {
@@ -562,6 +580,8 @@ impl Extension for Tasks {
                     "The Project still has tasks that have not ended. Cancel or complete them first.",
                 ));
             }
+            maintenance::ensure_no_runners(project).await?;
+            maintenance::settings::remove(project).await?;
             // A task of another Project that waits for one of these finds its blocker gone once the deletion commits.
             dependencies::project_deleting(project).await?;
             // The Project foreign keys cascade the deletion of task history and settings.

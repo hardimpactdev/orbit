@@ -30,12 +30,15 @@ impl TaskPublicationHook for PublicationHint {
 /// The settings passed into Laravel's environment. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
 /// values, so everything else is configured here from `ORBIT_*`.
-const PASSED_THROUGH: [&str; 5] = [
+const PASSED_THROUGH: [&str; 8] = [
     "APP_KEY",
     "APP_CIPHER",
     "APP_PREVIOUS_KEYS",
     orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV,
-    "ORBIT_FACTORY_OSV_QUERY_URL",
+    "ORBIT_TASKS_OSV_QUERY_URL",
+    "ORBIT_TASKS_NPM_REGISTRY",
+    "ORBIT_TASKS_COMPOSER_REGISTRY",
+    "ORBIT_TASKS_CARGO_INDEX",
 ];
 
 #[cfg(test)]
@@ -1574,6 +1577,42 @@ mod tests {
                     .to_string()
                     .contains("node.removing")
             );
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn factory_disabled_policy_preserved_on_tasks_fold() {
+        use crate::db::{extensions, sql};
+
+        let (dir, app) = scratch("fold-factory");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            sql("INSERT INTO projects (id, name, slug, code, type, source_access, created_at, updated_at)
+                 VALUES (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't'),
+                        (2, 'Blog', 'blog', 'BLG', 'laravel-app', 'none', 't', 't')")
+                .unwrap().statement().await.unwrap();
+            sql("INSERT INTO factory_project_settings (project_id, auto_merge, maintenance)
+                 VALUES (1, 'on', 'on'), (2, 'off', 'on')")
+                .unwrap().statement().await.unwrap();
+            extensions::set("ai-router", true).await.unwrap();
+            extensions::set("tasks", true).await.unwrap();
+            extensions::set("factory", true).await.unwrap();
+
+            // First upgrade with Factory enabled, then replay the upgrade without its switch.
+            for expected in ["on", "off"] {
+                sql("DELETE FROM migrations WHERE migration = '2026_12_23_970000_fold_factory_into_tasks'")
+                    .unwrap().statement().await.unwrap();
+                migrate().await.unwrap();
+                assert_eq!(extensions::enabled().await.unwrap(), ["ai-router", "tasks"]);
+                let settings = sql("SELECT auto_merge, maintenance FROM factory_project_settings ORDER BY project_id")
+                    .unwrap().select().await.unwrap();
+                assert_eq!(settings.len(), 2);
+                for (row, auto_merge) in settings.iter().zip([expected, "off"]) {
+                    assert_eq!(row.try_get::<String>(0).unwrap(), auto_merge);
+                    assert_eq!(row.try_get::<String>(1).unwrap(), expected);
+                }
+            }
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

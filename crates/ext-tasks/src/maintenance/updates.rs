@@ -28,13 +28,13 @@ impl Registries {
     pub(super) fn from_env(env: &laravel::config::Env) -> Self {
         Self {
             npm: env
-                .get("ORBIT_FACTORY_NPM_REGISTRY")
+                .get("ORBIT_TASKS_NPM_REGISTRY")
                 .unwrap_or_else(|| "https://registry.npmjs.org".to_owned()),
             composer: env
-                .get("ORBIT_FACTORY_COMPOSER_REGISTRY")
+                .get("ORBIT_TASKS_COMPOSER_REGISTRY")
                 .unwrap_or_else(|| "https://repo.packagist.org".to_owned()),
             cargo: env
-                .get("ORBIT_FACTORY_CARGO_INDEX")
+                .get("ORBIT_TASKS_CARGO_INDEX")
                 .unwrap_or_else(|| "https://index.crates.io".to_owned()),
         }
     }

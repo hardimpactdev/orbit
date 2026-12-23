@@ -46,7 +46,7 @@ async fn release_frees_the_claim_even_when_the_runner_restart_fails(_app: Applic
         .statement()
         .await
         .unwrap();
-    db.query("INSERT INTO projects (id) VALUES (1)")
+    db.query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
         .statement()
         .await
         .unwrap();

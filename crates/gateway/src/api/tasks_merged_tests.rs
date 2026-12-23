@@ -1,5 +1,5 @@
 //! A merged pull request ends its task (`task/publish-and-merge`), over the signed GitHub webhook with a fake node:
-//! - whoever merged it, at a head other than the recorded publication, with Factory off, and only once when GitHub
+//! - whoever merged it, at a head other than the recorded publication, with `auto_merge` off, and only once when GitHub
 //!   delivers the event twice; nothing is published, and a `publish_failed` flag is cleared by the end;
 //! - a task checkout at the recorded publication ends cleanly, although Station counts the commits Orbit pushed from
 //!   Gateway as unpushed;
@@ -9,7 +9,7 @@
 //! - a teardown that fails flags `cleanup_failed`, `task:cancel` is refused, and `task:complete` retries only the
 //!   cleanup, keeping `merged_at`;
 //! - Gateway start ends a task whose merge was recorded and whose end never ran;
-//! - a pull request merged into another branch than the default records nothing, with or without Factory, also across a
+//! - a pull request merged into another branch than the default records nothing, with or without `auto_merge`, also across a
 //!   Gateway start;
 //! - a task still at work when its pull request merges is not stopped: the merge is held, flagged, and ends with
 //!   `task:complete`; merged into the default branch at its recorded publication, it ends at once;
@@ -125,6 +125,55 @@ fn app() -> Application {
     app_with(Arc::default())
 }
 
+/// With auto-merge enabled, the queue reads the merged pull request back from GitHub after each delivery.
+#[derive(Default)]
+struct GitHubPull(std::sync::Mutex<Value>);
+
+fn auto_merge_app() -> Application {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+
+    let pull = Arc::new(GitHubPull::default());
+    let github = Router::new()
+        .route(
+            "/repos/acme/shop/installation",
+            get(|| async { Json(json!({"id": 5, "app_id": 77, "app_slug": "orbit-acme"})) }),
+        )
+        .route(
+            "/app/installations/5/access_tokens",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["repositories"], json!(["shop"]));
+                Json(json!({
+                    "token": "ghs_merge_fixture", "permissions": body["permissions"],
+                    "expires_at": (Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339()
+                }))
+            }),
+        )
+        .route(
+            &format!("/repos/acme/shop/pulls/{PR}"),
+            get({
+                let pull = Arc::clone(&pull);
+                move || async move { Json(pull.0.lock().unwrap().clone()) }
+            }),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move { axum::serve(listener, github).await.unwrap() });
+    crate::app::testing_builder(move |state| {
+        state.github_api = api.clone().into();
+        let agent = Agent::new(|kind, _| order(&AtomicBool::new(false), kind));
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+    .with_services(move |services| {
+        services.instance_as::<GitHubPull>(pull);
+    })
+    .create()
+}
+
 /// A test Gateway whose Station reports unsaved work in the task checkout while `dirty` is set.
 fn app_dirty(dirty: Arc<AtomicBool>) -> Application {
     crate::app::testing_builder(move |state| {
@@ -158,6 +207,15 @@ async fn merged_into(s: &TestState, head: &str, base: Option<&str>) -> Value {
     if let Some(base) = base {
         pull["base"] = json!({"ref": base, "sha": RECORDED});
     }
+    if let Ok(github) = laravel::resolve::<GitHubPull>().await {
+        let repo = json!({"id": 1, "full_name": "acme/shop"});
+        *github.0.lock().unwrap() = json!({
+            "number": PR, "node_id": "PR_304", "user": {"id": 18, "login": "author", "type": "User"},
+            "head": {"sha": head, "ref": "task-1-merged", "repo": repo},
+            "base": {"sha": RECORDED, "ref": base.unwrap_or("main"), "repo": repo},
+            "state": "closed", "draft": false, "merged": true, "merged_at": pull["merged_at"]
+        });
+    }
     let body = json!({
         "action": "closed",
         "repository": {"full_name": "acme/shop"},
@@ -190,13 +248,19 @@ async fn merged_into(s: &TestState, head: &str, base: Option<&str>) -> Value {
     serde_json::from_str(&response.text()).unwrap()
 }
 
-/// A Gateway with Tasks (and Factory when `factory`), the Project `shop` on GitHub through the App, and an online node.
-async fn gateway(app: &Application, factory: bool) -> (TestState, i64) {
+/// A Gateway with Tasks, the Project `shop` on GitHub through the App, and an online node.
+async fn gateway(app: &Application, auto_merge: bool) -> (TestState, i64) {
     let (s, project) = ready(app).await;
-    if factory {
-        let (status, body) =
-            call(&s, Method::POST, "/api/v1/extensions/factory/enable", None).await;
+    if auto_merge {
+        let (status, body) = call(
+            &s,
+            Method::PATCH,
+            "/api/v1/projects/shop",
+            Some(json!({"auto_merge":"on"})),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["auto_merge"], "on");
     }
     store_app_with_secret(TEST_KEY, Some(SECRET)).await;
     node(&s, NODE, "linux", true).await;
@@ -382,7 +446,7 @@ async fn parked(s: &TestState, instance: i64) {
 }
 
 /// Live task #114: a merge round's approval never became the recorded publication, so the task is flagged
-/// `publish_failed`, and a person merged the pull request at a newer head. With Factory off, the signed webhook ends the
+/// `publish_failed`, and a person merged the pull request at a newer head. With `auto_merge` off, the signed webhook ends the
 /// task without publishing anything, and GitHub's second delivery of the event changes nothing.
 #[laravel::test(app = app)]
 async fn a_merged_pull_request_ends_its_task_whoever_merged_it_and_at_any_head(app: Application) {
@@ -412,9 +476,9 @@ async fn a_merged_pull_request_ends_its_task_whoever_merged_it_and_at_any_head(a
     assert_eq!(show(&s, &json!(task)).await["status"], "completed");
 }
 
-/// The same with Factory on: the task still ends once.
-#[laravel::test(app = app)]
-async fn a_merged_pull_request_ends_its_task_with_factory_on(app: Application) {
+/// The same with `auto_merge` on: the task still ends once.
+#[laravel::test(app = auto_merge_app)]
+async fn a_merged_pull_request_ends_its_task_with_auto_merge_on(app: Application) {
     let (s, project) = gateway(&app, true).await;
     let (task, _) = published(project, "waiting_for_review", RECORDED).await;
     merged(&s, RECORDED).await;
@@ -883,10 +947,10 @@ async fn gateway_start_ends_a_held_task_whose_agents_finished(app: Application) 
 }
 
 /// A pull request merged into another branch than the Project's default (its base was retargeted) leaves the task as it
-/// is, with or without Factory, also across a Gateway start; the same pull request merged into the default branch ends
+/// is, with or without `auto_merge`, also across a Gateway start; the same pull request merged into the default branch ends
 /// it once.
-async fn merged_into_another_branch_leaves_the_task_open(app: &Application, factory: bool) {
-    let (s, project) = gateway(app, factory).await;
+async fn merged_into_another_branch_leaves_the_task_open(app: &Application, auto_merge: bool) {
+    let (s, project) = gateway(app, auto_merge).await;
     branch_from_main().await;
     let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
 
@@ -919,9 +983,9 @@ async fn a_pull_request_merged_into_another_branch_leaves_the_task_open(app: App
     merged_into_another_branch_leaves_the_task_open(&app, false).await;
 }
 
-/// Factory's merge queue records no merge of its own, so it cannot pass a retargeted merge the Tasks check refused.
-#[laravel::test(app = app)]
-async fn a_pull_request_merged_into_another_branch_leaves_the_task_open_with_factory_on(
+/// Queue admission must also respect the default branch check.
+#[laravel::test(app = auto_merge_app)]
+async fn a_pull_request_merged_into_another_branch_leaves_the_task_open_with_auto_merge_on(
     app: Application,
 ) {
     merged_into_another_branch_leaves_the_task_open(&app, true).await;

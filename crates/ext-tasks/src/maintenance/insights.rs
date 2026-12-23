@@ -250,7 +250,7 @@ pub(super) async fn show(
     if filters.project_id.is_some_and(|id| id < 1) {
         return Err(invalid());
     }
-    require_factory(&*host).await?;
+    require_tasks(&*host).await?;
     let deployed_by_release = host.gateway_release_projects().await?;
     let data = report(
         &host.database()?,
@@ -266,20 +266,20 @@ pub(super) async fn show(
     Ok(Json(Response { data }))
 }
 
-async fn require_factory(host: &dyn Host) -> HostResult<()> {
+async fn require_tasks(host: &dyn Host) -> HostResult<()> {
     if host.extension_enabled(crate::SLUG).await? {
         Ok(())
     } else {
         Err(Refusal::conflict(
             "extension.disabled",
-            "The Factory extension is disabled.",
+            "The Tasks extension is disabled.",
         ))
     }
 }
 
 fn read_failed(error: &laravel::Error) -> Refusal {
-    tracing::error!(%error, "Could not read Factory task insights");
-    Refusal::new(500, "internal", "Could not read Factory task insights.")
+    tracing::error!(%error, "Could not read task insights");
+    Refusal::new(500, "internal", "Could not read task insights.")
 }
 
 pub(super) struct Summarizer;
@@ -292,7 +292,7 @@ impl TaskInsights for Summarizer {
         window: Range<DateTime<Utc>>,
     ) -> BoxFuture<'a, HostResult<Vec<ProjectTaskInsights>>> {
         Box::pin(async move {
-            require_factory(host).await?;
+            require_tasks(host).await?;
             summarize(&host.database()?, project_id, window)
                 .await
                 .map_err(|error| read_failed(&error))
