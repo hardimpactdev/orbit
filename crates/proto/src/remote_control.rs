@@ -1,5 +1,5 @@
 //! Remote Control connect tokens: the short-lived, single-use proof that the Hub approved one viewer connection to a
-//! macOS Instance's screen and input.
+//! macOS Instance's or host's screen and input. Hosts use [`verify_node`] for v2.
 //!
 //! The Hub issues a token from `POST /api/v1/instances/{instance}/remote-control/token` (`remote-control:token`) and
 //! signs it with an ed25519 key derived from its NATS seed. The guest never calls the Hub: it holds only the matching
@@ -21,8 +21,12 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The only claims version this verifier reads.
+/// The claims version for a VM guest.
 pub const VERSION: u8 = 1;
+/// The claims version for a macOS host.
+pub const NODE_VERSION: u8 = 2;
+/// Remote Control listens on this port on the host's WireGuard address.
+pub const HOST_PORT: u16 = 3780;
 
 /// How long a token lasts after the Hub issues it, in seconds.
 pub const LIFETIME_SECS: i64 = 60;
@@ -66,6 +70,20 @@ pub struct Claims {
     pub jti: String,
 }
 
+/// A v2 host connection. The viewer is still `node`, as in [`Claims`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeClaims {
+    pub v: u8,
+    pub target_node: String,
+    pub node: String,
+    pub wireguard_ip: String,
+    pub scope: Scope,
+    pub iat: i64,
+    pub exp: i64,
+    pub jti: String,
+}
+
 /// Why [`verify`] refused a token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejection {
@@ -79,6 +97,8 @@ pub enum Rejection {
     UnknownScope,
     /// The token names another Instance.
     WrongInstance,
+    /// The token names another host.
+    WrongNode,
     /// The token is more than [`CLOCK_SKEW_SECS`] past its `exp`.
     Expired,
 }
@@ -91,6 +111,7 @@ impl std::fmt::Display for Rejection {
             Self::UnknownVersion => "unknown remote control token version",
             Self::UnknownScope => "unknown remote control token scope",
             Self::WrongInstance => "remote control token names another instance",
+            Self::WrongNode => "remote control token names another node",
             Self::Expired => "remote control token expired",
         })
     }
@@ -101,6 +122,15 @@ impl std::error::Error for Rejection {}
 /// Encodes signed claims as a token: `body.signature`. `sign` signs the body's ASCII bytes and returns the 64-byte
 /// ed25519 signature. The Hub signs; this crate holds no private key.
 pub fn encode(claims: &Claims, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> String {
+    encode_signed(claims, sign)
+}
+
+/// Encodes v2 host claims with the same signature and framing as [`encode`].
+pub fn encode_node(claims: &NodeClaims, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> String {
+    encode_signed(claims, sign)
+}
+
+fn encode_signed(claims: &impl Serialize, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> String {
     let body = URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(claims).unwrap_or_else(|_| unreachable!("claims always serialize")),
     );
@@ -117,6 +147,42 @@ pub fn verify(
     instance_id: i64,
     now: i64,
 ) -> Result<Claims, Rejection> {
+    let claims: Claims = verified_claims(token, public_key, VERSION)?;
+    if claims.instance_id != instance_id {
+        return Err(Rejection::WrongInstance);
+    }
+    check_expiry(claims.exp, now)?;
+    Ok(claims)
+}
+
+/// Verifies a host token offline. As with [`verify`], the consumer must remember accepted
+/// `jti` values through expiry plus [`CLOCK_SKEW_SECS`] to enforce single use.
+pub fn verify_node(
+    token: &str,
+    public_key: &[u8; 32],
+    target_node: &str,
+    now: i64,
+) -> Result<NodeClaims, Rejection> {
+    let claims: NodeClaims = verified_claims(token, public_key, NODE_VERSION)?;
+    if claims.target_node != target_node {
+        return Err(Rejection::WrongNode);
+    }
+    check_expiry(claims.exp, now)?;
+    Ok(claims)
+}
+
+fn check_expiry(exp: i64, now: i64) -> Result<(), Rejection> {
+    if now > exp.saturating_add(CLOCK_SKEW_SECS) {
+        return Err(Rejection::Expired);
+    }
+    Ok(())
+}
+
+fn verified_claims<T: serde::de::DeserializeOwned>(
+    token: &str,
+    public_key: &[u8; 32],
+    version: u8,
+) -> Result<T, Rejection> {
     let (body, signature) = token.split_once('.').ok_or(Rejection::Malformed)?;
     let signature: [u8; 64] = URL_SAFE_NO_PAD
         .decode(signature)
@@ -130,21 +196,14 @@ pub fn verify(
         .decode(body)
         .map_err(|_| Rejection::Malformed)?;
     let value: Value = serde_json::from_slice(&body).map_err(|_| Rejection::Malformed)?;
-    if value.get("v").and_then(Value::as_u64) != Some(u64::from(VERSION)) {
+    if value.get("v").and_then(Value::as_u64) != Some(u64::from(version)) {
         return Err(Rejection::UnknownVersion);
     }
     if serde_json::from_value::<Scope>(value.get("scope").cloned().unwrap_or(Value::Null)).is_err()
     {
         return Err(Rejection::UnknownScope);
     }
-    let claims: Claims = serde_json::from_value(value).map_err(|_| Rejection::Malformed)?;
-    if claims.instance_id != instance_id {
-        return Err(Rejection::WrongInstance);
-    }
-    if now > claims.exp.saturating_add(CLOCK_SKEW_SECS) {
-        return Err(Rejection::Expired);
-    }
-    Ok(claims)
+    serde_json::from_value(value).map_err(|_| Rejection::Malformed)
 }
 
 /// The guest port Remote Control listens on. Technician forwards the Instance's reserved Remote Control host port to it
@@ -241,6 +300,59 @@ mod tests {
 
     fn public(key: &SigningKey) -> [u8; 32] {
         key.verifying_key().to_bytes()
+    }
+
+    #[test]
+    fn v1_signed_bytes_are_stable() {
+        use sha2::{Digest, Sha256};
+        // Pin every byte without storing or printing a bearer token.
+        let digest = Sha256::digest(sign(&key(7), &claims()));
+        assert_eq!(
+            format!("{digest:x}"),
+            "a849dbfbc98890743ed4e03e739343bec67c2a91a0880be736dd5104a2cce9da"
+        );
+    }
+
+    #[test]
+    fn host_and_guest_tokens_are_disjoint() {
+        let key = key(7);
+        let public = public(&key);
+        let v1 = claims();
+        let host = NodeClaims {
+            v: NODE_VERSION,
+            target_node: "mini".into(),
+            node: v1.node.clone(),
+            wireguard_ip: v1.wireguard_ip.clone(),
+            scope: v1.scope,
+            iat: NOW,
+            exp: v1.exp,
+            jti: v1.jti.clone(),
+        };
+        let token = encode_node(&host, |body| key.sign(body).to_bytes());
+        let last = host.exp + CLOCK_SKEW_SECS;
+        assert_eq!(verify_node(&token, &public, "mini", last), Ok(host.clone()));
+        assert_eq!(
+            verify_node(&token, &public, "mini", last + 1),
+            Err(Rejection::Expired)
+        );
+        assert_eq!(
+            verify_node(&token, &public, "studio", NOW),
+            Err(Rejection::WrongNode)
+        );
+        assert_eq!(
+            verify(&token, &public, 263, NOW),
+            Err(Rejection::UnknownVersion)
+        );
+        assert_eq!(
+            verify_node(&sign(&key, &v1), &public, "mini", NOW),
+            Err(Rejection::UnknownVersion)
+        );
+        let mut mixed = json!(host);
+        mixed["instance_id"] = json!(263);
+        assert_eq!(
+            verify_node(&sign_json(&key, &mixed), &public, "mini", NOW),
+            Err(Rejection::Malformed)
+        );
     }
 
     #[test]
@@ -349,8 +461,7 @@ mod tests {
         ] {
             assert_eq!(
                 verify(bad, &public(&key), 263, NOW),
-                Err(Rejection::Malformed),
-                "{bad}"
+                Err(Rejection::Malformed)
             );
         }
     }

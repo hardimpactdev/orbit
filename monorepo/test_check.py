@@ -347,12 +347,14 @@ class StrictRun(unittest.TestCase):
             cargo.parent.mkdir(parents=True)
             # A failing executable distinguishes finding Cargo from skipping metadata.
             cargo.symlink_to(check.shutil.which("false"))
-            run = subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), "plan",
-                                  "--paths", "crates/gateway/src/main.rs"], capture_output=True, text=True,
-                                 env={"HOME": home, "PATH": home})
-        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
-        self.assertIn("cargo metadata --locked", run.stdout)
-        self.assertIn("exited 1", run.stdout)
+            for path in ("crates/agent/src/main.rs", "crates/gateway/src/main.rs"):
+                with self.subTest(path=path):
+                    run = subprocess.run(
+                        [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "plan", "--paths", path],
+                        capture_output=True, text=True, env={"HOME": home, "PATH": home})
+                    self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+                    self.assertIn("cannot plan the checks: cargo metadata --locked", run.stdout)
+                    self.assertIn("exited 1", run.stdout)
 
     def test_a_missing_cargo_fails_planning_clearly(self):
         with tempfile.TemporaryDirectory() as home:
@@ -672,11 +674,11 @@ class ApiDrift(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             check.cmd_api_drift()
-        self.assertIn("generated: 13; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
-        self.assertIn("listed: 47", out.getvalue())
+        self.assertIn("generated: 14; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
+        self.assertIn("listed: 48", out.getvalue())
         # Every `contract` id in conn-gateway-api's operations.txt is defined in contracts/gateway-operations.
         # Hub also defines operations that Conn does not list or generates from OpenAPI
-        # (remote-control-token), so only the contract ids must be a subset.
+        # (remote-control-token and remote-control-node-token), so only the contract ids must be a subset.
         self.assertLessEqual({"conn-environment-session", "operation-show", "instance-wake", "conn-me"},
                              check.shared_operation_ids())
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())

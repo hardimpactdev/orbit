@@ -54,6 +54,7 @@ impl Refusal {
             Self::Token(Rejection::BadSignature) => "bad_signature",
             Self::Token(Rejection::UnknownVersion) => "unknown_version",
             Self::Token(Rejection::UnknownScope) => "unknown_scope",
+            Self::Token(Rejection::WrongNode) => "wrong_node",
             Self::Token(Rejection::WrongInstance) => "wrong_instance",
             Self::Token(Rejection::Expired) => "expired",
             Self::BeforeStart => "issued_before_start",

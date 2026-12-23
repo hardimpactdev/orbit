@@ -3,14 +3,15 @@
 
 use std::{
     cell::RefCell,
-    net::IpAddr,
+    collections::VecDeque,
+    net::{IpAddr, TcpListener, UdpSocket},
     os::{linux::net::SocketAddrExt, unix::net::UnixDatagram},
     rc::Rc,
 };
 
 use orbit_agent_vpn::dns::{
     probe,
-    stand_in::{Source, StandIn},
+    stand_in::{self, Source, StandIn},
     verify_answers,
 };
 
@@ -405,6 +406,7 @@ fn reserve_port() -> (u16, UnixDatagram) {
 struct Loopback {
     file: ZoneFile,
     port: u16,
+    reserved: VecDeque<(UdpSocket, TcpListener)>,
     servers: Vec<StandIn>,
     _port_guard: UnixDatagram,
     staged: bool,
@@ -419,6 +421,7 @@ impl Loopback {
         Self {
             file: file.clone(),
             port,
+            reserved: VecDeque::new(),
             servers: Vec::new(),
             _port_guard: guard,
             staged: false,
@@ -454,8 +457,12 @@ impl Service for Loopback {
                 Some(zone) => Source::Fixed(zone.clone()),
                 None => Source::File(self.file.path().to_owned()),
             };
-            let server = StandIn::serve(SocketAddr::new(address, self.port), source)
-                .map_err(|e| format!("bind {address}: {e}"))?;
+            let server = match self.reserved.pop_front() {
+                Some((udp, tcp)) => StandIn::serve_on(udp, tcp, source),
+                None => StandIn::serve(SocketAddr::new(address, self.port), source),
+            }
+            .map_err(|e| format!("bind {address}: {e}"))?;
+            assert_eq!(server.address(), SocketAddr::new(address, self.port));
             self.servers.push(server);
         }
         Ok(())
@@ -513,8 +520,7 @@ fn technician_holds(port: u16) -> bool {
 /// Check both the WireGuard and LAN loopback addresses used by the stand-ins.
 fn port_is_free(port: u16) -> bool {
     ["127.0.0.1", "127.0.0.2"].into_iter().all(|address| {
-        std::net::UdpSocket::bind((address, port)).is_ok()
-            && std::net::TcpListener::bind((address, port)).is_ok()
+        UdpSocket::bind((address, port)).is_ok() && TcpListener::bind((address, port)).is_ok()
     })
 }
 
@@ -530,10 +536,17 @@ fn cold_dns_install_starts_standalone_service_on_first_zone() {
         Ok((Outcome::NoZone, false))
     );
     assert!(!service.serving(), "a deferred install starts nothing");
-    assert!(port_is_free(port));
 
+    // Prove both transports are free after deferral, then hand the same sockets to the service.
+    // A concurrent fork can retain a copy until exec, so closing and rebinding would race.
     let zone = dual("127.0.0.1", "127.0.0.2", "10.6.0.2");
+    for address in zone.listeners() {
+        let sockets = stand_in::bind(SocketAddr::new(address, port)).unwrap();
+        service.reserved.push_back(sockets);
+    }
+    let _inherited_udp = service.reserved[0].0.try_clone().unwrap();
     let out = publish(&mut service, &file, zone.clone()).unwrap();
+    assert_eq!(service.port, port);
     assert_eq!(out["served_by"], "orbit-dns");
     assert_eq!(out["started"], true);
     assert_eq!(out["digest"], zone.digest());

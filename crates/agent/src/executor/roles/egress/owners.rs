@@ -38,7 +38,17 @@ struct Publisher {
 #[derive(Default)]
 struct Session {
     token: Arc<()>,
-    current: Option<(Snapshot, fs::File)>,
+    current: Option<(Snapshot, RevisionLock)>,
+}
+
+struct RevisionLock(fs::File);
+
+impl Drop for RevisionLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the file open until exec. Revoke the
+        // revision immediately, even while a child holds that descriptor.
+        let _ = self.0.unlock();
+    }
 }
 
 struct Subscription<'a>(&'a Publisher);
@@ -148,7 +158,7 @@ struct Snapshot {
 impl Snapshot {
     /// Keep the previous lock until the replacement marker is locked. A
     /// reader that straddles the two renames will see a revision mismatch.
-    fn commit(&mut self) -> anyhow::Result<fs::File> {
+    fn commit(&mut self) -> anyhow::Result<RevisionLock> {
         self.list.revision = self
             .list
             .revision
@@ -163,7 +173,7 @@ impl Snapshot {
             .write(&path, self.list.revision.to_string().as_bytes())?;
         let marker = fs::File::open(path)?;
         marker.try_lock()?;
-        Ok(marker)
+        Ok(RevisionLock(marker))
     }
 }
 
@@ -634,6 +644,12 @@ mod tests {
         let session = publisher.subscribe();
         publish_entries(&publisher, dir.path(), BOTH);
         assert_eq!(resolve(dir.path(), peer).await, Identity::Instance(7));
+        // Model a concurrent fork holding the old marker open until exec.
+        let _inherited = {
+            let guard = publisher.session();
+            let (_, RevisionLock(marker)) = guard.as_ref().unwrap().current.as_ref().unwrap();
+            marker.try_clone().unwrap()
+        };
         drop(session);
 
         let start = tokio::time::Instant::now();
