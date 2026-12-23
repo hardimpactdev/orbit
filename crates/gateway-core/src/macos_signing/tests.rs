@@ -8,10 +8,14 @@ use chrono::Utc;
 use data_encoding::HEXLOWER;
 use laravel::Application;
 use orbit_proto::macos_signing::{
-    ACTION_TIMEOUT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper, OutputObjectRef,
-    SIGNING_HOST, Sha256Hex, TRANSFER_TIMEOUT, TRUSTED_TEAM_ID,
+    ACTION_TIMEOUT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper,
+    MACOS_APP_SIGN_CAPABILITY, OutputObjectRef, Sha256Hex, TRANSFER_TIMEOUT,
 };
+use orbit_proto::state::KnownRoles;
 use orbit_proto::{ActionError, action, object};
+
+const SIGNING_HOST: &str = "signer-mac";
+const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -95,6 +99,14 @@ async fn state_with_agent(app: &Application, agent: Arc<Agent>) -> (AppState, Ar
     let ts = state(app).await;
     let mut s = (*ts).clone();
     s.bus = Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(Arc::clone(&agent)));
+    s.node_states.record_known_roles(
+        SIGNING_HOST,
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec![MACOS_APP_SIGN_CAPABILITY.to_owned()],
+            apple_signing_team_id: Some(TRUSTED_TEAM_ID.to_owned()),
+        },
+    );
     (s, agent)
 }
 
@@ -163,8 +175,6 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     let station = ReleaseTarget::AgentStation.policy();
     assert_eq!(station.id, "agent-station");
     assert_eq!(station.repository, "hardimpactdev/orbit");
-    assert_eq!(station.signing_node, "mini");
-    assert_eq!(station.team_id, "9SVJ4SYB9B");
     assert_eq!(station.certificate_class, "Developer ID Application");
     assert_eq!(station.developer_id_ca_oid, "1.2.840.113635.100.6.2.6");
     assert_eq!(
@@ -185,8 +195,10 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert!(ReleaseTarget::AgentStation.is_release_signing_enabled());
     station.verify_requirements().expect("station policy valid");
     assert_eq!(
-        station.designated_requirement(),
-        r#"anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+        station.designated_requirement(TRUSTED_TEAM_ID),
+        format!(
+            r#"anchor apple generic and identifier "com.nckrtl.conn-server" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{TRUSTED_TEAM_ID}""#
+        )
     );
 
     // Commander is operable only via ApprovedRelease::new_commander with a verified
@@ -194,8 +206,6 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     let commander = ReleaseTarget::Commander.policy();
     assert_eq!(commander.id, "commander");
     assert_eq!(commander.repository, "hardimpactdev/orbit");
-    assert_eq!(commander.signing_node, "mini");
-    assert_eq!(commander.team_id, "9SVJ4SYB9B");
     assert_eq!(commander.certificate_class, "Developer ID Application");
     assert_eq!(commander.bundle, ApprovedBundle::ConnGpui);
     assert_eq!(commander.bundle_name(), "Commander.app");
@@ -340,8 +350,6 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
 
     let remote = ReleaseTarget::RemoteControl.policy();
     remote.verify_requirements().unwrap();
-    assert_eq!(remote.signing_node, "mini");
-    assert_eq!(remote.team_id, "9SVJ4SYB9B");
     assert_eq!(remote.bundle_id(), "dev.hardimpact.orbit.remote-control");
     assert_eq!(
         remote.helper_layouts,
@@ -359,8 +367,6 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     let orbit = ReleaseTarget::OrbitApp.policy();
     assert_eq!(orbit.id, "orbit-app");
     assert_eq!(orbit.repository, "hardimpactdev/orbit");
-    assert_eq!(orbit.signing_node, "mini");
-    assert_eq!(orbit.team_id, "9SVJ4SYB9B");
     assert_eq!(orbit.bundle, ApprovedBundle::Orbit);
     assert_eq!(orbit.bundle_name(), "Orbit.app");
     assert_eq!(orbit.bundle_id(), "dev.hardimpact.orbit");
@@ -1712,8 +1718,6 @@ fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
     let tech = BinaryTarget::DarwinTechnician.policy();
     assert_eq!(tech.id, "darwin-technician");
     assert_eq!(tech.repository, "hardimpactdev/orbit");
-    assert_eq!(tech.signing_node, "mini");
-    assert_eq!(tech.team_id, "9SVJ4SYB9B");
     assert_eq!(tech.certificate_class, "Developer ID Application");
     assert_eq!(tech.binary, ApprovedBinary::DarwinTechnician);
     assert_eq!(tech.binary_name(), "orbit-agent");
@@ -1723,8 +1727,10 @@ fn darwin_technician_policy_and_binding_validation_keep_commander_refused() {
     tech.verify_requirements()
         .expect("darwin technician policy valid");
     assert_eq!(
-        tech.designated_requirement(),
-        r#"anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "9SVJ4SYB9B""#
+        tech.designated_requirement(TRUSTED_TEAM_ID),
+        format!(
+            r#"anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "{TRUSTED_TEAM_ID}""#
+        )
     );
 
     let digest = sha256_hex(UNSIGNED_TAR_GZ);
@@ -3020,8 +3026,6 @@ fn chromium_static_policy_and_binding_validation_stay_closed_and_independent_of_
     let policy = ChromiumTarget::CefFrameworkArm64.policy();
     assert_eq!(policy.id, "chromium-cef-arm64");
     assert_eq!(policy.repository, APPROVED_REPOSITORY);
-    assert_eq!(policy.signing_node, APPROVED_SIGNING_NODE);
-    assert_eq!(policy.team_id, APPROVED_TEAM_ID);
     assert_eq!(policy.certificate_class, APPROVED_CERTIFICATE_CLASS);
     assert_eq!(policy.chromium, ApprovedChromium::CefFrameworkArm64);
     assert_eq!(policy.cef_version(), CEF_VERSION);
@@ -3639,6 +3643,7 @@ fn commander_release_binds_exactly_one_helper_layout_into_order_and_operation_in
         validate_sign_order(&artifact, &order).expect("order matches approved release");
         let op_input = build_operation_input(
             &artifact,
+            TRUSTED_TEAM_ID,
             &input.object,
             &input.sha256,
             input.bytes,
@@ -4053,12 +4058,11 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
     assert_eq!(found.binary_sha256(), &sha256_hex(SIGNED_AGENT_BIN));
     assert_ne!(found.archive_sha256(), found.binary_sha256());
 
-    // Static policy binds team, identifier, binary name, certificate class, OIDs, and DR.
+    // Static policy binds identifier, binary name, certificate class, OIDs, and DR.
     let policy = found.binary_policy().expect("legacy binary policy");
     assert_eq!(policy.binary, ApprovedBinary::DarwinTechnician);
     assert_eq!(policy.binary_name(), "orbit-agent");
     assert_eq!(policy.identifier(), "dev.hardimpact.orbit-agent");
-    assert_eq!(policy.team_id, TRUSTED_TEAM_ID);
     assert_eq!(policy.certificate_class, APPROVED_CERTIFICATE_CLASS);
     assert_eq!(policy.developer_id_ca_oid, APPROVED_DEVELOPER_ID_CA_OID);
     assert_eq!(
@@ -4066,10 +4070,10 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
         APPROVED_DEVELOPER_ID_APPLICATION_OID
     );
     assert_eq!(
-        policy.designated_requirement(),
+        policy.designated_requirement(TRUSTED_TEAM_ID),
         BinaryTarget::DarwinTechnician
             .policy()
-            .designated_requirement()
+            .designated_requirement(TRUSTED_TEAM_ID)
     );
 
     // Debug output must expose neither private storage paths nor raw archive bytes.

@@ -29,6 +29,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ios_release as R  # noqa: E402
 
 # Deliberate canary secrets that must NEVER appear in any output, state, or error message.
+TEST_TEAM_ID = "TEAMID1234"
+TEST_APP_IDENTIFIER = f"{TEST_TEAM_ID}.{R.BUNDLE_ID}"
+TEST_HOST = "workstation-mac"
+TEST_DEVICE_NAME = "dev-iphone"
+TEST_CONFIG_DIR = "ios-signing"
 CANARY_UDID = "00008130-0011223344556677"
 CANARY_CORE_ID = "11112222-3333-4444-5555-666677778888"
 CANARY_CERT_CN = "Apple Development: Canary Maintainer (CANARYMEM1)"
@@ -77,7 +82,7 @@ def _der_utc(dt: datetime) -> bytes:
 def build_der_cert(
     *,
     cn: str = CANARY_CERT_CN,
-    ou: str = R.TEAM_ID,
+    ou: str = TEST_TEAM_ID,
     not_before: datetime = FIXED_NOW - timedelta(days=30),
     not_after: datetime = FIXED_NOW + timedelta(days=300),
     serial: int = 1,
@@ -328,10 +333,10 @@ class OfflineHarness:
         os.chmod(root, 0o700)
         self.home = root / "home"
         self.home.mkdir(mode=0o700)
-        self.config_dir = self.home / ".config" / "conn-ios-signing"
+        self.config_dir = self.home / ".config" / TEST_CONFIG_DIR
         self.config_dir.parent.mkdir(mode=0o700, parents=True)
         self.config_dir.mkdir(mode=0o700)
-        self.state_dir = self.home / ".local" / "state" / "conn-ios-signing"
+        self.state_dir = self.home / ".local" / "state" / TEST_CONFIG_DIR
         self.keychain = self.home / "Library" / "Keychains" / "login.keychain-db"
         self.keychain.parent.mkdir(mode=0o700, parents=True)
         self.keychain.write_bytes(b"fake-login-keychain")
@@ -358,9 +363,9 @@ class OfflineHarness:
         # Keep legacy Conn.xcent with get-task-allow=true beside Conn-Release.xcent to prove
         # automated release reads Conn-Release.xcent and preserves legacy Conn.xcent untouched.
         self.legacy_xcent_bytes = plistlib.dumps({
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
-            "keychain-access-groups": [R.APP_IDENTIFIER],
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
+            "keychain-access-groups": [TEST_APP_IDENTIFIER],
             "get-task-allow": True,
         }, fmt=plistlib.FMT_XML)
         legacy = self.config_dir / "Conn.xcent"
@@ -373,9 +378,9 @@ class OfflineHarness:
 
     def write_xcent(self, entitlements: dict[str, object] | None = None, *, mode: int = 0o600) -> Path:
         data = entitlements if entitlements is not None else {
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
-            "keychain-access-groups": [R.APP_IDENTIFIER],
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
+            "keychain-access-groups": [TEST_APP_IDENTIFIER],
         }
         p = self.config_dir / R.RELEASE_XCENT_FILENAME
         p.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML))
@@ -387,19 +392,19 @@ class OfflineHarness:
             "UUID": CANARY_PROFILE_UUID,
             "Name": CANARY_PROFILE_NAME,
             "AppIDName": "Conn iOS Dev Secret",
-            "ApplicationIdentifierPrefix": [R.TEAM_ID],
-            "TeamIdentifier": [R.TEAM_ID],
+            "ApplicationIdentifierPrefix": [TEST_TEAM_ID],
+            "TeamIdentifier": [TEST_TEAM_ID],
             "Platform": ["iOS"],
             "CreationDate": FIXED_NOW - timedelta(days=10),
             "ExpirationDate": FIXED_NOW + timedelta(days=180),
             "ProvisionedDevices": [CANARY_UDID, CANARY_OTHER_UDID],
             "DeveloperCertificates": [self.cert_der],
             "Entitlements": {
-                "application-identifier": R.APP_IDENTIFIER,
-                "com.apple.developer.team-identifier": R.TEAM_ID,
+                "application-identifier": TEST_APP_IDENTIFIER,
+                "com.apple.developer.team-identifier": TEST_TEAM_ID,
                 "aps-environment": "development",  # tolerated in the profile, never in the app
                 # Real Apple iOS profiles include literal com.apple.token alongside TEAM.*
-                "keychain-access-groups": [f"{R.TEAM_ID}.*", "com.apple.token"],
+                "keychain-access-groups": [f"{TEST_TEAM_ID}.*", "com.apple.token"],
                 "get-task-allow": True,
             },
         }
@@ -420,7 +425,7 @@ class OfflineHarness:
     def write_polar_pin(self, overrides: dict[str, object] | None = None, *, mode: int = 0o600) -> Path:
         pin: dict[str, object] = {
             "schema": 1,
-            "deviceName": "Polar",
+            "deviceName": TEST_DEVICE_NAME,
             "udid": CANARY_UDID,
             "coreDeviceIdentifier": CANARY_CORE_ID,
             "platform": "iOS",
@@ -446,8 +451,8 @@ class OfflineHarness:
 
     def reset_fake_state(self) -> None:
         self.set_fake("vmm_present", "0\n")
-        self.set_fake("local_hostname", "nick\n")
-        self.set_fake("short_hostname", "nick\n")
+        self.set_fake("local_hostname", f"{TEST_HOST}\n")
+        self.set_fake("short_hostname", f"{TEST_HOST}\n")
         self.set_fake("cms_rc", "0")
         self.set_fake(
             "find_identity_out",
@@ -465,7 +470,7 @@ class OfflineHarness:
                 f"Authority={CANARY_CERT_CN}",
                 "Authority=Apple Worldwide Developer Relations Certification Authority",
                 "Authority=Apple Root CA",
-                f"TeamIdentifier={R.TEAM_ID}",
+                f"TeamIdentifier={TEST_TEAM_ID}",
             ]) + "\n",
         )
         self.set_fake("codesign_entitlements_override", "")
@@ -490,7 +495,7 @@ class OfflineHarness:
         *,
         identifier: str = CANARY_CORE_ID,
         udid: str = CANARY_UDID,
-        name: str = "Polar",
+        name: str = TEST_DEVICE_NAME,
         boot_state: str = "booted",
         dev_mode: int = 1,
         product_family: str | None = "iPhone",
@@ -606,6 +611,9 @@ class OfflineHarness:
         platform: str = "darwin",
         now_utc: datetime = FIXED_NOW,
         quick_timeout_seconds: int = R.TOOL_TIMEOUT_QUICK,
+        team_id: str = TEST_TEAM_ID,
+        device_name: str = TEST_DEVICE_NAME,
+        expected_udid: str | None = None,
     ) -> R.RuntimeConfig:
         return R.RuntimeConfig(
             platform=platform,
@@ -622,6 +630,9 @@ class OfflineHarness:
             scutil_bin=self.bin_dir / "scutil",
             sysctl_bin=self.bin_dir / "sysctl",
             hostname_bin=self.bin_dir / "hostname",
+            team_id=team_id,
+            device_name=device_name,
+            expected_udid=expected_udid,
             now_utc=now_utc,
             quick_timeout_seconds=quick_timeout_seconds,
             extra_subprocess_env={
@@ -986,12 +997,12 @@ class TestIosPolarRelease(unittest.TestCase):
     def test_accepts_xcent_with_explicit_false_and_private_parent_dir_staging_and_connecting_tunnel(self) -> None:
         h = self.make_harness()
         h.write_xcent({
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
-            "keychain-access-groups": [R.APP_IDENTIFIER],
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
+            "keychain-access-groups": [TEST_APP_IDENTIFIER],
             "get-task-allow": False,
         })
-        # Paired Polar reporting connection.state="connecting" wakes cleanly via pinned info apps
+        # Paired device reporting connection.state="connecting" wakes cleanly via pinned info apps
         h.set_devices([h.make_device(conn_state="connecting")])
         # Artifact is 0644 inside a 0700 private staging directory -> accepted
         art, ev, sha = h.stage_release(version="0.1.0", build="145", artifact_mode=0o644, evidence_mode=0o644)
@@ -1003,9 +1014,9 @@ class TestIosPolarRelease(unittest.TestCase):
         # Conn registers for no push, so a profile that grants no aps-environment is enough.
         h = self.make_harness()
         h.write_profile({"Entitlements": {
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
-            "keychain-access-groups": [f"{R.TEAM_ID}.*", "com.apple.token"],
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
+            "keychain-access-groups": [f"{TEST_TEAM_ID}.*", "com.apple.token"],
             "get-task-allow": True,
         }})
         art, ev, sha = h.stage_release(version="0.1.0", build="145")
@@ -1015,7 +1026,7 @@ class TestIosPolarRelease(unittest.TestCase):
 
     # ---- Host & filesystem safety refusals ----
 
-    def test_refuses_non_nick_host_and_vm(self) -> None:
+    def test_refuses_non_physical_host_and_hostname_mismatch(self) -> None:
         h = self.make_harness()
         art, ev, sha = h.stage_release()
         code, res = R.execute_release(
@@ -1029,11 +1040,22 @@ class TestIosPolarRelease(unittest.TestCase):
         self.assertEqual(res["error_code"], "host_refused")
 
         h.set_fake("vmm_present", "0\n")
-        h.set_fake("local_hostname", "mini\n")
+        h.set_fake("local_hostname", "other-mac\n")
         code, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "host_refused")
         self.assertNotIn("codesign ", h.read_log())
         self.assertNotIn("devicectl", h.read_log())
+
+        # Expected UDID mismatch from root-owned policy is refused before signing/install
+        h.set_fake("local_hostname", f"{TEST_HOST}\n")
+        code, res = R.execute_release(
+            artifact_path=art,
+            evidence_path=ev,
+            expected_sha256=sha,
+            ctx=h.runtime(expected_udid=CANARY_OTHER_UDID),
+        )
+        self.assertEqual(code, R.EXIT_ERROR)
+        self.assertEqual(res["error_code"], "polar_config_invalid")
 
     def test_refuses_symlink_redirection_and_non_private_permissions(self) -> None:
         h = self.make_harness()
@@ -1096,9 +1118,9 @@ class TestIosPolarRelease(unittest.TestCase):
         self.assertEqual(res["error_code"], "profile_refused")
 
         h.write_profile({"Entitlements": {
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
-            "keychain-access-groups": [R.APP_IDENTIFIER],
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
+            "keychain-access-groups": [TEST_APP_IDENTIFIER],
             "com.apple.developer.icloud-services": ["CloudKit"],
         }})
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
@@ -1107,10 +1129,10 @@ class TestIosPolarRelease(unittest.TestCase):
         # The app requests no push: Conn-Release.xcent with aps-environment is refused.
         h.write_profile()
         h.write_xcent({
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
             "aps-environment": "development",
-            "keychain-access-groups": [R.APP_IDENTIFIER],
+            "keychain-access-groups": [TEST_APP_IDENTIFIER],
         })
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "entitlements_refused")
@@ -1118,8 +1140,8 @@ class TestIosPolarRelease(unittest.TestCase):
 
         # Profile with ONLY com.apple.token (missing actual TEAM.* / APP_ID grant) -> refused
         h.write_profile({"Entitlements": {
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
             "keychain-access-groups": ["com.apple.token"],
         }})
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
@@ -1127,9 +1149,9 @@ class TestIosPolarRelease(unittest.TestCase):
 
         # Profile with unauthorized third-party keychain group alongside com.apple.token -> refused
         h.write_profile({"Entitlements": {
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
-            "keychain-access-groups": [f"{R.TEAM_ID}.*", "com.apple.token", "OTHERTEAM.*"],
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
+            "keychain-access-groups": [f"{TEST_TEAM_ID}.*", "com.apple.token", "OTHERTEAM.*"],
         }})
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "profile_entitlements_refused")
@@ -1143,27 +1165,27 @@ class TestIosPolarRelease(unittest.TestCase):
 
         # Signed app Conn-Release.xcent must NEVER allow com.apple.token (profile-only!)
         h.write_xcent({
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
-            "keychain-access-groups": [R.APP_IDENTIFIER, "com.apple.token"],
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
+            "keychain-access-groups": [TEST_APP_IDENTIFIER, "com.apple.token"],
         })
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "entitlements_refused")
 
         # Disallowed Conn-Release.xcent entitlements (get-task-allow=true or extra group)
         h.write_xcent({
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
-            "keychain-access-groups": [R.APP_IDENTIFIER],
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
+            "keychain-access-groups": [TEST_APP_IDENTIFIER],
             "get-task-allow": True,
         })
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "entitlements_refused")
 
         h.write_xcent({
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
-            "keychain-access-groups": [R.APP_IDENTIFIER],
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
+            "keychain-access-groups": [TEST_APP_IDENTIFIER],
             "com.apple.security.application-groups": ["group.evil"],
         })
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
@@ -1218,7 +1240,7 @@ class TestIosPolarRelease(unittest.TestCase):
             ({"source": {"ci_artifact_id": 0}}, "source_refused"),
             ({"source": {"ci_artifact_id": "424242"}}, "source_refused"),
             ({"source": {"ci_unsigned_sha256": "not-a-sha"}}, "source_refused"),
-            ({"source": {"build_host": "nick"}}, "source_refused"),
+            ({"source": {"build_host": TEST_HOST}}, "source_refused"),
             ({"checks": {"ci_verified": False}}, "checks_refused"),
             ({"checks": {"xcode_tests_passed": False}}, "checks_refused"),
             ({"checks": {"ci_head_sha": COMMIT_B}}, "checks_refused"),
@@ -1355,9 +1377,9 @@ class TestIosPolarRelease(unittest.TestCase):
         # Post-sign entitlement drift (get-task-allow flipped to true)
         h.reset_fake_state()
         h.set_fake("codesign_entitlements_override", plistlib.dumps({
-            "application-identifier": R.APP_IDENTIFIER,
-            "com.apple.developer.team-identifier": R.TEAM_ID,
-            "keychain-access-groups": [R.APP_IDENTIFIER],
+            "application-identifier": TEST_APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": TEST_TEAM_ID,
+            "keychain-access-groups": [TEST_APP_IDENTIFIER],
             "get-task-allow": True,
         }, fmt=plistlib.FMT_XML))
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
@@ -1398,10 +1420,14 @@ class TestIosPolarRelease(unittest.TestCase):
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "polar_not_found")
 
-        # Ambiguous (two devices named Polar)
+        # Ambiguous (two devices matching configured device name)
         h.set_devices([
             h.make_device(),
-            h.make_device(identifier="99999999-9999-9999-9999-999999999999", udid=CANARY_OTHER_UDID, name="Polar"),
+            h.make_device(
+                identifier="99999999-9999-9999-9999-999999999999",
+                udid=CANARY_OTHER_UDID,
+                name=TEST_DEVICE_NAME,
+            ),
         ])
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "polar_ambiguous")
@@ -1761,12 +1787,30 @@ class TestIosPolarRelease(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
                 parser.parse_args([
                     "release",
+                    "--team-id", TEST_TEAM_ID,
+                    "--device-name", TEST_DEVICE_NAME,
+                    "--config-dir", TEST_CONFIG_DIR,
                     "--artifact", "/tmp/a.zip",
                     "--evidence", "/tmp/e.json",
                     "--expected-sha256", "a" * 64,
                     bad_flag,
                 ])
             self.assertNotEqual(ctx.exception.code, 0, bad_flag)
+
+        # Policy flags are strictly required on both release and status
+        for missing_args in (
+            ["status"],
+            ["status", "--team-id", TEST_TEAM_ID, "--device-name", TEST_DEVICE_NAME],
+            [
+                "release",
+                "--artifact", "/tmp/a.zip",
+                "--evidence", "/tmp/e.json",
+                "--expected-sha256", "a" * 64,
+            ],
+        ):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(missing_args)
+            self.assertNotEqual(ctx.exception.code, 0, missing_args)
 
 
 if __name__ == "__main__":

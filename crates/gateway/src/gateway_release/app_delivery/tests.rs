@@ -20,10 +20,10 @@ use orbit_proto::{
         AppInstallOrder, AppInstallOutcome, AppInstallReceipt, ApprovedMacApp, MacAppInstallScope,
     },
     macos_signing::{
-        CEF_PLATFORM, CEF_VERSION, MIN_CEF_SIGNED_ZIP_BYTES, SIGNING_HOST, Sha256Hex,
+        CEF_PLATFORM, CEF_VERSION, MACOS_APP_SIGN_CAPABILITY, MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex,
         SignedCefRuntimeBinding,
     },
-    polar_release::POLAR_HOST,
+    state::KnownRoles,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -32,6 +32,10 @@ use super::*;
 use crate::api::tests::state;
 use crate::bus::{Bus, fake::Agent};
 use crate::gateway_release::polar::polar_lock_key;
+
+const SIGNING_HOST: &str = "signer-mac";
+const POLAR_HOST: &str = "workstation-mac";
+const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 
 const COMMIT_V1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const COMMIT_V2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -175,6 +179,16 @@ async fn setup_macos_node(
         hb.seal_key = seal_key;
         hb.runtime_version = runtime_version.map(str::to_owned);
         gateway.presence.test_put(hb, now);
+    }
+    if name == SIGNING_HOST {
+        gateway.node_states.record_known_roles(
+            name,
+            KnownRoles {
+                known_roles: None,
+                capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+                apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+            },
+        );
     }
 }
 
@@ -422,7 +436,7 @@ async fn defers_busy_nodes_without_burning_attempts_and_recovers_when_idle(app: 
     // Hold Polar lock on `nick` and MacosSigning lock on `mini`.
     let polar_claim = gateway
         .locks
-        .try_claim([polar_lock_key()])
+        .try_claim([polar_lock_key(POLAR_HOST)])
         .expect("claim polar lock");
     let signing_claim = gateway
         .locks
@@ -1795,9 +1809,7 @@ fn sha256_of(bytes: &[u8]) -> String {
 /// A fake agent that signs Station on `mini` (returning [`STATION_SIGNED_ZIP`]) and records every
 /// `macos.app_install` order it receives.
 fn signing_and_install_agent(seen: Arc<Mutex<Vec<AppInstallOrder>>>) -> Arc<Agent> {
-    use orbit_proto::macos_signing::{
-        AppSignOrder, AppSignReceipt, OutputObjectRef, TRUSTED_TEAM_ID,
-    };
+    use orbit_proto::macos_signing::{AppSignOrder, AppSignReceipt, OutputObjectRef};
     use orbit_proto::object;
 
     let slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::new(Mutex::new(None));

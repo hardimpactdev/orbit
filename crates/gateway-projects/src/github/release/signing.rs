@@ -7,11 +7,11 @@
 //!   triggered by a `push` to protected `refs/heads/main` on `hardimpactdev/orbit`.
 //! - Only commits on the current first-parent `refs/heads/main` ancestry.
 //! - Independent positive verification of `Checks verdict`, `Required checks`, the macOS build
-//!   producer job (GitHub-hosted `xcode-27` or repo-level `orbit-nick` / `orbit-studio` in the
-//!   `Default` runner group), the isolated no-checkout attestation job, and the isolated
-//!   no-checkout verification job (including its exact required `verify_steps`) in the SAME
-//!   `(run_id, run_attempt)`, with `Checks verdict`, `Required checks`, attestation, and
-//!   verification strictly on GitHub-hosted runners.
+//!   producer job (GitHub-hosted `xcode-27` or an operator-configured repo-level self-hosted macOS
+//!   runner label from `ORBIT_MACOS_BUILD_RUNNER_LABELS` in the `Default` runner group), the
+//!   isolated no-checkout attestation job, and the isolated no-checkout verification job (including
+//!   its exact required `verify_steps`) in the SAME `(run_id, run_attempt)`, with `Checks verdict`,
+//!   `Required checks`, attestation, and verification strictly on GitHub-hosted runners.
 //! - Consumes ONLY the final verified artifact `apple-signing-verified-<target>-<run_id>-<run_attempt>`
 //!   uploaded by the isolated verification job (never `apple-signing-stage-*` or `release-*`),
 //!   with non-expired status, immutable `sha256:` digest, exact `workflow_run` binding, and
@@ -58,10 +58,54 @@ const OUTER_ZIP_OVERHEAD_BYTES: u64 = 1024 * 1024;
 /// Allowed GitHub-hosted runner labels for macOS unsigned build jobs.
 const HOSTED_MACOS_LABELS: &[&str] = &["xcode-27"];
 
-/// Allowed dedicated repo-level self-hosted runner labels for macOS unsigned build jobs
-/// (`orbit-nick` and `orbit-studio`, gated by `ORBIT_NICK_CI_ENABLED == 'true'` on canonical
-/// `main` pushes).
-const SELF_HOSTED_MACOS_BUILD_LABELS: &[&str] = &["orbit-nick", "orbit-studio"];
+/// Environment variable specifying comma-separated allowed repo-level self-hosted runner labels
+/// for macOS unsigned build jobs (in the `Default` runner group). Empty by default so open-source
+/// deployments only accept GitHub-hosted `xcode-27` unless an operator opts into specific labels.
+pub const ENV_MACOS_BUILD_RUNNER_LABELS: &str = "ORBIT_MACOS_BUILD_RUNNER_LABELS";
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SELF_HOSTED_MACOS_BUILD_LABELS: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_test_self_hosted_macos_build_labels<T>(labels: &[&str], f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SELF_HOSTED_MACOS_BUILD_LABELS.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    TEST_SELF_HOSTED_MACOS_BUILD_LABELS.with(|cell| {
+        *cell.borrow_mut() = Some(labels.iter().map(|s| (*s).to_owned()).collect());
+    });
+    let _reset = Reset;
+    f()
+}
+
+fn parse_runner_label_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Returns the operator-configured self-hosted macOS build runner labels from
+/// [`ENV_MACOS_BUILD_RUNNER_LABELS`]. Returns an empty list by default.
+#[must_use]
+pub fn configured_self_hosted_macos_build_labels() -> Vec<String> {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_SELF_HOSTED_MACOS_BUILD_LABELS.with(|cell| cell.borrow().clone())
+    {
+        return overridden;
+    }
+    std::env::var(ENV_MACOS_BUILD_RUNNER_LABELS)
+        .ok()
+        .map(|raw| parse_runner_label_list(&raw))
+        .unwrap_or_default()
+}
 
 /// Allowed GitHub-hosted runner labels for isolated Linux gate/attest/verify jobs.
 const HOSTED_LINUX_LABELS: &[&str] = &["ubuntu-24.04"];
@@ -70,8 +114,8 @@ const HOSTED_LINUX_LABELS: &[&str] = &["ubuntu-24.04"];
 enum RunnerPolicy {
     /// Strictly GitHub-hosted runner in the `GitHub Actions` runner group.
     Hosted(&'static [&'static str]),
-    /// Either GitHub-hosted `xcode-27` (`GitHub Actions` group) or an approved repo-level
-    /// self-hosted Mac runner (`orbit-nick` or `orbit-studio` in the `Default` runner group).
+    /// Either GitHub-hosted `xcode-27` (`GitHub Actions` group) or an operator-configured
+    /// repo-level self-hosted Mac runner label in the `Default` runner group.
     MacOsBuild,
 }
 
@@ -88,7 +132,7 @@ pub enum SigningProduct {
     OrbitApp,
     /// Orbit Remote Control.app with its sealed helper.
     RemoteControl,
-    /// Conn iOS (`Conn.app`, `.zip`) for automated Polar delivery on `nick`.
+    /// Conn iOS (`Conn.app`, `.zip`) for automated iOS delivery.
     CommanderIos,
 }
 
@@ -352,8 +396,8 @@ pub enum ProductDiscovery {
 pub struct SigningInspection {
     pub branch_head: String,
     /// Ordered first-parent commits on `refs/heads/main`, newest first (`[0] == branch_head`).
-    /// Used to prove whether `mini`'s running Technician revision equals or descends from a
-    /// verified commit on protected `main`.
+    /// Used to prove whether the signing node's running Technician revision equals or descends
+    /// from a verified commit on protected `main`.
     pub main_commits: Vec<String>,
     pub agent_station: ProductDiscovery,
     pub darwin_technician: ProductDiscovery,
@@ -2182,7 +2226,8 @@ fn is_trusted_self_hosted_macos_build_runner(job: &WorkflowJob) -> bool {
     let [label] = job.labels.as_slice() else {
         return false;
     };
-    SELF_HOSTED_MACOS_BUILD_LABELS.contains(&label.as_str())
+    let allowed = configured_self_hosted_macos_build_labels();
+    allowed.iter().any(|candidate| candidate == label)
         && job.runner_group_name.as_deref() == Some("Default")
 }
 
@@ -4860,67 +4905,87 @@ mod tests {
             steps: vec![],
         };
 
-        // macOS build producer accepts hosted xcode-27 or repo-level orbit-nick / orbit-studio
-        // in the Default group.
-        assert!(is_trusted_runner(
-            &make_job(&["xcode-27"], Some("GitHub Actions")),
-            RunnerPolicy::MacOsBuild
-        ));
-        assert!(is_trusted_runner(
-            &make_job(&["orbit-nick"], Some("Default")),
-            RunnerPolicy::MacOsBuild
-        ));
-        assert!(is_trusted_runner(
-            &make_job(&["orbit-studio"], Some("Default")),
-            RunnerPolicy::MacOsBuild
-        ));
+        // With no self-hosted labels configured (default), only hosted xcode-27 is accepted.
+        with_test_self_hosted_macos_build_labels(&[], || {
+            assert!(is_trusted_runner(
+                &make_job(&["xcode-27"], Some("GitHub Actions")),
+                RunnerPolicy::MacOsBuild
+            ));
+            assert!(!is_trusted_runner(
+                &make_job(&["macos-runner-a"], Some("Default")),
+                RunnerPolicy::MacOsBuild
+            ));
+        });
 
-        // Rejects missing/wrong runner group, extra labels, orbit-mini-vm, or self-hosted tags.
-        for (labels, group) in [
-            (&["orbit-nick"][..], None),
-            (&["orbit-nick"][..], Some("GitHub Actions")),
-            (&["orbit-nick"][..], Some("Custom Group")),
-            (&["orbit-nick"][..], Some("default")),
-            (&["orbit-studio"][..], None),
-            (&["orbit-studio"][..], Some("GitHub Actions")),
-            (&["orbit-studio"][..], Some("Custom Group")),
-            (&["orbit-studio"][..], Some("default")),
-            (&["xcode-27"][..], Some("Default")),
-            (&["self-hosted", "orbit-nick"][..], Some("Default")),
-            (&["self-hosted", "orbit-studio"][..], Some("Default")),
-            (&["orbit-nick", "orbit-studio"][..], Some("Default")),
-            (&["self-hosted", "xcode-27"][..], Some("GitHub Actions")),
-            (&["orbit-mini-vm"][..], Some("Default")),
-            (&["ubuntu-24.04"][..], Some("GitHub Actions")),
-            (&[][..], Some("Default")),
-        ] {
-            assert!(
-                !is_trusted_runner(&make_job(labels, group), RunnerPolicy::MacOsBuild),
-                "expected rejection for labels={labels:?}, group={group:?}"
-            );
-        }
+        // With operator-configured self-hosted macOS build labels, macOS build producer accepts
+        // hosted xcode-27 or configured repo-level labels in the Default group.
+        with_test_self_hosted_macos_build_labels(&["macos-runner-a", "macos-runner-b"], || {
+            assert!(is_trusted_runner(
+                &make_job(&["xcode-27"], Some("GitHub Actions")),
+                RunnerPolicy::MacOsBuild
+            ));
+            assert!(is_trusted_runner(
+                &make_job(&["macos-runner-a"], Some("Default")),
+                RunnerPolicy::MacOsBuild
+            ));
+            assert!(is_trusted_runner(
+                &make_job(&["macos-runner-b"], Some("Default")),
+                RunnerPolicy::MacOsBuild
+            ));
 
-        // Linux gate/attest/verify jobs never accept self-hosted macOS labels or Default group.
-        assert!(is_trusted_runner(
-            &make_job(&["ubuntu-24.04"], Some("GitHub Actions")),
-            RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
-        ));
-        assert!(!is_trusted_runner(
-            &make_job(&["orbit-nick"], Some("Default")),
-            RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
-        ));
-        assert!(!is_trusted_runner(
-            &make_job(&["orbit-studio"], Some("Default")),
-            RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
-        ));
-        assert!(!is_trusted_runner(
-            &make_job(&["ubuntu-24.04"], Some("Default")),
-            RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
-        ));
+            // Rejects missing/wrong runner group, extra labels, unconfigured labels, or self-hosted tags.
+            for (labels, group) in [
+                (&["macos-runner-a"][..], None),
+                (&["macos-runner-a"][..], Some("GitHub Actions")),
+                (&["macos-runner-a"][..], Some("Custom Group")),
+                (&["macos-runner-a"][..], Some("default")),
+                (&["macos-runner-b"][..], None),
+                (&["macos-runner-b"][..], Some("GitHub Actions")),
+                (&["macos-runner-b"][..], Some("Custom Group")),
+                (&["macos-runner-b"][..], Some("default")),
+                (&["xcode-27"][..], Some("Default")),
+                (&["self-hosted", "macos-runner-a"][..], Some("Default")),
+                (&["self-hosted", "macos-runner-b"][..], Some("Default")),
+                (&["macos-runner-a", "macos-runner-b"][..], Some("Default")),
+                (&["self-hosted", "xcode-27"][..], Some("GitHub Actions")),
+                (&["unconfigured-mac-vm"][..], Some("Default")),
+                (&["ubuntu-24.04"][..], Some("GitHub Actions")),
+                (&[][..], Some("Default")),
+            ] {
+                assert!(
+                    !is_trusted_runner(&make_job(labels, group), RunnerPolicy::MacOsBuild),
+                    "expected rejection for labels={labels:?}, group={group:?}"
+                );
+            }
+
+            // Linux gate/attest/verify jobs never accept self-hosted macOS labels or Default group.
+            assert!(is_trusted_runner(
+                &make_job(&["ubuntu-24.04"], Some("GitHub Actions")),
+                RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
+            ));
+            assert!(!is_trusted_runner(
+                &make_job(&["macos-runner-a"], Some("Default")),
+                RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
+            ));
+            assert!(!is_trusted_runner(
+                &make_job(&["macos-runner-b"], Some("Default")),
+                RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
+            ));
+            assert!(!is_trusted_runner(
+                &make_job(&["ubuntu-24.04"], Some("Default")),
+                RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
+            ));
+        });
     }
 
     #[test]
-    fn commander_discovery_accepts_orbit_studio_build_runner() {
+    fn commander_discovery_accepts_configured_self_hosted_build_runner() {
+        with_test_self_hosted_macos_build_labels(&["macos-runner-b"], || {
+            commander_discovery_accepts_configured_self_hosted_build_runner_inner();
+        });
+    }
+
+    fn commander_discovery_accepts_configured_self_hosted_build_runner_inner() {
         let now = Utc::now();
         let t0 = now - TimeDelta::minutes(10);
         let run_id = 9802;
@@ -4988,7 +5053,7 @@ mod tests {
             make_job(
                 21,
                 contract.build_job,
-                &["orbit-studio"],
+                &["macos-runner-b"],
                 Some("Default"),
                 10,
                 25,
@@ -5040,7 +5105,7 @@ mod tests {
             }),
         }];
 
-        // End-to-end Commander discovery accepts build-commander on `orbit-studio` in `Default`.
+        // End-to-end Commander discovery accepts build-commander on configured `macos-runner-b` in `Default`.
         assert!(matches!(
             verify_product_in_run(
                 SigningProduct::Commander,
@@ -5057,7 +5122,7 @@ mod tests {
                     && cand.artifact_id == 98002
         ));
 
-        // Still fails closed if `orbit-studio` runs outside `Default` or carries extra labels.
+        // Still fails closed if `macos-runner-b` runs outside `Default` or carries extra labels.
         let mut wrong_group_jobs = base_jobs.clone();
         wrong_group_jobs[1].runner_group_name = Some("Custom Group".to_owned());
         assert!(matches!(
@@ -5074,7 +5139,7 @@ mod tests {
         ));
 
         let mut multi_label_jobs = base_jobs.clone();
-        multi_label_jobs[1].labels = vec!["self-hosted".into(), "orbit-studio".into()];
+        multi_label_jobs[1].labels = vec!["self-hosted".into(), "macos-runner-b".into()];
         assert!(matches!(
             verify_product_in_run(
                 SigningProduct::Commander,
@@ -5088,9 +5153,9 @@ mod tests {
             ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_runner_untrusted"
         ));
 
-        // Linux attestation job still rejects `orbit-studio` even in `Default` group.
+        // Linux attestation job still rejects `macos-runner-b` even in `Default` group.
         let mut attest_on_studio_jobs = base_jobs;
-        attest_on_studio_jobs[2].labels = vec!["orbit-studio".into()];
+        attest_on_studio_jobs[2].labels = vec!["macos-runner-b".into()];
         attest_on_studio_jobs[2].runner_group_name = Some("Default".to_owned());
         assert!(matches!(
             verify_product_in_run(
@@ -5108,6 +5173,12 @@ mod tests {
 
     #[test]
     fn enforces_per_product_causal_dag_ordering_for_parallel_darwin_technician_build() {
+        with_test_self_hosted_macos_build_labels(&["macos-runner-a", "macos-runner-b"], || {
+            enforces_per_product_causal_dag_ordering_for_parallel_darwin_technician_build_inner();
+        });
+    }
+
+    fn enforces_per_product_causal_dag_ordering_for_parallel_darwin_technician_build_inner() {
         let now = Utc::now();
         let t0 = now - TimeDelta::minutes(10);
         let run_id = 9801;
@@ -5200,7 +5271,7 @@ mod tests {
                 job(
                     11,
                     contract.build_job,
-                    "orbit-nick",
+                    "macos-runner-a",
                     "Default",
                     build.0,
                     build.1,
@@ -5371,10 +5442,10 @@ mod tests {
         }
 
         // 5. CommanderIos accepts valid ordered DAG on both `xcode-27` (GitHub-hosted) and
-        //    `orbit-studio` (self-hosted in `Default` runner group), and evaluates revalidation.
+        //    configured `macos-runner-b` (self-hosted in `Default` runner group), and evaluates revalidation.
         for (labels, runner_group) in [
             (vec!["xcode-27".to_owned()], "GitHub Actions"),
-            (vec!["orbit-studio".to_owned()], "Default"),
+            (vec!["macos-runner-b".to_owned()], "Default"),
         ] {
             let (mut ios_jobs, ios_artifacts) = build_fixture(
                 SigningProduct::CommanderIos,

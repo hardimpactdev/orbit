@@ -19,10 +19,10 @@ use super::client::{
     runner_request_id_category,
 };
 use super::{
-    PRIVATE_PROOF_ACTOR, PRIVATE_PROOF_EVENT, PRIVATE_PROOF_GIT_REF, PRIVATE_PROOF_HEAD_SHA,
-    PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_ORGANIZATION_ID,
-    PRIVATE_PROOF_RUN_ATTEMPT, PRIVATE_PROOF_SCALE_SET_NAME, PRIVATE_PROOF_WORKFLOW_PATH,
-    RedactedSecret, ScaleSetError, ScaleSetScope,
+    PRIVATE_PROOF_EVENT, PRIVATE_PROOF_GIT_REF, PRIVATE_PROOF_HEAD_SHA, PRIVATE_PROOF_JOB_NAME,
+    PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_ORGANIZATION_ID, PRIVATE_PROOF_RUN_ATTEMPT,
+    PRIVATE_PROOF_SCALE_SET_NAME, PRIVATE_PROOF_WORKFLOW_PATH, RedactedSecret, ScaleSetError,
+    ScaleSetScope, configured_private_proof_actor,
 };
 use crate::github::{request, send};
 
@@ -944,24 +944,30 @@ fn verify_run_attempt(
                 run.event
             )));
         }
+        let Some(pinned_actor) = configured_private_proof_actor() else {
+            return Err(ScaleSetError::NotAuthorized(
+                "private repository proof actor is not configured (set ORBIT_PRIVATE_PROOF_ACTOR)"
+                    .into(),
+            ));
+        };
         let actor_ok = run
             .actor
             .as_ref()
             .and_then(|a| a.login.as_deref())
-            .is_some_and(|login| login.eq_ignore_ascii_case(PRIVATE_PROOF_ACTOR));
+            .is_some_and(|login| login.eq_ignore_ascii_case(&pinned_actor));
         if !actor_ok {
             return Err(ScaleSetError::CorrelationMismatch(format!(
-                "workflow run actor does not match pinned actor {PRIVATE_PROOF_ACTOR:?}"
+                "workflow run actor does not match pinned actor {pinned_actor:?}"
             )));
         }
         if let Some(triggering) = &run.triggering_actor
             && !triggering
                 .login
                 .as_deref()
-                .is_some_and(|login| login.eq_ignore_ascii_case(PRIVATE_PROOF_ACTOR))
+                .is_some_and(|login| login.eq_ignore_ascii_case(&pinned_actor))
         {
             return Err(ScaleSetError::CorrelationMismatch(format!(
-                "workflow run triggering_actor does not match pinned actor {PRIVATE_PROOF_ACTOR:?}"
+                "workflow run triggering_actor does not match pinned actor {pinned_actor:?}"
             )));
         }
         verify_private_run_repository(&run.repository, "repository")?;
@@ -1365,16 +1371,17 @@ mod tests {
             Err(ScaleSetError::CorrelationMismatch(_))
         ));
 
-        // Wrong actor rejected on REST workflow run attempt.
+        // Wrong or unconfigured actor rejected on REST workflow run attempt.
+        let test_actor = "ci-operator";
         let good_private_run = || WorkflowRunAttempt {
             id: a.run_id,
             run_attempt: 1,
             event: Some(PRIVATE_PROOF_EVENT.into()),
             actor: Some(RunActor {
-                login: Some(PRIVATE_PROOF_ACTOR.into()),
+                login: Some(test_actor.into()),
             }),
             triggering_actor: Some(RunActor {
-                login: Some(PRIVATE_PROOF_ACTOR.into()),
+                login: Some(test_actor.into()),
             }),
             path: PRIVATE_PROOF_WORKFLOW_PATH.into(),
             head_branch: Some("main".into()),
@@ -1400,23 +1407,31 @@ mod tests {
                 }),
             }),
         };
-        assert!(verify_run_attempt(&a, &good_private_run()).is_ok());
-
-        let mut wrong_actor = good_private_run();
-        wrong_actor.actor = Some(RunActor {
-            login: Some("other-writer".into()),
+        crate::github::scaleset::with_test_private_proof_actor(None, || {
+            assert!(matches!(
+                verify_run_attempt(&a, &good_private_run()),
+                Err(ScaleSetError::NotAuthorized(_))
+            ));
         });
-        assert!(matches!(
-            verify_run_attempt(&a, &wrong_actor),
-            Err(ScaleSetError::CorrelationMismatch(_))
-        ));
+        crate::github::scaleset::with_test_private_proof_actor(Some(test_actor), || {
+            assert!(verify_run_attempt(&a, &good_private_run()).is_ok());
 
-        let mut public_repo = good_private_run();
-        public_repo.repository.private = Some(false);
-        assert!(matches!(
-            verify_run_attempt(&a, &public_repo),
-            Err(ScaleSetError::NotAuthorized(_))
-        ));
+            let mut wrong_actor = good_private_run();
+            wrong_actor.actor = Some(RunActor {
+                login: Some("other-writer".into()),
+            });
+            assert!(matches!(
+                verify_run_attempt(&a, &wrong_actor),
+                Err(ScaleSetError::CorrelationMismatch(_))
+            ));
+
+            let mut public_repo = good_private_run();
+            public_repo.repository.private = Some(false);
+            assert!(matches!(
+                verify_run_attempt(&a, &public_repo),
+                Err(ScaleSetError::NotAuthorized(_))
+            ));
+        });
 
         // Multi-job workflow run attempt rejected even when only one job matches name/id.
         let matching_job = WorkflowJob {

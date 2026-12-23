@@ -180,9 +180,29 @@ pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
 /// outside `vpn.converge`.
 pub const DNS_CONVERGE_CAPABILITY: &str = "dns.converge";
 
+/// The agent carries out `macos.app_sign` (advertised dynamically when a valid root-owned
+/// `apple-signing.toml` is present on a macOS node).
+pub use macos_signing::MACOS_APP_SIGN_CAPABILITY;
+
+/// The agent carries out `macos.app_install` (advertised dynamically when a valid root-owned
+/// `app-install.toml` or verified self-signature Team ID is present on a macOS node).
+pub use macos_signing::MACOS_APP_INSTALL_CAPABILITY;
+
+/// The agent carries out `macos.ios_delivery` (advertised dynamically when a valid root-owned
+/// `ios-delivery.toml` is present on a macOS node).
+pub use polar_release::MACOS_IOS_DELIVERY_CAPABILITY;
+
 /// The agent accepts CI-built unsigned iOS artifacts over JetStream object storage in
 /// `macos.polar_release` (`phase = "prepare"`).
 pub use polar_release::POLAR_CI_ARTIFACT_CAPABILITY;
+
+/// Policy-gated macOS node capabilities advertised dynamically in [`state::NodeState`] only by
+/// nodes whose local root-owned policy files enable them.
+pub const NODE_CAPABILITIES: &[&str] = &[
+    MACOS_APP_SIGN_CAPABILITY,
+    MACOS_APP_INSTALL_CAPABILITY,
+    MACOS_IOS_DELIVERY_CAPABILITY,
+];
 
 /// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
 /// gates newer orders on these, never on a version.

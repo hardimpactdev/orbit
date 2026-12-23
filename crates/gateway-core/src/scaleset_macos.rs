@@ -1,19 +1,19 @@
 //! Explicit opt-in policy and private repository allowlist for native macOS GitHub Actions Scale
-//! Set execution (`ci:scaleset:macos-native`) targeting the sealed `macos_native` runner on `nick`.
+//! Set execution (`ci:scaleset:macos-native`) targeting an explicitly configured macOS runner node.
 //!
 //! # Security & Trust Model
 //!
-//! - Disabled by default (`ORBIT_CI_MACOS_NATIVE_ENABLED` unset/false and empty allowlist).
-//! - Both host-wide slots on `nick` execute bare-host under the same unprivileged macOS user
-//!   (`ci-runner`, UID 503). Consequently, **all writers to every allowlisted private repository
-//!   must be mutually trusted**, and operators must only allowlist private repositories whose
-//!   collaborators and workflow authors belong to that shared trust boundary.
-//! - Public repositories (`hardimpactdev/orbit`), forks, the Linux Sabre proof fixture
-//!   (`hardimpactdev/orbit-ci-sabre-proof-20261215`), non-`nick` nodes, non-`workflow_dispatch`
-//!   triggers, and labels outside the dedicated `orbit-ci-nick-*` namespace are permanently
-//!   refused.
+//! - Disabled by default (`ORBIT_CI_MACOS_NATIVE_ENABLED` unset/false, `ORBIT_MACOS_NATIVE_NODE`
+//!   unset, and empty allowlist).
+//! - Both host-wide slots on the configured Mac execute bare-host under the same unprivileged
+//!   macOS user (`ci-runner`, UID 503). Consequently, **all writers to every allowlisted private
+//!   repository must be mutually trusted**, and operators must only allowlist private repositories
+//!   whose collaborators and workflow authors belong to that shared trust boundary.
+//! - Public repositories (`hardimpactdev/orbit`), forks, non-configured nodes,
+//!   non-`workflow_dispatch` triggers, and labels outside the configured native label prefix are
+//!   permanently refused.
 //! - Because real GitHub Actions Scale Set JIT configurations bind to a Scale Set rather than a
-//!   specific `runnerRequestId`, each allowlist entry pins **one unique `orbit-ci-nick-*` label to
+//!   specific `runnerRequestId`, each allowlist entry pins **one unique native Scale Set label to
 //!   one exact workflow `job_name`** on a private repository. Multiple entries may target the same
 //!   private repository as long as each entry has a distinct `scale_set_name` and distinct
 //!   `(repository_id, workflow_path, job_name)`.
@@ -22,14 +22,22 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 
-/// Pinned Orbit Technician node for native macOS Scale Set workloads.
-pub const MACOS_NATIVE_NODE: &str = "nick";
+/// Environment variable selecting the enrolled Orbit macOS node for native Scale Set workloads.
+/// Unset by default (fails closed).
+pub const ENV_MACOS_NATIVE_NODE: &str = "ORBIT_MACOS_NATIVE_NODE";
 
-/// Host-wide hard cap of concurrent native macOS Scale Set jobs on `nick` across all projects
-/// (independent of VM count).
+/// Environment variable overriding the required runner label prefix for native macOS Scale Set
+/// workloads (defaults to [`DEFAULT_MACOS_NATIVE_LABEL_PREFIX`]).
+pub const ENV_MACOS_NATIVE_LABEL_PREFIX: &str = "ORBIT_MACOS_NATIVE_LABEL_PREFIX";
+
+/// Default Scale Set name and sole runner label prefix for native macOS workloads.
+pub const DEFAULT_MACOS_NATIVE_LABEL_PREFIX: &str = "orbit-ci-macos-";
+
+/// Host-wide hard cap of concurrent native macOS Scale Set jobs on the configured Mac across all
+/// projects (independent of VM count).
 pub const MACOS_NATIVE_HOST_SLOT_COUNT: usize = 2;
 
-/// Approved existing GitHub App ID (`orbit-nckrtl`).
+/// Approved existing GitHub App ID.
 pub const MACOS_NATIVE_APPROVED_APP_ID: i64 = 5_011_494;
 
 /// Approved GitHub organization login.
@@ -41,26 +49,14 @@ pub const MACOS_NATIVE_APPROVED_ORGANIZATION_ID: i64 = 217_877_383;
 /// Approved existing GitHub App installation ID on [`MACOS_NATIVE_APPROVED_ORGANIZATION`].
 pub const MACOS_NATIVE_APPROVED_INSTALLATION_ID: i64 = 164_772_419;
 
-/// Required unique Scale Set name and sole runner label prefix for `nick` workloads.
-pub const MACOS_NATIVE_LABEL_PREFIX: &str = "orbit-ci-nick-";
-
-/// Sole permitted GitHub Actions trigger event for `nick` native macOS workloads.
+/// Sole permitted GitHub Actions trigger event for native macOS workloads.
 pub const MACOS_NATIVE_EVENT: &str = "workflow_dispatch";
 
-/// Public Orbit repository (permanently forbidden on `nick`).
+/// Public Orbit repository (permanently forbidden on bare-host native macOS runners).
 pub const FORBIDDEN_PUBLIC_REPOSITORY: &str = "hardimpactdev/orbit";
 
 /// Immutable numeric GitHub repository ID for [`FORBIDDEN_PUBLIC_REPOSITORY`].
 pub const FORBIDDEN_PUBLIC_REPOSITORY_ID: i64 = 1_486_801_149;
-
-/// Linux Sabre private proof fixture repository (permanently forbidden on `nick`).
-pub const FORBIDDEN_SABRE_REPOSITORY: &str = "hardimpactdev/orbit-ci-sabre-proof-20261215";
-
-/// Immutable numeric GitHub repository ID for [`FORBIDDEN_SABRE_REPOSITORY`].
-pub const FORBIDDEN_SABRE_REPOSITORY_ID: i64 = 1_498_393_018;
-
-/// Linux Sabre private proof Scale Set label (permanently forbidden on `nick`).
-pub const FORBIDDEN_SABRE_SCALE_SET_NAME: &str = "orbit-ci-sabre-6ca419be";
 
 /// Environment variable enabling Hub admission for `ci:scaleset:macos-native` (`true`/`1`).
 pub const ENV_ENABLED: &str = "ORBIT_CI_MACOS_NATIVE_ENABLED";
@@ -68,9 +64,31 @@ pub const ENV_ENABLED: &str = "ORBIT_CI_MACOS_NATIVE_ENABLED";
 /// Environment variable holding the JSON array of [`MacosNativeAllowlistEntry`] records.
 pub const ENV_ALLOWLIST: &str = "ORBIT_CI_MACOS_NATIVE_ALLOWLIST";
 
-/// One explicitly allowlisted private repository job workload permitted to run on `nick`.
+/// Returns the explicitly configured native macOS Scale Set node name from
+/// [`ENV_MACOS_NATIVE_NODE`], or `None` when unset (failing closed).
+#[must_use]
+pub fn configured_macos_native_node() -> Option<String> {
+    std::env::var(ENV_MACOS_NATIVE_NODE)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Returns the configured Scale Set label prefix from [`ENV_MACOS_NATIVE_LABEL_PREFIX`], falling
+/// back to [`DEFAULT_MACOS_NATIVE_LABEL_PREFIX`].
+#[must_use]
+pub fn configured_macos_native_label_prefix() -> String {
+    std::env::var(ENV_MACOS_NATIVE_LABEL_PREFIX)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_MACOS_NATIVE_LABEL_PREFIX.to_owned())
+}
+
+/// One explicitly allowlisted private repository job workload permitted to run on the configured
+/// native macOS node.
 ///
-/// Each entry maps one unique `orbit-ci-nick-*` Scale Set label to one exact workflow job name on
+/// Each entry maps one unique Scale Set label to one exact workflow job name on
 /// a private repository whose writers are mutually trusted.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,11 +99,11 @@ pub struct MacosNativeAllowlistEntry {
     pub organization_id: i64,
     /// Approved existing GitHub App installation ID (`164772419`).
     pub installation_id: i64,
-    /// Private repository slug (`owner/name`). Never public `orbit`, forks, or Sabre fixture.
+    /// Private repository slug (`owner/name`). Never public `orbit` or forks.
     pub repository: String,
     /// Immutable positive numeric GitHub repository ID.
     pub repository_id: i64,
-    /// Globally unique Scale Set name and sole runner label starting with `orbit-ci-nick-`.
+    /// Globally unique Scale Set name and sole runner label matching the configured prefix.
     pub scale_set_name: String,
     /// Pinned workflow path under `.github/workflows/*.yml` or `.yaml`.
     pub workflow_path: String,
@@ -156,8 +174,9 @@ impl MacosNativeAllowlistEntry {
             self.repository_id,
         )?;
         if !valid_macos_scale_set_name(&self.scale_set_name) {
+            let prefix = configured_macos_native_label_prefix();
             return Err(format!(
-                "scale_set_name {:?} must start with {MACOS_NATIVE_LABEL_PREFIX:?} and use 1..=63 lowercase letters, digits, or '-'",
+                "scale_set_name {:?} must start with {prefix:?} and use 1..=63 lowercase letters, digits, or '-'",
                 self.scale_set_name
             ));
         }
@@ -403,9 +422,7 @@ impl MacosNativePolicy {
 ///
 /// # Errors
 ///
-/// Refuses public `hardimpactdev/orbit`, Linux Sabre fixture
-/// `hardimpactdev/orbit-ci-sabre-proof-20261215`, non-positive IDs, and malformed `owner/name`
-/// slugs.
+/// Refuses public `hardimpactdev/orbit`, non-positive IDs, and malformed `owner/name` slugs.
 pub fn validate_private_repository_identity(
     organization: &str,
     repository: &str,
@@ -420,14 +437,7 @@ pub fn validate_private_repository_identity(
         || repository.eq_ignore_ascii_case(FORBIDDEN_PUBLIC_REPOSITORY)
     {
         return Err(format!(
-            "public repository {FORBIDDEN_PUBLIC_REPOSITORY} is permanently forbidden on {MACOS_NATIVE_NODE}"
-        ));
-    }
-    if repository_id == FORBIDDEN_SABRE_REPOSITORY_ID
-        || repository.eq_ignore_ascii_case(FORBIDDEN_SABRE_REPOSITORY)
-    {
-        return Err(format!(
-            "Linux Sabre fixture repository {FORBIDDEN_SABRE_REPOSITORY} is permanently forbidden on {MACOS_NATIVE_NODE}"
+            "public repository {FORBIDDEN_PUBLIC_REPOSITORY} is permanently forbidden on bare-host native macOS runners"
         ));
     }
     let Some((owner, name)) = repository.split_once('/') else {
@@ -449,13 +459,14 @@ pub fn validate_private_repository_identity(
     Ok(())
 }
 
-/// Whether `name` is a valid dedicated native macOS Scale Set name (`orbit-ci-nick-*`).
+/// Whether `name` is a valid dedicated native macOS Scale Set name matching the configured label
+/// prefix (default `orbit-ci-macos-`).
 #[must_use]
 pub fn valid_macos_scale_set_name(name: &str) -> bool {
-    name != FORBIDDEN_SABRE_SCALE_SET_NAME
-        && (1..=63).contains(&name.len())
-        && name.starts_with(MACOS_NATIVE_LABEL_PREFIX)
-        && name.len() > MACOS_NATIVE_LABEL_PREFIX.len()
+    let prefix = configured_macos_native_label_prefix();
+    (1..=63).contains(&name.len())
+        && name.starts_with(&prefix)
+        && name.len() > prefix.len()
         && !name.ends_with('-')
         && name
             .bytes()
@@ -528,68 +539,56 @@ mod tests {
             organization: MACOS_NATIVE_APPROVED_ORGANIZATION.to_owned(),
             organization_id: MACOS_NATIVE_APPROVED_ORGANIZATION_ID,
             installation_id: MACOS_NATIVE_APPROVED_INSTALLATION_ID,
-            repository: "hardimpactdev/orbit-ci-nick-proof".to_owned(),
+            repository: "hardimpactdev/example-private-macos-ci".to_owned(),
             repository_id: 1_500_000_001,
             scale_set_name: scale_set_name.to_owned(),
-            workflow_path: ".github/workflows/orbit-nick-macos-proof.yml".to_owned(),
+            workflow_path: ".github/workflows/macos-ci-proof.yml".to_owned(),
             git_ref: "refs/heads/main".to_owned(),
             head_sha: "1111111111111111111111111111111111111111".to_owned(),
-            allowed_actors: vec!["nckrtl".to_owned()],
+            allowed_actors: vec!["ci-operator".to_owned()],
             job_name: job_name.to_owned(),
         }
     }
 
     #[test]
-    fn policy_rejects_public_repo_sabre_fixture_and_non_nick_labels() {
+    fn policy_rejects_public_repo_and_non_prefixed_labels() {
         assert!(!MacosNativePolicy::disabled().is_enabled());
         assert!(MacosNativePolicy::try_enabled(vec![]).is_err());
 
-        let mut public_entry = sample_entry("orbit-ci-nick-macos-proof-a", "macos-swift-a");
+        let mut public_entry = sample_entry("orbit-ci-macos-proof-a", "macos-swift-a");
         public_entry.repository = FORBIDDEN_PUBLIC_REPOSITORY.to_owned();
         assert!(MacosNativePolicy::try_enabled(vec![public_entry]).is_err());
 
-        let mut public_id_entry = sample_entry("orbit-ci-nick-macos-proof-a", "macos-swift-a");
+        let mut public_id_entry = sample_entry("orbit-ci-macos-proof-a", "macos-swift-a");
         public_id_entry.repository_id = FORBIDDEN_PUBLIC_REPOSITORY_ID;
         assert!(MacosNativePolicy::try_enabled(vec![public_id_entry]).is_err());
 
-        let mut sabre_entry = sample_entry("orbit-ci-nick-macos-proof-a", "macos-swift-a");
-        sabre_entry.repository = FORBIDDEN_SABRE_REPOSITORY.to_owned();
-        assert!(MacosNativePolicy::try_enabled(vec![sabre_entry]).is_err());
-
-        let mut sabre_id_entry = sample_entry("orbit-ci-nick-macos-proof-a", "macos-swift-a");
-        sabre_id_entry.repository_id = FORBIDDEN_SABRE_REPOSITORY_ID;
-        assert!(MacosNativePolicy::try_enabled(vec![sabre_id_entry]).is_err());
-
-        let mut sabre_label = sample_entry("orbit-ci-nick-macos-proof-a", "macos-swift-a");
-        sabre_label.scale_set_name = FORBIDDEN_SABRE_SCALE_SET_NAME.to_owned();
-        assert!(MacosNativePolicy::try_enabled(vec![sabre_label]).is_err());
-
-        let mut generic_label = sample_entry("orbit-ci-nick-macos-proof-a", "macos-swift-a");
+        let mut generic_label = sample_entry("orbit-ci-macos-proof-a", "macos-swift-a");
         generic_label.scale_set_name = "orbit-ci-shared".to_owned();
         assert!(MacosNativePolicy::try_enabled(vec![generic_label]).is_err());
     }
 
     #[test]
     fn policy_allows_multiple_distinct_labels_per_repo_and_rejects_collisions() {
-        let a = sample_entry("orbit-ci-nick-macos-proof-a", "macos-swift-a");
-        let b = sample_entry("orbit-ci-nick-macos-proof-b", "macos-swift-b");
-        let c = sample_entry("orbit-ci-nick-macos-proof-c", "macos-swift-c");
+        let a = sample_entry("orbit-ci-macos-proof-a", "macos-swift-a");
+        let b = sample_entry("orbit-ci-macos-proof-b", "macos-swift-b");
+        let c = sample_entry("orbit-ci-macos-proof-c", "macos-swift-c");
 
         let ok = MacosNativePolicy::try_enabled(vec![a.clone(), b.clone(), c.clone()])
             .expect("distinct labels pinned to distinct jobs on one repo are allowed");
         assert!(ok.is_enabled());
         assert_eq!(ok.entries().len(), 3);
         assert!(
-            ok.find_by_scale_set_name("orbit-ci-nick-macos-proof-b")
+            ok.find_by_scale_set_name("orbit-ci-macos-proof-b")
                 .is_some()
         );
 
         // Duplicate label across distinct jobs must fail closed.
-        let dup_label = sample_entry("orbit-ci-nick-macos-proof-a", "macos-swift-b");
+        let dup_label = sample_entry("orbit-ci-macos-proof-a", "macos-swift-b");
         assert!(MacosNativePolicy::try_enabled(vec![a.clone(), dup_label]).is_err());
 
         // Duplicate (repo, workflow, job_name) across distinct labels must fail closed.
-        let dup_job = sample_entry("orbit-ci-nick-macos-proof-x", "macos-swift-a");
+        let dup_job = sample_entry("orbit-ci-macos-proof-x", "macos-swift-a");
         assert!(MacosNativePolicy::try_enabled(vec![a.clone(), dup_job]).is_err());
 
         // Conflicting repo ID for the same repo slug must fail closed.
@@ -599,7 +598,7 @@ mod tests {
 
         // Conflicting repo slug for the same repo ID must fail closed.
         let mut conflicting_slug = b;
-        conflicting_slug.repository = "hardimpactdev/orbit-ci-nick-other".to_owned();
+        conflicting_slug.repository = "hardimpactdev/example-private-other".to_owned();
         assert!(MacosNativePolicy::try_enabled(vec![a, conflicting_slug]).is_err());
     }
 }

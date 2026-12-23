@@ -681,6 +681,7 @@ fn upgraded(s: &crate::api::tests::TestState, node: &str) {
                 .iter()
                 .map(|&c| c.to_owned())
                 .collect(),
+            apple_signing_team_id: None,
         },
     );
 }

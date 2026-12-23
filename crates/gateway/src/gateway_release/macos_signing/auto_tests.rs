@@ -22,9 +22,13 @@ use orbit_proto::macos_signing::{
     CEF_RELEASE_TAG, CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA256, CEF_VERSION,
     COMMANDER_FLAT_CEF_HELPERS, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
     COMMANDER_NESTED_CEF_HOST_HELPERS, COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
-    ChromiumSignReceipt, OutputObjectRef, SIGNING_HOST, Sha256Hex, SignOrder, TRUSTED_TEAM_ID,
+    ChromiumSignReceipt, MACOS_APP_SIGN_CAPABILITY, OutputObjectRef, Sha256Hex, SignOrder,
 };
+use orbit_proto::state::KnownRoles;
 use orbit_proto::{action, object};
+
+const SIGNING_HOST: &str = "signer-mac";
+const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 use serde_json::json;
 use sha2::Sha256;
 
@@ -516,6 +520,14 @@ async fn register_mini(
     db::record_seal_key(SIGNING_HOST, &seal_key)
         .await
         .expect("record mini seal key");
+    gateway.node_states.record_known_roles(
+        SIGNING_HOST,
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+            apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+        },
+    );
     if online {
         let mut beat = crate::presence::test_beat(SIGNING_HOST);
         beat.version = "0.1.0".into();
@@ -2407,6 +2419,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
     .await
     .unwrap();
     record_audit_if_new(
+        Some(SIGNING_HOST),
         &cand,
         &primary_key,
         "failed",
@@ -5431,7 +5444,11 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         "binary_sha256": retained_1.binary_sha256().as_str(),
     }));
     db::finish_operation(&update_op).await.unwrap();
-    assert!(mini_has_migrated_to_signed_worker().await.unwrap());
+    assert!(
+        mini_has_migrated_to_signed_worker(SIGNING_HOST)
+            .await
+            .unwrap()
+    );
 
     let tech_zip_2 = make_technician_outer_zip(COMMIT_2, &unsigned_2);
     let tech_cand_2 = verified_candidate(
@@ -5768,7 +5785,11 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         "binary_sha256": retained_2.binary_sha256().as_str(),
     }));
     db::finish_operation(&mig_op).await.unwrap();
-    assert!(mini_has_migrated_to_signed_worker().await.unwrap());
+    assert!(
+        mini_has_migrated_to_signed_worker(SIGNING_HOST)
+            .await
+            .unwrap()
+    );
 
     let tech_zip_4 = make_technician_outer_zip(COMMIT_4, &unsigned_4);
     let tech_cand_4 = verified_candidate(

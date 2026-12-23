@@ -46,6 +46,7 @@ options:
   --signed-agent <path>   Explicit regular file path to an existing Developer ID signed orbit-agent
   --agent-sha256 <sha256> Required 64-char lowercase hex SHA-256 of the signed orbit-agent executable
                           (BinarySignReceipt.binary_sha256)
+  --team-id <team_id>     10-char Apple Developer Team ID (or set ORBIT_APPLE_TEAM_ID)
   --out-dir <dir>         Output directory for Orbit.app and Orbit.dmg (default: apps/macos/dist)
   -h, --help              Show this help text
 USAGE
@@ -55,6 +56,7 @@ AGENT_RELEASE=""
 MANAGED_ROOT=""
 SIGNED_AGENT=""
 AGENT_SHA256=""
+TEAM_ID="${ORBIT_APPLE_TEAM_ID:-}"
 OUT_DIR="$APP_DIR/dist"
 
 while (($#)); do
@@ -77,6 +79,11 @@ while (($#)); do
         --agent-sha256)
             [[ $# -ge 2 && -n "${2:-}" ]] || die "--agent-sha256 requires a 64-character lowercase hex SHA-256"
             AGENT_SHA256="$2"
+            shift 2
+            ;;
+        --team-id)
+            [[ $# -ge 2 && -n "${2:-}" ]] || die "--team-id requires a 10-character Apple Developer Team ID"
+            TEAM_ID="$2"
             shift 2
             ;;
         --out-dir)
@@ -167,7 +174,12 @@ cp "$AGENT_SOURCE" "$STAGED_AGENT"
 chmod 0755 "$STAGED_AGENT"
 
 echo "==> Verifying signed Technician input (pre-packaging)"
+VERIFY_TEAM_ARGS=()
+if [[ -n "$TEAM_ID" ]]; then
+    VERIFY_TEAM_ARGS=(--team-id "$TEAM_ID")
+fi
 "$PYTHON_BIN" "$VERIFY_SCRIPT" \
+    "${VERIFY_TEAM_ARGS[@]}" \
     --expected-sha256 "$AGENT_SHA256" \
     --codesign "$CODESIGN_BIN" \
     "$STAGED_AGENT"
@@ -235,6 +247,7 @@ BUNDLED_AGENT="$STAGE_APP/Contents/MacOS/orbit-agent"
 [[ ! -L "$BUNDLED_AGENT" && -f "$BUNDLED_AGENT" ]] || die "bundled orbit-agent missing or symlinked after outer-app signing"
 cmp -s "$STAGED_AGENT" "$BUNDLED_AGENT" || die "bundled orbit-agent bytes changed during packaging or outer-app signing"
 "$PYTHON_BIN" "$VERIFY_SCRIPT" \
+    "${VERIFY_TEAM_ARGS[@]}" \
     --expected-sha256 "$AGENT_SHA256" \
     --codesign "$CODESIGN_BIN" \
     "$BUNDLED_AGENT"
@@ -253,6 +266,7 @@ DMG_AGENT="$DMG_APP/Contents/MacOS/orbit-agent"
 [[ ! -L "$DMG_AGENT" && -f "$DMG_AGENT" ]] || die "finished DMG is missing regular Contents/MacOS/orbit-agent"
 cmp -s "$STAGED_AGENT" "$DMG_AGENT" || die "finished DMG orbit-agent bytes differ from verified signed input"
 "$PYTHON_BIN" "$VERIFY_SCRIPT" \
+    "${VERIFY_TEAM_ARGS[@]}" \
     --expected-sha256 "$AGENT_SHA256" \
     --codesign "$CODESIGN_BIN" \
     "$DMG_AGENT"

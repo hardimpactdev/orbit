@@ -157,6 +157,8 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         agent: None,
         boot_id: None,
         seq: 0,
+        extra_capabilities: Vec::new(),
+        apple_signing_team_id: None,
     }
 }
 

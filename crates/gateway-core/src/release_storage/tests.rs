@@ -20,8 +20,10 @@ use laravel::config::Env;
 use laravel::crypt::{Cipher, Encrypter};
 use orbit_proto::macos_signing::{
     ApprovedBinary, BinarySignReceipt, CEF_ASSET_NAME, CEF_PLATFORM, CEF_VERSION, ObjectKey,
-    OutputObjectRef, Sha256Hex, SignReceipt, TRUSTED_TEAM_ID,
+    OutputObjectRef, Sha256Hex, SignReceipt,
 };
+
+const TRUSTED_TEAM_ID: &str = "TEAMID1234";
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -2694,6 +2696,8 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 apt_repositories: Default::default(),
                 firewall: None,
                 reserved: BTreeMap::new(),
+                extra_capabilities: Vec::new(),
+                apple_signing_team_id: None,
             };
             node_states.record(node_report.clone(), base_time + TimeDelta::minutes(10));
 

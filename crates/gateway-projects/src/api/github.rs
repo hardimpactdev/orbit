@@ -40,8 +40,24 @@ const REGISTRATION_LIFETIME: TimeDelta = TimeDelta::hours(1);
 /// An installation list older than this reads as `stale`.
 const CURRENT_FOR: TimeDelta = TimeDelta::minutes(5);
 
-/// The page the manifest names as the App's homepage.
-const HOMEPAGE: &str = "https://orbit.nckrtl.com";
+/// Environment variable configuring the public homepage URL advertised in the GitHub App manifest.
+pub const ENV_PUBLIC_URL: &str = "ORBIT_PUBLIC_URL";
+
+/// Fallback homepage URL advertised in the GitHub App manifest when [`ENV_PUBLIC_URL`] is unset
+/// and the registration's `gateway_url` is not a public HTTPS URL.
+const DEFAULT_HOMEPAGE: &str = "https://hardimpact.dev";
+
+fn app_homepage(r: &Registration) -> String {
+    if let Ok(raw) = std::env::var(ENV_PUBLIC_URL)
+        && let Some(valid) = base_url(raw.trim(), true)
+    {
+        return valid;
+    }
+    if let Some(valid) = base_url(&r.gateway_url, true) {
+        return valid;
+    }
+    DEFAULT_HOMEPAGE.to_owned()
+}
 
 /// The routes behind WireGuard caller admission.
 pub fn routes(route: &mut super::Api<'_>) {
@@ -389,7 +405,7 @@ struct StateQuery {
 fn manifest(r: &Registration) -> Value {
     let mut manifest = json!({
         "name": r.name,
-        "url": HOMEPAGE,
+        "url": app_homepage(r),
         "description": "Lets this Orbit Gateway read repositories for clones and deployments.",
         "redirect_url": format!("{}/api/v1/github/app/callback", r.gateway_url),
         "callback_urls": [format!("{}/api/v1/github/oauth/callback", r.gateway_url)],

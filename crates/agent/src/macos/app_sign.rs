@@ -1,7 +1,8 @@
-//! `macos.app_sign`: fail-closed macOS `.app` release signing on `mini`.
+//! `macos.app_sign`: fail-closed macOS `.app` release signing on a configured signing Mac.
 //!
-//! Runs under the root system LaunchDaemon, requires a configured unprivileged `primary_user` who
-//! is the active logged-in GUI console user, and drops privileges via `/bin/launchctl asuser <uid>`
+//! Runs under the root system LaunchDaemon, requires a valid root-owned `apple-signing.toml`
+//! policy and a configured unprivileged `primary_user` who is the active logged-in GUI console
+//! user, and drops privileges via `/bin/launchctl asuser <uid>`
 //! and `/usr/bin/sudo -n -H -u #<uid> -- /usr/bin/env -i ...` before any untrusted archive
 //! handling or signing. Never shells out, never reads private keys, never modifies keychains or
 //! credentials, and removes its private scratch workspace on every exit path.
@@ -10,7 +11,8 @@
 //!
 //! Closed release signing targets include:
 //! - **Remote Control** (`ApprovedBundle::RemoteControl`) signs its helper first and requires
-//!   Apple notarization of the verified ZIP using the login keychain profile `orbit-notary`.
+//!   Apple notarization of the verified ZIP using the configured `notary_profiles` entry in
+//!   `apple-signing.toml`.
 //! - **Agent Station** (`ApprovedBundle::Station`): `.app` bundle release signing target
 //!   (zero entitlements, library validation intact, no `signed_cef_runtime`).
 //! - **Orbit Agent** (`ApprovedBundle::OrbitAgent`): `Orbit Agent.app` Darwin Technician bundle
@@ -19,13 +21,14 @@
 //! - **Darwin Technician** (`ApprovedBinary::DarwinTechnician`): standalone arm64
 //!   `orbit-agent` executable signing target (zero entitlements, library validation intact).
 //! - **Standalone Chromium (CEF) runtime** (`ApprovedChromium::CefFrameworkArm64`):
-//!   version-only CEF framework signing target on physical `mini` via the embedded trusted
+//!   version-only CEF framework signing target on a physical signing Mac via the embedded trusted
 //!   `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` under root-owned
 //!   `/Library/Developer/CommandLineTools/usr/bin/python3 -I` (framework + 3 nested dylibs +
 //!   redistribution notices only, zero entitlements, library validation intact).
-//! - **Commander** (`ApprovedBundle::ConnGpui`): `.app` release signing target on physical `mini`
-//!   gated on a Hub-verified [`SignedCefRuntimeBinding`] matched exactly against `Info.plist`
-//!   (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) pre-sign and post-sign,
+//! - **Commander** (`ApprovedBundle::ConnGpui`): `.app` release signing target on a physical
+//!   signing Mac gated on a Hub-verified [`SignedCefRuntimeBinding`] matched exactly against
+//!   `Info.plist` (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) pre-sign and
+//!   post-sign,
 //!   exactly one helper layout (legacy 4 flat helpers, or `conn-browser-panel`,
 //!   `conn-database-helper`, and the sealed nested `Contents/Helpers/Commander CEF Host.app`
 //!   holding `conn-cef-host`, `conn-cef-helper`, and `conn-cef-renderer`, signed inside-out
@@ -41,7 +44,7 @@
 //! `primary_user`'s live Aqua GUI bootstrap domain without interactive elevation, **but cannot by
 //! itself unlock a locked login keychain or grant private-key ACL access**. Because this agent
 //! never stores keychain passwords, never runs `security unlock-keychain`, and never alters
-//! keychain settings or key partition lists, headless signing on `mini` requires operator-prepared
+//! keychain settings or key partition lists, headless signing requires operator-prepared
 //! host state: `primary_user` must hold an active GUI login session with an unlocked login keychain
 //! whose Developer ID private key already allows non-interactive `/usr/bin/codesign` access.
 //!
@@ -71,8 +74,8 @@ use orbit_proto::macos_signing::{
     ALLOW_JIT_ENTITLEMENT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper,
     BinarySignOrder, BinarySignReceipt, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
     MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_EXTRACTED_BYTES, OutputObjectRef,
-    RemoteControlLaunchAgent, SIGNING_HOST, Sha256Hex, SignOrder, SignedCefRuntimeBinding,
-    TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, error_code,
+    RemoteControlLaunchAgent, Sha256Hex, SignOrder, SignedCefRuntimeBinding, TRANSFER_TIMEOUT,
+    error_code,
 };
 use orbit_proto::object;
 use serde_json::Value;
@@ -80,6 +83,11 @@ use sha2::{Digest as _, Sha256};
 use tar::EntryType;
 use zip::CompressionMethod;
 use zip::read::{ArchiveOffset, Config as ZipConfig, ZipArchive, ZipReadOptions};
+
+#[cfg(all(test, not(target_os = "macos")))]
+use crate::mac_policy_config as policy_config;
+#[cfg(target_os = "macos")]
+use crate::macos::policy_config;
 
 #[path = "app_sign/chromium.rs"]
 mod chromium;
@@ -128,7 +136,7 @@ const SCRATCH_PARENT: &str = "/private/tmp";
 #[cfg(not(target_os = "macos"))]
 const SCRATCH_PARENT: &str = "/tmp";
 
-/// Serialize signing orders on `mini` to avoid concurrent keychain/codesign contention.
+/// Serialize signing orders on the signing host to avoid concurrent keychain/codesign contention.
 static SIGNING_LOCK: Mutex<()> = Mutex::new(());
 
 /// Per-order fencing controls passed from the JetStream order consumer into `macos.app_sign`.
@@ -140,7 +148,7 @@ pub(crate) struct RunControls {
     pub(crate) expires_at: Option<DateTime<Utc>>,
 }
 
-/// Configured unprivileged signing user on `mini`.
+/// Configured unprivileged signing user on the signing Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SigningUser {
     pub(crate) name: String,
@@ -157,10 +165,10 @@ pub(crate) fn current_effective_uid() -> u32 {
 /// Host identity and session state inspected before touching object storage or host tools.
 ///
 /// In production builds, [`HostState::from_live_host`] is the only constructor: it reads the
-/// process's real effective UID (`geteuid(2)`), requires macOS on `mini` under the root
-/// LaunchDaemon (`euid == 0`), and enforces a distinct active non-root `primary_user` with
-/// mandatory privilege drop. Simulated host states and unprivileged filesystem hooks exist only
-/// under `#[cfg(test)]`.
+/// process's real effective UID (`geteuid(2)`), loads the root-owned `apple-signing.toml` policy
+/// from the agent's state directory, requires macOS under the root LaunchDaemon (`euid == 0`),
+/// and enforces a distinct active non-root `primary_user` with mandatory privilege drop.
+/// Simulated host states and unprivileged filesystem hooks exist only under `#[cfg(test)]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HostState {
     node: String,
@@ -168,25 +176,34 @@ pub(crate) struct HostState {
     effective_uid: u32,
     console_uid: Option<u32>,
     primary_user: Option<SigningUser>,
+    signing_policy: Option<policy_config::AppleSigningPolicy>,
     #[cfg(test)]
     simulate_unprivileged_fs: bool,
 }
 
 impl HostState {
-    /// Snapshots and validates live host state directly from the OS (`geteuid(2)` and
-    /// `cfg!(target_os = "macos")`), enforcing actual effective UID 0 and a distinct active
-    /// non-root `primary_user`.
+    /// Snapshots and validates live host state directly from the OS (`geteuid(2)`,
+    /// `cfg!(target_os = "macos")`, and root-owned `apple-signing.toml`), enforcing actual
+    /// effective UID 0 and a distinct active non-root `primary_user`.
     pub(crate) fn from_live_host(
         node: String,
+        state_dir: &Path,
         console_uid: Option<u32>,
         primary_user: Option<SigningUser>,
     ) -> Result<Self, ActionError> {
+        let signing_policy = policy_config::load_apple_signing(state_dir).map_err(|err| {
+            ActionError::coded(
+                error_code::HOST_REFUSED,
+                format!("invalid local apple-signing.toml policy: {err}"),
+            )
+        })?;
         let state = Self {
             node,
             is_macos: cfg!(target_os = "macos"),
             effective_uid: current_effective_uid(),
             console_uid,
             primary_user,
+            signing_policy,
             #[cfg(test)]
             simulate_unprivileged_fs: false,
         };
@@ -1397,23 +1414,32 @@ impl Drop for SigningScratch {
 }
 
 /// Validates host, node identity, actual root daemon execution (`effective_uid == 0`),
-/// distinct non-root `primary_user`, and active GUI console session.
-pub(crate) fn authorize_host(state: &HostState) -> Result<&SigningUser, ActionError> {
+/// Validates host OS, root-owned `apple-signing.toml` policy, actual root daemon execution
+/// (`effective_uid == 0`), distinct non-root `primary_user`, and active GUI console session.
+pub(crate) fn authorize_host(
+    state: &HostState,
+) -> Result<(&SigningUser, &policy_config::AppleSigningPolicy), ActionError> {
     if !state.is_macos {
         return Err(ActionError::coded(
             error_code::HOST_REFUSED,
             "macos.app_sign runs on macOS only",
         ));
     }
-    if state.node != SIGNING_HOST {
+    if state.node.trim().is_empty() {
+        return Err(ActionError::coded(
+            error_code::HOST_REFUSED,
+            "macos.app_sign requires an enrolled node name",
+        ));
+    }
+    let Some(policy) = state.signing_policy.as_ref() else {
         return Err(ActionError::coded(
             error_code::HOST_REFUSED,
             format!(
-                "macos.app_sign is restricted to host {SIGNING_HOST}, refusing node {}",
+                "macos.app_sign requires a root-owned apple-signing.toml policy on node {}",
                 state.node
             ),
         ));
-    }
+    };
     #[cfg(not(test))]
     {
         let actual_euid = current_effective_uid();
@@ -1453,7 +1479,7 @@ pub(crate) fn authorize_host(state: &HostState) -> Result<&SigningUser, ActionEr
             "configured primary_user is not the active logged-in GUI console user",
         ));
     }
-    Ok(user)
+    Ok((user, policy))
 }
 
 /// Builds the fixed, shell-free argv for invoking one macOS system tool as `primary_user`
@@ -1496,7 +1522,7 @@ pub(crate) fn build_tool_argv(
     argv
 }
 
-/// Resolved Developer ID Application identity hash for [`TRUSTED_TEAM_ID`].
+/// Resolved Developer ID Application identity hash for the configured Apple Team ID.
 ///
 /// Deliberately retains only the 40-char SHA-1 fingerprint so personal certificate display labels
 /// never enter logs, receipts, or error diagnostics.
@@ -1506,9 +1532,9 @@ struct SigningIdentity {
 }
 
 /// Parses `security find-identity -v -p codesigning` output and requires exactly one unambiguous
-/// valid `Developer ID Application: ... (9SVJ4SYB9B)` identity.
-fn resolve_signing_identity(output: &str) -> Result<SigningIdentity, ActionError> {
-    let suffix = format!(" ({TRUSTED_TEAM_ID})");
+/// valid `Developer ID Application: ... (<team_id>)` identity.
+fn resolve_signing_identity(output: &str, team_id: &str) -> Result<SigningIdentity, ActionError> {
+    let suffix = format!(" ({team_id})");
     let mut found: BTreeSet<String> = BTreeSet::new();
     for raw_line in output.lines() {
         let line = raw_line.trim();
@@ -1547,14 +1573,14 @@ fn resolve_signing_identity(output: &str) -> Result<SigningIdentity, ActionError
         (None, _) => Err(ActionError::coded(
             error_code::IDENTITY_UNAVAILABLE,
             format!(
-                "no valid Developer ID Application identity for team {TRUSTED_TEAM_ID} in active user session"
+                "no valid Developer ID Application identity for team {team_id} in active user session"
             ),
         )),
         (Some(sha1), None) => Ok(SigningIdentity { sha1 }),
         (Some(_), Some(_)) => Err(ActionError::coded(
             error_code::IDENTITY_UNAVAILABLE,
             format!(
-                "found {count} distinct Developer ID Application identities for team {TRUSTED_TEAM_ID}; refusing ambiguous signing"
+                "found {count} distinct Developer ID Application identities for team {team_id}; refusing ambiguous signing"
             ),
         )),
     }
@@ -3948,11 +3974,12 @@ fn unescape_xml(text: &str) -> Result<String, ActionError> {
     Ok(out)
 }
 
-/// Verifies `codesign -dvv` output for trusted team `9SVJ4SYB9B`, Developer ID Application chain,
+/// Verifies `codesign -dvv` output for `expected_team_id`, Developer ID Application chain,
 /// hardened runtime, secure timestamp, and exact `Identifier`.
 pub(crate) fn verify_signature_details(
     details: &str,
     expected_identifier: &str,
+    expected_team_id: &str,
 ) -> Result<(), ActionError> {
     let mut identifiers = Vec::new();
     let mut teams = Vec::new();
@@ -3994,10 +4021,10 @@ pub(crate) fn verify_signature_details(
             format!("signed Identifier did not match expected {expected_identifier}"),
         ));
     }
-    if teams.len() != 1 || teams[0] != TRUSTED_TEAM_ID {
+    if teams.len() != 1 || teams[0] != expected_team_id {
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
-            format!("signed TeamIdentifier did not match trusted team {TRUSTED_TEAM_ID}"),
+            format!("signed TeamIdentifier did not match trusted team {expected_team_id}"),
         ));
     }
     if !has_runtime {
@@ -4012,7 +4039,7 @@ pub(crate) fn verify_signature_details(
             "signature does not carry a secure timestamp",
         ));
     }
-    let leaf_suffix = format!(" ({TRUSTED_TEAM_ID})");
+    let leaf_suffix = format!(" ({expected_team_id})");
     let leaf_ok = authorities.first().is_some_and(|leaf| {
         leaf.strip_prefix("Developer ID Application: ")
             .and_then(|rest| rest.strip_suffix(&leaf_suffix))
@@ -4026,7 +4053,7 @@ pub(crate) fn verify_signature_details(
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
             format!(
-                "unexpected Developer ID authority chain (expected Apple Developer ID Application chain for team {TRUSTED_TEAM_ID})"
+                "unexpected Developer ID authority chain (expected Apple Developer ID Application chain for team {expected_team_id})"
             ),
         ));
     }
@@ -4473,6 +4500,7 @@ fn verify_signed_target(
     tools: ToolContext<'_>,
     target: &Path,
     expected_identifier: &str,
+    expected_team_id: &str,
     expected_requirement: &str,
     expected_entitlements: &[&str],
     deep: bool,
@@ -4502,7 +4530,7 @@ fn verify_signed_target(
         &format!("codesign details {expected_identifier}"),
     )?;
     let combined_details = format!("{}\n{}", details_out.stdout, details_out.stderr);
-    verify_signature_details(&combined_details, expected_identifier)?;
+    verify_signature_details(&combined_details, expected_identifier, expected_team_id)?;
 
     let req_out = tools.run(
         CODESIGN_PATH,
@@ -4613,7 +4641,8 @@ fn run_with_controls_inner(
         _ => {}
     }
 
-    let user = authorize_host(host)?;
+    let (user, policy) = authorize_host(host)?;
+    let team_id = policy.identity.team_id.as_str();
 
     let _lock = SIGNING_LOCK
         .lock()
@@ -4660,31 +4689,41 @@ fn run_with_controls_inner(
         error_code::IDENTITY_UNAVAILABLE,
         "security find-identity",
     )?;
-    let identity = resolve_signing_identity(&id_out.stdout)?;
+    let identity = resolve_signing_identity(&id_out.stdout, team_id)?;
 
     match order {
         SignOrder::App(app_order) => {
             tracing::info!(
                 bundle = ?app_order.bundle,
-                team_id = TRUSTED_TEAM_ID,
+                team_id = %team_id,
                 "resolved Developer ID signing identity"
             );
-            run_app_sign_body(app_order, objects, &scratch, tools, &identity, controls)
+            run_app_sign_body(
+                app_order, objects, &scratch, tools, &identity, policy, controls,
+            )
         }
         SignOrder::Binary(binary_order) => {
             tracing::info!(
                 binary = ?binary_order.binary,
-                team_id = TRUSTED_TEAM_ID,
+                team_id = %team_id,
                 "resolved Developer ID signing identity"
             );
-            run_binary_sign_body(binary_order, objects, &scratch, tools, &identity, controls)
+            run_binary_sign_body(
+                binary_order,
+                objects,
+                &scratch,
+                tools,
+                &identity,
+                team_id,
+                controls,
+            )
         }
         SignOrder::Chromium(chromium_order) => {
             tracing::info!(
                 chromium = ?chromium_order.chromium,
                 cef_version = %chromium_order.cef_version,
                 platform = %chromium_order.platform,
-                team_id = TRUSTED_TEAM_ID,
+                team_id = %team_id,
                 "resolved Developer ID signing identity"
             );
             chromium::run_chromium_sign_body(
@@ -4692,6 +4731,7 @@ fn run_with_controls_inner(
                 objects,
                 &scratch,
                 tools,
+                team_id,
                 controls,
                 chromium::UpstreamPin::PRODUCTION,
             )
@@ -4800,12 +4840,14 @@ fn run_app_sign_body(
     scratch: &SigningScratch,
     tools: ToolContext<'_>,
     identity: &SigningIdentity,
+    policy: &policy_config::AppleSigningPolicy,
     controls: &RunControls,
 ) -> Result<Value, ActionError> {
-    // 2b. Commander signing requires real physical `mini` checks (not a VM, exact LocalHostName
+    let team_id = policy.identity.team_id.as_str();
+    // 2b. Commander signing requires real physical Mac checks (not a VM, consistent LocalHostName
     // and hostname -s) before touching object storage or archives.
     if order.bundle.requires_signed_cef_runtime() {
-        chromium::verify_physical_mini(tools)?;
+        chromium::verify_physical_signing_host(tools)?;
     }
 
     // 3. Stream input ZIP into root-owned immutable `in/input.zip` and verify size + SHA-256.
@@ -4987,7 +5029,7 @@ fn run_app_sign_body(
                 .unwrap_or_else(|| helper.relative_path()),
         );
         let helper_str = path_str(&helper_path, error_code::SIGN_FAILED)?;
-        let req_arg = format!("=designated => {}", helper.designated_requirement());
+        let req_arg = format!("=designated => {}", helper.designated_requirement(team_id));
         let ent_path =
             if let Some(plist_bytes) = build_entitlements_plist(helper.allowed_entitlements())? {
                 let in_name = format!("entitlements-helper-{idx}.plist");
@@ -5040,7 +5082,7 @@ fn run_app_sign_body(
         ));
     }
     let app_str = path_str(&app_dir, error_code::SIGN_FAILED)?;
-    let bundle_req = order.bundle.designated_requirement();
+    let bundle_req = order.bundle.designated_requirement(team_id);
     let bundle_req_arg = format!("=designated => {bundle_req}");
     tools.run(
         CODESIGN_PATH,
@@ -5192,7 +5234,8 @@ fn run_app_sign_body(
             tools,
             &verify_helper,
             helper.identifier(),
-            &helper.designated_requirement(),
+            team_id,
+            &helper.designated_requirement(team_id),
             helper.allowed_entitlements(),
             helper.nested_bundle_path().is_some(),
         )?;
@@ -5201,6 +5244,7 @@ fn run_app_sign_body(
         tools,
         &verify_app,
         order.bundle.bundle_id(),
+        team_id,
         &bundle_req,
         order.bundle.allowed_entitlements(),
         true,
@@ -5222,8 +5266,15 @@ fn run_app_sign_body(
     check_not_fenced(controls)?;
 
     if order.bundle == ApprovedBundle::RemoteControl {
-        // Submit only the sealed, signature-verified archive. Authentication stays in
-        // mini's login keychain. Neither the order nor CI can select credentials.
+        // Submit only the sealed, signature-verified archive. Authentication stays in the
+        // signing host's login keychain under a profile from root-owned apple-signing.toml.
+        // Neither the order nor CI can select credentials.
+        let notary_profile = policy.primary_notary_profile().ok_or_else(|| {
+            ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "Remote Control notarization requires a notary_profiles entry in apple-signing.toml",
+            )
+        })?;
         #[derive(serde::Deserialize)]
         struct Submission {
             status: String,
@@ -5235,7 +5286,7 @@ fn run_app_sign_body(
                 "submit",
                 sealed_out_zip_str,
                 "--keychain-profile",
-                "orbit-notary",
+                notary_profile,
                 "--wait",
                 "--output-format",
                 "json",
@@ -5275,7 +5326,7 @@ fn run_app_sign_body(
     let receipt = AppSignReceipt {
         bundle: order.bundle,
         bundle_id: order.bundle.bundle_id().to_owned(),
-        team_id: TRUSTED_TEAM_ID.to_owned(),
+        team_id: team_id.to_owned(),
         signed_helpers: sorted_helpers,
         signed_cef_runtime: order.signed_cef_runtime.clone(),
         sha256,
@@ -5286,7 +5337,7 @@ fn run_app_sign_body(
         },
     };
     receipt
-        .validate_against(&order, &objects.out_bucket())
+        .validate_against(&order, &objects.out_bucket(), Some(team_id))
         .map_err(|err| ActionError::coded(error_code::VERIFY_FAILED, err))?;
     serde_json::to_value(receipt)
         .map_err(|_| ActionError::coded(error_code::OUTPUT_FAILED, "failed to serialize receipt"))
@@ -5298,6 +5349,7 @@ fn run_binary_sign_body(
     scratch: &SigningScratch,
     tools: ToolContext<'_>,
     identity: &SigningIdentity,
+    team_id: &str,
     controls: &RunControls,
 ) -> Result<Value, ActionError> {
     let binary_name = order.binary.binary_name();
@@ -5382,7 +5434,7 @@ fn run_binary_sign_body(
     check_not_fenced(controls)?;
     let work_bin = scratch.work_dir.join(binary_name);
     let work_bin_str = path_str(&work_bin, error_code::SIGN_FAILED)?;
-    let binary_req = order.binary.designated_requirement();
+    let binary_req = order.binary.designated_requirement(team_id);
     let binary_req_arg = format!("=designated => {binary_req}");
     tools.run(
         CODESIGN_PATH,
@@ -5517,6 +5569,7 @@ fn run_binary_sign_body(
         tools,
         &verify_bin,
         order.binary.identifier(),
+        team_id,
         &binary_req,
         order.binary.allowed_entitlements(),
         false,
@@ -5562,7 +5615,7 @@ fn run_binary_sign_body(
         binary: order.binary,
         binary_name: binary_name.to_owned(),
         identifier: order.binary.identifier().to_owned(),
-        team_id: TRUSTED_TEAM_ID.to_owned(),
+        team_id: team_id.to_owned(),
         source_commit: order.source_commit,
         binary_sha256,
         binary_bytes: signed_bin.size,
@@ -6254,9 +6307,23 @@ mod tests {
         build_zip(&entries)
     }
 
+    const TEST_SIGNING_HOST: &str = "signer-mac";
+    const TEST_TEAM_ID: &str = "TEAMID1234";
+
+    fn test_signing_policy() -> policy_config::AppleSigningPolicy {
+        policy_config::AppleSigningPolicy {
+            schema: 1,
+            identity: policy_config::AppleSigningIdentity {
+                team_id: TEST_TEAM_ID.to_owned(),
+                certificate_class: "Developer ID Application".to_owned(),
+                notary_profiles: vec!["orbit-notary".to_owned()],
+            },
+        }
+    }
+
     fn mini_root_host() -> HostState {
         HostState {
-            node: SIGNING_HOST.to_owned(),
+            node: TEST_SIGNING_HOST.to_owned(),
             is_macos: true,
             effective_uid: 0,
             console_uid: Some(501),
@@ -6266,6 +6333,7 @@ mod tests {
                 gid: 20,
                 home: PathBuf::from("/Users/signer"),
             }),
+            signing_policy: Some(test_signing_policy()),
             simulate_unprivileged_fs: true,
         }
     }
@@ -6474,7 +6542,9 @@ mod tests {
                 }
                 SECURITY_PATH => {
                     let stdout = self.faults.security_output.clone().unwrap_or_else(|| {
-                        "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Example Signer (9SVJ4SYB9B)\"\n     1 valid identities found\n".to_owned()
+                        format!(
+                            "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Example Signer ({TEST_TEAM_ID})\"\n     1 valid identities found\n"
+                        )
                     });
                     ok(stdout, String::new())
                 }
@@ -6493,7 +6563,7 @@ mod tests {
                         .faults
                         .local_hostname
                         .clone()
-                        .unwrap_or_else(|| format!("{SIGNING_HOST}\n"));
+                        .unwrap_or_else(|| format!("{TEST_SIGNING_HOST}\n"));
                     ok(stdout, String::new())
                 }
                 chromium::HOSTNAME_PATH => {
@@ -6502,7 +6572,7 @@ mod tests {
                         .faults
                         .short_hostname
                         .clone()
-                        .unwrap_or_else(|| format!("{SIGNING_HOST}\n"));
+                        .unwrap_or_else(|| format!("{TEST_SIGNING_HOST}\n"));
                     ok(stdout, String::new())
                 }
                 MKDIR_PATH => {
@@ -6858,7 +6928,7 @@ mod tests {
                             .unwrap_or_else(|| ("unknown".into(), String::new()));
                         let details = self.faults.override_details.clone().unwrap_or_else(|| {
                             format!(
-                                "Executable={}\nIdentifier={id}\nCodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1\nAuthority=Developer ID Application: Example Signer (9SVJ4SYB9B)\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026 at 12:00:00 PM\nTeamIdentifier=9SVJ4SYB9B\n",
+                                "Executable={}\nIdentifier={id}\nCodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1\nAuthority=Developer ID Application: Example Signer ({TEST_TEAM_ID})\nAuthority=Developer ID Certification Authority\nAuthority=Apple Root CA\nTimestamp=Dec 15, 2026 at 12:00:00 PM\nTeamIdentifier={TEST_TEAM_ID}\n",
                                 target.display()
                             )
                         });
@@ -7071,7 +7141,7 @@ mod tests {
             if valid {
                 let receipt: AppSignReceipt = serde_json::from_value(result.unwrap()).unwrap();
                 assert_eq!(receipt.signed_helpers, [helper]);
-                assert_eq!(receipt.team_id, "9SVJ4SYB9B");
+                assert_eq!(receipt.team_id, TEST_TEAM_ID);
                 assert_eq!(
                     *runner.signed_order.borrow(),
                     vec![
@@ -7121,7 +7191,7 @@ mod tests {
 
         assert_eq!(receipt.bundle, ApprovedBundle::Station);
         assert_eq!(receipt.bundle_id, "com.nckrtl.conn-server");
-        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert_eq!(receipt.team_id, TEST_TEAM_ID);
         assert_eq!(receipt.signed_helpers, vec![ApprovedHelper::FactoryPortal]);
         assert!(receipt.signed_cef_runtime.is_none());
         assert_eq!(receipt.output.bucket, "orbit-out-mini");
@@ -7217,7 +7287,7 @@ mod tests {
         assert!(!helper_sign_call.contains(&"--deep".to_owned()));
         assert!(helper_sign_call.contains(&format!(
             "=designated => {}",
-            ApprovedHelper::FactoryPortal.designated_requirement()
+            ApprovedHelper::FactoryPortal.designated_requirement(TEST_TEAM_ID)
         )));
         let sign_call = sign_calls[1];
         assert!(sign_call.contains(&"--options".to_owned()));
@@ -7227,7 +7297,7 @@ mod tests {
         assert!(!sign_call.contains(&"--deep".to_owned()));
         assert!(sign_call.contains(&format!(
             "=designated => {}",
-            ApprovedBundle::Station.designated_requirement()
+            ApprovedBundle::Station.designated_requirement(TEST_TEAM_ID)
         )));
 
         // Verify re-extracted bundle under verify/ was verified.
@@ -7293,11 +7363,11 @@ mod tests {
         );
         let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
         receipt
-            .validate_against(&order, "orbit-out-mini")
+            .validate_against(&order, "orbit-out-mini", Some(TEST_TEAM_ID))
             .expect("Commander receipt must validate against order");
         assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
         assert_eq!(receipt.bundle_id, "com.nckrtl.conn");
-        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert_eq!(receipt.team_id, TEST_TEAM_ID);
         assert_eq!(receipt.signed_helpers, conn_gpui_helpers());
         assert_eq!(receipt.signed_cef_runtime.as_ref(), Some(&binding));
 
@@ -7411,7 +7481,7 @@ mod tests {
             serde_json::from_value(out.expect("Commander.app must sign")).expect("receipt");
         assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
         assert_eq!(receipt.bundle_id, "com.nckrtl.conn");
-        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert_eq!(receipt.team_id, TEST_TEAM_ID);
         let uploaded = objects.out_bucket.borrow();
         assert_eq!(
             zip_top_level_roots(uploaded.get("sign-out-0000001").expect("uploaded")),
@@ -7438,7 +7508,7 @@ mod tests {
                 }))
                 .expect("receipt");
             assert_eq!(receipt.bundle_id, "com.nckrtl.conn");
-            assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+            assert_eq!(receipt.team_id, TEST_TEAM_ID);
             let uploaded = objects.out_bucket.borrow();
             assert_eq!(
                 zip_top_level_roots(uploaded.get("sign-out-0000001").expect("uploaded")),
@@ -8011,7 +8081,7 @@ mod tests {
             .expect("nested CEF host Commander must sign and verify");
         let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
         receipt
-            .validate_against(&order, "orbit-out-mini")
+            .validate_against(&order, "orbit-out-mini", Some(TEST_TEAM_ID))
             .expect("nested receipt validates against its order");
         assert_eq!(receipt.signed_helpers, nested_helpers);
 
@@ -8219,7 +8289,7 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{label}: must sign and verify: {err}"));
             let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
             receipt
-                .validate_against(&order, "orbit-out-mini")
+                .validate_against(&order, "orbit-out-mini", Some(TEST_TEAM_ID))
                 .unwrap_or_else(|err| panic!("{label}: receipt: {err}"));
             let mut receipt_helpers = receipt.signed_helpers.clone();
             receipt_helpers.sort();
@@ -8697,7 +8767,7 @@ mod tests {
             ),
             (
                 HostState {
-                    node: "nick".to_owned(),
+                    signing_policy: None,
                     ..mini_root_host()
                 },
                 error_code::HOST_REFUSED,
@@ -8777,16 +8847,16 @@ mod tests {
 
         // Live host state constructor enforces real OS effective UID 0 (and macOS).
         if current_effective_uid() != 0 {
+            let tmp_state = tempfile::tempdir().unwrap();
             let live_user = mini_root_host().primary_user;
-            let live_err =
-                HostState::from_live_host(SIGNING_HOST.to_owned(), Some(501), live_user.clone())
-                    .expect_err("non-root live host construction must fail closed");
-            let expected_code = if cfg!(target_os = "macos") {
-                error_code::SESSION_UNAVAILABLE
-            } else {
-                error_code::HOST_REFUSED
-            };
-            assert_eq!(live_err.code(), expected_code);
+            let live_err = HostState::from_live_host(
+                TEST_SIGNING_HOST.to_owned(),
+                tmp_state.path(),
+                Some(501),
+                live_user.clone(),
+            )
+            .expect_err("live host construction without policy or non-root must fail closed");
+            assert_eq!(live_err.code(), error_code::HOST_REFUSED);
 
             // Production root scratch constructor also fails closed when euid != 0.
             assert!(
@@ -9835,7 +9905,7 @@ mod tests {
             .expect("Darwin Technician signing must succeed");
         let receipt: BinarySignReceipt = serde_json::from_value(value).unwrap();
         receipt
-            .validate_against(&order, "orbit-out-mini")
+            .validate_against(&order, "orbit-out-mini", Some(TEST_TEAM_ID))
             .expect("receipt matches order and policy");
 
         let uploaded = objects
@@ -9945,7 +10015,7 @@ mod tests {
             .expect("unsigned thin arm64 Mach-O baseline must succeed");
         let receipt: BinarySignReceipt = serde_json::from_value(value).unwrap();
         assert_eq!(receipt.identifier, ORBIT_AGENT_IDENTIFIER);
-        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert_eq!(receipt.team_id, TEST_TEAM_ID);
     }
 
     #[test]
@@ -10229,16 +10299,16 @@ mod tests {
             assert!(objects.out_bucket.borrow().is_empty());
         }
 
-        // 6. Wrong host / wrong session / wrong team / non-empty entitlements / wrong requirement.
-        let mut wrong_host = mini_root_host();
-        wrong_host.node = "studio".into();
+        // 6. Unconfigured host / wrong session / wrong team / non-empty entitlements / wrong requirement.
+        let mut unconfigured_host = mini_root_host();
+        unconfigured_host.signing_policy = None;
         let err = run(
-            &wrong_host,
+            &unconfigured_host,
             &FakeObjects::with_input("sign-in-00000009", tar_gz.clone()),
             &FakeRunner::new(),
             &params,
         )
-        .expect_err("non-mini host must fail");
+        .expect_err("host without signing policy must fail");
         assert_eq!(err.code(), error_code::HOST_REFUSED);
 
         let err = run(
@@ -10594,7 +10664,7 @@ mod tests {
         let receipt: AppSignReceipt = serde_json::from_value(out).expect("receipt");
         assert_eq!(receipt.bundle, ApprovedBundle::OrbitAgent);
         assert_eq!(receipt.bundle_id, "dev.hardimpact.orbit-agent");
-        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert_eq!(receipt.team_id, TEST_TEAM_ID);
         assert!(receipt.signed_helpers.is_empty());
         assert!(receipt.signed_cef_runtime.is_none());
 
@@ -10606,7 +10676,7 @@ mod tests {
         assert!(!sign_call.contains(&"--entitlements".to_owned()));
         assert!(sign_call.contains(&format!(
             "=designated => {}",
-            ApprovedBundle::OrbitAgent.designated_requirement()
+            ApprovedBundle::OrbitAgent.designated_requirement(TEST_TEAM_ID)
         )));
         let verify_call = calls
             .iter()
@@ -10738,7 +10808,7 @@ mod tests {
         let receipt: AppSignReceipt = serde_json::from_value(result).expect("valid receipt");
         assert_eq!(receipt.bundle, ApprovedBundle::Orbit);
         assert_eq!(receipt.bundle_id, "dev.hardimpact.orbit");
-        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        assert_eq!(receipt.team_id, TEST_TEAM_ID);
         assert!(receipt.signed_helpers.is_empty());
         assert!(receipt.signed_cef_runtime.is_none());
         assert!(objects.out_bucket.borrow().contains_key("sign-out-0000001"));

@@ -877,7 +877,13 @@ async fn discover_eligible_macos_nodes(gateway: &AppState) -> db::Result<Vec<Str
         .filter(|node| is_eligible_macos_node(gateway, node))
         .map(|node| node.name)
         .collect();
-    eligible.sort_by(|a, b| fleet::macos_node_priority(a).cmp(&fleet::macos_node_priority(b)));
+    let signing_node = orbit_gateway_core::macos_signing::signing_node_hint(gateway);
+    let canary_nodes = fleet::configured_canary_mac_nodes();
+    eligible.sort_by(|a, b| {
+        fleet::macos_node_priority(a, &canary_nodes, signing_node.as_deref()).cmp(
+            &fleet::macos_node_priority(b, &canary_nodes, signing_node.as_deref()),
+        )
+    });
     Ok(eligible)
 }
 
@@ -1193,6 +1199,28 @@ async fn reconcile_node(
         }
     };
 
+    let expected_team_id =
+        match orbit_gateway_core::macos_signing::resolve_signing_team_id(gateway).await {
+            Ok(team_id) => team_id,
+            Err(err) => {
+                drop(claim);
+                let redacted = redact_delivery_error(&format!(
+                    "resolve expected Apple Team ID for {app_id}: {err}"
+                ));
+                let _ = macos_app_deliveries::mark_failed(
+                    node_name,
+                    app_id,
+                    commit,
+                    None,
+                    &redacted,
+                    options.current_time(),
+                )
+                .await;
+                report.failed.push((node_name.to_owned(), redacted));
+                return false;
+            }
+        };
+
     let order = AppInstallOrder {
         app,
         source_commit: commit.to_owned(),
@@ -1202,7 +1230,7 @@ async fn reconcile_node(
         expected_archive_sha256: latest.archive_sha256.clone(),
         expected_archive_bytes: latest.archive_bytes,
         expected_bundle_id: meta.bundle_id.clone(),
-        expected_team_id: app.team_id().to_owned(),
+        expected_team_id,
         expected_cef_runtime: meta.expected_cef_runtime.clone(),
         install_scope: MacAppInstallScope::Applications,
         restart_if_running: app == ApprovedMacApp::Station,

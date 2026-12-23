@@ -6272,6 +6272,8 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             agent: None,
             boot_id: None,
             seq: 0,
+            extra_capabilities: Vec::new(),
+            apple_signing_team_id: None,
             node: "dev".into(),
             observed_at: chrono::Utc::now(),
             tool_names: Default::default(),

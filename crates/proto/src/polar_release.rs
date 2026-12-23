@@ -1,23 +1,24 @@
 //! Shared protocol types, constants, budgets, and policy for the `macos.polar_release` action.
 //!
-//! `macos.polar_release` is a Hub-only internal sealed action targeting the physical signing Mac
-//! (`nick`). It splits automated Conn iOS release delivery to Nick's paired iPhone (`Polar`) into
-//! two strictly bounded, fail-closed phases:
+//! `macos.polar_release` is a Hub-only internal sealed action targeting a configured physical
+//! macOS iOS delivery host. It splits automated Conn iOS release delivery to the configured paired
+//! iPhone into two strictly bounded, fail-closed phases:
 //!
 //! 1. `phase = "prepare"` ([`PolarOrder::Prepare`] -> [`PolarReceipt::Prepared`]): verifies the
-//!    physical `nick` host and active primary Aqua session, streams the Hub-staged CI-attested
-//!    unsigned iOS `Conn.app` ZIP from `nick`'s JetStream in-bucket, validates its digest, ZIP
+//!    physical macOS host and active primary Aqua session, streams the Hub-staged CI-attested
+//!    unsigned iOS `Conn.app` ZIP from the host's JetStream in-bucket, validates its digest, ZIP
 //!    containment, `Info.plist` (`OrbitAppCommit == source_commit`), and thin arm64 iOS Mach-O,
-//!    allocates and persists a strictly monotonic decimal build number (`> installed Polar`,
+//!    allocates and persists a strictly monotonic decimal build number (`> installed`,
 //!    `> 144`, and `> local high-water`), stamps ONLY `CFBundleVersion` via `/usr/bin/plutil` and
 //!    repacks via `/usr/bin/ditto`, assembles immutable v2 release evidence on the host, and
 //!    retains both privately with zero VMPal VMs.
 //! 2. `phase = "deliver"` ([`PolarOrder::Deliver`] -> [`PolarReceipt::Delivered`]): revalidates
-//!    the exact same successful prepared run on `nick` (binding `release_id`, `source_commit`,
-//!    `ci_run_id`, `ci_run_attempt`, `build_number`, `unsigned_sha256`, and `evidence_sha256`),
-//!    refuses fresh signing after any ambiguous prior delivery, and runs the embedded trusted
-//!    `ios_release.py` under `/usr/local/bin/python3 -I` with `Conn-Release.xcent` and pinned
-//!    Polar config to perform a strictly newer in-place install (`app_launched: false`).
+//!    the exact same successful prepared run on the delivery host (binding `release_id`,
+//!    `source_commit`, `ci_run_id`, `ci_run_attempt`, `build_number`, `unsigned_sha256`, and
+//!    `evidence_sha256`), refuses fresh signing after any ambiguous prior delivery, and runs the
+//!    embedded trusted `ios_release.py` under `/usr/local/bin/python3 -I` with `Conn-Release.xcent`
+//!    and pinned local device config to perform a strictly newer in-place install
+//!    (`app_launched: false`).
 
 use std::fmt;
 use std::time::Duration;
@@ -26,30 +27,26 @@ use serde::{Deserialize, Serialize};
 
 use crate::macos_signing::{ObjectKey, Sha256Hex, is_valid_source_commit};
 
-/// The sole Orbit physical macOS node permitted to execute `macos.polar_release`.
-pub const POLAR_HOST: &str = "nick";
+/// Node capability advertised by a macOS agent with a valid root-owned `ios-delivery.toml`.
+pub const MACOS_IOS_DELIVERY_CAPABILITY: &str = "macos.ios_delivery";
 
-/// Node capability advertised by `orbit-agent` builds that accept CI-built unsigned iOS artifacts
-/// over JetStream object storage in `macos.polar_release` (`phase = "prepare"`).
+/// Legacy node capability advertised by `orbit-agent` builds that accept CI-built unsigned iOS
+/// artifacts over JetStream object storage in `macos.polar_release` (`phase = "prepare"`).
 ///
-/// The Hub gates CI-artifact `PolarOrder::Prepare` dispatch on `nick` advertising this capability
-/// so rolling upgrades wait cleanly instead of sending an unsupported order schema.
+/// Kept alongside [`MACOS_IOS_DELIVERY_CAPABILITY`] during the Phase 1 -> 3 rolling transition.
 pub const POLAR_CI_ARTIFACT_CAPABILITY: &str = "macos.polar_release.ci_artifact";
 
-/// The sole public GitHub repository approved for Polar release builds.
+/// The sole public GitHub repository approved for iOS release builds.
 pub const APPROVED_REPOSITORY: &str = "hardimpactdev/orbit";
 
-/// The sole Git ref recorded and accepted for Polar release builds.
+/// The sole Git ref recorded and accepted for iOS release builds.
 pub const APPROVED_REF: &str = "refs/heads/main";
 
-/// Expected iOS bundle identifier for Conn on Polar.
+/// Expected iOS bundle identifier for Conn iOS.
 pub const POLAR_BUNDLE_ID: &str = "com.nckrtl.conn.ios";
 
-/// Expected Apple Developer TeamIdentifier for Polar signing.
-pub const POLAR_TEAM_ID: &str = "9SVJ4SYB9B";
-
 /// Minimum baseline build number floor: allocated builds must be strictly greater than this value
-/// (as well as strictly greater than the installed Polar build and local high-water).
+/// (as well as strictly greater than the installed device build and local high-water).
 pub const POLAR_BASELINE_BUILD_NUMBER: u64 = 144;
 
 /// Maximum unsigned `Conn.app` ZIP size accepted or retained (256 MiB, matching `ios_release.py`).
@@ -106,13 +103,13 @@ pub const DELIVERED_RECEIPT_FIELDS: &[&str] = &[
 pub mod error_code {
     /// Order JSON or static policy validation failed before touching host tools or state.
     pub const VALIDATION_FAILED: &str = "validation.failed";
-    /// Transient: Polar device unreachable/unpaired or object transfer temporarily unavailable.
+    /// Transient: target iOS device unreachable/unpaired or object transfer temporarily unavailable.
     pub const UNAVAILABLE: &str = "polar.unavailable";
-    /// Transient: another Polar release operation holds the host lock on `nick`.
+    /// Transient: another iOS release operation holds the host lock on the delivery Mac.
     pub const BUSY: &str = "polar.busy";
     /// Transient: non-root daemon, inactive primary Aqua GUI session, or non-interactive Keychain locked.
     pub const SESSION_UNAVAILABLE: &str = "polar.session_unavailable";
-    /// Non-retryable: action arrived on a node other than physical macOS host `nick` (or inside a VM).
+    /// Non-retryable: action arrived on a non-macOS host, inside a VM, or a host without `ios-delivery.toml`.
     pub const HOST_REFUSED: &str = "polar.host_refused";
     /// Non-retryable: unauthorized source, bad pin, downgrade refusal, or signing/entitlements policy breach.
     pub const POLICY_VIOLATION: &str = "polar.policy_violation";
@@ -120,7 +117,7 @@ pub mod error_code {
     pub const EVIDENCE_INVALID: &str = "polar.evidence_invalid";
     /// Non-retryable: prepare phase failed (artifact download mismatch, inspection, stamping, or retention).
     pub const PREPARE_FAILED: &str = "polar.prepare_failed";
-    /// Non-retryable: deliver phase failed (ambiguous prior delivery, signing/verify failure, or Polar install failure).
+    /// Non-retryable: deliver phase failed (ambiguous prior delivery, signing/verify failure, or device install failure).
     pub const DELIVER_FAILED: &str = "polar.deliver_failed";
 
     /// Returns `true` only for stable transient Polar error codes safe for bounded retry.
@@ -181,11 +178,11 @@ pub fn is_valid_marketing_version(version: &str) -> bool {
     }
 }
 
-/// Hub-staged CI-verified unsigned iOS archive in `nick`'s JetStream in-bucket.
+/// Hub-staged CI-verified unsigned iOS archive in the delivery node's JetStream in-bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolarObjectInput {
-    /// Validated JetStream object key in `<prefix>-in-nick`.
+    /// Validated JetStream object key in `<prefix>-in-<node>`.
     pub object: ObjectKey,
     /// Exact 64-character lowercase SHA-256 of the CI-verified unsigned iOS ZIP.
     pub sha256: Sha256Hex,
@@ -219,7 +216,7 @@ impl PolarObjectInput {
 pub enum PolarOrder {
     /// Stream CI-attested unsigned `Conn.app` ZIP from JetStream, validate bundle + Mach-O +
     /// `OrbitAppCommit`, allocate monotonic build number, stamp `CFBundleVersion`, assemble
-    /// immutable v2 evidence on `nick`, and retain privately.
+    /// immutable v2 evidence on the delivery Mac, and retain privately.
     Prepare {
         /// Canonical release identifier (`"polar-<40hex>"`, matching `source_commit`).
         release_id: String,
@@ -231,11 +228,11 @@ pub enum PolarOrder {
         ci_run_attempt: u32,
         /// Positive GitHub Actions artifact ID of the verified unsigned iOS input.
         ci_artifact_id: u64,
-        /// Staged CI-verified unsigned iOS archive in `nick`'s JetStream in-bucket.
+        /// Staged CI-verified unsigned iOS archive in the delivery node's JetStream in-bucket.
         input: PolarObjectInput,
     },
     /// Revalidate the exact retained prepared release and run trusted `ios_release.py` to sign and
-    /// install in-place on Polar without launching the app.
+    /// install in-place on the configured target device without launching the app.
     Deliver {
         /// Canonical release identifier (`"polar-<40hex>"`, matching `source_commit`).
         release_id: String,
@@ -363,11 +360,11 @@ impl PolarOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
-    /// Verified newer build was signed, retained, installed in-place on Polar, and confirmed.
+    /// Verified newer build was signed, retained, installed in-place on the target device, and confirmed.
     Installed,
-    /// Exact same prepared build/digest was already verified installed on Polar (idempotent replay).
+    /// Exact same prepared build/digest was already verified installed on the target device (idempotent replay).
     AlreadyInstalled,
-    /// Polar already held the exact same `(marketing_version, build_number)` from another install.
+    /// Target device already held the exact same `(marketing_version, build_number)` from another install.
     SkippedEqual,
 }
 
@@ -429,7 +426,7 @@ pub enum PolarReceipt {
         status: DeliveryStatus,
         /// SHA-256 digest of the privately retained signed `Conn.app` ZIP when signed/replayed.
         signed_sha256: Option<Sha256Hex>,
-        /// Always `false`: Polar release never launches the app.
+        /// Always `false`: iOS release never launches the app.
         app_launched: bool,
     },
 }

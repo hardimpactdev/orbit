@@ -37,6 +37,10 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 
+TEST_TEAM_ID = "TEAMID1234"
+EXPECTED_REQ = mod.designated_requirement_for(mod.EXPECTED_IDENTIFIER, TEST_TEAM_ID)
+
+
 def ok(stdout="", stderr=""):
     return mod.CodesignOutput(True, 0, stdout, stderr)
 
@@ -52,12 +56,12 @@ def valid_details(binary):
         "Format=Mach-O thin (arm64)\n"
         "CodeDirectory v=20500 size=4096 flags=0x10000(runtime) hashes=120+2 location=embedded\n"
         "Signature size=9028\n"
-        "Authority=Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)\n"
+        f"Authority=Developer ID Application: Example Corp ({TEST_TEAM_ID})\n"
         "Authority=Developer ID Certification Authority\n"
         "Authority=Apple Root CA\n"
         "Timestamp=Dec 15, 2026 at 12:00:00 PM\n"
         "Info.plist=not bound\n"
-        "TeamIdentifier=9SVJ4SYB9B\n"
+        f"TeamIdentifier={TEST_TEAM_ID}\n"
         "Runtime Version=15.0.0\n"
         "Sealed Resources=none\n"
         "Internal requirements count=1 size=216\n"
@@ -66,9 +70,9 @@ def valid_details(binary):
 
 def valid_requirement():
     req = (
-        mod.EXPECTED_DESIGNATED_REQUIREMENT
+        EXPECTED_REQ
         .replace("exists", "/* exists */")
-        .replace('"9SVJ4SYB9B"', "9SVJ4SYB9B")
+        .replace(f'"{TEST_TEAM_ID}"', TEST_TEAM_ID)
     )
     return f"designated => {req}\n"
 
@@ -112,7 +116,12 @@ class VerifyAgentSignatureTests(unittest.TestCase):
             calls.append(list(args))
             return base(args)
 
-        digest = mod.verify_binary(str(self.binary), expected_sha256=self.sha256, runner=recording)
+        digest = mod.verify_binary(
+            str(self.binary),
+            expected_sha256=self.sha256,
+            runner=recording,
+            team_id=TEST_TEAM_ID,
+        )
         self.assertEqual(digest, self.sha256)
         self.assertEqual(
             calls,
@@ -122,7 +131,7 @@ class VerifyAgentSignatureTests(unittest.TestCase):
                     "--strict",
                     "--verbose=2",
                     "--test-requirement",
-                    "=" + mod.EXPECTED_DESIGNATED_REQUIREMENT,
+                    "=" + EXPECTED_REQ,
                     str(self.binary),
                 ],
                 ["-dvv", str(self.binary)],
@@ -139,7 +148,21 @@ class VerifyAgentSignatureTests(unittest.TestCase):
                 str(self.binary),
                 expected_sha256=self.sha256,
                 runner=make_valid_runner(str(self.binary), empty_plist),
+                team_id=TEST_TEAM_ID,
             )
+
+    def test_missing_team_id_fails_closed(self):
+        prev = os.environ.pop(mod.TEAM_ID_ENV_VAR, None)
+        try:
+            with self.assertRaises(mod.SignatureError):
+                mod.verify_binary(
+                    str(self.binary),
+                    expected_sha256=self.sha256,
+                    runner=make_valid_runner(str(self.binary)),
+                )
+        finally:
+            if prev is not None:
+                os.environ[mod.TEAM_ID_ENV_VAR] = prev
 
     def test_missing_symlink_and_sha256_mismatch_fail_before_codesign(self):
         calls = 0
@@ -150,19 +173,19 @@ class VerifyAgentSignatureTests(unittest.TestCase):
             return ok()
 
         with self.assertRaises(mod.SignatureError):
-            mod.verify_binary(str(self.binary) + ".missing", runner=never_called)
+            mod.verify_binary(str(self.binary) + ".missing", runner=never_called, team_id=TEST_TEAM_ID)
 
         link = pathlib.Path(self.tmp.name) / "orbit-agent-link"
         os.symlink(self.binary, link)
         with self.assertRaises(mod.SignatureError):
-            mod.verify_binary(str(link), runner=never_called)
+            mod.verify_binary(str(link), runner=never_called, team_id=TEST_TEAM_ID)
 
         wrong_sha = hashlib.sha256(b"different").hexdigest()
         with self.assertRaises(mod.SignatureError):
-            mod.verify_binary(str(self.binary), expected_sha256=wrong_sha, runner=never_called)
+            mod.verify_binary(str(self.binary), expected_sha256=wrong_sha, runner=never_called, team_id=TEST_TEAM_ID)
 
         with self.assertRaises(mod.SignatureError):
-            mod.verify_binary(str(self.binary), expected_sha256="0" * 64, runner=never_called)
+            mod.verify_binary(str(self.binary), expected_sha256="0" * 64, runner=never_called, team_id=TEST_TEAM_ID)
 
         self.assertEqual(calls, 0)
 
@@ -180,7 +203,7 @@ class VerifyAgentSignatureTests(unittest.TestCase):
                 return fail_out(code, raw_stderr)
 
             with self.assertRaises(mod.SignatureError) as ctx:
-                mod.verify_binary(str(self.binary), runner=failing)
+                mod.verify_binary(str(self.binary), runner=failing, team_id=TEST_TEAM_ID)
             self.assertEqual(calls, 1, label)
             self.assertNotIn(raw_stderr, str(ctx.exception), label)
 
@@ -193,35 +216,36 @@ class VerifyAgentSignatureTests(unittest.TestCase):
             "TeamIdentifier=not set\n"
         )
         with self.assertRaises(mod.SignatureError) as ctx:
-            mod.verify_signature_details(adhoc_details)
+            mod.verify_signature_details(adhoc_details, trusted_team_id=TEST_TEAM_ID)
         self.assertIn("ad-hoc", str(ctx.exception))
 
         adhoc_runtime = valid_details(self.binary).replace(
             "flags=0x10000(runtime)", "flags=0x10002(adhoc,runtime)"
         )
         with self.assertRaises(mod.SignatureError):
-            mod.verify_signature_details(adhoc_runtime)
+            mod.verify_signature_details(adhoc_runtime, trusted_team_id=TEST_TEAM_ID)
 
         with self.assertRaises(mod.SignatureError):
             mod.verify_designated_requirement(
-                'designated => cdhash H"0123456789abcdef0123456789abcdef01234567"\n'
+                'designated => cdhash H"0123456789abcdef0123456789abcdef01234567"\n',
+                EXPECTED_REQ,
             )
 
     def test_wrong_team_and_authority_chain_rejected(self):
         base = valid_details(self.binary)
         for mutated in (
-            base.replace("9SVJ4SYB9B", "OTHER12345"),
+            base.replace(TEST_TEAM_ID, "OTHER12345"),
             base.replace(
-                "Authority=Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)",
+                f"Authority=Developer ID Application: Example Corp ({TEST_TEAM_ID})",
                 "Authority=Developer ID Application: Other Org (OTHER12345)",
             ),
             base.replace(
-                "Authority=Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)",
-                "Authority=Apple Development: Hard Impact B.V. (9SVJ4SYB9B)",
+                f"Authority=Developer ID Application: Example Corp ({TEST_TEAM_ID})",
+                f"Authority=Apple Development: Example Corp ({TEST_TEAM_ID})",
             ),
             base.replace(
-                "Authority=Developer ID Application: Hard Impact B.V. (9SVJ4SYB9B)",
-                "Authority=Developer ID Application:   (9SVJ4SYB9B)",
+                f"Authority=Developer ID Application: Example Corp ({TEST_TEAM_ID})",
+                f"Authority=Developer ID Application:   ({TEST_TEAM_ID})",
             ),
             base.replace(
                 "Authority=Developer ID Certification Authority",
@@ -230,64 +254,71 @@ class VerifyAgentSignatureTests(unittest.TestCase):
             base.replace("Authority=Apple Root CA", "Authority=Self Signed Root"),
         ):
             with self.assertRaises(mod.SignatureError):
-                mod.verify_signature_details(mutated)
+                mod.verify_signature_details(mutated, trusted_team_id=TEST_TEAM_ID)
 
-        wrong_team_req = "designated => " + mod.EXPECTED_DESIGNATED_REQUIREMENT.replace(
-            "9SVJ4SYB9B", "OTHER12345"
+        wrong_team_req = "designated => " + EXPECTED_REQ.replace(
+            TEST_TEAM_ID, "OTHER12345"
         )
         with self.assertRaises(mod.SignatureError):
-            mod.verify_designated_requirement(wrong_team_req)
+            mod.verify_designated_requirement(wrong_team_req, EXPECTED_REQ)
 
     def test_wrong_identifier_and_drifted_requirement_rejected(self):
         base = valid_details(self.binary)
         with self.assertRaises(mod.SignatureError):
             mod.verify_signature_details(
-                base.replace("Identifier=dev.hardimpact.orbit-agent", "Identifier=dev.hardimpact.other")
+                base.replace("Identifier=dev.hardimpact.orbit-agent", "Identifier=dev.hardimpact.other"),
+                trusted_team_id=TEST_TEAM_ID,
             )
         with self.assertRaises(mod.SignatureError):
-            mod.verify_signature_details(base + "Identifier=dev.hardimpact.orbit-agent\n")
+            mod.verify_signature_details(
+                base + "Identifier=dev.hardimpact.orbit-agent\n",
+                trusted_team_id=TEST_TEAM_ID,
+            )
 
-        wrong_id_req = "designated => " + mod.EXPECTED_DESIGNATED_REQUIREMENT.replace(
+        wrong_id_req = "designated => " + EXPECTED_REQ.replace(
             "dev.hardimpact.orbit-agent", "orbit-agent"
         )
         with self.assertRaises(mod.SignatureError):
-            mod.verify_designated_requirement(wrong_id_req)
+            mod.verify_designated_requirement(wrong_id_req, EXPECTED_REQ)
 
         broadened = (
             'designated => anchor apple generic and identifier "dev.hardimpact.orbit-agent" and '
             "(certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or "
             "certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and "
             "certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and "
-            "certificate leaf[subject.OU] = 9SVJ4SYB9B)"
+            f"certificate leaf[subject.OU] = {TEST_TEAM_ID})"
         )
         with self.assertRaises(mod.SignatureError):
-            mod.verify_designated_requirement(broadened)
+            mod.verify_designated_requirement(broadened, EXPECTED_REQ)
 
         with self.assertRaises(mod.SignatureError):
-            mod.verify_designated_requirement(f"Executable={self.binary}\n")
+            mod.verify_designated_requirement(f"Executable={self.binary}\n", EXPECTED_REQ)
 
     def test_missing_runtime_or_timestamp_rejected(self):
         base = valid_details(self.binary)
         no_runtime = base.replace("flags=0x10000(runtime)", "flags=0x0(none)")
         with self.assertRaises(mod.SignatureError):
-            mod.verify_signature_details(no_runtime)
+            mod.verify_signature_details(no_runtime, trusted_team_id=TEST_TEAM_ID)
         with self.assertRaises(mod.SignatureError):
             mod.verify_signature_details(
                 no_runtime.replace(
                     f"Executable={self.binary}",
                     "Executable=/tmp/flags=0x10000(runtime)/orbit-agent",
-                )
+                ),
+                trusted_team_id=TEST_TEAM_ID,
             )
         with self.assertRaises(mod.SignatureError):
             mod.verify_signature_details(
                 base.replace(
                     "Timestamp=Dec 15, 2026 at 12:00:00 PM",
                     "Signed Time=Dec 15, 2026 at 12:00:00 PM",
-                )
+                ),
+                trusted_team_id=TEST_TEAM_ID,
             )
         with self.assertRaises(mod.SignatureError):
             mod.verify_signature_details(
-                base.replace("Timestamp=Dec 15, 2026 at 12:00:00 PM", "Timestamp=none")
+                base.replace("Timestamp=Dec 15, 2026 at 12:00:00 PM", "Timestamp=none"),
+                trusted_team_id=TEST_TEAM_ID,
             )
 
     def test_extra_entitlements_and_malformed_plist_rejected(self):
@@ -303,6 +334,7 @@ class VerifyAgentSignatureTests(unittest.TestCase):
                     str(self.binary),
                     expected_sha256=self.sha256,
                     runner=make_valid_runner(str(self.binary), payload),
+                    team_id=TEST_TEAM_ID,
                 )
 
 
@@ -464,25 +496,25 @@ EOF
             ts="Timestamp=Dec 15, 2026 at 12:00:00 PM"
             ;;
         wrong_id)
-            team="9SVJ4SYB9B"
+            team="TEAMID1234"
             id="dev.hardimpact.other-agent"
             flags="flags=0x10000(runtime)"
             ts="Timestamp=Dec 15, 2026 at 12:00:00 PM"
             ;;
         no_runtime)
-            team="9SVJ4SYB9B"
+            team="TEAMID1234"
             id="dev.hardimpact.orbit-agent"
             flags="flags=0x0(none)"
             ts="Timestamp=Dec 15, 2026 at 12:00:00 PM"
             ;;
         no_timestamp)
-            team="9SVJ4SYB9B"
+            team="TEAMID1234"
             id="dev.hardimpact.orbit-agent"
             flags="flags=0x10000(runtime)"
             ts="Signed Time=Dec 15, 2026 at 12:00:00 PM"
             ;;
         *)
-            team="9SVJ4SYB9B"
+            team="TEAMID1234"
             id="dev.hardimpact.orbit-agent"
             flags="flags=0x10000(runtime)"
             ts="Timestamp=Dec 15, 2026 at 12:00:00 PM"
@@ -494,7 +526,7 @@ Identifier=\$id
 Format=Mach-O thin (arm64)
 CodeDirectory v=20500 size=4096 \$flags hashes=120+2 location=embedded
 Signature size=9028
-Authority=Developer ID Application: Hard Impact B.V. (\$team)
+Authority=Developer ID Application: Example Corp (\$team)
 Authority=Developer ID Certification Authority
 Authority=Apple Root CA
 \$ts
@@ -509,9 +541,9 @@ if [[ "\$1" == "-d" && "\$2" == "-r-" ]]; then
     if [[ "\$mode" == "wrong_req" ]]; then
         echo 'designated => anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate leaf[subject.OU] = OTHER12345'
     elif [[ "\$mode" == "broad_req" ]]; then
-        echo 'designated => anchor apple generic and identifier "dev.hardimpact.orbit-agent" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = 9SVJ4SYB9B)'
+        echo 'designated => anchor apple generic and identifier "dev.hardimpact.orbit-agent" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = TEAMID1234)'
     else
-        echo 'designated => anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = 9SVJ4SYB9B'
+        echo 'designated => anchor apple generic and identifier "dev.hardimpact.orbit-agent" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = TEAMID1234'
     fi
     exit 0
 fi
@@ -533,6 +565,7 @@ STUB
 run_dmg() {
     local case_dir="$1"; shift
     PATH="$case_dir/stubs:$PATH" \
+    ORBIT_APPLE_TEAM_ID="TEAMID1234" \
     ORBIT_DMG_CODESIGN_BIN="$case_dir/stubs/codesign" \
     ORBIT_DMG_HDIUTIL_BIN="$case_dir/stubs/hdiutil" \
     ORBIT_DMG_SWIFT_BIN="$case_dir/stubs/swift" \
@@ -679,32 +712,32 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     mkdir -p "$native"
 
     # Missing file fails closed.
-    if python3 "$VERIFY_SCRIPT" "$native/missing" >/dev/null 2>&1; then
+    if python3 "$VERIFY_SCRIPT" --team-id TEAMID1234 "$native/missing" >/dev/null 2>&1; then
         fail "native: missing file unexpectedly passed"
     fi
 
     # Symlink fails closed.
     ln -s /usr/bin/true "$native/link-true"
-    if python3 "$VERIFY_SCRIPT" "$native/link-true" >/dev/null 2>&1; then
+    if python3 "$VERIFY_SCRIPT" --team-id TEAMID1234 "$native/link-true" >/dev/null 2>&1; then
         fail "native: symlink unexpectedly passed"
     fi
 
     # Real Apple system binary fails closed (wrong identifier/team).
-    if python3 "$VERIFY_SCRIPT" /usr/bin/true >/dev/null 2>&1; then
+    if python3 "$VERIFY_SCRIPT" --team-id TEAMID1234 /usr/bin/true >/dev/null 2>&1; then
         fail "native: /usr/bin/true unexpectedly passed"
     fi
 
     # Unsigned Mach-O fails closed.
     cp /usr/bin/true "$native/unsigned-agent"
     /usr/bin/codesign --remove-signature "$native/unsigned-agent" >/dev/null 2>&1
-    if python3 "$VERIFY_SCRIPT" "$native/unsigned-agent" >/dev/null 2>&1; then
+    if python3 "$VERIFY_SCRIPT" --team-id TEAMID1234 "$native/unsigned-agent" >/dev/null 2>&1; then
         fail "native: unsigned binary unexpectedly passed"
     fi
 
     # Ad-hoc signed Mach-O carrying dev.hardimpact.orbit-agent still fails closed.
     cp /usr/bin/true "$native/adhoc-agent"
     /usr/bin/codesign --force --sign - --identifier dev.hardimpact.orbit-agent "$native/adhoc-agent" >/dev/null 2>&1
-    if python3 "$VERIFY_SCRIPT" "$native/adhoc-agent" >/dev/null 2>&1; then
+    if python3 "$VERIFY_SCRIPT" --team-id TEAMID1234 "$native/adhoc-agent" >/dev/null 2>&1; then
         fail "native: ad-hoc signed binary unexpectedly passed"
     fi
 else

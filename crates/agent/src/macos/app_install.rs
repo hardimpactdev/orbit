@@ -4,9 +4,10 @@
 //! Executes 7 strictly fail-closed steps serialized under a dedicated [`APP_INSTALL_LOCK`]
 //! (independent of `macos.app_sign` and `macos.polar_release`):
 //!
-//! 1. Static policy validation of [`AppInstallOrder`] (closed app enum, bundle ID, Team ID
-//!    `9SVJ4SYB9B`, strict HTTPS URL matching `allowed_download_hosts`, `restart_if_running == false`
-//!    for Commander and Orbit; `restart_if_running == true` permitted for Station).
+//! 1. Static policy validation of [`AppInstallOrder`] (closed app enum, bundle ID, trusted Team ID
+//!    loaded from root-owned `app-install.toml` or self-signature fallback, strict HTTPS URL
+//!    matching `allowed_download_hosts`, `restart_if_running == false` for Commander and Orbit;
+//!    `restart_if_running == true` permitted for Station).
 //! 2. Idempotent short-circuit: when `<state_dir>/app-installs/<app>.json` matches
 //!    `(source_commit, release_version, archive_sha256)` AND live `<dest>/<app>` passes `Info.plist`
 //!    + deep `codesign` verification, return `outcome = "unchanged"` with zero HTTP requests.
@@ -61,8 +62,12 @@ use zip::read::{ArchiveOffset, Config as ZipConfig, ZipArchive};
 
 #[cfg(all(test, not(target_os = "macos")))]
 use crate::mac_app_sign as app_sign;
+#[cfg(all(test, not(target_os = "macos")))]
+use crate::mac_policy_config as policy_config;
 #[cfg(target_os = "macos")]
 use crate::macos::app_sign;
+#[cfg(target_os = "macos")]
+use crate::macos::policy_config;
 
 use app_sign::{
     CODESIGN_PATH, LAUNCHCTL_PATH, PLUTIL_PATH, RunControls, SystemToolRunner, ToolOutput,
@@ -120,6 +125,9 @@ pub(crate) struct InstallEnv {
     /// Resolved `(uid, gid)` of `primary_user` for ownership transfer when installing under
     /// [`MacAppInstallScope::UserApplications`] as the root LaunchDaemon.
     pub(crate) primary_user_ids: Option<(u32, u32)>,
+    /// Test-only override for trusted Apple Team IDs when not exercising `app-install.toml`.
+    #[cfg(test)]
+    pub(crate) trusted_team_ids_override: Option<Vec<String>>,
 }
 
 impl InstallEnv {
@@ -135,6 +143,38 @@ impl InstallEnv {
             system_applications_dir: PathBuf::from("/Applications"),
             user_home_dir,
             primary_user_ids,
+            #[cfg(test)]
+            trusted_team_ids_override: None,
+        }
+    }
+
+    /// Resolves the trusted Apple Team IDs allowed to sign installed `.app` bundles:
+    /// 1. Local root-owned `<state_dir>/app-install.toml` (fail closed if present and invalid).
+    /// 2. Fallback to the running `orbit-agent` binary's own verified Apple Team ID (or
+    ///    `ORBIT_APPLE_TEAM_ID`) during rolling upgrades before `app-install.toml` is written.
+    fn resolve_trusted_team_ids(&self) -> Result<Vec<String>, ActionError> {
+        #[cfg(test)]
+        if let Some(ids) = &self.trusted_team_ids_override {
+            return Ok(ids.clone());
+        }
+        match policy_config::load_app_install(&self.state_dir) {
+            Ok(Some(policy)) => Ok(policy.trusted_team_ids),
+            Ok(None) => {
+                let team_id = orbit_agent_tools::agent_install::macos_signature::resolve_trusted_team_id()
+                    .map_err(|err| {
+                        ActionError::coded(
+                            error_code::HOST_REFUSED,
+                            format!(
+                                "macos.app_install requires app-install.toml or a signed orbit-agent binary ({err})"
+                            ),
+                        )
+                    })?;
+                Ok(vec![team_id])
+            }
+            Err(err) => Err(ActionError::coded(
+                error_code::HOST_REFUSED,
+                format!("invalid local app-install.toml policy: {err}"),
+            )),
         }
     }
 
@@ -790,6 +830,19 @@ async fn execute_install(
     order
         .validate()
         .map_err(|msg| ActionError::coded(error_code::VALIDATION_FAILED, msg))?;
+    let trusted_team_ids = env.resolve_trusted_team_ids()?;
+    if !trusted_team_ids
+        .iter()
+        .any(|t| t == &order.expected_team_id)
+    {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!(
+                "order expected_team_id {} is not in this host's trusted Apple Team IDs",
+                order.expected_team_id
+            ),
+        ));
+    }
     check_not_fenced(controls)?;
 
     let dest_dir = env.target_applications_dir(order.install_scope)?;
@@ -1057,7 +1110,9 @@ fn is_verified_app_identity(
     let Ok(details) = verifier.codesign_details(app_path, controls) else {
         return false;
     };
-    if verify_signature_details(&details, &order.expected_bundle_id).is_err() {
+    if verify_signature_details(&details, &order.expected_bundle_id, &order.expected_team_id)
+        .is_err()
+    {
         return false;
     }
     verifier
@@ -1103,8 +1158,8 @@ fn managed_legacy_app_path(
 
 /// Verifies a staged or live `.app` bundle against every policy requirement in `order`:
 /// 1. Deep `codesign --verify --deep --strict --verbose=2`
-/// 2. `codesign -dvv` (exact `Identifier`, Team ID `9SVJ4SYB9B`, Developer ID Application chain,
-///    hardened runtime, secure timestamp)
+/// 2. `codesign -dvv` (exact `Identifier`, trusted `expected_team_id`, Developer ID Application
+///    chain, hardened runtime, secure timestamp)
 /// 3. `Contents/Info.plist` (`CFBundleIdentifier`, `CFBundleExecutable`,
 ///    `CFBundleShortVersionString`, `OrbitSourceCommit`, and `expected_cef_runtime` when provided)
 /// 4. Every bundled helper executable exists as a regular executable file and passes
@@ -1122,7 +1177,8 @@ fn verify_bundle_against_order(
 
     // 2. Outer bundle codesign details verification.
     let details = verifier.codesign_details(app_path, controls)?;
-    verify_signature_details(&details, &order.expected_bundle_id).map_err(remap_verify_error)?;
+    verify_signature_details(&details, &order.expected_bundle_id, &order.expected_team_id)
+        .map_err(remap_verify_error)?;
 
     // 3. Info.plist metadata & optional CEF runtime binding verification.
     let plist_xml = verifier.read_info_plist_xml(app_path, controls)?;
@@ -1224,8 +1280,12 @@ fn verify_bundle_against_order(
             controls,
         )?;
         let helper_details = verifier.codesign_details(&sign_target, controls)?;
-        verify_signature_details(&helper_details, helper.identifier())
-            .map_err(remap_verify_error)?;
+        verify_signature_details(
+            &helper_details,
+            helper.identifier(),
+            &order.expected_team_id,
+        )
+        .map_err(remap_verify_error)?;
     }
 
     Ok(())
@@ -2230,7 +2290,7 @@ fn swap_with_rollback(
         .codesign_verify(live_app_path, true, controls)
         .and_then(|()| {
             let details = verifier.codesign_details(live_app_path, controls)?;
-            verify_signature_details(&details, &order.expected_bundle_id)
+            verify_signature_details(&details, &order.expected_bundle_id, &order.expected_team_id)
                 .map_err(remap_verify_error)
         });
 
@@ -2672,8 +2732,9 @@ mod tests {
         CEF_PLATFORM, CEF_VERSION, COMMANDER_CEF_PLIST_KEYS, COMMANDER_FLAT_CEF_HELPERS,
         COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
         COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex,
-        TRUSTED_TEAM_ID,
     };
+
+    const TRUSTED_TEAM_ID: &str = "TEAMID1234";
     use serde_json::json;
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
@@ -3154,6 +3215,7 @@ mod tests {
             system_applications_dir: apps_dir,
             user_home_dir: Some(user_home),
             primary_user_ids: Some((uid, gid)),
+            trusted_team_ids_override: Some(vec![TRUSTED_TEAM_ID.to_owned()]),
         }
     }
 

@@ -6,7 +6,7 @@
 //! - Explicit approved target scope:
 //!   - Existing #189 public organization proof (`hardimpactdev`, installation `164772419`,
 //!     `hardimpactdev/orbit`, repository ID `1486801149`), OR
-//!   - Temporary private repository-scoped proof on `sabre` only (`hardimpactdev`, App `5011494`,
+//!   - Temporary private repository-scoped proof on the configured proof node (`ORBIT_PRIVATE_PROOF_NODE`)
 //!     installation `164772419`, `hardimpactdev/orbit-ci-sabre-proof-20261215`, pinned positive
 //!     repository ID, `.github/workflows/orbit-sabre-proof.yml`, `refs/heads/main`, attempt `1`,
 //!     explicit numeric `job_id`, no silent defaults)
@@ -26,8 +26,9 @@ use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::operations;
 use orbit_gateway_core::scaleset_macos::{
     MACOS_NATIVE_APPROVED_APP_ID, MACOS_NATIVE_APPROVED_INSTALLATION_ID,
-    MACOS_NATIVE_APPROVED_ORGANIZATION, MACOS_NATIVE_HOST_SLOT_COUNT, MACOS_NATIVE_NODE,
-    MacosNativeMatch, valid_macos_scale_set_name, validate_private_repository_identity,
+    MACOS_NATIVE_APPROVED_ORGANIZATION, MACOS_NATIVE_HOST_SLOT_COUNT, MacosNativeMatch,
+    configured_macos_native_label_prefix, configured_macos_native_node, valid_macos_scale_set_name,
+    validate_private_repository_identity,
 };
 use orbit_proto::scaleset::{
     APPROVED_INSTALLATION_ID, APPROVED_ORGANIZATION, APPROVED_REPOSITORY, APPROVED_REPOSITORY_ID,
@@ -44,11 +45,12 @@ use crate::github::scaleset::client::DEFAULT_RUNNER_GROUP_ID;
 use crate::github::scaleset::{
     ApprovedJob, MacosApprovedJob, MacosAssignmentConfig, MacosScaleSetHub, PRIVATE_PROOF_APP_ID,
     PRIVATE_PROOF_GIT_REF, PRIVATE_PROOF_HEAD_SHA, PRIVATE_PROOF_INSTALLATION_ID,
-    PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_NODE, PRIVATE_PROOF_ORGANIZATION,
-    PRIVATE_PROOF_REPOSITORY, PRIVATE_PROOF_REPOSITORY_NAME, PRIVATE_PROOF_RUN_ATTEMPT,
-    PRIVATE_PROOF_SCALE_SET_NAME, PRIVATE_PROOF_WORKFLOW_PATH, PrivateRepoTarget, ProofConfig,
-    ScaleSetScope, pinned_private_proof_repository_id, reconcile_quarantined_macos_state,
-    run_macos_assignment, run_proof, run_proof_cleanup, validate_cleanup_target,
+    PRIVATE_PROOF_JOB_NAME, PRIVATE_PROOF_ORGANIZATION, PRIVATE_PROOF_REPOSITORY,
+    PRIVATE_PROOF_REPOSITORY_NAME, PRIVATE_PROOF_RUN_ATTEMPT, PRIVATE_PROOF_SCALE_SET_NAME,
+    PRIVATE_PROOF_WORKFLOW_PATH, PrivateRepoTarget, ProofConfig, ScaleSetScope,
+    configured_private_proof_node, pinned_private_proof_repository_id,
+    reconcile_quarantined_macos_state, run_macos_assignment, run_proof, run_proof_cleanup,
+    validate_cleanup_target,
 };
 
 /// Operation kind recorded in SQLite for `ci:scaleset:proof`.
@@ -293,15 +295,19 @@ async fn start_proof_cleanup(state: Inject<AppState>, body: Bytes) -> ApiResult<
         ));
     }
 
-    // Lock out concurrent proof admission and concurrent cleanup across the Hub and Sabre.
+    let Some(proof_node) = configured_private_proof_node() else {
+        return Err(ApiError::conflict(
+            "scaleset.not_authorized",
+            "private repository proof cleanup is disabled until ORBIT_PRIVATE_PROOF_NODE is configured",
+        ));
+    };
+
+    // Lock out concurrent proof admission and concurrent cleanup across the Hub and proof node.
     let claim = state
         .locks
         .try_claim([
             Key::new(ResourceKind::CiScaleSet, "global"),
-            Key::new(
-                ResourceKind::CiScaleSet,
-                format!("node:{PRIVATE_PROOF_NODE}"),
-            ),
+            Key::new(ResourceKind::CiScaleSet, format!("node:{proof_node}")),
         ])
         .map_err(|_| {
             ApiError::conflict(
@@ -364,7 +370,7 @@ async fn start_proof_cleanup(state: Inject<AppState>, body: Bytes) -> ApiResult<
             "scale_set_id": validated.scale_set_id,
             "session_id": validated.session_id,
         });
-        let op = operations::record(PRIVATE_PROOF_NODE, CLEANUP_KIND, input).await?;
+        let op = operations::record(&proof_node, CLEANUP_KIND, input).await?;
         Ok(Ok(op))
     })
     .await??;
@@ -428,7 +434,10 @@ async fn start_macos_native(
     {
         return Err(ApiError::conflict(
             "ci.node_unavailable",
-            "Target native macOS node nick must be an online enrolled macOS agent with an active seal key.",
+            format!(
+                "Target native macOS node {} must be an online enrolled macOS agent with an active seal key.",
+                node.name
+            ),
         ));
     }
 
@@ -633,16 +642,25 @@ fn validate_macos_native_request(
             "explicit opt_in: true is required for native macOS bare-host execution",
         ));
     }
-    if req.node != MACOS_NATIVE_NODE {
+    let Some(approved_node) = configured_macos_native_node() else {
+        return Err(ApiError::conflict(
+            "ci.macos_native_disabled",
+            "Native macOS CI Scale Set node is not configured (set ORBIT_MACOS_NATIVE_NODE).",
+        ));
+    };
+    if req.node != approved_node {
         return Err(ApiError::validation(
             "node",
-            format!("native macOS Scale Set workloads are restricted to node {MACOS_NATIVE_NODE}"),
+            format!("native macOS Scale Set workloads are restricted to node {approved_node}"),
         ));
     }
     if !valid_macos_scale_set_name(&req.scale_set_name) {
+        let prefix = configured_macos_native_label_prefix();
         return Err(ApiError::validation(
             "scale_set_name",
-            "scale_set_name must start with 'orbit-ci-nick-' and use 1..=63 lowercase letters, digits or '-'",
+            format!(
+                "scale_set_name must start with '{prefix}' and use 1..=63 lowercase letters, digits or '-'"
+            ),
         ));
     }
     if !req
@@ -759,13 +777,13 @@ fn validate_macos_native_request(
     else {
         return Err(ApiError::validation(
             "repository",
-            "request does not match any allowlisted private native macOS workload on nick",
+            "request does not match any allowlisted private native macOS workload",
         ));
     };
     let target = PrivateRepoTarget::from_macos_allowlist(entry)
         .map_err(|err| ApiError::validation("repository", err.to_string()))?;
 
-    let run_id = format!("nick-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let run_id = format!("macos-{}", &Uuid::new_v4().simple().to_string()[..12]);
     Ok(MacosAssignmentConfig {
         run_id,
         node: req.node,
@@ -803,17 +821,23 @@ fn resolve_target(req: &ProofRequest) -> ApiResult<ResolvedTarget> {
         .as_deref()
         .is_some_and(|repo| repo.eq_ignore_ascii_case(PRIVATE_PROOF_REPOSITORY))
     {
-        // Temporary private repository-scoped proof on Sabre only; never silently default.
+        // Temporary private repository-scoped proof on the configured proof node only; never silently default.
         let Some(pinned_id) = pinned_private_proof_repository_id() else {
             return Err(ApiError::validation(
                 "repository_id",
                 "private repository proof is disabled until PRIVATE_PROOF_REPOSITORY_ID is pinned",
             ));
         };
-        if req.node != PRIVATE_PROOF_NODE {
+        let Some(pinned_node) = configured_private_proof_node() else {
             return Err(ApiError::validation(
                 "node",
-                format!("private repository proof is restricted to node {PRIVATE_PROOF_NODE}"),
+                "private repository proof is disabled until ORBIT_PRIVATE_PROOF_NODE is configured",
+            ));
+        };
+        if req.node != pinned_node {
+            return Err(ApiError::validation(
+                "node",
+                format!("private repository proof is restricted to node {pinned_node}"),
             ));
         }
         let Some(organization) = req.organization.as_deref() else {
@@ -1142,9 +1166,11 @@ mod tests {
     use super::*;
     use crate::github::scaleset::PRIVATE_PROOF_REPOSITORY_ID;
 
+    const TEST_PRIVATE_PROOF_NODE: &str = "linux-ci-node";
+
     fn private_req() -> ProofRequest {
         ProofRequest {
-            node: PRIVATE_PROOF_NODE.to_owned(),
+            node: TEST_PRIVATE_PROOF_NODE.to_owned(),
             scale_set_name: PRIVATE_PROOF_SCALE_SET_NAME.to_owned(),
             organization: Some(PRIVATE_PROOF_ORGANIZATION.to_owned()),
             installation_id: Some(PRIVATE_PROOF_INSTALLATION_ID),
@@ -1169,44 +1195,56 @@ mod tests {
 
     #[test]
     fn validate_request_accepts_exact_private_pin_and_rejects_omissions_or_drift() {
-        let cfg = validate_request(private_req()).expect("exact pinned private request");
-        assert_eq!(cfg.approved_job.scope, ScaleSetScope::PrivateRepository);
-        assert_eq!(cfg.approved_job.repository_id, PRIVATE_PROOF_REPOSITORY_ID);
-        assert_eq!(cfg.node, PRIVATE_PROOF_NODE);
-
-        type ReqMutator = fn(&mut ProofRequest);
-        let mutations: [(&str, ReqMutator); 14] = [
-            ("missing_org", |r| r.organization = None),
-            ("missing_installation", |r| r.installation_id = None),
-            ("missing_repo_id", |r| r.repository_id = None),
-            ("wrong_node", |r| r.node = "worker-ci-1".to_owned()),
-            ("arbitrary_repo", |r| {
-                r.repository = Some("hardimpactdev/arbitrary".to_owned());
-            }),
-            ("wrong_repo_id", |r| r.repository_id = Some(42)),
-            ("private_id_without_repo", |r| r.repository = None),
-            ("wrong_scale_set_name", |r| {
-                r.scale_set_name = "orbit-ci-other".to_owned();
-            }),
-            ("wrong_workflow", |r| {
-                r.workflow_path = ".github/workflows/other.yml".to_owned();
-            }),
-            ("wrong_git_ref", |r| {
-                r.git_ref = "refs/heads/other".to_owned();
-            }),
-            ("wrong_head_sha", |r| r.head_sha = "a".repeat(40)),
-            ("wrong_job_name", |r| r.job_name = "other-job".to_owned()),
-            ("attempt_2", |r| r.run_attempt = 2),
-            ("missing_job_id", |r| r.job_id = None),
-        ];
-
-        for (label, mutate) in mutations {
-            let mut req = private_req();
-            mutate(&mut req);
+        crate::github::scaleset::with_test_private_proof_node(None, || {
             assert!(
-                validate_request(req).is_err(),
-                "{label} must be rejected by private pin validation"
+                validate_request(private_req()).is_err(),
+                "unset ORBIT_PRIVATE_PROOF_NODE must fail closed"
             );
-        }
+        });
+
+        crate::github::scaleset::with_test_private_proof_node(
+            Some(TEST_PRIVATE_PROOF_NODE),
+            || {
+                let cfg = validate_request(private_req()).expect("exact pinned private request");
+                assert_eq!(cfg.approved_job.scope, ScaleSetScope::PrivateRepository);
+                assert_eq!(cfg.approved_job.repository_id, PRIVATE_PROOF_REPOSITORY_ID);
+                assert_eq!(cfg.node, TEST_PRIVATE_PROOF_NODE);
+
+                type ReqMutator = fn(&mut ProofRequest);
+                let mutations: [(&str, ReqMutator); 14] = [
+                    ("missing_org", |r| r.organization = None),
+                    ("missing_installation", |r| r.installation_id = None),
+                    ("missing_repo_id", |r| r.repository_id = None),
+                    ("wrong_node", |r| r.node = "worker-ci-1".to_owned()),
+                    ("arbitrary_repo", |r| {
+                        r.repository = Some("hardimpactdev/arbitrary".to_owned());
+                    }),
+                    ("wrong_repo_id", |r| r.repository_id = Some(42)),
+                    ("private_id_without_repo", |r| r.repository = None),
+                    ("wrong_scale_set_name", |r| {
+                        r.scale_set_name = "orbit-ci-other".to_owned();
+                    }),
+                    ("wrong_workflow", |r| {
+                        r.workflow_path = ".github/workflows/other.yml".to_owned();
+                    }),
+                    ("wrong_git_ref", |r| {
+                        r.git_ref = "refs/heads/other".to_owned();
+                    }),
+                    ("wrong_head_sha", |r| r.head_sha = "a".repeat(40)),
+                    ("wrong_job_name", |r| r.job_name = "other-job".to_owned()),
+                    ("attempt_2", |r| r.run_attempt = 2),
+                    ("missing_job_id", |r| r.job_id = None),
+                ];
+
+                for (label, mutate) in mutations {
+                    let mut req = private_req();
+                    mutate(&mut req);
+                    assert!(
+                        validate_request(req).is_err(),
+                        "{label} must be rejected by private pin validation"
+                    );
+                }
+            },
+        );
     }
 }
