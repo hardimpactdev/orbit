@@ -191,7 +191,12 @@ async fn the_implementer_prompt_carries_the_context_and_one_receipt_reminder(_ap
 #[laravel::test(app = app)]
 async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application) {
     project().await;
-    let group = task(None, "Work", None).await;
+    let group = task(
+        None,
+        "Work",
+        Some(&[crate::objective::review("test", "Check checkout")]),
+    )
+    .await;
     instance(group.id).await;
 
     let first_review = queue(&group, Role::Reviewer, Some(commit(CANDIDATE)), "Review.")
@@ -592,7 +597,12 @@ async fn review_prompt(group: &Row, pins: context::Pins<'_>) -> String {
 #[laravel::test(app = app)]
 async fn review_prompts_state_the_candidates_own_check(_app: Application) {
     project().await;
-    let group = task(None, "Work", None).await;
+    let group = task(
+        None,
+        "Work",
+        Some(&[crate::objective::review("test", "Check checkout")]),
+    )
+    .await;
     let first = task(Some((group.id, 1)), "First", None).await;
     instance(group.id).await;
     // Another piece of work's check of the same commit, and this work's check of another commit.

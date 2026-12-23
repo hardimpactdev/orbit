@@ -351,6 +351,7 @@ pub(crate) async fn authorize(
 /// is the exact conversion, then check every other member against that digest.
 /// The old parser stored the default directory even when the caller omitted it.
 fn converted_replay(map: &Map<String, Value>, raw: &str, recorded: &str) -> bool {
+    const MAX_DEFAULTS: usize = 8;
     let Ok(Value::Array(commands)) = serde_json::from_str(raw) else {
         return false;
     };
@@ -371,20 +372,35 @@ fn converted_replay(map: &Map<String, Value>, raw: &str, recorded: &str) -> bool
     if json!(converted) != Value::Array(items) {
         return false;
     }
+    // Storage erased the presence bit for each default directory separately.
+    // Always support the caller's original spelling and both uniform spellings.
+    // Bound the extra compatibility work inside the create transaction when a
+    // client has expanded all defaults. Every variant must match the full digest.
+    let defaults: Vec<_> = commands
+        .iter()
+        .enumerate()
+        .filter_map(|(index, command)| (command["directory"] == ".").then_some(index))
+        .collect();
     original.insert("deliverables".into(), Value::Array(commands));
-    if fingerprint(&original) == recorded {
-        return true;
-    }
-    if let Some(Value::Array(commands)) = original.get_mut("deliverables") {
-        for command in commands {
-            if let Some(fields) = command.as_object_mut()
-                && fields.get("directory").is_some_and(|dir| dir == ".")
-            {
+    let mut matches = |include: &dyn Fn(usize, usize) -> bool| {
+        for (bit, &index) in defaults.iter().enumerate() {
+            let item = &mut original["deliverables"][index];
+            if include(bit, index) {
+                item["directory"] = json!(".");
+            } else if let Some(fields) = item.as_object_mut() {
                 fields.remove("directory");
             }
         }
+        fingerprint(&original) == recorded
+    };
+    if matches(&|_, _| true)
+        || matches(&|_, _| false)
+        || matches(&|_, index| map["objectives"][index].get("directory").is_some())
+    {
+        return true;
     }
-    fingerprint(&original) == recorded
+    defaults.len() <= MAX_DEFAULTS
+        && (1..(1 << defaults.len()) - 1).any(|mask| matches(&|bit, _| mask & (1 << bit) != 0))
 }
 
 /// The task an earlier submission of `id` by `caller` created, or a conflict when it was another request.

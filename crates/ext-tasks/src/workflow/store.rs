@@ -341,13 +341,14 @@ pub(super) async fn handoff(
     receipt: Receipt<'_>,
 ) -> HostResult<i64> {
     // Check the saved task again at the write boundary, including explicit recovery.
-    let mut items = crate::tasks::find(task)
-        .await?
+    let mut group = crate::tasks::find(task).await?;
+    let items = group
         .objectives
-        .unwrap_or_default();
+        .as_mut()
+        .ok_or_else(|| invalid_record("missing task objectives"))?;
     match receipt {
-        Receipt::Delivery(delivery) => delivery.validate_objectives(&items),
-        Receipt::Review(review) => review.validate_objectives(&items),
+        Receipt::Delivery(delivery) => delivery.validate_objectives(items),
+        Receipt::Review(review) => review.validate_objectives(items),
     }
     .map_err(invalid_record)?;
     let (kind, commit, json) = receipt.encoded()?;
@@ -364,14 +365,14 @@ pub(super) async fn handoff(
         .scalar::<i64>()
         .await.map_err(crate::database_error)?
         .ok_or_else(|| invalid_record("missing handoff ID"))?;
-    if matches!(receipt, Receipt::Delivery(_)) && !items.is_empty() {
+    if matches!(receipt, Receipt::Delivery(_)) {
         // Coverage was exact. Persist progress in the handoff transaction, never on a review.
-        for item in &mut items {
+        for item in items.iter_mut() {
             item.checked = true;
         }
         sql("UPDATE tasks SET objectives = ?2 WHERE id = ?1")?
             .bind(task)
-            .bind(crate::store::objectives_text(Some(&items)))
+            .bind(crate::store::objectives_text(Some(items)))
             .update()
             .await
             .map_err(crate::database_error)?;

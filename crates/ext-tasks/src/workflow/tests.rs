@@ -532,6 +532,17 @@ pub(super) async fn insert_task(parent: Option<(i64, i64)>) -> Row {
     tasks::find(id).await.unwrap()
 }
 
+async fn running_group() -> Row {
+    let mut group = insert_task(None).await;
+    group.objectives = Some(vec![crate::objective::review("test", "Check checkout")]);
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    group
+}
+
+fn checked_delivery_receipt() -> Value {
+    super::review_guard_tests::delivery_of(&Commit::parse(HEAD).unwrap())
+}
+
 pub(super) async fn accept(
     task: i64,
     run: &str,
@@ -762,7 +773,7 @@ pub(super) async fn recovery_of(task: i64) -> Recovery {
 #[laravel::test(app = app)]
 async fn prepare_start_requeues_terminal_missing_receipt_implementer(_app: Application) {
     project().await;
-    let group = insert_task(None).await;
+    let group = running_group().await;
     let initial = queue(&group, Role::Implementer, None, "Implement first.")
         .await
         .unwrap();
@@ -824,7 +835,7 @@ async fn prepare_start_requeues_terminal_missing_receipt_implementer(_app: Appli
 #[laravel::test(app = app)]
 async fn a_settle_read_for_a_workflow_that_moved_on_decides_nothing(_app: Application) {
     project().await;
-    let group = insert_task(None).await;
+    let group = running_group().await;
     let initial = queue(&group, Role::Implementer, None, "Implement first.")
         .await
         .unwrap();
@@ -839,7 +850,10 @@ async fn a_settle_read_for_a_workflow_that_moved_on_decides_nothing(_app: Applic
     let ended = observation(&thread, "finished-delivery-1", finished("delivery-1"));
     assert!(apply(group.id, &ended).await);
 
-    let (settle, files) = settled("wake-1", &[("delivery-1", present(&delivery()))]);
+    let (settle, files) = settled(
+        "wake-1",
+        &[("delivery-1", present(&checked_delivery_receipt()))],
+    );
     let done = observation(&thread, "settled-wake-1", settle);
     let stale = prepare(group.id, &done, SettleReceipts::Read(&files))
         .await
@@ -877,7 +891,7 @@ async fn a_settle_read_for_a_workflow_that_moved_on_decides_nothing(_app: Applic
 #[laravel::test(app = app)]
 async fn a_receipt_from_a_later_run_hands_off_once_when_the_work_settles(_app: Application) {
     project().await;
-    let group = insert_task(None).await;
+    let group = running_group().await;
     let initial = queue(&group, Role::Implementer, None, "Implement first.")
         .await
         .unwrap();
@@ -909,7 +923,7 @@ async fn a_receipt_from_a_later_run_hands_off_once_when_the_work_settles(_app: A
     assert_eq!(store::agent(agent).await.unwrap().state, "working");
 
     let receipts = [
-        ("delivery-1", present(&delivery())),
+        ("delivery-1", present(&checked_delivery_receipt())),
         ("wake-1", ReceiptFile::Missing),
     ];
     let (settle, files) = settled("wake-1", &receipts);
@@ -1005,7 +1019,7 @@ async fn a_refused_settle_wait_flags_the_task_with_conns_text(_app: Application)
 #[laravel::test(app = app)]
 async fn after_a_retry_an_earlier_runs_receipt_does_not_hand_off(_app: Application) {
     project().await;
-    let group = insert_task(None).await;
+    let group = running_group().await;
     let initial = queue(&group, Role::Implementer, None, "Implement first.")
         .await
         .unwrap();
@@ -1045,7 +1059,7 @@ async fn after_a_retry_an_earlier_runs_receipt_does_not_hand_off(_app: Applicati
     let (settle, files) = settled(
         "delivery-2",
         &[
-            ("delivery-1", present(&delivery())),
+            ("delivery-1", present(&checked_delivery_receipt())),
             ("delivery-2", ReceiptFile::Missing),
         ],
     );
@@ -1607,7 +1621,7 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
     let interactive_id = tasks_store::insert(
         &tasks_store::New {
             parent: None,
-            objectives: None,
+            objectives: Some(&[crate::objective::review("test", "Check checkout")]),
             project_id: 1,
             title: "Interactive Mac edit",
             brief: "Edit the macOS app",
@@ -1637,7 +1651,7 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
         interactive_id,
         &(agent_id, thread_id),
         "turn-1",
-        &delivery(),
+        &checked_delivery_receipt(),
     )
     .await;
 
@@ -2239,7 +2253,7 @@ fn a_buffered_request_without_a_run_is_not_awaiting_input() {
 #[laravel::test(app = app)]
 async fn sibling_attention_survives_peer_finish(_app: Application) {
     project().await;
-    let group = insert_task(None).await;
+    let group = running_group().await;
     let initial = queue(&group, Role::Implementer, None, "Implement first.")
         .await
         .unwrap();
@@ -2283,7 +2297,13 @@ async fn sibling_attention_survives_peer_finish(_app: Application) {
     assert_eq!(attention_now.message.as_deref(), Some(question));
 
     // A finishes its turn.
-    observe_receipt(group.id, &implementer, "delivery-1", &delivery()).await;
+    observe_receipt(
+        group.id,
+        &implementer,
+        "delivery-1",
+        &checked_delivery_receipt(),
+    )
+    .await;
     assert_eq!(store::agent(implementer.0).await.unwrap().state, "done");
     let attention_now = tasks::find(group.id).await.unwrap().attention.unwrap();
     assert_eq!(attention_now.reason, AttentionReason::AgentQuestion);

@@ -111,8 +111,12 @@ pub(crate) fn follow_up(host: Arc<dyn Host>, task: i64, retried: &HostResult<()>
 pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     // A merged pull request is the task's result: nothing more is published to its branch, and the task, which only
     // waits now, ends (`crate::merged`).
-    if tasks::find(task).await?.merged_at.is_some() {
+    let group = tasks::find(task).await?;
+    if group.merged_at.is_some() {
         crate::merged::schedule(task);
+        return Ok(());
+    }
+    if group.objectives.is_none() {
         return Ok(());
     }
     let Some(review) = workflow::approved_review(task).await? else {

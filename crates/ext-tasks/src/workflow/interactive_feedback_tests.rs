@@ -964,7 +964,9 @@ async fn legacy_repair(task: i64, status: &str, criteria: Value) -> i64 {
     if status != "todo" {
         for statement in [
             "UPDATE task_workflows SET state=json_set(state,'$.work',?2,'$.feedback_source',NULL) WHERE task_id=?1",
-            "UPDATE task_handoffs SET work_id=?2 WHERE id=(SELECT max(id) FROM task_handoffs WHERE task_id=?1 AND kind='review')",
+            "UPDATE task_handoffs SET work_id=?2 WHERE task_id=?1 AND id=coalesce(
+                (SELECT json_extract(state,'$.step.Checking.handoff') FROM task_workflows WHERE task_id=?1),
+                (SELECT max(id) FROM task_handoffs WHERE task_id=?1 AND kind='review'))",
         ] {
             tasks_store::sql(statement)
                 .unwrap()
@@ -1145,4 +1147,188 @@ async fn task_objective_upgrade_accepts_changes_on_a_published_repair(_app: Appl
         ]
     );
     assert_eq!(tasks_store::subtasks(task).await.unwrap().len(), 1);
+}
+
+enum ApprovalArrival {
+    Buffered,
+    Live,
+}
+
+async fn unsafe_review(arrival: ApprovalArrival) {
+    let group = task_with_instance().await;
+    let task = group.id;
+    let workflow = queue(
+        &group,
+        Role::Reviewer,
+        Some(commit(HEAD)),
+        "Review child one.",
+    )
+    .await
+    .unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("missing reviewer")
+    };
+    let handoff = active.review_dispatch.unwrap().to_string();
+    let thread = format!("{}{handoff}", rpc::REVIEW_THREAD);
+    store::save(task, &workflow).await.unwrap();
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let approval = ReceiptFile::Present(
+        json!({"verdict":"approved","commit":HEAD,
+        "blocking_findings":[],"title":"First piece","body":"Only the first child finished."})
+        .to_string(),
+    );
+    if matches!(arrival, ApprovalArrival::Buffered) {
+        end_turn(&fake, &thread, "run-1", &[(&handoff, approval.clone())]).await;
+        let pending = store::workflow(task).await.unwrap().unwrap();
+        assert!(matches!(pending.step, Step::Agent(ActiveAgent {
+            turn: Turn::Pending { ref buffered, .. }, .. }) if buffered.len()==2));
+    } else {
+        dispatch_with_host(&host, task).await.unwrap();
+        assert_eq!(thread_of(task).await, thread);
+        mark_turn_ended(task, Utc::now()).await;
+    }
+    let first = super::super::tests::insert_task(Some((task, 1))).await;
+    super::super::tests::insert_task(Some((task, 2))).await;
+    tasks_store::sql("UPDATE tasks SET objectives=NULL, status='reviewing' WHERE id IN (?1,?2)")
+        .unwrap()
+        .bind(task)
+        .bind(first.id)
+        .statement()
+        .await
+        .unwrap();
+    tasks_store::sql(
+        "UPDATE task_workflows SET state=json_set(state,'$.work',?2) WHERE task_id=?1",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(first.id)
+    .statement()
+    .await
+    .unwrap();
+    upgrade_twice().await;
+    let before = json!(store::workflow(task).await.unwrap());
+    let sent = turns(&fake);
+    reconcile(&host).await.unwrap();
+    end_turn(&fake, &thread, "run-1", &[(&handoff, approval)]).await;
+    dispatch_with_host(&host, task).await.unwrap();
+    assert_eq!(json!(store::workflow(task).await.unwrap()), before);
+    assert_eq!(
+        tasks::find(task).await.unwrap().attention.unwrap().reason,
+        AttentionReason::CheckFailed
+    );
+    assert_eq!(turns(&fake), sent);
+    assert!(!store::has_handoffs(task).await.unwrap());
+    assert!(!should_publish(task).await.unwrap());
+    assert!(!publish::started(task).await.unwrap());
+    assert!(!fake.calls().contains(&"push_task_branch"));
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_ignores_late_child_approval(_app: Application) {
+    Box::pin(unsafe_review(ApprovalArrival::Live)).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_holds_buffered_child_approval(_app: Application) {
+    Box::pin(unsafe_review(ApprovalArrival::Buffered)).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_preserves_custom_review_criteria_in_both_prompts(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let task = group.id;
+    super::park_tests::approved(&group).await;
+    let criterion = "Verify cancellation keeps the reservation.";
+    legacy_repair(
+        task,
+        "todo",
+        json!([
+            {"type":"review","id":"cancel","description":criterion},
+            {"type":"review","id":"retry","description":"Verify retries."}
+        ]),
+    )
+    .await;
+    upgrade_twice().await;
+    let fake = fake("awake").await;
+    reconcile(&fake.host()).await.unwrap();
+    let implement = fake.prompts.lock().unwrap()[0].clone();
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let instruction = review_instruction(
+        task,
+        &commit(NEW),
+        None,
+        workflow.feedback_source.as_deref(),
+    )
+    .await
+    .unwrap();
+    for prompt in [implement, instruction] {
+        assert_eq!(prompt.matches(criterion).count(), 1);
+        assert!(prompt.find(criterion).unwrap() < prompt.find("Verify retries.").unwrap());
+    }
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_rebuilds_the_migrated_delivery_check(_app: Application) {
+    use super::super::review_guard_tests as rounds;
+    let task = rounds::group_task().await.id;
+    let candidate = commit(NEW);
+    // An older parent check of this SHA must not substitute for the repair.
+    rounds::round(
+        task,
+        "first",
+        &candidate,
+        &rounds::changes_on(&candidate, "Fix the first issue."),
+    )
+    .await;
+    rounds::round(
+        task,
+        "second",
+        &commit(HEAD),
+        &rounds::approval_of(&commit(HEAD)),
+    )
+    .await;
+    tasks::transaction(begin_fixup(task, "review:9", "Review the repair."))
+        .await
+        .unwrap();
+    rounds::deliver(task, "child-delivery", &candidate).await;
+    let child = legacy_repair(task, "running", review_only()).await;
+    upgrade_twice().await;
+    let pending = pending_check(task).await.unwrap().unwrap();
+    assert_eq!(check::refusal(task, &pending).await.unwrap(), None);
+    let checked = serde_json::from_value(json!({"exit_code":0,"output":"ok","objective_results":[
+        {"id":"test","status":"passed","exit_code":0,"output":"verified","seconds":0.1}
+    ]}))
+    .unwrap();
+    let run = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        refusal: None,
+    };
+    let (failure, _) = tasks::transaction(settle_and_record(
+        task,
+        pending.handoff_id,
+        candidate.clone(),
+        run,
+        Ok(checked),
+    ))
+    .await
+    .unwrap();
+    assert!(failure.is_none());
+    let kept = task_checks::list(task, Some(child)).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["handoff_id"], pending.handoff_id);
+    let group = tasks::find(task).await.unwrap();
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let rebuilt = context::gather(&group, Some(&candidate), workflow.pins())
+        .await
+        .unwrap();
+    let text = context::render(&rebuilt);
+    assert!(
+        text.contains(&format!("delivery handoff {} of {NEW}", pending.handoff_id)),
+        "{text}"
+    );
+    assert!(text.contains("Objective test: passed"), "{text}");
+    assert!(text.contains("Output: not kept"), "{text}");
 }

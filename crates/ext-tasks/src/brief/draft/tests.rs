@@ -460,14 +460,19 @@ fn source_links_are_opaque_references() {
 
 /// Seed the original request digest, including an omitted directory that the
 /// legacy parser materialized as "." in the task row.
-async fn legacy_submission(request: &Value) -> (Value, Value) {
+async fn legacy_submission(request: &Value, commands: Value) -> (Value, Value) {
     let saved = submit("operator", request).await.unwrap();
     let mut original = request.clone();
     original.as_object_mut().unwrap().remove("objectives");
-    original["deliverables"] =
-        json!([{"type":"command","id":"tests","description":"Tests","command":"true"}]);
+    original["deliverables"] = commands;
     let mut stored = original["deliverables"].clone();
-    stored[0]["directory"] = json!(".");
+    for command in stored.as_array_mut().unwrap() {
+        command
+            .as_object_mut()
+            .unwrap()
+            .entry("directory")
+            .or_insert(json!("."));
+    }
     let id = saved["id"].as_i64().unwrap();
     sql("UPDATE tasks SET objectives=NULL, deliverables=?2 WHERE id=?1")
         .unwrap()
@@ -492,11 +497,59 @@ fn converted_request() -> Value {
     request
 }
 
+#[test]
+fn task_objective_replay_accepts_original_directory_spelling_for_large_lists() {
+    let mut request = draft();
+    let mut commands = Vec::new();
+    let mut items = Vec::new();
+    for position in 1..=12 {
+        let id = format!("test-{position}");
+        let mut command = json!({"type":"command","id":id,"description":"Tests","command":"true"});
+        let mut item = json!({"id":id,"position":position,"title":"Tests","verify_command":"true"});
+        if position % 2 == 0 {
+            command["directory"] = json!(".");
+            item["directory"] = json!(".");
+        }
+        commands.push(command);
+        items.push(item);
+    }
+    request.as_object_mut().unwrap().remove("objectives");
+    request["deliverables"] = json!(commands);
+    let digest = fingerprint(request.as_object().unwrap());
+    for command in &mut commands {
+        command["directory"] = json!(".");
+    }
+    let raw = json!(commands).to_string();
+    request.as_object_mut().unwrap().remove("deliverables");
+    request["objectives"] = json!(items);
+    assert!(converted_replay(
+        request.as_object().unwrap(),
+        &raw,
+        &digest
+    ));
+    request["brief"] = json!("Another brief");
+    assert!(!converted_replay(
+        request.as_object().unwrap(),
+        &raw,
+        &digest
+    ));
+}
+
 #[laravel::test(app = crate::workflow::wake_tests::app)]
 async fn task_objective_upgrade_legacy_save_then_save_and_start(_app: Application) {
     project().await;
     let mut request = converted_request();
-    let (saved, original) = legacy_submission(&request).await;
+    request["objectives"].as_array_mut().unwrap().push(json!({
+        "id":"lint","position":2,"title":"Lint","verify_command":"check","directory":"."
+    }));
+    let (saved, original) = legacy_submission(
+        &request,
+        json!([
+            {"type":"command","id":"tests","description":"Tests","command":"true","directory":"."},
+            {"type":"command","id":"lint","description":"Lint","command":"check"}
+        ]),
+    )
+    .await;
     let id = saved["id"].as_i64().unwrap();
     for _ in 0..2 {
         crate::objective::run_upgrade().await;
@@ -538,7 +591,13 @@ async fn task_objective_upgrade_preserves_waiting_start_dependencies_and_replay(
     let mut request = converted_request();
     request["start"] = json!(true);
     request["blocked_by"] = json!([blocker["id"]]);
-    let (created, _) = legacy_submission(&request).await;
+    let (created, _) = legacy_submission(
+        &request,
+        json!([
+            {"type":"command","id":"tests","description":"Tests","command":"true"}
+        ]),
+    )
+    .await;
     for _ in 0..2 {
         crate::objective::run_upgrade().await;
         let replay = submit("operator", &request).await.unwrap();

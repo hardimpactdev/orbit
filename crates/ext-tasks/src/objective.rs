@@ -231,6 +231,22 @@ pub(crate) async fn upgrade(tx: &mut laravel::db::Transaction<'_>) -> laravel::R
     )
     .statement()
     .await?;
+    // A pending check must settle against its original delivery. A reviewer
+    // already queued at cutover may also need that same evidence after a retry.
+    tx.query(
+        "UPDATE task_workflows AS w SET state=json_set(state,'$.review.migrated_delivery',json_array(s.id,h.id))
+         FROM task_feedback_fixups f JOIN tasks s ON s.id=f.subtask_id AND s.parent_id=f.task_id
+         JOIN tasks t ON t.id=f.task_id AND t.status IN ('running','reviewing')
+         JOIN task_handoffs h ON h.task_id=f.task_id AND h.work_id=s.id AND h.kind='delivery'
+         WHERE w.task_id=f.task_id AND json_valid(w.state) AND json_extract(w.state,'$.work')=s.id
+           AND f.completed_at IS NULL AND s.status IN ('running','reviewing')
+           AND ((h.id=json_extract(w.state,'$.step.Checking.handoff') AND h.commit_sha=json_extract(w.state,'$.step.Checking.commit'))
+             OR h.id=(SELECT c.handoff_id FROM task_checks c WHERE c.task_id=w.task_id
+                 AND c.work_id=s.id AND c.commit_sha=h.commit_sha AND c.commit_sha=json_extract(w.state,'$.step.Agent.candidate')
+                 AND c.status='passed' ORDER BY c.id DESC LIMIT 1))",
+    )
+    .statement()
+    .await?;
     tx.query(
         "UPDATE task_workflows AS w SET state=json_set(state,'$.work',w.task_id,'$.feedback_source',f.source)
          FROM task_feedback_fixups f JOIN tasks s ON s.id=f.subtask_id JOIN tasks t ON t.id=f.task_id
@@ -242,7 +258,12 @@ pub(crate) async fn upgrade(tx: &mut laravel::db::Transaction<'_>) -> laravel::R
     .await?;
     tx.query(
         "UPDATE task_feedback_fixups AS f SET
-             brief=coalesce(f.brief,s.brief), subtask_id=NULL,
+             brief=coalesce(f.brief,s.brief) || coalesce((
+                 SELECT char(10,10) || 'Review criteria:' || char(10) ||
+                        group_concat('- ' || json_extract(value,'$.description'), char(10) ORDER BY key)
+                 FROM json_each(s.deliverables) WHERE json_extract(value,'$.type')='review'
+                   AND s.status NOT IN ('completed','done') AND f.completed_at IS NULL
+             ), ''), subtask_id=NULL,
              completed_at=CASE WHEN s.status IN ('completed','done')
                  THEN coalesce(f.completed_at,s.ended_at,s.updated_at) ELSE f.completed_at END
          FROM tasks s JOIN tasks t ON t.id=s.parent_id

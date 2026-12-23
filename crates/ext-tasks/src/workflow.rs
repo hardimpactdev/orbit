@@ -260,6 +260,9 @@ struct ReviewRounds {
     /// A missing handoff cannot be supplied by another review of the same commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     migrated: Option<(i64, Option<i64>)>,
+    /// Original work and delivery for a check crossing the migration boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migrated_delivery: Option<(i64, i64)>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reviewer_started: bool,
     /// The `changes_requested` verdicts applied to this piece of work, at most [`REVIEW_LIMIT`].
@@ -1782,6 +1785,12 @@ fn dispatch_inner<'a>(
             else {
                 return Ok(Ok(first_accepted));
             };
+            // Do not resend a pre-upgrade turn or consume its buffered events
+            // while its parent has no safe checklist.
+            let work = tasks::find(task).await?;
+            let Some(objectives) = work.objectives.as_deref() else {
+                return Ok(Ok(first_accepted));
+            };
             let handoff_id = *request_id;
             if active.candidate.is_some() && active.review_dispatch.is_none() {
                 // A restart and a manual retry may race to replace the same legacy send.
@@ -1818,7 +1827,6 @@ fn dispatch_inner<'a>(
                 return Ok(Ok(first_accepted));
             }
             let agent = store::agent(agent_id).await?;
-            let work = tasks::find(task).await?;
             let project = work.project_id;
             let frozen =
                 crate::roles::freeze(host, task, project, &agent, work.title.clone(), request_id)
@@ -1984,11 +1992,7 @@ fn dispatch_inner<'a>(
                                     active.candidate.as_ref(),
                                     mode,
                                     handoffs,
-                                    tasks::find(task)
-                                        .await?
-                                        .objectives
-                                        .as_deref()
-                                        .unwrap_or_default(),
+                                    objectives,
                                 )
                                 .await?
                             }
@@ -2235,6 +2239,11 @@ async fn observe_with(
     {
         return Ok(false);
     }
+    // A live event can outlast the child that was dispatched. Leave the saved
+    // turn and its attention untouched, including events that would buffer.
+    if tasks::find(task).await?.objectives.is_none() {
+        return Ok(false);
+    }
     if let Some(missed) = missed {
         let Some(workflow) = store::workflow(task).await? else {
             return Ok(false);
@@ -2354,7 +2363,10 @@ async fn prepare(
         return Ok(None);
     }
     let objectives = if matches!(observation.event, Event::WorkSettled { .. }) {
-        tasks::find(task).await?.objectives.unwrap_or_default()
+        let Some(items) = tasks::find(task).await?.objectives else {
+            return Ok(None);
+        };
+        items
     } else {
         Vec::new()
     };
@@ -2499,6 +2511,7 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             let handoff =
                 store::handoff(task, task, active.id, run_id, Receipt::Delivery(&receipt)).await?;
             finish_turn(task, active.id).await?;
+            workflow.review.migrated_delivery = None;
             workflow.step = Step::Checking {
                 handoff,
                 commit: receipt.candidate_commit,
@@ -2954,7 +2967,8 @@ pub(crate) async fn should_publish(task: i64) -> HostResult<bool> {
         return Ok(false);
     };
     match workflow.publication_candidate() {
-        Some(commit) => Ok(!publish::already_published(task, commit).await?),
+        Some(commit) => Ok(tasks::find(task).await?.objectives.is_some()
+            && !publish::already_published(task, commit).await?),
         None => Ok(false),
     }
 }
@@ -3570,7 +3584,9 @@ async fn settle_missed(
     }
     let mut receipts = None;
     if !settled {
-        let objectives = tasks::find(task).await?.objectives.unwrap_or_default();
+        let Some(objectives) = tasks::find(task).await?.objectives else {
+            return Ok(false);
+        };
         let read = read_receipts(
             &**host,
             instance,
@@ -3631,7 +3647,7 @@ async fn read_active_turn_coords(task: i64) -> HostResult<Option<ActiveTurnCoord
         return Ok(None);
     }
     let group = tasks::find(task).await?;
-    if !tasks::status_of(&group)?.active() {
+    if group.objectives.is_none() || !tasks::status_of(&group)?.active() {
         return Ok(None);
     }
     let instance_id = tasks_store::task_instance(task)
@@ -4098,7 +4114,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
             continue;
         };
         let group = tasks::find(task).await?;
-        if group.objectives.is_none() && group.attention.is_some() {
+        if group.objectives.is_none() {
             // Conversion was unsafe. Preserve the saved turn and the operator hold.
             continue;
         }
@@ -4320,17 +4336,25 @@ async fn settle_and_record(
     let checking = store::workflow(task)
         .await?
         .and_then(|workflow| match workflow.step {
-            Step::Checking { operation, .. } => Some(operation),
+            Step::Checking { operation, .. } => {
+                let work = match workflow.review.migrated_delivery {
+                    Some((work, id)) if id == handoff => work,
+                    Some(_) => return None,
+                    None => task,
+                };
+                Some((work, operation))
+            }
             _ => None,
         });
+    let (work, operation) = checking.ok_or_else(stale_check)?;
     let group = tasks::find(task).await?;
+    crate::objective::require(group.objectives.as_deref())?;
     let result =
         result.and_then(|checked| task_checks::validate(group.objectives.as_deref(), checked));
     let settlement = task_checks::Settlement::of(run, &result);
     let summary = check::summary(task, &commit, &settlement, &result);
     let failure = Box::pin(settle_check(task, handoff, commit.clone(), run, result)).await?;
-    let operation = checking.ok_or_else(stale_check)?;
-    task_checks::record(task, task, handoff, operation, &commit, &settlement).await?;
+    task_checks::record(task, work, handoff, operation, &commit, &settlement).await?;
     Ok((failure, summary))
 }
 

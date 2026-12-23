@@ -339,7 +339,8 @@ impl Observation {
 }
 
 /// The kept check of `commit` in piece of work `work` of task group `task`, for a rebuilt reviewer prompt: the latest
-/// settlement of a delivery handoff of that same work and commit. `None` when none is kept.
+/// settlement of a delivery handoff of that same work and commit. A parent which adopted an
+/// in-flight repair is pinned to that exact delivery until its next round. `None` when none is kept.
 pub(crate) async fn observation(
     task: i64,
     work: i64,
@@ -351,7 +352,9 @@ pub(crate) async fn observation(
          FROM task_checks c
          JOIN task_handoffs h ON h.id = c.handoff_id AND h.task_id = c.task_id AND h.work_id = c.work_id
                               AND h.kind = 'delivery' AND h.commit_sha = c.commit_sha
-         WHERE c.task_id = ?1 AND c.work_id = ?2 AND c.commit_sha = ?3
+         LEFT JOIN task_workflows w ON w.task_id=c.task_id AND ?1=?2
+         WHERE c.task_id = ?1 AND c.commit_sha = ?3
+           AND coalesce(json_extract(w.state,'$.review.migrated_delivery')=json_array(h.work_id,h.id), c.work_id=?2)
          ORDER BY c.id DESC LIMIT 1",
     )?
     .bind(task)
