@@ -718,8 +718,9 @@ pub(crate) async fn collect_protected_pins(
         Err(err) => errors.push(format!("prepare gateway_releases prune query: {err}")),
     }
 
-    // 6. macOS app deliveries (`desired_revision`, `installed_revision`, `previous_revision`).
-    // Protect every revision currently installed, in-flight, or rollback-eligible on any Mac node.
+    // 6. Unified Orbit-delivered app Tool records (`manager = 'orbit' AND package != 'orbit-agent'`).
+    // Protect every revision currently installed, in-flight, or rollback-eligible (`desired_version`,
+    // `installed_version`, `previous_version`) on any enrolled node.
     // Collect ALL configured `storage.artifact_key` values per `delivery.target_id`, pipeline `id`,
     // and `effective_package()` (plus any built-in fallback key) so multiple pipelines sharing a
     // target/package never overwrite each other's protection pins.
@@ -754,54 +755,6 @@ pub(crate) async fn collect_protected_pins(
                 BTreeMap::new()
             }
         };
-    match db::sql(
-        "SELECT app_id, desired_revision, installed_revision, previous_revision
-         FROM macos_app_deliveries",
-    ) {
-        Ok(q) => match q.select().await {
-            Ok(rows) => {
-                for row in rows {
-                    let app_id = match row.try_get::<String>(0) {
-                        Ok(id) => id,
-                        Err(err) => {
-                            errors.push(format!(
-                                "read macos_app_deliveries.app_id for prune pins: {err}"
-                            ));
-                            continue;
-                        }
-                    };
-                    let scoped_keys: Vec<String> =
-                        delivery_app_id_artifact_keys(&app_id, &pipeline_delivery_keys)
-                            .into_iter()
-                            .map(|k| k.as_str())
-                            .collect();
-                    for col in 1..=3 {
-                        match row.try_get::<Option<String>>(col) {
-                            Ok(Some(rev)) if is_valid_source_commit(&rev) => {
-                                if scoped_keys.is_empty() {
-                                    pins.global_revisions.insert(rev);
-                                } else {
-                                    for artifact_key in &scoped_keys {
-                                        pins.insert_scoped(artifact_key, rev.clone());
-                                    }
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(err) => errors.push(format!(
-                                "read macos_app_deliveries column {col} for prune pins: {err}"
-                            )),
-                        }
-                    }
-                }
-            }
-            Err(err) => errors.push(format!("read macos_app_deliveries for prune pins: {err}")),
-        },
-        Err(err) => errors.push(format!("prepare macos_app_deliveries prune query: {err}")),
-    }
-
-    // 6b. Unified Orbit-delivered app Tool records (`manager = 'orbit' AND package != 'orbit-agent'`).
-    // Dual-read alongside `macos_app_deliveries` during transition so `desired_version`,
-    // `installed_version`, and rollback-eligible `previous_version` are protected per artifact key.
     match db::sql(
         "SELECT package, desired_version, installed_version, previous_version
          FROM tools

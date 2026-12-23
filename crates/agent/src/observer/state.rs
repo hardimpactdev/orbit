@@ -413,7 +413,7 @@ fn bridge_address(s: &Settings) -> Option<String> {
 }
 
 /// Installed packages per Tool Manager: dpkg's `apt` packages, the `release` Tools in place, and
-/// the `agent`/`orbit` Tool (`orbit-agent`) at the version of the agent folder it runs from.
+/// the `orbit` Tool (`orbit-agent`) at the version of the agent folder it runs from.
 fn tools(
     s: &Settings,
     apt: BTreeMap<String, String>,
@@ -440,10 +440,6 @@ fn tools_with_root(
     BTreeMap::from([
         ("apt".to_owned(), apt),
         ("release".to_owned(), release),
-        (
-            orbit_agent_tools::agent_install::MANAGER.to_owned(),
-            agent.clone(),
-        ),
         (
             orbit_agent_tools::agent_install::ORBIT_MANAGER.to_owned(),
             agent,
@@ -1590,7 +1586,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_reports_orbit_agent_under_both_agent_and_orbit_managers() {
+    fn tools_reports_orbit_agent_solely_under_orbit_manager() {
         let dir = tempfile::tempdir().unwrap();
         let agent_root = dir.path().join("orbit-agent");
         let exe = agent_root.join("v42").join("bin").join("orbit-agent");
@@ -1603,10 +1599,7 @@ mod tests {
             &exe,
             BTreeMap::from([("jq".to_owned(), "1.7".to_owned())]),
         );
-        assert_eq!(
-            observed["agent"].get("orbit-agent").map(String::as_str),
-            Some("v42")
-        );
+        assert!(!observed.contains_key("agent"));
         assert_eq!(
             observed["orbit"].get("orbit-agent").map(String::as_str),
             Some("v42")

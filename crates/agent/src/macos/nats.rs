@@ -88,8 +88,6 @@ impl MacContext {
         }
         let mut orbit_tools = BTreeMap::new();
         if let Some(version) = &self.runtime_version {
-            let agent_entry = BTreeMap::from([(agent_install::PACKAGE.into(), version.clone())]);
-            tools.insert(agent_install::MANAGER.into(), agent_entry);
             orbit_tools.insert(agent_install::PACKAGE.into(), version.clone());
         }
         let mut local_caps =
@@ -236,7 +234,6 @@ impl MacContext {
         let mut tools = BTreeMap::new();
         if let Some(version) = &self.runtime_version {
             let agent_entry = BTreeMap::from([(agent_install::PACKAGE.into(), version.clone())]);
-            tools.insert(agent_install::MANAGER.into(), agent_entry.clone());
             tools.insert(agent_install::ORBIT_MANAGER.into(), agent_entry);
         }
         let local_caps =
@@ -774,7 +771,7 @@ fn remove_tool(primary_user: Option<&str>, p: &ToolOrderParams) -> Result<Value,
 
 pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
     let brew = host::find_program_for_user(primary_user, "brew");
-    let entries: [(&str, Option<String>); 12] = [
+    let entries: [(&str, Option<String>); 11] = [
         ("brew", brew.clone()),
         ("brew-cask", brew),
         ("mas", host::find_program_for_user(primary_user, "mas")),
@@ -788,7 +785,6 @@ pub fn macos_tool_managers(primary_user: Option<&str>) -> Value {
         ("cargo", host::find_program_for_user(primary_user, "cargo")),
         ("pnpm", host::find_program_for_user(primary_user, "pnpm")),
         ("npm", host::find_program_for_user(primary_user, "npm")),
-        (agent_install::MANAGER, Some(launchd::RUNTIME.into())),
         (agent_install::ORBIT_MANAGER, Some(launchd::RUNTIME.into())),
     ];
     let managers: Vec<Value> = entries
@@ -2374,12 +2370,13 @@ mod tests {
         c.runtime_version = Some("S1".into());
         c.awaiting_fixed_path = true;
 
-        // NodeState reports the agent Tool version without invoking brew scans.
+        // NodeState reports the agent Tool version under "orbit" without invoking brew scans.
         let state = c.build_node_state();
+        assert!(!state.tools.contains_key(agent_install::MANAGER));
         assert_eq!(
             state
                 .tools
-                .get(agent_install::MANAGER)
+                .get(agent_install::ORBIT_MANAGER)
                 .and_then(|pkgs| pkgs.get(agent_install::PACKAGE))
                 .map(String::as_str),
             Some("S1")
@@ -2827,23 +2824,16 @@ mod tests {
     }
 
     #[test]
-    fn macos_dual_accepts_orbit_manager_for_orbit_agent_and_reports_both() {
+    fn macos_reports_orbit_agent_solely_under_orbit_manager_and_handles_orbit_tools() {
         let _turn = agent_tool_turn();
 
         let mut c = ctx();
         c.runtime_version = Some("v42".into());
         c.awaiting_fixed_path = true;
 
-        // Both full NodeState and fast_baseline_node_state report orbit-agent under "agent" and "orbit".
+        // Both full NodeState and fast_baseline_node_state report orbit-agent solely under "orbit".
         for state in [c.build_node_state(), c.fast_baseline_node_state()] {
-            assert_eq!(
-                state
-                    .tools
-                    .get(agent_install::MANAGER)
-                    .and_then(|pkgs| pkgs.get(agent_install::PACKAGE))
-                    .map(String::as_str),
-                Some("v42")
-            );
+            assert!(!state.tools.contains_key(agent_install::MANAGER));
             assert_eq!(
                 state
                     .tools
@@ -2853,6 +2843,17 @@ mod tests {
                 Some("v42")
             );
         }
+
+        // `tool.manager_list` advertises "orbit" and omits legacy "agent".
+        let listed = macos_tool_managers(None);
+        let listed_names: Vec<&str> = listed["managers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["manager"].as_str())
+            .collect();
+        assert!(listed_names.contains(&agent_install::ORBIT_MANAGER));
+        assert!(!listed_names.contains(&agent_install::MANAGER));
 
         // `tool.remove` refuses `("orbit", "orbit-agent")` as core even while awaiting fixed path,
         // and defers `("orbit", "acme")` while awaiting fixed path.

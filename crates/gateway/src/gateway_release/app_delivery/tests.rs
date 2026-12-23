@@ -6,11 +6,7 @@ use std::sync::{
 use chrono::{DateTime, TimeDelta, Utc};
 use laravel::Application;
 use orbit_gateway_core::{
-    db::{
-        self, Status, idempotency as idb,
-        macos_app_deliveries::{self, DeliveryStatus},
-        tools,
-    },
+    db::{self, Status, idempotency as idb, tools},
     locks::{Key, ResourceKind},
     operations,
     release_storage::{ArtifactKey, NewPublication, config as storage_config},
@@ -715,28 +711,9 @@ async fn interrupt_release_unblocks_running_delivery_after_restart(app: Applicat
             .await
             .unwrap()
     );
-    assert!(
-        macos_app_deliveries::claim_running(
-            DELIVERY_HOST,
-            "commander",
-            COMMIT_V1,
-            &op.id.to_string(),
-            false,
-            t0,
-        )
-        .await
-        .unwrap()
-    );
 
     // Simulate Gateway restart interrupting the running operation.
     operations::interrupt::release(&op).await.unwrap();
-
-    let row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.status, DeliveryStatus::Pending);
-    assert_eq!(row.attempts, 0);
 
     let tool_after = tools::find_orbit_app(DELIVERY_HOST, "commander")
         .await

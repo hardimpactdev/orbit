@@ -279,13 +279,6 @@ pub async fn release(op: &Operation) -> db::Result<()> {
         }
         kinds::MACOS_APP_INSTALL => {
             if let Some(app_id) = text("app") {
-                db::macos_app_deliveries::release_interrupted(
-                    &op.node,
-                    app_id,
-                    &op.id.to_string(),
-                    now,
-                )
-                .await?;
                 let package = text("package").unwrap_or(app_id);
                 db::tools::release_interrupted_orbit_app(&op.node, package, now).await?;
             }

@@ -1474,7 +1474,25 @@ mod orbit_app_tests {
     use crate::db::{self, tools as tdb};
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn migration_backfills_macos_app_deliveries_into_tools_idempotently() {
+    async fn migration_backfills_and_drops_macos_app_deliveries_idempotently() {
+        const CREATE_LEGACY: &str = "2026_12_17_160000_macos_app_deliveries";
+        const BACKFILL: &str = "2026_12_23_130000_orbit_app_delivery_tools";
+        const DROP_LEGACY: &str = "2026_12_23_150000_drop_macos_app_deliveries";
+
+        let has_legacy_table = async || -> bool {
+            db::sql(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'macos_app_deliveries'",
+            )
+            .unwrap()
+            .scalar::<String>()
+            .await
+            .unwrap()
+            .is_some()
+        };
+
+        // Fresh databases drop `macos_app_deliveries` by the end of the migration chain.
+        assert!(!has_legacy_table().await);
+
         let now = Utc::now();
         db::insert_node("mac-mig", "10.44.0.21", &[], now)
             .await
@@ -1484,8 +1502,19 @@ mod orbit_app_tests {
         let c3 = "cccccccccccccccccccccccccccccccccccccccc";
         let ts = db::ts(now);
 
+        // Recreate the legacy table via its historical migration to verify upgrading databases
+        // still backfill cleanly before the drop migration removes it.
+        db::sql("DELETE FROM migrations WHERE migration = ?1")
+            .unwrap()
+            .bind(CREATE_LEGACY)
+            .statement()
+            .await
+            .unwrap();
+        crate::app::migrate().await.unwrap();
+        assert!(has_legacy_table().await);
+
         // Seed legacy `macos_app_deliveries` rows covering installed, running (upgrade), failed,
-        // and deferred_busy statuses, plus an existing tools row to prove idempotency.
+        // and deferred_busy statuses, plus re-running backfill to prove idempotency.
         for (app_id, desired, installed, prev, status, last_err, attempts, installed_at) in [
             (
                 "commander",
@@ -1549,15 +1578,26 @@ mod orbit_app_tests {
             .unwrap();
         }
 
-        const MIGRATION: &str = "2026_12_23_130000_orbit_app_delivery_tools";
         for _ in 0..2 {
             db::sql("DELETE FROM migrations WHERE migration = ?1")
                 .unwrap()
-                .bind(MIGRATION)
+                .bind(BACKFILL)
                 .statement()
                 .await
                 .unwrap();
             crate::app::migrate().await.unwrap();
+        }
+
+        // Dropping `macos_app_deliveries` is idempotent and preserves all backfilled `tools` rows.
+        for _ in 0..2 {
+            db::sql("DELETE FROM migrations WHERE migration = ?1")
+                .unwrap()
+                .bind(DROP_LEGACY)
+                .statement()
+                .await
+                .unwrap();
+            crate::app::migrate().await.unwrap();
+            assert!(!has_legacy_table().await);
         }
 
         let cmd = tdb::find_orbit_app("mac-mig", "commander")

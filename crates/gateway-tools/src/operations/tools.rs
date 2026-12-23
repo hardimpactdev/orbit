@@ -61,35 +61,10 @@ fn error_code(error: &JobError) -> &str {
     }
 }
 
-/// Resolves the outbound NATS wire `manager` value for `tool`.
-///
-/// For the core `orbit-agent` Tool (`manager = "orbit"`, `package = "orbit-agent"`), older fleet
-/// agents that have not yet upgraded to the unified `"orbit"` manager do not advertise `"orbit"`
-/// in `NodeState.tools`. Rewrite the outbound wire payload to `"agent"` until the node's latest
-/// observed `NodeState.tools` reports `"orbit"`.
-fn wire_manager<'a>(tool: &'a Tool, node_state: Option<&orbit_proto::state::NodeState>) -> &'a str {
-    if tool.is_core()
-        && !node_state.is_some_and(|state| state.tools.contains_key(tdb::ORBIT_MANAGER))
-    {
-        tdb::AGENT_MANAGER
-    } else {
-        &tool.manager
-    }
-}
-
 /// The input an agent action takes for `tool`: the Tool, its repository with the login, the
 /// repository's owned packages, and a release pin. `removing` leaves the Tool out of its
 /// repository's packages; a write keeps it in.
 pub async fn input(tool: &Tool, removing: bool) -> Result<Value, String> {
-    input_for_node_state(tool, removing, None).await
-}
-
-/// Like [`input`], applying the rolling-upgrade wire-compat shim using `node_state`.
-pub async fn input_for_node_state(
-    tool: &Tool,
-    removing: bool,
-    node_state: Option<&orbit_proto::state::NodeState>,
-) -> Result<Value, String> {
     let repo_id = if removing {
         tool.rollback_intent()
             .map_or(tool.apt_repository_id, |intent| intent.apt_repository_id)
@@ -115,7 +90,7 @@ pub async fn input_for_node_state(
     }
     let mut out = json!({
         "id": tool.id,
-        "manager": wire_manager(tool, node_state),
+        "manager": tool.manager,
         "package": tool.package,
         "desired_version": tool.desired_version,
         "version_constraint": tool.version_constraint,
@@ -141,11 +116,8 @@ pub async fn input_for_node_state(
 }
 
 /// Includes the last confirmed repository so a write can move the package's apt pin.
-async fn write_input(
-    tool: &Tool,
-    node_state: Option<&orbit_proto::state::NodeState>,
-) -> Result<Value, String> {
-    let mut params = input_for_node_state(tool, false, node_state).await?;
+async fn write_input(tool: &Tool) -> Result<Value, String> {
+    let mut params = input(tool, false).await?;
     if let Some(previous) = tool.rollback_intent()
         && previous.apt_repository_id != tool.apt_repository_id
     {
@@ -467,13 +439,10 @@ pub async fn write_held(
         Ok(verified) => {
             verified_darwin = verified;
             match require_online(state, &tool.node).await {
-                Ok(()) => {
-                    let node_state = state.node_states.latest(&tool.node);
-                    match write_input(tool, node_state.as_ref()).await {
-                        Ok(params) => send_action(state, &tool.node, kind, params).await,
-                        Err(e) => Err(e.into()),
-                    }
-                }
+                Ok(()) => match write_input(tool).await {
+                    Ok(params) => send_action(state, &tool.node, kind, params).await,
+                    Err(e) => Err(e.into()),
+                },
                 Err(e) => Err(e),
             }
         }
@@ -710,13 +679,10 @@ pub async fn remove(state: AppState, id: i64) -> JobResult {
         ));
     }
     let res = match require_online(&state, &tool.node).await {
-        Ok(()) => {
-            let node_state = state.node_states.latest(&tool.node);
-            match input_for_node_state(&tool, true, node_state.as_ref()).await {
-                Ok(params) => send_action(&state, &tool.node, action::TOOL_REMOVE, params).await,
-                Err(e) => Err(e.into()),
-            }
-        }
+        Ok(()) => match input(&tool, true).await {
+            Ok(params) => send_action(&state, &tool.node, action::TOOL_REMOVE, params).await,
+            Err(e) => Err(e.into()),
+        },
         Err(e) => Err(e),
     };
     match &res {
@@ -730,20 +696,10 @@ pub async fn remove(state: AppState, id: i64) -> JobResult {
 /// The `tool.converge` params for `tools`: each Tool's input, and the repositories they come from
 /// first.
 pub async fn converge_params(tools: &[Tool]) -> Result<Value, String> {
-    converge_params_with_state(None, tools).await
-}
-
-/// Like [`converge_params`], applying the rolling-upgrade wire-compat shim from `state`'s latest
-/// observed `NodeState` for each Tool's node.
-async fn converge_params_with_state(
-    state: Option<&AppState>,
-    tools: &[Tool],
-) -> Result<Value, String> {
     let mut inputs = Vec::new();
     let mut repositories: Vec<Value> = Vec::new();
     for tool in tools {
-        let node_state = state.and_then(|s| s.node_states.latest(&tool.node));
-        let input = write_input(tool, node_state.as_ref()).await?;
+        let input = write_input(tool).await?;
         if let Some(id) = tool.apt_repository_id
             && !repositories.iter().any(|r| r["id"] == json!(id))
         {
@@ -785,7 +741,7 @@ pub async fn converge_tools(
         },
         None => None,
     };
-    let params = converge_params_with_state(Some(state), tools).await?;
+    let params = converge_params(tools).await?;
     for t in tools {
         tdb::set_status(
             t.id,
@@ -1197,11 +1153,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn wire_manager_rewrites_core_tool_to_agent_until_node_state_reports_orbit() {
+    #[laravel::test(app = crate::app::testing)]
+    async fn input_sends_stored_tool_manager_directly_on_wire() {
         let now = Utc::now();
-        let make_tool = |manager: &str, package: &str| Tool {
-            id: 1,
+        let make_tool = |id: i64, manager: &str, package: &str| Tool {
+            id,
             pinned: false,
             node: "n1".into(),
             manager: manager.into(),
@@ -1227,46 +1183,27 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        let core = make_tool(tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE);
-        let non_core_orbit = make_tool(tdb::ORBIT_MANAGER, "example-app");
-        let apt = make_tool("apt", "jq");
+        let core = make_tool(1, tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE);
+        let non_core_orbit = make_tool(2, tdb::ORBIT_MANAGER, "example-app");
+        let apt = make_tool(3, "apt", "jq");
 
-        // No NodeState yet -> fail-safe legacy "agent" wire manager for core tool.
-        assert_eq!(wire_manager(&core, None), tdb::AGENT_MANAGER);
-
-        // Legacy agent reporting only "agent" in NodeState.tools -> rewrite core to "agent".
-        let legacy_state: orbit_proto::state::NodeState = serde_json::from_value(json!({
-            "node": "n1",
-            "observed_at": now,
-            "roles": {},
-            "tools": {"agent": {"orbit-agent": "v1"}},
-            "settings": "s",
-        }))
-        .unwrap();
-        assert_eq!(wire_manager(&core, Some(&legacy_state)), tdb::AGENT_MANAGER);
         assert_eq!(
-            wire_manager(&non_core_orbit, Some(&legacy_state)),
-            tdb::ORBIT_MANAGER
-        );
-        assert_eq!(wire_manager(&apt, Some(&legacy_state)), "apt");
-
-        // Upgraded agent reporting "orbit" in NodeState.tools -> send "orbit".
-        let upgraded_state: orbit_proto::state::NodeState = serde_json::from_value(json!({
-            "node": "n1",
-            "observed_at": now,
-            "roles": {},
-            "tools": {"orbit": {"orbit-agent": "v1"}},
-            "settings": "s",
-        }))
-        .unwrap();
-        assert_eq!(
-            wire_manager(&core, Some(&upgraded_state)),
+            input(&core, false).await.unwrap()["manager"],
             tdb::ORBIT_MANAGER
         );
         assert_eq!(
-            wire_manager(&non_core_orbit, Some(&upgraded_state)),
+            input(&non_core_orbit, false).await.unwrap()["manager"],
             tdb::ORBIT_MANAGER
         );
-        assert_eq!(wire_manager(&apt, Some(&upgraded_state)), "apt");
+        assert_eq!(input(&apt, false).await.unwrap()["manager"], "apt");
+
+        let converged = converge_params(&[core, non_core_orbit, apt]).await.unwrap();
+        let managers: Vec<&str> = converged["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["manager"].as_str().unwrap())
+            .collect();
+        assert_eq!(managers, [tdb::ORBIT_MANAGER, tdb::ORBIT_MANAGER, "apt"]);
     }
 }
