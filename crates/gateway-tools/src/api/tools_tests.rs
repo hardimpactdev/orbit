@@ -2848,6 +2848,26 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         assert!(refreshed.installed_at.is_none());
         assert_eq!(*wake_calls.lock().unwrap(), vec![true, true, true]);
 
+        // Unpinning a macOS Orbit app wakes macOS delivery with force = false (matching iOS unpin symmetry).
+        let (status, answer) = call(
+            &state,
+            Method::PATCH,
+            &format!("/api/v1/tools/{cmd_id}"),
+            Some(json!({"pinned": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(wake_calls.lock().unwrap().len(), 3);
+        let (status, answer) = call(
+            &state,
+            Method::PATCH,
+            &format!("/api/v1/tools/{cmd_id}"),
+            Some(json!({"pinned": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(*wake_calls.lock().unwrap(), vec![true, true, true, false]);
+
         // `tool:converge` explicitly targeting an Orbit app refuses with 422 tool.scope_invalid.
         let (status, answer) = post(
             &state,
@@ -2962,6 +2982,392 @@ async fn declarative_orbit_macos_app_enroll_update_and_remove() {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         assert_eq!(answer["error"]["code"], "tool.package_invalid");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn declarative_orbit_ios_and_ipados_app_enroll_pin_update_and_remove() {
+    use orbit_gateway_core::release_pipelines::{
+        NodeSelector, PipelineIosDelivery, PipelineKind, PipelineSource, ReleasePipeline,
+        upsert_release_pipeline,
+    };
+    use orbit_proto::macos_signing::TargetId;
+    use std::sync::{Arc, Mutex};
+
+    let ios_wake_calls: Arc<Mutex<Vec<Option<i64>>>> = Arc::new(Mutex::new(Vec::new()));
+    let ios_wake_calls_c = Arc::clone(&ios_wake_calls);
+    let macos_wake_calls: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let macos_wake_calls_c = Arc::clone(&macos_wake_calls);
+    let app = crate::app::testing_builder(move |state| {
+        let ios_inner = Arc::clone(&ios_wake_calls_c);
+        state.orbit_ios_delivery_wake = Some(Arc::new(move |_state, force_tool_id| {
+            ios_inner.lock().unwrap().push(force_tool_id);
+        }));
+        let macos_inner = Arc::clone(&macos_wake_calls_c);
+        state.orbit_app_delivery_wake = Some(Arc::new(move |_state, force| {
+            macos_inner.lock().unwrap().push(force);
+        }));
+    })
+    .create();
+
+    app.scope(async || {
+        orbit_gateway_core::app::migrate().await.unwrap();
+        let state = state(&app).await;
+
+        let now = Utc::now();
+        // Agentless (`agent = 0`) operator devices on `ios` and `ipados`.
+        db::access::insert_operator_node("phone-1", "10.44.0.41", "ios", now)
+            .await
+            .unwrap();
+        db::access::insert_operator_node("tablet-1", "10.44.0.42", "ipados", now)
+            .await
+            .unwrap();
+        assert!(!db::get_node("phone-1").await.unwrap().unwrap().agent);
+        assert!(!db::get_node("tablet-1").await.unwrap().unwrap().agent);
+
+        let ios_source = PipelineSource {
+            repository: "acme/mobile-app".into(),
+            branch: "main".into(),
+            workflow_path: ".github/workflows/ios-release.yml".into(),
+            gate_jobs: vec!["Checks verdict".into()],
+            build_job: "Build acme-ios unsigned (ios-arm64)".into(),
+            attest_job: "Attest acme-ios provenance".into(),
+            verify_job: "Verify acme-ios provenance".into(),
+            verify_steps: vec!["Verify build provenance attestation".into()],
+            verified_artifact_prefix: "ios-verified-acme-".into(),
+            stage_artifact_prefix: None,
+            unpinned_bootstrap_step: None,
+            build_job_implies_signing_intent: true,
+            build_after_checks_verdict: true,
+            allowed_build_runner_labels: vec![],
+            max_inner_payload_bytes: None,
+        };
+        let enabled_pipeline = ReleasePipeline {
+            id: TargetId::parse("acme-ios-pipe").unwrap(),
+            kind: PipelineKind::IosDevice,
+            enabled: true,
+            package: Some("acme-ios".into()),
+            display_name: Some("Acme Mobile".into()),
+            source: ios_source.clone(),
+            signing: None,
+            storage: None,
+            delivery: None,
+            ios_delivery: Some(PipelineIosDelivery {
+                target_id: TargetId::parse("acme-ios-target").unwrap(),
+                device_alias: "legacy-phone".into(),
+                node_selector: NodeSelector::default(),
+                cooldown_secs: 900,
+                debounce_secs: 120,
+                debounce_max_wait_secs: 360,
+            }),
+        };
+        let disabled_pipeline = ReleasePipeline {
+            id: TargetId::parse("disabled-ios").unwrap(),
+            kind: PipelineKind::IosDevice,
+            enabled: false,
+            package: Some("disabled-ios".into()),
+            display_name: Some("Disabled Mobile".into()),
+            source: ios_source,
+            signing: None,
+            storage: None,
+            delivery: None,
+            ios_delivery: Some(PipelineIosDelivery {
+                target_id: TargetId::parse("disabled-ios").unwrap(),
+                device_alias: "legacy-phone".into(),
+                node_selector: NodeSelector::default(),
+                cooldown_secs: 900,
+                debounce_secs: 120,
+                debounce_max_wait_secs: 360,
+            }),
+        };
+        upsert_release_pipeline(&enabled_pipeline).await.unwrap();
+        upsert_release_pipeline(&disabled_pipeline).await.unwrap();
+
+        // Unknown and disabled iOS pipelines are rejected with 422 tool.package_invalid.
+        for pkg in ["unknown-ios", "disabled-ios"] {
+            let (status, answer) = post(
+                &state,
+                "/api/v1/tools",
+                json!({
+                    "node": "phone-1",
+                    "manager": "orbit",
+                    "package": pkg,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{pkg}: {answer}");
+            assert_eq!(answer["error"]["code"], "tool.package_invalid");
+        }
+
+        // Core `orbit-agent` and non-`orbit` managers stay rejected on `ios`/`ipados` nodes.
+        for (mgr, pkg) in [
+            ("orbit", "orbit-agent"),
+            ("agent", "orbit-agent"),
+            ("apt", "jq"),
+            ("brew", "jq"),
+        ] {
+            let (status, answer) = post(
+                &state,
+                "/api/v1/tools",
+                json!({
+                    "node": "phone-1",
+                    "manager": mgr,
+                    "package": pkg,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{mgr}/{pkg}: {answer}");
+            assert_eq!(answer["error"]["code"], "tool.node_unmanaged");
+        }
+
+        // `adopt` and `converge` stay strictly rejected on `ios` and `ipados` nodes.
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools/adopt",
+            json!({
+                "node": "phone-1",
+                "manager": "orbit",
+                "package": "acme-ios",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], "tool.adoption_unsupported");
+
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools/adopt",
+            json!({
+                "node": "tablet-1",
+                "manager": "brew",
+                "package": "jq",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], "tool.node_unmanaged");
+
+        let (status, answer) =
+            post(&state, "/api/v1/nodes/phone-1/tools/converge", json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], "tool.node_unmanaged");
+
+        // Extra fields (`desired_version`, `release`, `version_constraint`, `repository`) are rejected cleanly.
+        for (extra, expected_code) in [
+            (json!({"desired_version": "1.0.0"}), "tool.package_invalid"),
+            (json!({"release": release()}), "tool.package_invalid"),
+            (
+                json!({"version_constraint": "^1.0"}),
+                "tool.constraint_invalid",
+            ),
+            (json!({"repository": "custom"}), "tool.repository_invalid"),
+        ] {
+            let mut payload = json!({
+                "node": "phone-1",
+                "manager": "orbit",
+                "package": "acme-ios",
+            });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let (status, answer) = post(&state, "/api/v1/tools", payload).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            assert_eq!(answer["error"]["code"], expected_code);
+        }
+
+        // Enroll on `phone-1` (`ios`, `agent = 0`) using pipeline `id` -> canonicalizes to `effective_package()`.
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "phone-1",
+                "manager": "orbit",
+                "package": "acme-ios-pipe",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        let phone_tool_id = answer["data"]["id"].as_i64().unwrap();
+        assert_eq!(answer["data"]["node"], "phone-1");
+        assert_eq!(answer["data"]["manager"], "orbit");
+        assert_eq!(answer["data"]["package"], "acme-ios");
+        assert_eq!(answer["data"]["display_name"], "Acme Mobile");
+        assert_eq!(answer["data"]["status"], "pending");
+        assert_eq!(answer["data"]["owned"], true);
+        assert_eq!(*ios_wake_calls.lock().unwrap(), vec![None]);
+        assert!(macos_wake_calls.lock().unwrap().is_empty());
+
+        // Re-enrolling same canonical package returns 200 OK and wakes without forcing.
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "phone-1",
+                "manager": "orbit",
+                "package": "acme-ios",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["id"], phone_tool_id);
+        assert_eq!(*ios_wake_calls.lock().unwrap(), vec![None, None]);
+
+        // Enroll on `tablet-1` (`ipados`, `agent = 0`) using `ios_delivery.target_id` alias -> canonicalizes too.
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "tablet-1",
+                "manager": "orbit",
+                "package": "acme-ios-target",
+                "pinned": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        let tablet_tool_id = answer["data"]["id"].as_i64().unwrap();
+        assert_eq!(answer["data"]["package"], "acme-ios");
+        assert_eq!(answer["data"]["display_name"], "Acme Mobile");
+        assert_eq!(answer["data"]["pinned"], true);
+        assert_eq!(*ios_wake_calls.lock().unwrap(), vec![None, None, None]);
+
+        // PATCH /tools/{id} pinning/unpinning works on agentless `ipados` nodes and wakes with `None` on unpin!
+        let (status, answer) = call(
+            &state,
+            Method::PATCH,
+            &format!("/api/v1/tools/{tablet_tool_id}"),
+            Some(json!({"pinned": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["pinned"], true);
+        assert_eq!(ios_wake_calls.lock().unwrap().len(), 3);
+
+        let (status, answer) = call(
+            &state,
+            Method::PATCH,
+            &format!("/api/v1/tools/{tablet_tool_id}"),
+            Some(json!({"pinned": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["pinned"], false);
+        assert_eq!(
+            *ios_wake_calls.lock().unwrap(),
+            vec![None, None, None, None]
+        );
+
+        // Re-enrolling a failed row resets it and wakes with `Some(tool_id)` scoped force!
+        let c1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let c2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        tdb::mark_orbit_app_installed(phone_tool_id, c1, None, false, now)
+            .await
+            .unwrap();
+        tdb::mark_orbit_app_failed(
+            phone_tool_id,
+            c2,
+            "update",
+            "ios_delivery.deliver_failed",
+            now,
+        )
+        .await
+        .unwrap();
+        let (status, answer) = post(
+            &state,
+            "/api/v1/tools",
+            json!({
+                "node": "phone-1",
+                "manager": "orbit",
+                "package": "acme-ios",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["status"], "installed");
+        assert_eq!(
+            *ios_wake_calls.lock().unwrap(),
+            vec![None, None, None, None, Some(phone_tool_id)]
+        );
+
+        // POST /tools/{id}/update resets failed status/cooldown/attempts and wakes with `Some(tool_id)`.
+        tdb::mark_orbit_app_failed(
+            phone_tool_id,
+            c2,
+            "update",
+            "ios_delivery.deliver_failed",
+            now,
+        )
+        .await
+        .unwrap();
+        let (status, answer) = post(
+            &state,
+            &format!("/api/v1/tools/{phone_tool_id}/update"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["status"], "installed");
+        let refreshed = tdb::get(phone_tool_id).await.unwrap().unwrap();
+        assert_eq!(refreshed.delivery_attempts, 0);
+        assert!(refreshed.installed_at.is_none());
+        assert_eq!(
+            *ios_wake_calls.lock().unwrap(),
+            vec![
+                None,
+                None,
+                None,
+                None,
+                Some(phone_tool_id),
+                Some(phone_tool_id)
+            ]
+        );
+
+        // Both POST /update and DELETE refuse with 409 tool.state_invalid while delivery is in flight.
+        assert!(
+            tdb::claim_orbit_app_delivery(phone_tool_id, c2, false, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            tdb::get(phone_tool_id).await.unwrap().unwrap().status,
+            "updating"
+        );
+        let (status, answer) = post(
+            &state,
+            &format!("/api/v1/tools/{phone_tool_id}/update"),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], "tool.state_invalid");
+
+        let (status, answer) = call(
+            &state,
+            Method::DELETE,
+            &format!("/api/v1/tools/{phone_tool_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], "tool.state_invalid");
+        assert!(tdb::get(phone_tool_id).await.unwrap().is_some());
+
+        // Once settled, DELETE declaratively un-enrolls without requiring an agent.
+        tdb::mark_orbit_app_installed(phone_tool_id, c2, None, false, now)
+            .await
+            .unwrap();
+        let (status, answer) = call(
+            &state,
+            Method::DELETE,
+            &format!("/api/v1/tools/{phone_tool_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["deleted"], true);
+        assert!(tdb::get(phone_tool_id).await.unwrap().is_none());
     })
     .await;
 }

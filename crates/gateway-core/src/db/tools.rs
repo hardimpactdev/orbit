@@ -277,6 +277,46 @@ pub async fn list_orbit_apps() -> Result<Vec<Tool>> {
     .collect()
 }
 
+/// Lists non-core `manager = 'orbit'` app rows enrolled on `ios` or `ipados` nodes whose `package`
+/// matches any slug in `packages`, ordered deterministically by `(node, id)`.
+pub async fn list_orbit_ios_apps_for_packages(packages: &[&str]) -> Result<Vec<Tool>> {
+    let mut unique: Vec<&str> = Vec::new();
+    for pkg in packages {
+        if !pkg.is_empty() && *pkg != AGENT_PACKAGE && !unique.contains(pkg) {
+            unique.push(pkg);
+        }
+    }
+    if unique.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = sql(
+        "SELECT t.id, t.node, t.manager, t.package, t.desired_version, t.apt_repository_id, r.name, t.release,
+                t.status, t.installed_version, t.failed_operation, t.error_code, t.owned, t.created_at, t.updated_at,
+                t.version_constraint, t.confirmed_intent, t.pinned, t.display_name,
+                t.available_version, t.needs_quit, t.updates_checked_at,
+                t.previous_version, t.installed_at, t.delivery_attempts
+         FROM tools t
+         INNER JOIN nodes n ON n.name = t.node
+         LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id
+         WHERE t.manager = ?1
+           AND t.package != ?2
+           AND n.platform IN ('ios', 'ipados')
+         ORDER BY t.node ASC, t.id ASC",
+    )?
+    .bind(ORBIT_MANAGER)
+    .bind(AGENT_PACKAGE)
+    .select()
+    .await?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let tool = tool_row(row)?;
+        if unique.contains(&tool.package.as_str()) {
+            out.push(tool);
+        }
+    }
+    Ok(out)
+}
+
 /// Finds the non-core `manager = 'orbit'` app Tool for `(node, package)`, if enrolled.
 pub async fn find_orbit_app(node: &str, package: &str) -> Result<Option<Tool>> {
     find(node, ORBIT_MANAGER, package).await
@@ -582,13 +622,37 @@ pub async fn release_interrupted_orbit_app(
 }
 
 /// Releases all non-core `manager = 'orbit'` Tool rows stuck in `'installing'` or `'updating'` on
-/// Gateway startup back to `'installed'` (if `installed_version IS NOT NULL`) or `'pending'`.
+/// Gateway startup that have no open (`queued`/`running`) `macos.ios_delivery` or
+/// `macos.app_install` Operation, resetting them back to `'installed'` (if `installed_version IS
+/// NOT NULL`) or `'pending'`.
+///
+/// Actively resumed durable `macos.ios_delivery` (and any open `macos.app_install`) Operations
+/// retain their `'installing'`/`'updating'` Tool rows so mid-flight `DELETE`/`UPDATE` guards stay
+/// intact across Gateway restarts.
 pub async fn release_interrupted_orbit_apps(now: DateTime<Utc>) -> Result<usize> {
-    let stuck: Vec<(i64, bool)> = sql("SELECT id, installed_version IS NOT NULL
-         FROM tools
-         WHERE manager = ?1 AND package != ?2 AND status IN ('installing', 'updating')")?
+    let stuck: Vec<(i64, bool)> = sql("SELECT t.id, t.installed_version IS NOT NULL
+         FROM tools t
+         WHERE t.manager = ?1
+           AND t.package != ?2
+           AND t.status IN ('installing', 'updating')
+           AND NOT EXISTS (
+               SELECT 1 FROM operations o
+               WHERE o.status IN ('queued', 'running')
+                 AND (
+                     (o.kind = ?3 AND (
+                         json_extract(o.params, '$.tool_id') = t.id
+                         OR (json_extract(o.params, '$.device_node') = t.node
+                             AND json_extract(o.params, '$.package') = t.package)
+                     ))
+                     OR (o.kind = ?4 AND o.node = t.node
+                         AND (json_extract(o.params, '$.package') = t.package
+                              OR json_extract(o.params, '$.app') = t.package))
+                 )
+           )")?
     .bind(ORBIT_MANAGER)
     .bind(AGENT_PACKAGE)
+    .bind(crate::operations::kinds::MACOS_IOS_DELIVERY)
+    .bind(crate::operations::kinds::MACOS_APP_INSTALL)
     .select()
     .await?
     .into_iter()
@@ -1551,6 +1615,78 @@ mod orbit_app_tests {
         assert_eq!(released, 2);
         assert_eq!(tdb::get(sta.id).await.unwrap().unwrap().status, "installed");
         assert_eq!(tdb::get(extra.id).await.unwrap().unwrap().status, "pending");
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn release_interrupted_orbit_apps_preserves_open_durable_ios_delivery() {
+        let now = Utc::now();
+        let c1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let c2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        db::insert_node("relay-mac", "10.44.0.20", &[], now)
+            .await
+            .unwrap();
+        db::access::insert_operator_node("phone-1", "10.44.0.31", "ios", now)
+            .await
+            .unwrap();
+        db::access::insert_operator_node("tablet-1", "10.44.0.32", "ipados", now)
+            .await
+            .unwrap();
+
+        let active_phone =
+            tdb::ensure_orbit_app_enrolled("phone-1", "acme-ios", Some("Acme iOS"), now)
+                .await
+                .unwrap();
+        assert!(
+            tdb::claim_orbit_app_delivery(active_phone.id, c1, false, now)
+                .await
+                .unwrap()
+        );
+
+        let orphan_tablet =
+            tdb::ensure_orbit_app_enrolled("tablet-1", "acme-ios", Some("Acme iOS"), now)
+                .await
+                .unwrap();
+        tdb::mark_orbit_app_installed(orphan_tablet.id, c1, None, false, now)
+            .await
+            .unwrap();
+        assert!(
+            tdb::claim_orbit_app_delivery(orphan_tablet.id, c2, false, now)
+                .await
+                .unwrap()
+        );
+
+        // Open running durable `macos.ios_delivery` operation for `phone-1` (no open op for `tablet-1`).
+        let open_op = crate::operations::record(
+            "relay-mac",
+            crate::operations::kinds::MACOS_IOS_DELIVERY,
+            serde_json::json!({
+                "pipeline_id": "acme-ios",
+                "device_alias": "phone-1",
+                "device_node": "phone-1",
+                "package": "acme-ios",
+                "tool_id": active_phone.id,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(open_op.status.is_open());
+
+        let released = tdb::release_interrupted_orbit_apps(now).await.unwrap();
+        assert_eq!(
+            released, 1,
+            "only the orphaned tablet row should be released"
+        );
+        assert_eq!(
+            tdb::get(active_phone.id).await.unwrap().unwrap().status,
+            "installing",
+            "actively resumed durable iOS delivery must keep its installing status"
+        );
+        assert_eq!(
+            tdb::get(orphan_tablet.id).await.unwrap().unwrap().status,
+            "installed",
+            "interrupted row without an open operation must reset to installed"
+        );
     }
 
     #[laravel::test(app = crate::testing::testing)]
