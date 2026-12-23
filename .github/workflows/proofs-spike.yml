@@ -8,6 +8,13 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
       - .cargo/**
+      - contracts/Cargo.toml
+      - contracts/gateway-operations/Cargo.toml
+      - contracts/gateway-operations/src/**
+      - contracts/github-pr/Cargo.toml
+      - contracts/github-pr/src/**
+      - contracts/hub-operations/Cargo.toml
+      - contracts/hub-operations/src/**
       - dev/cargo.sh
       - dev/fanout/fanout-slots.sh
       - dev/fanout/fanout-prune.sh

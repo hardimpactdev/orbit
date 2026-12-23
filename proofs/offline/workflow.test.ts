@@ -14,6 +14,12 @@ test("matching product changes select a single hosted build and image for all pr
   const matches = (file: string) => events.push.paths.some((path: string) => new Bun.Glob(path).match(file));
   for (const path of ["crates/agent/src/main.rs", "Cargo.toml", "Cargo.lock", "proofs/lib/world.ts"])
     expect(matches(path)).toBe(true);
+  const { workspace } = Bun.TOML.parse(readFileSync("Cargo.toml", "utf8")) as any;
+  for (const { path } of Object.values<any>(workspace.dependencies)) {
+    if (!path) continue;
+    expect(matches(path + "/Cargo.toml")).toBe(true);
+    expect(matches(path + "/src/lib.rs")).toBe(true);
+  }
   expect(matches("docs/index.mdx")).toBe(false);
   for (const job of Object.values<any>(jobs)) expect(job["runs-on"]).toBe("ubuntu-24.04");
   for (const name of ["traffic", "deploy", "transfer"]) {
