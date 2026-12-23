@@ -537,6 +537,7 @@ impl ConnApp {
         self.right_panel.update(cx, |panel, cx| {
             panel.set_addons(std::sync::Arc::clone(&shared), cx)
         });
+        self.schedule_recovered_panel_retry(cx);
         cx.notify();
         shared
     }

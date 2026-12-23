@@ -559,6 +559,26 @@ fn build_bridge_delivery_js(
     Some(format!("if(location.origin==={origin_json}){{{call}}}"))
 }
 
+/// Queues the session's bridge credentials before the page's own module scripts run, strictly for
+/// top-level documents at the authorized origin. Eliminates the boot-before-`PageLoaded` race on
+/// Service-Worker-cached remote panels without putting bearer tokens into URLs or cache keys.
+fn build_document_start_bridge_js(origin: &str, plan: &ViewPlan) -> Option<String> {
+    if !plan.attach_bridge_credentials || plan.bridge_origin.as_deref() != Some(origin) {
+        return None;
+    }
+    let url = plan.bridge_url.as_deref()?;
+    let token = plan.bridge_token.as_deref()?;
+    let payload = json!({
+        "url": url,
+        "token": token,
+    });
+    let call = build_panel_call_js("bridge", "setBridge", &payload)?;
+    let origin_json = serde_json::to_string(origin).ok()?;
+    Some(format!(
+        "if(window===window.top&&location.origin==={origin_json}){{{call}}}"
+    ))
+}
+
 /// The most one-way notices a cold page keeps until it loads.
 const MAX_PENDING_NOTICES: usize = 4;
 
@@ -1180,6 +1200,8 @@ pub struct WebPanelHost {
     /// Raised each time the host asks for a new session, so a late answer to an older request
     /// is dropped.
     session_generation: u64,
+    /// True while a `PanelSessions::open` request for the current `session_generation` is in flight.
+    session_opening: bool,
     /// The session's configuration as the service last recorded it, for a session recovered
     /// from an earlier Commander, until its page was taken over or replaced.
     recovered: Option<SessionConfig>,
@@ -1500,6 +1522,7 @@ impl WebPanelHost {
             wants_session,
             session: None,
             session_generation: 0,
+            session_opening: false,
             recovered: None,
             owner_panel_key,
             transport: None,
@@ -1638,10 +1661,18 @@ impl WebPanelHost {
             surface.set_request_policy(network_policy);
             surface.set_console_prefix(console_prefix);
             // The WebMCP bootstrap runs before the page's own scripts in documents of exactly the
-            // panel's origin, and nowhere else.
+            // panel's origin, and nowhere else. Authorized bridge credentials are queued alongside
+            // it (still strictly origin- and top-frame-pinned) so Service-Worker-cached remote
+            // panels have their bridge before their first boot fetch.
             if let Some(origin) = bootstrap_origin {
-                let source =
+                let mut source =
                     build_webmcp_bootstrap_js(&origin, &bootstrap_prefix, &bootstrap_invoke_key);
+                if let Some(bridge_js) =
+                    plan.and_then(|plan| build_document_start_bridge_js(&origin, plan))
+                {
+                    source.push('\n');
+                    source.push_str(&bridge_js);
+                }
                 surface.set_document_start_script(origin, source);
             }
             surface
@@ -1841,6 +1872,7 @@ impl WebPanelHost {
             return;
         }
         self.session_generation += 1;
+        self.session_opening = true;
         let generation = self.session_generation;
         let config = self.session_config(cx);
         let host = cx.entity().downgrade();
@@ -1856,6 +1888,7 @@ impl WebPanelHost {
                         }
                         return;
                     }
+                    host.session_opening = false;
                     match result {
                         Ok((snapshot, recovered)) => host.session_ready(snapshot, recovered, cx),
                         Err(why) => {
@@ -3116,6 +3149,7 @@ impl WebPanelHost {
         self.tab_open = false;
         // The host is done with sessions: nothing reopens one for a closed tab.
         self.wants_session = false;
+        self.session_opening = false;
         self.detach_preview();
         self.stop_upstream_pump();
         let Some(session) = self.session.take() else {
@@ -3275,6 +3309,9 @@ impl WebPanelHost {
         }
         if visible {
             self.last_used = std::time::Instant::now();
+            if self.wants_session && self.session.is_none() && !self.session_opening {
+                self.open_session(cx);
+            }
         }
         if self.is_visible(cx) != visible {
             self.surface
@@ -3292,6 +3329,12 @@ impl WebPanelHost {
         #[cfg(any(test, feature = "test-support"))]
         {
             self.reloads_for_test += 1;
+        }
+        if self.wants_session && self.session.is_none() {
+            if !self.session_opening {
+                self.open_session(cx);
+            }
+            return;
         }
         self.page_loaded = false;
         self.live_tools = None;
@@ -5042,6 +5085,35 @@ mc.registerTool({{
         };
         assert!(js.starts_with("if(location.origin===\"https://orbit-panel.test\")"));
         assert!(js.contains("setBridge"));
+
+        let authorized_plan = ViewPlan {
+            target_url: "https://orbit-panel.test/".to_owned(),
+            attach_bridge_credentials: true,
+            bridge_origin: Some("https://orbit-panel.test".to_owned()),
+            bridge_url: Some("http://127.0.0.1:1".to_owned()),
+            bridge_token: Some("tok".to_owned()),
+        };
+        let Some(doc_start_js) =
+            build_document_start_bridge_js("https://orbit-panel.test", &authorized_plan)
+        else {
+            panic!("authorized remote origin gets document-start bridge queue");
+        };
+        assert!(doc_start_js.starts_with(
+            "if(window===window.top&&location.origin===\"https://orbit-panel.test\")"
+        ));
+        assert!(doc_start_js.contains("__connPanelPending"));
+        assert!(
+            build_document_start_bridge_js("https://evil.example", &authorized_plan).is_none(),
+            "cross-origin document must never receive document-start bridge credentials"
+        );
+        let unauthorized_plan = ViewPlan {
+            attach_bridge_credentials: false,
+            ..authorized_plan
+        };
+        assert!(
+            build_document_start_bridge_js("https://orbit-panel.test", &unauthorized_plan)
+                .is_none()
+        );
 
         for redirected in [
             "https://evil.example/",

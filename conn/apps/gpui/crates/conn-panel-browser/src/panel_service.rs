@@ -46,7 +46,7 @@ use conn_panel_service::client::{
 use conn_panel_service::daemon::WRITE_TIMEOUT;
 pub use conn_panel_service_proto::{
     BridgeSessionId, CefHostIncarnation, McpContextConfig, McpEditorScope, ServiceToShell,
-    SessionConfig, ShellToService,
+    SessionCapabilities, SessionConfig, SessionSnapshot, ShellToService,
 };
 use conn_web::AppChannel;
 use conn_web::ipc::{IpcError, ReadLimit};

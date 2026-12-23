@@ -600,6 +600,7 @@ impl ConnApp {
         } else {
             self.select_initial_thread();
         }
+        self.schedule_recovered_panel_retry(cx);
     }
 
     pub(super) fn select_initial_thread(&mut self) {
