@@ -24,7 +24,7 @@
   <circle cx="110" cy="83" r="6" fill="#ff5f57"/>
   <circle cx="130" cy="83" r="6" fill="#febc2e"/>
   <circle cx="150" cy="83" r="6" fill="#28c840"/>
-  <text x="415" y="87" fill="#cbd5e1" font-family="-apple-system, sans-serif" font-size="13" font-weight="500">Conn.xcodeproj — iPhone 16 Pro (18.4)</text>
+  <text x="415" y="87" fill="#cbd5e1" font-family="-apple-system, sans-serif" font-size="13" font-weight="500">Conn.xcodeproj — iPhone 16 Pro (27.0)</text>
   <!-- Sidebar -->
   <rect x="88" y="102" width="210" height="582" fill="#141820"/>
   <line x1="298" y1="102" x2="298" y2="684" stroke="#283140"/>
@@ -59,7 +59,7 @@
   <text x="1038" y="411" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">agent@mac-builder-1 — zsh</text>
   <text x="880" y="454" fill="#86efac" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">$ xcrun simctl list devices booted</text>
   <text x="880" y="480" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">== Devices ==</text>
-  <text x="880" y="504" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">-- iOS 18.4 --</text>
+  <text x="880" y="504" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">-- iOS 27 --</text>
   <text x="880" y="528" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">    iPhone 16 Pro (4E2A9B10-...) (Booted)</text>
   <text x="880" y="562" fill="#86efac" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">$ swift test --filter OfflineStoreTests</text>
   <text x="880" y="588" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">Test Suite 'OfflineStoreTests' passed at 09:41:02.</text>

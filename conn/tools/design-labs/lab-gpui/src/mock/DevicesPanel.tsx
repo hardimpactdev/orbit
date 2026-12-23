@@ -164,19 +164,27 @@ function DeviceLoadingView({
   return (
     <div className="dev-loading-view">
       <div className="dev-loading-inner">
-        <div className="dev-loading-tile">
+        <span className="dev-tile" data-size="lg">
           <Icon name={icon} />
-        </div>
+        </span>
         <div className="dev-loading-title-block">
           <div className="dev-loading-name">{name}</div>
           {description && <div className="dev-loading-desc">{description}</div>}
         </div>
-        <div className="dev-loading-status" data-error={isError || undefined} role={isError ? "alert" : "status"}>
-          {!isError && (
-            <span className="dev-spin">
-              <Icon name="spinner" />
-            </span>
-          )}
+        <div
+          className="dev-status-line"
+          data-tone={isError ? "error" : undefined}
+          role={isError ? "alert" : "status"}
+        >
+          <span className="dev-status-icon">
+            {isError ? (
+              <Icon name="error-circle" />
+            ) : (
+              <span className="dev-spin">
+                <Icon name="spinner" />
+              </span>
+            )}
+          </span>
           <span>{message}</span>
         </div>
         {action}
@@ -189,6 +197,287 @@ function DeviceLoadingView({
       </div>
     </div>
   );
+}
+
+// Shared layout primitives. Every Devices state composes these, so edges, paddings and
+// heights stay on one grid (see the layout rules at the top of DevicesPanel.css).
+
+type StatusTone = "success" | "warning" | "error" | "muted" | "progress";
+
+/** Colored dot + colored label on no fill. `dotOnly` keeps the label for assistive tech. */
+function StatusLabel({
+  tone,
+  label,
+  dotOnly,
+}: {
+  tone: StatusTone;
+  label: string;
+  dotOnly?: boolean;
+}) {
+  if (dotOnly) {
+    return (
+      <span
+        className="dev-status"
+        data-tone={tone}
+        data-dot-only="true"
+        role="img"
+        aria-label={label}
+        title={label}
+      >
+        <span className="dev-dot" />
+      </span>
+    );
+  }
+  return (
+    <span className="dev-status" data-tone={tone}>
+      <span className="dev-dot" aria-hidden="true" />
+      <span>{label}</span>
+    </span>
+  );
+}
+
+/** Panel toolbar (`chrome::toolbar_row`): back control, title + meta + status, end group. */
+function Toolbar({
+  back,
+  title,
+  meta,
+  status,
+  children,
+}: {
+  back?: { label: string; onClick: () => void };
+  title: string;
+  meta?: string | undefined;
+  status?: React.ReactNode;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div className="dev-toolbar">
+      {back && (
+        <button type="button" className="dev-btn" data-size="lg" onClick={back.onClick}>
+          <Icon name="chevron-left" />
+          {back.label}
+        </button>
+      )}
+      <div className="dev-inline dev-toolbar-title">
+        <span className="dev-title">{title}</span>
+        {meta && <span className="dev-meta">{meta}</span>}
+        {status}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/** Section header: 16px icon, title, inline meta + status, trailing 24px controls. */
+function SectionHeader({
+  icon,
+  title,
+  meta,
+  status,
+  actions,
+  wrap,
+}: {
+  icon?: string;
+  title: string;
+  meta?: string | undefined;
+  status?: React.ReactNode;
+  actions?: React.ReactNode;
+  wrap?: boolean;
+}) {
+  return (
+    <div className="dev-section-head" data-wrap={wrap || undefined}>
+      {icon && (
+        <span className="dev-section-icon">
+          <Icon name={icon} />
+        </span>
+      )}
+      <div className="dev-inline">
+        <span className="dev-section-title">{title}</span>
+        {meta && <span className="dev-meta">{meta}</span>}
+        {status}
+      </div>
+      {actions && <div className="dev-section-actions">{actions}</div>}
+    </div>
+  );
+}
+
+/** Callout above the list: neutral surface, colored status icon, optional title, actions. */
+function Banner({
+  tone,
+  icon,
+  title,
+  children,
+  actions,
+  role,
+}: {
+  tone: "neutral" | "warning" | "error";
+  icon: string;
+  title?: string;
+  children: React.ReactNode;
+  actions?: React.ReactNode;
+  role?: "alert" | "status";
+}) {
+  return (
+    <div className="dev-banner" data-tone={tone} role={role}>
+      <span className="dev-status-icon">
+        {icon === "spinner" ? (
+          <span className="dev-spin">
+            <Icon name="spinner" />
+          </span>
+        ) : (
+          <Icon name={icon} />
+        )}
+      </span>
+      <div className="dev-banner-body">
+        {title && <div className="dev-banner-title">{title}</div>}
+        {children}
+      </div>
+      {actions && <div className="dev-banner-actions">{actions}</div>}
+    </div>
+  );
+}
+
+/** One device row: tile, name + subtitle, Open/Start (grouped with Power off when running). */
+function DeviceRow({
+  device,
+  subtitle,
+  canPowerOff,
+  onOpen,
+  onPowerOff,
+}: {
+  device: DeviceSummary;
+  subtitle: string;
+  canPowerOff: boolean;
+  onOpen: () => void;
+  onPowerOff: () => void;
+}) {
+  const openLabel = device.booted ? "Open" : "Start";
+  const openIcon = device.booted ? "arrow-up-right" : "play";
+  return (
+    <div className="dev-row">
+      <span className="dev-tile">
+        <Icon name={devicePlatformIcon(device.platform)} />
+      </span>
+      <div className="dev-row-copy">
+        <div className="dev-row-title">{device.name}</div>
+        <div className="dev-row-sub">{subtitle}</div>
+      </div>
+      <div className="dev-row-actions">
+        {canPowerOff ? (
+          <div className="dev-btn-group" role="group" aria-label={`${device.name} actions`}>
+            <button
+              type="button"
+              className="dev-icon-btn"
+              aria-label="Power off device"
+              data-tip="Power off device"
+              onClick={onPowerOff}
+            >
+              <Icon name="power" />
+            </button>
+            <button type="button" className="dev-btn" data-variant="ghost" onClick={onOpen}>
+              <Icon name={openIcon} />
+              {openLabel}
+            </button>
+          </div>
+        ) : (
+          <button type="button" className="dev-btn" onClick={onOpen}>
+            <Icon name={openIcon} />
+            {openLabel}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Virtual Machines section (`vm_screen.rs` render_vm_section). */
+function VmSection({ vms, onOpen }: { vms: VmCandidate[]; onOpen: (vm: VmCandidate) => void }) {
+  return (
+    <section className="dev-section" aria-label="Virtual Machines">
+      <SectionHeader
+        icon="desktop"
+        title="Virtual Machines"
+        actions={
+          <button type="button" className="dev-btn" data-size="sm">
+            <Icon name="refresh" />
+            Refresh
+          </button>
+        }
+      />
+      <div className="dev-card">
+        {vms.map((vm) => {
+          const parts = [vm.host];
+          if (vm.current) parts.push("this thread");
+          parts.push("Screen ready");
+          return (
+            <button
+              key={vm.key}
+              type="button"
+              className="dev-row"
+              data-interactive="true"
+              onClick={() => onOpen(vm)}
+            >
+              <span className="dev-tile">
+                <Icon name={vmPlatformIcon(vm)} />
+              </span>
+              <span className="dev-row-copy">
+                <span className="dev-row-title">{vm.label}</span>
+                <span className="dev-row-sub">{parts.join(" · ")}</span>
+              </span>
+              <span className="dev-row-actions dev-row-chevron">
+                <Icon name="arrow-up-right" />
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+/** Segmented control: darker track, lighter selected segment, 2px even inset. */
+function Segmented<T extends string>({
+  options,
+  value,
+  onChange,
+  label,
+}: {
+  options: readonly { value: T; label: string }[];
+  value: T;
+  onChange: (value: T) => void;
+  label: string;
+}) {
+  return (
+    <div className="dev-seg" role="group" aria-label={label}>
+      {options.map((opt) => (
+        <button
+          key={opt.value}
+          type="button"
+          aria-pressed={value === opt.value}
+          onClick={() => onChange(opt.value)}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** Readiness of an Orbit Mac node as one status label (`manage`, `list` headers). */
+function nodeReadiness(node: OrbitMacNode): { tone: StatusTone; label: string } {
+  if (!node.devicesEnabled) return { tone: "muted", label: "Disabled" };
+  switch (node.readiness) {
+    case "ready":
+      return { tone: "success", label: "Ready" };
+    case "xcode_missing":
+      return { tone: "warning", label: "Needs Xcode" };
+    case "android_sdk_missing":
+      return { tone: "warning", label: "Android SDK missing" };
+    case "offline":
+      return { tone: "muted", label: node.lastSeen ? `Offline · ${node.lastSeen}` : "Offline" };
+    default:
+      return { tone: "progress", label: "Starting…" };
+  }
 }
 
 export function DevicesPanel() {
@@ -367,14 +656,14 @@ export function DevicesPanel() {
   if (view === "legacy-setup") {
     return (
       <div className="devices-panel">
-        <div className="dev-setup-scroll">
-          <div className="dev-setup-card" role="region" aria-label="Set up devices">
+        <div className="dev-scroll" data-center="true">
+          <div className="dev-card dev-setup-card" role="region" aria-label="Set up devices">
             <div className="dev-setup-header">
               <div className="dev-setup-title">Set up devices</div>
               <div className="dev-setup-subtitle">
                 Review what runs on this environment before using simulators and emulators.
               </div>
-              <div className="dev-setup-steps">
+              <div className="dev-seg dev-setup-steps" role="group" aria-label="Setup steps">
                 {SETUP_STEPS.map(({ step, label }) => {
                   const current = step === setupStep;
                   const completed = step < setupStep;
@@ -383,7 +672,8 @@ export function DevicesPanel() {
                       key={step}
                       type="button"
                       className="dev-setup-step"
-                      data-current={current || undefined}
+                      aria-pressed={current}
+                      aria-label={label}
                       disabled={step > setupStep && !setupHubEnabled}
                       onClick={() => setSetupStep(step)}
                     >
@@ -416,8 +706,10 @@ export function DevicesPanel() {
                     />
                   </div>
                   {setupHubEnabled && (
-                    <div className="dev-setup-status" data-tone="success">
-                      <Icon name="check" />
+                    <div className="dev-status-line" data-tone="success">
+                      <span className="dev-status-icon">
+                        <Icon name="check" />
+                      </span>
                       <span>Device hub is ready.</span>
                     </div>
                   )}
@@ -427,37 +719,47 @@ export function DevicesPanel() {
               {setupStep === 1 && (
                 <div className="dev-setup-section">
                   <div className="dev-setup-section-title">Check simulator support</div>
-                  <div className="dev-platform-card" data-ready="true">
-                    <Icon name="check" />
-                    <div className="dev-platform-card-copy">
-                      <div className="dev-platform-card-title">
+                  <div className="dev-card dev-card-inset">
+                    <div className="dev-row" data-align="start">
+                      <span className="dev-tile">
                         <Icon name="apple" />
-                        <span>iOS</span>
-                      </div>
-                      <div className="dev-platform-card-msg">
-                        Xcode and iOS Simulator are available.
+                      </span>
+                      <div className="dev-row-copy">
+                        <div className="dev-inline">
+                          <span className="dev-row-title">iOS</span>
+                          <span className="dev-status-glyph" data-tone="success">
+                            <Icon name="check" />
+                          </span>
+                        </div>
+                        <div className="dev-row-sub" data-wrap="true">
+                          Xcode and iOS Simulator are available.
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  <div className="dev-platform-card">
-                    <Icon name="error-circle" />
-                    <div className="dev-platform-card-copy">
-                      <div className="dev-platform-card-title">
+                    <div className="dev-row" data-align="start">
+                      <span className="dev-tile">
                         <Icon name="android" />
-                        <span>Android</span>
-                      </div>
-                      <div className="dev-platform-card-msg">
-                        The Android SDK is installed, but no virtual device exists. Create one in
-                        Android Studio → Device Manager.
+                      </span>
+                      <div className="dev-row-copy">
+                        <div className="dev-inline">
+                          <span className="dev-row-title">Android</span>
+                          <span className="dev-status-glyph" data-tone="muted">
+                            <Icon name="error-circle" />
+                          </span>
+                        </div>
+                        <div className="dev-row-sub" data-wrap="true">
+                          The Android SDK is installed, but no virtual device exists. Create one in
+                          Android Studio → Device Manager.
+                        </div>
                       </div>
                     </div>
                   </div>
-                  <div className="dev-setup-note">
+                  <div className="dev-note">
                     You can use either platform. Fixing a missing platform does not block the other
                     one.
                   </div>
-                  <div>
-                    <button type="button" className="dev-btn dev-btn-compact">
+                  <div className="dev-actions">
+                    <button type="button" className="dev-btn">
                       Check again
                     </button>
                   </div>
@@ -479,23 +781,25 @@ export function DevicesPanel() {
                     />
                   </div>
                   {setupAgentAccess && (
-                    <div className="dev-setup-status" data-tone="success">
-                      <Icon name="check" />
+                    <div className="dev-status-line" data-tone="success">
+                      <span className="dev-status-icon">
+                        <Icon name="check" />
+                      </span>
                       <span>Agent tools are ready.</span>
                     </div>
                   )}
-                  <div className="dev-setup-note">
+                  <div className="dev-note">
                     Leave this off to keep manual device controls without giving agents access.
                   </div>
                 </div>
               )}
             </div>
 
-            <div className="dev-setup-footer">
+            <div className="dev-setup-footer dev-actions" data-align="end">
               {setupStep === 0 ? (
                 <button
                   type="button"
-                  className="dev-btn dev-btn-outline-sm"
+                  className="dev-btn"
                   onClick={() => navigateDevicesState("legacy-list")}
                 >
                   Cancel
@@ -503,7 +807,7 @@ export function DevicesPanel() {
               ) : (
                 <button
                   type="button"
-                  className="dev-btn dev-btn-outline-sm"
+                  className="dev-btn"
                   onClick={() => setSetupStep((s) => (s === 2 ? 1 : 0))}
                 >
                   Back
@@ -512,7 +816,7 @@ export function DevicesPanel() {
               {setupStep < 2 ? (
                 <button
                   type="button"
-                  className="dev-btn dev-btn-primary-sm"
+                  className="dev-btn" data-variant="primary"
                   disabled={!setupHubEnabled}
                   onClick={() => setSetupStep((s) => (s === 0 ? 1 : 2))}
                 >
@@ -521,7 +825,7 @@ export function DevicesPanel() {
               ) : (
                 <button
                   type="button"
-                  className="dev-btn dev-btn-primary-sm"
+                  className="dev-btn" data-variant="primary"
                   disabled={!setupHubEnabled}
                   onClick={() => navigateDevicesState("legacy-list")}
                 >
@@ -547,33 +851,44 @@ export function DevicesPanel() {
             ? "Add Expo host"
             : "Add Simlock host";
     const localHost = hosts.find((h) => h.kind === "local");
+    const formFooter = (
+      <div className="dev-actions" data-align="end">
+        <button type="button" className="dev-btn" onClick={() => setHostEditor("overview")}>
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="dev-btn"
+          data-variant="primary"
+          onClick={() => setHostEditor("overview")}
+        >
+          Save host
+        </button>
+      </div>
+    );
 
     return (
       <div className="devices-panel">
-        <div className="dev-hosts-header">
-          <button
-            type="button"
-            className="dev-btn dev-btn-compact"
-            onClick={() => {
+        <Toolbar
+          back={{
+            label: isOverview ? "Devices" : "Hosts",
+            onClick: () => {
               if (isOverview) navigateDevicesState("legacy-list");
               else setHostEditor("overview");
-            }}
-          >
-            <Icon name="chevron-left" />
-            {isOverview ? "Devices" : "Hosts"}
-          </button>
-          <div className="dev-hosts-title">{title}</div>
-        </div>
+            },
+          }}
+          title={title}
+        />
 
-        <div className="dev-hosts-scroll">
-          <div className="dev-hosts-inner">
+        <div className="dev-scroll">
+          <div className="dev-stack">
             {isOverview && (
               <>
-                <div className="dev-settings-card">
-                  <div className="dev-settings-row">
-                    <div className="dev-settings-row-copy">
-                      <div className="dev-settings-row-title">Enable the device hub</div>
-                      <div className="dev-settings-row-sub">
+                <div className="dev-card">
+                  <div className="dev-row">
+                    <div className="dev-row-copy">
+                      <div className="dev-row-title">Enable the device hub</div>
+                      <div className="dev-row-sub" data-wrap="true">
                         Start and inspect simulators and emulators on this environment.
                       </div>
                     </div>
@@ -583,10 +898,10 @@ export function DevicesPanel() {
                       onToggle={() => setHubEnabled((v) => !v)}
                     />
                   </div>
-                  <div className="dev-settings-row">
-                    <div className="dev-settings-row-copy">
-                      <div className="dev-settings-row-title">Allow agent control</div>
-                      <div className="dev-settings-row-sub">
+                  <div className="dev-row">
+                    <div className="dev-row-copy">
+                      <div className="dev-row-title">Allow agent control</div>
+                      <div className="dev-row-sub" data-wrap="true">
                         Let agent sessions open and drive local and remote devices.
                       </div>
                     </div>
@@ -597,10 +912,10 @@ export function DevicesPanel() {
                       onToggle={() => setAgentAccess((v) => !v)}
                     />
                   </div>
-                  <div className="dev-settings-actions">
+                  <div className="dev-row dev-actions">
                     <button
                       type="button"
-                      className="dev-btn dev-btn-compact"
+                      className="dev-btn"
                       onClick={() => {
                         setSetupStep(0);
                         navigateDevicesState("legacy-setup");
@@ -608,83 +923,86 @@ export function DevicesPanel() {
                     >
                       Setup wizard
                     </button>
-                    <button type="button" className="dev-btn dev-btn-compact">
+                    <button type="button" className="dev-btn">
                       <Icon name="refresh" />
                       Check tool versions
                     </button>
-                    <button type="button" className="dev-btn dev-btn-compact">
+                    <button type="button" className="dev-btn">
                       Update hub
                     </button>
-                    <button type="button" className="dev-btn dev-btn-compact">
+                    <button type="button" className="dev-btn">
                       Update agent
                     </button>
                   </div>
                 </div>
 
-                <div className="dev-group">
-                  <div className="dev-sources-head">
-                    <div className="dev-sources-head-title">Device sources</div>
-                    <div className="dev-sources-add">
-                      <button
-                        type="button"
-                        className="dev-btn dev-btn-compact"
-                        onClick={() => setHostEditor("ssh")}
-                      >
-                        <Icon name="add" />
-                        Machine over SSH
-                      </button>
-                      <button
-                        type="button"
-                        className="dev-btn dev-btn-compact"
-                        onClick={() => setHostEditor("eas")}
-                      >
-                        <Icon name="add" />
-                        Expo Simulators
-                      </button>
-                      <button
-                        type="button"
-                        className="dev-btn dev-btn-compact"
-                        onClick={() => setHostEditor("simlock")}
-                      >
-                        <Icon name="add" />
-                        Simlock pool
-                      </button>
-                    </div>
-                  </div>
+                <section className="dev-section" aria-label="Device sources">
+                  <SectionHeader
+                    title="Device sources"
+                    wrap
+                    actions={
+                      <>
+                        <button
+                          type="button"
+                          className="dev-btn"
+                          data-size="sm"
+                          onClick={() => setHostEditor("ssh")}
+                        >
+                          <Icon name="add" />
+                          Machine over SSH
+                        </button>
+                        <button
+                          type="button"
+                          className="dev-btn"
+                          data-size="sm"
+                          onClick={() => setHostEditor("eas")}
+                        >
+                          <Icon name="add" />
+                          Expo Simulators
+                        </button>
+                        <button
+                          type="button"
+                          className="dev-btn"
+                          data-size="sm"
+                          onClick={() => setHostEditor("simlock")}
+                        >
+                          <Icon name="add" />
+                          Simlock pool
+                        </button>
+                      </>
+                    }
+                  />
 
-                  <div className="dev-settings-card">
+                  <div className="dev-card">
                     {hosts.map((host) => {
                       const badge = hostBadgeLabel(host.kind);
-                      const statusLabel =
+                      const status =
                         host.status === "ready"
-                          ? "Ready"
+                          ? { tone: "success" as const, label: "Ready" }
                           : host.status === "failed"
-                            ? "Failed"
+                            ? { tone: "error" as const, label: "Failed" }
                             : host.status === "disabled"
-                              ? "Disabled"
-                              : "Starting";
+                              ? { tone: "muted" as const, label: "Disabled" }
+                              : { tone: "progress" as const, label: "Starting" };
                       return (
-                        <div key={host.id} className="dev-host-row">
-                          <div className="dev-host-left">
-                            <div className="dev-host-title-row">
-                              <span className="dev-settings-row-title">
+                        <div key={host.id} className="dev-row" data-align="start" data-stack="narrow">
+                          <div className="dev-row-copy">
+                            <div className="dev-inline">
+                              <span className="dev-row-title">
                                 {host.kind === "local" ? "Local simulators" : host.label}
                               </span>
-                              {badge && <span className="dev-host-badge">{badge}</span>}
-                              <span className="dev-host-status" data-status={host.status}>
-                                {statusLabel}
-                              </span>
+                              {badge && <span className="dev-badge">{badge}</span>}
+                              <StatusLabel tone={status.tone} label={status.label} />
                             </div>
-                            <div className="dev-settings-row-sub">{host.description}</div>
+                            <div className="dev-row-sub" data-wrap="true">
+                              {host.description}
+                            </div>
                             <HostAvailabilityRow platforms={host.platforms} />
                             {host.statusDetail && (
                               <div
-                                className="dev-settings-row-sub"
-                                style={
-                                  host.status === "failed"
-                                    ? { color: "var(--dev-destructive)" }
-                                    : undefined
-                                }
+                                className="dev-row-sub"
+                                data-wrap="true"
+                                data-tone={host.status === "failed" ? "error" : undefined}
                               >
                                 {host.statusDetail}
                               </div>
@@ -692,79 +1010,85 @@ export function DevicesPanel() {
                           </div>
                           {host.kind !== "local" && (
                             <div className="dev-row-actions">
-                              <button
-                                type="button"
-                                className="dev-btn dev-btn-outline-xs"
-                                onClick={() => setHostEditor(host.kind as HostEditorKind)}
-                              >
-                                Edit
-                              </button>
-                              <button
-                                type="button"
-                                className="dev-btn dev-btn-outline-xs"
-                                onClick={() =>
-                                  setHosts((prev) => prev.filter((h) => h.id !== host.id))
-                                }
-                              >
-                                Remove
-                              </button>
+                              <div className="dev-btn-group" role="group" aria-label={host.label}>
+                                <button
+                                  type="button"
+                                  className="dev-btn"
+                                  data-variant="ghost"
+                                  onClick={() => setHostEditor(host.kind as HostEditorKind)}
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  className="dev-btn"
+                                  data-variant="ghost"
+                                  onClick={() =>
+                                    setHosts((prev) => prev.filter((h) => h.id !== host.id))
+                                  }
+                                >
+                                  Remove
+                                </button>
+                              </div>
                             </div>
                           )}
                         </div>
                       );
                     })}
                   </div>
-                </div>
+                </section>
 
                 {localHost?.tools && (
-                  <div className="dev-group">
-                    <div className="dev-sources-head-title">Device tools</div>
-                    <div className="dev-tools-card">
+                  <section className="dev-section" aria-label="Device tools">
+                    <SectionHeader title="Device tools" />
+                    <div className="dev-card">
                       {(
                         [
                           ["Device hub", localHost.tools.hub],
                           ["Agent device", localHost.tools.agent],
                         ] as const
                       ).map(([label, tool]) => (
-                        <div key={label} className="dev-tool-section">
-                          <div className="dev-tool-kv">
-                            <strong style={{ fontWeight: 500 }}>{label}</strong>
-                            <span style={{ color: "var(--muted)" }}>
+                        <div key={label} className="dev-row dev-kv-group">
+                          <div className="dev-kv">
+                            <span className="dev-row-title">{label}</span>
+                            <span className="dev-kv-value">
                               v{tool.runningVersion ?? tool.requiredVersion}
                             </span>
                           </div>
-                          <div className="dev-tool-kv">
-                            <span style={{ color: "var(--muted)" }}>Running</span>
+                          <div className="dev-kv">
+                            <span>Running</span>
                             <span className="dev-mono">
                               {tool.runningVersion ?? "Not running"}
                             </span>
                           </div>
-                          <div className="dev-tool-kv">
-                            <span style={{ color: "var(--muted)" }}>Required</span>
+                          <div className="dev-kv">
+                            <span>Required</span>
                             <span className="dev-mono">{tool.requiredVersion}</span>
                           </div>
-                          <div className="dev-tool-kv">
-                            <span style={{ color: "var(--muted)" }}>Installed</span>
+                          <div className="dev-kv">
+                            <span>Installed</span>
                             <span className="dev-mono">
                               {tool.installedVersions.join(", ") || "None"}
                             </span>
                           </div>
                         </div>
                       ))}
-                      <div className="dev-tool-footer">
-                        Tools update automatically on this host when needed.
+                      <div className="dev-row">
+                        <div className="dev-row-sub" data-wrap="true">
+                          Tools update automatically on this host when needed.
+                        </div>
                       </div>
                     </div>
-                  </div>
+                  </section>
                 )}
               </>
             )}
 
             {hostEditor === "ssh" && (
               <div className="dev-form">
-                <div className="dev-settings-row-sub">
+                <p className="dev-note">
                   Connect to a Mac or Linux host over SSH. Hosts on the same machine are skipped.
-                </div>
+                </p>
                 <label className="dev-field">
                   Name
                   <input
@@ -786,10 +1110,14 @@ export function DevicesPanel() {
                 <div>
                   <button
                     type="button"
-                    style={{ color: "var(--muted)", fontSize: 13 }}
+                    className="dev-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    aria-expanded={sshShowOptions}
                     onClick={() => setSshShowOptions((v) => !v)}
                   >
-                    {sshShowOptions ? "▾ SSH options" : "▸ SSH options"}
+                    <Icon name={sshShowOptions ? "chevron-down" : "chevron-right"} />
+                    SSH options
                   </button>
                 </div>
                 {sshShowOptions && (
@@ -804,7 +1132,7 @@ export function DevicesPanel() {
                           onChange={(e) => setSshIdentity(e.target.value)}
                         />
                       </label>
-                      <label className="dev-field" style={{ flex: "0 0 108px" }}>
+                      <label className="dev-field" data-width="port">
                         Port
                         <input
                           className="dev-input dev-mono"
@@ -814,26 +1142,22 @@ export function DevicesPanel() {
                         />
                       </label>
                     </div>
-                    <div className="dev-settings-row-sub">
-                      Optional. Resolved separately on each environment.
-                    </div>
+                    <p className="dev-note">Optional. Resolved separately on each environment.</p>
                   </>
                 )}
-                <div className="dev-check-box">
-                  <div className="dev-check-head">
-                    <span style={{ color: "var(--muted)" }}>
-                      {sshChecked ? "Connection checks passed" : "Check access before saving"}
-                    </span>
-                    <button
-                      type="button"
-                      className="dev-btn dev-btn-outline-sm"
-                      onClick={() => setSshChecked(true)}
-                    >
+                <div className="dev-card">
+                  <div className="dev-row">
+                    <div className="dev-row-copy">
+                      <div className="dev-row-sub" data-wrap="true">
+                        {sshChecked ? "Connection checks passed" : "Check access before saving"}
+                      </div>
+                    </div>
+                    <button type="button" className="dev-btn" onClick={() => setSshChecked(true)}>
                       Test connection
                     </button>
                   </div>
                   {sshChecked && (
-                    <div className="dev-check-result">
+                    <div className="dev-row">
                       <HostAvailabilityRow
                         platforms={[
                           { platform: "ios", available: true },
@@ -843,31 +1167,16 @@ export function DevicesPanel() {
                     </div>
                   )}
                 </div>
-                <div className="dev-form-footer">
-                  <button
-                    type="button"
-                    className="dev-btn dev-btn-ghost-sm"
-                    onClick={() => setHostEditor("overview")}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="dev-btn dev-btn-primary-sm"
-                    onClick={() => setHostEditor("overview")}
-                  >
-                    Save host
-                  </button>
-                </div>
+                {formFooter}
               </div>
             )}
 
             {hostEditor === "eas" && (
               <div className="dev-form">
-                <div className="dev-settings-row-sub">
+                <p className="dev-note">
                   The environment&apos;s server signs in to Expo and starts the sessions. Without a
                   token here it uses EXPO_TOKEN, then its eas login.
-                </div>
+                </p>
                 <label className="dev-field">
                   Name
                   <input className="dev-input" defaultValue="Expo Simulators" />
@@ -876,12 +1185,14 @@ export function DevicesPanel() {
                   Expo access token
                   <input className="dev-input dev-mono" type="password" placeholder="Optional" />
                 </label>
-                <div className="dev-check-box">
-                  <div className="dev-check-head">
-                    <span style={{ color: "var(--muted)" }}>
-                      Check the Expo account before choosing a project.
-                    </span>
-                    <button type="button" className="dev-btn dev-btn-outline-sm">
+                <div className="dev-card">
+                  <div className="dev-row">
+                    <div className="dev-row-copy">
+                      <div className="dev-row-sub" data-wrap="true">
+                        Check the Expo account before choosing a project.
+                      </div>
+                    </div>
+                    <button type="button" className="dev-btn">
                       Check account
                     </button>
                   </div>
@@ -900,31 +1211,16 @@ export function DevicesPanel() {
                     <input className="dev-input dev-mono" defaultValue="10" />
                   </label>
                 </div>
-                <div className="dev-form-footer">
-                  <button
-                    type="button"
-                    className="dev-btn dev-btn-ghost-sm"
-                    onClick={() => setHostEditor("overview")}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="dev-btn dev-btn-primary-sm"
-                    onClick={() => setHostEditor("overview")}
-                  >
-                    Save host
-                  </button>
-                </div>
+                {formFooter}
               </div>
             )}
 
             {hostEditor === "simlock" && (
               <div className="dev-form">
-                <div className="dev-settings-row-sub">
+                <p className="dev-note">
                   The environment&apos;s server leases devices from your Simlock gateway and
                   releases them when they close.
-                </div>
+                </p>
                 <label className="dev-field">
                   Name
                   <input className="dev-input" defaultValue="Simlock Lab" />
@@ -944,12 +1240,14 @@ export function DevicesPanel() {
                     placeholder="Saved token (enter to replace)"
                   />
                 </label>
-                <div className="dev-check-box">
-                  <div className="dev-check-head">
-                    <span style={{ color: "var(--muted)" }}>
-                      Check gateway identity before saving.
-                    </span>
-                    <button type="button" className="dev-btn dev-btn-outline-sm">
+                <div className="dev-card">
+                  <div className="dev-row">
+                    <div className="dev-row-copy">
+                      <div className="dev-row-sub" data-wrap="true">
+                        Check gateway identity before saving.
+                      </div>
+                    </div>
+                    <button type="button" className="dev-btn">
                       Check identity
                     </button>
                   </div>
@@ -964,22 +1262,7 @@ export function DevicesPanel() {
                     <input className="dev-input dev-mono" defaultValue="60" />
                   </label>
                 </div>
-                <div className="dev-form-footer">
-                  <button
-                    type="button"
-                    className="dev-btn dev-btn-ghost-sm"
-                    onClick={() => setHostEditor("overview")}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="dev-btn dev-btn-primary-sm"
-                    onClick={() => setHostEditor("overview")}
-                  >
-                    Save host
-                  </button>
-                </div>
+                {formFooter}
               </div>
             )}
           </div>
@@ -992,7 +1275,7 @@ export function DevicesPanel() {
   if (view === "no-devices" || view === "enabling") {
     const isEnabling = view === "enabling";
     const progressLabel =
-      enablingStage === "starting" ? "Starting…" : "Installing device tools…";
+      enablingStage === "starting" ? "Starting device tools…" : "Installing device tools…";
     const progressDetail =
       enablingStage === "starting"
         ? "Connecting to device hub on mini"
@@ -1000,55 +1283,51 @@ export function DevicesPanel() {
 
     return (
       <div className="devices-panel">
-        <div className="dev-orbit-onboarding">
-          <div className="dev-orbit-onboarding-inner">
-            <div className="dev-no-hub-tile" aria-hidden="true">
+        <div className="dev-scroll" data-center="true">
+          <div className="dev-hero">
+            <span className="dev-tile" data-size="lg" aria-hidden="true">
               <Icon name="phone" />
-            </div>
-            <div className="dev-no-hub-copy">
-              <h2 className="dev-no-hub-title">Enable devices on a Mac</h2>
-              <p className="dev-no-hub-desc">
+            </span>
+            <div className="dev-hero-copy">
+              <h2 className="dev-hero-title">Enable devices on a Mac</h2>
+              <p className="dev-hero-desc">
                 Preview and control iOS simulators, physical iPhones, and Android emulators right
                 beside your thread. Choose a Mac node to turn devices on.
               </p>
             </div>
 
-            <div className="dev-card dev-orbit-node-list" role="list" aria-label="Mac nodes">
+            <div className="dev-card" role="list" aria-label="Mac nodes">
               {INITIAL_ORBIT_NODES.map((node) => {
                 const activeEnabling = isEnabling && node.id === "mini";
                 return (
                   <div
                     key={node.id}
-                    className="dev-orbit-node-row"
+                    className="dev-row-block"
                     data-busy={activeEnabling || undefined}
                     role="listitem"
                   >
-                    <div className="dev-orbit-node-main">
-                      <span className="dev-row-icon">
+                    <div className="dev-row">
+                      <span className="dev-tile">
                         <Icon name="apple" />
                       </span>
                       <div className="dev-row-copy">
-                        <div className="dev-orbit-node-title">
-                          <span className="dev-row-name">{node.name}</span>
-                          <span className="dev-orbit-node-model">{node.model}</span>
+                        <div className="dev-inline">
+                          <span className="dev-row-title">{node.name}</span>
+                          <span className="dev-meta">{node.model}</span>
                         </div>
-                        <div className="dev-orbit-node-meta">
-                          <span
-                            className="dev-node-dot"
-                            data-tone={activeEnabling ? "starting" : "online"}
-                            aria-hidden="true"
-                          />
-                          <span>
-                            {activeEnabling
-                              ? progressLabel
-                              : node.note
-                                ? `Online · ${node.note}`
-                                : "Online"}
-                          </span>
+                        <div className="dev-row-sub">
+                          {activeEnabling ? (
+                            <StatusLabel tone="progress" label={progressLabel} />
+                          ) : (
+                            <>
+                              <StatusLabel tone="success" label="Online" />
+                              {node.note ? ` · ${node.note}` : ""}
+                            </>
+                          )}
                         </div>
                       </div>
-                      <label className="dev-orbit-enable-control">
-                        <span className="dev-orbit-enable-label">Enable devices</span>
+                      <label className="dev-row-actions dev-switch-label">
+                        <span className="dev-switch-text">Enable devices</span>
                         <Switch
                           checked={activeEnabling}
                           disabled={activeEnabling}
@@ -1061,13 +1340,14 @@ export function DevicesPanel() {
                     </div>
 
                     {activeEnabling && (
-                      <div className="dev-orbit-progress" role="status">
-                        <div className="dev-orbit-progress-line">
-                          <span className="dev-spin">
-                            <Icon name="spinner" />
+                      <div className="dev-row-detail" role="status">
+                        <div className="dev-status-line">
+                          <span className="dev-status-icon">
+                            <span className="dev-spin">
+                              <Icon name="spinner" />
+                            </span>
                           </span>
-                          <span className="dev-orbit-progress-text">{progressLabel}</span>
-                          <span className="dev-orbit-progress-detail dev-mono">
+                          <span className="dev-mono dev-truncate" title={progressDetail}>
                             {progressDetail}
                           </span>
                         </div>
@@ -1085,7 +1365,7 @@ export function DevicesPanel() {
               })}
             </div>
 
-            <p className="dev-no-hub-footnote">
+            <p className="dev-note">
               Orbit installs and runs the device tools on that Mac. You only need Xcode.
             </p>
           </div>
@@ -1103,118 +1383,87 @@ export function DevicesPanel() {
 
     return (
       <div className="devices-panel">
-        <div className="dev-hosts-header">
+        <Toolbar
+          back={{ label: "Devices", onClick: () => navigateDevicesState("list") }}
+          title={studioNode.name}
+          meta={studioNode.model}
+          status={<StatusLabel tone="warning" label="Needs Xcode" />}
+        >
           <button
             type="button"
-            className="dev-btn dev-btn-compact"
-            onClick={() => navigateDevicesState("list")}
-          >
-            <Icon name="chevron-left" />
-            Devices
-          </button>
-          <div className="dev-hosts-title">{studioNode.name}</div>
-          <button
-            type="button"
-            className="dev-btn dev-btn-compact"
+            className="dev-btn"
+            data-size="lg"
+            data-collapse="true"
+            data-tip="Manage"
             onClick={() => navigateDevicesState("manage")}
           >
             <Icon name="settings" />
-            Manage
+            <span className="dev-btn-label">Manage</span>
           </button>
-        </div>
+        </Toolbar>
 
-        <div className="dev-picker-scroll">
-          <div className="dev-picker-container">
-            <div className="dev-xcode-card" role="region" aria-label="Xcode required">
-              <div className="dev-xcode-card-head">
-                <span className="dev-row-icon">
-                  <Icon name="apple" />
+        <div className="dev-scroll">
+          <div className="dev-stack">
+            <div className="dev-card" role="region" aria-label="Xcode required">
+              <div className="dev-row" data-align="start">
+                <span className="dev-tile" data-tone="warning">
+                  <Icon name="warning" />
                 </span>
-                <div className="dev-row-copy">
-                  <div className="dev-orbit-node-title">
-                    <span className="dev-row-name">{studioNode.name}</span>
-                    <span className="dev-orbit-node-model">{studioNode.model}</span>
+                <div className="dev-row-copy dev-prose">
+                  <div className="dev-prose-title">Install Xcode to use iOS simulators</div>
+                  <p>
+                    Orbit installed the device tools on <strong>{studioNode.name}</strong>, but
+                    Xcode was not found.
+                  </p>
+                  <ol className="dev-steps">
+                    <li>Install Xcode from the Mac App Store on {studioNode.name}.</li>
+                    <li>Open Xcode once to accept the license and finish simulator setup.</li>
+                  </ol>
+                  <div className="dev-actions">
+                    <button
+                      type="button"
+                      className="dev-btn"
+                      data-variant="primary"
+                      disabled={checkingXcode}
+                      onClick={() => {
+                        setCheckingXcode(true);
+                        window.setTimeout(() => setCheckingXcode(false), 900);
+                      }}
+                    >
+                      {checkingXcode ? (
+                        <span className="dev-spin">
+                          <Icon name="spinner" />
+                        </span>
+                      ) : (
+                        <Icon name="refresh" />
+                      )}
+                      {checkingXcode ? "Checking…" : "Check again"}
+                    </button>
+                    <button
+                      type="button"
+                      className="dev-btn"
+                      onClick={() => navigateDevicesState("manage")}
+                    >
+                      Manage nodes
+                    </button>
                   </div>
-                  <div className="dev-orbit-node-meta" data-tone="warning">
-                    <span className="dev-node-dot" data-tone="warning" aria-hidden="true" />
-                    <span>Xcode missing</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="dev-xcode-card-body">
-                <div className="dev-xcode-heading">Install Xcode to use iOS simulators</div>
-                <p className="dev-xcode-copy">
-                  Orbit installed the device tools on <strong>{studioNode.name}</strong>, but Xcode
-                  was not found.
-                </p>
-                <ol className="dev-xcode-steps">
-                  <li>Install Xcode from the Mac App Store on {studioNode.name}.</li>
-                  <li>Open Xcode once to accept the license and finish simulator setup.</li>
-                </ol>
-                <div className="dev-xcode-actions">
-                  <button
-                    type="button"
-                    className="dev-btn dev-btn-primary-sm"
-                    disabled={checkingXcode}
-                    onClick={() => {
-                      setCheckingXcode(true);
-                      window.setTimeout(() => setCheckingXcode(false), 900);
-                    }}
-                  >
-                    {checkingXcode ? (
-                      <span className="dev-spin">
-                        <Icon name="spinner" />
-                      </span>
-                    ) : (
-                      <Icon name="refresh" />
-                    )}
-                    {checkingXcode ? "Checking…" : "Check again"}
-                  </button>
-                  <button
-                    type="button"
-                    className="dev-btn dev-btn-outline-sm"
-                    onClick={() => navigateDevicesState("manage")}
-                  >
-                    Manage nodes
-                  </button>
                 </div>
               </div>
             </div>
 
-            <section className="dev-group" aria-label="Android on studio">
-              <div className="dev-group-header">
-                <Icon name="android" />
-                <span className="dev-group-title">Android still works on {studioNode.name}</span>
-              </div>
-              <div className="dev-android-note">
-                Missing Xcode only blocks iOS simulators. Android emulators remain available
-                whenever the Android SDK is installed on this Mac.
-              </div>
+            <section className="dev-section" aria-label={`Android on ${studioNode.name}`}>
+              <SectionHeader icon="android" title={`Android still works on ${studioNode.name}`} />
               {studioAndroid.length > 0 && (
                 <div className="dev-card">
                   {studioAndroid.map((device) => (
-                    <div key={device.id} className="dev-device-row">
-                      <span className="dev-row-icon">
-                        <Icon name="android" />
-                      </span>
-                      <div className="dev-row-copy">
-                        <div className="dev-row-name">{device.name}</div>
-                        <div className="dev-row-sub">
-                          {device.version} · {device.booted ? "Running" : "Stopped"}
-                        </div>
-                      </div>
-                      <div className="dev-row-actions">
-                        <button
-                          type="button"
-                          className="dev-btn dev-btn-outline-sm"
-                          onClick={() => openDevice(device)}
-                        >
-                          <Icon name={device.booted ? "arrow-up-right" : "play"} />
-                          {device.booted ? "Open" : "Start"}
-                        </button>
-                      </div>
-                    </div>
+                    <DeviceRow
+                      key={device.id}
+                      device={device}
+                      subtitle={`Emulator · ${device.version} · ${device.booted ? "Running" : "Stopped"}`}
+                      canPowerOff={device.booted}
+                      onOpen={() => openDevice(device)}
+                      onPowerOff={() => powerOffDevice(device)}
+                    />
                   ))}
                 </div>
               )}
@@ -1229,87 +1478,54 @@ export function DevicesPanel() {
   if (view === "manage") {
     return (
       <div className="devices-panel">
-        <div className="dev-hosts-header">
-          <button
-            type="button"
-            className="dev-btn dev-btn-compact"
-            onClick={() => navigateDevicesState("list")}
-          >
-            <Icon name="chevron-left" />
-            Devices
-          </button>
-          <div className="dev-hosts-title">Manage device nodes</div>
-        </div>
+        <Toolbar
+          back={{ label: "Devices", onClick: () => navigateDevicesState("list") }}
+          title="Manage device nodes"
+        />
 
-        <div className="dev-hosts-scroll">
-          <div className="dev-hosts-inner">
-            <div className="dev-hosts-section">
-              <div className="dev-hosts-section-title">Orbit Mac nodes</div>
-              <div className="dev-settings-row-sub">
-                Flip devices on for any Mac connected to Orbit. Orbit Agent installs and updates
-                the device tools automatically — you only need Xcode (and optionally the Android
-                SDK).
+        <div className="dev-scroll">
+          <div className="dev-stack">
+            <section className="dev-section" aria-label="Orbit Mac nodes">
+              <div className="dev-section-intro">
+                <SectionHeader title="Orbit Mac nodes" />
+                <p className="dev-note">
+                  Turn on devices for any Mac connected to Orbit. Orbit installs and updates the
+                  device tools; you only need Xcode (and the Android SDK for emulators).
+                </p>
               </div>
 
-              <div className="dev-manage-list">
-                {orbitNodes.map((node) => {
-                  const readinessBadge = !node.devicesEnabled
-                    ? { tone: "muted", label: "Disabled" }
-                    : node.readiness === "ready"
-                      ? { tone: "online", label: "Ready" }
-                      : node.readiness === "xcode_missing"
-                        ? { tone: "warning", label: "Xcode missing" }
-                        : node.readiness === "android_sdk_missing"
-                          ? { tone: "warning", label: "Android SDK missing" }
-                          : node.readiness === "offline"
-                            ? {
-                                tone: "muted",
-                                label: node.lastSeen ? `Offline · ${node.lastSeen}` : "Offline",
-                              }
-                            : { tone: "starting", label: "Starting…" };
-
-                  return (
-                    <div key={node.id} className="dev-settings-card dev-manage-node-card">
-                      <div className="dev-settings-row">
-                        <span className="dev-row-icon">
-                          <Icon name="apple" />
-                        </span>
-                        <div className="dev-settings-row-copy">
-                          <div className="dev-orbit-node-title">
-                            <span className="dev-settings-row-title">{node.name}</span>
-                            <span className="dev-orbit-node-model">{node.model}</span>
-                            <span
-                              className="dev-readiness-pill"
-                              data-tone={readinessBadge.tone}
-                            >
-                              <span
-                                className="dev-node-dot"
-                                data-tone={readinessBadge.tone}
-                                aria-hidden="true"
-                              />
-                              {readinessBadge.label}
-                            </span>
-                          </div>
-                          <div className="dev-settings-row-sub">
-                            {node.note ? `${node.note} · ` : ""}
-                            {node.online ? "Node online" : `Offline (${node.lastSeen ?? "unreachable"})`}
-                          </div>
+              {orbitNodes.map((node) => {
+                const readiness = nodeReadiness(node);
+                return (
+                  <div key={node.id} className="dev-card">
+                    <div className="dev-row">
+                      <span className="dev-tile">
+                        <Icon name="apple" />
+                      </span>
+                      <div className="dev-row-copy">
+                        <div className="dev-inline">
+                          <span className="dev-row-title">{node.name}</span>
+                          <span className="dev-meta">{node.model}</span>
                         </div>
-                        <Switch
-                          checked={node.devicesEnabled}
-                          label={`Enable devices on ${node.name}`}
-                          onToggle={() => toggleOrbitNodeDevices(node.id)}
-                        />
+                        <div className="dev-row-sub">
+                          <StatusLabel tone={readiness.tone} label={readiness.label} />
+                          {node.note ? ` · ${node.note}` : ""}
+                          {!node.devicesEnabled && node.online ? " · Online" : ""}
+                        </div>
                       </div>
+                      <Switch
+                        checked={node.devicesEnabled}
+                        label={`Enable devices on ${node.name}`}
+                        onToggle={() => toggleOrbitNodeDevices(node.id)}
+                      />
+                    </div>
 
-                      {node.devicesEnabled && (
-                        <>
-                          <div className="dev-manage-node-section">
+                    {node.devicesEnabled && (
+                      <>
+                        <div className="dev-row" data-indent="true">
+                          <div className="dev-row-copy">
                             <div className="dev-avail-row">
-                              <span
-                                className="dev-avail-item"
-                                data-ok={node.iosReady || undefined}
-                              >
+                              <span className="dev-avail-item" data-ok={node.iosReady || undefined}>
                                 <Icon name={node.iosReady ? "check" : "remove"} />
                                 {node.iosReady ? "iOS ready" : "Xcode missing"}
                               </span>
@@ -1320,48 +1536,44 @@ export function DevicesPanel() {
                                 <Icon name={node.androidReady ? "check" : "remove"} />
                                 {node.androidReady ? "Android ready" : "Android SDK missing"}
                               </span>
-                              {node.readiness === "xcode_missing" && (
-                                <button
-                                  type="button"
-                                  className="dev-btn dev-btn-micro"
-                                  onClick={() => navigateDevicesState("needs-xcode")}
-                                >
-                                  How to fix
-                                </button>
-                              )}
                             </div>
-
-                            <div className="dev-manage-tools-line dev-mono">
+                            <div className="dev-row-sub dev-mono dev-versions">
                               <span>expo-device-hub {node.tools.deviceHubVersion}</span>
-                              <span>·</span>
                               <span>agent-device {node.tools.agentDeviceVersion}</span>
                             </div>
                           </div>
-
-                          <div className="dev-settings-row">
-                            <div className="dev-settings-row-copy">
-                              <div className="dev-settings-row-title">
-                                Allow agents to use devices
-                              </div>
-                              <div className="dev-settings-row-sub">
-                                Let agent sessions boot, inspect, and control devices on{" "}
-                                {node.name}.
-                              </div>
+                          {node.readiness === "xcode_missing" && (
+                            <div className="dev-row-actions">
+                              <button
+                                type="button"
+                                className="dev-btn"
+                                onClick={() => navigateDevicesState("needs-xcode")}
+                              >
+                                How to fix
+                              </button>
                             </div>
-                            <Switch
-                              checked={node.agentAccess}
-                              size="small"
-                              label={`Allow agents to use devices on ${node.name}`}
-                              onToggle={() => toggleOrbitNodeAgents(node.id)}
-                            />
+                          )}
+                        </div>
+
+                        <div className="dev-row" data-indent="true">
+                          <div className="dev-row-copy">
+                            <div className="dev-row-title">Allow agents to use devices</div>
+                            <div className="dev-row-sub" data-wrap="true">
+                              Let agent sessions boot, inspect, and control devices on {node.name}.
+                            </div>
                           </div>
-                        </>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+                          <Switch
+                            checked={node.agentAccess}
+                            label={`Allow agents to use devices on ${node.name}`}
+                            onToggle={() => toggleOrbitNodeAgents(node.id)}
+                          />
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </section>
           </div>
         </div>
       </div>
@@ -1373,16 +1585,16 @@ export function DevicesPanel() {
     return (
       <div className="devices-panel">
         <div className="dev-vm-screen">
-          <div className="dev-vm-toolbar" role="toolbar" aria-label="VM screen toolbar">
-            <div className="dev-toolbar-group" data-grow="true">
-              <span className="dev-vm-dot" data-status="connected" title="Connected" />
+          <div className="dev-toolbar dev-vm-toolbar" role="toolbar" aria-label="VM screen toolbar">
+            <div className="dev-btn-group dev-vm-title" data-size="lg">
+              <StatusLabel tone="success" label="Connected" dotOnly />
               <span className="dev-vm-platform-icon">
                 <Icon name={vmPlatformIcon(activeVm)} />
               </span>
               <span className="dev-vm-name">{activeVm.label}</span>
             </div>
 
-            <div className="dev-toolbar-group" data-display="true">
+            <label className="dev-btn-group dev-vm-display" data-size="lg">
               <span>Dynamic</span>
               <Switch
                 checked={vmDynamic}
@@ -1390,13 +1602,14 @@ export function DevicesPanel() {
                 label="Dynamic display mode"
                 onToggle={() => setVmDynamic((v) => !v)}
               />
-            </div>
+            </label>
 
-            <div className="dev-toolbar-group">
+            <div className="dev-btn-group" data-size="lg">
               {!vmHasControl && (
                 <button
                   type="button"
-                  className="dev-btn dev-btn-ghost-xs"
+                  className="dev-btn"
+                  data-variant="ghost"
                   onClick={() => setVmHasControl(true)}
                 >
                   Take control
@@ -1404,7 +1617,7 @@ export function DevicesPanel() {
               )}
               <button
                 type="button"
-                className="dev-icon-pill"
+                className="dev-icon-btn"
                 aria-label="Disconnect"
                 data-tip="Disconnect"
                 onClick={() => navigateDevicesState("list")}
@@ -1476,7 +1689,7 @@ export function DevicesPanel() {
         <DeviceLoadingView
           icon={isStarting ? "apple" : "phone"}
           name={isStarting ? "iPhone 16 Pro" : "Devices"}
-          description={isStarting ? "mini · iOS 18.4" : undefined}
+          description={isStarting ? "mini · iOS 27" : undefined}
           stage="opening"
           message={isStarting ? "Starting device…" : "Finding devices…"}
         />
@@ -1544,7 +1757,7 @@ export function DevicesPanel() {
                       action={
                         <button
                           type="button"
-                          className="dev-btn dev-btn-outline-sm"
+                          className="dev-btn"
                           onClick={() => navigateDevicesState("stream")}
                         >
                           Reconnect
@@ -1614,8 +1827,7 @@ export function DevicesPanel() {
                 </span>
                 <button
                   type="button"
-                  className="dev-icon-pill"
-                  style={{ marginLeft: "auto" }}
+                  className="dev-icon-btn"
                   aria-label="Close tools"
                   data-tip="Close tools"
                   onClick={() => {
@@ -1637,11 +1849,11 @@ export function DevicesPanel() {
                       {foregroundAppId}
                     </span>
                   </div>
-                  <div className="dev-tools-inline">
-                    <button type="button" className="dev-btn dev-btn-outline-xs">
+                  <div className="dev-btn-group" role="group" aria-label="Foreground app">
+                    <button type="button" className="dev-btn" data-variant="ghost">
                       Terminate
                     </button>
-                    <button type="button" className="dev-btn dev-btn-outline-xs">
+                    <button type="button" className="dev-btn" data-variant="ghost">
                       Relaunch
                     </button>
                   </div>
@@ -1654,7 +1866,7 @@ export function DevicesPanel() {
                     />
                     <button
                       type="button"
-                      className="dev-btn dev-btn-outline-xs"
+                      className="dev-btn"
                       disabled={!urlInput.trim()}
                       onClick={() => setUrlInput("")}
                     >
@@ -1670,7 +1882,7 @@ export function DevicesPanel() {
                     />
                     <button
                       type="button"
-                      className="dev-btn dev-btn-outline-xs"
+                      className="dev-btn"
                       disabled={!launchInput.trim()}
                       onClick={() => setLaunchInput("")}
                     >
@@ -1686,22 +1898,15 @@ export function DevicesPanel() {
                   </div>
                   <div className="dev-tools-row">
                     <span>Appearance</span>
-                    <div className="dev-segmented">
-                      <button
-                        type="button"
-                        aria-pressed={settings.appearance === "light"}
-                        onClick={() => setSettings((s) => ({ ...s, appearance: "light" }))}
-                      >
-                        Light
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={settings.appearance === "dark"}
-                        onClick={() => setSettings((s) => ({ ...s, appearance: "dark" }))}
-                      >
-                        Dark
-                      </button>
-                    </div>
+                    <Segmented
+                      label="Appearance"
+                      value={settings.appearance}
+                      options={[
+                        { value: "light", label: "Light" },
+                        { value: "dark", label: "Dark" },
+                      ]}
+                      onChange={(appearance) => setSettings((s) => ({ ...s, appearance }))}
+                    />
                   </div>
 
                   <div className="dev-tools-row">
@@ -1710,7 +1915,6 @@ export function DevicesPanel() {
                       <button
                         type="button"
                         className="dev-select-trigger"
-                        style={{ width: 144 }}
                         onClick={() =>
                           setMenu((m) => (m === "tools-text-size" ? null : "tools-text-size"))
                         }
@@ -1751,22 +1955,15 @@ export function DevicesPanel() {
                     <>
                       <div className="dev-tools-row">
                         <span>Liquid Glass</span>
-                        <div className="dev-segmented">
-                          <button
-                            type="button"
-                            aria-pressed={settings.liquidGlass === "clear"}
-                            onClick={() => setSettings((s) => ({ ...s, liquidGlass: "clear" }))}
-                          >
-                            Clear
-                          </button>
-                          <button
-                            type="button"
-                            aria-pressed={settings.liquidGlass === "tinted"}
-                            onClick={() => setSettings((s) => ({ ...s, liquidGlass: "tinted" }))}
-                          >
-                            Tinted
-                          </button>
-                        </div>
+                        <Segmented
+                          label="Liquid Glass"
+                          value={settings.liquidGlass}
+                          options={[
+                            { value: "clear", label: "Clear" },
+                            { value: "tinted", label: "Tinted" },
+                          ]}
+                          onChange={(liquidGlass) => setSettings((s) => ({ ...s, liquidGlass }))}
+                        />
                       </div>
 
                       <div className="dev-tools-row">
@@ -1775,7 +1972,6 @@ export function DevicesPanel() {
                           <button
                             type="button"
                             className="dev-select-trigger"
-                            style={{ width: 144 }}
                             onClick={() =>
                               setMenu((m) =>
                                 m === "tools-color-filter" ? null : "tools-color-filter",
@@ -1825,7 +2021,6 @@ export function DevicesPanel() {
                           type="button"
                           className="dev-select-trigger"
                           data-placeholder="true"
-                          style={{ width: 144 }}
                           onClick={() =>
                             setMenu((m) =>
                               m === "tools-orientation" ? null : "tools-orientation",
@@ -1915,8 +2110,8 @@ export function DevicesPanel() {
                           onToggle={() => setSettings((s) => ({ ...s, voiceOver: !s.voiceOver }))}
                         />
                       </div>
-                      <div style={{ paddingTop: 2 }}>
-                        <button type="button" className="dev-btn dev-btn-outline-xs">
+                      <div className="dev-actions">
+                        <button type="button" className="dev-btn">
                           Shake gesture
                         </button>
                       </div>
@@ -1974,7 +2169,6 @@ export function DevicesPanel() {
                         type="button"
                         className="dev-select-trigger"
                         data-placeholder="true"
-                        style={{ width: 118 }}
                         onClick={() =>
                           setMenu((m) => (m === "tools-location" ? null : "tools-location"))
                         }
@@ -2001,25 +2195,29 @@ export function DevicesPanel() {
                         </div>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      className="dev-btn dev-btn-outline-xs"
-                      disabled={!latInput.trim() || !lonInput.trim()}
-                    >
-                      Set
-                    </button>
-                    {isIos && (
+                    <div className="dev-btn-group" role="group" aria-label="Location">
                       <button
                         type="button"
-                        className="dev-btn dev-btn-ghost-xs"
-                        onClick={() => {
-                          setLatInput("");
-                          setLonInput("");
-                        }}
+                        className="dev-btn"
+                        data-variant="ghost"
+                        disabled={!latInput.trim() || !lonInput.trim()}
                       >
-                        Clear
+                        Set
                       </button>
-                    )}
+                      {isIos && (
+                        <button
+                          type="button"
+                          className="dev-btn"
+                          data-variant="ghost"
+                          onClick={() => {
+                            setLatInput("");
+                            setLonInput("");
+                          }}
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </section>
 
@@ -2037,7 +2235,6 @@ export function DevicesPanel() {
                       <button
                         type="button"
                         className="dev-select-trigger"
-                        style={{ width: 136 }}
                         onClick={() =>
                           setMenu((m) => (m === "tools-permission" ? null : "tools-permission"))
                         }
@@ -2069,17 +2266,19 @@ export function DevicesPanel() {
                         </div>
                       )}
                     </div>
-                    <button type="button" className="dev-btn dev-btn-outline-xs">
-                      Grant
-                    </button>
-                    <button type="button" className="dev-btn dev-btn-outline-xs">
-                      Revoke
-                    </button>
-                    {isIos && (
-                      <button type="button" className="dev-btn dev-btn-ghost-xs">
-                        Reset
+                    <div className="dev-btn-group" role="group" aria-label="Permission">
+                      <button type="button" className="dev-btn" data-variant="ghost">
+                        Grant
                       </button>
-                    )}
+                      <button type="button" className="dev-btn" data-variant="ghost">
+                        Revoke
+                      </button>
+                      {isIos && (
+                        <button type="button" className="dev-btn" data-variant="ghost">
+                          Reset
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </section>
 
@@ -2097,7 +2296,7 @@ export function DevicesPanel() {
                         />
                         <button
                           type="button"
-                          className="dev-btn dev-btn-outline-xs"
+                          className="dev-btn"
                           disabled={!pushInput.trim()}
                           onClick={() => setPushInput("")}
                         >
@@ -2158,33 +2357,31 @@ export function DevicesPanel() {
     const disabledNodes = displayNodes.filter((n) => !n.devicesEnabled);
 
     return (
-      <div
-        className="devices-panel"
-        onClick={() => openNodeMenu && setOpenNodeMenu(null)}
-      >
-        <div className="dev-hosts-header">
-          <div className="dev-hosts-title">Devices</div>
-          <button
-            type="button"
-            className="dev-icon-pill"
-            aria-label="Refresh devices"
-            data-tip="Refresh devices"
-          >
-            <Icon name="refresh" />
-          </button>
-          <button
-            type="button"
-            className="dev-btn dev-btn-compact"
-            onClick={() => navigateDevicesState("manage")}
-          >
-            <Icon name="settings" />
-            Manage
-          </button>
-        </div>
+      <div className="devices-panel" onClick={() => openNodeMenu && setOpenNodeMenu(null)}>
+        <Toolbar title="Devices">
+          <div className="dev-btn-group" data-size="lg" role="group" aria-label="Devices">
+            <button
+              type="button"
+              className="dev-icon-btn"
+              aria-label="Refresh devices"
+              data-tip="Refresh devices"
+            >
+              <Icon name="refresh" />
+            </button>
+            <button
+              type="button"
+              className="dev-btn"
+              data-variant="ghost"
+              onClick={() => navigateDevicesState("manage")}
+            >
+              <Icon name="settings" />
+              Manage
+            </button>
+          </div>
+        </Toolbar>
 
-        <div className="dev-picker-scroll" aria-label="Device list">
-          <div className="dev-picker-container">
-            {/* Enabled Orbit Mac nodes */}
+        <div className="dev-scroll" aria-label="Device list">
+          <div className="dev-stack">
             {enabledNodes.map((node) => {
               const nodeDevices = orbitDevices
                 .filter((d) => d.hostId === node.id)
@@ -2193,21 +2390,23 @@ export function DevicesPanel() {
                   return a.name.localeCompare(b.name);
                 });
               const menuOpen = openNodeMenu === node.id;
+              const readiness = nodeReadiness(node);
+              const offline = node.readiness === "offline";
 
               const nodeMenu = (
-                <div className="dev-rail-anchor" onClick={(e) => e.stopPropagation()}>
+                <div className="dev-anchor" onClick={(e) => e.stopPropagation()}>
                   <button
                     type="button"
-                    className="dev-icon-pill"
+                    className="dev-icon-btn"
                     aria-label={`${node.name} actions`}
                     aria-expanded={menuOpen}
-                    data-tip="Node options"
+                    data-tip={menuOpen ? undefined : "Node options"}
                     onClick={() => setOpenNodeMenu((cur) => (cur === node.id ? null : node.id))}
                   >
                     <Icon name="more-horizontal" />
                   </button>
                   {menuOpen && (
-                    <div className="dev-menu dev-node-menu" data-anchor="below-end">
+                    <div className="dev-menu dev-node-menu" data-anchor="below-end" role="menu">
                       <button
                         type="button"
                         className="dev-menu-row"
@@ -2225,6 +2424,7 @@ export function DevicesPanel() {
                       <button
                         type="button"
                         className="dev-menu-row"
+                        role="menuitem"
                         data-destructive="true"
                         onClick={() => {
                           setOpenNodeMenu(null);
@@ -2239,201 +2439,123 @@ export function DevicesPanel() {
                 </div>
               );
 
-              // Collapsed single warning row when Xcode is missing
-              if (node.readiness === "xcode_missing") {
-                return (
-                  <section key={node.id} className="dev-group" aria-label={node.name}>
-                    <div className="dev-card dev-node-collapsed" data-tone="warning">
-                      <div className="dev-node-collapsed-row">
-                        <span className="dev-row-icon">
-                          <Icon name="apple" />
+              return (
+                <section key={node.id} className="dev-section" aria-label={node.name}>
+                  <SectionHeader
+                    icon="apple"
+                    title={node.name}
+                    meta={node.model}
+                    status={
+                      <StatusLabel
+                        tone={readiness.tone}
+                        label={offline ? "Offline" : readiness.label}
+                        dotOnly={node.readiness === "ready"}
+                      />
+                    }
+                    actions={nodeMenu}
+                  />
+
+                  {node.readiness === "xcode_missing" ? (
+                    // Collapsed: one warning row until Xcode is installed.
+                    <div className="dev-card">
+                      <div className="dev-row">
+                        <span className="dev-tile" data-tone="warning">
+                          <Icon name="warning" />
                         </span>
                         <div className="dev-row-copy">
-                          <div className="dev-orbit-node-title">
-                            <span className="dev-row-name">{node.name}</span>
-                            <span className="dev-orbit-node-model">{node.model}</span>
-                            <span className="dev-readiness-pill" data-tone="warning">
-                              <span className="dev-node-dot" data-tone="warning" aria-hidden="true" />
-                              Needs Xcode
-                            </span>
+                          <div className="dev-row-title" data-wrap="true">
+                            Install Xcode to use iOS simulators
                           </div>
-                          <div className="dev-row-sub">
-                            Install Xcode and open it once to use iOS simulators on {node.name}.
+                          <div className="dev-row-sub" data-wrap="true">
+                            Open it once on {node.name} to finish setup.
                           </div>
                         </div>
                         <div className="dev-row-actions">
                           <button
                             type="button"
-                            className="dev-btn dev-btn-outline-xs"
+                            className="dev-btn"
                             onClick={() => navigateDevicesState("needs-xcode")}
                           >
                             Fix
                           </button>
-                          {nodeMenu}
                         </div>
                       </div>
                     </div>
-                  </section>
-                );
-              }
-
-              // Collapsed single row when enabled node is offline
-              if (node.readiness === "offline") {
-                return (
-                  <section key={node.id} className="dev-group" aria-label={node.name}>
-                    <div className="dev-card dev-node-collapsed" data-tone="offline">
-                      <div className="dev-node-collapsed-row">
-                        <span className="dev-row-icon">
-                          <Icon name="apple" />
+                  ) : offline ? (
+                    // Collapsed: one row while the node is away.
+                    <div className="dev-card">
+                      <div className="dev-row">
+                        <span className="dev-tile">
+                          <Icon name="unplug" />
                         </span>
                         <div className="dev-row-copy">
-                          <div className="dev-orbit-node-title">
-                            <span className="dev-row-name">{node.name}</span>
-                            <span className="dev-orbit-node-model">{node.model}</span>
-                            <span className="dev-readiness-pill" data-tone="muted">
-                              <span className="dev-node-dot" data-tone="muted" aria-hidden="true" />
-                              Offline
-                            </span>
-                          </div>
+                          <div className="dev-row-title">Last seen {node.lastSeen ?? "recently"}</div>
                           <div className="dev-row-sub">
-                            Last seen {node.lastSeen ?? "recently"} · Devices resume automatically
-                            when {node.name} reconnects.
+                            Devices resume automatically when {node.name} reconnects.
                           </div>
                         </div>
-                        <div className="dev-row-actions">{nodeMenu}</div>
                       </div>
                     </div>
-                  </section>
-                );
-              }
-
-              // Ready (or android_sdk_missing) Mac node with its devices
-              return (
-                <section key={node.id} className="dev-group" aria-label={node.name}>
-                  <div className="dev-group-header dev-node-header">
-                    <Icon name="apple" />
-                    <span className="dev-group-title">{node.name}</span>
-                    <span className="dev-node-header-model">{node.model}</span>
-                    <span
-                      className="dev-node-dot"
-                      data-tone="online"
-                      title="Ready"
-                      aria-label="Ready"
-                    />
-                    <div className="dev-node-header-end">{nodeMenu}</div>
-                  </div>
-                  <div className="dev-card">
-                    {nodeDevices.map((device) => {
-                      const kindLabel = device.physical
-                        ? "Physical iPhone"
-                        : device.platform === "ios"
-                          ? "Simulator"
-                          : "Emulator";
-                      const stateLabel = device.physical
-                        ? "Connected"
-                        : device.booted
-                          ? "Running"
-                          : "Stopped";
-                      const subtitle = `${kindLabel} · ${device.version} · ${stateLabel}`;
-                      const canPowerOff = device.booted && !device.physical;
-                      return (
-                        <div key={device.id} className="dev-device-row">
-                          <span className="dev-row-icon">
-                            <Icon name={devicePlatformIcon(device.platform)} />
-                          </span>
-                          <div className="dev-row-copy">
-                            <div className="dev-row-name">{device.name}</div>
-                            <div className="dev-row-sub">{subtitle}</div>
-                          </div>
-                          <div className="dev-row-actions">
-                            {canPowerOff && (
-                              <button
-                                type="button"
-                                className="dev-icon-pill"
-                                aria-label="Power off device"
-                                data-tip="Power off device"
-                                onClick={() => powerOffDevice(device)}
-                              >
-                                <Icon name="power" />
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="dev-btn dev-btn-outline-sm"
-                              onClick={() => openDevice(device)}
-                            >
-                              <Icon name={device.booted ? "arrow-up-right" : "play"} />
-                              {device.booted ? "Open" : "Start"}
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  ) : (
+                    <div className="dev-card">
+                      {nodeDevices.map((device) => {
+                        const kindLabel = device.physical
+                          ? "Physical iPhone"
+                          : device.platform === "ios"
+                            ? "Simulator"
+                            : "Emulator";
+                        const stateLabel = device.physical
+                          ? "Connected"
+                          : device.booted
+                            ? "Running"
+                            : "Stopped";
+                        return (
+                          <DeviceRow
+                            key={device.id}
+                            device={device}
+                            subtitle={`${kindLabel} · ${device.version} · ${stateLabel}`}
+                            canPowerOff={device.booted && !device.physical}
+                            onOpen={() => openDevice(device)}
+                            onPowerOff={() => powerOffDevice(device)}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
                 </section>
               );
             })}
 
-            {/* Dim disabled Mac node rows at the bottom of the Mac nodes */}
-            {disabledNodes.map((node) => (
-              <div key={node.id} className="dev-card dev-node-disabled-row">
-                <span className="dev-row-icon">
-                  <Icon name="apple" />
-                </span>
-                <div className="dev-row-copy">
-                  <div className="dev-row-name">Enable devices on {node.name}</div>
-                  <div className="dev-row-sub">
-                    {node.model}
-                    {node.note ? ` · ${node.note}` : ""} · Online
+            {/* Disabled Mac nodes stay below the enabled ones. */}
+            {disabledNodes.length > 0 && (
+              <div className="dev-card" data-variant="dashed">
+                {disabledNodes.map((node) => (
+                  <div key={node.id} className="dev-row">
+                    <span className="dev-tile">
+                      <Icon name="apple" />
+                    </span>
+                    <div className="dev-row-copy">
+                      <div className="dev-row-title">Enable devices on {node.name}</div>
+                      <div className="dev-row-sub">
+                        {node.model}
+                        {node.note ? ` · ${node.note}` : ""} · Online
+                      </div>
+                    </div>
+                    <div className="dev-row-actions">
+                      <button
+                        type="button"
+                        className="dev-btn"
+                        onClick={() => toggleOrbitNodeDevices(node.id)}
+                      >
+                        Enable
+                      </button>
+                    </div>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  className="dev-btn dev-btn-outline-xs"
-                  onClick={() => toggleOrbitNodeDevices(node.id)}
-                >
-                  Enable
-                </button>
+                ))}
               </div>
-            ))}
+            )}
 
-            {/* Virtual Machines section (`vm_screen.rs`) */}
-            <section className="dev-group" aria-label="Virtual Machines">
-              <div className="dev-group-header">
-                <Icon name="desktop" />
-                <span className="dev-group-title">Virtual Machines</span>
-                <button type="button" className="dev-btn dev-btn-compact">
-                  <Icon name="refresh" />
-                  Refresh
-                </button>
-              </div>
-              <div className="dev-card">
-                {vms.map((vm) => {
-                  const parts = [vm.host];
-                  if (vm.current) parts.push("this thread");
-                  parts.push("Screen ready");
-                  return (
-                    <button
-                      key={vm.key}
-                      type="button"
-                      className="dev-vm-row"
-                      onClick={() => openVm(vm)}
-                    >
-                      <span className="dev-row-icon">
-                        <Icon name={vmPlatformIcon(vm)} />
-                      </span>
-                      <span className="dev-row-copy">
-                        <span className="dev-row-name">{vm.label}</span>
-                        <span className="dev-row-sub">{parts.join(" · ")}</span>
-                      </span>
-                      <span className="dev-vm-row-arrow">
-                        <Icon name="arrow-up-right" />
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
+            <VmSection vms={vms} onOpen={openVm} />
           </div>
         </div>
       </div>
@@ -2446,186 +2568,152 @@ export function DevicesPanel() {
   const showWarnings = view === "legacy-list-warnings";
   const grouped = isEmptyState || isErrorState ? [] : groupDevicesByPlatform(devices);
   const showVms = !isEmptyState && !isErrorState;
+  const centered = grouped.length === 0 && !showVms;
 
   return (
     <div
       className="devices-panel"
       onClick={() => warningDetailsOpen && setWarningDetailsOpen(false)}
     >
-      {/* Top banners stack (`lib.rs` render) */}
+      {/* Top banners stack (`lib.rs` render): discovery warning, host updates, booting, notice. */}
       {(showWarnings || isErrorState) && (
         <div className="dev-banners">
           {showWarnings && !warningDismissed && (
-            <div className="dev-discovery-warning">
-              <div className="dev-discovery-warning-copy">
-                <Icon name="error-circle" />
-                <span>Android list on Mac mini may be incomplete.</span>
-              </div>
-              <div className="dev-discovery-warning-actions">
-                <button
-                  type="button"
-                  className="dev-btn dev-btn-micro"
-                  onClick={() => setRetryingHost("ssh-mini")}
-                >
-                  {retryingHost === "ssh-mini" ? "Retrying…" : "Retry"}
-                </button>
-                <div className="dev-rail-anchor" onClick={(e) => e.stopPropagation()}>
+            <Banner
+              tone="warning"
+              icon="error-circle"
+              actions={
+                <>
                   <button
                     type="button"
-                    className="dev-btn dev-btn-micro"
-                    onClick={() => setWarningDetailsOpen((v) => !v)}
+                    className="dev-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    onClick={() => setRetryingHost("ssh-mini")}
                   >
-                    Details
+                    {retryingHost === "ssh-mini" ? "Retrying…" : "Retry"}
                   </button>
-                  {warningDetailsOpen && (
-                    <div className="dev-warning-popover dev-mono">
-                      adb devices timed out after 5s on nick@mac-mini.local. Check USB debugging or
-                      Android SDK tools on that host.
-                    </div>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  className="dev-btn dev-btn-icon-micro"
-                  aria-label="Dismiss"
-                  data-tip="Dismiss"
-                  onClick={() => setWarningDismissed(true)}
-                >
-                  <Icon name="close" />
-                </button>
-              </div>
-            </div>
-          )}
-
-          {(showWarnings || isErrorState) && (
-            <div className="dev-host-updates">
-              {showWarnings && (
-                <div className="dev-host-update-card">
-                  <div className="dev-host-update-copy">
-                    <div className="dev-host-update-title">Simlock Lab</div>
-                    <div className="dev-host-update-detail">Starting device tools…</div>
-                  </div>
-                </div>
-              )}
-              {isErrorState && (
-                <div className="dev-host-update-card">
-                  <div className="dev-host-update-copy">
-                    <div className="dev-host-update-title">Mac mini</div>
-                    <div className="dev-host-update-detail">
-                      SSH connection refused (nick@mac-mini.local:22).
-                    </div>
-                    <div className="dev-host-update-detail" style={{ marginTop: 2 }}>
-                      Check the host connection and network access, then retry. Your device settings
-                      are saved.
-                    </div>
+                  <div className="dev-anchor" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      className="dev-btn"
+                      data-variant="ghost"
+                      data-size="sm"
+                      aria-expanded={warningDetailsOpen}
+                      onClick={() => setWarningDetailsOpen((v) => !v)}
+                    >
+                      Details
+                    </button>
+                    {warningDetailsOpen && (
+                      <div className="dev-popover dev-mono">
+                        adb devices timed out after 5s on nick@mac-mini.local. Check USB debugging
+                        or Android SDK tools on that host.
+                      </div>
+                    )}
                   </div>
                   <button
                     type="button"
-                    className="dev-btn dev-btn-compact"
-                    onClick={() => navigateDevicesState("legacy-list")}
+                    className="dev-icon-btn"
+                    aria-label="Dismiss"
+                    data-tip="Dismiss"
+                    onClick={() => setWarningDismissed(true)}
                   >
-                    Retry
+                    <Icon name="close" />
                   </button>
-                </div>
-              )}
-            </div>
+                </>
+              }
+            >
+              Android list on Mac mini may be incomplete.
+            </Banner>
           )}
 
           {showWarnings && (
-            <div className="dev-booting-banner">
+            <Banner tone="neutral" icon="spinner" title="Simlock Lab" role="status">
+              Starting device tools…
+            </Banner>
+          )}
+
+          {isErrorState && (
+            <Banner
+              tone="error"
+              icon="error-circle"
+              title="Mac mini"
+              role="alert"
+              actions={
+                <button
+                  type="button"
+                  className="dev-btn"
+                  data-size="sm"
+                  onClick={() => navigateDevicesState("legacy-list")}
+                >
+                  Retry
+                </button>
+              }
+            >
+              <div>SSH connection refused (nick@mac-mini.local:22).</div>
+              <div>
+                Check the host connection and network access, then retry. Your device settings are
+                saved.
+              </div>
+            </Banner>
+          )}
+
+          {showWarnings && (
+            <Banner tone="neutral" icon="spinner" role="status">
               Starting Pixel 8a… This can take a minute.
-            </div>
+            </Banner>
           )}
 
           {showWarnings && !noticeDismissed && (
-            <div className="dev-notice" role="alert">
-              <Icon name="error-circle" />
-              <div className="dev-notice-text">
-                Could not open iPhone 16 on Mac mini: simulator runtime iOS 18.4 is still
-                verifying.
-              </div>
-              <button
-                type="button"
-                className="dev-icon-pill"
-                aria-label="Dismiss"
-                data-tip="Dismiss"
-                onClick={() => setNoticeDismissed(true)}
-              >
-                <Icon name="close" />
-              </button>
-            </div>
+            <Banner
+              tone="error"
+              icon="error-circle"
+              role="alert"
+              actions={
+                <button
+                  type="button"
+                  className="dev-icon-btn"
+                  aria-label="Dismiss"
+                  data-tip="Dismiss"
+                  onClick={() => setNoticeDismissed(true)}
+                >
+                  <Icon name="close" />
+                </button>
+              }
+            >
+              Could not open iPhone 16 on Mac mini: simulator runtime iOS 27 is still verifying.
+            </Banner>
           )}
         </div>
       )}
 
-      <div className="dev-picker-scroll" aria-label="Device list">
-        <div
-          className="dev-picker-container"
-          data-empty={grouped.length === 0 && !showVms ? "true" : undefined}
-        >
-          {/* Virtual Machines section (`vm_screen.rs`) */}
-          {showVms && (
-            <section className="dev-group" aria-label="Virtual Machines">
-              <div className="dev-group-header">
-                <Icon name="desktop" />
-                <span className="dev-group-title">Virtual Machines</span>
-                <button type="button" className="dev-btn dev-btn-compact">
-                  <Icon name="refresh" />
-                  Refresh
-                </button>
-              </div>
-              <div className="dev-card">
-                {vms.map((vm) => {
-                  const parts = [vm.host];
-                  if (vm.current) parts.push("this thread");
-                  parts.push("Screen ready");
-                  return (
-                    <button
-                      key={vm.key}
-                      type="button"
-                      className="dev-vm-row"
-                      onClick={() => openVm(vm)}
-                    >
-                      <span className="dev-row-icon">
-                        <Icon name={vmPlatformIcon(vm)} />
-                      </span>
-                      <span className="dev-row-copy">
-                        <span className="dev-row-name">{vm.label}</span>
-                        <span className="dev-row-sub">{parts.join(" · ")}</span>
-                      </span>
-                      <span className="dev-vm-row-arrow">
-                        <Icon name="arrow-up-right" />
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-          )}
+      <div className="dev-scroll" data-center={centered || undefined} aria-label="Device list">
+        <div className="dev-stack" data-center={centered || undefined}>
+          {showVms && <VmSection vms={vms} onOpen={openVm} />}
 
           {/* Error / Hub failure empty picker (`lib.rs`) */}
           {isErrorState && (
-            <>
+            <div className="dev-empty">
               <span className="dev-empty-icon">
                 <Icon name="phone" />
               </span>
-              <p className="dev-empty-copy" data-error="true" role="alert">
+              <p className="dev-empty-copy" data-tone="error" role="alert">
                 The device hub failed to start on This machine: socket /tmp/conn-device-hub.sock did
                 not become ready within 30s.
               </p>
               <button
                 type="button"
-                className="dev-btn dev-btn-outline-sm"
+                className="dev-btn"
                 onClick={() => navigateDevicesState("legacy-list")}
               >
                 Retry
               </button>
-            </>
+            </div>
           )}
 
           {/* Empty picker (`lib.rs`) */}
           {isEmptyState && (
-            <>
+            <div className="dev-empty">
               <span className="dev-empty-icon">
                 <Icon name="phone" />
               </span>
@@ -2634,54 +2722,27 @@ export function DevicesPanel() {
                   ? "Device support is turned off on this environment."
                   : "No simulators or emulators were found on this environment."}
               </p>
-            </>
+            </div>
           )}
 
           {/* Grouped iOS Simulators & Android Emulators (`lib.rs`) */}
           {grouped.map((group) => (
-            <section key={group.platform} className="dev-group" aria-label={group.title}>
-              <div className="dev-group-header">
-                <Icon name={devicePlatformIcon(group.platform)} />
-                <span className="dev-group-title">{group.title}</span>
-              </div>
+            <section key={group.platform} className="dev-section" aria-label={group.title}>
+              <SectionHeader icon={devicePlatformIcon(group.platform)} title={group.title} />
               <div className="dev-card">
                 {group.devices.map((device) => {
                   const host = hosts.find((h) => h.id === device.hostId);
                   const hostLabel = host?.label ?? "Device host";
                   const stateLabel = device.booted ? "Running" : "Stopped";
-                  const subtitle = `${hostLabel} · ${device.version} · ${stateLabel}`;
-                  const canPowerOff = device.booted && host?.kind !== "simlock";
                   return (
-                    <div key={device.id} className="dev-device-row">
-                      <span className="dev-row-icon">
-                        <Icon name={devicePlatformIcon(device.platform)} />
-                      </span>
-                      <div className="dev-row-copy">
-                        <div className="dev-row-name">{device.name}</div>
-                        <div className="dev-row-sub">{subtitle}</div>
-                      </div>
-                      <div className="dev-row-actions">
-                        {canPowerOff && (
-                          <button
-                            type="button"
-                            className="dev-icon-pill"
-                            aria-label="Power off device"
-                            data-tip="Power off device"
-                            onClick={() => powerOffDevice(device)}
-                          >
-                            <Icon name="power" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="dev-btn dev-btn-outline-sm"
-                          onClick={() => openDevice(device)}
-                        >
-                          <Icon name={device.booted ? "arrow-up-right" : "play"} />
-                          {device.booted ? "Open" : "Start"}
-                        </button>
-                      </div>
-                    </div>
+                    <DeviceRow
+                      key={device.id}
+                      device={device}
+                      subtitle={`${hostLabel} · ${device.version} · ${stateLabel}`}
+                      canPowerOff={device.booted && host?.kind !== "simlock"}
+                      onOpen={() => openDevice(device)}
+                      onPowerOff={() => powerOffDevice(device)}
+                    />
                   );
                 })}
               </div>
@@ -2689,24 +2750,24 @@ export function DevicesPanel() {
           ))}
 
           {/* Footer actions (`lib.rs`) */}
-          <div className="dev-footer-actions">
+          <div className="dev-actions" data-align={centered ? "center" : undefined}>
             {isEmptyState && emptyVariant === "hub disabled" && (
               <button
                 type="button"
-                className="dev-btn dev-btn-outline-sm"
+                className="dev-btn"
                 onClick={() => navigateDevicesState("legacy-setup")}
               >
                 <Icon name="settings" />
                 Set up devices
               </button>
             )}
-            <button type="button" className="dev-btn dev-btn-outline-sm">
+            <button type="button" className="dev-btn">
               Refresh devices
             </button>
             {!showVms && (
               <button
                 type="button"
-                className="dev-btn dev-btn-outline-sm"
+                className="dev-btn"
                 data-tip="Look for running Mac VMs with screen sharing"
                 onClick={() => navigateDevicesState("legacy-list")}
               >
@@ -2716,7 +2777,7 @@ export function DevicesPanel() {
             )}
             <button
               type="button"
-              className="dev-btn dev-btn-compact"
+              className="dev-btn"
               onClick={() => navigateDevicesState("legacy-hosts")}
             >
               <Icon name="server" />
@@ -3004,7 +3065,9 @@ function ControlsRail({
                 <span>Annotations ({annotations.length})</span>
                 <button
                   type="button"
-                  className="dev-btn dev-btn-micro"
+                  className="dev-btn"
+                  data-variant="ghost"
+                  data-size="sm"
                   onClick={onToggleAnnotating}
                 >
                   {annotating ? "Done" : "Annotate"}
