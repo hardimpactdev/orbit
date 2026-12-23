@@ -1548,81 +1548,130 @@ fn extract_ios_unsigned_zip(
         .map_err(|err| format!("open downloaded outer iOS artifact ZIP: {err}"))?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|err| format!("outer GitHub iOS artifact is not a valid ZIP: {err}"))?;
-    if archive.len() != 1 {
+    let entry_count = archive.len();
+    if !(1..=2).contains(&entry_count) {
         return Err(format!(
-            "verified outer iOS artifact ZIP must contain exactly 1 entry, got {}",
-            archive.len()
+            "verified outer iOS artifact ZIP must contain 1..=2 entries, got {entry_count}"
         ));
     }
 
-    let entry = archive
-        .by_index(0)
-        .map_err(|err| format!("read outer iOS artifact ZIP entry: {err}"))?;
-    let name = entry
-        .name()
-        .map_err(|err| format!("invalid outer iOS artifact ZIP entry name: {err}"))?
-        .into_owned();
-    if name.is_empty()
-        || name.starts_with('.')
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-        || name == "."
-        || name == ".."
-        || entry.is_dir()
-    {
-        return Err(format!("unsafe outer iOS artifact ZIP entry name {name:?}"));
-    }
-    if !name.ends_with(".zip") {
-        return Err(format!(
-            "expected single inner .zip archive in verified iOS artifact, got {name:?}"
-        ));
-    }
-    if let Some(mode) = entry.unix_mode() {
-        let kind = mode & 0o170_000;
-        if kind == 0o120_000 {
+    let mut seen = HashSet::with_capacity(entry_count);
+    let mut archive_entry: Option<(String, Vec<u8>)> = None;
+    let mut sidecar_entry: Option<(String, Vec<u8>)> = None;
+
+    for index in 0..entry_count {
+        let entry = archive
+            .by_index(index)
+            .map_err(|err| format!("read outer iOS artifact ZIP entry {index}: {err}"))?;
+        let name = entry
+            .name()
+            .map_err(|err| format!("invalid outer iOS artifact ZIP entry name at {index}: {err}"))?
+            .into_owned();
+        if name.is_empty()
+            || name.starts_with('.')
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+            || name == "."
+            || name == ".."
+            || name.len() > 255
+            || entry.is_dir()
+        {
+            return Err(format!("unsafe outer iOS artifact ZIP entry name {name:?}"));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(format!(
+                "duplicate entry {name:?} in outer iOS artifact ZIP"
+            ));
+        }
+        if entry.is_symlink() {
             return Err(format!(
                 "refusing symlink entry {name:?} in outer iOS artifact ZIP"
             ));
         }
-        if kind != 0 && kind != 0o100_000 {
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170_000;
+            if kind == 0o120_000 {
+                return Err(format!(
+                    "refusing symlink entry {name:?} in outer iOS artifact ZIP"
+                ));
+            }
+            if kind != 0 && kind != 0o100_000 {
+                return Err(format!(
+                    "refusing non-regular entry {name:?} in outer iOS artifact ZIP"
+                ));
+            }
+        }
+
+        let (is_archive, limit) = if name.ends_with(".zip") && name != ".zip" {
+            (true, bound_limit)
+        } else if name.ends_with(".sha256") && name != ".sha256" {
+            (false, macos_auto::MAX_SHA256_SIDECAR_BYTES)
+        } else {
             return Err(format!(
-                "refusing non-regular entry {name:?} in outer iOS artifact ZIP"
+                "expected inner .zip archive (and optional matching .sha256 sidecar) in verified iOS artifact, got {name:?}"
             ));
+        };
+
+        let declared_size = entry.size();
+        if declared_size == 0 || declared_size > limit {
+            return Err(format!(
+                "outer iOS artifact ZIP entry {name:?} size {declared_size} must be within 1..={limit}"
+            ));
+        }
+        let mut bytes = Vec::with_capacity(declared_size.min(64 * 1024 * 1024) as usize);
+        entry
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("extract outer iOS artifact entry {name:?}: {err}"))?;
+        let actual_bytes = bytes.len() as u64;
+        if actual_bytes == 0 || actual_bytes > limit {
+            return Err(format!(
+                "extracted outer iOS artifact entry {name:?} size {actual_bytes} out of bounds"
+            ));
+        }
+        if actual_bytes != declared_size {
+            return Err(format!(
+                "extracted outer iOS artifact entry {name:?} size {actual_bytes} disagreed with ZIP header {declared_size}"
+            ));
+        }
+
+        if is_archive {
+            if archive_entry.replace((name, bytes)).is_some() {
+                return Err(
+                    "verified outer iOS artifact ZIP must contain exactly one .zip archive"
+                        .to_owned(),
+                );
+            }
+        } else if sidecar_entry.replace((name, bytes)).is_some() {
+            return Err(
+                "verified outer iOS artifact ZIP must contain at most one .sha256 sidecar"
+                    .to_owned(),
+            );
         }
     }
 
-    let declared_size = entry.size();
-    if declared_size == 0 || declared_size > bound_limit {
-        return Err(format!(
-            "inner iOS unsigned ZIP {name:?} size {declared_size} must be within 1..={bound_limit}"
-        ));
-    }
-    let mut payload = Vec::with_capacity(declared_size.min(64 * 1024 * 1024) as usize);
-    entry
-        .take(bound_limit + 1)
-        .read_to_end(&mut payload)
-        .map_err(|err| format!("extract inner iOS unsigned ZIP {name:?}: {err}"))?;
+    let Some((archive_name, payload)) = archive_entry else {
+        return Err("verified outer iOS artifact ZIP is missing inner .zip archive".to_owned());
+    };
     let actual_bytes = payload.len() as u64;
-    if actual_bytes == 0 || actual_bytes > bound_limit {
-        return Err(format!(
-            "extracted inner iOS unsigned ZIP {name:?} size {actual_bytes} out of bounds"
-        ));
-    }
-    if actual_bytes != declared_size {
-        return Err(format!(
-            "extracted inner iOS unsigned ZIP {name:?} size {actual_bytes} disagreed with ZIP header {declared_size}"
-        ));
-    }
     if !payload.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
         return Err(format!(
-            "extracted inner iOS unsigned ZIP {name:?} is missing PK local ZIP header"
+            "extracted inner iOS unsigned ZIP {archive_name:?} is missing PK local ZIP header"
         ));
     }
-    verify_ios_unsigned_inner_zip(&payload)?;
     let sha_hex = HEXLOWER.encode(&Sha256::digest(&payload));
     let sha256 = Sha256Hex::parse(&sha_hex)
         .ok_or_else(|| "computed inner iOS unsigned ZIP SHA-256 invalid".to_owned())?;
+    macos_auto::verify_optional_sha256_sidecar(
+        &archive_name,
+        &sha256,
+        sidecar_entry
+            .as_ref()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+    )
+    .map_err(macos_auto::Sha256SidecarError::into_message)?;
+    verify_ios_unsigned_inner_zip(&payload)?;
 
     Ok(ExtractedIosUnsignedZip {
         bytes: actual_bytes,

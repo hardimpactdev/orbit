@@ -1706,6 +1706,132 @@ fn extract_ios_unsigned_zip_validates_inner_app_bundle_and_refuses_unsafe_archiv
             "{label}: expected error containing {expected_substr:?}, got {err:?}"
         );
     }
+
+    // 3. Optional matching `.sha256` sidecar in outer iOS artifact ZIP passes when valid,
+    //    and fails closed on mismatched digest, wrong sidecar name, oversized sidecar,
+    //    symlink sidecar, or extra unrelated files.
+    let inner_sha = HEXLOWER.encode(&Sha256::digest(&valid_inner));
+    let write_outer_entries = |entries: &[(&str, u32, &[u8])]| -> tempfile::NamedTempFile {
+        let outer = make_zip_entries(entries);
+        let mut f = tempfile::NamedTempFile::new().expect("temp outer");
+        f.write_all(&outer).expect("write outer");
+        f.flush().expect("flush outer");
+        f
+    };
+
+    let sidecar_std = format!("{inner_sha}  acme-1.0.0-ios-arm64-unsigned.zip\n");
+    let outer_with_sidecar = write_outer_entries(&[
+        ("acme-1.0.0-ios-arm64-unsigned.zip", 0o100_644, &valid_inner),
+        (
+            "acme-1.0.0-ios-arm64-unsigned.zip.sha256",
+            0o100_644,
+            sidecar_std.as_bytes(),
+        ),
+    ]);
+    let extracted_sidecar =
+        extract_ios_unsigned_zip(outer_with_sidecar.path(), MAX_UNSIGNED_ARCHIVE_BYTES)
+            .expect("2-entry outer iOS ZIP with matching sha256 sidecar must pass");
+    assert_eq!(extracted_sidecar.sha256.as_str(), inner_sha);
+
+    let sidecar_binary_upper = format!(
+        "{} *acme-1.0.0-ios-arm64-unsigned.zip\r\n",
+        inner_sha.to_ascii_uppercase()
+    );
+    let outer_sidecar_first = write_outer_entries(&[
+        (
+            "acme-1.0.0-ios-arm64-unsigned.zip.sha256",
+            0o100_644,
+            sidecar_binary_upper.as_bytes(),
+        ),
+        ("acme-1.0.0-ios-arm64-unsigned.zip", 0o100_644, &valid_inner),
+    ]);
+    let extracted_first =
+        extract_ios_unsigned_zip(outer_sidecar_first.path(), MAX_UNSIGNED_ARCHIVE_BYTES)
+            .expect("sidecar-first 2-entry outer iOS ZIP must pass");
+    assert_eq!(extracted_first.sha256.as_str(), inner_sha);
+
+    let bad_digest = format!("{}  acme-1.0.0-ios-arm64-unsigned.zip\n", "0".repeat(64));
+    let wrong_declared = format!("{inner_sha}  other-ios.zip\n");
+    let oversized = vec![b'a'; 513];
+    let outer_fail_cases: &[(&str, Vec<ZipEntry<'_>>)] = &[
+        (
+            "mismatched sha256 digest",
+            vec![
+                ("acme-1.0.0-ios-arm64-unsigned.zip", 0o100_644, &valid_inner),
+                (
+                    "acme-1.0.0-ios-arm64-unsigned.zip.sha256",
+                    0o100_644,
+                    bad_digest.as_bytes(),
+                ),
+            ],
+        ),
+        (
+            "wrong sidecar filename",
+            vec![
+                ("acme-1.0.0-ios-arm64-unsigned.zip", 0o100_644, &valid_inner),
+                ("wrong-name.zip.sha256", 0o100_644, sidecar_std.as_bytes()),
+            ],
+        ),
+        (
+            "wrong declared filename inside sidecar",
+            vec![
+                ("acme-1.0.0-ios-arm64-unsigned.zip", 0o100_644, &valid_inner),
+                (
+                    "acme-1.0.0-ios-arm64-unsigned.zip.sha256",
+                    0o100_644,
+                    wrong_declared.as_bytes(),
+                ),
+            ],
+        ),
+        (
+            "oversized sidecar",
+            vec![
+                ("acme-1.0.0-ios-arm64-unsigned.zip", 0o100_644, &valid_inner),
+                (
+                    "acme-1.0.0-ios-arm64-unsigned.zip.sha256",
+                    0o100_644,
+                    oversized.as_slice(),
+                ),
+            ],
+        ),
+        (
+            "symlink sidecar",
+            vec![
+                ("acme-1.0.0-ios-arm64-unsigned.zip", 0o100_644, &valid_inner),
+                (
+                    "acme-1.0.0-ios-arm64-unsigned.zip.sha256",
+                    0o120_777,
+                    b"../secret.sha256",
+                ),
+            ],
+        ),
+        (
+            "extra unrelated file",
+            vec![
+                ("acme-1.0.0-ios-arm64-unsigned.zip", 0o100_644, &valid_inner),
+                ("README.txt", 0o100_644, b"extra"),
+            ],
+        ),
+        (
+            "three outer entries",
+            vec![
+                ("acme-1.0.0-ios-arm64-unsigned.zip", 0o100_644, &valid_inner),
+                (
+                    "acme-1.0.0-ios-arm64-unsigned.zip.sha256",
+                    0o100_644,
+                    sidecar_std.as_bytes(),
+                ),
+                ("extra.txt", 0o100_644, b"extra"),
+            ],
+        ),
+    ];
+    for (label, entries) in outer_fail_cases {
+        let outer = write_outer_entries(entries);
+        assert!(
+            extract_ios_unsigned_zip(outer.path(), MAX_UNSIGNED_ARCHIVE_BYTES).is_err(),
+            "{label} must fail closed"
+        );
+    }
 }
 
 #[tokio::test]
