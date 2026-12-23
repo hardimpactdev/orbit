@@ -1000,6 +1000,68 @@ fn request_engine_qos(set: impl FnOnce(libc::qos_class_t, i32) -> i32) {
     }
 }
 
+#[derive(Debug)]
+struct EnginePriority {
+    current: i32,
+    base: i32,
+    maximum: i32,
+}
+
+fn read_engine_priority() -> io::Result<EnginePriority> {
+    let mut info = libc::thread_extended_info::default();
+    let mut count = libc::THREAD_EXTENDED_INFO_COUNT;
+    // SAFETY: pthread_self is live for this call. The borrowed Mach port
+    // identifies this thread, and count describes the writable buffer in Mach integers.
+    let status = unsafe {
+        libc::thread_info(
+            libc::pthread_mach_thread_np(libc::pthread_self()),
+            libc::THREAD_EXTENDED_INFO as libc::thread_flavor_t,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
+    if status != libc::KERN_SUCCESS || count != libc::THREAD_EXTENDED_INFO_COUNT {
+        return Err(io::Error::other(format!(
+            "thread_info returned status {status}, count {count}"
+        )));
+    }
+    Ok(EnginePriority {
+        current: info.pth_curpri,
+        base: info.pth_priority,
+        maximum: info.pth_maxpriority,
+    })
+}
+
+fn log_engine_priority(interface: &str, priority: io::Result<EnginePriority>) {
+    // launchd can cap the base below normal priority even when pthread accepts the QoS request.
+    const NORMAL_BASE_PRIORITY: i32 = 31;
+    match priority {
+        Ok(EnginePriority {
+            current,
+            base,
+            maximum,
+        }) => {
+            tracing::info!(
+                interface,
+                current,
+                base,
+                maximum,
+                "WireGuard engine thread effective priority"
+            );
+            if base < NORMAL_BASE_PRIORITY {
+                tracing::warn!(
+                    interface,
+                    base,
+                    "Technician is capped by launchd (missing ProcessType Interactive)"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(interface, %err, "could not read WireGuard engine thread priority")
+        }
+    }
+}
+
 /// The engine thread: its own runtime, so the tunnel runs whatever the caller's context. A fatal device error
 /// tears the host setup down at once. The runtime shuts down without waiting for an endpoint lookup still in
 /// flight, so stopping a tunnel never waits on DNS.
@@ -1023,7 +1085,11 @@ fn run_engine(
         .map(tracing::dispatcher::set_default);
     #[cfg(test)]
     let set_qos = parts.hooks.set_qos.unwrap_or(set_qos);
+    let read_priority = read_engine_priority;
+    #[cfg(test)]
+    let read_priority = parts.hooks.read_priority.unwrap_or(read_priority);
     request_engine_qos(set_qos);
+    log_engine_priority(parts.opened.name(), read_priority());
 
     let EngineParts {
         endpoints,

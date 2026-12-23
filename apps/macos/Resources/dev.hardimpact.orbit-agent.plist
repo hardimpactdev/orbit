@@ -6,6 +6,8 @@
     <string>dev.hardimpact.orbit-agent</string>
     <key>BundleProgram</key>
     <string>Contents/MacOS/orbit-agent</string>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
