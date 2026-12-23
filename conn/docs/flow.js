@@ -1,7 +1,7 @@
 // Conn Mintlify adapter: draws each chart placed with <div className="flow-at" data-chart="<path>"></div>.
 // Mintlify loads every .js file in docs/ on every page.
 // docs/sequence-diagram.js provides window.OrbitSequenceDiagram (generated from tools/sequence-diagram/ at the repository root).
-// docs/flows/build.py writes window.connFlows to docs/flows-data.js from docs/flows/**/*.mmd.
+// docs/flows/build.py generates docs/flows-data/*.js. Each script adds its charts and calls mount again.
 (() => {
   function chart(api, placed) {
     try {

@@ -43,4 +43,4 @@ Each diagram is authored as a standard Mermaid sequence diagram in `docs/flows/<
 python3 docs/flows/build.py
 ```
 
-`build.py` strips internal review comments (`%% source:`, `%% deviation:`, `%% not built yet:`) and writes `docs/flows-data.js`, which `docs/flow.js` mounts automatically in Mintlify.
+`build.py` strips internal review comments (`%% source:`, `%% deviation:`, `%% not built yet:`) and writes `docs/flows-data/<area>.js`, which `docs/flow.js` mounts automatically in Mintlify.

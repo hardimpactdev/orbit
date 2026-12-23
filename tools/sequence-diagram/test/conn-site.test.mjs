@@ -11,7 +11,13 @@ const root = new URL('../../../', import.meta.url);
 const read = (file) => readFileSync(new URL(file, root), 'utf8');
 const BUNDLE = read('docs/sequence-diagram.js');
 const ADAPTER = read('conn/docs/flow.js');
-const DATA = read('conn/docs/flows-data.js');
+const shards = Object.fromEntries(
+  readdirSync(new URL('conn/docs/flows-data/', root))
+    .filter((name) => name.endsWith('.js'))
+    .sort()
+    .map((name) => [name, read(`conn/docs/flows-data/${name}`)])
+);
+const DATA = Object.values(shards).join('\n');
 
 // The few DOM calls the adapter and the panel make.
 function element(tag) {
@@ -67,6 +73,7 @@ function page(names, { charts, order = ['data', 'bundle', 'adapter'] } = {}) {
   }
   const context = vm.createContext({ window, globalThis: window, document, MutationObserver, TextEncoder });
   const scripts = {
+    ...shards,
     data: charts ? `window.connFlows = ${JSON.stringify({ charts })};` : DATA,
     bundle: BUNDLE,
     adapter: ADAPTER,
@@ -161,6 +168,20 @@ test('the remote subagent chart draws both self-messages on the Local server lan
     assert.deepEqual([...svg.matchAll(/class="ftag"[^>]*>(\w+)</g)].map((m) => m[1]), ['LOOP', 'ALT', 'ELSE']);
     assert.doesNotMatch(svg, /Reuse stored link token|Stored manual link|peer-links\.json|link-orbit/);
     assert.match(text(head), /subagent\.remote_delegate.*reviewed/);
+  }
+});
+
+test('area scripts can load on either side of the adapter and mount each chart once', () => {
+  const names = ['remote-subagent', 'thread-lifecycle'];
+  const [remote, thread] = names.map((name) => `${name}.js`);
+  for (const order of [
+    [remote, 'adapter', 'bundle', thread, remote],
+    ['bundle', 'adapter', thread, remote, thread],
+    [thread, 'adapter', remote, 'bundle', thread],
+  ]) {
+    const { spots, calls } = page(names, { order });
+    assert.equal(calls.length, 2);
+    for (const at of spots) chartOf(at);
   }
 });
 
