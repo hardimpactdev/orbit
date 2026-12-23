@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { hash, manifest, sha, testStamp, verifiedBuild } from "../lib/candidates";
+import { isChart } from "../lib/evidence";
 
 const workflow = Bun.YAML.parse(readFileSync(".github/workflows/proofs-spike.yml", "utf8")) as any;
 const { jobs } = workflow;
@@ -22,14 +23,34 @@ test("matching product changes select a single hosted build and image for all pr
   }
   expect(matches("docs/index.mdx")).toBe(false);
   for (const job of Object.values<any>(jobs)) expect(job["runs-on"]).toBe("ubuntu-24.04");
-  for (const name of ["traffic", "deploy", "transfer"]) {
-    const { needs, steps } = jobs[name];
+  for (const [name, { needs, steps }] of Object.entries<any>(jobs)) {
+    if (name === "build" || name === "image") continue;
     expect(needs).toEqual(["build", "image"]);
     expect(steps.some((s: any) => s.run?.includes("proofs/build.ts"))).toBe(false);
     expect(steps.filter((s: any) => s.uses?.startsWith("actions/download-artifact@"))).toHaveLength(2);
   }
   const cache = jobs.build.steps.find((s: any) => s.uses?.startsWith("Swatinem/rust-cache@"));
   expect(cache.with["save-if"]).toBe("${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}");
+});
+
+test("each proof compares its receipt with the chart declared in record", () => {
+  for (const { steps } of Object.values<any>(jobs)) {
+    let chart: string | undefined;
+    for (const { run } of steps) {
+      const proof = run?.match(/bun test (?:\.\/)?(proofs\/[^'\s]+\.test\.ts)/);
+      if (proof) {
+        expect(chart).toBeUndefined();
+        chart = readFileSync(proof[1], "utf8").match(/\brecord\("[^"]+",\s*"([^"]+)"/)?.[1];
+        expect(isChart(chart)).toBe(true);
+      }
+      if (run?.includes("bun proofs/diff.ts")) {
+        expect(chart).toBeDefined();
+        expect(run).toBe(`time sg incus-admin -c 'bun proofs/diff.ts --chart ${chart}'`);
+        chart = undefined;
+      }
+    }
+    expect(chart).toBeUndefined();
+  }
 });
 
 // Run the actual producer and consumer shell steps, with only Incus stubbed.

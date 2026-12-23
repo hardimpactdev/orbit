@@ -2,6 +2,7 @@ import { test, expect } from "bun:test";
 import { coverage, bind } from "../diff";
 import { parseInventory } from "../lib/containers";
 import { diagnostic, protect, serialize, withCleanup } from "../lib/diagnostics";
+import { record } from "../lib/evidence";
 import { parseSamples, summarize } from "../lib/https";
 import { command, type World } from "../lib/incus";
 import { identityDigest } from "../lib/world";
@@ -95,7 +96,26 @@ test("chart comparison matches complete tuples, permits repeats and lists gaps",
     expect(() => coverage([{ ...allow, [field]: "wrong" }], chart)).toThrow("mismatch");
 });
 
-test("binding rejects wrong PID, staged or live hash, checkout, candidate, world and non-boolean pass", () => {
+test("diff requires exactly one --chart family/command before reading proof state", async () => {
+  const invalid = ["", "create", "/create", "rule/", "rule/a/b", "../create", "rule/..", "rule/a b", "--x/y"];
+  for (const chart of invalid)
+    await expect(record("firewall", chart, async () => {})).rejects.toThrow("invalid proof chart");
+  for (const args of [
+    [],
+    ["--chart"],
+    ["--other", "a/b"],
+    ["--chart", "a/b", "--chart", "a/b"],
+    ...invalid.map((chart) => ["--chart", chart]),
+  ]) {
+    const result = Bun.spawnSync([process.execPath, "proofs/diff.ts", ...args], {
+      env: { WORLD_RECEIPT: "/dev/null", WORLD_STATE: "/dev/null" },
+    });
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("error: usage: bun proofs/diff.ts --chart");
+  }
+});
+
+test("binding checks the expected chart independently of the world, build and process identities", () => {
   const build = {
     build_sha: "b".repeat(40),
     candidates: { "orbit-gateway": "c".repeat(64), "orbit-agent": "d".repeat(64) },
@@ -119,29 +139,37 @@ test("binding rejects wrong PID, staged or live hash, checkout, candidate, world
   ];
   w.attestation_digest = identityDigest(w, processes);
   const live = { processes, digest: w.attestation_digest, build_sha: w.build_sha, memory_bytes: {} };
+  const chart = "firewall-rule/create";
+  const other = "firewall-rule/destroy";
   const binding = {
     ...build,
     world: w.id,
     image_fingerprint: w.image_fingerprint,
     ips: w.ips,
     topology: w.topology,
-    chart: "firewall-rule/create",
+    chart,
     initial: live,
     identity: live,
     passed: true,
   };
-  bind(binding, w, build, live);
+  bind(binding, w, build, live, chart);
+  bind({ ...binding, chart: other }, w, build, live, other);
+  expect(() => bind(binding, w, build, live, other)).toThrow("another chart");
   for (const change of [{ pid: 19 }, { staged: "bad" }, { sha256: "bad" }]) {
     const identity = { ...live, processes: [{ ...processes[0], ...change }] };
-    expect(() => bind({ ...binding, identity }, w, build, live)).toThrow();
+    expect(() => bind({ ...binding, identity }, w, build, live, chart)).toThrow();
   }
   for (const change of [
     { passed: false },
     { passed: 1 },
     { world: "other" },
+    { topology: "release" },
+    { chart: undefined },
+    { chart: "firewall-rule/" },
+    { chart: other },
     { build_sha: "stale" },
     { candidates: {} },
     { image_fingerprint: "f".repeat(64) },
   ])
-    expect(() => bind({ ...binding, ...change }, w, build, live)).toThrow();
+    expect(() => bind({ ...binding, ...change }, w, build, live, chart)).toThrow();
 });

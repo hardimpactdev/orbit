@@ -656,9 +656,17 @@ class ApiDrift(unittest.TestCase):
         import contextlib
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            check.cmd_api_drift()
-        self.assertIn("generated: 13; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
-        self.assertIn("listed: 47", out.getvalue())
+            code = check.cmd_api_drift()
+        self.assertEqual(code, 0, out.getvalue())
+        # Generated consumers can join operations.txt after the frozen release 2214 list.
+        problems = []
+        listed = check.load_inventory_module().conn_lists(ROOT, problems)
+        self.assertEqual(problems, [])
+        generated = {op for op, decision in listed.items() if decision["kind"] == "generated"}
+        self.assertIn("remote-control-token", generated)
+        self.assertIn(f"generated: {len(generated)}; contract (contracts/gateway-operations): 4; "
+                      f"unsupported: 30, of them still called by Conn (GAP): 0; listed: {len(listed)}",
+                      out.getvalue().splitlines())
         # Every `contract` id in conn-gateway-api's operations.txt is defined in contracts/gateway-operations.
         # Hub also defines operations that Conn does not list or generates from OpenAPI
         # (remote-control-token), so only the contract ids must be a subset.

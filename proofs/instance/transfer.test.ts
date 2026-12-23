@@ -46,7 +46,7 @@ function counter(w: World) {
 test(
   "instance:transfer moves development and production, restoring the drained source on abort",
   () =>
-    record("transfer", async (w, { facts, outcomes }) => {
+    record("transfer", "instance/transfer", async (w, { facts, outcomes }) => {
       const commits = w.commits!;
       const deploys: { id: string; artifact: string }[] = [];
       async function convert(node: App) {
