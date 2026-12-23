@@ -261,6 +261,75 @@ exit "$STATUS"
         self.assertEqual(document["exit_code"], 1)
 
 
+class StaticLaneTests(unittest.TestCase):
+    def execute(self, steps, run):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(check, "IS_LINUX", True), patch.object(check, "IS_MAC", False), \
+                patch.object(check, "run_program", side_effect=run):
+            report = Path(folder) / "report.json"
+            code = check.run_steps(steps, str(report), strict=True, task_check=True)
+            return code, json.loads(report.read_text())
+
+    def test_static_validators_overlap_before_serial_builds_in_plan_order(self):
+        import threading
+        first = check.Step("orbit", "fmt", ".", ["cargo", "fmt", "--check"])
+        second = check.Step("gateway-inventory", "callers", ".", ["true"])
+        builds = [check.Step("orbit", label, ".", ["true"]) for label in ("clippy", "test")]
+        finished = []
+        ready = threading.Event()
+
+        def run(step, argv, timings):
+            if step == first:
+                self.assertTrue(ready.wait(5))
+            elif step == second:
+                finished.append(step)
+                ready.set()
+                return 0, []
+            else:
+                self.assertEqual(finished, [second, first, *builds[:builds.index(step)]])
+            finished.append(step)
+            return 0, []
+
+        code, report = self.execute([*builds, first, second], run)
+        self.assertEqual(code, 0)
+        self.assertEqual([s["step"] for s in report["steps"]], ["fmt", "callers", "clippy", "test"])
+        for group, label in (("api-contract", "operations against docs/openapi.json"), ("orbit-docs", "flows check"),
+                             ("orbit-swamp", "proof coverage"), ("gateway-inventory", "inventory (no catalogue)"),
+                             ("gateway-inventory", "gate test names"), ("tooling", "actionlint")):
+            self.assertTrue(check.static_step(check.Step(group, label, ".", ["true"])))
+        self.assertFalse(check.static_step(check.Step("orbit-docs", "flows build", ".", ["true"])))
+
+    def test_static_failure_cancels_pending_work_and_keeps_exit_class(self):
+        build = check.Step("orbit", "test", ".", ["true"])
+        validators = [check.Step("tooling", "actionlint", ".", ["true"]) for _ in range(10)]
+        for rc, code, failure in ((1, 1, "check"), (124, 2, "setup")):
+            calls = []
+
+            def fail(step, argv, timings):
+                calls.append(step)
+                return rc, []
+
+            with self.subTest(rc=rc):
+                status, report = self.execute([build, *validators], fail)
+                self.assertNotIn(build, calls)
+                self.assertTrue(1 <= len(calls) <= 4)
+                self.assertEqual((status, report["exit_code"]), (code, code))
+                self.assertEqual([s["failure"] for s in report["steps"]], [failure] * len(calls))
+
+    def test_concurrent_check_failure_wins_over_setup_failure(self):
+        import threading
+        barrier = threading.Barrier(2, timeout=5)
+
+        def run(step, argv, timings):
+            barrier.wait()
+            return (124 if step.label == "callers" else 1), []
+
+        steps = [check.Step("gateway-inventory", label, ".", ["true"]) for label in ("callers", "gate test names")]
+        status, report = self.execute(steps, run)
+        self.assertEqual((status, report["failures"]), (1, {"setup": 1, "check": 1}))
+        self.assertEqual([s["failure"] for s in report["steps"]], ["setup", "check"])
+
+
 class TaskCheckTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
