@@ -2201,7 +2201,14 @@ async fn enrolled_tool_writeback_on_transient_recovery_upgrade_and_permanent_fai
         assert_eq!(kind, action::MACOS_IOS_DELIVERY);
         let order: IosDeliveryOrder = serde_json::from_value(params.clone()).expect("valid order");
         match &order {
-            IosDeliveryOrder::Prepare { .. } => Ok(ok_prepare_receipt(&order, "301")),
+            IosDeliveryOrder::Prepare { source_commit, .. } => {
+                let build = match source_commit.as_str() {
+                    COMMIT_A => "301",
+                    COMMIT_B => "302",
+                    _ => "303",
+                };
+                Ok(ok_prepare_receipt(&order, build))
+            }
             IosDeliveryOrder::Deliver { source_commit, .. } => {
                 if source_commit == COMMIT_A {
                     let n = deliver_calls_agent.fetch_add(1, Ordering::SeqCst);
@@ -2887,7 +2894,7 @@ async fn non_forced_reconcile_readmits_after_cancelled_interrupted_or_superseded
         "relay-mac",
         kinds::MACOS_IOS_DELIVERY,
         serde_json::to_value(
-            &IosOperationInput::from_enrolled_tool(
+            IosOperationInput::from_enrolled_tool(
                 &pipeline,
                 pipeline.ios_delivery.as_ref().unwrap(),
                 &cand,
