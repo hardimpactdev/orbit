@@ -45,10 +45,15 @@ fn objective_evidence<'de, D: Deserializer<'de>>(
     Ok(reports)
 }
 
+enum Coverage {
+    All,
+    Subset,
+}
+
 fn validate_reports(
     items: &[TaskObjective],
     reports: &[ObjectiveEvidence],
-    complete: bool,
+    coverage: Coverage,
 ) -> Result<(), String> {
     let mut missing: std::collections::HashSet<_> = items.iter().map(|item| &item.id).collect();
     for report in reports {
@@ -56,7 +61,7 @@ fn validate_reports(
             return Err("objective_evidence must use only saved objective IDs".into());
         }
     }
-    if complete && !missing.is_empty() {
+    if matches!(coverage, Coverage::All) && !missing.is_empty() {
         return Err("objective_evidence needs one entry for every objective ID".into());
     }
     Ok(())
@@ -64,7 +69,7 @@ fn validate_reports(
 
 impl Delivery {
     pub(crate) fn validate_objectives(&self, items: &[TaskObjective]) -> Result<(), String> {
-        validate_reports(items, &self.objective_evidence, true)
+        validate_reports(items, &self.objective_evidence, Coverage::All)
     }
 
     pub(crate) fn verification_summary(&self) -> &str {
@@ -141,18 +146,18 @@ pub(crate) enum Review {
 
 impl Review {
     pub(crate) fn validate_objectives(&self, items: &[TaskObjective]) -> Result<(), String> {
-        let reports = match self {
+        let (reports, coverage) = match self {
             Self::Approved {
                 objective_evidence, ..
-            }
-            | Self::ChangesRequested {
+            } => (objective_evidence, Coverage::All),
+            Self::ChangesRequested {
                 objective_evidence, ..
             }
             | Self::Blocked {
                 objective_evidence, ..
-            } => objective_evidence,
+            } => (objective_evidence, Coverage::Subset),
         };
-        validate_reports(items, reports, matches!(self, Self::Approved { .. }))
+        validate_reports(items, reports, coverage)
     }
 
     /// The reviewed commit.
