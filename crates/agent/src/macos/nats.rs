@@ -137,6 +137,8 @@ impl MacContext {
             seq: 0,
             extra_capabilities: local_caps.capabilities,
             apple_signing_team_id: local_caps.apple_signing_team_id,
+            apple_signing_targets: local_caps.apple_signing_targets,
+            app_install_targets: local_caps.app_install_targets,
         }
     }
 
@@ -199,6 +201,8 @@ impl MacContext {
             seq: 0,
             extra_capabilities: local_caps.capabilities,
             apple_signing_team_id: local_caps.apple_signing_team_id,
+            apple_signing_targets: local_caps.apple_signing_targets,
+            app_install_targets: local_caps.app_install_targets,
         }
     }
 

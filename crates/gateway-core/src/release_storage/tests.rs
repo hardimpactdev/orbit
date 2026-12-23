@@ -642,7 +642,7 @@ fn sigv4_authorization_and_presign_get_are_deterministic() {
 #[test]
 fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
     let sha = commit_sha(0xab);
-    let cmd = ArtifactKey::MacosCommander
+    let cmd = ArtifactKey::macos_commander()
         .object_paths(&sha, "conn-commander-macos-arm64.zip")
         .expect("commander paths");
     assert_eq!(cmd.prefix, format!("macos/commander/{sha}/"));
@@ -659,12 +659,12 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
         format!("macos/commander/{sha}/manifest.json")
     );
     assert_eq!(
-        ArtifactKey::MacosCommander.revision_from_object_key(&cmd.archive_key),
+        ArtifactKey::macos_commander().revision_from_object_key(&cmd.archive_key),
         Some(sha.clone())
     );
 
     let cef_rev = format!("{CEF_VERSION}/{CEF_PLATFORM}");
-    let cef = ArtifactKey::MacosChromium
+    let cef = ArtifactKey::macos_chromium()
         .object_paths(&cef_rev, CEF_ASSET_NAME)
         .expect("chromium paths");
     assert_eq!(
@@ -672,11 +672,11 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
         format!("macos/chromium/{CEF_VERSION}/{CEF_PLATFORM}/")
     );
     assert_eq!(
-        ArtifactKey::MacosChromium.revision_from_object_key(&cef.manifest_key),
+        ArtifactKey::macos_chromium().revision_from_object_key(&cef.manifest_key),
         Some(cef_rev)
     );
 
-    let linux_station = ArtifactKey::LinuxStation
+    let linux_station = ArtifactKey::linux_station()
         .object_paths(&sha, &format!("orbit-station-{sha}-linux-x86_64.tar.gz"))
         .expect("linux station paths");
     assert_eq!(linux_station.prefix, format!("linux/station/{sha}/"));
@@ -694,48 +694,51 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
     );
     assert_eq!(
         ArtifactKey::parse("linux/station"),
-        Ok(ArtifactKey::LinuxStation)
+        Ok(ArtifactKey::linux_station())
     );
     assert_eq!(
-        ArtifactKey::LinuxStation.revision_from_object_key(&linux_station.archive_key),
+        ArtifactKey::linux_station().revision_from_object_key(&linux_station.archive_key),
         Some(sha.clone())
     );
     assert!(
-        ArtifactKey::LinuxStation
+        ArtifactKey::linux_station()
             .object_paths("not-a-sha", "orbit-station.tar.gz")
             .is_err()
     );
 
-    let st = ArtifactKey::Static("docs-bundle".into())
+    let st = ArtifactKey::static_asset("docs-bundle")
+        .expect("static key")
         .object_paths("v1.2.3", "bundle.tar.gz")
         .expect("static paths");
     assert_eq!(st.archive_key, "static/docs-bundle/v1.2.3/bundle.tar.gz");
     assert_eq!(
-        ArtifactKey::Static("docs-bundle".into()).revision_from_object_key(&st.archive_key),
+        ArtifactKey::static_asset("docs-bundle")
+            .expect("static key")
+            .revision_from_object_key(&st.archive_key),
         Some("v1.2.3".into())
     );
 
     // Reject traversal / invalid SHAs / reserved filenames.
     assert!(
-        ArtifactKey::MacosStation
+        ArtifactKey::macos_station()
             .object_paths("not-a-sha", "a.zip")
             .is_err()
     );
     assert!(
-        ArtifactKey::MacosStation
+        ArtifactKey::macos_station()
             .object_paths(&sha, "manifest.json")
             .is_err()
     );
     assert!(
-        ArtifactKey::MacosStation
+        ArtifactKey::macos_station()
             .object_paths(&sha, "a.zip.sha256")
             .is_err()
     );
     assert_eq!(
         ArtifactKey::parse("macos/orbit").unwrap(),
-        ArtifactKey::MacosOrbit
+        ArtifactKey::macos_orbit()
     );
-    let orb = ArtifactKey::MacosOrbit
+    let orb = ArtifactKey::macos_orbit()
         .object_paths(&sha, "orbit-macos-arm64.zip")
         .expect("orbit paths");
     assert_eq!(
@@ -743,14 +746,10 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
         format!("macos/orbit/{sha}/orbit-macos-arm64.zip")
     );
     assert_eq!(
-        ArtifactKey::MacosOrbit.revision_from_object_key(&orb.archive_key),
+        ArtifactKey::macos_orbit().revision_from_object_key(&orb.archive_key),
         Some(sha.clone())
     );
-    assert!(
-        ArtifactKey::Static("../evil".into())
-            .object_paths("v1", "a.bin")
-            .is_err()
-    );
+    assert!(ArtifactKey::static_asset("../evil").is_err());
 
     // Endpoint and bucket validation (including SSRF protections).
     for bad in [
@@ -1084,7 +1083,7 @@ async fn publish_order_idempotency_and_immutable_conflict_refusal() {
             .single()
             .expect("ts");
         let req = PublishRequest {
-            artifact_key: ArtifactKey::MacosTechnician,
+            artifact_key: ArtifactKey::macos_technician(),
             revision: &sha,
             archive_filename: &filename,
             archive_path: &file_path,
@@ -1154,7 +1153,7 @@ async fn publish_order_idempotency_and_immutable_conflict_refusal() {
         let tampered_path = tmp.path().join("tampered.tar.gz");
         std::fs::write(&tampered_path, tampered).expect("write tampered");
         let conflict_req = PublishRequest {
-            artifact_key: ArtifactKey::MacosTechnician,
+            artifact_key: ArtifactKey::macos_technician(),
             revision: &sha,
             archive_filename: &filename,
             archive_path: &tampered_path,
@@ -1232,7 +1231,7 @@ fn write_retained_dir(
         .expect("chmod 0600");
 
     let receipt = SignReceipt::Binary(BinarySignReceipt {
-        binary: ApprovedBinary::DarwinTechnician,
+        binary: ApprovedBinary::DarwinTechnician.into(),
         binary_name: "orbit-agent".into(),
         identifier: "dev.hardimpact.orbit-agent".into(),
         team_id: TRUSTED_TEAM_ID.into(),
@@ -1335,7 +1334,7 @@ async fn max5_pruner_preserves_pins_in_flight_grace_and_deletes_reverse_commit_o
             mock.state.lock().expect("state").fixed_last_modified = Some(pub_time);
 
             let req = PublishRequest {
-                artifact_key: ArtifactKey::MacosTechnician,
+                artifact_key: ArtifactKey::macos_technician(),
                 revision: &commit,
                 archive_filename: &filename,
                 archive_path: &file_path,
@@ -1402,7 +1401,7 @@ async fn max5_pruner_preserves_pins_in_flight_grace_and_deletes_reverse_commit_o
             Some(&mock.client),
             &PruneOptions {
                 local_storage_root: None,
-                artifact_keys: Some(vec![ArtifactKey::MacosTechnician]),
+                artifact_keys: Some(vec![ArtifactKey::macos_technician()]),
                 newly_published: None,
                 extra_pins: BTreeMap::new(),
                 max_releases_override: Some(5),
@@ -1657,7 +1656,7 @@ async fn chromium_depth2_pruning_always_protects_compiled_cef_pin() {
                 let t = base_time + TimeDelta::minutes(i as i64);
                 mock.state.lock().expect("state").fixed_last_modified = Some(t);
                 let req = PublishRequest {
-                    artifact_key: ArtifactKey::MacosChromium,
+                    artifact_key: ArtifactKey::macos_chromium(),
                     revision: rev,
                     archive_filename: CEF_ASSET_NAME,
                     archive_path: &file_path,
@@ -1674,7 +1673,7 @@ async fn chromium_depth2_pruning_always_protects_compiled_cef_pin() {
             let report = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::MacosChromium]),
+                    artifact_keys: Some(vec![ArtifactKey::macos_chromium()]),
                     max_releases_override: Some(2),
                     now: prune_now,
                     ..PruneOptions::default()
@@ -1833,7 +1832,7 @@ async fn fresh_gateway_with_empty_ledger_preserves_5_newest_preexisting_s3_revis
             let report = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::MacosCommander]),
+                    artifact_keys: Some(vec![ArtifactKey::macos_commander()]),
                     now: prune_now,
                     ..PruneOptions::default()
                 },
@@ -1954,7 +1953,7 @@ async fn pruner_fails_closed_on_db_pin_publication_and_config_read_errors() {
                     Some(&mock.client),
                     &PruneOptions {
                         local_storage_root: Some(&root),
-                        artifact_keys: Some(vec![ArtifactKey::MacosTechnician]),
+                        artifact_keys: Some(vec![ArtifactKey::macos_technician()]),
                         now: prune_now,
                         ..PruneOptions::default()
                     },
@@ -2012,7 +2011,7 @@ async fn pruner_fails_closed_on_db_pin_publication_and_config_read_errors() {
                     Some(&mock.client),
                     &PruneOptions {
                         local_storage_root: Some(&root),
-                        artifact_keys: Some(vec![ArtifactKey::MacosTechnician]),
+                        artifact_keys: Some(vec![ArtifactKey::macos_technician()]),
                         now: prune_now,
                         ..PruneOptions::default()
                     },
@@ -2235,7 +2234,7 @@ async fn scoped_local_prune_for_commander_never_touches_station_directories() {
             None,
             &PruneOptions {
                 local_storage_root: Some(&root),
-                artifact_keys: Some(vec![ArtifactKey::MacosCommander]),
+                artifact_keys: Some(vec![ArtifactKey::macos_commander()]),
                 now: future_now,
                 ..PruneOptions::default()
             },
@@ -2315,7 +2314,7 @@ async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_maco
                 mock.state.lock().expect("state").fixed_last_modified = Some(pub_time);
 
                 let req = PublishRequest {
-                    artifact_key: ArtifactKey::MacosCommander,
+                    artifact_key: ArtifactKey::macos_commander(),
                     revision: &commit,
                     archive_filename: filename,
                     archive_path: &file_path,
@@ -2353,7 +2352,7 @@ async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_maco
             let report = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::MacosCommander]),
+                    artifact_keys: Some(vec![ArtifactKey::macos_commander()]),
                     now: prune_now,
                     ..PruneOptions::default()
                 },
@@ -2472,7 +2471,7 @@ async fn max5_pruner_protects_station_revisions_from_macos_app_deliveries() {
                 mock.state.lock().expect("state").fixed_last_modified = Some(pub_time);
 
                 let req = PublishRequest {
-                    artifact_key: ArtifactKey::MacosStation,
+                    artifact_key: ArtifactKey::macos_station(),
                     revision: &commit,
                     archive_filename: filename,
                     archive_path: &file_path,
@@ -2508,7 +2507,7 @@ async fn max5_pruner_protects_station_revisions_from_macos_app_deliveries() {
             let report = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::MacosStation]),
+                    artifact_keys: Some(vec![ArtifactKey::macos_station()]),
                     now: prune_now,
                     ..PruneOptions::default()
                 },
@@ -2624,7 +2623,7 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 let outcome = publish_artifact_with_options(
                     &s3,
                     &PublishRequest {
-                        artifact_key: ArtifactKey::LinuxStation,
+                        artifact_key: ArtifactKey::linux_station(),
                         revision: &commit,
                         archive_filename: &filename,
                         archive_path: &archive_path,
@@ -2698,6 +2697,8 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 reserved: BTreeMap::new(),
                 extra_capabilities: Vec::new(),
                 apple_signing_team_id: None,
+                apple_signing_targets: Vec::new(),
+                app_install_targets: Vec::new(),
             };
             node_states.record(node_report.clone(), base_time + TimeDelta::minutes(10));
 
@@ -2707,7 +2708,7 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
             let guarded_report = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::LinuxStation]),
+                    artifact_keys: Some(vec![ArtifactKey::linux_station()]),
                     now: prune_now,
                     node_states: None,
                     ..PruneOptions::default()
@@ -2736,7 +2737,7 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
             let report = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::LinuxStation]),
+                    artifact_keys: Some(vec![ArtifactKey::linux_station()]),
                     now: prune_now,
                     node_states: Some(&node_states),
                     ..PruneOptions::default()
@@ -2787,7 +2788,7 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
             let report2 = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::LinuxStation]),
+                    artifact_keys: Some(vec![ArtifactKey::linux_station()]),
                     now: prune_now + TimeDelta::minutes(1),
                     node_states: Some(&node_states),
                     ..PruneOptions::default()
@@ -2925,7 +2926,7 @@ async fn max5_pruner_protects_active_rollback_and_in_flight_promoted_manifest_re
                 publish_artifact_with_options(
                     &s3,
                     &PublishRequest {
-                        artifact_key: ArtifactKey::MacosCommander,
+                        artifact_key: ArtifactKey::macos_commander(),
                         revision: &commit,
                         archive_filename: "conn-commander-macos-arm64.zip",
                         archive_path: &file_path,
@@ -2988,7 +2989,7 @@ async fn max5_pruner_protects_active_rollback_and_in_flight_promoted_manifest_re
             let report = run_prune(
                 Some(&mock.client),
                 &PruneOptions {
-                    artifact_keys: Some(vec![ArtifactKey::MacosCommander]),
+                    artifact_keys: Some(vec![ArtifactKey::macos_commander()]),
                     now: prune_now,
                     ..PruneOptions::default()
                 },
@@ -3130,6 +3131,191 @@ async fn pruner_fails_closed_on_an_unreadable_promoted_manifest() {
             errors.iter().any(|e| e.contains("is not JSON")),
             "{errors:?}"
         );
+    })
+    .await;
+}
+
+#[test]
+fn generic_artifact_key_validates_slugs_refuses_hub_backups_and_preserves_s3_prefixes() {
+    let sha = commit_sha(0x42);
+
+    // Byte-identical S3 prefixes for all legacy built-in keys + arbitrary custom `macos/acme-app`.
+    let expected = [
+        (
+            ArtifactKey::macos_commander(),
+            "macos/commander",
+            format!("macos/commander/{sha}/"),
+        ),
+        (
+            ArtifactKey::macos_station(),
+            "macos/station",
+            format!("macos/station/{sha}/"),
+        ),
+        (
+            ArtifactKey::macos_orbit(),
+            "macos/orbit",
+            format!("macos/orbit/{sha}/"),
+        ),
+        (
+            ArtifactKey::macos_remote_control(),
+            "macos/remote-control",
+            format!("macos/remote-control/{sha}/"),
+        ),
+        (
+            ArtifactKey::macos_technician(),
+            "macos/technician",
+            format!("macos/technician/{sha}/"),
+        ),
+        (
+            ArtifactKey::linux_station(),
+            "linux/station",
+            format!("linux/station/{sha}/"),
+        ),
+        (
+            ArtifactKey::macos("acme-app").expect("custom macos key"),
+            "macos/acme-app",
+            format!("macos/acme-app/{sha}/"),
+        ),
+    ];
+    for (key, wire, want_prefix) in expected {
+        assert_eq!(key.as_str(), wire);
+        assert_eq!(ArtifactKey::parse(wire).expect("parse"), key);
+        let paths = key
+            .object_paths(&sha, "acme-macos-arm64.zip")
+            .expect("paths");
+        assert_eq!(paths.prefix, want_prefix);
+        assert_eq!(
+            paths.archive_key,
+            format!("{want_prefix}acme-macos-arm64.zip")
+        );
+        assert_eq!(
+            key.revision_from_object_key(&paths.archive_key),
+            Some(sha.clone())
+        );
+    }
+
+    // `hub-backups` and traversal/invalid slugs are unconditionally refused across all constructors.
+    for bad_slug in ["hub-backups", "", "-bad", "UPPER", "a/b", "..", "a_b"] {
+        assert!(ArtifactKey::macos(bad_slug).is_err(), "macos {bad_slug:?}");
+        assert!(ArtifactKey::linux(bad_slug).is_err(), "linux {bad_slug:?}");
+        assert!(
+            ArtifactKey::static_asset(bad_slug).is_err(),
+            "static {bad_slug:?}"
+        );
+    }
+    for bad_wire in [
+        "hub-backups",
+        "hub-backups/gen",
+        "macos/hub-backups",
+        "linux/hub-backups",
+        "static/hub-backups",
+        "unknown/acme-app",
+        "macos/acme/extra",
+        "macos/../escape",
+    ] {
+        assert!(
+            ArtifactKey::parse(bad_wire).is_err(),
+            "parse {bad_wire:?} must fail"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pruner_dynamically_discovers_and_prunes_custom_artifact_keys() {
+    let app = test_app_in_memory();
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            let mock = MockS3::start().await;
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 2
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure");
+
+            let custom_key = ArtifactKey::macos("acme-app").expect("custom key");
+            let base_time = Utc
+                .with_ymd_and_hms(2026, 12, 2, 10, 0, 0)
+                .single()
+                .expect("base");
+
+            let mut commits = Vec::new();
+            for idx in 1u8..=4 {
+                let sha = commit_sha(0x90 + idx);
+                let paths = custom_key
+                    .object_paths(&sha, "acme-app-macos-arm64.zip")
+                    .expect("paths");
+                let pub_at = base_time + TimeDelta::minutes(i64::from(idx));
+                let payload = format!("acme-signed-payload-{idx}");
+                let digest = sha256_hex(payload.as_bytes());
+                {
+                    let mut st = mock.state.lock().expect("state");
+                    let obj = |b: Vec<u8>| StoredObject {
+                        bytes: Bytes::from(b),
+                        content_type: "application/octet-stream".into(),
+                        etag: "\"e\"".into(),
+                        last_modified: pub_at,
+                    };
+                    st.objects
+                        .insert(paths.archive_key.clone(), obj(payload.into_bytes()));
+                    st.objects
+                        .insert(paths.manifest_key.clone(), obj(b"{}".to_vec()));
+                }
+                config::record_publication(&config::NewPublication {
+                    artifact_key: &custom_key.as_str(),
+                    revision: &sha,
+                    s3_prefix: &paths.prefix,
+                    archive_filename: "acme-app-macos-arm64.zip",
+                    archive_sha256: &digest,
+                    archive_bytes: 21,
+                    signing_operation_id: None,
+                    published_at: pub_at,
+                })
+                .await
+                .expect("record custom publication");
+                commits.push(sha);
+            }
+
+            // Default PruneOptions (artifact_keys: None) discovers `macos/acme-app` dynamically
+            // from `release_publications`, keeps top-2 revisions, and prunes the oldest 2.
+            let report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    now: base_time + TimeDelta::days(2),
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+            assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+            let acme_summary = report
+                .artifacts
+                .iter()
+                .find(|a| a.artifact_key == "macos/acme-app")
+                .expect("macos/acme-app discovered dynamically");
+            assert_eq!(acme_summary.pruned_s3_revisions.len(), 2);
+            assert!(acme_summary.pruned_s3_revisions.contains(&commits[0]));
+            assert!(acme_summary.pruned_s3_revisions.contains(&commits[1]));
+
+            let remaining = config::list_active_publications("macos/acme-app")
+                .await
+                .expect("list active");
+            let remaining_revs: Vec<String> = remaining.into_iter().map(|r| r.revision).collect();
+            assert_eq!(remaining_revs, vec![commits[3].clone(), commits[2].clone()]);
+        })
+        .await;
     })
     .await;
 }

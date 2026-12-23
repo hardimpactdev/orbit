@@ -386,6 +386,8 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         seq: _,
         extra_capabilities: _,
         apple_signing_team_id: _,
+        apple_signing_targets: _,
+        app_install_targets: _,
     } = state;
 
     let input = DigestInput {
@@ -1542,6 +1544,8 @@ mod tests {
             reserved: BTreeMap::new(),
             extra_capabilities: Vec::new(),
             apple_signing_team_id: None,
+            apple_signing_targets: Vec::new(),
+            app_install_targets: Vec::new(),
         }
     }
 
@@ -1592,6 +1596,8 @@ mod tests {
                 known_roles: Some(vec!["vpn".into(), "dns".into()]),
                 capabilities: Vec::new(),
                 apple_signing_team_id: None,
+                apple_signing_targets: Vec::new(),
+                app_install_targets: Vec::new(),
             },
             ..desired.clone()
         };

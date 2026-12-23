@@ -141,6 +141,8 @@ fn upgraded(s: &TestState, node: &str) {
                 .map(|&c| c.to_owned())
                 .collect(),
             apple_signing_team_id: None,
+            apple_signing_targets: Vec::new(),
+            app_install_targets: Vec::new(),
         },
     );
 }
@@ -385,6 +387,8 @@ async fn admission_refuses_without_a_pin_a_capable_technician_or_an_online_peer(
             known_roles: Some(orbit_proto::ROLES.iter().map(|&r| r.to_owned()).collect()),
             capabilities: vec![],
             apple_signing_team_id: None,
+            apple_signing_targets: Vec::new(),
+            app_install_targets: Vec::new(),
         },
     );
     let (status, reply) = relocate(&s).await;

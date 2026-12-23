@@ -492,6 +492,8 @@ mod tests {
                 seq: 0,
                 extra_capabilities: Vec::new(),
                 apple_signing_team_id: None,
+                apple_signing_targets: Vec::new(),
+                app_install_targets: Vec::new(),
                 node: name.into(),
                 observed_at: now,
                 roles,
@@ -1032,6 +1034,8 @@ mod tests {
                 known_roles: Some(orbit_proto::ROLES.iter().map(|&r| r.to_owned()).collect()),
                 capabilities: Vec::new(),
                 apple_signing_team_id: None,
+                apple_signing_targets: Vec::new(),
+                app_install_targets: Vec::new(),
             },
         );
         let new = converge().await;

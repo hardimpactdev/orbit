@@ -10,7 +10,7 @@
 //! - Verifies exact byte count, streaming SHA-256 against the `.sha256` sidecar, and archive
 //!   structure (`gzip` + `tar`, single top-level directory containing executable `conn-server`,
 //!   `chrome.json`, `sdk-host/index.mjs`, with zero symlinks, hard links, or path traversal)
-//!   before streaming to UpCloud S3 (`ArtifactKey::LinuxStation`) and pruning to max-5 revisions
+//!   before streaming to UpCloud S3 (`ArtifactKey::linux_station()`) and pruning to max-5 revisions
 //!   while protecting active and node-reported pins.
 //! - Mints ephemeral 35-minute (`2100`s) SigV4 presigned GET URLs strictly at `node.converge`
 //!   dispatch time; raw SigV4 query signatures are NEVER persisted to SQLite (`operations`,
@@ -292,7 +292,7 @@ where
 {
     match promoted::linux_station().await? {
         Some(approved) => {
-            let key = ArtifactKey::LinuxStation.as_str();
+            let key = ArtifactKey::linux_station().as_str();
             match approved_publication(&key, &approved.built_at).await {
                 Ok(Some(_)) => Ok(None),
                 Ok(None) => Ok(Some(approved.built_at)),
@@ -571,7 +571,7 @@ where
             StationPinError::Failed(message)
         }
     })?;
-    let key = ArtifactKey::LinuxStation.as_str();
+    let key = ArtifactKey::linux_station().as_str();
     let record = match &approved {
         Some(approved) => approved_publication(&key, &approved.built_at)
             .await
@@ -1050,7 +1050,7 @@ async fn publish_and_prune_linux_station(
     let outcome = publish_artifact_with_options(
         &s3,
         &PublishRequest {
-            artifact_key: ArtifactKey::LinuxStation,
+            artifact_key: ArtifactKey::linux_station(),
             revision: &verified.commit,
             archive_filename: &verified.filename,
             archive_path: &verified.path,
@@ -1080,8 +1080,8 @@ async fn publish_and_prune_linux_station(
         Some(storage_cfg),
         Some(http),
         &PruneOptions {
-            artifact_keys: Some(vec![ArtifactKey::LinuxStation]),
-            newly_published: Some((ArtifactKey::LinuxStation, verified.commit.clone())),
+            artifact_keys: Some(vec![ArtifactKey::linux_station()]),
+            newly_published: Some((ArtifactKey::linux_station(), verified.commit.clone())),
             now: current_time(fixed_now),
             node_states: Some(&gateway.node_states),
             ..PruneOptions::default()
@@ -1158,7 +1158,7 @@ where
     Fut4: Future<Output = Result<(), String>>,
 {
     let mut report = ReconcileReport::default();
-    let artifact_key = ArtifactKey::LinuxStation.as_str();
+    let artifact_key = ArtifactKey::linux_station().as_str();
 
     let mut active = match config::latest_active_publication(&artifact_key).await {
         Ok(record) => record,
@@ -1850,6 +1850,8 @@ mod tests {
                 seq: 0,
                 extra_capabilities: Vec::new(),
                 apple_signing_team_id: None,
+                apple_signing_targets: Vec::new(),
+                app_install_targets: Vec::new(),
                 node: node.into(),
                 observed_at: now,
                 tool_names: BTreeMap::new(),
@@ -2189,11 +2191,11 @@ mod tests {
                 Ok(Some(valid_station_download(&staging_dir)))
             },
             |verified| async move {
-                let paths = ArtifactKey::LinuxStation
+                let paths = ArtifactKey::linux_station()
                     .object_paths(&verified.commit, &verified.filename)
                     .expect("paths");
                 config::record_publication(&NewPublication {
-                    artifact_key: &ArtifactKey::LinuxStation.as_str(),
+                    artifact_key: &ArtifactKey::linux_station().as_str(),
                     revision: &verified.commit,
                     s3_prefix: &paths.prefix,
                     archive_filename: &verified.filename,
@@ -2319,11 +2321,11 @@ mod tests {
         // Seed active publication for commit_a, the promoted Linux Station.
         promote_station(&commit_a, &"1".repeat(64)).await;
         let filename_a = Binary::Station(Platform::LinuxX86_64).asset(&commit_a);
-        let paths_a = ArtifactKey::LinuxStation
+        let paths_a = ArtifactKey::linux_station()
             .object_paths(&commit_a, &filename_a)
             .unwrap();
         config::record_publication(&NewPublication {
-            artifact_key: &ArtifactKey::LinuxStation.as_str(),
+            artifact_key: &ArtifactKey::linux_station().as_str(),
             revision: &commit_a,
             s3_prefix: &paths_a.prefix,
             archive_filename: &filename_a,
@@ -2387,11 +2389,11 @@ mod tests {
         // Pass 4 when a brand new promoted commit_b arrives: backoff resets immediately and admits!
         promote_station(&commit_b, &"2".repeat(64)).await;
         let filename_b = Binary::Station(Platform::LinuxX86_64).asset(&commit_b);
-        let paths_b = ArtifactKey::LinuxStation
+        let paths_b = ArtifactKey::linux_station()
             .object_paths(&commit_b, &filename_b)
             .unwrap();
         config::record_publication(&NewPublication {
-            artifact_key: &ArtifactKey::LinuxStation.as_str(),
+            artifact_key: &ArtifactKey::linux_station().as_str(),
             revision: &commit_b,
             s3_prefix: &paths_b.prefix,
             archive_filename: &filename_b,
@@ -2792,11 +2794,11 @@ mod tests {
         async move {
             promote_station(&commit, &sha_char.to_string().repeat(64)).await;
             let filename = Binary::Station(Platform::LinuxX86_64).asset(&commit);
-            let paths = ArtifactKey::LinuxStation
+            let paths = ArtifactKey::linux_station()
                 .object_paths(&commit, &filename)
                 .unwrap();
             config::record_publication(&NewPublication {
-                artifact_key: &ArtifactKey::LinuxStation.as_str(),
+                artifact_key: &ArtifactKey::linux_station().as_str(),
                 revision: &commit,
                 s3_prefix: &paths.prefix,
                 archive_filename: &filename,
@@ -2848,11 +2850,11 @@ mod tests {
         at: DateTime<Utc>,
     ) -> PublicationRecord {
         let filename = Binary::Station(Platform::LinuxX86_64).asset(commit);
-        let paths = ArtifactKey::LinuxStation
+        let paths = ArtifactKey::linux_station()
             .object_paths(commit, &filename)
             .unwrap();
         config::record_publication(&NewPublication {
-            artifact_key: &ArtifactKey::LinuxStation.as_str(),
+            artifact_key: &ArtifactKey::linux_station().as_str(),
             revision: commit,
             s3_prefix: &paths.prefix,
             archive_filename: &filename,
@@ -2935,7 +2937,7 @@ mod tests {
         );
 
         // The approved build pruned from retention: nothing is pinned, never the newer build.
-        config::mark_publication_pruned(&ArtifactKey::LinuxStation.as_str(), &carried, now)
+        config::mark_publication_pruned(&ArtifactKey::linux_station().as_str(), &carried, now)
             .await
             .unwrap();
         let err = mint_active_station_pin_at(now, async |_| Ok(true))
@@ -3099,11 +3101,11 @@ mod tests {
                 check_promoted_station(&commit, Some(valid_station_download(&staging_dir))).await
             },
             |verified| async move {
-                let paths = ArtifactKey::LinuxStation
+                let paths = ArtifactKey::linux_station()
                     .object_paths(&verified.commit, &verified.filename)
                     .expect("paths");
                 config::record_publication(&NewPublication {
-                    artifact_key: &ArtifactKey::LinuxStation.as_str(),
+                    artifact_key: &ArtifactKey::linux_station().as_str(),
                     revision: &verified.commit,
                     s3_prefix: &paths.prefix,
                     archive_filename: &verified.filename,

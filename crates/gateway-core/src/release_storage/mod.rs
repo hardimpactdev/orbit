@@ -47,25 +47,62 @@ pub use s3::{
     ObjectHead, S3Client, S3Credentials, S3Destination, S3Error, http_client,
 };
 
-/// Closed immutable artifact key families under the release bucket.
+/// Namespace under the release bucket (`macos/<slug>`, `linux/<slug>`, `static/<slug>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ArtifactNamespace {
+    /// macOS release artifacts (`macos/<slug>/<commit_40hex>/<filename>`, or
+    /// `macos/chromium/<cef_version>/<platform>/<filename>`).
+    Macos,
+    /// Linux release artifacts (`linux/<slug>/<commit_40hex>/<filename>`).
+    Linux,
+    /// Static versioned assets (`static/<slug>/<version_or_sha>/<filename>`).
+    Static,
+}
+
+impl ArtifactNamespace {
+    /// Canonical lowercase path prefix for this namespace.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Macos => "macos",
+            Self::Linux => "linux",
+            Self::Static => "static",
+        }
+    }
+
+    /// Parses a namespace prefix (`"macos"`, `"linux"`, or `"static"`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "macos" => Some(Self::Macos),
+            "linux" => Some(Self::Linux),
+            "static" => Some(Self::Static),
+            _ => None,
+        }
+    }
+}
+
+/// Validated generic immutable artifact key (`<namespace>/<slug>`) under the release bucket.
+///
+/// Validates `slug` against `^[a-z0-9][a-z0-9-]{0,63}$` and unconditionally refuses `"hub-backups"`
+/// (reserved for [`crate::hub_backup`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum ArtifactKey {
-    /// `macos/commander` — revision is `<commit_40hex>`.
-    MacosCommander,
-    /// `macos/station` — revision is `<commit_40hex>`.
-    MacosStation,
-    /// `macos/orbit` — revision is `<commit_40hex>`.
-    MacosOrbit,
-    /// Standalone Remote Control releases by source commit.
-    MacosRemoteControl,
-    /// `macos/technician` — revision is `<commit_40hex>`.
-    MacosTechnician,
-    /// `macos/chromium` — revision is `<cef_version>/<platform>`.
-    MacosChromium,
-    /// `linux/station` — revision is `<commit_40hex>`.
-    LinuxStation,
-    /// `static/<artifact_id>` — revision is `<version_or_sha>`.
-    Static(String),
+pub struct ArtifactKey {
+    namespace: ArtifactNamespace,
+    slug: String,
+}
+
+/// Validates an [`ArtifactKey`] slug: `^[a-z0-9][a-z0-9-]{0,63}$`, unconditionally refusing
+/// `"hub-backups"`.
+#[must_use]
+pub fn is_valid_artifact_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        && slug != "hub-backups"
 }
 
 /// Canonical immutable S3 object keys for one `(artifact_key, revision, filename)` release.
@@ -82,68 +119,171 @@ pub struct ReleaseObjectPaths {
 }
 
 impl ArtifactKey {
-    /// Parses a canonical `artifact_key` string (`macos/commander`, `macos/station`,
-    /// `macos/technician`, `macos/chromium`, `linux/station`, or `static/<artifact_id>`).
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
-            "macos/commander" => Ok(Self::MacosCommander),
-            "macos/station" => Ok(Self::MacosStation),
-            "macos/orbit" => Ok(Self::MacosOrbit),
-            "macos/remote-control" => Ok(Self::MacosRemoteControl),
-            "macos/technician" => Ok(Self::MacosTechnician),
-            "macos/chromium" => Ok(Self::MacosChromium),
-            "linux/station" => Ok(Self::LinuxStation),
-            other => {
-                if let Some(artifact_id) = other.strip_prefix("static/") {
-                    validate_segment(artifact_id, "artifact_id")?;
-                    Ok(Self::Static(artifact_id.to_owned()))
-                } else {
-                    Err(format!("unsupported release artifact_key {raw:?}"))
-                }
-            }
+    /// Constructs a validated [`ArtifactKey`] in `namespace` with `slug`.
+    pub fn new(namespace: ArtifactNamespace, slug: impl Into<String>) -> Result<Self, String> {
+        let slug = slug.into();
+        if !is_valid_artifact_slug(&slug) {
+            return Err(format!(
+                "invalid release artifact slug {slug:?} (expected ^[a-z0-9][a-z0-9-]{{0,63}}$ and not 'hub-backups')"
+            ));
         }
+        Ok(Self { namespace, slug })
+    }
+
+    /// Constructs a validated `macos/<slug>` artifact key.
+    pub fn macos(slug: impl Into<String>) -> Result<Self, String> {
+        Self::new(ArtifactNamespace::Macos, slug)
+    }
+
+    /// Constructs a validated `linux/<slug>` artifact key.
+    pub fn linux(slug: impl Into<String>) -> Result<Self, String> {
+        Self::new(ArtifactNamespace::Linux, slug)
+    }
+
+    /// Constructs a validated `static/<slug>` artifact key.
+    pub fn static_asset(slug: impl Into<String>) -> Result<Self, String> {
+        Self::new(ArtifactNamespace::Static, slug)
+    }
+
+    /// Built-in helper constructor for `macos/commander`.
+    #[must_use]
+    pub fn macos_commander() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Macos,
+            slug: "commander".to_owned(),
+        }
+    }
+
+    /// Built-in helper constructor for `macos/station`.
+    #[must_use]
+    pub fn macos_station() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Macos,
+            slug: "station".to_owned(),
+        }
+    }
+
+    /// Built-in helper constructor for `macos/orbit`.
+    #[must_use]
+    pub fn macos_orbit() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Macos,
+            slug: "orbit".to_owned(),
+        }
+    }
+
+    /// Built-in helper constructor for `macos/remote-control`.
+    #[must_use]
+    pub fn macos_remote_control() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Macos,
+            slug: "remote-control".to_owned(),
+        }
+    }
+
+    /// Built-in helper constructor for `macos/technician`.
+    #[must_use]
+    pub fn macos_technician() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Macos,
+            slug: "technician".to_owned(),
+        }
+    }
+
+    /// Built-in helper constructor for `macos/chromium`.
+    #[must_use]
+    pub fn macos_chromium() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Macos,
+            slug: "chromium".to_owned(),
+        }
+    }
+
+    /// Built-in helper constructor for `linux/station`.
+    #[must_use]
+    pub fn linux_station() -> Self {
+        Self {
+            namespace: ArtifactNamespace::Linux,
+            slug: "station".to_owned(),
+        }
+    }
+
+    /// Parses a canonical `artifact_key` string (`<namespace>/<slug>`, e.g. `macos/acme-app`,
+    /// `linux/station`, `static/docs-bundle`), unconditionally refusing `hub-backups`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw == "hub-backups" || raw.starts_with("hub-backups/") {
+            return Err(format!("refusing reserved hub-backups key {raw:?}"));
+        }
+        let Some((ns_str, slug)) = raw.split_once('/') else {
+            return Err(format!("unsupported release artifact_key {raw:?}"));
+        };
+        if slug.contains('/') {
+            return Err(format!("unsupported release artifact_key {raw:?}"));
+        }
+        let Some(namespace) = ArtifactNamespace::parse(ns_str) else {
+            return Err(format!("unsupported release artifact_key {raw:?}"));
+        };
+        Self::new(namespace, slug)
+    }
+
+    /// Returns this key's namespace.
+    #[must_use]
+    pub const fn namespace(&self) -> ArtifactNamespace {
+        self.namespace
+    }
+
+    /// Returns this key's validated slug.
+    #[must_use]
+    pub fn slug(&self) -> &str {
+        &self.slug
+    }
+
+    /// Returns whether this key is `macos/chromium` (which uses 2-segment `<cef_version>/<platform>` revisions).
+    #[must_use]
+    pub fn is_macos_chromium(&self) -> bool {
+        self.namespace == ArtifactNamespace::Macos && self.slug == "chromium"
+    }
+
+    /// Returns whether this key is `linux/station`.
+    #[must_use]
+    pub fn is_linux_station(&self) -> bool {
+        self.namespace == ArtifactNamespace::Linux && self.slug == "station"
     }
 
     /// Canonical string form used as the S3 prefix root and `release_publications.artifact_key`.
     #[must_use]
     pub fn as_str(&self) -> String {
-        match self {
-            Self::MacosCommander => "macos/commander".to_owned(),
-            Self::MacosStation => "macos/station".to_owned(),
-            Self::MacosOrbit => "macos/orbit".to_owned(),
-            Self::MacosRemoteControl => "macos/remote-control".to_owned(),
-            Self::MacosTechnician => "macos/technician".to_owned(),
-            Self::MacosChromium => "macos/chromium".to_owned(),
-            Self::LinuxStation => "linux/station".to_owned(),
-            Self::Static(id) => format!("static/{id}"),
-        }
+        format!("{}/{}", self.namespace.as_str(), self.slug)
     }
 
-    /// Number of path segments comprising a revision under this artifact key (2 for Chromium
-    /// `<cef_version>/<platform>`, 1 for all other families).
+    /// Number of path segments comprising a revision under this artifact key (2 for
+    /// `macos/chromium` `<cef_version>/<platform>`, 1 for all other keys).
     #[must_use]
-    pub const fn revision_depth(&self) -> usize {
-        match self {
-            Self::MacosChromium => 2,
-            Self::MacosCommander
-            | Self::MacosStation
-            | Self::MacosOrbit
-            | Self::MacosRemoteControl
-            | Self::MacosTechnician
-            | Self::LinuxStation
-            | Self::Static(_) => 1,
-        }
+    pub fn revision_depth(&self) -> usize {
+        if self.is_macos_chromium() { 2 } else { 1 }
     }
 
     /// Validates `revision` according to the immutable key layout for this artifact family.
     pub fn validate_revision(&self, revision: &str) -> Result<(), String> {
-        match self {
-            Self::MacosCommander
-            | Self::MacosStation
-            | Self::MacosOrbit
-            | Self::MacosRemoteControl
-            | Self::MacosTechnician
-            | Self::LinuxStation => {
+        if self.is_macos_chromium() {
+            let mut parts = revision.split('/');
+            let Some(cef_version) = parts.next() else {
+                return Err("chromium revision must be <cef_version>/<platform>".into());
+            };
+            let Some(platform) = parts.next() else {
+                return Err("chromium revision must be <cef_version>/<platform>".into());
+            };
+            if parts.next().is_some() {
+                return Err(
+                    "chromium revision must contain exactly <cef_version>/<platform>".into(),
+                );
+            }
+            validate_segment(cef_version, "cef_version")?;
+            validate_segment(platform, "platform")?;
+            return Ok(());
+        }
+        match self.namespace {
+            ArtifactNamespace::Macos | ArtifactNamespace::Linux => {
                 if !is_valid_source_commit(revision) {
                     return Err(format!(
                         "revision for {} must be a 40-character lowercase hex commit SHA",
@@ -152,25 +292,8 @@ impl ArtifactKey {
                 }
                 Ok(())
             }
-            Self::MacosChromium => {
-                let mut parts = revision.split('/');
-                let Some(cef_version) = parts.next() else {
-                    return Err("chromium revision must be <cef_version>/<platform>".into());
-                };
-                let Some(platform) = parts.next() else {
-                    return Err("chromium revision must be <cef_version>/<platform>".into());
-                };
-                if parts.next().is_some() {
-                    return Err(
-                        "chromium revision must contain exactly <cef_version>/<platform>".into(),
-                    );
-                }
-                validate_segment(cef_version, "cef_version")?;
-                validate_segment(platform, "platform")?;
-                Ok(())
-            }
-            Self::Static(artifact_id) => {
-                validate_segment(artifact_id, "artifact_id")?;
+            ArtifactNamespace::Static => {
+                validate_segment(&self.slug, "artifact_id")?;
                 validate_segment(revision, "version_or_sha")?;
                 Ok(())
             }

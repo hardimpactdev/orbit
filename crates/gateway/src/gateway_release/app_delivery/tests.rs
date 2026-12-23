@@ -133,12 +133,12 @@ async fn publish_commander_release(
         .await
         .expect("finish signing op");
 
-    let paths = ArtifactKey::MacosCommander
+    let paths = ArtifactKey::macos_commander()
         .object_paths(commit, "conn-commander-macos-arm64.zip")
         .expect("paths");
     let sign_op_id_str = sign_op.id.to_string();
     storage_config::record_publication(&NewPublication {
-        artifact_key: &ArtifactKey::MacosCommander.as_str(),
+        artifact_key: &ArtifactKey::macos_commander().as_str(),
         revision: commit,
         s3_prefix: &paths.prefix,
         archive_filename: "conn-commander-macos-arm64.zip",
@@ -187,6 +187,8 @@ async fn setup_macos_node(
                 known_roles: None,
                 capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
                 apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+                apple_signing_targets: Vec::new(),
+                app_install_targets: Vec::new(),
             },
         );
     }
@@ -200,13 +202,17 @@ async fn register_offline_signing_identity(gateway: &AppState, agent: &Arc<Agent
 }
 
 fn ok_install_receipt(order: &AppInstallOrder, previous_commit: Option<&str>) -> Value {
+    let app_name = order
+        .app
+        .as_builtin()
+        .map_or("Custom.app", ApprovedMacApp::app_name);
     serde_json::to_value(AppInstallReceipt {
-        app: order.app,
+        app: order.app.clone(),
         outcome: AppInstallOutcome::Installed,
         source_commit: order.source_commit.clone(),
         release_version: order.release_version.clone(),
         archive_sha256: order.expected_archive_sha256.clone(),
-        install_path: format!("/Applications/{}", order.app.app_name()),
+        install_path: format!("/Applications/{app_name}"),
         previous_commit: previous_commit.map(str::to_owned),
         running_relaunch_needed: false,
     })
@@ -807,12 +813,12 @@ async fn publish_station_release(
         .await
         .expect("finish station signing op");
 
-    let paths = ArtifactKey::MacosStation
+    let paths = ArtifactKey::macos_station()
         .object_paths(commit, "conn-station-macos-arm64.zip")
         .expect("station paths");
     let sign_op_id_str = sign_op.id.to_string();
     storage_config::record_publication(&NewPublication {
-        artifact_key: &ArtifactKey::MacosStation.as_str(),
+        artifact_key: &ArtifactKey::macos_station().as_str(),
         revision: commit,
         s3_prefix: &paths.prefix,
         archive_filename: "conn-station-macos-arm64.zip",
@@ -1109,7 +1115,10 @@ async fn a_terminal_station_install_failure_stops_station_delivery_to_every_mac_
         *attempts_c
             .lock()
             .unwrap()
-            .entry((node.to_owned(), order.app))
+            .entry((
+                node.to_owned(),
+                order.app.as_builtin().expect("builtin app"),
+            ))
             .or_default() += 1;
         if node == POLAR_HOST && order.app == ApprovedMacApp::Station {
             return Err(ActionError::coded(
@@ -1715,12 +1724,12 @@ async fn publish_orbit_release(
         .await
         .expect("finish orbit signing op");
 
-    let paths = ArtifactKey::MacosOrbit
+    let paths = ArtifactKey::macos_orbit()
         .object_paths(commit, "orbit-macos-arm64.zip")
         .expect("orbit paths");
     let sign_op_id_str = sign_op.id.to_string();
     storage_config::record_publication(&NewPublication {
-        artifact_key: &ArtifactKey::MacosOrbit.as_str(),
+        artifact_key: &ArtifactKey::macos_orbit().as_str(),
         revision: commit,
         s3_prefix: &paths.prefix,
         archive_filename: "orbit-macos-arm64.zip",
@@ -1911,12 +1920,12 @@ async fn record_station_publication(
     signing_operation: Option<Uuid>,
     published_at: DateTime<Utc>,
 ) {
-    let paths = ArtifactKey::MacosStation
+    let paths = ArtifactKey::macos_station()
         .object_paths(commit, "conn-station-macos-arm64.zip")
         .unwrap();
     let op = signing_operation.map(|id| id.to_string());
     storage_config::record_publication(&NewPublication {
-        artifact_key: &ArtifactKey::MacosStation.as_str(),
+        artifact_key: &ArtifactKey::macos_station().as_str(),
         revision: commit,
         s3_prefix: &paths.prefix,
         archive_filename: "conn-station-macos-arm64.zip",
