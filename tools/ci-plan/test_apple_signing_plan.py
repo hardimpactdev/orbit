@@ -760,6 +760,18 @@ class SelectionTests(unittest.TestCase):
                 "conn/apps/ios/scripts/ios_release.py",
                 {
                     "apple_sign_station": False,
+                    "apple_sign_technician": False,
+                    "apple_sign_commander": False,
+                    "apple_sign_orbit": False,
+                    "apple_sign_remote_control": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "crates/agent/src/macos/ios_release.py",
+                {
+                    "apple_sign_station": False,
                     "apple_sign_technician": True,
                     "apple_sign_commander": False,
                     "apple_sign_orbit": False,
@@ -931,7 +943,7 @@ class SelectionTests(unittest.TestCase):
 
 
         for path, expected in (
-            ("conn/apps/ios/scripts/ios_release.py", {"conn-ios", "lint", "macos-agent", "nats", "rust", "rust-clippy", "tooling"}),
+            ("crates/agent/src/macos/ios_release.py", {"lint", "macos-agent", "nats", "rust", "rust-clippy", "tooling"}),
             ("conn/apps/gpui/scripts/mini_sign_chromium_runtime.py", {"conn-gpui", "lint", "macos-agent", "nats", "rust", "rust-clippy"}),
         ):
             with self.subTest(embedded_agent_script=path):
