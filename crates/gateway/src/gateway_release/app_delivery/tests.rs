@@ -2803,6 +2803,17 @@ async fn enrolls_external_app_via_tools_with_team_anchor_and_honors_pin_and_drif
     let t0 = Utc::now();
     configure_s3_storage().await;
     register_offline_signing_identity(&gateway, &agent).await;
+    gateway.node_states.record_known_roles(
+        SIGNING_HOST,
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+            apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+            apple_signing_targets: vec!["sample-app".into()],
+            app_install_targets: vec![],
+            ios_delivery_targets: Default::default(),
+        },
+    );
 
     // External pipeline with NO `delivery.node_selector` — only explicitly enrolled `tools` rows
     // should receive it, and Team-ID trust-anchor nodes do NOT need per-app `app_install_targets`.
@@ -2926,6 +2937,11 @@ async fn enrolls_external_app_via_tools_with_team_anchor_and_honors_pin_and_drif
             .await
             .unwrap();
     let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert!(
+        r1.pipelines["sample-app"].errors.is_empty(),
+        "errors: {:?}",
+        r1.pipelines["sample-app"].errors
+    );
     assert_eq!(r1.pipelines["sample-app"].installed, vec![DELIVERY_HOST]);
     assert_eq!(dispatches.load(Ordering::SeqCst), 1);
 
