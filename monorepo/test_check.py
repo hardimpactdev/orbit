@@ -888,7 +888,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         files = sorted(str(p.relative_to(ROOT)) for p in (ROOT / TYPESCRIPT).rglob("*")
                        if p.is_file() and "node_modules" not in p.relative_to(ROOT / TYPESCRIPT).parts)
         self.assertTrue({f"{TYPESCRIPT}/check.sh", f"{TYPESCRIPT}/bun.lock", f"{TYPESCRIPT}/package.json",
-                         f"{TYPESCRIPT}/README.md", f"{TYPESCRIPT}/gateway-bridge.export.ts"} <= set(files))
+                         f"{TYPESCRIPT}/README.md", f"{TYPESCRIPT}/hub-bridge.export.ts"} <= set(files))
         for path in files:
             with self.subTest(path):
                 result = select(path)

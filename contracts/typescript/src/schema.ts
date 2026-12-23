@@ -6,7 +6,7 @@
 // one fails type checking instead of widening to `unknown`. A schema of annotations alone (such
 // as `Operation.result`, which a `node.action` may answer as an array) is any JSON value: `Json`,
 // never `unknown`.
-import { document, scope } from "../gateway-bridge.export.ts";
+import { document, scope } from "../hub-bridge.export.ts";
 
 type Doc = typeof document;
 type Components = Doc["components"];

@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@orbit/gateway-bridge-contract",
+      "name": "@orbit/hub-bridge-contract",
       "devDependencies": {
         "typescript": "5.9.3",
       },

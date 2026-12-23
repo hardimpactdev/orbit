@@ -14,5 +14,5 @@
     "skipLibCheck": true,
     "types": []
   },
-  "include": ["gateway-bridge.export.ts", "src/**/*.ts", "tests/**/*.ts"]
+  "include": ["hub-bridge.export.ts", "src/**/*.ts", "tests/**/*.ts"]
 }

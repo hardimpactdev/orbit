@@ -3,7 +3,7 @@
 // `"x-orbit-http-only": false` stays out. instance-wake (a write) must be among those, so
 // check.sh 4g refuses it on its method and not on the flag.
 import { readFileSync } from "node:fs";
-import { document, scope } from "../gateway-bridge.export.ts";
+import { document, scope } from "../hub-bridge.export.ts";
 
 const doc = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const same = (actual, expected, what) => {

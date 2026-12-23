@@ -28,7 +28,7 @@ package does not close that path: only the desktop can (see the hand-back).
 ## Files
 
 - `export.mjs` slices the eligible operations' path items and the components they reference out
-  of `docs/openapi.json` as JSON values. It writes `gateway-bridge.export.ts`, with no whole-document
+  of `docs/openapi.json` as JSON values. It writes `hub-bridge.export.ts`, with no whole-document
   sha256: an edit to an operation the export does not hold leaves it as it was. It refuses an eligible operation that does not publish `"x-orbit-http-only": false`
   (absent, `true` or not a boolean), or whose answers carry a secret-shaped field or set
   `Cache-Control`, and any eligible operation that is not a `GET`. A denied operation must fail
