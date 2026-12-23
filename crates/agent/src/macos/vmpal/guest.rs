@@ -199,6 +199,22 @@ const GUEST_CONN_CANDIDATES: Candidates<'static> = Candidates {
     legacy: GUEST_CONN_LEGACY_BINARY,
 };
 
+/// Resolve the same candidates locally inside the maintenance guest.
+#[cfg(target_os = "macos")]
+pub(in crate::macos) fn provider_server(home: &Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+    [
+        home.join(GUEST_CONN_CANDIDATES.home_relative),
+        GUEST_CONN_CANDIDATES.system.into(),
+        GUEST_CONN_CANDIDATES.legacy.into(),
+    ]
+    .into_iter()
+    .find(|p| {
+        p.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
+}
+
 /// A `/bin/sh -c` script, run as `sh -c <script> _ <args>...`, that execs the first candidate that is an executable
 /// regular file with the arguments verbatim, or exits 125 when none is. The arguments are never part of the script
 /// and never reach the shell's parser; only the fixed candidate paths are, single-quoted.
