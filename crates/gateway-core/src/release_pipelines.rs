@@ -1451,6 +1451,7 @@ archive_filename = "acme-cli.zip"
             apple_signing_team_id: None,
             apple_signing_targets: vec![],
             app_install_targets: vec!["acme-app".into()],
+            ios_delivery_targets: Default::default(),
         };
 
         let matching = NodeSelector {

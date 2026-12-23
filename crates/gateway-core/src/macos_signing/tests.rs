@@ -5117,6 +5117,7 @@ async fn resolves_generic_signing_node_by_advertised_target_and_selector_and_sig
                     apple_signing_team_id: Some("TEAM123456".into()),
                     apple_signing_targets: targets.iter().map(|t| (*t).to_owned()).collect(),
                     app_install_targets: vec![],
+                    ios_delivery_targets: Default::default(),
                 },
             );
             if online {
