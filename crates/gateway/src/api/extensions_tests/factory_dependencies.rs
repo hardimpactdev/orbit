@@ -283,7 +283,11 @@ async fn factory_observe_records_changed_findings_only_for_maintenance_projects(
         let (status, body) = patch_project(&s, json!({"maintenance":"on"})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let (status, task) = call(&s, Method::POST, "/api/v1/tasks", Some(json!({
-            "project_id":project_id, "title":"Update psr/log", "brief":"Update the dependency."
+            "project_id":project_id, "title":"Update psr/log", "brief":"Update the dependency.",
+            "objectives":[{
+                "id":"psr-log", "position":1, "title":"Update psr/log",
+                "verify_note":"Confirm composer.lock resolves the updated psr/log version."
+            }]
         }))).await;
         assert_eq!(status, StatusCode::CREATED, "{task}");
 
