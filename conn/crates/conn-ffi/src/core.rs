@@ -21,8 +21,8 @@ use tracing::warn;
 use crate::coalesce::SnapshotCoalescer;
 use crate::composer::{FfiComposerFile, FfiComposerLimits, FfiComposerTarget};
 use crate::model_picker::{
-    FfiModelPicker, FfiModelSave, PickerInput, PickerThread, SaveDecision, build_model_picker,
-    model_to_save,
+    FfiDraftModel, FfiModelPicker, FfiModelPickerTarget, FfiModelSave, PickerInput, PickerThread,
+    SaveDecision, build_model_picker, model_to_save,
 };
 use crate::types::{
     FfiApprovalDecision, FfiConnectionStatus, FfiCredential, FfiError, FfiSavedSession,
@@ -73,7 +73,7 @@ struct ThreadRunMeta {
 }
 
 struct LaunchDefaults {
-    model_selection: serde_json::Value,
+    model_selection: conn_contract::ModelSelection,
     runtime_mode: String,
     interaction_mode: String,
 }
@@ -181,7 +181,8 @@ enum PumpControl {
     },
     ResolveLaunchDefaults {
         project_id: String,
-        reply: oneshot::Sender<LaunchDefaults>,
+        selection: Option<FfiDraftModel>,
+        reply: oneshot::Sender<Result<LaunchDefaults, FfiError>>,
     },
     ApplyLaunchedThread {
         thread_id: String,
@@ -195,14 +196,14 @@ enum PumpControl {
     },
     ActiveRemoteChildren(oneshot::Sender<Vec<String>>),
     ModelPicker {
-        thread_id: String,
+        target: FfiModelPickerTarget,
         query: String,
         toggled: Vec<String>,
         pending: Option<(String, String)>,
         reply: oneshot::Sender<FfiModelPicker>,
     },
     ModelSave {
-        thread_id: String,
+        target: FfiModelPickerTarget,
         instance_id: String,
         model: String,
         changes: std::collections::HashMap<String, String>,
@@ -211,7 +212,7 @@ enum PumpControl {
     #[cfg(test)]
     Stats(oneshot::Sender<PumpStats>),
     PlanWorkspaceScan {
-        thread_id: String,
+        target: FfiModelPickerTarget,
         now_ms: i64,
         reply: oneshot::Sender<WorkspaceScanStep>,
     },
@@ -440,9 +441,31 @@ impl ConnCore {
         })
     }
 
+    async fn model_save(
+        &self,
+        target: FfiModelPickerTarget,
+        instance_id: String,
+        model: String,
+        changes: HashMap<String, String>,
+    ) -> Result<SaveDecision, FfiError> {
+        self.ensure_connected()?;
+        let (reply, rx) = oneshot::channel();
+        self.ctrl_tx
+            .send(PumpControl::ModelSave {
+                target,
+                instance_id,
+                model,
+                changes,
+                reply,
+            })
+            .map_err(|_| FfiError::Closed)?;
+        rx.await.map_err(|_| FfiError::Closed)
+    }
+
     async fn launch_with_files(
         &self,
         project_id: String,
+        selection: Option<FfiDraftModel>,
         text: String,
         key: &str,
         attachments: &[conn_contract::ChatAttachment],
@@ -453,10 +476,11 @@ impl ConnCore {
         self.ctrl_tx
             .send(PumpControl::ResolveLaunchDefaults {
                 project_id: project_id.clone(),
+                selection,
                 reply: defaults_tx,
             })
             .map_err(|_| FfiError::Closed)?;
-        let defaults = defaults_rx.await.map_err(|_| FfiError::Closed)?;
+        let defaults = defaults_rx.await.map_err(|_| FfiError::Closed)??;
 
         let thread_id = format!("thread-{key}");
         let mut payload = conn_client::commands::launch_thread_payload(
@@ -464,7 +488,7 @@ impl ConnCore {
             &project_id,
             &text,
             attachments,
-            defaults.model_selection,
+            conn_contract::to_json(&defaults.model_selection),
             &defaults.runtime_mode,
             &defaults.interaction_mode,
             WorkspaceStrategyChoice::Local,
@@ -1283,12 +1307,15 @@ impl ConnCore {
             let attachments: Vec<conn_contract::ChatAttachment> =
                 ready.into_iter().map(|upload| upload.attachment).collect();
             match target {
-                FfiComposerTarget::New { project_id } => {
+                FfiComposerTarget::New {
+                    project_id,
+                    selection,
+                } => {
                     let project = match project_id {
                         Some(id) => id,
                         None => self.ensure_scratch_project().await?,
                     };
-                    self.launch_with_files(project, text, &key, &attachments)
+                    self.launch_with_files(project, selection, text, &key, &attachments)
                         .await
                 }
                 FfiComposerTarget::Reply { thread_id, mode } => {
@@ -1429,12 +1456,12 @@ impl ConnCore {
         self.call_json("vcs.init", payload).await.map(|_| ())
     }
 
-    /// The composer's model chip and the thread settings sheet's model list for `thread_id`.
+    /// The composer's model chip and the thread settings sheet's model list for a thread or draft.
     /// `toggled` holds the sections the user folded or unfolded; `pending` is the row tapped but
     /// not saved yet, as `(instance_id, model)`.
     pub async fn model_picker(
         &self,
-        thread_id: String,
+        target: FfiModelPickerTarget,
         query: String,
         toggled: Vec<String>,
         pending_instance_id: Option<String>,
@@ -1443,7 +1470,7 @@ impl ConnCore {
         let (reply, rx) = oneshot::channel();
         let pending = pending_instance_id.zip(pending_model);
         let sent = self.ctrl_tx.send(PumpControl::ModelPicker {
-            thread_id,
+            target,
             query,
             toggled,
             pending,
@@ -1480,18 +1507,10 @@ impl ConnCore {
         model: String,
         changes: std::collections::HashMap<String, String>,
     ) -> Result<FfiModelSave, FfiError> {
-        self.ensure_connected()?;
-        let (reply, rx) = oneshot::channel();
-        self.ctrl_tx
-            .send(PumpControl::ModelSave {
-                thread_id: thread_id.clone(),
-                instance_id,
-                model,
-                changes,
-                reply,
-            })
-            .map_err(|_| FfiError::Closed)?;
-        match rx.await.map_err(|_| FfiError::Closed)? {
+        let target = FfiModelPickerTarget::Thread {
+            thread_id: thread_id.clone(),
+        };
+        match self.model_save(target, instance_id, model, changes).await? {
             SaveDecision::Unchanged => Ok(FfiModelSave::Unchanged),
             SaveDecision::Unavailable => Ok(FfiModelSave::Unavailable),
             SaveDecision::NotReady => Ok(FfiModelSave::NotReady),
@@ -1513,6 +1532,27 @@ impl ConnCore {
         }
     }
 
+    /// Validate a local edit without creating a project, opening a thread or dispatching.
+    /// Returns no choice if the catalog no longer allows the edit.
+    ///
+    /// # Errors
+    /// Returns [`FfiError::Closed`] if disconnected.
+    pub async fn save_draft_model(
+        &self,
+        project_id: Option<String>,
+        selection: Option<FfiDraftModel>,
+        instance_id: String,
+        model: String,
+        changes: HashMap<String, String>,
+    ) -> Result<Option<FfiDraftModel>, FfiError> {
+        let target = FfiModelPickerTarget::Draft {
+            project_id,
+            selection,
+        };
+        let decision = self.model_save(target, instance_id, model, changes).await?;
+        Ok(FfiDraftModel::from_decision(decision))
+    }
+
     /// Keeps the thread's workspace catalog fresh while the model picker is open
     /// (`ProviderWorkspaceSnapshotScan`): asks the server to scan the thread's provider in the
     /// thread's cwd when that snapshot is missing, pending or expired, at most once per TTL, with a
@@ -1523,16 +1563,16 @@ impl ConnCore {
     /// # Errors
     ///
     /// Returns [`FfiError::Closed`] if disconnected.
-    pub async fn scan_thread_workspace_models(
+    pub async fn scan_workspace_models(
         &self,
-        thread_id: String,
+        target: FfiModelPickerTarget,
     ) -> Result<Option<u64>, FfiError> {
         self.ensure_connected()?;
         let now_ms = now_epoch_ms();
         let (reply, rx) = oneshot::channel();
         self.ctrl_tx
             .send(PumpControl::PlanWorkspaceScan {
-                thread_id,
+                target,
                 now_ms,
                 reply,
             })
@@ -1773,6 +1813,7 @@ impl ConnCore {
     ) -> Result<String, FfiError> {
         self.launch_with_files(
             project_id,
+            None,
             text,
             &conn_client::commands::new_thread_id(),
             &[],
@@ -2032,24 +2073,48 @@ impl PumpState {
         }
     }
 
-    /// The thread a model picker serves: its shell row, else the live record of its opened
-    /// thread state (current through `thread.model-selection-updated` and the like). `None` while
-    /// neither is known: the scope is not ready, never empty.
-    fn picker_thread(&self, thread_id: &str) -> Option<PickerThread> {
-        let thread = self
-            .shell
-            .find_thread(thread_id)
-            .map(PickerThread::from_shell)
-            .or_else(|| {
-                self.thread(thread_id)?
-                    .thread()
-                    .map(PickerThread::from_projection)
-            })?;
-        Some(thread.or_project_root(|project_id| {
-            self.shell
-                .project(project_id)
-                .map(|project| project.workspace_root.clone())
-        }))
+    fn project_root(&self, id: &str) -> Option<String> {
+        self.shell.project(id).map(|p| p.workspace_root.clone())
+    }
+
+    /// General has no project (and thus no default) until Send resolves scratch.
+    fn draft_thread(
+        &self,
+        project_id: Option<String>,
+        selection: Option<&FfiDraftModel>,
+    ) -> PickerThread {
+        let defaults = project_id
+            .as_deref()
+            .filter(|id| selection.is_none() && self.shell.project(id).is_some())
+            .map(|id| self.resolve_launch_defaults(id));
+        PickerThread::draft(
+            project_id,
+            selection,
+            defaults.as_ref().map(|d| &d.model_selection),
+        )
+        .or_project_root(|id| self.project_root(id))
+    }
+
+    /// An existing thread waits for its shell row or live detail before offering models.
+    fn picker_thread(&self, target: FfiModelPickerTarget) -> Option<PickerThread> {
+        let thread = match target {
+            FfiModelPickerTarget::Draft {
+                project_id,
+                selection,
+            } => {
+                return Some(self.draft_thread(project_id, selection.as_ref()));
+            }
+            FfiModelPickerTarget::Thread { ref thread_id } => self
+                .shell
+                .find_thread(thread_id)
+                .map(PickerThread::from_shell)
+                .or_else(|| {
+                    self.thread(thread_id)?
+                        .thread()
+                        .map(PickerThread::from_projection)
+                })?,
+        };
+        Some(thread.or_project_root(|id| self.project_root(id)))
     }
 
     /// The catalog of what the thread may pick (conn-state's `thread_catalog`).
@@ -2059,7 +2124,11 @@ impl PumpState {
 
     /// `planProviderWorkspaceSnapshotRefresh` for the thread's provider and cwd. Nothing is asked
     /// before the provider list arrives.
-    fn plan_workspace_scan(&mut self, thread_id: &str, now_ms: i64) -> WorkspaceScanStep {
+    fn plan_workspace_scan(
+        &mut self,
+        target: FfiModelPickerTarget,
+        now_ms: i64,
+    ) -> WorkspaceScanStep {
         let idle = WorkspaceScanStep {
             request: None,
             recheck_at_ms: None,
@@ -2067,7 +2136,7 @@ impl PumpState {
         if !self.server_config.is_loaded() {
             return idle;
         }
-        let Some(thread) = self.picker_thread(thread_id) else {
+        let Some(thread) = self.picker_thread(target) else {
             return idle;
         };
         let (Some(instance_id), Some(cwd)) = (thread.instance_id, thread.cwd) else {
@@ -2131,6 +2200,25 @@ impl PumpState {
         }
     }
 
+    fn resolve_launch(
+        &self,
+        project_id: String,
+        selection: Option<FfiDraftModel>,
+    ) -> Result<LaunchDefaults, FfiError> {
+        let mut defaults = self.resolve_launch_defaults(&project_id);
+        if let Some(saved) = selection {
+            let thread = self.draft_thread(Some(project_id), Some(&saved));
+            defaults.model_selection = saved
+                .validated_selection(&self.catalog_for(&thread))
+                .ok_or_else(|| FfiError::InvalidInput {
+                    message:
+                        "Model or settings unavailable for this project. Check your selection."
+                            .into(),
+                })?;
+        }
+        Ok(defaults)
+    }
+
     fn resolve_launch_defaults(&self, project_id: &str) -> LaunchDefaults {
         let template = self.shell.threads_for_project(project_id).next();
         let model_selection = self
@@ -2145,8 +2233,13 @@ impl PumpState {
                     .first()
                     .map(|t| &t.model_selection)
             })
-            .map(conn_contract::to_json)
-            .unwrap_or_else(|| json!({ "instanceId": "claudeAgent", "model": "haiku" }));
+            .cloned()
+            .unwrap_or_else(|| conn_contract::ModelSelection {
+                provider: None,
+                instance_id: Some(Some(json!("claudeAgent"))),
+                model: json!("haiku"),
+                options: None,
+            });
 
         let runtime_mode = template
             .map(|t| conn_contract::to_json(&t.runtime_mode))
@@ -2382,9 +2475,12 @@ impl PumpState {
                 let _ = reply.send(files);
                 true
             }
-            PumpControl::ResolveLaunchDefaults { project_id, reply } => {
-                let defaults = self.resolve_launch_defaults(&project_id);
-                let _ = reply.send(defaults);
+            PumpControl::ResolveLaunchDefaults {
+                project_id,
+                selection,
+                reply,
+            } => {
+                let _ = reply.send(self.resolve_launch(project_id, selection));
                 true
             }
             PumpControl::ApplyLaunchedThread {
@@ -2417,13 +2513,13 @@ impl PumpState {
                 true
             }
             PumpControl::ModelPicker {
-                thread_id,
+                target,
                 query,
                 toggled,
                 pending,
                 reply,
             } => {
-                let picker = match self.picker_thread(&thread_id) {
+                let picker = match self.picker_thread(target) {
                     Some(thread) => {
                         let input = PickerInput {
                             query: &query,
@@ -2444,13 +2540,13 @@ impl PumpState {
                 true
             }
             PumpControl::ModelSave {
-                thread_id,
+                target,
                 instance_id,
                 model,
                 changes,
                 reply,
             } => {
-                let decision = match self.picker_thread(&thread_id) {
+                let decision = match self.picker_thread(target) {
                     Some(thread) => model_to_save(
                         &self.catalog_for(&thread),
                         &thread,
@@ -2464,11 +2560,11 @@ impl PumpState {
                 true
             }
             PumpControl::PlanWorkspaceScan {
-                thread_id,
+                target,
                 now_ms,
                 reply,
             } => {
-                let step = self.plan_workspace_scan(&thread_id, now_ms);
+                let step = self.plan_workspace_scan(target, now_ms);
                 let _ = reply.send(step);
                 true
             }
@@ -4231,6 +4327,16 @@ mod tests {
     }
 
     fn picker_server() -> Result<PickerServer, Box<dyn std::error::Error>> {
+        picker_server_with_accounts(
+            provider_json("codex", json!({})),
+            provider_json("codex_work", json!({})),
+        )
+    }
+
+    fn picker_server_with_accounts(
+        codex: serde_json::Value,
+        work: serde_json::Value,
+    ) -> Result<PickerServer, Box<dyn std::error::Error>> {
         let server_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -4240,8 +4346,8 @@ mod tests {
         ))?;
         let base_settings = config["config"]["settings"].clone();
         config["config"]["providers"] = json!([
-            provider_json("codex", json!({})),
-            provider_json("codex_work", json!({})),
+            codex,
+            work,
             provider_json("ag-work", json!({"driver": "antigravity"}))
         ]);
         config["config"]["settings"] = picker_settings(&base_settings, false);
@@ -4325,6 +4431,7 @@ mod tests {
                                             "id": "p1",
                                             "title": "Demo",
                                             "workspaceRoot": "/tmp/demo",
+                                            "defaultModelSelection": {"instanceId":"codex","model":"model-a"},
                                             "scripts": [],
                                             "createdAt": "2026-11-22T10:00:00Z",
                                             "updatedAt": "2026-11-22T10:00:00Z",
@@ -4381,12 +4488,20 @@ mod tests {
                                     },
                                 );
                             }
-                            "server.refreshProviders" | "orchestration.dispatchCommand" => {
+                            TAG_ENSURE_SCRATCH | TAG_LAUNCH_THREAD | TAG_REFRESH_PROVIDERS | "orchestration.dispatchCommand" => {
                                 let _ = calls_tx.send(MockRpcCall {
                                     tag: req.tag.clone(),
                                     payload: req.payload.clone(),
                                 });
-                                let exit = if req.tag == "server.refreshProviders" {
+                                let exit = if req.tag == TAG_ENSURE_SCRATCH {
+                                    Exit::success(json!({"projectId":"p1"}))
+                                } else if req.tag == TAG_LAUNCH_THREAD {
+                                    let mut projection = thread_snapshot["projection"].clone();
+                                    projection["thread"]["id"] = req.payload["threadId"].clone();
+                                    projection["thread"]["modelSelection"] = req.payload["modelSelection"].clone();
+                                    Exit::success(json!({"threadId":req.payload["threadId"], "projection":projection,
+                                                        "resumed":false, "sequence":42}))
+                                } else if req.tag == TAG_REFRESH_PROVIDERS {
                                     Exit::success(pending_reply.clone())
                                 } else if req.payload["threadId"] == "switch-busy" {
                                     Exit::fail(json!({
@@ -4431,6 +4546,304 @@ mod tests {
         })
     }
 
+    impl PickerServer {
+        fn for_draft() -> Self {
+            // Keep the older peer fixture unclassified. Once a provider reports a
+            // family, its unclassified models become search-only.
+            let controls = json!([
+                {"type":"select","id":"reasoningEffort","label":"Effort","options":[
+                    {"id":"low","label":"Low","isDefault":true},{"id":"high","label":"High"}
+                ]},
+                {"type":"boolean","id":"fastMode","label":"Fast"}
+            ]);
+            let mut codex = provider_json("codex", json!({}));
+            codex["models"][0]["capabilities"] = json!({"optionDescriptors":controls});
+            codex["models"].as_array_mut().expect("models").push(json!({
+                "slug":"nova-2","name":"Nova 2","isCustom":false,
+                "capabilities":{"family":{"key":"nova","label":"Nova","version":"2"},
+                                "optionDescriptors":controls}
+            }));
+            let mut work = provider_json("codex_work", json!({}));
+            work["models"][1]["capabilities"] = json!({"optionDescriptors":controls});
+            let server = picker_server_with_accounts(codex, work).expect("picker server");
+            assert!(server.listener.wait_for(Duration::from_secs(5), |s| {
+                s.providers_changed > 0 && s.shells.last().is_some_and(|sh| sh.synchronized)
+            }));
+            server
+        }
+
+        fn browse(
+            &self,
+            project: Option<&str>,
+            selection: Option<FfiDraftModel>,
+            query: &str,
+        ) -> FfiModelPicker {
+            futures::executor::block_on(self.core.model_picker(
+                FfiModelPickerTarget::Draft {
+                    project_id: project.map(str::to_owned),
+                    selection,
+                },
+                query.into(),
+                vec![],
+                None,
+                None,
+            ))
+        }
+
+        fn save(
+            &self,
+            project: Option<&str>,
+            selection: Option<FfiDraftModel>,
+            instance: &str,
+            model: &str,
+            changes: &[(&str, &str)],
+        ) -> Option<FfiDraftModel> {
+            futures::executor::block_on(
+                self.core.save_draft_model(
+                    project.map(str::to_owned),
+                    selection,
+                    instance.into(),
+                    model.into(),
+                    changes
+                        .iter()
+                        .map(|(id, v)| (id.to_string(), v.to_string()))
+                        .collect(),
+                ),
+            )
+            .expect("save decision")
+        }
+
+        fn submit(
+            &self,
+            project: Option<&str>,
+            selection: Option<FfiDraftModel>,
+        ) -> Result<String, FfiError> {
+            futures::executor::block_on(self.core.submit_composer(
+                FfiComposerTarget::New {
+                    project_id: project.map(str::to_owned),
+                    selection,
+                },
+                "draft-key".into(),
+                "First turn".into(),
+                vec![],
+            ))
+        }
+
+        fn launch(
+            &mut self,
+            project: Option<&str>,
+            selection: Option<FfiDraftModel>,
+        ) -> serde_json::Value {
+            assert!(
+                self.calls_rx.try_recv().is_err(),
+                "browsing and saving are local"
+            );
+            assert_eq!(
+                self.submit(project, selection).expect("launch"),
+                "thread-draft-key"
+            );
+            if project.is_none() {
+                assert_eq!(
+                    self.calls_rx.try_recv().expect("scratch").tag,
+                    TAG_ENSURE_SCRATCH
+                );
+            }
+            let launch = self.calls_rx.try_recv().expect("one launch");
+            assert_eq!(launch.tag, TAG_LAUNCH_THREAD);
+            assert_eq!(launch.payload["projectId"], "p1");
+            assert_eq!(launch.payload["commandId"], "draft-key");
+            assert_eq!(launch.payload["initialMessage"]["text"], "First turn");
+            assert!(self.calls_rx.try_recv().is_err(), "no follow-up patch");
+            launch.payload["modelSelection"].clone()
+        }
+    }
+
+    #[test]
+    fn draft_picker_defaults_match_launch_and_general_waits_for_scratch() {
+        for project in [None, Some("p1")] {
+            let mut server = PickerServer::for_draft();
+            server.open("switch-completed");
+            let picker = server.browse(project, None, "");
+            assert!(picker.loaded && !picker.sections.is_empty());
+            assert_eq!(picker.selected_label.as_deref(), project.map(|_| "Model A"));
+            assert_eq!(
+                picker.editing_row.map(|r| r.model),
+                project.map(|_| "model-a".to_owned())
+            );
+            assert_eq!(
+                server.launch(project, None),
+                json!({"instanceId":"codex","model":"model-a"})
+            );
+        }
+    }
+
+    #[test]
+    fn draft_picker_pin_survives_reopen_and_effort_only_edit_on_first_turn() {
+        for project in [None, Some("p1")] {
+            let mut server = PickerServer::for_draft();
+            let picker = server.browse(project, None, "nova-2");
+            let row = picker
+                .sections
+                .iter()
+                .flat_map(|s| &s.models)
+                .next()
+                .expect("search pin");
+            assert_eq!(row.model, "nova-2");
+            let pin = server
+                .save(
+                    project,
+                    None,
+                    &row.instance_id,
+                    &row.model,
+                    &[("fastMode", "true")],
+                )
+                .expect("pin");
+            let reopened = server.browse(project, Some(pin.clone()), "");
+            assert_eq!(reopened.selected_label.as_deref(), Some("Nova"));
+            assert_eq!(reopened.selected_version.as_deref(), Some("2"));
+            let edit = reopened.editing_row.expect("applied pin");
+            assert_eq!(edit.model, "nova-2");
+            assert!(
+                edit.controls
+                    .iter()
+                    .any(|c| c.id == "fastMode" && c.current == "true")
+            );
+            let saved = server
+                .save(
+                    project,
+                    Some(pin),
+                    &edit.instance_id,
+                    &edit.model,
+                    &[("reasoningEffort", "high")],
+                )
+                .expect("effort");
+            let selection = server.launch(project, Some(saved));
+            assert_eq!(selection["instanceId"], "codex");
+            assert_eq!(selection["model"], "nova-2");
+            assert_eq!(
+                selection["options"],
+                json!([{"id":"fastMode","value":true},{"id":"reasoningEffort","value":"high"}])
+            );
+        }
+    }
+
+    #[test]
+    fn draft_picker_scans_only_a_resolved_workspace_and_uses_the_enabled_account() {
+        let mut server = PickerServer::for_draft();
+        let scan = |project_id| {
+            futures::executor::block_on(server.core.scan_workspace_models(
+                FfiModelPickerTarget::Draft {
+                    project_id,
+                    selection: None,
+                },
+            ))
+            .expect("plan scan")
+        };
+        assert_eq!(scan(None), None);
+        assert!(server.calls_rx.try_recv().is_err());
+        assert!(scan(Some("p1".into())).is_some());
+        let refresh = server.calls_rx.try_recv().expect("scoped scan");
+        assert_eq!(refresh.tag, TAG_REFRESH_PROVIDERS);
+        assert_eq!(refresh.payload["cwd"], "/tmp/demo");
+        assert_eq!(refresh.payload["instanceId"], "codex");
+
+        // The fixture publishes a settings change enabling the work account in p1.
+        server.core.open_thread("t-del".into());
+        assert!(server.listener.wait_for(Duration::from_secs(5), |s| {
+            s.providers_changed > 1 && s.deleted.iter().any(|id| id == "t-del")
+        }));
+        let choice = server
+            .save(
+                Some("p1"),
+                None,
+                "codex_work",
+                "model-b",
+                &[("reasoningEffort", "high")],
+            )
+            .expect("enabled account");
+        assert_eq!(
+            server.launch(Some("p1"), Some(choice)),
+            json!({
+                "instanceId": "codex_work", "model": "model-b",
+                "options": [{"id":"reasoningEffort","value":"high"}]
+            })
+        );
+    }
+
+    #[test]
+    fn draft_picker_validates_project_instance_and_rechecks_after_scratch() {
+        let mut server = PickerServer::for_draft();
+        assert!(
+            server
+                .save(Some("p1"), None, "codex_work", "model-b", &[])
+                .is_none()
+        );
+        assert!(
+            server
+                .save(None, None, "codex_work", "model-a", &[])
+                .is_none()
+        );
+        let saved = server
+            .save(None, None, "codex_work", "model-b", &[])
+            .expect("globally offered");
+        assert!(server.calls_rx.try_recv().is_err());
+        let error = server
+            .submit(None, Some(saved))
+            .expect_err("disabled in resolved scratch");
+        assert!(
+            matches!(error, FfiError::InvalidInput { message } if message.contains("unavailable"))
+        );
+        assert_eq!(
+            server.calls_rx.try_recv().expect("resolved scratch").tag,
+            TAG_ENSURE_SCRATCH
+        );
+        assert!(
+            server.calls_rx.try_recv().is_err(),
+            "never launch with a fallback"
+        );
+    }
+
+    #[test]
+    fn draft_picker_rejects_stale_options_without_exposing_values() {
+        let mut server = PickerServer::for_draft();
+        let private = "synthetic-private-choice";
+        assert!(
+            server
+                .save(
+                    Some("p1"),
+                    None,
+                    "codex",
+                    "model-a",
+                    &[("reasoningEffort", private)]
+                )
+                .is_none()
+        );
+        let mut saved = server
+            .save(
+                Some("p1"),
+                None,
+                "codex",
+                "model-a",
+                &[("reasoningEffort", "high")],
+            )
+            .expect("effort-only change");
+        saved.options.insert(
+            "reasoningEffort".into(),
+            crate::FfiModelValue::Choice {
+                value: private.into(),
+            },
+        );
+        assert!(!format!("{saved:?}").contains(private));
+        let error = server
+            .submit(Some("p1"), Some(saved))
+            .expect_err("stale setting");
+        assert!(!format!("{error:?}").contains(private));
+        assert!(
+            matches!(error, FfiError::InvalidInput { message } if message.contains("unavailable"))
+        );
+        assert!(server.calls_rx.try_recv().is_err());
+    }
+
     /// A thread opened by link (no shell row) keeps its project's provider switches; a scan that
     /// comes back pending returns its cooldown deadline; a project-only enablement change and a
     /// `thread.deleted` reach the listener.
@@ -4457,7 +4870,9 @@ mod tests {
 
         // Before the thread's detail arrives its scope is unknown: loading, and Save sends nothing.
         let early = futures::executor::block_on(core.model_picker(
-            "t-link".to_owned(),
+            FfiModelPickerTarget::Thread {
+                thread_id: "t-link".to_owned(),
+            },
             String::new(),
             vec!["codex_work".to_owned()],
             None,
@@ -4489,7 +4904,9 @@ mod tests {
         );
         let offered = |core: &ConnCore| -> Vec<String> {
             futures::executor::block_on(core.model_picker(
-                "t-link".to_owned(),
+                FfiModelPickerTarget::Thread {
+                    thread_id: "t-link".to_owned(),
+                },
                 String::new(),
                 vec!["codex_work".to_owned()],
                 None,
@@ -4516,8 +4933,11 @@ mod tests {
             "Save refuses the project-disabled model"
         );
 
-        let recheck =
-            futures::executor::block_on(core.scan_thread_workspace_models("t-link".to_owned()))?;
+        let recheck = futures::executor::block_on(core.scan_workspace_models(
+            FfiModelPickerTarget::Thread {
+                thread_id: "t-link".to_owned(),
+            },
+        ))?;
         assert_eq!(
             recheck,
             Some(u64::try_from(WORKSPACE_SCAN_RETRY_COOLDOWN_MS)?),
@@ -4570,7 +4990,9 @@ mod tests {
             "the header follows the model event"
         );
         let picker = futures::executor::block_on(core.model_picker(
-            "t-link".to_owned(),
+            FfiModelPickerTarget::Thread {
+                thread_id: "t-link".to_owned(),
+            },
             String::new(),
             Vec::new(),
             None,
@@ -4615,7 +5037,9 @@ mod tests {
         for id in ["switch-new", "switch-completed"] {
             server.open(id);
             let picker = futures::executor::block_on(server.core.model_picker(
-                id.into(),
+                FfiModelPickerTarget::Thread {
+                    thread_id: id.into(),
+                },
                 String::new(),
                 Vec::new(),
                 None,

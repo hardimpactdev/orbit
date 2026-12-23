@@ -147,6 +147,8 @@ final class CoreStore {
     @ObservationIgnored var resolveAgentLink: (@MainActor (FfiAgentLinkTarget) async throws -> FfiAgentLinkDisposition)?
     /// Bumped whenever the server's provider list changes; model pickers re-read on it.
     private(set) var providersRevision = 0
+    // Project defaults can change without changing any visible inbox fields.
+    private(set) var draftScopeRevision = 0
     @ObservationIgnored private var drafts: [ComposerDraftKey: ComposerDraft] = [:]
     /// The files of replies still uploading, by their pending attachment id (`pending:<key>:<n>`),
     /// so the pending row shows them and their copies live until the upload has read them.
@@ -154,7 +156,8 @@ final class CoreStore {
 
     func composerDraft(_ key: ComposerDraftKey, initialText: String = "") -> ComposerDraft {
         if let existing = drafts[key] { return existing }
-        let draft = ComposerDraft(text: initialText)
+        let projectId: String? = if case let .new(id, _) = key { id } else { nil }
+        let draft = ComposerDraft(text: initialText, projectId: projectId)
         draft.uploads = uploads
         drafts[key] = draft
         return draft
@@ -348,6 +351,13 @@ final class CoreStore {
         case let .failed(message, detail, _): .failed(message: message, detail: detail)
         default: nil
         }
+    }
+
+    init(scope: String, session: ConnSession) {
+        self.scope = scope
+        self.publications = InboxPublications()
+        self.session = session
+        handleState(session.state())
     }
 
     init(scope: String = "", deferOrbit: Bool = false, publications: InboxPublications = InboxPublications()) {
@@ -819,19 +829,30 @@ final class CoreStore {
 
     /// The composer's model chip and the thread settings sheet's model list.
     func modelPicker(
-        threadId: String,
+        target: FfiModelPickerTarget,
         query: String = "",
         toggled: [String] = [],
         pending: (instanceId: String, model: String)? = nil
     ) async -> FfiModelPicker? {
         guard let core else { return nil }
         return await core.modelPicker(
-            threadId: threadId,
+            target: target,
             query: query,
             toggled: toggled,
             pendingInstanceId: pending?.instanceId,
             pendingModel: pending?.model
         )
+    }
+
+    /// Save only after the core confirms the choice in this draft's current catalog.
+    func saveDraftModel(_ draft: ComposerDraft, instanceId: String, model: String, changes: [String: String]) async -> FfiModelSave {
+        guard let core, status == .connected, !draft.locked else { return .unavailable }
+        let target = draft.pickerTarget
+        guard let choice = try? await core.saveDraftModel(
+            projectId: draft.projectId, selection: draft.selection,
+            instanceId: instanceId, model: model, changes: changes
+        ), !Task.isCancelled, draft.saveModel(choice, for: target) else { return .unavailable }
+        return .saved
     }
 
     /// Save in the thread settings sheet. `.unavailable` means the catalog dropped the pick and
@@ -849,9 +870,9 @@ final class CoreStore {
     /// Asks the server once for the models of the thread's provider in the thread's cwd.
     /// Keeps the thread's workspace models fresh while the picker is open; the core decides
     /// whether to scan. Returns milliseconds until it wants to be asked again, if ever.
-    func scanThreadWorkspaceModels(threadId: String) async -> UInt64? {
+    func scanWorkspaceModels(target: FfiModelPickerTarget) async -> UInt64? {
         guard let core else { return nil }
-        return (try? await core.scanThreadWorkspaceModels(threadId: threadId)) ?? nil
+        return (try? await core.scanWorkspaceModels(target: target)) ?? nil
     }
 
     func followUpSteers(_ threadId: String) -> Bool {
@@ -1434,12 +1455,13 @@ final class CoreStore {
         guard session?.state().connectionId == connectionId else { return }
         publications.submit(scope: scope) { [weak self] in
             guard let self, let snapshot = session?.publishedShell(connectionId: connectionId) else { return }
+            draftScopeRevision &+= 1
             setShell(snapshot)
             updateWorkspaceVisibility()
         }
     }
 
-    fileprivate func handleThread(_ snapshot: FfiThreadSnapshot, connectionId: UInt64) {
+    func handleThread(_ snapshot: FfiThreadSnapshot, connectionId: UInt64) {
         guard session?.state().connectionId == connectionId else { return }
         // An equal snapshot would still re-run every view that reads the thread.
         if openThreadId == snapshot.threadId, openThread == nil { perfMark(stage: "swift.first_open_snapshot") }

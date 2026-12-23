@@ -19,7 +19,11 @@ final class ComposerDraft {
     }
     /// Starts each file's upload as it joins the draft (the store's `ComposerUploads`).
     @ObservationIgnored var uploads: ComposerUploads?
-    var projectOverride: (id: String?, title: String)? { didSet { renewKey() } }
+    private(set) var projectId: String?
+    private(set) var projectTitle: String?
+    private(set) var selection: FfiDraftModel?
+    private(set) var model = ComposerModel.draftDefault
+
     private(set) var key = UUID().uuidString
     private var discarded = false
     var sending = false
@@ -32,9 +36,42 @@ final class ComposerDraft {
     var locked: Bool { sending || importing }
     var hasContent: Bool { !files.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
-    init(text: String = "") { self.text = text }
+    init(text: String = "", projectId: String? = nil) {
+        self.text = text
+        self.projectId = projectId
+    }
 
     private func renewKey() { key = UUID().uuidString }
+
+    var pickerTarget: FfiModelPickerTarget { .draft(projectId: projectId, selection: selection) }
+    var launchTarget: FfiComposerTarget { .new(projectId: projectId, selection: selection) }
+
+    func selectProject(_ id: String?, title: String) {
+        guard !locked, !discarded else { return }
+        projectTitle = title
+        guard id != projectId else { return }
+        projectId = id
+        selection = nil
+        model = .draftDefault
+        renewKey()
+    }
+
+    func refreshModel(in store: CoreStore) async {
+        let target = pickerTarget
+        let picker = await store.modelPicker(target: target)
+        guard !Task.isCancelled, !discarded, pickerTarget == target else { return }
+        model = ComposerModel(picker: picker, fallback: selection?.model ?? ComposerModel.draftDefault.title,
+                              executedModel: nil)
+    }
+
+    func saveModel(_ choice: FfiDraftModel, for target: FfiModelPickerTarget) -> Bool {
+        guard !locked, !discarded, pickerTarget == target else { return false }
+        if selection != choice {
+            selection = choice
+            renewKey()
+        }
+        return true
+    }
 
     /// A reply that failed comes back after anything typed since (`composer_restore_draft`), so
     /// the caret stays in the newer text; its files follow any added since. With nothing new it
@@ -51,7 +88,10 @@ final class ComposerDraft {
         queuedEdit = nil
         text = ""
         files = []
-        projectOverride = nil
+        projectId = nil
+        projectTitle = nil
+        selection = nil
+        model = .draftDefault
         error = nil
     }
 

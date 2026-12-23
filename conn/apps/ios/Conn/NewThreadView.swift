@@ -12,11 +12,8 @@ struct NewThreadDraftView: View {
     private let initialProjectTitle: String
     private let initialPrompt: String
     private var draftKey: ComposerDraftKey { .new(project: initialProjectId, prompt: initialPrompt) }
-    private var draft: ComposerDraft { store.composerDraft(draftKey, initialText: initialPrompt) }
-    private var selectedProjectId: String? {
-        if let override = draft.projectOverride { return override.id }
-        return initialProjectId
-    }
+    var draft: ComposerDraft { store.composerDraft(draftKey, initialText: initialPrompt) }
+    @State private var showingModelPicker = false
     @State private var visible = false
     @State private var showingProjectPicker = false
 
@@ -42,8 +39,8 @@ struct NewThreadDraftView: View {
                 .tracking(-0.65)
                 .multilineTextAlignment(.center)
                 .offset(y: -52)
-            if selectedProjectId != nil {
-                Button(draft.projectOverride?.title ?? initialProjectTitle) { showingProjectPicker = true }
+            if draft.projectId != nil {
+                Button(draft.projectTitle ?? initialProjectTitle) { showingProjectPicker = true }
                     .disabled(draft.locked)
                     .accessibilityIdentifier("newThread.projectPickerButton")
             }
@@ -60,16 +57,8 @@ struct NewThreadDraftView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 if store.showsOffline { OfflinePill(store: store).frame(maxWidth: .infinity) }
-                ConnComposerPill(
-                    placeholder: "Ask anything",
-                    draft: draft,
-                    limits: store.composerLimits,
-                    canSend: draft.hasContent && !draft.locked && store.status == .connected,
-                    onSend: launch,
-                    // A new chat starts on the project's model; picking one needs a launch override.
-                    trailing: { EmptyView() }
-                )
-                .accessibilityIdentifier("newThread.promptField")
+                composer
+                    .accessibilityIdentifier("newThread.promptField")
             }
             .padding(.horizontal, ComposerSheet.screenInset)
             .padding(.top, 6)
@@ -79,23 +68,53 @@ struct NewThreadDraftView: View {
         .onDisappear { visible = false }
         .navigationTitle("New thread")
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: feedSignature(draft.pickerTarget, store.identityEpoch, store.state?.connectionId,
+                                store.providersRevision, store.draftScopeRevision)) {
+            await draft.refreshModel(in: store)
+        }
+        .onChange(of: store.identityEpoch) { showingModelPicker = false }
+        .sheet(isPresented: $showingModelPicker) {
+            modelPickerSheet.presentationDetents([.large])
+        }
         .sheet(isPresented: $showingProjectPicker) {
             NewTaskProjectPickerView(
                 store: store,
-                selectedProjectId: selectedProjectId,
+                selectedProjectId: draft.projectId,
                 onSelect: { id, title in
-                    draft.projectOverride = (id, title)
+                    draft.selectProject(id, title: title)
                     showingProjectPicker = false
                 }
             )
         }
     }
 
+    var modelPickerSheet: ModelPickerSheet {
+        ModelPickerSheet(store: store, destination: .new(draft))
+    }
+
+    var composer: ConnComposerPill<ConnComposerModelChip> {
+        ConnComposerPill(
+            placeholder: "Ask anything",
+            draft: draft,
+            limits: store.composerLimits,
+            canSend: draft.hasContent && !draft.locked && store.status == .connected,
+            onSend: launch,
+            trailing: {
+                ConnComposerModelChip(model: draft.model, enabled: !draft.locked && store.status == .connected) {
+                    showingModelPicker = true
+                }
+            }
+        )
+    }
+
+    func submit(_ sendingDraft: ComposerDraft) async -> String? {
+        await store.submit(sendingDraft, for: draftKey, to: sendingDraft.launchTarget)
+    }
+
     private func launch() {
         let sendingDraft = draft
-        let target = FfiComposerTarget.new(projectId: selectedProjectId)
         Task {
-            guard let threadId = await store.submit(sendingDraft, for: draftKey, to: target) else { return }
+            guard let threadId = await submit(sendingDraft) else { return }
             if visible { onCreated(threadId) }
             else if store.openThreadId != threadId { store.closeThread(threadId) }
         }
