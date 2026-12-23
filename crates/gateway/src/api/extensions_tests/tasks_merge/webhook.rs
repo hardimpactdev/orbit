@@ -1012,6 +1012,9 @@ async fn tasks_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_
         observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
+        // The approval receipt triggers a background refresh; let it settle while CI is still pending
+        // so it cannot race ahead of the explicit check_suite delivery once `moved_green` flips true.
+        crate::extensions::settle_background().await;
         accepted(&s, "check_suite", &moved, "ignored").await;
         assert_eq!(repairs(&s, task).await[0]["completed"], false);
         github.lock().unwrap().moved_green = true;
