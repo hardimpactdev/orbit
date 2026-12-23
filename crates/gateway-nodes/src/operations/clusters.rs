@@ -1795,6 +1795,7 @@ mod tests {
                 ..Default::default()
             },
             offline_since: None,
+            tags: Vec::new(),
         }
     }
 

@@ -114,6 +114,7 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
             .or(ctx.default_resolver),
         "dns_server_override": n.dns_server_override,
+        "tags": n.tags,
         "settings": n.settings,
         "task_slots_used": ctx.task_slots_used,
         "conn": ctx.conn.map(|c| json!({

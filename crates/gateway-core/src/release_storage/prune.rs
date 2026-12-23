@@ -48,6 +48,9 @@ pub struct PruneOptions<'a> {
     pub extra_pins: BTreeMap<String, BTreeSet<String>>,
     /// Override for `max_releases_per_artifact` (defaults to DB config or 5).
     pub max_releases_override: Option<usize>,
+    /// Per-artifact `max_releases` overrides (`artifact_key -> max_releases`) merged on top of
+    /// `release_pipelines` storage overrides, falling back to the global `max_releases`.
+    pub max_releases_by_artifact: BTreeMap<String, usize>,
     /// Grace window protecting recently uploaded or retained entries (defaults to 10 minutes).
     pub grace_window: Duration,
     /// Reference UTC clock (defaults to `Utc::now()`; injectable for deterministic tests).
@@ -66,6 +69,7 @@ impl Default for PruneOptions<'_> {
             newly_published: None,
             extra_pins: BTreeMap::new(),
             max_releases_override: None,
+            max_releases_by_artifact: BTreeMap::new(),
             grace_window: DEFAULT_PRUNE_GRACE_WINDOW,
             now: Utc::now(),
             node_states: None,
@@ -198,12 +202,32 @@ pub async fn run_prune_with_config(
             }
         };
 
+    // Fail CLOSED if reading per-artifact retention overrides from `release_pipelines` fails.
+    let mut max_releases_by_artifact =
+        match crate::release_pipelines::max_releases_by_artifact().await {
+            Ok(map) => map,
+            Err(err) => {
+                report.errors.push(format!(
+                "load release_pipelines max_releases overrides (aborting prune fail-closed): {err}"
+            ));
+                return report;
+            }
+        };
+    for (k, v) in &options.max_releases_by_artifact {
+        max_releases_by_artifact.insert(k.clone(), (*v).max(1));
+    }
+
     // Map of `artifact_key -> Keep Set K` built from `P ∪ Top-N(release_publications)`.
     let mut keep_sets_by_artifact: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut failed_artifact_keys: BTreeSet<String> = BTreeSet::new();
 
     for key in &artifact_keys {
         let key_str = key.as_str();
+        let artifact_max_releases = max_releases_by_artifact
+            .get(&key_str)
+            .copied()
+            .unwrap_or(max_releases)
+            .max(1);
         let active_rows = match config::list_active_publications(&key_str).await {
             Ok(rows) => rows,
             Err(err) => {
@@ -235,13 +259,13 @@ pub async fn run_prune_with_config(
         let mut keep_set = pinned_for_key.clone();
 
         // Top-N verified unpruned rows in `release_publications` ordered by `(published_at DESC, id DESC)`.
-        for row in active_rows.iter().take(max_releases) {
+        for row in active_rows.iter().take(artifact_max_releases) {
             keep_set.insert(row.revision.clone());
         }
 
         let mut summary = ArtifactPruneSummary {
             artifact_key: key_str.clone(),
-            max_releases,
+            max_releases: artifact_max_releases,
             pinned_revisions: pinned_for_key.into_iter().collect(),
             kept_revisions: keep_set.iter().cloned().collect(),
             ..ArtifactPruneSummary::default()
@@ -260,7 +284,7 @@ pub async fn run_prune_with_config(
                     key,
                     &mut keep_set,
                     &active_rows,
-                    max_releases,
+                    artifact_max_releases,
                     options.grace_window,
                     options.now,
                     &mut summary,
@@ -694,6 +718,32 @@ pub(crate) async fn collect_protected_pins(
 
     // 6. macOS app deliveries (`desired_revision`, `installed_revision`, `previous_revision`).
     // Protect every revision currently installed, in-flight, or rollback-eligible on any Mac node.
+    // Collect ALL configured `storage.artifact_key` values per `delivery.target_id` (plus any
+    // built-in fallback key) so multiple pipelines sharing a `delivery.target_id` never overwrite
+    // each other's protection pins.
+    let pipeline_delivery_keys: BTreeMap<String, BTreeSet<ArtifactKey>> =
+        match crate::release_pipelines::list_release_pipelines().await {
+            Ok(records) => {
+                let mut map: BTreeMap<String, BTreeSet<ArtifactKey>> = BTreeMap::new();
+                for record in records {
+                    if let (Some(delivery), Some(storage)) =
+                        (record.pipeline.delivery, record.pipeline.storage)
+                        && let Ok(key) = storage.parsed_artifact_key()
+                    {
+                        map.entry(delivery.target_id.as_str().to_owned())
+                            .or_default()
+                            .insert(key);
+                    }
+                }
+                map
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "read release_pipelines for delivery pin mapping: {err}"
+                ));
+                BTreeMap::new()
+            }
+        };
     match db::sql(
         "SELECT app_id, desired_revision, installed_revision, previous_revision
          FROM macos_app_deliveries",
@@ -710,14 +760,20 @@ pub(crate) async fn collect_protected_pins(
                             continue;
                         }
                     };
-                    let scoped_key = delivery_app_id_artifact_key(&app_id).map(|k| k.as_str());
+                    let scoped_keys: Vec<String> =
+                        delivery_app_id_artifact_keys(&app_id, &pipeline_delivery_keys)
+                            .into_iter()
+                            .map(|k| k.as_str())
+                            .collect();
                     for col in 1..=3 {
                         match row.try_get::<Option<String>>(col) {
                             Ok(Some(rev)) if is_valid_source_commit(&rev) => {
-                                if let Some(artifact_key) = scoped_key.as_deref() {
-                                    pins.insert_scoped(artifact_key, rev);
-                                } else {
+                                if scoped_keys.is_empty() {
                                     pins.global_revisions.insert(rev);
+                                } else {
+                                    for artifact_key in &scoped_keys {
+                                        pins.insert_scoped(artifact_key, rev.clone());
+                                    }
                                 }
                             }
                             Ok(_) => {}
@@ -843,15 +899,26 @@ fn protect_manifest_artifacts(
     Ok(())
 }
 
-fn delivery_app_id_artifact_key(app_id: &str) -> Option<ArtifactKey> {
-    match app_id {
+fn delivery_app_id_artifact_keys(
+    app_id: &str,
+    pipeline_delivery_keys: &BTreeMap<String, BTreeSet<ArtifactKey>>,
+) -> BTreeSet<ArtifactKey> {
+    let mut keys = pipeline_delivery_keys
+        .get(app_id)
+        .cloned()
+        .unwrap_or_default();
+    let fallback = match app_id {
         "commander" | "conn" => Some(ArtifactKey::macos_commander()),
         "station" | "conn-server" => Some(ArtifactKey::macos_station()),
         "orbit" => Some(ArtifactKey::macos_orbit()),
         "remote-control" => Some(ArtifactKey::macos_remote_control()),
         "technician" | "agent" => Some(ArtifactKey::macos_technician()),
         other => ArtifactKey::macos(other).ok(),
+    };
+    if let Some(key) = fallback {
+        keys.insert(key);
     }
+    keys
 }
 
 /// Extracts protected commit SHAs (40-hex), archive SHA-256 digests (64-hex), and CEF

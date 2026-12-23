@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +21,10 @@ use super::records::{self, Admission, Record, Trigger};
 use super::station as station_auto;
 use super::{Outcome, agent_assets, release_id};
 use crate::db::{self, Operation, Result, activities::NewActivity};
-use crate::github::release::{BRANCH, BUILDS_TAG, CHECK_TIMEOUT, Inspection, SigningProduct};
+use crate::github::release::{
+    BRANCH, BUILDS_TAG, CHECK_TIMEOUT, CiPipelineContract, DEFAULT_CHECK, Inspection,
+    Settings as ReleaseSettings, SigningProduct,
+};
 use crate::{
     AppState, access,
     api::{ApiResult, converge},
@@ -530,29 +533,59 @@ pub(crate) async fn webhook(
     signal: &GitHubWebhookSignal,
 ) -> Result<bool> {
     use GitHubWebhookEvent as Event;
-    if !release.source.matches_repository(&signal.repository) {
+
+    let matches_orbit = release.source.matches_repository(&signal.repository)
+        && match &signal.event {
+            Event::CheckSuite {
+                branch, conclusion, ..
+            } => conclusion == "success" && branch.as_deref() == Some(BRANCH),
+            Event::CheckRun {
+                name,
+                branch,
+                conclusion,
+                ..
+            } => {
+                conclusion == "success"
+                    && name == &release.source.check
+                    && branch.as_deref() == Some(BRANCH)
+            }
+            Event::Release { tag } => tag == BUILDS_TAG,
+            _ => false,
+        };
+
+    let matches_external = if !matches_orbit {
+        match &signal.event {
+            Event::CheckSuite {
+                branch, conclusion, ..
+            } if conclusion == "success" => {
+                matches_enabled_pipeline_webhook(&signal.repository, branch.as_deref(), None).await
+            }
+            Event::CheckRun {
+                name,
+                branch,
+                conclusion,
+                ..
+            } if conclusion == "success" => {
+                matches_enabled_pipeline_webhook(
+                    &signal.repository,
+                    branch.as_deref(),
+                    Some(name.as_str()),
+                )
+                .await
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+
+    if !matches_orbit && !matches_external {
         return Ok(false);
     }
-    let matches = match &signal.event {
-        Event::CheckSuite {
-            branch, conclusion, ..
-        } => conclusion == "success" && branch.as_deref() == Some(BRANCH),
-        Event::CheckRun {
-            name,
-            branch,
-            conclusion,
-            ..
-        } => {
-            conclusion == "success"
-                && name == &release.source.check
-                && branch.as_deref() == Some(BRANCH)
-        }
-        Event::Release { tag } => tag == BUILDS_TAG,
-        _ => false,
-    };
+
     let current = state().await?;
-    if matches && (current.running() || current.can_auto_heal_fleet_pause()) {
-        if current.running() {
+    if current.running() || (matches_orbit && current.can_auto_heal_fleet_pause()) {
+        if matches_orbit && current.running() {
             polar_auto::polar_wake().notify_one();
             station_auto::notify_webhook();
         }
@@ -560,6 +593,207 @@ pub(crate) async fn webhook(
         return Ok(true);
     }
     Ok(false)
+}
+
+async fn matches_enabled_pipeline_webhook(
+    repository: &str,
+    branch: Option<&str>,
+    check_name: Option<&str>,
+) -> bool {
+    let Some(branch) = branch else {
+        return false;
+    };
+    let Ok(records) = orbit_gateway_core::release_pipelines::list_enabled_release_pipelines().await
+    else {
+        return false;
+    };
+    records.into_iter().any(|record| {
+        let src = &record.pipeline.source;
+        if !src.repository.eq_ignore_ascii_case(repository) || src.branch != branch {
+            return false;
+        }
+        match check_name {
+            None => true,
+            Some(name) => {
+                src.gate_jobs.is_empty()
+                    || src.gate_jobs.iter().any(|gate| gate == name)
+                    || src.verify_job == name
+            }
+        }
+    })
+}
+
+async fn reconcile_configured_external_pipelines(
+    gateway: &AppState,
+    release: &super::Service,
+    gate: &SigningGate,
+    retry: impl Fn(&github::GitHubError) -> bool + Copy,
+) -> macos_auto::ReconcileOutcome {
+    use orbit_gateway_core::release_pipelines::{
+        PipelineKind, ReleasePipeline, list_enabled_release_pipelines,
+    };
+
+    let records = match list_enabled_release_pipelines().await {
+        Ok(records) => records,
+        Err(err) => {
+            tracing::warn!(%err, "could not load configured release pipelines");
+            return macos_auto::ReconcileOutcome::Idle;
+        }
+    };
+
+    let mut groups: BTreeMap<(String, String, String), Vec<ReleasePipeline>> = BTreeMap::new();
+    for record in records {
+        let pipeline = record.pipeline;
+        if !matches!(
+            pipeline.kind,
+            PipelineKind::MacosApp | PipelineKind::MacosBinary
+        ) {
+            continue;
+        }
+        let is_builtin_orbit = release
+            .source
+            .matches_repository(&pipeline.source.repository)
+            && SigningProduct::ALL
+                .iter()
+                .any(|product| product.id() == pipeline.id.as_str());
+        if is_builtin_orbit {
+            continue;
+        }
+        let key = (
+            pipeline.source.repository.to_ascii_lowercase(),
+            pipeline.source.branch.clone(),
+            pipeline.source.workflow_path.clone(),
+        );
+        groups.entry(key).or_default().push(pipeline);
+    }
+
+    let mut overall = macos_auto::ReconcileOutcome::Idle;
+    for ((_repo_lower, branch, workflow_path), pipelines) in groups {
+        let Some(first) = pipelines.first() else {
+            continue;
+        };
+        let repository = first.source.repository.clone();
+        let check_name = if first
+            .source
+            .gate_jobs
+            .iter()
+            .any(|job| job == DEFAULT_CHECK)
+        {
+            DEFAULT_CHECK.to_owned()
+        } else {
+            first
+                .source
+                .gate_jobs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_CHECK.to_owned())
+        };
+        let settings = match ReleaseSettings::new(&repository, check_name) {
+            Ok(settings) => settings,
+            Err(err) => {
+                tracing::warn!(
+                    %repository,
+                    %err,
+                    "skipping release pipeline group with invalid GitHub settings"
+                );
+                continue;
+            }
+        };
+
+        let contracts: Vec<CiPipelineContract> = pipelines
+            .iter()
+            .map(CiPipelineContract::from_release_pipeline)
+            .collect();
+        let pipeline_ids: Vec<String> =
+            pipelines.iter().map(|p| p.id.as_str().to_owned()).collect();
+        let watermarks = macos_auto::settled_watermarks_for_ids(gateway, &pipeline_ids)
+            .await
+            .unwrap_or_default();
+
+        let inspection = match github::retry_webhook_read(
+            || async {
+                time::timeout(
+                    CHECK_TIMEOUT,
+                    settings.inspect_pipelines_since(
+                        &gateway.github_api,
+                        &branch,
+                        &workflow_path,
+                        &contracts,
+                        &watermarks,
+                    ),
+                )
+                .await
+                .unwrap_or(Err(github::GitHubError::Unavailable))
+            },
+            retry,
+        )
+        .await
+        {
+            Ok(inspection) => inspection,
+            Err(error) => {
+                tracing::warn!(
+                    %repository,
+                    %branch,
+                    %workflow_path,
+                    %error,
+                    "could not check configured CI signing inputs"
+                );
+                continue;
+            }
+        };
+
+        let pipeline_refs: Vec<&ReleasePipeline> = pipelines.iter().collect();
+        let group_outcome = match macos_auto::reconcile_external_pipelines(
+            gateway,
+            release.settings.database_path(),
+            &pipeline_refs,
+            &inspection,
+            SigningTimeouts::default(),
+            macos_auto::RecoveryPolicy::default(),
+            || async {
+                let current = release
+                    .settings
+                    .current()
+                    .ok()
+                    .map(|version| version.commit);
+                gate.open(current.as_deref()).await
+            },
+            |pipeline, candidate, staging_dir| {
+                let settings = settings.clone();
+                let api = gateway.github_api.clone();
+                let contract = CiPipelineContract::from_release_pipeline(pipeline);
+                let candidate = candidate.clone();
+                let staging_dir = staging_dir.to_path_buf();
+                async move {
+                    settings
+                        .download_signing_artifact_zip_for_contract(
+                            &api,
+                            &contract,
+                            &candidate,
+                            &staging_dir,
+                        )
+                        .await
+                }
+            },
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                tracing::error!(
+                    %repository,
+                    %branch,
+                    %workflow_path,
+                    %err,
+                    "automatic external signing pipeline reconcile failed"
+                );
+                macos_auto::ReconcileOutcome::Idle
+            }
+        };
+        overall = merge_reconcile_outcomes(overall, group_outcome);
+    }
+
+    overall
 }
 
 async fn wait(wake: &Notify, fallback: &mut Option<Interval>, webhook_configured: bool) {
@@ -1313,16 +1547,30 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     macos_auto::ReconcileOutcome::Idle
                 };
 
+                // Reconcile configured external-repo `macos_app` / `macos_binary` release pipelines
+                // grouped by `(repository, branch, workflow_path)` inside an error-isolated
+                // boundary so external repo failures NEVER pause Gateway, Fleet, or Orbit releases.
+                let external_outcome = reconcile_configured_external_pipelines(
+                    &gateway,
+                    &release,
+                    &gate,
+                    retry,
+                )
+                .await;
+
                 // Reconcile automatic macOS app delivery (UpCloud S3 + `macos.app_install`) right
-                // after Commander signing + S3 publish and on every normal periodic/wake tick in
-                // its own error-isolated, non-blocking single-flight background pass.
+                // after Commander & external pipeline signing + S3 publish and on every normal
+                // periodic/wake tick in its own error-isolated, non-blocking single-flight pass.
                 let local_storage_root =
                     macos_auto::retention_storage_root(release.settings.database_path()).ok();
                 app_delivery::spawn_reconcile(gateway.clone(), local_storage_root);
 
                 Ok(merge_reconcile_outcomes(
-                    merge_reconcile_outcomes(station_tech_outcome, chromium_outcome),
-                    commander_outcome,
+                    merge_reconcile_outcomes(
+                        merge_reconcile_outcomes(station_tech_outcome, chromium_outcome),
+                        commander_outcome,
+                    ),
+                    external_outcome,
                 ))
             },
             async |target_agent_sha, gate| {
@@ -2670,5 +2918,144 @@ mod tests {
             Work::Idle
         ));
         assert_eq!(backoff, SourceRetryBackoff::default());
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn webhook_wakes_on_enabled_external_release_pipeline_and_ignores_disabled_or_unrelated(
+        _app: Application,
+    ) {
+        use orbit_gateway_core::release_pipelines::{
+            NodeSelector, PipelineKind, PipelineSigning, PipelineSource, PipelineStorage,
+            ReleasePipeline, upsert_release_pipeline,
+        };
+        use orbit_proto::macos_signing::TargetId;
+
+        change(Change::Enable).await.unwrap();
+
+        let make_pipeline = |id: &str, repo: &str, branch: &str, enabled: bool| ReleasePipeline {
+            id: TargetId::parse(id).expect("id"),
+            kind: PipelineKind::MacosApp,
+            enabled,
+            source: PipelineSource {
+                repository: repo.into(),
+                branch: branch.into(),
+                workflow_path: ".github/workflows/release.yml".into(),
+                gate_jobs: vec!["Required checks".into()],
+                build_job: "Build Acme".into(),
+                attest_job: "Attest Acme".into(),
+                verify_job: "Verify Acme".into(),
+                verify_steps: vec!["Verify build provenance attestation".into()],
+                verified_artifact_prefix: "acme-verified".into(),
+                stage_artifact_prefix: None,
+                unpinned_bootstrap_step: None,
+                build_job_implies_signing_intent: true,
+                build_after_checks_verdict: true,
+                allowed_build_runner_labels: vec![],
+                max_inner_payload_bytes: None,
+            },
+            signing: Some(PipelineSigning {
+                target_id: TargetId::parse(id).expect("target"),
+                node_selector: NodeSelector::default(),
+                commit_plist_key: Some("AcmeSourceCommit".into()),
+                helpers: vec![],
+                identifier: None,
+            }),
+            storage: Some(PipelineStorage {
+                artifact_key: format!("macos/{id}"),
+                archive_filename: format!("{id}-macos-arm64.zip"),
+                max_releases: Some(3),
+            }),
+            delivery: None,
+            ios_delivery: None,
+        };
+
+        upsert_release_pipeline(&make_pipeline("acme-app", "acme/desktop-app", "main", true))
+            .await
+            .expect("upsert enabled");
+        upsert_release_pipeline(&make_pipeline(
+            "acme-disabled",
+            "acme/disabled-app",
+            "main",
+            false,
+        ))
+        .await
+        .expect("upsert disabled");
+
+        let release = super::super::service().await.unwrap();
+
+        // 1. Enabled external repo CheckSuite success on matching branch wakes automation.
+        let woke = webhook(
+            &release,
+            &GitHubWebhookSignal {
+                repository: "acme/desktop-app".into(),
+                event: GitHubWebhookEvent::CheckSuite {
+                    branch: Some("main".into()),
+                    conclusion: "success".into(),
+                    sha: HEAD.into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(woke);
+
+        // 2. Enabled external repo CheckRun success on matching gate job wakes automation.
+        let woke_check = webhook(
+            &release,
+            &GitHubWebhookSignal {
+                repository: "acme/desktop-app".into(),
+                event: GitHubWebhookEvent::CheckRun {
+                    name: "Required checks".into(),
+                    branch: Some("main".into()),
+                    conclusion: "success".into(),
+                    sha: HEAD.into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(woke_check);
+
+        // 3. Wrong branch, disabled pipeline, non-success conclusion, or unrelated repo is ignored.
+        for signal in [
+            GitHubWebhookSignal {
+                repository: "acme/desktop-app".into(),
+                event: GitHubWebhookEvent::CheckSuite {
+                    branch: Some("feature".into()),
+                    conclusion: "success".into(),
+                    sha: HEAD.into(),
+                },
+            },
+            GitHubWebhookSignal {
+                repository: "acme/disabled-app".into(),
+                event: GitHubWebhookEvent::CheckSuite {
+                    branch: Some("main".into()),
+                    conclusion: "success".into(),
+                    sha: HEAD.into(),
+                },
+            },
+            GitHubWebhookSignal {
+                repository: "acme/desktop-app".into(),
+                event: GitHubWebhookEvent::CheckSuite {
+                    branch: Some("main".into()),
+                    conclusion: "failure".into(),
+                    sha: HEAD.into(),
+                },
+            },
+            GitHubWebhookSignal {
+                repository: "unrelated/repo".into(),
+                event: GitHubWebhookEvent::CheckSuite {
+                    branch: Some("main".into()),
+                    conclusion: "success".into(),
+                    sha: HEAD.into(),
+                },
+            },
+        ] {
+            assert!(
+                !webhook(&release, &signal).await.unwrap(),
+                "expected no wake for repo={}",
+                signal.repository
+            );
+        }
     }
 }

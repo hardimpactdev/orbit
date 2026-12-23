@@ -1744,6 +1744,15 @@
                     "format": "ipv4",
                     "description": "The node's private resolver: the WireGuard address or recorded `lan_ip` of the node holding the active `dns` role. Send null to clear it back to that node's WireGuard address; omit it to keep the stored value. Needs Gateway access and a managed Linux VPN peer. A `lan_ip` resolver must answer the node's check within 60 seconds, or the change is undone with `502 node.dns_server_override_unreachable` and the node gets its previous resolver after the order already sent.",
                     "example": "192.168.6.1"
+                  },
+                  "tags": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+                    },
+                    "description": "Lowercase node tags used by release pipeline node selectors (for example `canary` or `workstation`)."
                   }
                 }
               }
@@ -20102,6 +20111,181 @@
         }
       }
     },
+    "/api/v1/release-pipelines": {
+      "get": {
+        "operationId": "gateway-release-pipelines-list",
+        "summary": "List configured release pipelines",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Lists all config-driven Hub release pipeline definitions stored in SQLite. Pipeline entries carry orchestration coordinates only and never contain secrets, Apple Team IDs, entitlements, or device UDIDs.",
+        "responses": {
+          "200": {
+            "description": "Configured release pipelines ordered by id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "pipelines"
+                      ],
+                      "properties": {
+                        "pipelines": {
+                          "type": "array",
+                          "items": {
+                            "type": "object"
+                          }
+                        }
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "request_id"
+                      ],
+                      "properties": {
+                        "request_id": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/v1/release-pipelines/{id}": {
+      "put": {
+        "operationId": "gateway-release-pipelines-upsert",
+        "summary": "Create or update a release pipeline",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Validates and idempotently upserts a single release pipeline configuration row by id.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+            },
+            "description": "Stable pipeline identifier matching payload.id."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Validated and stored release pipeline record."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "gateway-release-pipelines-delete",
+        "summary": "Delete a release pipeline",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Removes a release pipeline configuration row by id.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+            },
+            "description": "Stable pipeline identifier to delete."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Release pipeline deleted."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v1/release-pipelines/import": {
+      "post": {
+        "operationId": "gateway-release-pipelines-import",
+        "summary": "Import release pipelines from TOML",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Parses, validates, and atomically upserts release pipelines from a schema = 1 TOML document (or JSON envelope {\"toml\": \"...\"}).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/toml": {
+              "schema": {
+                "type": "string"
+              }
+            },
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "toml"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "toml": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Import summary listing imported pipeline identifiers."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/instances/{instance}/releases": {
       "get": {
         "operationId": "instance-release-list",
@@ -31893,6 +32077,13 @@
             ],
             "format": "ipv4",
             "description": "The node's private resolver override: the active `dns` node's WireGuard address or its recorded `lan_ip`. Null, the default, uses the `dns` node's WireGuard address."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Lowercase node tags used by release pipeline node selectors."
           },
           "roles": {
             "type": "array",

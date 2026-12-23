@@ -12,6 +12,7 @@ pub(crate) mod extensions;
 pub use orbit_gateway_nodes::api::firewall_rules;
 mod gateway;
 mod gateway_releases;
+mod release_pipelines;
 mod release_storage;
 pub use orbit_gateway_projects::api::ci_inventory;
 pub use orbit_gateway_projects::api::github;
@@ -150,6 +151,7 @@ pub fn routes(route: &mut Router) {
             realtime::routes(route);
             gateway::routes(route);
             gateway_releases::routes(route);
+            release_pipelines::routes(route);
             release_storage::routes(route);
             github::routes(route);
             github_oauth::routes(route);

@@ -44,6 +44,7 @@ sha2.workspace = true
 tempfile.workspace = true
 time = "0.3"
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
+toml = "0.8"
 tracing.workspace = true
 url = "2"
 uuid.workspace = true
