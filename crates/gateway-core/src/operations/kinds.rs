@@ -29,8 +29,8 @@ pub const CI_SCALESET_MACOS_NATIVE: &str = "ci.scaleset_macos_native";
 pub const MACOS_APP_SIGN: &str = orbit_proto::action::MACOS_APP_SIGN;
 /// Hub-authorized macOS `.app` bundle delivery on managed macOS nodes.
 pub const MACOS_APP_INSTALL: &str = orbit_proto::action::MACOS_APP_INSTALL;
-/// Hub-authorized Conn iOS Polar release (`prepare` / `deliver`) on physical macOS node `nick`.
-pub const MACOS_POLAR_RELEASE: &str = orbit_proto::action::MACOS_POLAR_RELEASE;
+/// Hub-authorized generic iOS device delivery (`prepare` / `deliver`) on a physical macOS delivery host.
+pub const MACOS_IOS_DELIVERY: &str = orbit_proto::action::MACOS_IOS_DELIVERY;
 /// `websocket:app:rotate`: holds the Instances it rolls the new credentials out to ([`websocket_rotate_keys`]).
 pub const WEBSOCKET_APP_ROTATE: &str = "websocket.app_rotate";
 /// The `node` an Operation over several nodes records; no node can have this name.

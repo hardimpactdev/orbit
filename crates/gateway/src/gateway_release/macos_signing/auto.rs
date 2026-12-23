@@ -297,9 +297,6 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
             watermarks.insert(product.id(), wm);
         }
     }
-    if let Some(wm) = crate::gateway_release::polar::settled_watermark().await? {
-        watermarks.insert(SigningProduct::CommanderIos.id(), wm);
-    }
     Ok(watermarks)
 }
 
@@ -798,10 +795,6 @@ pub(crate) fn extract_and_bind_artifact_zip(
         Some(SigningProduct::OrbitApp | SigningProduct::RemoteControl) => {
             extract_orbit_outer_zip(candidate, &mut archive)
         }
-        Some(SigningProduct::CommanderIos) => Err(SignError::PolicyViolation(
-            "CommanderIos signing inputs are orchestrated by Polar release, not mini signing"
-                .into(),
-        )),
         None => Err(SignError::PolicyViolation(
             "generic pipeline candidates must use extract_generic_app_outer_zip or extract_generic_binary_outer_zip"
                 .into(),
@@ -3285,13 +3278,6 @@ pub(crate) async fn check_signing_fleet_ready(
                     ),
                 });
             }
-        }
-        Some(SigningProduct::CommanderIos) => {
-            return Ok(SigningFleetReadiness::NotConfigured {
-                code: error_code::POLICY_VIOLATION,
-                message: "CommanderIos is orchestrated by iOS delivery, not macOS app signing"
-                    .into(),
-            });
         }
         None => {
             return Ok(SigningFleetReadiness::NotConfigured {

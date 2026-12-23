@@ -26,7 +26,6 @@ use super::app_install;
 use super::app_sign;
 use super::ios_delivery;
 use super::lan_peers;
-use super::polar_release;
 use super::scaleset;
 use super::vmpal;
 use super::wireguard::WireGuardManager;
@@ -1064,25 +1063,6 @@ fn dispatch_order_with(
             ctx.scaleset
                 .execute_order_action_with_cancel(&order_id, run_id, &mut owned, None)
         }
-        action::MACOS_POLAR_RELEASE => match macos_polar_host_state(ctx) {
-            Ok(host_state) => {
-                let runner = app_sign::SystemToolRunner {
-                    cancel: signing_controls.cancel.clone(),
-                };
-                match polar_release::run_with_controls(
-                    &host_state,
-                    Path::new(&ctx.state_dir),
-                    signing_objects,
-                    &runner,
-                    params,
-                    &signing_controls,
-                ) {
-                    Ok(output) => ActionResult::success(run_id, output),
-                    Err(err) => ActionResult::failure(run_id, err),
-                }
-            }
-            Err(err) => ActionResult::failure(run_id, err),
-        },
         action::MACOS_IOS_DELIVERY => match macos_ios_delivery_host_state(ctx) {
             Ok(host_state) => {
                 let runner = app_sign::SystemToolRunner {
@@ -1194,31 +1174,6 @@ fn macos_signing_host_state(ctx: &MacContext) -> Result<app_sign::HostState, Act
             }
         });
     app_sign::HostState::from_live_host(
-        ctx.node.clone(),
-        Path::new(&ctx.state_dir),
-        host::console_uid(),
-        primary_user,
-    )
-}
-
-/// Snapshots and validates physical macOS delivery host identity, root-owned `ios-delivery.toml`,
-/// root effective uid, active console uid, and distinct non-root `primary_user` for
-/// `macos.polar_release`.
-fn macos_polar_host_state(ctx: &MacContext) -> Result<polar_release::HostState, ActionError> {
-    let primary_user = ctx
-        .primary_user
-        .as_deref()
-        .and_then(|name| host::resolve_unprivileged_user(name).ok())
-        .map(|user| {
-            let home = PathBuf::from(user.home());
-            app_sign::SigningUser {
-                name: user.name,
-                uid: user.uid,
-                gid: user.gid,
-                home,
-            }
-        });
-    polar_release::HostState::from_live_host(
         ctx.node.clone(),
         Path::new(&ctx.state_dir),
         host::console_uid(),
@@ -1735,18 +1690,6 @@ impl OrderHandler for MacOrderHandler {
                     ActionError::coded(
                         "ci.scaleset_interrupted",
                         "the agent stopped while the ci.scaleset_run ran; the one-use JIT configuration cannot be replayed",
-                    ),
-                ),
-                None,
-            );
-        }
-        if resuming && request.kind == action::MACOS_POLAR_RELEASE {
-            return (
-                ActionResult::failure(
-                    request.id,
-                    ActionError::coded(
-                        "operation.interrupted",
-                        "macos.polar_release never resumes an interrupted order; inspect state or send a fresh order with a new id",
                     ),
                 ),
                 None,

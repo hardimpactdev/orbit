@@ -2,7 +2,7 @@
 //! approved signed macOS `.app` bundles with 1-version local rollback.
 //!
 //! Executes 7 strictly fail-closed steps serialized under a dedicated [`APP_INSTALL_LOCK`]
-//! (independent of `macos.app_sign` and `macos.polar_release`):
+//! (independent of `macos.app_sign` and `macos.ios_delivery`):
 //!
 //! 1. Static policy validation of [`AppInstallOrder`] (closed app enum, bundle ID, trusted Team ID
 //!    loaded from root-owned `app-install.toml` or self-signature fallback, strict HTTPS URL
@@ -107,7 +107,7 @@ const MAX_ROLLBACK_COPIES: usize = 1;
 const MAX_ERROR_BYTES: usize = 512;
 
 /// Process-wide lock serializing concurrent `macos.app_install` executions without blocking
-/// `macos.app_sign` or `macos.polar_release`.
+/// `macos.app_sign` or `macos.ios_delivery`.
 static APP_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn app_install_lock() -> &'static tokio::sync::Mutex<()> {
@@ -1154,7 +1154,7 @@ async fn execute_install(
     let live_app_path = dest_dir.join(&spec.primary_app_name);
     let live_app_path_str = path_str(&live_app_path, error_code::POLICY_VIOLATION)?.to_owned();
 
-    // Serialize concurrent macos.app_install operations without blocking app_sign / polar_release.
+    // Serialize concurrent macos.app_install operations without blocking app_sign / ios_delivery.
     let _guard = app_install_lock().lock().await;
     check_not_fenced(controls)?;
 

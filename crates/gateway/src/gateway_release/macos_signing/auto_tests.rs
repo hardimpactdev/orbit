@@ -730,9 +730,6 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                         SigningProduct::RemoteControl | SigningProduct::OrbitApp => {
                             unreachable!("no OrbitApp in this test")
                         }
-                        SigningProduct::CommanderIos => {
-                            unreachable!("no CommanderIos in this test")
-                        }
                     };
                     let dir = dir.to_path_buf();
                     async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -960,7 +957,6 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                     SigningProduct::RemoteControl | SigningProduct::OrbitApp => {
                         unreachable!("no OrbitApp in this test")
                     }
-                    SigningProduct::CommanderIos => unreachable!("no CommanderIos in this test"),
                 };
                 let dir = dir.to_path_buf();
                 async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -3462,8 +3458,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
                 SigningProduct::DarwinTechnician => tech_zip.clone(),
                 SigningProduct::Commander
                 | SigningProduct::OrbitApp
-                | SigningProduct::RemoteControl
-                | SigningProduct::CommanderIos => unreachable!(),
+                | SigningProduct::RemoteControl => unreachable!(),
             };
             let dir = dir.to_path_buf();
             async move { Ok(write_downloaded_zip(&dir, &bytes)) }

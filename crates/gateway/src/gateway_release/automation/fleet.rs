@@ -937,12 +937,13 @@ enum MacosBusyScope {
 }
 
 /// Returns `true` when `node` currently has an exclusive node/tool lock or operation, swap, CI
-/// Scale Set job, macOS signing run, actively locked Polar dispatch, or other open non-Polar
+/// Scale Set job, macOS signing run, actively locked iOS delivery dispatch, or other open
 /// operation targeting `node`.
 ///
-/// Open `macos.polar_release` Operations intentionally release `polar_lock_key()` and
-/// `polar_node_lock_key()` between retries/phases so `nick` can update `orbit-agent` without
-/// deadlock; therefore `macos.polar_release` blocks only while its active dispatch locks are held.
+/// Open `macos.ios_delivery` Operations intentionally release `delivery_lock_key()` and
+/// `delivery_node_lock_key()` between retries/phases so the delivery host can update `orbit-agent`
+/// without deadlock; therefore `macos.ios_delivery` blocks only while its active dispatch locks
+/// are held.
 pub(crate) async fn macos_node_busy(
     gateway: &AppState,
     node: &str,
@@ -977,7 +978,7 @@ async fn macos_node_busy_with(
         return Ok(true);
     }
     for (_, op) in db::open_operations_ordered().await? {
-        if Some(op.id) == except_op || op.kind == operations::kinds::MACOS_POLAR_RELEASE {
+        if Some(op.id) == except_op || op.kind == operations::kinds::MACOS_IOS_DELIVERY {
             continue;
         }
         match operations::node_ownership(&op) {
