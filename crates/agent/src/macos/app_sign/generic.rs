@@ -719,6 +719,47 @@ pub(super) fn parse_provision_profile_plist(
     })
 }
 
+/// Returns `true` ONLY for standard, non-restricted macOS App Sandbox and hardened-runtime
+/// entitlements that Apple Developer ID / Direct Distribution `.provisionprofile` files never
+/// carry in their `Entitlements` dictionary.
+///
+/// Restricted/provisioned keys (`com.apple.application-identifier`, `com.apple.developer.*`,
+/// `com.apple.security.application-groups`, `keychain-access-groups`, `aps-environment`, and any
+/// unknown key) MUST return `false` so they remain strictly required to be covered by the
+/// provisioning profile. All forbidden entitlements remain unconditionally rejected by
+/// `policy_config::validate_entitlements`.
+pub(super) fn is_unprovisioned_macos_entitlement(key: &str) -> bool {
+    matches!(
+        key,
+        "com.apple.security.app-sandbox"
+            | "com.apple.security.network.client"
+            | "com.apple.security.network.server"
+            | "com.apple.security.files.user-selected.read-only"
+            | "com.apple.security.files.user-selected.read-write"
+            | "com.apple.security.files.downloads.read-only"
+            | "com.apple.security.files.downloads.read-write"
+            | "com.apple.security.files.bookmarks.app-scope"
+            | "com.apple.security.files.bookmarks.document-scope"
+            | "com.apple.security.assets.pictures.read-only"
+            | "com.apple.security.assets.pictures.read-write"
+            | "com.apple.security.assets.music.read-only"
+            | "com.apple.security.assets.music.read-write"
+            | "com.apple.security.assets.movies.read-only"
+            | "com.apple.security.assets.movies.read-write"
+            | "com.apple.security.device.audio-input"
+            | "com.apple.security.device.camera"
+            | "com.apple.security.device.bluetooth"
+            | "com.apple.security.device.usb"
+            | "com.apple.security.device.print"
+            | "com.apple.security.print"
+            | "com.apple.security.personal-information.addressbook"
+            | "com.apple.security.personal-information.calendars"
+            | "com.apple.security.personal-information.location"
+            | "com.apple.security.personal-information.photos-library"
+            | "com.apple.security.cs.allow-jit"
+    )
+}
+
 /// Checks whether `pattern` (supporting a non-empty prefix with trailing `*` wildcard as in Apple
 /// provisioning profile `application-identifier` / `keychain-access-groups`) covers `value`.
 ///
@@ -734,7 +775,7 @@ fn profile_string_covers(pattern: &str, value: &str) -> bool {
 }
 
 /// Verifies a CMS-decoded provisioning profile matches the pinned UUID, Team ID, and covers
-/// every entitlement declared in local policy.
+/// every restricted/provisioned entitlement declared in local policy.
 pub(super) fn verify_provision_profile_cms(
     cms_xml: &str,
     profile: &ProvisionProfilePolicy,
@@ -755,6 +796,9 @@ pub(super) fn verify_provision_profile_cms(
         ));
     }
     for (key, want) in declared_entitlements {
+        if is_unprovisioned_macos_entitlement(key) {
+            continue;
+        }
         let Some(granted) = decoded.entitlements.get(key) else {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
