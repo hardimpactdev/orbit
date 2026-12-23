@@ -45,6 +45,7 @@ fn objective_evidence<'de, D: Deserializer<'de>>(
     Ok(reports)
 }
 
+#[derive(Clone, Copy)]
 enum Coverage {
     All,
     Subset,
