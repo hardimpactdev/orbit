@@ -55,7 +55,10 @@ cases:
                 contains:
                   family: role
                   resource: app-dev
+                  expected: in_sync
                   observed: drifted
+                  matches: false
+                  unverifiable: false
                   drift: [reclaim runtime downloads]
       - api:
           method: POST
