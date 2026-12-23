@@ -1,6 +1,6 @@
 //! Before `task:complete` or `task:cancel` destroys an awake task instance, the Hub captures the history of every
 //! recorded conversation and of the threads each delegated to directly (`crate::capture`), against the wake tests' fake
-//! Host. The capture never wakes a task instance, never fails or holds up the end, never replaces a complete capture,
+//! Host. The capture never wakes a task instance, never fails or holds up the end, preserves earlier turns,
 //! stays within its deadline and limits, and handles the node's repeated cursor by asking again without children.
 //! Cancel takes the last usage reading as Complete does.
 
@@ -12,6 +12,7 @@ use orbit_proto::rpc::{TaskHistory, TaskHistoryReply, TaskHistoryStatus};
 use super::*;
 use crate::archive::history::{Capture, Export, store_child_export, store_export};
 use crate::capture;
+use crate::evidence::history;
 use crate::teardown;
 
 const ENV: &str = "env-1";
@@ -280,9 +281,9 @@ async fn task_history_capture_stops_at_its_deadline(_app: Application) {
     answer(&fake, |call| Ok(page(&call.thread_id, Vec::new())));
     *fake.history_delay.lock().unwrap() = Some(Duration::from_secs(30));
     let started = tokio::time::Instant::now();
-    capture::teardown(
+    capture::snapshot(
         &*fake.host(),
-        &group,
+        group.id,
         u64::try_from(INSTANCE).unwrap(),
         started + Duration::from_millis(200),
     )
@@ -419,10 +420,12 @@ async fn task_history_capture_leaves_out_children_with_a_malformed_identity(_app
     assert_eq!(reason.as_deref(), Some(capture::MALFORMED));
 }
 
-/// A complete capture is never replaced: its attempt is skipped, and a lesser write of it or of a child is refused;
+/// A complete capture is protected from partial and disjoint recaptures, including child writes;
 /// an incomplete capture gives way to a complete one.
 #[laravel::test(app = app)]
-async fn task_history_capture_never_replaces_a_complete_capture(_app: Application) {
+async fn task_history_capture_never_replaces_a_complete_capture_with_a_lesser_one(
+    _app: Application,
+) {
     let (group, fake) = waiting("awake").await;
     let kept = Export {
         messages: r#"[{"itemId":"kept"}]"#,
@@ -460,13 +463,12 @@ async fn task_history_capture_never_replaces_a_complete_capture(_app: Applicatio
         )
         .await
         .unwrap(),
-        "not even another complete capture replaces one"
+        "a disjoint capture must not erase saved turns"
     );
     // The reviewer's earlier attempt failed; the next capture completes it.
     assert!(store_export(REVIEW_ID, lesser).await.unwrap());
 
     answer(&fake, |call| {
-        assert_ne!(call.thread_id, FIRST, "a complete attempt is skipped");
         Ok(page(&call.thread_id, vec![item("r1", "Approved")]))
     });
     cancel(&fake, &group).await.unwrap();
@@ -507,9 +509,9 @@ async fn task_history_capture_is_refused_after_the_archive(_app: Application) {
     );
     answer(&fake, |call| Ok(page(&call.thread_id, Vec::new())));
     let archived = tasks::find(group.id).await.unwrap();
-    capture::teardown(
+    capture::snapshot(
         &*fake.host(),
-        &archived,
+        archived.id,
         u64::try_from(INSTANCE).unwrap(),
         tokio::time::Instant::now() + capture::DEADLINE,
     )
@@ -538,8 +540,7 @@ async fn task_history_capture_skips_a_sleeping_task_instance_without_a_wake(_app
     assert!(stored(FIRST_ID).await.is_none());
 }
 
-/// A destroy that fails keeps what the capture stored; the retry skips the complete attempts and stores what it can of
-/// the rest without replacing anything, then removes the task instance.
+/// Retrying a failed destroy refreshes every attempt without losing history when Conn no longer answers.
 #[laravel::test(app = app)]
 async fn task_history_capture_survives_a_failed_destroy_and_its_retry(_app: Application) {
     let (group, fake) = waiting("awake").await;
@@ -581,7 +582,11 @@ async fn task_history_capture_survives_a_failed_destroy_and_its_retry(_app: Appl
         .iter()
         .map(|call| call.thread_id.clone())
         .collect();
-    assert_eq!(retried, [REVIEW], "the complete attempt is skipped");
+    assert_eq!(
+        retried,
+        [REVIEW, FIRST],
+        "each attempt may have gained turns"
+    );
     let (status, _, messages) = stored(FIRST_ID).await.unwrap();
     assert_eq!(status, "complete");
     assert_eq!(ids(&messages), ["m1"]);
@@ -672,4 +677,116 @@ async fn task_history_capture_runs_before_a_live_confirmed_completion_and_never_
     assert_eq!(tasks::status_of(&row).unwrap(), TaskStatus::Completed);
     assert!(row.merged_at.is_some());
     assert!(row.archived_at.is_none());
+}
+
+async fn park(fake: &Arc<Fake>, task: i64) {
+    assert!(crate::park::consider(&fake.host(), task).await.unwrap());
+    assert_eq!(fake.power(), "asleep");
+}
+
+fn turns(fake: &Fake, count: usize) {
+    answer(fake, move |call| {
+        let items = (1..=count)
+            .map(|id| item(&format!("m{id}"), "Turn"))
+            .collect();
+        let mut reply = page(&call.thread_id, items);
+        if call.thread_id == FIRST {
+            reply.children.push(child("child-a", Some((ENV, FIRST))));
+        }
+        Ok(reply)
+    });
+}
+
+#[laravel::test(app = app)]
+async fn task_history_capture_park_capture_survives_parked_completion(_app: Application) {
+    let (group, fake) = waiting("awake").await;
+    turns(&fake, 1);
+    park(&fake, group.id).await;
+    let calls = fake.calls();
+    assert!(
+        calls.iter().rposition(|c| *c == "task_history").unwrap()
+            < calls
+                .iter()
+                .position(|c| *c == "instance_sleep_frozen")
+                .unwrap()
+    );
+    tasks_store::sql("UPDATE tasks SET merged_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .bind(tasks_store::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Complete,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls_of(&fake, "instance_wake"), 0);
+    assert_eq!(calls_of(&fake, "task_history"), 3);
+    let access = history::authorize(&*fake, &operator()).await.unwrap();
+    let view = history::read(access, group.id, &history::Args::default())
+        .await
+        .unwrap();
+    let first = &view["data"]["attempts"][0];
+    assert_eq!(ids(&first["history"]["messages"]), ["m1"]);
+    assert_eq!(ids(&first["children"][0]["history"]["messages"]), ["m1"]);
+}
+
+#[laravel::test(app = app)]
+async fn task_history_capture_later_capture_adds_turns_without_duplicates(_app: Application) {
+    let (group, fake) = waiting("awake").await;
+    for count in 1..=2 {
+        turns(&fake, count);
+        park(&fake, group.id).await;
+        assert_eq!(ids(&stored(FIRST_ID).await.unwrap().2).len(), count);
+        *fake.power.lock().unwrap() = "awake";
+    }
+    turns(&fake, 3);
+    cancel(&fake, &group).await.unwrap();
+    assert_eq!(ids(&stored(FIRST_ID).await.unwrap().2), ["m1", "m2", "m3"]);
+    let children = crate::conversations::child_exports(&[FIRST_ID])
+        .await
+        .unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(
+        ids(&serde_json::from_str(&children[0].export.messages).unwrap()),
+        ["m1", "m2", "m3"]
+    );
+}
+
+#[laravel::test(app = app)]
+async fn task_history_capture_failed_recapture_keeps_park_snapshot(_app: Application) {
+    let (group, fake) = waiting("awake").await;
+    turns(&fake, 2);
+    park(&fake, group.id).await;
+    let saved = stored(FIRST_ID).await.unwrap();
+    *fake.power.lock().unwrap() = "awake";
+    *fake.history.lock().unwrap() = None;
+    park(&fake, group.id).await;
+    assert_eq!(stored(FIRST_ID).await.unwrap(), saved);
+    *fake.power.lock().unwrap() = "awake";
+    answer(&fake, |call| {
+        Ok(TaskHistoryReply {
+            status: TaskHistoryStatus::Incomplete,
+            ..page(&call.thread_id, vec![item("m1", &"x".repeat(1024))])
+        })
+    });
+    cancel(&fake, &group).await.unwrap();
+    assert_eq!(stored(FIRST_ID).await.unwrap(), saved);
+    assert_eq!(stored_children(FIRST_ID).await.len(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn task_history_capture_failed_park_capture_still_parks(_app: Application) {
+    let (group, fake) = waiting("awake").await;
+    park(&fake, group.id).await;
+    let (status, reason, messages) = stored(FIRST_ID).await.unwrap();
+    assert_eq!(status, "incomplete");
+    assert_eq!(reason.as_deref(), Some(capture::UNAVAILABLE));
+    assert_eq!(messages, json!([]));
+    assert!(tasks::find(group.id).await.unwrap().attention.is_none());
 }

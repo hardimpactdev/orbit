@@ -1450,30 +1450,66 @@ impl ConnApp {
         }
     }
 
-    /// The Hub inventory alone decides which VMs to show. A Factory environment,
-    /// when present, only supplies the optional "this thread" badge.
-    fn screen_candidates(&mut self) -> Vec<conn_panel_device::ScreenCandidate> {
-        if self.orbit.fleet.inventory.is_empty() {
-            return Vec::new();
-        }
-        let Some(hub) = self.orbit.fleet_client() else {
-            return Vec::new();
-        };
+    /// Hosts come from held Node connections. Only the Hub can list a VM,
+    /// even when Commander already holds its Factory connection for a thread.
+    fn screen_candidates(&mut self) -> Vec<conn_panel_device::ScreenTarget> {
+        use conn_panel_device::{HostScreenCandidate, ScreenCandidate, ScreenTarget};
+
+        let primary = self.primary_environment_id();
         let current = self
             .context_environment()
-            .unwrap_or_else(|| self.primary_environment_id());
-        self.orbit
-            .fleet
-            .screen_discovery_instances()
-            .map(|vm| conn_panel_device::ScreenCandidate {
-                instance_id: vm.instance_id,
-                label: vm.name.clone(),
-                host: vm.node_name.clone(),
-                current: vm.environment_id.as_deref() == Some(current.as_str()),
-                hub: hub.clone(),
-                runtime: crate::live::RT.handle().clone(),
-            })
-            .collect()
+            .unwrap_or_else(|| primary.clone());
+        let mut candidates = Vec::new();
+        // A failed Hub refresh leaves the last known Nodes intact. A connection
+        // alone (including the primary one) never proves that it belongs to a Node.
+        for node in &self.orbit.fleet.nodes {
+            let conn_desktop::orbit::OrbitTargetKind::Node { node_name, .. } = &node.kind else {
+                continue;
+            };
+            let id = &node.server_id;
+            let (connection, expected) = if id == &primary {
+                if !matches!(self.status, Some(ConnectionStatus::Connected)) {
+                    continue;
+                }
+                (self.connection.clone(), self.server_config.environment_id())
+            } else {
+                if !matches!(
+                    self.linked.statuses.get(id),
+                    Some(ConnectionStatus::Connected)
+                ) {
+                    continue;
+                }
+                (
+                    self.linked_connection(id),
+                    self.linked_server_environment_id(id),
+                )
+            };
+            let Some(connection) = connection else {
+                continue;
+            };
+            candidates.push(ScreenTarget::Host(HostScreenCandidate {
+                label: node_name.clone(),
+                current: id == &current,
+                environment_id: id.clone(),
+                server_environment_id: expected.map(str::to_owned),
+                connection,
+            }));
+        }
+        if !self.orbit.fleet.inventory.is_empty()
+            && let Some(hub) = self.orbit.fleet_client()
+        {
+            candidates.extend(self.orbit.fleet.screen_discovery_instances().map(|vm| {
+                ScreenTarget::Instance(ScreenCandidate {
+                    label: vm.name.clone(),
+                    host: vm.node_name.clone(),
+                    current: vm.environment_id.as_deref() == Some(current.as_str()),
+                    instance_id: vm.instance_id,
+                    hub: hub.clone(),
+                    runtime: crate::live::RT.handle().clone(),
+                })
+            }));
+        }
+        candidates
     }
 
     /// Hands [`Self::screen_candidates`] to the right panel.
@@ -2769,7 +2805,15 @@ impl ConnApp {
             self.linked.freshly_paired.remove(&environment_id);
         }
         self.watch_linked_status(&environment_id, &status, cx);
+        let changed = connected
+            != matches!(
+                self.linked.statuses.get(&environment_id),
+                Some(ConnectionStatus::Connected)
+            );
         self.linked.statuses.insert(environment_id.clone(), status);
+        if changed {
+            self.sync_screen_candidates(cx);
+        }
         if connected
             && let (Some(pending), Some((clicked, at))) =
                 (&self.linked.pending_child, &self.linked.child_click)
@@ -3080,6 +3124,11 @@ impl ConnApp {
         let Some(set) = self.linked.set.as_mut() else {
             return;
         };
+        // A replacement handle must not inherit the previous connection's live screen.
+        let was_connected = matches!(
+            self.linked.statuses.remove(&environment_id),
+            Some(ConnectionStatus::Connected)
+        );
         // Its threads' agents drive their panels here too (`startAgentPanelRequests`
         // follows every connected environment).
         // Stop on 401/403 handshakes so a revoked bearer ends with Failed and triggers re-pairing
@@ -3098,6 +3147,9 @@ impl ConnApp {
         connection.set_hosts_agent_tabs(crate::runtime_warmup::hosts_agent_tabs());
         super::handover_flow::serve_agent_panels(&connection, device_name);
         self.start_engine(&environment_id, connection, cx);
+        if was_connected {
+            self.sync_screen_candidates(cx);
+        }
     }
 
     /// Which primary connection and which [`EnvironmentSet`] a pump serves now.
@@ -3687,7 +3739,10 @@ impl ConnApp {
                     .configs
                     .entry(environment_id.clone())
                     .or_default();
+                let environment_before = config.environment_id().map(str::to_owned);
                 let change = std::sync::Arc::make_mut(config).apply(*event);
+                // The screen view trusts only this id, so its candidates follow it.
+                let environment_changed = config.environment_id() != environment_before.as_deref();
                 if change.config_changed {
                     match config.scratch_workspace_root() {
                         Some(root) => self
@@ -3697,6 +3752,9 @@ impl ConnApp {
                         None => self.linked.scratch_roots.remove(&environment_id),
                     };
                     self.sync_environment_aliases();
+                }
+                if environment_changed {
+                    self.sync_screen_candidates(cx);
                 }
                 // The composer and the right panel read the catalog of the open thread's
                 // environment, so a change to that one reaches them now.

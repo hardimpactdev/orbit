@@ -881,7 +881,7 @@ fn select_vm(
     cx.update(|cx| {
         panel.update(cx, |p, cx| {
             p.set_visible(false, cx);
-            p.vm.selected = Some(candidate);
+            p.vm.selected = Some(candidate.into());
             p.vm.config = Some(super::vm_stream::VmConfig {
                 epoch: 1,
                 logical_width: 1440,
@@ -1182,3 +1182,5 @@ fn a_panel_without_a_stream_has_no_active_stream(cx: &mut TestAppContext) {
     let (_window, panel) = mount(cx);
     assert!(!cx.read(|cx| panel.read(cx).has_active_stream()));
 }
+
+mod host_screens;

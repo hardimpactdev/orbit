@@ -715,8 +715,8 @@ pub struct RightPanel {
     #[cfg(test)]
     pull_request_review_for_test: Option<diff::PullRequestReviewClient>,
     device: Option<Entity<DevicePanel>>,
-    /// The Hub's ready Mac VMs, handed over when the panel mounts.
-    screen_candidates: Vec<device::ScreenCandidate>,
+    /// Ready Hub VMs and connected Nodes, handed over when the panel mounts.
+    screen_candidates: Vec<device::ScreenTarget>,
     /// The latest server config, handed to the Device panel when it mounts.
     server_config: Option<std::sync::Arc<conn_state::providers::ServerConfigState>>,
     /// True while the right panel is open and nothing covers it (see `set_surface_visible`).
@@ -2946,10 +2946,10 @@ impl RightPanel {
         cx.notify();
     }
 
-    /// Replace the Device panel's Virtual Machines list from the Hub inventory.
+    /// Forward ready Hub VMs and connected Node candidates to Devices.
     pub fn set_screen_candidates(
         &mut self,
-        candidates: Vec<device::ScreenCandidate>,
+        candidates: Vec<device::ScreenTarget>,
         cx: &mut Context<'_, Self>,
     ) {
         if let Some(device) = &self.device {

@@ -1,8 +1,5 @@
-//! A task Instance is removed only once its unsaved work is known to be safe (`crate::teardown`): `task:cancel`,
-//! `task:complete` and the end of a merged pull request read Station's `/api/orbit/work` first, against the wake tests'
-//! fake Host. Dirty, untracked, unpushed, unreadable, truncated or missing work holds the end and flags `unsaved_work`;
-//! `force: true` skips the read with a recorded warning; a parked task instance is woken once, within its own deadline,
-//! and never again for the same end. Unpushed commits that are exactly the published HEAD's count as saved.
+//! A merged, parked task normally skips the work read. Other ends check Station's work snapshot,
+//! with one safety wake if needed. Unsaved or unknown work holds the end unless forced.
 
 use super::*;
 use crate::teardown::{self, EndInput};
@@ -750,12 +747,154 @@ async fn task_teardown_safety_force_never_skips_the_task_lock_or_the_end_checks(
 
 // ---- parked task instances ----
 
+async fn completes_parked(fake: &Arc<Fake>, task: i64) {
+    let previous_wakes = wake_operations(fake);
+    crate::merged::run_for_test(task).await.unwrap();
+    let (id, kind, _) = fake.operation_inputs().pop().unwrap();
+    assert_eq!(kind, crate::merged::KIND);
+    assert_eq!(
+        fake.settle(id).await.unwrap().status,
+        OperationStatus::Succeeded
+    );
+    wake::settled_claims().await;
+    ended(task, TaskStatus::Completed).await;
+    assert!(!tasks_store::wake_requested(task).await.unwrap());
+    assert_eq!(wake_operations(fake), previous_wakes);
+    assert_eq!(calls_of(fake, "instance_wake"), 0);
+    assert_eq!(calls_of(fake, "task_work"), 0);
+    assert_eq!(calls_of(fake, "instance_destroy"), 1);
+}
+
+async fn teardown_steps() {
+    tasks_store::sql("INSERT INTO project_teardown_steps (project_id) VALUES (1)")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+}
+
 #[laravel::test(app = app)]
-async fn task_teardown_safety_a_merged_parked_task_is_woken_once_read_and_removed(
-    _app: Application,
-) {
+async fn task_teardown_safety_merged_parked_linux_completes_without_wake(_app: Application) {
     let (group, fake) = waiting("asleep").await;
+    teardown_steps().await;
     merge(group.id).await;
+    completes_parked(&fake, group.id).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_merged_parked_mac_completes_without_wake_or_slot(_app: Application) {
+    let (group, fake) = waiting("asleep").await;
+    mac_vm(&fake, group.id).await;
+    tasks_store::sql(
+        "INSERT INTO tasks (id, project_id, title, brief, status, created_at, updated_at)
+        VALUES (11,1,'one','work','running','t','t'),(12,1,'two','work','running','t','t')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    tasks_store::sql(
+        "INSERT INTO task_instances (task_id,name,host,slot_taken_at)
+        VALUES (11,'one','mini','t'),(12,'two','mini','t')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    merge(group.id).await;
+    completes_parked(&fake, group.id).await;
+    for other in [11, 12] {
+        assert!(
+            tasks_store::task_instance(other)
+                .await
+                .unwrap()
+                .unwrap()
+                .slot_held
+        );
+    }
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_pending_merged_wake_completes_without_waking(_app: Application) {
+    let (group, fake) = waiting("asleep").await;
+    mac_vm(&fake, group.id).await;
+    merge(group.id).await;
+    assert!(
+        tasks_store::request_safety_wake(group.id, "complete", Utc::now())
+            .await
+            .unwrap()
+    );
+    let node = fake.node("mini").await.unwrap().unwrap();
+    assert!(
+        tasks_store::claim_vm_slot(group.id, INSTANCE, &node)
+            .await
+            .unwrap()
+    );
+    // A recorded running wake keeps this end even though the VM still reports asleep.
+    let running = fake.ended_operation(wake::KIND, OperationStatus::Running, None);
+    tasks_store::set_wake_operation(group.id, Some(&running.to_string()))
+        .await
+        .unwrap();
+    crate::merged::run_for_test(group.id).await.unwrap();
+    assert_eq!(completions(&fake), []);
+    assert_eq!(
+        wake::running(&*fake, group.id).await.unwrap(),
+        Some(running)
+    );
+    assert!(tasks_store::wake_requested(group.id).await.unwrap());
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .slot_held
+    );
+
+    // A restart interrupted admission before the VM started. Its last power order is a confirmed stop.
+    fake.interrupt(running).await;
+    mac_power("instance.sleep", Some("asleep")).await.unwrap();
+    let task = group.id;
+    *fake.before_destroy.lock().unwrap() = Some(Arc::new(move || {
+        Box::pin(async move {
+            assert_eq!(tasks_store::teardown(task).await.unwrap(), None);
+            assert!(!tasks_store::wake_requested(task).await.unwrap());
+            assert!(
+                !tasks_store::task_instance(task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .slot_held
+            );
+        })
+    }));
+    completes_parked(&fake, group.id).await;
+    assert_eq!(tasks_store::teardown(group.id).await.unwrap(), None);
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_merged_parked_mac_with_teardown_steps_still_wakes(_app: Application) {
+    let (group, fake) = waiting("asleep").await;
+    mac_vm(&fake, group.id).await;
+    teardown_steps().await;
+    merge(group.id).await;
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Complete,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, teardown::WAKING);
+    woken(&fake).await;
+    ended(group.id, TaskStatus::Completed).await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    assert_eq!(calls_of(&fake, "task_work"), 1);
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_cancel_parked_linux_still_requests_safety_wake(_app: Application) {
+    let (group, fake) = waiting("asleep").await;
 
     // A read never wakes the parked task instance.
     let row = tasks::find(group.id).await.unwrap();
@@ -779,7 +918,7 @@ async fn task_teardown_safety_a_merged_parked_task_is_woken_once_read_and_remove
     let refused = lifecycle::close(
         &fake.host(),
         group.id,
-        lifecycle::End::Complete,
+        lifecycle::End::Cancel,
         teardown::Check::Work,
     )
     .await
@@ -789,7 +928,7 @@ async fn task_teardown_safety_a_merged_parked_task_is_woken_once_read_and_remove
     assert_eq!(calls_of(&fake, "task_work"), 0);
     assert_eq!(
         tasks_store::teardown(group.id).await.unwrap().as_deref(),
-        Some("complete")
+        Some("cancel")
     );
     assert!(tasks_store::wake_requested(group.id).await.unwrap());
 
@@ -803,14 +942,14 @@ async fn task_teardown_safety_a_merged_parked_task_is_woken_once_read_and_remove
         Some("awake")
     );
     assert!(calls_of(&fake, "instance_destroy") >= 1);
-    ended(group.id, TaskStatus::Completed).await;
+    ended(group.id, TaskStatus::Cancelled).await;
     let kinds: Vec<String> = fake
         .operation_inputs()
         .into_iter()
         .map(|(_, kind, _)| kind)
         .collect();
     assert!(kinds.contains(&wake::KIND.to_owned()), "{kinds:?}");
-    assert!(kinds.contains(&crate::merged::KIND.to_owned()), "{kinds:?}");
+    assert!(kinds.contains(&lifecycle::CANCEL.to_owned()), "{kinds:?}");
 }
 
 #[laravel::test(app = app)]
@@ -897,14 +1036,13 @@ async fn task_teardown_safety_a_safety_wake_that_times_out_holds_unknown_work_an
     _app: Application,
 ) {
     let (group, fake) = waiting("asleep").await;
-    merge(group.id).await;
     // The node never finishes the wake.
     let gate = Arc::new(tokio::sync::Notify::new());
     *fake.gate.lock().unwrap() = Some(gate);
     let refused = lifecycle::close(
         &fake.host(),
         group.id,
-        lifecycle::End::Complete,
+        lifecycle::End::Cancel,
         teardown::Check::Work,
     )
     .await
@@ -917,12 +1055,12 @@ async fn task_teardown_safety_a_safety_wake_that_times_out_holds_unknown_work_an
     assert_eq!(calls_of(&fake, "task_work"), 0);
     assert_eq!(tasks_store::teardown(group.id).await.unwrap(), None);
 
-    // A second automatic end (the merge's retry, a cleanup retry) starts no wake and keeps the explanation.
+    // Repeating the cancel starts no wake and keeps the explanation.
     for _ in 0..2 {
         let refused = lifecycle::close(
             &fake.host(),
             group.id,
-            lifecycle::End::Complete,
+            lifecycle::End::Cancel,
             teardown::Check::Work,
         )
         .await
@@ -939,13 +1077,13 @@ async fn task_teardown_safety_a_safety_wake_that_times_out_holds_unknown_work_an
     lifecycle::close(
         &fake.host(),
         group.id,
-        lifecycle::End::Complete,
+        lifecycle::End::Cancel,
         teardown::Check::Skip,
     )
     .await
     .unwrap();
     assert_eq!(calls_of(&fake, "instance_wake"), 1);
-    ended(group.id, TaskStatus::Completed).await;
+    ended(group.id, TaskStatus::Cancelled).await;
 }
 
 #[laravel::test(app = app)]
@@ -983,12 +1121,13 @@ async fn task_teardown_safety_a_spent_safety_wake_is_never_spent_again(_app: App
     .await;
 }
 
-/// Start the merge's first completion while the node is full, so its safety wake waits for capacity.
+/// Start the merge's first completion while the Mac needed for teardown is offline.
 async fn pending_completion() -> (i64, Arc<Fake>) {
     let (group, fake) = waiting("asleep").await;
     merge(group.id).await;
-    *fake.node_task_slots.lock().unwrap() = Some(1);
-    *fake.awake_task_copies.lock().unwrap() = 1;
+    mac_vm(&fake, group.id).await;
+    teardown_steps().await;
+    *fake.node_offline.lock().unwrap() = true;
     crate::merged::run_for_test(group.id).await.unwrap();
     let (id, kind, _) = fake.operation_inputs().pop().unwrap();
     assert_eq!(kind, crate::merged::KIND);
@@ -1001,15 +1140,25 @@ async fn pending_completion() -> (i64, Arc<Fake>) {
         tasks_store::teardown(group.id).await.unwrap().as_deref(),
         Some("complete")
     );
-    assert_eq!(wake_operations(&fake), 0);
+    assert_eq!(calls_of(&fake, "instance_wake"), 0);
+    assert!(wake::running(&*fake, group.id).await.unwrap().is_none());
+    assert_eq!(
+        wake_operations(&fake),
+        1,
+        "the offline Mac refused admission"
+    );
     (group.id, fake)
 }
 
 async fn free_slot(fake: &Arc<Fake>) {
-    *fake.awake_task_copies.lock().unwrap() = 0;
-    wake::wake_deferred(&fake.host()).await.unwrap();
+    *fake.node_offline.lock().unwrap() = false;
+    wake::drain_mac(&fake.host()).await.unwrap();
     wake::settled_claims().await;
-    assert_eq!(wake_operations(fake), 1);
+    assert_eq!(
+        wake_operations(fake),
+        2,
+        "one refused admission and one admitted wake"
+    );
 }
 
 fn completions(fake: &Fake) -> Vec<OperationStatus> {
@@ -1090,6 +1239,7 @@ async fn task_teardown_safety_failed_wake_allows_completion_once_awake(_app: App
 #[laravel::test(app = app)]
 async fn task_teardown_safety_resumed_completion_keeps_unsaved_work(_app: Application) {
     let (task, fake) = pending_completion().await;
+    *fake.work_failure.lock().unwrap() = Some(not_ready());
     *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
         "dirty",
         &[checkout_row(WORKSPACE, &["wip.rs"], 0, 0)],
@@ -1097,6 +1247,49 @@ async fn task_teardown_safety_resumed_completion_keeps_unsaved_work(_app: Applic
     free_slot(&fake).await;
     woken(&fake).await;
     held(&fake, task, "wip.rs").await;
-    assert_eq!(calls_of(&fake, "task_work"), 1);
+    assert_eq!(calls_of(&fake, "task_work"), 2);
     assert_eq!(tasks_store::teardown(task).await.unwrap(), None);
+}
+
+fn not_ready() -> Refusal {
+    Refusal::new(502, "conn.unavailable", "could not run")
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_read_after_wake_retries_until_guest_ready(_app: Application) {
+    let (group, fake) = waiting("asleep").await;
+    let task = group.id;
+    *fake.work_failure.lock().unwrap() = Some(not_ready());
+    let error = lifecycle::close(
+        &fake.host(),
+        task,
+        lifecycle::End::Cancel,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, teardown::WAKING);
+    woken(&fake).await;
+    assert_eq!(calls_of(&fake, "task_work"), 2);
+    ended(task, TaskStatus::Cancelled).await;
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_read_after_wake_that_keeps_failing_holds_unsaved_work(
+    _app: Application,
+) {
+    let (task, fake) = pending_completion().await;
+    let synthetic = "a1".repeat(32);
+    *fake.work_reply.lock().unwrap() = Some(Err(Refusal::new(
+        502,
+        "conn.unavailable",
+        format!("could not run {synthetic}"),
+    )));
+    free_slot(&fake).await;
+    woken(&fake).await;
+    assert!(calls_of(&fake, "task_work") > 1);
+    let message = held(&fake, task, "could not run").await;
+    assert!(!message.contains(&synthetic));
+    assert!(message.contains(orbit_redact::REDACTED));
 }

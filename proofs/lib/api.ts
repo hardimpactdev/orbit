@@ -158,12 +158,25 @@ export async function observe(
     if (event !== undefined || performance.now() >= next) {
       const op = fetch();
       if (op.id !== id) throw Error("wrong Operation");
-      if (terminal(op.status))
+      if (terminal(op.status)) {
+        const readAt = Date.now();
+        const terminalAt = event ?? performance.now();
+        // The Gateway publishes after commit, and the synchronous GET blocks
+        // WebSocket callbacks. Yield without polling HTTP again or extending
+        // the Operation deadline. HTTP-only callers have no subscription.
+        const deadline = Math.min(start + limit, terminalAt + 2000);
+        while (events.pong && !events.finished.has(id) && performance.now() < deadline)
+          await Bun.sleep(25);
+        const received = events.finished.get(id);
+        const witnessed = received !== undefined && received <= deadline;
         return {
           op,
-          transport: event === undefined ? "http" : "operation.updated",
-          terminalAt: event ?? performance.now(),
+          transport: witnessed ? "operation.updated" : "http",
+          update: witnessed ? events.updates.get(id) : undefined,
+          terminalAt,
+          readAt,
         };
+      }
       next = performance.now() + 1000;
       events.finished.delete(id);
     }

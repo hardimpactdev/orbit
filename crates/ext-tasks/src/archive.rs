@@ -24,11 +24,8 @@ use crate::SLUG;
 use crate::store::{sql, ts};
 use crate::tasks;
 
-/// The temporary history writes. The teardown capture ([`crate::capture`]) is their production caller.
-///
-/// Every write is insert-once or a conditional update: a stored `complete` capture is never replaced, and an
-/// `incomplete` one only by a `complete` capture or by an `incomplete` one that holds at least as much message content,
-/// so a teardown retry that reads less, fails or times out never erases what an earlier attempt kept.
+/// A complete export describes one snapshot. Replace it only with a complete snapshot covering
+/// every saved item. Compare identities in the upsert so even concurrent captures cannot lose turns.
 pub(crate) mod history {
     use chrono::Utc;
     use orbit_extension::{HostResult, Refusal};
@@ -100,11 +97,16 @@ pub(crate) mod history {
 
     /// The condition under which a new capture replaces a stored one; see [`self`].
     macro_rules! replaces {
-        ($table:literal) => {
-            concat!(
-                " WHERE ", $table, ".status <> 'complete'
-                   AND (excluded.status = 'complete' OR length(excluded.messages) >= length(", $table, ".messages))"
-            )
+        () => {
+            " WHERE (excluded.status = 'complete' OR (saved.status = 'incomplete'
+                       AND json_array_length(excluded.messages) > json_array_length(saved.messages)))
+                AND NOT EXISTS (
+                    SELECT CASE WHEN excluded.status = 'complete' THEN value ->> '$.itemId' ELSE value END
+                    FROM json_each(saved.messages)
+                    EXCEPT
+                    SELECT CASE WHEN excluded.status = 'complete' THEN value ->> '$.itemId' ELSE value END
+                    FROM json_each(excluded.messages)
+                )"
         };
     }
 
@@ -114,14 +116,14 @@ pub(crate) mod history {
     pub(crate) async fn store_export(conversation: i64, export: Export<'_>) -> HostResult<bool> {
         let capture = export.capture;
         let stored = sql(concat!(
-            "INSERT INTO task_conversation_exports
+            "INSERT INTO task_conversation_exports AS saved
                 (conversation_id, messages, tool_activity, exported_at, envelope_version, status, reason, omitted)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (conversation_id) DO UPDATE SET
                  messages = excluded.messages, tool_activity = excluded.tool_activity, exported_at = excluded.exported_at,
                  envelope_version = excluded.envelope_version, status = excluded.status, reason = excluded.reason,
                  omitted = excluded.omitted",
-            replaces!("task_conversation_exports")
+            replaces!()
         ))?
         .bind(conversation)
         .bind(export.messages)
@@ -148,7 +150,7 @@ pub(crate) mod history {
     ) -> HostResult<bool> {
         let capture = export.capture;
         let stored = sql(concat!(
-            "INSERT INTO task_conversation_child_exports
+            "INSERT INTO task_conversation_child_exports AS saved
                 (conversation_id, environment_id, child_thread_id, messages, tool_activity, exported_at,
                  envelope_version, status, reason, omitted)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -156,7 +158,7 @@ pub(crate) mod history {
                  messages = excluded.messages, tool_activity = excluded.tool_activity, exported_at = excluded.exported_at,
                  envelope_version = excluded.envelope_version, status = excluded.status, reason = excluded.reason,
                  omitted = excluded.omitted",
-            replaces!("task_conversation_child_exports")
+            replaces!()
         ))?
         .bind(conversation)
         .bind(environment)
