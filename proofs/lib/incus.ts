@@ -61,6 +61,7 @@ type ExecStep = {
 function execIssue(stderr: Buffer, code: number | null) {
   const text = stderr.subarray(0, 4096).toString();
   if (code === 124 || /timed out/i.test(text)) return "timeout";
+  if (/instance is (frozen|not running)/i.test(text)) return "inactive";
   if (/no space left|quota exceeded/i.test(text)) return "disk";
   if (/out of memory|cannot allocate memory/i.test(text)) return "memory";
   if (/permission denied|operation not permitted/i.test(text)) return "permission";

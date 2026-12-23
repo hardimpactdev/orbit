@@ -143,6 +143,29 @@ export type Cycle = {
 };
 
 export const dataMarker = (world: string, id: number) => digest(world + "-" + id + "-untracked");
+
+export function awakeSource(id: number, wake: any, instance: any, containers: Container[]) {
+  const name = "instance-" + id;
+  const guest = containers.find((c) => c.name === name);
+  check(
+    wake.kind === "instance.wake" &&
+      wake.node === source &&
+      wake.input?.instance_id === id &&
+      wake.result?.instance_id === id &&
+      wake.result.power === "awake" &&
+      instance.id === id &&
+      instance.node === source &&
+      instance.status === "active" &&
+      instance.container === name &&
+      instance.power === "awake" &&
+      isIPv4(instance.address) &&
+      guest?.status === "Running" &&
+      guest.address === instance.address,
+    "awake development source",
+  );
+  return name;
+}
+
 export function diskCheck(disk: Disk, payload: number) {
   // Budget an export, two simultaneous JetStream copies, import staging and
   // an expanded destination, plus a GiB for Btrfs metadata and other writes.

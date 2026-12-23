@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { chart, compareTransfer } from "../diff";
 import { digest, marker, name } from "../instance/evidence";
 import {
+  awakeSource,
   chartName,
   dataMarker,
   evidence,
@@ -408,8 +409,28 @@ for (const [label, change] of Object.entries(changes))
     expect(compareTransfer(r, binding, exported).errors.length).toBeGreaterThan(0);
   });
 
+test("the development marker requires a matching wake and a running source", () => {
+  const { api, guests } = snapshot(false, true);
+  const instance = { ...api, power: "awake" };
+  const wake = {
+    kind: "instance.wake",
+    node: source,
+    input: { instance_id: development },
+    result: { instance_id: development, power: "awake" },
+  };
+  const list = guests[0].list;
+  expect(awakeSource(development, wake, instance, list)).toBe(api.container);
+  expect(() => awakeSource(development, wake, { ...instance, power: "asleep" }, list)).toThrow();
+  for (const status of ["Frozen", "Stopped"])
+    expect(() => awakeSource(development, wake, instance, [{ ...list[0], status }])).toThrow();
+  wake.result.instance_id = production;
+  expect(() => awakeSource(development, wake, instance, list)).toThrow();
+});
+
 test("bounded exec diagnostics never expose arguments, input, stdout or stderr", () => {
   for (const [reason, issue] of [
+    ["Error: Instance is frozen", "inactive"],
+    ["Error: Instance is not running", "inactive"],
     ["no space left", "disk"],
     ["permission denied", "permission"],
     ["unknown", "unclassified"],

@@ -10,6 +10,7 @@ import { freeDisk, inventory, payloadSize, putMarker, readiness, usage } from ".
 import { attest } from "../lib/world";
 import { digest, name, preflight, uuid } from "./evidence";
 import {
+  awakeSource,
   chartName,
   check,
   checkStage,
@@ -275,7 +276,14 @@ test("instance:transfer moves development and production, restoring the drained 
       name: "default",
       domain: transferDomain(false),
     });
-    putMarker(w, false, "instance-" + development, dataMarker(w.id, development));
+    // Create can leave an active default frozen or stopped. Wake it through
+    // the Gateway so the agent restores the web route as well as the guest.
+    failed_stage = "development wake";
+    const base = "/instances/" + development;
+    const wake = await setup(w, base + "/wake");
+    const container = awakeSource(development, wake, get(w, base), inventory(w, source, false));
+    failed_stage = "development marker";
+    putMarker(w, false, container, dataMarker(w.id, development));
     const c: Cycle = {
       chart: chartName,
       world: w.id,
@@ -295,7 +303,6 @@ test("instance:transfer moves development and production, restoring the drained 
     failed_stage = "convert source";
     await convert(w, source);
     failed_stage = "clone";
-    const base = "/instances/" + development;
     c.production = await create(w, base + "/clone", {
       node: source,
       name: "production",
