@@ -2,7 +2,7 @@
 title: "task:start"
 sidebarTitle: "task:start"
 openapi: "/openapi.json POST /api/v1/tasks/{task}/start"
-description: "Retry provisioning, resume a held turn or retry publication of an approved commit."
+description: "Retry provisioning, resume a held turn or retry publication of a checked commit."
 ---
 
 Entering `todo` requests a start automatically. Use `task:start` to retry or resume saved work. To inspect a sleeping Instance without requesting progress, use [task:wake](/api/task/wake).
@@ -34,17 +34,8 @@ If the Agent is restarting, Orbit retries the pending review with the same model
 
 Read the task’s [attention reason](/concepts/tasks#when-a-task-needs-attention) before choosing a retry.
 
-- **Retrying a publication**: On a `waiting_for_review` task flagged `publish_failed` outside a conflict round, `task:start` publishes the approved commit again instead of starting the task: it exports the commit from the task's Instance, pushes it through the Gateway's GitHub App, and opens or updates the pull request (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`). Success records the pull request and clears the flag. A publication that fails again keeps the flag with the new error, and the Operation fails with that error. When the task instance sleeps, the Operation fails with `409 tasks.instance_waking` and the wake publishes once the task instance is awake. An idle automated Instance can park again. A recorded merge takes precedence over publication and starts guarded cleanup. See [task lifecycle](/concepts/tasks#while-the-pull-request-is-open).
-- **Resuming a stopped review loop**: On a `running` task flagged `review_limit`, `task:start` sends the held implementer turn with the reviewer's last findings for one more round; the round count stays at three, so the next rejection stops the task again. On a `running` task flagged `check_failed` because its delivery named the commit the reviewer last rejected, `task:start` sends the implementer one new turn with that refusal and the findings instead of checking the same commit again. See [review rounds](/concepts/tasks#review-rounds-have-a-limit).
-- **Resuming a blocked review**: On a `reviewing` task flagged `review_blocked`, `task:start` sends the held reviewer turn on the same candidate commit. It sends no implementer turn and no check, and the review round count stays as it was. Send what you verified for that commit elsewhere, for example a proof run on a host that has the missing capability, in the optional `evidence` field (nonblank, at most 16000 characters): the released review's prompt carries it with the candidate's SHA. `evidence` on a task not flagged `review_blocked` is refused with `422 validation_failed`. See [blocked reviews](/concepts/tasks#a-blocked-review-waits-for-the-same-commit).
-
-For example, after verifying the blocked candidate on a Mac, you can send the result to the reviewer.
-
-```bash
-curl -s -X POST "$GATEWAY/api/v1/tasks/42/start" \
-  -H "Content-Type: application/json" \
-  -d '{"evidence":"On macOS, the signed build of this commit launched and passed the offline smoke test."}'
-```
+- **Retrying a publication**: On a task flagged `publish_failed` outside a conflict round, `task:start` publishes the checked commit again instead of starting the task: it exports the commit from the task's Instance, pushes it through the Gateway's GitHub App, and opens or updates the pull request (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`). Success records the pull request and clears the flag. A publication that fails again keeps the flag with the new error, and the Operation fails with that error. When the task instance sleeps, the Operation fails with `409 tasks.instance_waking` and the wake publishes once the task instance is awake. An idle automated Instance can park again. A recorded merge takes precedence over publication and starts guarded cleanup. See [task lifecycle](/concepts/tasks#while-the-pull-request-is-open).
+- **Review limits.** The automated repair budget stays exhausted across starts. Interactive tasks can resume a held implementer turn. The start body rejects `evidence` with `422 validation_failed`.
 
 ### Provisioning and capacity
 

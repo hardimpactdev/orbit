@@ -1258,3 +1258,38 @@ async fn a_real_failure_the_task_ignores_after_ci_infrastructure_ends_the_wait()
     })
     .await;
 }
+
+#[tokio::test]
+async fn draft_waits_for_review_and_joins_concurrent_red_callbacks_once() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async ||{
+        let s=state(&app).await;
+        let task=red_ci_task(&s,&github).await;
+        managed_draft(task,HEAD,false).await;
+        {
+            let mut gh=github.lock().unwrap();
+            gh.pulls.get_mut(&61).unwrap()["draft"]=json!(true);
+            gh.actions=vec![failure("lint")];
+            gh.logs.insert("lint",Ok("GITHUB_TOKEN=ghs_syntheticprivatevalue\ncheckout lint error".into()));
+        }
+        let queue=app.resolve::<dyn TaskMergeQueue>().await;
+        queue.task_published(task).await.unwrap();
+        assert!(repairs(&s,task).await.is_empty());
+        db::sql("UPDATE task_handoffs SET receipt=?3 WHERE task_id=?1 AND commit_sha=?2")
+            .unwrap().bind(task).bind(HEAD).bind(json!({"commit":HEAD,"verdict":"changes_requested",
+                "blocking_findings":[{"category":"regression","description":"Fix checkout validation"}]}).to_string()).statement().await.unwrap();
+        managed_draft(task,HEAD,true).await;
+        let (one,two)=tokio::join!(queue.task_published(task),queue.task_published(task));
+        one.unwrap();
+        two.unwrap();
+        tick().await;
+        let rounds=repairs(&s,task).await;
+        assert_eq!(rounds.len(),1);
+        let brief=rounds[0]["brief"].as_str().unwrap();
+        assert!(brief.contains("checkout lint error") && brief.contains("Fix checkout validation"));
+        assert!(!brief.contains("syntheticprivatevalue"));
+        assert_eq!(webhook::runs(&s,rpc::kind::TASK_TURN).len(),1);
+        assert_eq!(github.lock().unwrap().ready_calls,0);
+    }).await;
+}

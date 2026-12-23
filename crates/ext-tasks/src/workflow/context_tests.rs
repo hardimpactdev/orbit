@@ -394,7 +394,7 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
         "    - orbit / cargo test: passed",
         "  - Output (redacted tail, last 2 lines):\n    | cargo test\n    | ok 12 passed\n",
         "instead of re-running passing checks to transcribe their results",
-        "submit a blocked verdict",
+        "Approve only verified work or request changes for blocking defects",
         "Verify uncovered objectives against the candidate",
         "No shell, writes or delegation",
         "orbit_review_receipt",
@@ -837,7 +837,7 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
     let missing = render_review(&observed).await;
     assert!(!missing.contains("handoff 88"));
     assert!(missing.contains("Identify any missing evidence"));
-    assert!(missing.contains("submit a blocked verdict"));
+    assert!(!missing.contains("submit a blocked verdict"));
     assert!(!missing.contains("Run what the review needs yourself"));
     assert_ne!(policy(&review), policy(&missing));
 }

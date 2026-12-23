@@ -4,7 +4,7 @@ sidebarTitle: "task:request-changes"
 description: "Send an approved task back for one fixup round on its open pull request, bound to the pull request's head."
 ---
 
-Send a correction for the approved head of a task’s open pull request. Orbit revokes the approval, keeps the task, Instance, branch and history, and starts one [fixup round](/concepts/tasks#while-the-pull-request-is-open). Only a new approval can publish the correction to the same pull request.
+Send a correction for the approved head of a task’s open pull request. Orbit revokes the approval, keeps the task, Instance, branch and history, and starts one [fixup round](/concepts/tasks#while-the-pull-request-is-open). Orbit pushes the checked correction to the same draft. A new approval and green CI on that commit are required for Ready.
 
 Read [task:show](/api/task/show) first. When `hub.available_actions` includes `request_changes`, copy `hub.head_sha` into the request. This example uses a synthetic SHA.
 
@@ -59,8 +59,8 @@ The round is the one trusted GitHub feedback starts:
 
 1. The Gateway sends the implementer turn with the exact feedback and the prior candidate commit, waking the sleeping task instance first.
 2. The [delivery check](/concepts/tasks#checks-before-review) requires a changed commit. Orbit runs the configured Project check and ordered objective commands.
-3. A fresh independent reviewer inspects the checked commit with read-only access. The reviewer can compare the candidate with the task base, the head before this fixup and any rejected commit in the round. Rejections and retries within this round keep that conversation and its evidence. The next fixup opens another conversation.
-4. When the reviewer approves, the task returns to `waiting_for_review`, the new commit is pushed to the same branch without force and published to the same pull request, and `hub.head_sha` names the new head.
+3. The Gateway pushes the checked commit to the same draft.
+4. A fresh independent reviewer inspects the commit. The task waits for both approval and green hosted CI before Ready.
 
 A pull request that closed, was replaced or moved during the round is never replaced by a new one: the publication fails and flags the task `publish_failed`. The correction history on [`task:show`](/api/task/show) records the round with its new candidate once it is approved.
 

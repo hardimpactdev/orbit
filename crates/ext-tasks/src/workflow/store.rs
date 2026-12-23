@@ -265,7 +265,7 @@ pub(super) async fn agent_attention(
         return Ok(None);
     };
     let reason: String = row.try_get(0).map_err(crate::database_error)?;
-    let reason = reason.parse().map_err(invalid_record)?;
+    let reason = AttentionReason::stored(&reason).map_err(invalid_record)?;
     Ok(Some((
         reason,
         row.try_get(1).map_err(crate::database_error)?,

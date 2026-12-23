@@ -153,15 +153,11 @@ async fn consecutive_restarts_keep_sending_the_first_checks_order(_app: Applicat
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    let mut workflow = queue(&group, Role::Implementer, None, "Fix it.")
+    let workflow = queue(&group, Role::Implementer, None, "Fix it.")
         .await
         .unwrap();
-    workflow.step = Step::Checking {
-        handoff: 1,
-        commit: commit(HEAD),
-        operation: None,
-    };
     store::save(group.id, &workflow).await.unwrap();
+    crate::workflow::review_guard_tests::deliver(group.id, "delivery", &commit(HEAD)).await;
 
     // A new check sends its own Operation's next order.
     let _first_gate = gate_next_check(&fake);
@@ -207,6 +203,13 @@ async fn consecutive_restarts_keep_sending_the_first_checks_order(_app: Applicat
         .await
         .unwrap();
     assert_eq!(kept, Some(1));
+    wait_for_publication().await;
+    assert!(fake.calls().ends_with(&[
+        "export_task_branch",
+        "push_task_branch",
+        "ready_task_pull_request",
+        "task_turn"
+    ]));
     assert_eq!(
         fake.calls()
             .into_iter()

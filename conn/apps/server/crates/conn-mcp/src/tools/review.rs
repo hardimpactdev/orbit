@@ -422,7 +422,10 @@ mod tests {
             9
         );
         assert_eq!(schema["then"]["required"], json!(["title", "body"]));
-        assert_eq!(schema["properties"]["verdict"]["enum"], json!(["approved","changes_requested"]));
+        assert_eq!(
+            schema["properties"]["verdict"]["enum"],
+            json!(["approved", "changes_requested"])
+        );
         let file = root.join(".git/orbit/receipts/round.json");
         assert!(!file.exists());
         send(&args).unwrap();

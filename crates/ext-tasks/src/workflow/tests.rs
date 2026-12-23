@@ -736,7 +736,7 @@ async fn prepare_start_requeues_terminal_turn_failed_reviewer_for_retry(_app: Ap
     );
 
     assert!(
-        tasks::transaction(async { prepare_start(group.id, None).await })
+        tasks::transaction(async { prepare_start(group.id).await })
             .await
             .unwrap()
     );
@@ -810,7 +810,7 @@ async fn prepare_start_requeues_terminal_missing_receipt_implementer(_app: Appli
     assert_eq!(recovery_of(group.id).await, Recovery::None);
 
     assert!(
-        tasks::transaction(async { prepare_start(group.id, None).await })
+        tasks::transaction(async { prepare_start(group.id).await })
             .await
             .unwrap()
     );
@@ -1007,7 +1007,7 @@ async fn a_refused_settle_wait_flags_the_task_with_conns_text(_app: Application)
     assert_eq!(attention.message.as_deref(), Some(text));
     assert_eq!(store::agent(agent).await.unwrap().state, "failed");
     assert!(
-        tasks::transaction(async { prepare_start(group.id, None).await })
+        tasks::transaction(async { prepare_start(group.id).await })
             .await
             .unwrap()
     );
@@ -1038,7 +1038,7 @@ async fn after_a_retry_an_earlier_runs_receipt_does_not_hand_off(_app: Applicati
     };
     assert!(apply(group.id, &observation(&thread, "failed-delivery-1", failed)).await);
     assert!(
-        tasks::transaction(async { prepare_start(group.id, None).await })
+        tasks::transaction(async { prepare_start(group.id).await })
             .await
             .unwrap()
     );
@@ -1635,7 +1635,7 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
     )
     .await
     .unwrap();
-    assert!(prepare_start(interactive_id, None).await.unwrap());
+    assert!(prepare_start(interactive_id).await.unwrap());
     let (agent_id, thread_id) = accept(
         interactive_id,
         "turn-1",
@@ -2609,7 +2609,6 @@ fn task_objective_receipts_require_exact_ids_and_pinned_approval() {
     let mut changes = changes_requested();
     changes["objective_evidence"] = json!([a]);
     let blocked = json!({"commit":HEAD,"verdict":"blocked","capability":"network","reason":"offline","required_evidence":["live check"]});
-    for review in [changes, blocked] {
-        assert!(decide(Some(&candidate), mode, "run", &present(&review), &items).is_ok());
-    }
+    assert!(decide(Some(&candidate), mode, "run", &present(&changes), &items).is_ok());
+    assert!(decide(Some(&candidate), mode, "run", &present(&blocked), &items).is_err());
 }

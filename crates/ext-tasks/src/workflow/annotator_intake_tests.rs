@@ -289,7 +289,7 @@ async fn annotator_late_batch_stays_held_while_pending_then_goes_once_as_a_turn(
     tasks_store::provisioned(task, INSTANCE, Utc::now())
         .await
         .unwrap();
-    assert!(prepare_start(task, None).await.unwrap());
+    assert!(prepare_start(task).await.unwrap());
     let mut workflow = store::workflow(task).await.unwrap().unwrap();
     let Step::Agent(active) = &workflow.step else {
         panic!("expected the first turn")

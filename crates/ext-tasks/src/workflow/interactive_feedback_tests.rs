@@ -1078,7 +1078,7 @@ async fn task_objective_upgrade_settles_legacy_delivery_on_one_fresh_reminder(_a
     delivery["objective_evidence"] =
         json!([{"id":"checkout-tests","evidence":"Restored the cart."}]);
     settle_receipt(&fake, &thread, "run-2", &second, &delivery).await;
-    settle(&fake).await;
+    wait_for_publication().await;
     assert_eq!(fake.check_operations().len(), 1);
     let calls = fake.check_calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
@@ -1088,6 +1088,12 @@ async fn task_objective_upgrade_settles_legacy_delivery_on_one_fresh_reminder(_a
     assert!(reviewer.starts_with(rpc::REVIEW_THREAD));
     let review_id = fake.request_ids.lock().unwrap()[2].to_string();
     settle_receipt(&fake, &reviewer, "run-3", &review_id, &checkout_approval()).await;
+    observe_ci(task, &commit(NEW), true, None).await.unwrap();
+    assert!(
+        tasks::transaction(join(task, &commit(NEW), None))
+            .await
+            .unwrap()
+    );
     assert_eq!(
         approved_review(task).await.unwrap().unwrap().commit,
         commit(NEW)

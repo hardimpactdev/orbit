@@ -184,8 +184,11 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     // Shared repairs and job logs cost GitHub reads: only red CI on the task's own publication that the task would act
     // on pays for them.
     let lock = host.lock(TASKS, &red.task.to_string()).await?;
+    let joining = crate::workflow::draft(red.task)
+        .await?
+        .is_some_and(|draft| draft.head == *red.head && draft.ci == Some(false));
     let admits = published(&*host, &*reviews, &red).await?
-        && reviews.admits_feedback(red.task, &feedback).await?;
+        && (joining || reviews.admits_feedback(red.task, &feedback).await?);
     drop(lock);
     if !admits {
         return Ok(Red::Round(false));
@@ -229,7 +232,28 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         )
         .await;
     }
-    let round = handle(red.repository.project, red.number, feedback).await?;
+    let round = if joining {
+        let _lock = host.lock(TASKS, &red.task.to_string()).await?;
+        let live = red.repository.pull(red.number).await?;
+        if live.head.sha != red.head.as_str()
+            || live.head.name != red.head_branch
+            || live.base.name != red.base_branch
+            || live.state != "open"
+            || live.merged
+        {
+            return Ok(Red::Not);
+        }
+        let brief = orbit_redact::redact_tail_bytes(&feedback.body, MAX_BODY_BYTES);
+        let acted =
+            crate::tasks::transaction(crate::workflow::join(red.task, red.head, Some(&brief)))
+                .await?;
+        if acted {
+            crate::workflow::dispatch_with_host(&host, red.task).await?;
+        }
+        acted
+    } else {
+        handle(red.repository.project, red.number, feedback).await?
+    };
     // A real fix-up round ends a wait for shared repairs or for CI infrastructure.
     if round && (released || refusal.as_deref() == Some(CI_INFRA_FAILURE)) {
         reviews.set_admission_refusal(red.task, None).await?;
@@ -297,10 +321,11 @@ pub(super) fn failing<'a>(
         _ => None,
     };
     let mut failing = Vec::new();
-    for run in runs
-        .iter()
-        .filter(|run| run.app.as_ref().and_then(|app| app.slug.as_deref()) == Some(CHECK_APP))
-    {
+    for run in runs.iter().filter(|run| {
+        run.app.as_ref().is_some_and(|app| {
+            app.id == super::GITHUB_ACTIONS_APP_ID && app.slug.as_deref() == Some(CHECK_APP)
+        })
+    }) {
         let conclusion = match (run.status.as_str(), run.conclusion.as_deref()) {
             ("completed", Some("success" | "neutral" | "skipped")) => continue,
             ("completed", conclusion) => conclusion.unwrap_or("failure"),
@@ -570,7 +595,7 @@ mod tests {
             status: status.into(),
             conclusion: conclusion.map(Into::into),
             app: slug.map(|slug| CheckApp {
-                id: 1,
+                id: super::super::GITHUB_ACTIONS_APP_ID,
                 slug: Some(slug.into()),
             }),
             id: None,

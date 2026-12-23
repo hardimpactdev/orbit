@@ -41,8 +41,17 @@ pub(crate) async fn approval(
         return Ok(None);
     }
     let json: String = row.try_get(1).map_err(database_error)?;
-    let review: receipt::Review = serde_json::from_str(&json)
-        .map_err(|error| database_error(laravel::Error::msg(error.to_string())))?;
+    let Ok(review) = serde_json::from_str::<receipt::Review>(&json) else {
+        return Ok(None);
+    };
+    let group = crate::tasks::find(task).await?;
+    if group
+        .objectives
+        .as_deref()
+        .is_none_or(|items| items.is_empty() || review.validate_objectives(items).is_err())
+    {
+        return Ok(None);
+    }
     match review {
         receipt::Review::Approved {
             commit: reviewed,
@@ -50,6 +59,7 @@ pub(crate) async fn approval(
             body,
             ..
         } if reviewed == *commit => Ok(Some(ReviewedPullRequest {
+            draft: false,
             commit: reviewed,
             title,
             body,
@@ -96,7 +106,12 @@ impl TaskReviews for Reviews {
 
     fn approved<'a>(&'a self, task: i64, commit: &'a Commit) -> BoxFuture<'a, HostResult<bool>> {
         Box::pin(async move {
-            if !workflow::repair_allows_merge(task, commit).await? {
+            let group = crate::tasks::find(task).await?;
+            if group.attention.is_some()
+                || group.merged_at.is_some()
+                || group.status != "waiting_for_review"
+                || !workflow::repair_allows_merge(task, commit).await?
+            {
                 return Ok(false);
             }
             Ok(approval(task, commit).await?.is_some())

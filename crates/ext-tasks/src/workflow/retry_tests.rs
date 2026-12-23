@@ -361,7 +361,7 @@ async fn unanswered_probes_flag_node_offline_and_an_answer_clears_their_count(_a
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start_claimed(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id).await.unwrap();
     *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Unknown);
 
     // Two unanswered probes are counted, then an answer drops the count.
@@ -434,7 +434,7 @@ async fn an_unacknowledged_prompt_is_sent_again_by_the_retry(_app: Application) 
         "conn.unavailable",
         "The Conn Server did not answer.",
     ));
-    let _ = start_claimed(&host, group.id, None).await;
+    let _ = start_claimed(&host, group.id).await;
     assert_eq!(
         attention(&tasks::find(group.id).await.unwrap()),
         Some(AttentionReason::TurnFailed)
@@ -460,7 +460,6 @@ async fn holds_and_judgment_calls_are_never_retried(_app: Application) {
         AttentionReason::AgentQuestion,
         AttentionReason::Approval,
         AttentionReason::ReviewLimit,
-        AttentionReason::ReviewBlocked,
         AttentionReason::MissingReceipt,
         AttentionReason::PullRequestMerged,
         AttentionReason::CheckFailed,
@@ -693,7 +692,7 @@ async fn a_positive_refusal_ends_the_dispatch_retry(_app: Application) {
         "conn.unavailable",
         "The Conn Server did not answer.",
     ));
-    let _ = start_claimed(&host, group.id, None).await;
+    let _ = start_claimed(&host, group.id).await;
     assert!(retry(group.id, RetryKind::TurnDispatch).await.is_some());
 
     *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
@@ -726,7 +725,7 @@ async fn a_returning_node_probes_once_and_a_stale_reply_counts_nothing(_app: App
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start_claimed(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id).await.unwrap();
     *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Unknown);
     reconcile_active_turn(&host, group.id, Utc::now())
         .await
@@ -944,7 +943,7 @@ async fn a_probe_answer_while_another_step_holds_the_task_keeps_the_count(_app: 
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start_claimed(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id).await.unwrap();
     *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Unknown);
     reconcile_active_turn(&host, group.id, Utc::now())
         .await

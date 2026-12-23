@@ -31,8 +31,7 @@ const FINISH: &str = "tasks.finish";
 /// Core clone admission's refusal while the Project's default is creating, refreshing, failed or catching up.
 const SEED_IN_FLIGHT: &str = "instance.default_seed_in_flight";
 
-/// A requested start's optional task model policy, and the evidence for a blocked review, as its validated request
-/// body.
+/// Optional model policy for a requested start.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Start {
@@ -40,19 +39,7 @@ pub(crate) struct Start {
     allowed_models: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_requests: Option<u64>,
-    /// What the operator verified for the candidate a blocked review holds. It goes into the released review's
-    /// prompt, and is never stored with a waiting start.
-    #[serde(default, skip_serializing, deserialize_with = "present")]
-    evidence: Option<String>,
 }
-
-/// A field that may be left out but is never `null`.
-fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
-}
-
-/// The longest `evidence` of a start, in characters.
-const EVIDENCE_MAX: usize = 16_000;
 
 impl Start {
     pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
@@ -60,21 +47,9 @@ impl Start {
             Self::default()
         } else {
             serde_json::from_slice(body).map_err(|_| {
-                crate::validation(
-                    "Send an optional list of allowed_models, max_requests and evidence.",
-                )
+                crate::validation("Send an optional list of allowed_models and max_requests.")
             })?
         };
-        if let Some(evidence) = &start.evidence {
-            if crate::trim_text(evidence).is_empty() {
-                return Err(crate::validation("evidence: must be nonblank text"));
-            }
-            if evidence.chars().count() > EVIDENCE_MAX {
-                return Err(crate::validation(format!(
-                    "evidence: must hold at most {EVIDENCE_MAX} characters"
-                )));
-            }
-        }
         start.policy(&[])?;
         Ok(start)
     }
@@ -285,6 +260,19 @@ pub(crate) async fn check_start(task: &Row, instance: Option<i64>) -> HostResult
     let status = tasks::status_of(task)?;
     if status.active() {
         crate::objective::require(task.objectives.as_deref())?;
+        if task
+            .attention
+            .as_ref()
+            .is_some_and(|a| a.reason == AttentionReason::PublishFailed)
+            && workflow::conflict_view(task.id)
+                .await?
+                .is_some_and(|v| v.round.is_some())
+        {
+            return Err(Refusal::conflict(
+                "tasks.not_ready",
+                workflow::PUBLISH_CONFLICT_RETRY,
+            ));
+        }
     }
     if status == TaskStatus::Todo {
         return tasks::check_todo(task);
@@ -576,14 +564,6 @@ pub(crate) async fn start(
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = group(id).await?;
-    if start.evidence.is_some()
-        && task
-            .attention
-            .as_ref()
-            .is_none_or(|attention| attention.reason != AttentionReason::ReviewBlocked)
-    {
-        return Err(evidence_not_applicable());
-    }
     let binding = store::start_record(id).await?;
     let instance = binding.as_ref().and_then(|i| i.instance_id);
     check_start(&task, instance).await?;
@@ -622,11 +602,6 @@ pub(crate) async fn start(
         }),
     )
     .await
-}
-
-/// `evidence` on a task whose review no blocked review holds.
-pub(crate) fn evidence_not_applicable() -> Refusal {
-    crate::validation("evidence: applies only to a task flagged review_blocked")
 }
 
 pub(crate) async fn turn(
@@ -983,8 +958,6 @@ async fn attempt(
         Ok((owner, kept))
     })
     .await?;
-    let mut start = start;
-    let evidence = start.as_mut().and_then(|start| start.evidence.take());
     let result = async {
         let policy = start.as_ref().and_then(Start::stored_text);
         let (held, new_claim) = tasks::transaction(async {
@@ -1060,7 +1033,7 @@ async fn attempt(
     match result {
         Ok(Provisioned::Instance(instance, attempt)) => {
             admitted.signal();
-            if let Err(error) = workflow::start(host, id, evidence.as_deref(), &attempt).await {
+            if let Err(error) = workflow::start(host, id, &attempt).await {
                 if error.code == ATTEMPT_SUPERSEDED {
                     return Err(error);
                 }
@@ -2873,24 +2846,12 @@ mod tests {
     }
 
     #[test]
-    fn evidence_is_nonblank_bounded_and_never_stored_with_a_waiting_start() {
-        let start =
-            Start::parse(br#"{"evidence": "proof-verify passed", "max_requests": 7}"#).unwrap();
-        assert_eq!(start.evidence.as_deref(), Some("proof-verify passed"));
-        assert_eq!(start.stored_text().unwrap(), r#"{"max_requests":7}"#);
-        assert_eq!(
-            Start::parse(br#"{"evidence": "x"}"#).unwrap().stored_text(),
-            None
-        );
-        let long = format!(
-            r#"{{"evidence": "{}"}}"#,
-            "x".repeat(super::EVIDENCE_MAX + 1)
-        );
+    fn task_review_boundary_rejects_operator_evidence() {
         for body in [
+            &br#"{"evidence":"proof passed"}"#[..],
             &br#"{"evidence": " \n"}"#[..],
             br#"{"evidence": 7}"#,
             br#"{"evidence": null}"#,
-            long.as_bytes(),
         ] {
             assert_eq!(
                 Start::parse(body).unwrap_err().code,

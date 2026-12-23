@@ -316,6 +316,14 @@ pub trait Resources: Send + Sync + 'static {
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>>;
 
+    fn github_review_evidence(
+        &self,
+        project: i64,
+        repository_id: u64,
+        head: orbit_proto::instance_check::Commit,
+        checks: Vec<orbit_extension::ActionCheck>,
+    ) -> BoxFuture<'_, HostResult<String>>;
+
     fn github_job_log_tail(
         &self,
         project: i64,
@@ -466,6 +474,16 @@ impl<S: Resources> Host for GatewayHost<S> {
         Ok(self.state.nats.clone())
     }
 
+    fn github_review_evidence(
+        &self,
+        project: i64,
+        repository_id: u64,
+        head: orbit_proto::instance_check::Commit,
+        checks: Vec<orbit_extension::ActionCheck>,
+    ) -> BoxFuture<'_, HostResult<String>> {
+        self.resources
+            .github_review_evidence(project, repository_id, head, checks)
+    }
     fn github_job_log_tail(
         &self,
         project: i64,

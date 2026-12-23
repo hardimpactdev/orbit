@@ -169,7 +169,7 @@ async fn a_running_task_with_an_instance_and_no_workflow_is_flagged_and_task_sta
     assert_eq!(tasks_store::stranded().await.unwrap(), Vec::<i64>::new());
 
     // `task:start` queues and sends the first turn; its acceptance clears the flag.
-    start_claimed(&host, stranded, None).await.unwrap();
+    start_claimed(&host, stranded).await.unwrap();
     let (prompts, request_ids) = (
         fake.prompts.lock().unwrap().clone(),
         fake.request_ids.lock().unwrap().len(),
@@ -329,7 +329,7 @@ async fn a_revoked_credential_holds_the_first_turn_until_an_operator_reissues_it
     orbit_ext_ai_router::InstanceCredentials::reissue(&*host, INSTANCE)
         .await
         .unwrap();
-    start_claimed(&host, id, None).await.unwrap();
+    start_claimed(&host, id).await.unwrap();
     assert_eq!(*fake.request_ids.lock().unwrap(), [request_id]);
     assert!(tasks::find(id).await.unwrap().attention.is_none());
 }
@@ -788,12 +788,12 @@ async fn fencing_a_stale_attempt_moves_no_workflow_on(_app: Application) {
     let stale = crate::lifecycle::claim_for_test(id).await;
     let owner = crate::lifecycle::claim_for_test(id).await;
 
-    let refused = start(&host, id, None, &stale).await.unwrap_err();
+    let refused = start(&host, id, &stale).await.unwrap_err();
     assert_eq!(refused.code, crate::lifecycle::ATTEMPT_SUPERSEDED);
     assert!(store::workflow(id).await.unwrap().is_none());
     assert!(!fake.calls().contains(&"task_turn"));
 
-    start(&host, id, None, &owner).await.unwrap();
+    start(&host, id, &owner).await.unwrap();
     assert!(store::workflow(id).await.unwrap().is_some());
 }
 

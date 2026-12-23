@@ -7,7 +7,7 @@
 //! manual resume verb; `task:complete` for a failed cleanup). The agent of a node that comes back pulls that node's
 //! rows forward ([`tick_for_node`]).
 //!
-//! Intentional holds and judgment calls never retry: `agent_question`, `approval`, `review_limit`, `review_blocked`,
+//! Intentional holds and judgment calls never retry: `agent_question`, `approval`, `review_limit`,
 //! `missing_receipt`, `pull_request_merged`, `check_failed`, an expired `node_offline` and a start refused for a reason
 //! no wait fixes (a `4xx` configuration or validation refusal).
 
@@ -160,7 +160,6 @@ pub(crate) fn held(reason: AttentionReason) -> bool {
         AttentionReason::AgentQuestion
             | AttentionReason::Approval
             | AttentionReason::ReviewLimit
-            | AttentionReason::ReviewBlocked
             | AttentionReason::MissingReceipt
             | AttentionReason::PullRequestMerged
             | AttentionReason::CheckFailed

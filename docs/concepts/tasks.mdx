@@ -3,13 +3,13 @@ title: "Tasks"
 description: "Queue a task, verify the delivered commit, review it independently and follow its pull request through merge or recovery."
 ---
 
-The **Tasks** [extension](/concepts/extensions) runs coding work in an isolated development Instance. [Create a task](/api/task/create) with a brief and ordered objectives. When the task enters `todo`, Orbit requests a start. The implementer commits locally, Orbit checks that commit and an independent reviewer assesses it. Only then does the Gateway publish the approved commit through its GitHub App.
+The **Tasks** [extension](/concepts/extensions) runs coding work in an isolated development Instance. [Create a task](/api/task/create) with a brief and ordered objectives. When the task enters `todo`, Orbit requests a start. The implementer commits locally. After the local checks pass, the Gateway publishes an automated task’s commit as a draft pull request through its GitHub App.
 
 ## Ordered objectives
 
 Every task starts with a nonempty list of [objectives](/api/task/create#objectives). One implementer receives the complete checklist in position order. An independent reviewer assesses all criteria together on the checked commit. The task keeps one queue entry and one set of dependencies.
 
-Delivery and approval each require their own `objective_evidence` list. Every entry names a saved `id` and gives nonblank `evidence`. Missing, repeated or unknown IDs invalidate the receipt. A reviewer who requests changes or reports a blocker may cover a subset or omit the list.
+Delivery and approval each require their own `objective_evidence` list. Every entry names a saved `id` and gives nonblank `evidence`. Missing, repeated or unknown IDs invalidate the receipt. A reviewer who requests changes may cover a subset or omit the list.
 
 An accepted delivery marks its objectives `checked`. This records implementer progress. It guarantees neither a passing check nor approval. [Inspect the task](/api/task/show) to compare the delivery, Orbit’s command results and the reviewer’s evidence by ID and commit.
 
@@ -30,8 +30,8 @@ While an unreserved task waits in `todo`, [edit it in place](/api/task/update) t
 | `backlog` | Preparation. The title, brief and objectives change freely, and `todo_readiness` lists what stops the move to `todo`. |
 | `todo` | Queued for start. `start_waiting` describes a wait for dependencies, a slot or the Project default. Until provisioning reserves the task, you can edit its title, brief or objectives in place, or [delete it](/api/task/destroy). |
 | `running` | The implementer works on the task or a repair. The task keeps this status during candidate checks and interactive editing. |
-| `reviewing` | The task check passed on the implementer's commit, and the reviewer agent reviews it. |
-| `waiting_for_review` | The reviewer approved the final commit. Orbit attempts publication and keeps the Instance for any further work on the pull request. |
+| `reviewing` | Orbit publishes the checked candidate and waits for independent review and hosted checks. |
+| `waiting_for_review` | The reviewer approved the final commit. Orbit keeps the Instance for any further work on the pull request. |
 | `completed` | The pull request merged. The Instance and its model guard are gone. |
 | `cancelled` | [Cancellation](/api/task/cancel) finished after an explicit request or a confirmed close without merge. |
 
@@ -39,7 +39,7 @@ The workflow ends in `completed` or `cancelled`. The API also recognizes `failed
 
 ### When a task needs attention
 
-Read `needs_attention` alongside `status`. When the flag is set, `attention.reason` and `attention.message` explain what needs action. A failed check can leave a task `running` and a blocked review leaves it `reviewing`.
+Read `needs_attention` alongside `status`. When the flag is set, `attention.reason` and `attention.message` explain what needs action.
 
 | Reason | Meaning and next step |
 | --- | --- |
@@ -47,12 +47,11 @@ Read `needs_attention` alongside `status`. When the flag is set, `attention.reas
 | `missing_receipt` | The agent's work settled twice, once after a nudge, without a valid receipt. The message gives the receipt ID and the reason. Retry with `task:start`. |
 | `turn_failed` | Check the message for a failed dispatch, model refusal or failed turn. Outside a merge or fixup, delivering the recorded starting commit also fails the turn before checking. Retry a saved turn with [task:start](/api/task/start). For interactive follow-ups use [task:turn](/api/task/turn) and for undelivered conflict work use [task:resolve-conflicts](/api/task/resolve-conflicts). |
 | `node_offline` | The node’s Conn agent stopped answering repeated probes. Resume with `task:start` once the node is back. |
-| `check_failed` | Inspect [check evidence](/api/task/show). Repeated failures on the same commit, exhausted repairs, invalid results or another red CI head after three rounds can stop progress. A rejected commit delivered again counts as a failed check. |
+| `check_failed` | Inspect [check evidence](/api/task/show). Repeated failures on the same commit, exhausted repairs, or invalid results can stop progress. A rejected commit delivered again counts as a failed check. |
 | `start_failed` | The automatic start of a task that entered `todo`, or an automatic resume of a waiting start, failed. Start the task again with `task:start`. |
-| `publish_failed` | The approved commit is still available. Orbit retries transient failures outside conflict rounds. Use [task:start](/api/task/start) or, for an approved conflict repair, [task:resolve-conflicts](/api/task/resolve-conflicts). |
+| `publish_failed` | The checked commit is still available. Orbit retries transient failures outside conflict rounds. Use [task:start](/api/task/start) or, for an approved conflict repair, [task:resolve-conflicts](/api/task/resolve-conflicts). |
 | `wake_failed` | The task instance was asleep and could not be woken for the step that needed it (the message has the wake's error). The step waits; `task:start` requests the wake again, and the wake's end resumes the step. |
-| `review_limit` | The reviewer requested changes three times on the same piece of work. The implementer's next turn is held with the reviewer's last findings, shown in the message. `task:start` sends it for one more round. |
-| `review_blocked` | The reviewer could not verify the candidate commit because its task instance lacks a capability or environment it needs, such as the Gateway API, a Swamp `proof-verify` run, a macOS runtime or network access. The message names the candidate, the missing capability, the reason and the evidence that would verify it. The task stays `reviewing` and the review of the same commit is held. `task:start` sends it, with the operator's optional `evidence` for that commit. See [blocked reviews](#a-blocked-review-waits-for-the-same-commit). |
+| `review_limit` | Two automated repairs have run. Inspect the remaining findings on the open draft. |
 | `cleanup_failed` | Orbit could not remove the Instance after a merge. Automatic retries use backoff. Retry with [task:complete](/api/task/complete). |
 | `unsaved_work` | Teardown found work at risk or could not verify it. Preserve it before retrying [cancel](/api/task/cancel#unsaved-work) or [complete](/api/task/complete#unsaved-work). |
 | `pull_request_merged` | Orbit [held an early merge](#the-task-instance-lives-until-the-pull-request-merges). Wait for the round to finish or use `task:complete`. |
@@ -70,24 +69,11 @@ A task that builds on another task's work waits for it with `blocked_by`: a list
 
 ### Review rounds have a limit
 
-The task gets at most three review rounds before a person decides. Each repair on the open pull request starts a new review count.
+Orbit starts a fresh read-only review alongside hosted checks for each published automated candidate. If any objective sets `requires_hosted_ci`, the reviewer waits for all checks to settle, even on failure. The Gateway supplies Actions conclusions and bounded, redacted job log excerpts from the current attempt for that commit. Objective commands still run locally.
 
-- **An unchanged delivery is refused.** A delivery that names the commit the reviewer last rejected is refused without running the task check, with the reason "Nothing changed since the review." The implementer gets the reason and the reviewer's findings again. The refusal counts as a failed check, so it ends in `check_failed` like any other failed check.
-- **The third rejection stops the task.** The third time the reviewer requests changes on the same piece of work, no implementer turn is sent. The task stays `running` with its task instance and is flagged `review_limit`; the message keeps the reviewer's last findings. [`task:start`](/api/task/start) sends the held turn for one more round. The count stays at three, so the next rejection stops the task again. An approval or the next piece of work resets the count.
-- **Interactive tasks** count only the reviews after [`task:finish`](/api/task/finish). The user's own edit turns before it are not review rounds.
+Orbit waits for both results before sending the implementer one repair request with CI failures and blocking findings. The implementer must deliver a different commit. Orbit checks it and updates the same draft before starting another independent review. Two such repairs are available across the task. If another repair is needed, the draft stays open with the findings and `review_limit`. A restart preserves the count.
 
-The count and the rejected commit are saved with the task's workflow, so a nudge, a retry through `task:start` and a Gateway restart keep them. A restart never sends a turn the limit holds.
-
-### A blocked review waits for the same commit
-
-A reviewer that cannot verify the candidate commit in its task instance writes a `blocked` review receipt instead of approving it unverified or requesting changes the implementer cannot make. Typical reasons are a check that needs the Gateway API, a Swamp `proof-verify` run, another operating system or runtime, or network or GitHub access. The receipt names the reviewed `commit`, the missing `capability`, the `reason` and the `required_evidence` that would verify the commit.
-
-- **The candidate stays.** The Gateway records the receipt with the task's other handoffs and keeps the checked commit as the candidate. No implementer turn is sent, so the unchanged delivery refusal never applies.
-- **No round is counted.** A blocked review is neither an approval nor a rejection, so it does not count toward the three rejections and keeps the rejected commit of the last change request. It never passes an approval gate: nothing is published or merged on it.
-- **The task waits.** The task stays `reviewing` with its task instance, flagged `review_blocked`. The reviewer's next turn on the same commit is held with what blocked the last review, and nothing sends it, including a Gateway restart. An idle automated task parks meanwhile and frees its Linux task slot or Mac VM slot.
-- **`task:start` reviews the same commit again.** [`task:start`](/api/task/start) sends that reviewer turn. It does not check the commit again or start an implementer turn. When the operator verified the commit elsewhere, for example with a proof run on a host that has the capability, its optional `evidence` field goes into the review's prompt with the candidate's SHA. The reviewer approves, requests changes or reports `blocked` again.
-
-The same rules apply to the whole task, a fixup round, a conflict round from `task:resolve-conflicts` and a correction round from `task:request-changes`. Each round keeps its own pinned commits and reviewer.
+Interactive tasks start review after [Finish](/api/task/finish) and publish after approval. Three change requests on the same work hold the next interactive repair until `task:start`.
 
 <div className="flow-at" data-chart="task/lifecycle"></div>
 
@@ -105,21 +91,21 @@ Gateway startup resumes unfinished **recorded** merges. If the webhook was misse
 
 To correct published work, read `hub.head_sha` on [task:show](/api/task/show) and send it with the feedback and a unique `request_id` to [task:request-changes](/api/task/request-changes). Orbit checks the head live on GitHub. Repeat the same request ID and inputs to retry safely.
 
-On a task whose approval is the head of its open pull request, with nothing else running, the request starts the same fixup round as trusted GitHub feedback: it wakes the task instance, the implementer gets the feedback, the task check runs on a new commit, a fresh independent reviewer reviews it, and the new approval is published to the same pull request. The task keeps its Instance, branch, agents and receipts. Feedback can also come through GitHub, as the next section describes.
+The task keeps its Instance, branch and receipts. Orbit rechecks the correction and updates the same draft before a fresh review.
 
 <div className="flow-at" data-chart="task/request-changes"></div>
 
 ### While the pull request is open
 
-After final approval, the Gateway exports the checked commit, pushes it and opens a ready pull request or updates the existing one with the reviewer’s title and body. An existing draft stays a draft. A reviewed repair can publish while CI or a hold still blocks the previous head.
+Orbit opens one draft and updates it with each locally verified commit. When the current head has green CI, independent approval of every objective and no holds, Orbit marks it Ready. With `auto_merge` off, a person can merge it.
 
 Publication and relevant signed GitHub events trigger a live refresh. Every ten minutes Orbit also reconciles open task publications to catch missed events and delayed mergeability results. These reactions work with `auto_merge` off. The following events can start another round.
 
 - **Trusted review feedback**: a `changes_requested` review or a `/fix` comment from an account on the repository's trusted list.
 - **A confirmed merge conflict with the default branch**: only GitHub's explicit `mergeable: false` on the published, approved head starts a conflict round, whether or not `auto_merge` is on. See [Resolve merge conflicts](#resolve-merge-conflicts).
-- **Red CI.** Once checks and statuses settle, a failure on the published head can start one fixup per head. An eviction for failed or timed-out merge group CI can also trigger a repair. Infrastructure-only failures and shared base branch repairs can hold the task without spending a round. After three CI rounds, the next actionable red head flags `check_failed`.
+- **Red CI.** Once checks and statuses settle, a failure on the published head can start one fixup per head. An eviction for failed or timed-out merge group CI can also trigger a repair. Infrastructure-only failures and shared base branch repairs can hold the task without spending a round. A CI repair uses the same [two rounds](#review-rounds-have-a-limit) as a review repair.
 
-The task returns to `running` for implementation and checking, then `reviewing` for a fresh read-only review. Approval returns it to `waiting_for_review` and triggers publication to the same pull request.
+Orbit rechecks each repair locally, then publishes the new head to the same draft for hosted checks and a fresh review.
 
 #### Merge admission
 
@@ -139,7 +125,7 @@ A signed push to the Project’s default branch triggers a refresh of its task p
 
 Orbit starts a round only for a confirmed conflict on the approved, published head of the same open, ready pull request targeting the default branch. The task must have its active Instance on an online node and no competing work or hold. Orbit can wake a sleeping Instance. The round pins the head and the live base tip. Repeated requests for that pair find the same round.
 
-The round invalidates the old head's approval for merging at once, and the new head needs green CI and the usual merge checks. Resolving a conflict never merges, never queues the pull request and never changes `auto_merge`. Use `task:resolve-conflicts` to resend an undelivered turn. If publishing an approved fix failed, the same command retries publication without another implementation or review. Use [task:request-changes](#request-changes-on-an-approved-task) for other feedback on a published head.
+The round invalidates the old head's approval for merging at once, and the new head needs green CI and the usual merge checks. Resolving a conflict never merges, never queues the pull request and never changes `auto_merge`. Use `task:resolve-conflicts` to resend an undelivered turn. If publishing a checked fix failed, the same command retries publication without another implementation or review. Use [task:request-changes](#request-changes-on-an-approved-task) for other feedback on a published head.
 
 <div className="flow-at" data-chart="task/resolve-conflicts"></div>
 
@@ -147,7 +133,7 @@ The round invalidates the old head's approval for merging at once, and the new h
 
 Orbit parks an automated task while it waits for CI, review or a merge on an open pull request. The approved commit must be the pull request's head, every agent turn must have settled, and no check, publication, fixup round or wake can be pending or running. The task stays `waiting_for_review` and keeps its checkout, branch and receipts.
 
-An idle automated task can also park with `check_failed`, `publish_failed`, `review_limit`, `review_blocked`, `missing_receipt` or `turn_failed`. A held review turn can wait asleep. A dispatch with an unknown outcome, a pending automatic stall retry, a running check or publication, or a requested or running wake prevents parking. Orbit skips automatic parking for interactive tasks and for Conn questions and approval requests (`agent_question`, `approval`).
+An idle automated task can also park with `check_failed`, `publish_failed`, `review_limit`, `missing_receipt` or `turn_failed`. A held review turn can wait asleep. A dispatch with an unknown outcome, a pending automatic stall retry, a running check or publication, or a requested or running wake prevents parking. Orbit skips automatic parking for interactive tasks and for Conn questions and approval requests (`agent_question`, `approval`).
 
 Orbit checks whether a task can park after work finishes, at Gateway startup and when the node's agent returns. An operator can also request [`instance:sleep`](/api/instance/sleep). A failed park leaves the slot held and adds no attention flag. A successful park frees capacity for other tasks.
 
@@ -183,8 +169,8 @@ Before dispatch, Orbit checks the [frozen model selection](#when-a-family-become
 1. **Provision.** Orbit prepares the restricted Instance and queues the implementer’s first turn.
 2. **Deliver.** Once Conn reports settled work, Orbit validates the receipt. An [interactive task](#interactive-tasks) waits for Finish.
 3. **Check.** Orbit runs `tasks.check` on the delivered commit. A failed candidate cannot advance to review.
-4. **Review.** An independent reviewer inspects the checked commit and submits a verdict. Requested changes return to implementation and checking. A [blocked review](#a-blocked-review-waits-for-the-same-commit) keeps the candidate.
-5. **Publish.** Final approval triggers `tasks.sync`, `tasks.publish` and `tasks.pr_ready`. [Merge admission](#merge-admission) checks the published head separately.
+4. **Publish.** The Gateway exports the checked commit with `tasks.sync`, pushes it with `tasks.publish` and opens or updates the automated draft with `tasks.pr_ready`.
+5. **Review.** Orbit joins independent review and hosted CI before marking the pull request Ready or requesting one combined repair. [Merge admission](#merge-admission) checks the live head again.
 
 The implementer keeps the conversation through checks, repairs and corrections. A new repair starts a fresh read-only review of the checked commit.
 
@@ -204,7 +190,7 @@ Each fixup, correction or conflict round gets a fresh reviewer conversation. Ret
 
 Each implementer prompt ends with its **handoff ID**, the Conn request ID the Gateway generated for that dispatch before sending it, and the exact command that writes the receipt: `~/.orbit/orbit-receipt <handoff-id>` with the receipt's JSON in a here-document (`<<'EOF'`), so no receipt file is left in the checkout for the check to refuse. The agent never needs to look up its Conn run. Orbit installs the helper and its skill (`~/.orbit/receipt/SKILL.md`) in every task instance, owned by the agent user. The helper needs only `git` and Python 3.9 or later, which Linux and macOS task instances both have.
 
-The helper refuses a handoff ID that cannot be one file name (`/`, `\`, `..`, spaces or control characters); the Gateway, not the helper, matches it against the handoff IDs it dispatched. The helper checks the receipt as the Gateway reads it: valid JSON, one object with no unknown field and every required field, nonblank text, a full commit SHA, an `approved` review with no blocking findings and a `title` and `body`, a `changes_requested` review with at least one finding, and a `blocked` review with a nonblank `capability` and `reason`, at least one nonblank `required_evidence` entry, and no `blocking_findings`, `title` or `body` field. Only a `blocked` review has `capability`, `reason` or `required_evidence`. A missing or blank commit is filled from the checkout's `HEAD`: `candidate_commit` for a delivery, `commit` for a review. A refused receipt prints each field's error and writes nothing. An accepted one is written atomically to `<git-common-dir>/orbit/receipts/<handoff-id>.json`, so a receipt written from a linked `git worktree` lands in the main checkout's `.git`, where the node reads it.
+The helper refuses a handoff ID that cannot be one file name (`/`, `\`, `..`, spaces or control characters); the Gateway, not the helper, matches it against the handoff IDs it dispatched. The helper checks the receipt as the Gateway reads it: valid JSON, one object with no unknown field and every required field, nonblank text, a full commit SHA, an `approved` review with no blocking findings and a `title` and `body`, a `changes_requested` review with at least one finding. A missing or blank commit is filled from the checkout's `HEAD`: `candidate_commit` for a delivery, `commit` for a review. A refused receipt prints each field's error and writes nothing. An accepted one is written atomically to `<git-common-dir>/orbit/receipts/<handoff-id>.json`, so a receipt written from a linked `git worktree` lands in the main checkout's `.git`, where the node reads it.
 
 When the work settles, the Gateway asks the task instance's node for the receipt under each handoff ID of the step's dispatches, newest first, one exact file per call (`task.receipt`), and stops at the first usable one. The call carries only the Instance and the handoff ID, a UUID, so it names one file in the receipts folder and never a path. It runs before the Gateway's database transaction; a workflow that moved on meanwhile is left as it is. A node that does not answer fails the settle's observation, which comes back later; it never reads as a missing receipt. Without a usable receipt it sends one reminder, a new dispatch with its own handoff ID, saying why: no receipt under the handoff ID, invalid JSON or the field that failed, a file over 128 KiB, or a review of another commit than the checked one, with both SHAs. A second settle without one flags `missing_receipt` with the same diagnosis. An interactive turn may end without a receipt.
 

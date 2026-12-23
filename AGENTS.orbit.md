@@ -7,7 +7,7 @@ The canonical repository is `hardimpactdev/orbit`.
 - Work in an Orbit feature Instance. Use the isolated environments in `dev/` for proofs.
 - Code and docs use Orbit names. Never touch the running Orbit's files, units or Instances.
 - The Gateway uses SQLite in WAL mode.
-- Give every new task ordered objectives, including backlog drafts. Use focused commands or review notes and report evidence for each ID. Keep the Project check out of objective commands.
+- Give every new task ordered objectives, including backlog drafts. Use focused commands or review notes and report evidence for each ID. Keep objective commands local and leave out the Project check. Set `requires_hosted_ci: true` on any objective whose reviewer needs settled Actions evidence for the published head.
 - There is no CLI. Callers use the HTTP API or MCP.
 
 ## Feature workflow

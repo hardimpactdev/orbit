@@ -130,6 +130,7 @@ pub(crate) fn review(id: &str, note: &str) -> TaskObjective {
         verify_command: None,
         directory: None,
         verify_note: Some(note.into()),
+        requires_hosted_ci: false,
         checked: false,
     }
 }
@@ -164,7 +165,7 @@ pub(crate) fn convert(list: &[Value]) -> Option<Vec<TaskObjective>> {
                 directory: Some(directory.into()),
                 area: None,
                 verify_note,
-                checked: false,
+                requires_hosted_ci: false, checked: false,
             })
         })
         .collect::<Option<Vec<_>>>()?;

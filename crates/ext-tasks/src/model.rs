@@ -84,7 +84,6 @@ words!(pub AttentionReason {
     StartFailed = "start_failed",
     WakeFailed = "wake_failed",
     ReviewLimit = "review_limit",
-    ReviewBlocked = "review_blocked",
     CleanupFailed = "cleanup_failed",
     PullRequestMerged = "pull_request_merged",
     NodeOffline = "node_offline",
@@ -133,12 +132,8 @@ pub enum AttentionReason {
     StartFailed,
     /// The task instance slept and could not be woken for the step that needed it; the step waits for `task:start`.
     WakeFailed,
-    /// The reviewer requested changes three times on the same piece of work; the next implementer turn waits for
-    /// `task:start`.
+    /// Automated post-publication repairs are exhausted, or interactive review reached its limit.
     ReviewLimit,
-    /// The reviewer could not verify the candidate commit because a capability or environment it needs is missing; the
-    /// review of the same commit waits for `task:start`.
-    ReviewBlocked,
     /// The pull request merged, but the task Instance could not be removed; `task:complete` retries.
     CleanupFailed,
     /// The pull request merged while the task was not only waiting for it; `task:complete` or `task:cancel` ends it.
@@ -153,6 +148,16 @@ pub enum AttentionReason {
     /// A task in `blocked_by` ended `cancelled` or `failed`, or is gone with its Project: the task keeps waiting until
     /// the blocker is removed from `blocked_by`.
     BlockerEnded,
+}
+
+impl AttentionReason {
+    /// Old rows keep their hold without accepting the retired reason on new writes.
+    pub(crate) fn stored(reason: &str) -> Result<Self, String> {
+        match reason {
+            "review_blocked" => Ok(Self::TurnFailed),
+            other => other.parse(),
+        }
+    }
 }
 
 /// A Project's declared placement for new task Instances.

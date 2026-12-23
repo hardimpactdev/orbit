@@ -804,6 +804,9 @@ const REQUEST: &str = "Keep the checkout working when the path contains spaces."
 
 fn feedback_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {
+        action::INSTANCE_TASK_EXPORT | action::INSTANCE_SLEEP_FROZEN => {
+            conflict_node_order(kind, params)
+        }
         rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
         rpc::kind::TASK_REVIEW_READY => Ok(json!(true)),
         rpc::kind::TASK_TURN => {
@@ -985,21 +988,24 @@ async fn tasks_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Failed);
         assert!(!s.bus.agent().unwrap().runs().iter().any(|run| run.kind == action::INSTANCE_CHECK));
 
+        s.bus.agent().unwrap().hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "implementer", receipt(MOVED)).await;
         let check = operations("tasks.check").await.into_iter().find(|op| op.id != check.id).unwrap();
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
         let moved = completed_check("check_suite", 61, MOVED);
-        // Model the updated GitHub publication without an object-store or git push fixture.
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
-        publication(task, 61, MOVED).await;
+        flagged_publication(&app,&s,task).await;
+        park_refused(&app,task,instance).await;
+        landed_draft(task,&github).await;
         accepted(&s, "check_suite", &moved, "ignored").await;
         observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
-        assert_eq!(repairs(&s, task).await[0]["completed"], true);
         accepted(&s, "check_suite", &moved, "ignored").await;
+        assert_eq!(repairs(&s, task).await[0]["completed"], false);
         github.lock().unwrap().moved_green = true;
         accepted(&s, "check_suite", &moved, "scheduled").await;
+        assert_eq!(repairs(&s, task).await[0]["completed"], true);
+        assert_eq!(github.lock().unwrap().ready_calls,1);
         let op = operations("tasks.pr_merge").await.into_iter().find(|op| op.id != initial.id && op.id != blocked.id).unwrap();
         assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
         assert_eq!(github.lock().unwrap().queued, [61]);
@@ -1392,7 +1398,7 @@ async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() 
 }
 
 #[tokio::test]
-async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three_rounds() {
+async fn red_ci_starts_nothing_on_a_held_task_and_flags_review_limit_after_two_rounds() {
     let github = MockGitHub::default();
     let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
@@ -1453,20 +1459,20 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three
             assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
         }
         assert_eq!(repairs(&s, task).await.len(), 1);
-        // Start over on the same head with three earlier red CI rounds on other heads.
+        // Start over on the same head with two earlier red CI rounds on other heads.
         set("DELETE FROM task_feedback_fixups WHERE task_id = ?1").await;
         set("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1").await;
 
-        // After three red CI rounds the next red head flags check_failed instead of a fourth round.
-        for head in [PENDING, WRONG_CHECK, BASE] {
+        // After two red CI rounds the next red head flags review_limit instead of a third round.
+        for head in [PENDING, WRONG_CHECK] {
             db::sql("INSERT INTO task_feedback_fixups (task_id,source,completed_at) VALUES (?1,?2,'2026-12-18 00:00:00+00:00')")
                 .unwrap().bind(task).bind(format!("checks:{head}")).statement().await.unwrap();
         }
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
-        assert_eq!(shown["data"]["attention"]["reason"], "check_failed", "{shown}");
+        assert_eq!(shown["data"]["attention"]["reason"], "review_limit", "{shown}");
         assert!(shown["data"]["attention"]["message"].as_str().unwrap().contains("lint (failure)"));
-        assert_eq!(repairs(&s, task).await.len(), 3);
+        assert_eq!(repairs(&s, task).await.len(), 2);
         assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
     }).await;
 }
@@ -1828,4 +1834,22 @@ async fn task_cancel_during_a_park_is_admitted_at_once() {
         s.bus.release_held();
     })
     .await;
+}
+
+/// Model the successful Gateway push at the boundary of this fixture's missing bundle store.
+async fn landed_draft(task: i64, github: &MockGitHub) {
+    {
+        let mut gh = github.lock().unwrap();
+        let pull = gh.pulls.get_mut(&61).unwrap();
+        pull["head"]["sha"] = json!(MOVED);
+        pull["draft"] = json!(true);
+    }
+    publication(task, 61, MOVED).await;
+    db::sql("UPDATE tasks SET attention_reason=NULL,attention_since=NULL WHERE id=?1")
+        .unwrap()
+        .bind(task)
+        .statement()
+        .await
+        .unwrap();
+    managed_draft(task, MOVED, false).await;
 }

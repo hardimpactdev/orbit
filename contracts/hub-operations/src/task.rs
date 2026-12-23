@@ -222,6 +222,9 @@ pub struct TaskObjective {
     /// Repository-relative working directory without parent segments. Requires verify_command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
+    /// Wait for settled hosted CI on this candidate before independent review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_hosted_ci: bool,
     /// Instructions for independent review.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_note: Option<String>,

@@ -162,6 +162,15 @@ fn merge_app_with(
                 Json(json!({"id": 1, "full_name": "acme/probe-project"}))
             }),
         )
+        .route("/repositories/1/actions/runs/7", get(||async {Json(json!({
+          "id":7,"run_attempt":1,"repository":{"id":1},"workflow_id":2,"head_sha":HEAD,
+          "event":"pull_request","status":"completed","conclusion":"success",
+          "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:01:00Z"
+        }))}))
+        .route("/repositories/1/actions/runs/7/attempts/1/jobs", get(||async {Json(json!({
+          "total_count":1,"jobs":[{"id":JOB,"run_id":7,"run_attempt":1,"name":"verify","head_sha":HEAD,
+          "status":"completed","conclusion":"success","created_at":"2026-01-01T00:00:00Z"}]
+        }))}))
         .route("/repositories/1/actions/jobs/{job}/logs", get(job_log))
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&github),
@@ -545,9 +554,16 @@ async fn graphql(
     token_auth(&headers);
     let query = body["query"].as_str().unwrap();
     let mut github = github.lock().unwrap();
-    if query.contains("markPullRequestReadyForReview") {
-        github.ready_calls += 1;
-        return Json(json!({"errors":[{"message":"draft promotion forbidden"}]}));
+    let draft = query.contains("convertPullRequestToDraft");
+    if draft || query.contains("markPullRequestReadyForReview") {
+        let number = pr_number(&body["variables"]["id"]);
+        github.ready_calls += usize::from(!draft);
+        let pull = github.pulls.get_mut(&number).unwrap();
+        assert_ne!(pull["draft"], draft);
+        pull["draft"] = json!(draft);
+        return Json(
+            json!({"data":{"change":{"pullRequest":{"headRefOid":pull["head"]["sha"],"isDraft":draft}}}}),
+        );
     }
     if query.contains("query QueueEntry") {
         if let Some(reply) = &github.queue_reply {
@@ -1053,6 +1069,7 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
             pull["mergeable"] = json!(true);
         }
         assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+        node.hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "implementer", json!({
             "candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Merged the default branch"
         })).await;
@@ -1062,11 +1079,6 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
         assert!(github.lock().unwrap().queued.is_empty());
 
-        node.hold_kind(action::INSTANCE_SLEEP_FROZEN);
-        observe(&s, instance, "mcp:review:reviewer", json!({
-            "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [],
-            "title": "Ready after conflict resolution", "body": "Reviewed"
-        })).await;
         // The push did not reach the bundle store in this fixture, but the head landed: record it without pushing.
         webhook::flagged_publication(&app, &s, task).await;
         webhook::park_refused(&app, task, instance).await;
@@ -1075,11 +1087,23 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
         assert_eq!(settled(&app, id, task).await.result.unwrap()["outcome"], "already_published");
 
+        observe(&s, instance, "mcp:review:reviewer", json!({
+            "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [],
+            "title": "Ready after conflict resolution", "body": "Reviewed"
+        })).await;
         // With auto_merge on, the repaired head still needs ordinary admission: green CI on the new head.
-        assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.ci_not_green"));
+        assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.not_ready"));
         github.lock().unwrap().moved_green = true;
-        assert_eq!(run(&app, &*queue, task, 61).await.status, db::Status::Succeeded);
+        queue.task_published(task).await.unwrap();
+        for op in webhook::operations("tasks.pr_merge").await {settled(&app,op.id,task).await;}
+        assert_eq!(github.lock().unwrap().ready_calls,1);
         assert_eq!(github.lock().unwrap().queued, [61]);
         assert_operations_hold_none_of(&[TOKEN, READ_TOKEN]).await;
     }).await;
+}
+
+async fn managed_draft(task: i64, head: &str, reviewed: bool) {
+    db::sql("UPDATE task_workflows SET state=json_set(json_remove(state,'$.review.delivery'),'$.review.draft',json(?2)) WHERE task_id=?1")
+        .unwrap().bind(task).bind(json!({"head":head,"needs_evidence":false,"reviewed":reviewed,"ci":null}).to_string())
+        .statement().await.unwrap();
 }

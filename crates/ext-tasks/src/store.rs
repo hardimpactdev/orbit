@@ -108,7 +108,7 @@ pub(crate) struct Deploy {
 fn row(r: &SqlRow) -> Result<Row> {
     let attention = match r.try_get::<Option<String>>(9)? {
         Some(reason) => Some(Attention {
-            reason: reason.parse().map_err(|error| {
+            reason: AttentionReason::stored(&reason).map_err(|error| {
                 laravel::Error::msg(format!("stored attention reason: {error}"))
             })?,
             message: r.try_get(10)?,

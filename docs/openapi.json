@@ -25186,7 +25186,6 @@
                               "start_failed",
                               "wake_failed",
                               "review_limit",
-                              "review_blocked",
                               "cleanup_failed",
                               "pull_request_merged",
                               "node_offline",
@@ -25483,12 +25482,6 @@
                     ],
                     "minimum": 0,
                     "description": "Lifetime limit on admitted model calls. Discovery does not count. Null or omission means unlimited."
-                  },
-                  "evidence": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 16000,
-                    "description": "Only for a task flagged needs_attention review_blocked: what the operator verified for the candidate commit the blocked review holds, for example a proof run elsewhere. The released review of that commit gets it in its prompt. Nonblank, at most 16000 characters; on any other task it is refused with 422 validation_failed."
                   }
                 }
               }
@@ -38223,6 +38216,10 @@
                   ],
                   "description": "Repository-relative working directory without parent segments. Requires verify_command."
                 },
+                "requires_hosted_ci": {
+                  "type": "boolean",
+                  "description": "Wait for settled hosted CI on this candidate before independent review."
+                },
                 "verify_note": {
                   "type": [
                     "string",
@@ -38943,7 +38940,6 @@
               "start_failed",
               "wake_failed",
               "review_limit",
-              "review_blocked",
               "cleanup_failed",
               "pull_request_merged",
               "node_offline",
@@ -41075,7 +41071,7 @@
           },
           "reviews": {
             "type": "array",
-            "description": "Each review receipt with its verdict's own fields: `blocking_findings` (and `title` and `body` for an approval), or `capability`, `reason` and `required_evidence` for a blocked review.",
+            "description": "Each review receipt with its verdict's own fields: `blocking_findings` (and `title` and `body` for an approval), or `capability`, `reason` and `required_evidence` for a historical blocked review.",
             "items": {
               "type": "object",
               "required": [
@@ -42035,6 +42031,10 @@
             "type": "string",
             "description": "Repository-relative working directory without parent segments. Requires verify_command.",
             "pattern": "\\S"
+          },
+          "requires_hosted_ci": {
+            "type": "boolean",
+            "description": "Wait for settled hosted CI on this candidate before independent review."
           },
           "verify_note": {
             "type": "string",

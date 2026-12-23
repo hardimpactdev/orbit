@@ -430,6 +430,51 @@ impl RepositoryClient {
         })
     }
 
+    /// Change draft status. GitHub has no expected-head input for these mutations.
+    /// The caller verifies ownership and reads the head before and after the write.
+    ///
+    /// # Errors
+    /// Refuses a missing payload, different head or unexpected draft status.
+    pub async fn set_draft(&self, pull: &PullRequest, draft: bool) -> Result<()> {
+        if pull.draft == draft {
+            return Ok(());
+        }
+        let query = if draft {
+            "mutation Draft($id: ID!) { change: convertPullRequestToDraft(input:{pullRequestId:$id}) { pullRequest { headRefOid isDraft } } }"
+        } else {
+            "mutation Ready($id: ID!) { change: markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { headRefOid isDraft } } }"
+        };
+        #[derive(Deserialize)]
+        struct Data {
+            change: Change,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Change {
+            pull_request: State,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct State {
+            head_ref_oid: String,
+            is_draft: bool,
+        }
+        let body = QueueRequest {
+            query,
+            variables: QueueVariables { id: &pull.node_id },
+        };
+        let request = self.request(Method::POST, self.graphql.clone()).json(&body);
+        let (_, reply): (_, GraphQlReply<Data>) = self.read(request).await?;
+        if !reply.errors.is_empty() {
+            return Err(Error::GraphQl);
+        }
+        let state = reply.data.ok_or(Error::Response)?.change.pull_request;
+        if state.head_ref_oid != pull.head.sha || state.is_draft != draft {
+            return Err(Error::Response);
+        }
+        Ok(())
+    }
+
     /// Takes the pull request with node ID `id` out of the merge queue. Requires Pull requests write.
     ///
     /// # Errors

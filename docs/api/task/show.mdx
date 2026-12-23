@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/tasks/{task}"
 description: "Show one task or subtask with its orchestration state and receipts."
 ---
 
-Inspect the [lifecycle status](/concepts/tasks#task-lifecycle), evidence and pull request of a task or subtask. On a task, read `needs_attention` separately from `status`. For example, a blocked review shows `status: reviewing`, `needs_attention: true` and `attention.reason: review_blocked`.
+Inspect the [lifecycle status](/concepts/tasks#task-lifecycle), evidence and pull request of a task or subtask. On a task, read `needs_attention` separately from `status`. A published automated draft can still be `reviewing` while hosted checks or review are pending.
 
 ```bash
 curl -s "$GATEWAY/api/v1/tasks/1"
@@ -76,7 +76,7 @@ A top-level task's `hub` reports four facts that change independently: the task'
 
 | Stage | States |
 | --- | --- |
-| `review` | The latest review receipt for the commit: `passed` (approved, with `at`), `failed` (changes requested) or `blocked`. `not_applicable` when no review of the commit was recorded. |
+| `review` | The latest review receipt for the commit: `passed` (approved, with `at`), `failed` (changes requested) or `blocked` on historical receipts. `not_applicable` when no review of the commit was recorded. |
 | `checks` | On the current revision, a red GitHub check recorded on the commit is `failed`, with the check's name in `detail`. Otherwise the latest check the Gateway ran on the delivered commit: `passed`, `failed` (also refused or errored) or `pending` (unverified). With no check, `pending` while the current revision's pull request is open, otherwise `not_applicable`. |
 | `preview` | `active` with its `url` only for the current revision of an interactive task that has not ended and shows a live `interactive.preview`. Otherwise `not_applicable`. |
 | `pr` | `superseded` for an earlier revision. On the current one: `passed` once merged, `failed` when the task was cancelled or the pull request was last seen closed unmerged, otherwise `active` with the pull request `url`. |

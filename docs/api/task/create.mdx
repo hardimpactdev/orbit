@@ -50,6 +50,7 @@ Every new task requires a nonempty `objectives` list, including a backlog draft.
 | `area` | Optional descriptive label. It has no effect on routing. |
 | `verify_command` | Command to run in the task Instance on every [candidate check](/concepts/tasks#ordered-objectives). |
 | `directory` | Optional with `verify_command` only. Use a repository-relative path or `.` for the root. Absolute paths, parent segments, backslashes, colons, control characters and surrounding whitespace are invalid. |
+| `requires_hosted_ci` | Optional boolean, default `false`. Set it on any objective to wait for hosted CI evidence before independent review of the automated draft. |
 | `verify_note` | Instructions for the independent reviewer. |
 | `checked` | Starts false. Only an accepted delivery can mark the objective checked. |
 

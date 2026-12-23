@@ -147,47 +147,28 @@ sequenceDiagram
         G->>I: Repair turn with failing command ID when applicable and redacted output tail
         %%> - Include the objective results, commit, exit code and named Project steps when available. Start no review.
       else Check passed
-        G->>I: Independent read-only reviewer · reviewing<br/>checked commit · ordered objectives · verified results
+        opt automated task
+          G->>GH: Publish the locally checked commit as a draft
+          %%> - Export and push through the Gateway only. A failed publication stops review. See task/publish-and-merge.
+          opt any objective requires_hosted_ci
+            GH-->>G: Settled CI for this head · include red results and sanitized job tails
+          end
+        end
+        G->>I: Fresh independent read-only review · reviewing<br/>checked commit · ordered objectives · verified results
         %%> - Include the Project result, named steps when available and each command's ID, command, status, exit code and duration. A resend keeps the saved prompt. A review rebuilt from the stored check keeps the objective results and omits the Project output tail.
         %%> Each fixup, correction or conflict round starts a fresh reviewer conversation. Retries within the round keep it. Recovery replaces an unrestricted conversation before sending work and ignores superseded replies.
         %%> The reviewer pages through changed files, patches and committed file contents with `orbit_review_read`. The task base, current round and last rejection define the available comparisons. Only `orbit_review_receipt` can submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. Unsupported review access flags `turn_failed`. A temporary Agent outage keeps the pending dispatch and its automatic retry.
         I-->>G: Review receipt<br/>verdict on the checked commit
-        %%> - Review every criterion independently. Approval requires fresh evidence for every saved objective ID on this commit. A blocked review or request for changes can omit evidence or cover a subset.
-        alt changes requested, first or second time on this work
-          G->>D: Back to running<br/>findings to the implementer · round count +1 · rejected commit kept
-          %%> What it does:
-          %%> - the round count and the rejected commit belong to it and are stored with the task's workflow record
-        else changes requested the third time on this work
-          G->>D: Stop and flag needs_attention<br/>review_limit · last findings kept · no implementer turn sent
-          %%> What it does:
-          %%> - flags the new reason `review_limit` with the message "The reviewer requested changes three times on this work." The task stays `running` with its task Instance, agents and branch
-          %%> - the implementer turn with the reviewer's last findings is prepared but not sent, so `task:show` shows the findings and nothing runs until the operator acts
-          alt operator retries
-            C->>G: task:start<br/>one more round · see task/start
-            G->>I: Send the held implementer turn<br/>last findings · round count stays three
-            %%> What it does:
-            %%> - one more round: a fourth `changes_requested` stops again at once, an approval resets the count; the unchanged candidate refusal still applies to the next delivery
-          else operator requests changes
-            C->>G: task:request-changes
-            G--xC: 409 tasks.not_correctable<br/>acts only on an approved task waiting for review
-          else operator cancels
-            C->>G: task:cancel<br/>ends the task as below · see task/cancel
-            %%> What it does:
-            %%> - the review rounds and their findings stay readable in the task's history
-          end
-        else blocked: the reviewer could not verify the commit
-          G->>D: Keep the candidate and flag needs_attention<br/>review_blocked · no round counted · no implementer turn sent
-          %%> What it does:
-          %%> - the reviewer lacks a capability or environment the verification needs (for example the Gateway API, a Swamp `proof-verify` run, macOS or network access); its `blocked` receipt names the reviewed commit, `capability`, `reason` and a nonempty `required_evidence` list, and must name the checked commit like any review
-          %%> - records the receipt with the task's handoffs and keeps the checked commit as the candidate; the round count and the rejected commit do not change, and nothing is approved, published or merged on it
-          %%> - the task stays `reviewing`; its message names the candidate, the capability, the reason and the required evidence. The reviewer's next turn on the same commit is held by the review round guard with what blocked the last review, and nothing sends it, a Gateway restart included; an automated task instance parks meanwhile and frees its slot (see `task/park-and-wake`)
-          C->>G: task:start<br/>optional evidence for the candidate · see task/start
-          G->>I: Send the held reviewer turn<br/>same candidate · operator's evidence · no check · no implementer turn
-          %%> What it does:
-          %%> - `evidence` is what the operator verified elsewhere for this commit, for example a proof run on another host; the released review's prompt carries it with the candidate's SHA
-          %%> - the reviewer approves, requests changes or reports `blocked` again; only a change request counts as a round
-        else approved
-          G->>D: Record approval of this commit · reset round count
+        %%> - Approval requires independent evidence for every saved objective ID. A change request needs blocking findings.
+        opt automated task
+          G->>D: Join the verdict with settled CI on the same head
+          %%> - Either can finish first. A pending result, hold or moved head stops action.
+        end
+        alt blocking findings or actionable CI failure
+          G->>I: Send one combined repair per head · at most two automated repairs
+          %%> - On exhaustion keep the draft and findings with review_limit. No further automatic turn.
+        else approved and checks passed
+          G->>D: Record approval of this commit
         end
       end
     end
@@ -202,31 +183,29 @@ sequenceDiagram
   Note over G,D: Round count and rejected commit<br/>kept across a nudge · task:start · Gateway restart
   %%> What it does:
   %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the count and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other
-  %%> - `task:start` after `turn_failed` or `missing_receipt` resends the same turn on the same piece of work and keeps both; after `review_limit` it sends the held turn with the count kept at three; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the failed check count back to zero and the round count kept (see `task/start`)
-  %%> - `task:start` after `review_blocked` sends the held reviewer turn on the same candidate and keeps both
-  %%> - both live in the task's stored workflow record, so a Gateway restart keeps them; the restart's recovery never sends a turn held by `review_limit` or `review_blocked`
+  %%> - `task:start` after `turn_failed` or `missing_receipt` resends the same turn on the same piece of work and keeps both; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the failed check count back to zero and the round count kept (see `task/start`)
+  %%> - both live in the task's stored workflow record, so a Gateway restart keeps them; the restart's recovery never sends a turn held by `review_limit`
   %%> - an interactive task runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
   %%> - a new piece of work (a fixup round on the open pull request, also one `task:request-changes` starts) starts at zero with no rejected commit; an approval resets the count
   G->>D: Final approval · waiting_for_review<br/>approved commit · no publication after a recorded merge
   opt no recorded merge
-    G->>GH: Open or update the pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready
-    %%> What it does:
-    %%> - publishes the reviewed commit through the Gateway's GitHub App. A new pull request opens ready for review and an existing draft stays a draft. The task Instance stays alive
+    G->>GH: Mark the automated draft Ready after verifying approval, holds and live CI
+    %%> - Interactive tasks publish after approval. Keep the task Instance alive.
     %%> - Publication failures flag publish_failed. Outside conflict rounds Orbit retries transient failures and task:start retries publication. Use task:resolve-conflicts for a conflict repair.
-    %%> - automatic retries (`task_retries`, one scheduler tick a minute): a transient `start_failed`, `wake_failed`, `publish_failed`, `cleanup_failed`, unacknowledged prompt, or first watchdog-stalled turn (`stalled_turn`, 1 attempt after 30 s through the `task:start` resend path) keeps its flag while a bounded retry waits; a spent budget says so in the message and leaves the manual verb (and parks a stalled automated task); `agent_question`, `approval`, `review_limit`, `review_blocked`, `missing_receipt`, `pull_request_merged`, `check_failed` and `node_offline` never retry; `task:start`, `task:complete`, `task:cancel`, `task:wake`, `task:resolve-conflicts` and the task's end clear the task's retries
+    %%> - automatic retries (`task_retries`, one scheduler tick a minute): a transient `start_failed`, `wake_failed`, `publish_failed`, `cleanup_failed`, unacknowledged prompt, or first watchdog-stalled turn (`stalled_turn`, 1 attempt after 30 s through the `task:start` resend path) keeps its flag while a bounded retry waits; a spent budget says so in the message and leaves the manual verb (and parks a stalled automated task); `agent_question`, `approval`, `review_limit`, `missing_receipt`, `pull_request_merged`, `check_failed` and `node_offline` never retry; `task:start`, `task:complete`, `task:cancel`, `task:wake`, `task:resolve-conflicts` and the task's end clear the task's retries
     %%> - an active turn whose node's Conn agent does not answer 4 probes in a row flags `node_offline` (it never parks); `task:start` resumes it once the node is back, and a later probe that finds the turn running clears it
     Note over G,GH: Pull request open · Instance kept<br/>see task/publish-and-merge
     %%> What it does:
     %%> - a task is never completed and its Instance is never destroyed because a pull request was opened: CI can still fail, a reviewer can request changes and the default branch can move
     opt idle automated task · see task/park-and-wake
       G->>I: Park while waiting on the published head or eligible attention
-      %%> - An idle check_failed, publish_failed, review_limit, review_blocked, turn_failed or missing_receipt can park. Interactive work, Conn questions and approvals, uncertain dispatches and pending stall retries stay awake.
+      %%> - An idle check_failed, publish_failed, review_limit, turn_failed or missing_receipt can park. Interactive work, Conn questions and approvals, uncertain dispatches and pending stall retries stay awake.
     end
     loop relevant signed events, publication and ten-minute reconciliation
       G->>GH: Refresh the recorded pull request
       opt feedback, confirmed conflict or actionable red CI
-        G->>I: Wake as needed · implement · check · fresh read-only review
-        G->>GH: Publish the approved revision to the same pull request
+        G->>I: Wake as needed · implement · check
+        G->>GH: Update the same automated draft before fresh review and CI
       end
       opt auto_merge enabled
         G->>GH: Admit only an independently approved head with green CI on that SHA

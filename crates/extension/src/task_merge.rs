@@ -327,6 +327,13 @@ pub trait TaskReviews: Send + Sync + 'static {
 
 /// The Gateway-internal entry point for requesting a task PR's queue admission.
 pub trait TaskMergeQueue: Send + Sync + 'static {
+    /// Verify the existing task PR and return it to draft before revising it.
+    fn restore_draft(
+        &self,
+        task: i64,
+        previous: TaskPullRequest,
+        next: Commit,
+    ) -> BoxFuture<'_, HostResult<()>>;
     /// Processes a verified GitHub delivery and returns the number of tasks acted on.
     fn github_event(&self, project: i64, event: MergeEvent) -> BoxFuture<'_, HostResult<usize>>;
 

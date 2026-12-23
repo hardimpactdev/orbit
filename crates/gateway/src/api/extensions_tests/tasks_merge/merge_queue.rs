@@ -535,6 +535,7 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
                 .ready_task_pull_request(
                     instance,
                     orbit_extension::ReviewedPullRequest {
+                        draft: false,
                         commit: orbit_proto::instance_check::Commit::parse(MOVED).unwrap(),
                         title: "Ready".into(),
                         body: "Reviewed".into(),
@@ -574,6 +575,72 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
         );
         assert_eq!(merges(&github), [(61, MOVED.to_owned())]);
         assert!(enqueues(&github).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_merge_off() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(
+        Arc::clone(&github),
+        webhook::red_ci_node_order,
+        Some(webhook::TRUSTED),
+    );
+    app.scope(async ||{
+        let s=state(&app).await;
+        let task=webhook::red_ci_task(&s,&github).await;
+        managed_draft(task,HEAD,true).await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"]=json!(true);
+        db::sql("UPDATE task_handoffs SET receipt=json_remove(receipt,'$.objective_evidence') WHERE task_id=?1 AND commit_sha=?2")
+            .unwrap().bind(task).bind(HEAD).statement().await.unwrap();
+        tick().await;
+        assert_eq!(github.lock().unwrap().ready_calls,0);
+        db::sql("UPDATE task_handoffs SET receipt=json_set(receipt,'$.objective_evidence',json(?3)) WHERE task_id=?1 AND commit_sha=?2")
+            .unwrap().bind(task).bind(HEAD).bind(json!([{"id":"tests","evidence":"Verified checkout"}]).to_string()).statement().await.unwrap();
+        github.lock().unwrap().push_after_checks=Some(MOVED);
+        tick().await;
+        assert_eq!(github.lock().unwrap().ready_calls,0);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"]=json!(HEAD);
+        tick().await;
+        tick().await;
+        let gh=github.lock().unwrap();
+        assert_eq!(gh.ready_calls,1);
+        assert_eq!(gh.pulls[&61]["draft"],false);
+        assert!(gh.enqueues.is_empty() && gh.merges.is_empty());
+    }).await;
+}
+
+#[tokio::test]
+async fn hosted_evidence_requires_the_current_attempt_job_and_head() {
+    use orbit_proto::instance_check::Commit;
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let project = auto_merge_project(&s).await;
+        github.lock().unwrap().logs.insert(
+            "verify",
+            Ok("GITHUB_TOKEN=ghs_syntheticprivatevalue\nverification passed".into()),
+        );
+        let host = app.resolve::<dyn Host>().await;
+        let read = |head: &str, job| {
+            host.github_review_evidence(
+                project,
+                1,
+                Commit::parse(head).unwrap(),
+                vec![orbit_extension::ActionCheck {
+                    run: 7,
+                    job,
+                    conclusion: "success".into(),
+                }],
+            )
+        };
+        assert!(read(MOVED, JOB).await.is_err());
+        assert!(read(HEAD, JOB + 1).await.is_err());
+        let report = read(HEAD, JOB).await.unwrap();
+        assert!(report.contains("attempt 1") && report.contains("verification passed"));
+        assert!(!report.contains("syntheticprivatevalue"));
     })
     .await;
 }

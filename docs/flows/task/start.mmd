@@ -21,7 +21,7 @@ sequenceDiagram
   participant GH as GitHub<br/>task pull request
   C->>G: task:start<br/>POST /api/v1/tasks/{task}/start
   %%> Request:
-  %%> - `POST /api/v1/tasks/{task}/start` with an optional body `{ "allowed_models": [...], "max_requests": n, "evidence": "..." }`
+  %%> - `POST /api/v1/tasks/{task}/start` with an optional body `{ "allowed_models": [...], "max_requests": n }`
   %%> - For each role, the Gateway checks the task override (`task:model-set`), the Project default (`task_models`), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
   %%> - If supplied, `allowed_models` must include both effective models. Otherwise the Gateway returns `422 validation_failed` and names the missing model.
   %%> - MCP: `tools/call` `task-start` with `{ "task": <id>, ... }`
@@ -29,8 +29,7 @@ sequenceDiagram
   %%> Checks:
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid body (`422 validation_failed`)
   %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), is `todo`, is `running`/`reviewing` with its Instance, or is `waiting_for_review` flagged `needs_attention` `publish_failed` or `wake_failed` (`409 tasks.not_ready`, also for a conflict round's `publish_failed`, which only `task:resolve-conflicts` retries); a `running` or `reviewing` task in a correction round from `task:request-changes` resumes that round with the same feedback and prior candidate, never with a release
-  %%> - a `running` task flagged `review_limit` (the reviewer requested changes three times on the same piece of work) resumes with the held implementer turn and the reviewer's last findings; the round count stays three, so the next `changes_requested` stops the task again and an approval resets it
-  %%> - a `reviewing` task flagged `review_blocked` (the reviewer could not verify the candidate for a missing capability) resumes with the held reviewer turn on the same candidate: no check, no implementer turn, and the round count unchanged; the optional body field `evidence` (nonblank, at most 16000 characters) is what the operator verified for that commit, and the released review's prompt carries it with the candidate's SHA. `evidence` on a task not flagged `review_blocked` is refused with `422 validation_failed`
+  %%> - A task at its automated repair limit keeps the findings. The start body rejects operator evidence (422 validation_failed).
   %%> - a `running` task flagged `check_failed` whose last failure was the unchanged candidate refusal resumes with one new implementer turn carrying the refusal and the last findings, not a second check of the same commit
   %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`)
   %%> - A todo task must pass the same shape, brief and proof checks (including objective verification notes or commands) as task:update (422). Every queued start and retry checks the saved task. Brief verdicts do not affect admission or recovery of running tasks.
@@ -48,7 +47,7 @@ sequenceDiagram
         G->>D: Clear the flag<br/>attention cleared
         G->>G: Resume the step the wake held back<br/>pending check · publication · queued turn
         %%> What it does:
-        %%> - a pending check starts, an approved commit that should publish and has not is published (see `task/publish-and-merge`), and a queued agent turn is sent
+        %%> - a pending check starts, an checked commit that should publish and has not is published (see `task/publish-and-merge`), and a queued agent turn is sent
       else asleep, or an Operation holds it
         G->>D: Record the wake request<br/>step kept · task lock released when the start ends
         G-)I: Wake it as its own Operation<br/>tasks.wake · see task/park-and-wake
@@ -63,7 +62,7 @@ sequenceDiagram
         G-)I: Request a wake · resume publication when ready
         G--xC: Operation failed · tasks.instance_waking
       else ready to publish
-        G->>GH: Retry the approved commit<br/>tasks.sync · tasks.publish · tasks.pr_ready
+        G->>GH: Retry the checked commit<br/>tasks.sync · tasks.publish · tasks.pr_ready
         alt publication succeeds
           G->>D: Record the publication and clear the flag
           G-->>C: Operation succeeded · task_id · instance_id

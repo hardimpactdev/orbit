@@ -348,3 +348,38 @@ async fn task_status_and_merge_behaviour_without_a_hook(_app: Application) {
     schedule(&fake, group.id).await;
     assert_eq!(outcome(&fake, group.id).await, published_outcome(group.id));
 }
+
+#[laravel::test(app=hooked)]
+async fn local_check_exports_and_pushes_before_the_fresh_reviewer(_app: Application) {
+    let group = task_with_instance().await;
+    let task = group.id;
+    let first = queue(&group, Role::Implementer, None, "Implement")
+        .await
+        .unwrap();
+    store::save(task, &first).await.unwrap();
+    let head = commit(HEAD);
+    crate::workflow::review_guard_tests::deliver(task, "delivery", &head).await;
+    assert!(
+        crate::workflow::review_guard_tests::run_check(task)
+            .await
+            .is_none()
+    );
+    let fake = fake("awake").await;
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    assert!(fake.calls().is_empty());
+    assert!(publication(task).await.unwrap().unwrap().draft);
+    publish::release(&fake.host(), task).await.unwrap();
+    assert_eq!(
+        fake.calls(),
+        [
+            "export_task_branch",
+            "push_task_branch",
+            "ready_task_pull_request",
+            "task_turn"
+        ]
+    );
+    assert!(publish::already_published(task, &head).await.unwrap());
+    assert!(approved_review(task).await.unwrap().is_none());
+    publish::release(&fake.host(), task).await.unwrap();
+    assert_eq!(fake.calls().len(), 4);
+}

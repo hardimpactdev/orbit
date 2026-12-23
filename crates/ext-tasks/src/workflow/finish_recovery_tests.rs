@@ -43,7 +43,7 @@ async fn dispatch_failed_task(fake: &Arc<Fake>) -> (Row, Uuid) {
     let host = fake.host();
     *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(502, "conn.prompt_failed", "timed out"));
 
-    start_claimed(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id).await.unwrap();
     *fake.turn_refusal.lock().unwrap() = None;
 
     let task = tasks::find(group.id).await.unwrap();
@@ -517,7 +517,7 @@ async fn refuses_recovery_for_non_initial_active_acknowledged_or_ended_states(_a
         .unwrap();
 
     // 5. Existing accepted/running turn (after `start` succeeds).
-    start_claimed(&host, task.id, None).await.unwrap();
+    start_claimed(&host, task.id).await.unwrap();
     let fresh = tasks::find(task.id).await.unwrap();
     let err = check_interactive_finish(&*host, &fresh, &input)
         .await
@@ -1001,7 +1001,7 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
     assert_eq!(normal_replay.check_operation_id, Some(op2));
 
     // `start` while checking runs must not redispatch the original implementer prompt.
-    start_claimed(&host, task.id, None).await.unwrap();
+    start_claimed(&host, task.id).await.unwrap();
     assert_eq!(
         fake.calls()
             .into_iter()

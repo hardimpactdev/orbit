@@ -1,4 +1,4 @@
-//! Receipt-gated publication. Every final approval publishes to one pull request; the task lock holds the approval
+//! Publication of checked candidates. The task lock holds the candidate
 //! steady across all three Operations, and a commit the pull request already carries is not published again.
 
 use std::{future::Future, sync::Arc, time::Duration};
@@ -119,7 +119,7 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     if group.objectives.is_none() {
         return Ok(());
     }
-    let Some(review) = workflow::approved_review(task).await? else {
+    let Some(review) = workflow::publication(task).await? else {
         return Ok(());
     };
     if already_published(task, &review.commit).await? {
@@ -177,7 +177,7 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     // Only now has the publication committed; a rolled-back one returned above and announces nothing.
     let published = result?;
     announce(task, &published).await;
-    Ok(())
+    workflow::dispatch_with_host(host, task).await
 }
 
 /// Tells the bound [`TaskPublicationHook`], if any, about a committed publication. It returns at once and cannot fail
@@ -201,7 +201,7 @@ async fn announce(task: i64, published: &PublishedPullRequest) {
 pub(crate) async fn published(task: i64, pull: &TaskPullRequest) -> HostResult<()> {
     record(task, pull, Utc::now()).await?;
     store::clear(task, Utc::now()).await?;
-    workflow::finish_merge_round(task, &pull.commit).await
+    workflow::published(task, &pull.commit).await
 }
 
 async fn mark_release_started(task: i64, now: DateTime<Utc>) -> HostResult<()> {
@@ -278,6 +278,18 @@ async fn append_revision(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) 
     Ok(())
 }
 
+pub(crate) async fn restore_draft(
+    task: i64,
+    previous: TaskPullRequest,
+    next: &Commit,
+) -> HostResult<()> {
+    laravel::resolve::<dyn TaskMergeQueue>()
+        .await
+        .map_err(crate::database_error)?
+        .restore_draft(task, previous, next.clone())
+        .await
+}
+
 async fn publish(
     host: &Arc<dyn Host>,
     task: i64,
@@ -302,6 +314,11 @@ async fn publish(
     })
     .await?;
 
+    if review.draft
+        && let Some(previous) = pull_request(task).await?
+    {
+        restore_draft(task, previous, &review.commit).await?;
+    }
     let worker = Arc::clone(host);
     let commit = review.commit.clone();
     step(host, task, "tasks.publish", async move {

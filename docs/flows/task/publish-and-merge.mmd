@@ -15,19 +15,16 @@ sequenceDiagram
   participant G as Gateway<br/>tasks extension
   participant D as Database<br/>task records
   participant GH as GitHub<br/>pull request · webhooks
-  I-->>G: Final independent approval<br/>checked task commit
-  G->>D: Mark waiting_for_review<br/>publish only if no merge is recorded
-  %%> What it does:
-  %%> - the independent reviewer approved the checked commit. Initial publication, fixups and conflict repairs use their own review receipt. Publication does not wait for hosted CI or for holds on the previous head to clear
-  G->>GH: Push the approved commit<br/>tasks.sync · tasks.publish
-  %%> What it does:
-  %%> - holds the task lock across three internal Operations, ten minutes each at most: `tasks.sync` exports the commit from the Instance, `tasks.publish` pushes it to the task's branch through the Gateway's GitHub App, and `tasks.pr_ready` opens a ready pull request or updates the title and body of the open one. An existing draft stays a draft
+  I-->>G: Passing Project and objective checks · candidate commit
+  G->>D: Keep the candidate · stop on recorded merge
+  G->>GH: Restore draft before pushing a revision · tasks.sync · tasks.publish
+  %%> - Automated tasks export a checked bundle. Interactive tasks publish after approval.
   %%> - the task container holds no GitHub credential: the Gateway pushes, never the agents
   alt push fails
     GH--xG: Export or push refused
     G->>D: Flag needs_attention<br/>publish_failed · Instance kept
     %%> What it does:
-    %%> - Keep the approved commit. Use task:start outside conflict rounds and task:resolve-conflicts for a conflict repair. A retry never substitutes another pull request.
+    %%> - Keep the checked commit. Use task:start outside conflict rounds and task:resolve-conflicts for a conflict repair. A retry never substitutes another pull request.
   else pushed
     G->>GH: Open or update the pull request<br/>tasks.pr_ready
     %%> Checks:
@@ -35,9 +32,9 @@ sequenceDiagram
     %%> - a revision updates only the recorded open pull request. A closed or replaced pull request fails with `tasks.pull_request_not_open`
     alt pull request step fails
       GH--xG: Pull request refused<br/>or head never showed the pushed commit
-      G->>D: Flag needs_attention<br/>publish_failed · approval kept
+      G->>D: Flag needs_attention<br/>publish_failed · checked commit kept
       %%> What it does:
-      %%> - the publication record changes only when all three steps succeed. A failed step keeps the approval for a publication retry
+      %%> - the publication record changes only when all three steps succeed. A failed step keeps the checked commit for a publication retry
       %%> - a merge of the pull request meanwhile still ends the task (below)
     else pull request open
       GH-->>G: Pull request<br/>number · url · head commit
@@ -47,6 +44,17 @@ sequenceDiagram
       %%> Actions observation:
       %%> - after this record commits, Tasks hints the repository GitHub reported and the published head to Actions observation, which reads that head's jobs now; a rolled-back publication hints nothing, and the hint never delays, fails or retries the publication (see `ci/actions-observe`)
       G->>GH: Refresh live pull request after publication
+      opt automated task on its own open draft
+        G->>I: Start fresh independent review alongside hosted checks
+        %%> - If any objective requires_hosted_ci, wait for complete verified evidence on this head, including failures.
+        G->>D: Join both terminal results on this commit · ignore duplicates and stale heads
+        alt approved for every objective and green without holds
+          G->>GH: Read head · mark Ready · verify head again
+          %%> - Orbit requires Required checks from Actions App 15368. Ready also runs with auto_merge off.
+        else settled failures or blocking findings
+          G->>D: Keep draft open · one combined repair unless held or exhausted
+        end
+      end
       opt Project has auto_merge on
         G->>GH: Verify independent approval and CI on the live head<br/>including dependency groups
         %%> Checks:
@@ -118,15 +126,13 @@ sequenceDiagram
       %%> - a green head GitHub evicted from the merge queue for `CI_FAILURE` or `CI_TIMEOUT` takes its round from the checks of the destroyed merge group instead, once for the head; a group check that never finished counts as failing; a delivery waits for the `merge_group` `destroyed` event that names the group, and once the tick or that event finds no failing group check, the round asks for a new commit on the head merged with its base branch, without job logs or shared repair
       %%> - a green head GitHub never evicted starts no round, even when a check failed on it before a rerun
       %%> - when the task has at least one concrete failing check (not a summary job such as `Required checks` or `Plan`) and each is red on the tip of the pull request's base branch too, no round starts: the task waits with `last_admission_refusal` `tasks.pr_merge.main_red` for one shared repair task per check, which the first such pull request opens (internal Operation `tasks.main_repair`) and every other one reuses; a shared repair task's own pull request is never held, and its repair ends when Tasks finishes its task (`tasks.main_repair_finish`), so a later failure opens a new one
-      %%> - red CI on the published head that is only CI infrastructure starts no round and spends none of the three: when every concrete failing GitHub Actions job ended `cancelled`, `timed_out`, `startup_failure` or `stale` (or, with no concrete failing job, every failing check did, as when a workflow failed to start) and no commit status failed, the task waits with `last_admission_refusal` `tasks.pr_merge.ci_infra_failure` while a rerun runs; a green rerun admits the pull request and clears it, a rerun with a real failure starts the normal round and clears it, and one with a real failure the task does not act on (ignored or past its rounds) takes admission's own refusal instead. One real failure beside cancelled jobs, such as a fail-fast matrix, is code; a task already waiting with `tasks.pr_merge.main_red` keeps that refusal; a merge group or an eviction is never infrastructure only
+      %%> - red CI on the published head that is only CI infrastructure starts no round and spends none of the two: when every concrete failing GitHub Actions job ended `cancelled`, `timed_out`, `startup_failure` or `stale` (or, with no concrete failing job, every failing check did, as when a workflow failed to start) and no commit status failed, the task waits with `last_admission_refusal` `tasks.pr_merge.ci_infra_failure` while a rerun runs; a green rerun admits the pull request and clears it, a rerun with a real failure starts the normal round and clears it, and one with a real failure the task does not act on (ignored or past its rounds) takes admission's own refusal instead. One real failure beside cancelled jobs, such as a fail-fast matrix, is code; a task already waiting with `tasks.pr_merge.main_red` keeps that refusal; a merge group or an eviction is never infrastructure only
       alt infrastructure-only failure or shared base repair
         G->>D: Hold without spending a task repair round
-      else fewer than three red CI rounds on the task
-        G->>D: Record a fixup round<br/>Fix red CI · failing checks · log tails · head commit
-        %%> What it does:
-        %%> - the Gateway lists failing checks with their details pages and includes bounded, redacted log tails for up to three failing GitHub Actions jobs. A shared repair gets the failing job's log tail on the base commit. An unavailable log never stops the round
-      else three red CI rounds already ran
-        G->>D: Flag needs_attention<br/>check_failed · Instance kept
+      else fewer than two post-publication repairs
+        G->>D: Record one fixup with redacted logs and independent findings for this head
+      else two repairs already ran
+        G->>D: Flag needs_attention<br/>review_limit · keep draft and findings
         %%> What it does:
         %%> - Inspect the failing checks. An idle automated task can park while waiting for attention.
       end
@@ -147,16 +153,9 @@ sequenceDiagram
         %%> - Check the changed commit with the configured Project check and ordered objective commands. Only a passing check reaches a fresh independent read-only reviewer.
         %%> - the task shows `running` while the implementer works and `reviewing` while the reviewer works; the pull request stays open
         %%> - a conflict round's candidate must have both pinned commits as ancestors, and its push succeeds only over the pinned head, so a racing push is never overwritten; when that push fails, `task:resolve-conflicts` retries only the publication (see `task/resolve-conflicts`)
-        %%> - each round is its own piece of work for the review round guard: it starts at zero, a delivery that names the commit its reviewer last rejected is refused as a failed check, and its third `changes_requested` stops the round with `needs_attention` `review_limit` instead of a fourth implementer turn (see `task/lifecycle`); nothing is pushed and the pull request stays open
-        %%> - a `blocked` review in the round keeps its candidate, counts no round and flags `needs_attention` `review_blocked`; nothing is pushed, and `task:start` sends the reviewer's held turn on the same commit (see `task/lifecycle`)
-        I-->>G: Approved review receipt<br/>new commit
-        G->>D: Return to waiting_for_review before publication
-        %%> Checks:
-        %%> - the round's approval of the new commit becomes the task's approved commit as the review ends; the push, `tasks.pr_ready` and the merge queue use that commit, never the head the round started from, also after a `changes_requested` inside the round
-        G->>GH: Push the new commit to the same pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready
-        %%> What it does:
-        %%> - publication follows the same three steps as above and leaves an existing draft alone. Admission checks the new head’s receipt, holds and CI
-        G->>D: Record the updated publication
+        G->>GH: Update the same draft with the checked revision
+        G->>I: Start a fresh review under the same hosted evidence rule
+        G->>D: Join both outcomes for the new head
         G->>I: Park an idle automated Instance again<br/>when only waiting · see task/park-and-wake
       end
     end

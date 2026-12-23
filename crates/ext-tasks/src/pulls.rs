@@ -87,6 +87,18 @@ impl PullRequestReactions {
 }
 
 impl TaskMergeQueue for PullRequestReactions {
+    fn restore_draft(
+        &self,
+        task: i64,
+        previous: orbit_extension::TaskPullRequest,
+        next: Commit,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            let (host, _) = services().await?;
+            restore_draft(&*host, task, &previous, &next).await
+        })
+    }
+
     fn github_event(&self, project: i64, event: MergeEvent) -> BoxFuture<'_, HostResult<usize>> {
         Box::pin(async move {
             match event {
@@ -473,6 +485,55 @@ async fn admit(
     }
 }
 
+async fn restore_draft(
+    host: &dyn Host,
+    task: i64,
+    previous: &orbit_extension::TaskPullRequest,
+    next: &Commit,
+) -> HostResult<()> {
+    let branch = crate::merge::Reviews
+        .branch(host, task)
+        .await?
+        .ok_or_else(outside_task)?;
+    let repository = connected_repository(host, branch.project).await?;
+    let pull = repository.pull(previous.number).await?;
+    check_direct_merge_base(host, branch.project, &pull).await?;
+    if pull.state != "open"
+        || pull.merged
+        || pull.head.name != branch.name
+        || (pull.head.sha != previous.commit.as_str() && pull.head.sha != next.as_str())
+    {
+        return Err(outside_task());
+    }
+    change_draft(&repository, &pull, true).await.map(drop)
+}
+
+async fn change_draft(
+    repository: &Repository,
+    pull: &PullRequest,
+    draft: bool,
+) -> HostResult<PullRequest> {
+    if pull.draft == draft {
+        return Ok(pull.clone());
+    }
+    repository
+        .github
+        .set_draft(pull, draft)
+        .await
+        .map_err(github_error)?;
+    let after = repository.pull(pull.number).await?;
+    if after.state != "open"
+        || after.merged
+        || after.head != pull.head
+        || after.base.name != pull.base.name
+        || after.node_id != pull.node_id
+        || after.draft != draft
+    {
+        return Err(outside_task());
+    }
+    Ok(after)
+}
+
 /// Manual, automatic and dependency admission use the same review, holds and CI for the live head.
 async fn admissible(
     reviews: &dyn TaskReviews,
@@ -487,8 +548,24 @@ async fn admissible(
             "The pull request must be open and ready for review.",
         ));
     }
+    eligible(reviews, task, repository, pull, cached).await
+}
+
+async fn eligible(
+    reviews: &dyn TaskReviews,
+    task: i64,
+    repository: &Repository,
+    pull: &PullRequest,
+    cached: Option<&Ci>,
+) -> HostResult<Commit> {
     let head = Commit::parse(&pull.head.sha).ok_or_else(|| github_error(Error::Response))?;
-    if !reviews.approved(task, &head).await? {
+    if reviews
+        .merge_target(task)
+        .await?
+        .and_then(|target| target.pull_request)
+        .is_some_and(|pr| pr.number != pull.number || pr.commit != head)
+        || !reviews.approved(task, &head).await?
+    {
         return Err(Refusal::conflict(
             "tasks.pr_merge.review_required",
             "The task has no approved review receipt for the pull request head.",
@@ -522,6 +599,50 @@ struct Ci {
 }
 
 impl Ci {
+    fn settled(&self, repository: &str) -> bool {
+        if self.green {
+            return true;
+        }
+        let mut required = repository.eq_ignore_ascii_case("hardimpactdev/orbit");
+        let mut aggregate = false;
+        for run in &self.runs {
+            if run.status != "completed" || run.conclusion.is_none() {
+                return false;
+            }
+            if run.name == REQUIRED_CHECKS {
+                if run.app.as_ref().map(|a| a.id) != Some(GITHUB_ACTIONS_APP_ID) {
+                    return false;
+                }
+                aggregate = true;
+            }
+        }
+        for status in &self.statuses {
+            if !matches!(status.state.as_str(), "success" | "failure" | "error") {
+                return false;
+            }
+            required |= status.context == REQUIRED_CHECKS;
+        }
+        (!required || aggregate) && self.failure().is_some()
+    }
+
+    fn action_checks(&self) -> HostResult<Vec<orbit_extension::ActionCheck>> {
+        let mut checks = Vec::new();
+        for run in &self.runs {
+            if run.app.as_ref().map(|a| a.id) != Some(GITHUB_ACTIONS_APP_ID) {
+                continue;
+            }
+            checks.push(orbit_extension::ActionCheck {
+                run: run.workflow_run().ok_or_else(ci_not_green)?,
+                job: run.job().ok_or_else(ci_not_green)?,
+                conclusion: run.conclusion.clone().ok_or_else(ci_not_green)?,
+            });
+        }
+        if checks.is_empty() {
+            return Err(ci_not_green());
+        }
+        Ok(checks)
+    }
+
     async fn read(repository: &Repository, head: Commit) -> HostResult<Self> {
         let (runs, statuses) = futures::try_join!(
             repository.github.check_runs(head.as_str()),

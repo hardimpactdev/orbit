@@ -78,6 +78,7 @@ async fn send<T: DeserializeOwned>(request: RequestBuilder) -> HostResult<T> {
 
 #[derive(Deserialize)]
 struct Pull {
+    draft: bool,
     number: u64,
     html_url: String,
     state: String,
@@ -245,7 +246,7 @@ pub async fn ready(
                 text,
                 head: branch.head,
                 base: branch.base,
-                draft: false,
+                draft: review.draft,
             }))
             .await?
         }
@@ -255,6 +256,9 @@ pub async fn ready(
         }
     };
     branch.verify(&pull, commit)?;
+    if review.draft && !pull.draft {
+        return Err(failed());
+    }
     if review
         .pull_request
         .is_some_and(|number| number != pull.number)
@@ -314,6 +318,37 @@ mod tests {
             })
             .await;
         (result, reads.get())
+    }
+
+    #[tokio::test]
+    async fn draft_publication_requires_the_task_repository_and_base() {
+        let payload = serde_json::to_value(Open {
+            text: Text {
+                title: "Checked branch",
+                body: "Review pending",
+            },
+            head: "task-1",
+            base: "main",
+            draft: true,
+        })
+        .unwrap();
+        assert_eq!(payload["draft"], true);
+        for alter in [
+            (|p: &mut Pull| p.base.name = "release".into()) as fn(&mut Pull),
+            |p| p.head.repo.as_mut().unwrap().full_name = "fork/shop".into(),
+            |p| p.base.repo = None,
+            |p| p.head.name = "another-task".into(),
+        ] {
+            let (answer, reads) = open_pull(&HEAD_LAG, |_| {
+                let mut candidate = pull(FRESH);
+                candidate.draft = true;
+                alter(&mut candidate);
+                Ok(vec![candidate])
+            })
+            .await;
+            assert_eq!(answer.err().unwrap().code, "tasks.pull_request_unowned");
+            assert_eq!(reads, 1);
+        }
     }
 
     #[tokio::test]
