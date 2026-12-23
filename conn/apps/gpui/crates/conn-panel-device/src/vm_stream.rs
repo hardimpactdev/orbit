@@ -6,7 +6,7 @@
 //! load. Each [`VmFrame`] carries its configuration epoch so input waits for a matching frame.
 //! Dynamic mode resizes the display to the viewport. Fit keeps the Mac's display size.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,9 +15,9 @@ use conn_client::device_hub::{
     AvccConfig, HvccConfig, normalize_avcc_to_4byte_lengths, parse_avcc_record, parse_hvcc_record,
 };
 use conn_client::screen::{
-    KeyPhase, MAX_SCREEN_CLIPBOARD_BYTES, ScreenClientError, ScreenClientEvent,
-    ScreenClientMessage, ScreenCodec, ScreenCommandSender, ScreenDisplayMode, ScreenServerMessage,
-    ScreenTag, ScreenTccStatus, connect_screen, mods,
+    MAX_SCREEN_CLIPBOARD_BYTES, ScreenClientError, ScreenClientEvent, ScreenClientMessage,
+    ScreenCodec, ScreenCommandSender, ScreenDisplayMode, ScreenServerMessage, ScreenTag,
+    ScreenTccStatus, connect_screen, mods,
 };
 use conn_orbit::{OrbitFleetClient, fleet::RemoteControlError};
 use conn_video::{SurfaceFrame, VideoToolboxDecoder};
@@ -308,6 +308,8 @@ pub(super) struct VmStreamHandle {
     cancel: Arc<AtomicBool>,
     wake: Arc<Notify>,
     abort: AbortHandle,
+    #[cfg(test)]
+    pub(super) sent: Option<std::rc::Rc<std::cell::RefCell<Vec<ScreenClientMessage>>>>,
 }
 
 impl std::fmt::Debug for VmStreamHandle {
@@ -323,9 +325,16 @@ impl VmStreamHandle {
     pub(super) fn send(&self, message: ScreenClientMessage) -> bool {
         self.commands
             .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|tx| tx.send(message).is_ok()))
-            .unwrap_or(false)
+            .is_ok_and(|slot| self.send_on(slot.as_ref(), message))
+    }
+
+    fn send_on(&self, tx: Option<&ScreenCommandSender>, message: ScreenClientMessage) -> bool {
+        #[cfg(test)]
+        if let Some(sent) = &self.sent {
+            sent.borrow_mut().push(message);
+            return true;
+        }
+        tx.is_some_and(|tx| tx.send(message).is_ok())
     }
 
     /// Drops the live socket without flushing, after a release could not be sent: the server
@@ -353,11 +362,16 @@ impl VmStreamHandle {
         if self.cancel.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Ok(mut slot) = self.commands.lock()
-            && let Some(tx) = slot.take()
-        {
-            let _ = tx.send(ScreenClientMessage::ReleaseAll);
-            tx.close();
+        if let Ok(mut slot) = self.commands.lock() {
+            let tx = slot.take();
+            let released = self.send_on(tx.as_ref(), ScreenClientMessage::ReleaseAll);
+            if let Some(tx) = tx {
+                if released {
+                    tx.close();
+                } else {
+                    tx.abort();
+                }
+            }
         }
         self.wake.notify_one();
         // The socket task flushes release_all and closes; only the reconnect loop is aborted.
@@ -404,6 +418,8 @@ pub(super) fn start_vm_stream(target: &ScreenCandidate) -> (VmStreamHandle, VmSt
             cancel,
             wake,
             abort: task.abort_handle(),
+            #[cfg(test)]
+            sent: None,
         },
         VmStreamReceivers {
             surface_slot,
@@ -891,12 +907,6 @@ fn is_named_key(key: &str) -> bool {
         .is_some_and(|n| (1..=20).contains(&n))
 }
 
-/// `Cmd` shortcuts forwarded while Capture shortcuts is off. Commander keeps the rest, including
-/// `Cmd+Q/W/K/N/T`.
-const SAFE_COMMAND_KEYS: &[&str] = &["c", "v", "x", "a", "z", "s", "f", "r", "p", "l"];
-/// Named keys forwarded with `Cmd` while Capture shortcuts is off (text navigation).
-const SAFE_COMMAND_NAMED: &[&str] = &["left", "right", "up", "down", "backspace", "delete"];
-
 /// Where a key press goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum KeyRoute {
@@ -910,24 +920,15 @@ pub(super) enum KeyRoute {
     Paste { mods: u32 },
 }
 
-/// Decides where a key press goes. With `capture`, every shortcut goes to the VM.
-pub(super) fn route_key_down(keystroke: &Keystroke, capture: bool) -> KeyRoute {
+/// Routes shortcuts and named keys to the VM, leaving text for macOS composition.
+pub(super) fn route_key_down(keystroke: &Keystroke) -> KeyRoute {
     let m = &keystroke.modifiers;
     let key = keystroke.key.to_ascii_lowercase();
     let bits = mods_of(m);
-    if m.platform {
-        if key == "v" && !m.control && !m.alt {
-            return KeyRoute::Paste { mods: bits };
-        }
-        let safe =
-            SAFE_COMMAND_KEYS.contains(&key.as_str()) || SAFE_COMMAND_NAMED.contains(&key.as_str());
-        return if capture || safe {
-            KeyRoute::Key { key, mods: bits }
-        } else {
-            KeyRoute::Host
-        };
+    if m.platform && key == "v" && !m.control && !m.alt {
+        return KeyRoute::Paste { mods: bits };
     }
-    if m.control || m.function || is_named_key(&key) {
+    if m.platform || m.control || m.function || is_named_key(&key) {
         return KeyRoute::Key { key, mods: bits };
     }
     if let Some(text) = keystroke.key_char.as_deref().filter(|t| !t.is_empty()) {
@@ -940,33 +941,6 @@ pub(super) fn route_key_down(keystroke: &Keystroke, capture: bool) -> KeyRoute {
         return KeyRoute::Key { key, mods: bits };
     }
     KeyRoute::Host
-}
-
-/// Whether the modifiers alone are the Capture shortcuts exit chord, `Ctrl+Opt`.
-pub(super) const fn is_capture_exit_chord(modifiers: &gpui_kit::Modifiers) -> bool {
-    modifiers.control && modifiers.alt && !modifiers.platform && !modifiers.shift
-}
-
-/// The messages that tap `key` with a real modifier key held around it, for shortcuts the
-/// host OS keeps (`Cmd+Tab`, `Cmd+Space`) and that apps only see with the modifier down.
-pub(super) fn chord_messages(
-    epoch: u64,
-    modifier: &str,
-    mod_bit: u32,
-    key: &str,
-) -> Vec<ScreenClientMessage> {
-    let k = |phase, key: &str, mods| ScreenClientMessage::Key {
-        epoch,
-        phase,
-        key: key.to_owned(),
-        mods,
-    };
-    vec![
-        k(KeyPhase::Down, modifier, mod_bit),
-        k(KeyPhase::Down, key, mod_bit),
-        k(KeyPhase::Up, key, mod_bit),
-        k(KeyPhase::Up, modifier, 0),
-    ]
 }
 
 /// The clipboard text to send, or why not. Empty text sends nothing.
@@ -983,16 +957,24 @@ pub(super) fn clipboard_payload(text: Option<String>) -> Result<Option<String>, 
 
 /// Keys held on the VM, so a release is only sent for a press that was.
 #[derive(Debug, Default)]
-pub(super) struct HeldKeys(HashSet<String>);
+pub(super) struct HeldKeys(HashMap<String, u32>);
 
 impl HeldKeys {
-    pub(super) fn press(&mut self, key: &str) {
-        self.0.insert(key.to_owned());
+    pub(super) fn press(&mut self, key: &str, mods: u32) {
+        self.0.insert(key.to_owned(), mods);
     }
 
-    /// Whether `key` was held; forgets it.
-    pub(super) fn release(&mut self, key: &str) -> bool {
+    /// Modifiers at press time, even if Command went up before the key.
+    pub(super) fn release(&mut self, key: &str) -> Option<u32> {
         self.0.remove(key)
+    }
+
+    /// AppKit can omit key-up events while Command is down. Release any remaining
+    /// shortcuts when Command lifts, leaving unrelated held keys alone.
+    pub(super) fn release_command_keys(&mut self) -> Vec<(String, u32)> {
+        self.0
+            .extract_if(|_, held| *held & mods::COMMAND != 0)
+            .collect()
     }
 
     pub(super) fn clear(&mut self) {
@@ -1015,42 +997,31 @@ mod tests {
     }
 
     #[test]
-    fn routes_keys_by_capture_mode() {
+    fn routes_shortcuts_and_named_keys_but_leaves_text_for_composition() {
+        for (source, key) in [
+            ("cmd-q", "q"),
+            ("cmd-w", "w"),
+            ("cmd-t", "t"),
+            ("cmd-c", "c"),
+        ] {
+            let shortcut = ks(source);
+            assert_eq!(
+                route_key_down(&shortcut),
+                KeyRoute::Key {
+                    key: key.to_owned(),
+                    mods: mods::COMMAND,
+                }
+            );
+        }
         assert_eq!(
-            route_key_down(&ks("cmd-q"), false),
-            KeyRoute::Host,
-            "Commander keeps Cmd+Q"
-        );
-        assert_eq!(
-            route_key_down(&ks("cmd-w"), false),
-            KeyRoute::Host,
-            "Commander keeps Cmd+W"
-        );
-        assert_eq!(
-            route_key_down(&ks("cmd-w"), true),
-            KeyRoute::Key {
-                key: "w".to_owned(),
-                mods: mods::COMMAND
-            },
-            "capture forwards Cmd+W"
-        );
-        assert_eq!(
-            route_key_down(&ks("cmd-c"), false),
-            KeyRoute::Key {
-                key: "c".to_owned(),
-                mods: mods::COMMAND
-            },
-            "Cmd+C is safe"
-        );
-        assert_eq!(
-            route_key_down(&ks("cmd-v"), false),
+            route_key_down(&ks("cmd-v")),
             KeyRoute::Paste {
                 mods: mods::COMMAND
             },
             "Cmd+V pastes through the clipboard"
         );
         assert_eq!(
-            route_key_down(&ks("ctrl-a"), false),
+            route_key_down(&ks("ctrl-a")),
             KeyRoute::Key {
                 key: "a".to_owned(),
                 mods: mods::CONTROL
@@ -1058,7 +1029,7 @@ mod tests {
             "Ctrl shortcuts go to the VM"
         );
         assert_eq!(
-            route_key_down(&ks("shift-tab"), false),
+            route_key_down(&ks("shift-tab")),
             KeyRoute::Key {
                 key: "tab".to_owned(),
                 mods: mods::SHIFT
@@ -1066,7 +1037,7 @@ mod tests {
             "named keys keep their modifiers"
         );
         assert_eq!(
-            route_key_down(&ks("f12"), false),
+            route_key_down(&ks("f12")),
             KeyRoute::Key {
                 key: "f12".to_owned(),
                 mods: 0
@@ -1074,44 +1045,19 @@ mod tests {
             "function keys by name"
         );
         assert_eq!(
-            route_key_down(&with_char("alt-s", "ß"), false),
+            route_key_down(&with_char("alt-s", "ß")),
             KeyRoute::Text("ß".to_owned()),
             "Option characters are text"
         );
         assert_eq!(
-            route_key_down(&with_char("shift-a", "A"), false),
+            route_key_down(&with_char("shift-a", "A")),
             KeyRoute::Text("A".to_owned()),
             "shifted characters are text"
         );
         assert_eq!(
-            route_key_down(&ks("space"), false),
+            route_key_down(&ks("space")),
             KeyRoute::Text(" ".to_owned()),
             "space is text"
-        );
-    }
-
-    #[test]
-    fn recognises_the_exit_chord_and_builds_os_chords() {
-        let mut m = gpui_kit::Modifiers {
-            control: true,
-            alt: true,
-            ..Default::default()
-        };
-        assert!(is_capture_exit_chord(&m), "Ctrl+Opt exits capture");
-        m.platform = true;
-        assert!(!is_capture_exit_chord(&m), "with Cmd it is a shortcut");
-
-        let chord = chord_messages(7, "command", mods::COMMAND, "tab");
-        assert_eq!(chord.len(), 4, "modifier down, key tap, modifier up");
-        assert_eq!(
-            chord.last(),
-            Some(&ScreenClientMessage::Key {
-                epoch: 7,
-                phase: KeyPhase::Up,
-                key: "command".to_owned(),
-                mods: 0
-            }),
-            "the modifier goes up last with no mods held"
         );
     }
 
@@ -1137,9 +1083,9 @@ mod tests {
         assert_eq!(backoff(30), Duration::from_secs(10), "capped at 10 s");
 
         let mut held = HeldKeys::default();
-        held.press("a");
-        assert!(held.release("a"), "a held key releases");
-        assert!(!held.release("a"), "only once");
+        held.press("a", mods::COMMAND);
+        assert_eq!(held.release("a"), Some(mods::COMMAND));
+        assert_eq!(held.release("a"), None, "only once");
     }
 
     #[tokio::test(start_paused = true)]

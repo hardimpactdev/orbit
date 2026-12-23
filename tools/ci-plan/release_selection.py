@@ -55,7 +55,7 @@ ORBIT_MACOS = "orbit-darwin-arm64"
 # Every shipped artifact, by stable ID. Hub is the Orbit Gateway, Technician the Orbit agent, DNS the
 # hub's standalone private DNS server (orbit-dns, Linux only), Agent Station the Conn Server, Commander Conn Desktop (GPUI, macOS) and Conn for iPhone, and Orbit the
 # macOS menu-bar app (Orbit.app).
-COMPONENTS = {
+LEGACY_COMPONENTS = {
     HUB: {"component": "hub", "platform": "linux-x86_64"},
     TECHNICIAN_LINUX: {"component": "technician", "platform": "linux-x86_64"},
     TECHNICIAN_DARWIN: {"component": "technician", "platform": "darwin-arm64"},
@@ -67,6 +67,26 @@ COMPONENTS = {
     REMOTE_CONTROL: {"component": "remote-control", "platform": "darwin-arm64"},
     ORBIT_MACOS: {"component": "orbit", "platform": "darwin-arm64"},
 }
+
+# Schema 1 admits either complete spelling. Keep the output choice separate from the catalogues.
+_RENAMED = {"station": "conn-server", "commander": "conn", "technician": "agent"}
+HARMONIZED_IDS = {
+    name: f"{_RENAMED[info['component']]}-{info['platform']}"
+    for name, info in LEGACY_COMPONENTS.items() if info["component"] in _RENAMED
+}
+HARMONIZED_COMPONENTS = {
+    HARMONIZED_IDS.get(name, name): {**info, "component": _RENAMED.get(info["component"], info["component"])}
+    for name, info in LEGACY_COMPONENTS.items()
+}
+COMPONENTS = LEGACY_COMPONENTS
+_LOGICAL_IDS = {new: old for old, new in HARMONIZED_IDS.items()}
+
+
+def logical_artifact(name):
+    """The stable build identity for comparing independently verified schema-1 manifests."""
+    return _LOGICAL_IDS.get(name, name)
+
+
 STATION = (STATION_LINUX, STATION_DARWIN)
 
 # plan.BINARIES -> artifacts. ci.yml builds orbit-agent for Linux (release-binaries) and macOS

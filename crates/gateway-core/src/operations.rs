@@ -113,6 +113,7 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::METRICS_EXPORTER_CONVERGE
         | action::NODE_APT_UPGRADE
         | action::NODE_CONVERGE
+        | action::PROVIDER_TEMPLATE_REFRESH
         | action::TOOL_CONVERGE
         | action::TOOL_INSTALL
         | action::TOOL_UPDATE

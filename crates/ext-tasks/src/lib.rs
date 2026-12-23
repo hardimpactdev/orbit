@@ -295,6 +295,14 @@ impl Extension for Tasks {
         })
     }
 
+    fn provider_template_idle<'a>(
+        &'a self,
+        node: &'a orbit_extension::NodeFacts,
+        template: &'a str,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(store::provider_template_idle(node, template))
+    }
+
     fn vm_capacity_raised<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
             let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
@@ -927,6 +935,7 @@ async fn wake_route(
 
 #[cfg(test)]
 mod tests {
+    mod provider_template;
     use laravel::Application;
     use laravel::config::{Env, database::ConnectionConfig};
 

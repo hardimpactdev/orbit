@@ -54,18 +54,15 @@ use axum::http::StatusCode;
 use data_encoding::HEXLOWER;
 use orbit_proto::action;
 pub use orbit_proto::macos_signing::{
-    ALLOW_JIT_ENTITLEMENT, ANNOTATOR_HELPERS, ANNOTATOR_NATIVE_BUNDLE_PATH,
-    ANNOTATOR_SIGNING_REPOSITORY, APP_RECEIPT_FIELDS, AUDIO_INPUT_ENTITLEMENT, CEF_ASSET_NAME,
-    CEF_FRAMEWORK_IDENTIFIER, CEF_FRAMEWORK_NAME, CEF_FRAMEWORK_NATIVE_IDENTIFIERS,
-    CEF_PACKAGE_ROOT_NAME, CEF_PLATFORM, CEF_PYTHON_EXECUTABLE, CEF_PYTHON_EXPECTED_VERSION,
-    CEF_REDISTRIBUTION_NOTICES, CEF_RELEASE_TAG, CEF_SIGN_SCRIPT_REL_PATH, CEF_SIGNED_RELEASE_URL,
-    CEF_UPSTREAM_ARCHIVE_FILE, CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA1, CEF_UPSTREAM_SHA256,
-    CEF_UPSTREAM_URL, CEF_VERSION, COMMANDER_APP_RECEIPT_FIELDS, COMMANDER_CEF_HOST_BUNDLE_PATH,
-    COMMANDER_CEF_PLIST_KEYS, COMMANDER_FLAT_CEF_HELPERS,
-    COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
-    COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, CefDistributionPlistKeys,
-    MIN_CEF_SIGNED_ZIP_BYTES, OPERATOR_HELPERS, OPERATOR_NATIVE_BUNDLE_PATH,
-    OPERATOR_SIGNING_REPOSITORY, OPERATOR_STT_BUNDLE_PATH, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
+    ALLOW_JIT_ENTITLEMENT, APP_RECEIPT_FIELDS, CEF_ASSET_NAME, CEF_FRAMEWORK_IDENTIFIER,
+    CEF_FRAMEWORK_NAME, CEF_FRAMEWORK_NATIVE_IDENTIFIERS, CEF_PACKAGE_ROOT_NAME, CEF_PLATFORM,
+    CEF_PYTHON_EXECUTABLE, CEF_PYTHON_EXPECTED_VERSION, CEF_REDISTRIBUTION_NOTICES,
+    CEF_RELEASE_TAG, CEF_SIGN_SCRIPT_REL_PATH, CEF_SIGNED_RELEASE_URL, CEF_UPSTREAM_ARCHIVE_FILE,
+    CEF_UPSTREAM_BYTES, CEF_UPSTREAM_SHA1, CEF_UPSTREAM_SHA256, CEF_UPSTREAM_URL, CEF_VERSION,
+    COMMANDER_APP_RECEIPT_FIELDS, COMMANDER_CEF_HOST_BUNDLE_PATH, COMMANDER_CEF_PLIST_KEYS,
+    COMMANDER_FLAT_CEF_HELPERS, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+    COMMANDER_NESTED_CEF_HOST_HELPERS, COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+    CefDistributionPlistKeys, MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY,
     ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY, ORBIT_CEF_VERSION_PLIST_KEY,
     SIGNED_CEF_RUNTIME_BINDING_FIELDS, SignedCefRuntimeBinding, cef_signed_release_url,
 };
@@ -100,14 +97,8 @@ pub use retention::{LocalPrunePolicy, LocalPruneReport, RetainedArtifactPaths, p
 
 use retention::{BINDING_SCHEMA_VERSION, RetainedBinding, RetainedTarget};
 
-/// The sole repository approved for Orbit's own Hub-dispatched macOS release signing.
+/// The sole repository approved for Hub-dispatched macOS release signing.
 pub const APPROVED_REPOSITORY: &str = "hardimpactdev/orbit";
-
-/// Approved external repository for Annotator (`Annotator.app`) Hub-dispatched macOS release signing.
-pub const ANNOTATOR_REPOSITORY: &str = ANNOTATOR_SIGNING_REPOSITORY;
-
-/// Approved external repository for Operator (`Operator.app`) Hub-dispatched macOS release signing.
-pub const OPERATOR_REPOSITORY: &str = OPERATOR_SIGNING_REPOSITORY;
 
 /// The sole Apple Developer ID TeamIdentifier approved for Hub-dispatched release signing.
 pub const APPROVED_TEAM_ID: &str = TRUSTED_TEAM_ID;
@@ -247,15 +238,6 @@ pub enum ReleaseTarget {
     /// Orbit Agent Darwin Technician app bundle (`Orbit Agent.app`, `dev.hardimpact.orbit-agent`,
     /// 0 helpers, 0 entitlements) — operable `.app` release target.
     OrbitAgent,
-    /// Annotator macOS app (`Annotator.app`, `com.nckrtl.annotator`, 2 helpers:
-    /// `Contents/Resources/annotator-core` + `Contents/Helpers/AnnotatorNative.app`,
-    /// 0 entitlements, repository `hardimpactdev/annotator`) — operable `.app` release target.
-    Annotator,
-    /// Operator macOS app (`Operator.app`, `com.nckrtl.operator`, 2 nested helpers:
-    /// `Contents/Helpers/OperatorNative.app` + `Contents/Helpers/OperatorSTT.app`,
-    /// `com.apple.security.device.audio-input` on outer + `OperatorNative.app`, 0 entitlements on
-    /// `OperatorSTT.app`, repository `hardimpactdev/operator`) — operable `.app` release target.
-    Operator,
 }
 
 /// Closed set of Hub-recognized standalone macOS arm64 executable targets under
@@ -412,32 +394,6 @@ const ORBIT_AGENT_POLICY: ApprovedPolicy = ApprovedPolicy {
     helper_layouts: &[&[]],
 };
 
-const ANNOTATOR_POLICY: ApprovedPolicy = ApprovedPolicy {
-    target: ReleaseTarget::Annotator,
-    id: "annotator",
-    repository: ANNOTATOR_REPOSITORY,
-    signing_node: APPROVED_SIGNING_NODE,
-    team_id: APPROVED_TEAM_ID,
-    certificate_class: APPROVED_CERTIFICATE_CLASS,
-    developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
-    developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
-    bundle: ApprovedBundle::Annotator,
-    helper_layouts: &[ANNOTATOR_HELPERS],
-};
-
-const OPERATOR_POLICY: ApprovedPolicy = ApprovedPolicy {
-    target: ReleaseTarget::Operator,
-    id: "operator",
-    repository: OPERATOR_REPOSITORY,
-    signing_node: APPROVED_SIGNING_NODE,
-    team_id: APPROVED_TEAM_ID,
-    certificate_class: APPROVED_CERTIFICATE_CLASS,
-    developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
-    developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
-    bundle: ApprovedBundle::Operator,
-    helper_layouts: &[OPERATOR_HELPERS],
-};
-
 const DARWIN_TECHNICIAN_POLICY: ApprovedBinaryPolicy = ApprovedBinaryPolicy {
     target: BinaryTarget::DarwinTechnician,
     id: "darwin-technician",
@@ -472,8 +428,6 @@ impl ReleaseTarget {
             Self::Commander => &COMMANDER_POLICY,
             Self::OrbitApp => &ORBIT_APP_POLICY,
             Self::OrbitAgent => &ORBIT_AGENT_POLICY,
-            Self::Annotator => &ANNOTATOR_POLICY,
-            Self::Operator => &OPERATOR_POLICY,
         }
     }
 
@@ -627,21 +581,10 @@ impl ApprovedPolicy {
             self.developer_id_application_oid,
         )?;
         verify_designated_requirement(self.bundle_id(), &self.designated_requirement())?;
-        let expected_bundle_entitlements: &[&str] = match self.bundle {
-            ApprovedBundle::Operator => &[AUDIO_INPUT_ENTITLEMENT],
-            ApprovedBundle::Station
-            | ApprovedBundle::RemoteControl
-            | ApprovedBundle::ConnGpui
-            | ApprovedBundle::OrbitAgent
-            | ApprovedBundle::Orbit
-            | ApprovedBundle::Annotator => &[],
-        };
-        if self.bundle.allowed_entitlements() != expected_bundle_entitlements {
+        if !self.bundle.allowed_entitlements().is_empty() {
             return Err(format!(
-                "outer bundle {:?} entitlements {:?} violate closed policy {:?}",
-                self.bundle,
-                self.bundle.allowed_entitlements(),
-                expected_bundle_entitlements
+                "outer bundle {:?} must have zero entitlements",
+                self.bundle
             ));
         }
         if self.helper_layouts.is_empty() || self.helper_layouts != self.bundle.helper_layouts() {
@@ -663,7 +606,6 @@ impl ApprovedPolicy {
                     ApprovedHelper::ConnCefRenderer | ApprovedHelper::ConnCefHostRenderer => {
                         &[ALLOW_JIT_ENTITLEMENT]
                     }
-                    ApprovedHelper::OperatorNative => &[AUDIO_INPUT_ENTITLEMENT],
                     ApprovedHelper::ConnBrowserPanel
                     | ApprovedHelper::ConnDatabaseHelper
                     | ApprovedHelper::ConnCefHelper
@@ -671,10 +613,7 @@ impl ApprovedPolicy {
                     | ApprovedHelper::ConnCefHostHelper
                     | ApprovedHelper::ConnCefHost
                     | ApprovedHelper::RemoteControlHelper
-                    | ApprovedHelper::FactoryPortal
-                    | ApprovedHelper::AnnotatorCore
-                    | ApprovedHelper::AnnotatorNative
-                    | ApprovedHelper::OperatorStt => &[],
+                    | ApprovedHelper::FactoryPortal => &[],
                 };
                 if helper.allowed_entitlements() != expected_entitlements {
                     return Err(format!(
@@ -1556,8 +1495,6 @@ impl ApprovedArtifact {
                 ReleaseTarget::Commander => RetainedTarget::Commander,
                 ReleaseTarget::OrbitApp => RetainedTarget::OrbitApp,
                 ReleaseTarget::OrbitAgent => RetainedTarget::DarwinTechnician,
-                ReleaseTarget::Annotator => RetainedTarget::Annotator,
-                ReleaseTarget::Operator => RetainedTarget::Operator,
             },
             Self::Binary(release) => match release.target() {
                 BinaryTarget::DarwinTechnician => RetainedTarget::DarwinTechnician,

@@ -29,6 +29,7 @@ zeroize.workspace = true
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+orbit-host = { path = "../host" }
 orbit-http = { path = "../http" }
 # Portable: Linux Incus containers and macOS VMPal clones relay model requests through it.
 orbit-ai-forwarder = { path = "../ai-forwarder" }
@@ -50,7 +51,6 @@ orbit-vpn-zone = { path = "../vpn-zone" }
 orbit-caddy = { path = "../caddy" }
 orbit-docker = { path = "../docker" }
 orbit-firewall = { path = "../firewall" }
-orbit-host = { path = "../host" }
 orbit-http1-server = { path = "../http1-server" }
 orbit-incus = { path = "../incus" }
 orbit-power = { path = "../power" }
@@ -71,6 +71,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 
 # The in-process WireGuard data plane of the macOS agent: no wg-quick and no Homebrew.
 [target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"
 boringtun = { version = "0.7.1", default-features = false }
 # The agent Tool's self-update: the same versioned layout and swap as Linux, under launchd.
 orbit-agent-tools = { path = "../agent-tools" }

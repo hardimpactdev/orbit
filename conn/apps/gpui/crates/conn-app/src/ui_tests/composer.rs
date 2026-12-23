@@ -809,6 +809,20 @@ fn pending_secret_request_is_answered_in_the_stack_with_decline_and_save_below_t
 fn every_right_panel_surface_has_labelled_unique_ax_controls(cx: &mut TestAppContext) {
     use conn_state::RightPanelTab;
     let (window, app) = mount_with_right_panel(cx);
+    // Render the live terminal controls without a PTY reader waking GPUI's deterministic
+    // scheduler from another thread. Selecting the tab starts a shell if no session exists.
+    let terminal = cx.read(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .terminal_entity()
+    });
+    cx.update(|cx| {
+        terminal.update(cx, |panel, cx| {
+            let key = panel.target_for_test().key.clone();
+            panel.insert_session_for_test(key, false, cx);
+        });
+    });
     let interactive = |role: &str| {
         [
             "Button",
@@ -826,6 +840,9 @@ fn every_right_panel_surface_has_labelled_unique_ax_controls(cx: &mut TestAppCon
     for tab in RightPanelTab::MENU_ORDER {
         cx.update(|cx| app.update(cx, |app, cx| app.select_right_panel_tab(tab.clone(), cx)));
         render_twice(cx, window);
+        if tab == RightPanelTab::Terminal {
+            assert!(cx.read(|cx| terminal.read(cx).launched_in_for_test().is_none()));
+        }
         let elements = cx
             .update_window(window, |_, window, _| window.elements())
             .unwrap_or_default();

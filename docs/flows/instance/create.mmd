@@ -119,7 +119,7 @@ sequenceDiagram
       %%> - each host command runs as a fixed argv vector, `launchctl asuser <uid> sudo -n -H -u #<uid> -- /Applications/VMPal.app/Contents/Helpers/VMPalMachine.app/Contents/MacOS/VMPalMachine --cli ...`, so the VM lives in the logged-in user's GUI session; it never goes through `sh -c` or an interpolated shell string, and the template and clone names are the validated names
       %%> - each completed phase is skipped on redelivery, so an interrupted create continues where it stopped
       alt VM running
-        Note over H: Prepare guest and activate private Conn route<br/>home · model · restart Conn · checkout · verify Conn · recheck · activate
+        Note over H: Prepare guest and activate private Conn route<br/>home · model · conn_bundle · restart Conn · checkout · verify Conn · recheck · activate
         %%> What it does:
         %%> - `home`: installs each `agent_home_files` entry in the guest account's home, and with `remote_control` writes `~/.orbit/remote-control/hub.pub` (the Hub's public key) and `~/.orbit/remote-control/instance.json` (`{"instance_id": <id>}`), mode `0600`, in the same one copy-in
         %%> - `model`: fetches the Instance credential from Hub and installs it in the guest’s private model.env alongside Codex configuration. A failed fetch fails model and rolls back the clone. The node seed and Hub token stay on the host.
@@ -127,9 +127,11 @@ sequenceDiagram
         %%> - The Mac proxy job serves the internet and Orbit services on separate ports with separate dialers. The internet door logs public hosts outside the Instance allow list. Guests that ignore proxy variables can still use shared NAT.
         %%> - The agent publishes ownership and follows egress policy even without launchd. It serves both ports in process while a replaced job drains existing transfers and until the successor binds both ports and answers the readiness probe. It keeps serving both if the job is unavailable or fails.
         %%> - Model and annotation requests require the matching VMPal source address and Hub verification. Another clone’s key returns 403 model_key_mismatch, a revoked key returns 401 model_key_revoked and unavailable verification returns 503. On restart the agent lists clones and reads each address, refusing unknown addresses and retrying on subnet requests. At first startup the agent checks existing placeholders through read-only Hub verification. Only an explicit unissued result and a matching first-start digest permit a placeholder. A wrong key for an issued Instance returns 401 invalid_model_key.
+        %%> - `conn_bundle` compares the SHA-256 of `Contents/MacOS/conn-server` in the host’s `/Applications/Conn Server.app` and the clone’s `~/Applications/Conn Server.app`. Both must exist. Matching executables skip the copy.
+        %%> - On a mismatch, the agent sends the host’s released bundle in one archive. The guest unpacks it beside the target, runs `codesign --verify --deep --strict`, moves the previous bundle aside and moves the verified bundle into place. It restores the previous bundle if a move fails. On success it removes the previous bundle and checks the installed executable’s SHA-256 against the host’s.
         %%> - `conn`: restarts the guest's Conn Server on a fresh state folder before checkout
         %%> - `checkout`: clones `repository_url` with `source_token` into `/srv/workspace`, makes `branch` from `base_branch` (or checks out `branch` when it already exists), and reads the checked-out `commit`; the token stays out of the remote URL, argv and logs
-        %%> - `conn`: after checkout, the agent reads the guest’s `environment_id` and confirms that `127.0.0.1:<host_port>` answers with the same ID
+        %%> - `conn`: after checkout, the agent reads the guest’s `environment_id` and confirms that `127.0.0.1:<host_port>` answers with the same ID. It then verifies that the process listening on the guest’s Conn port runs the user bundle’s executable with the host’s SHA-256.
         %%> - Conn Server needs no project row for the checkout: task threads launch on the workspace folder (`/Users/Shared/srv/workspace`, the path Conn Server sees)
         %%> - `recheck` and `activate`: rechecks tunnel admission after guest identity is verified, activates the held private listener on `conn.listen:conn.port` forwarding to `127.0.0.1:<host_port>`, confirms the private endpoint answers the same `environment_id`, and with `remote_control` activates the second held listener on `conn.listen:remote_control.port` forwarding to `127.0.0.1:<remote_control.port>`; it records the reservation (the Conn port, address, environment ID and the Remote Control port), and a failure here closes both listeners, removes the clone and records nothing; at agent start both routes of each reserved clone are recovered together, and a destroy closes both; live routes are periodically rechecked without blocking on VMPal operations or inventory, closing affected listeners and streams on lost or ambiguous tunnel evidence and recovering only from a validated reservation, live tunnel proof, and verified guest ownership
         H--)N: Progress per phase<br/>orbit.agent.{node}.progress
@@ -137,9 +139,11 @@ sequenceDiagram
         H-->>N: Publish receipt<br/>orbit.agent.{node}.receipts
         %%> Returns:
         %%> - `container` (the clone name), optional `address` (the guest's NAT address; null when the host does not report it, since Conn is reached on `127.0.0.1:<host_port>`), `branch`, `commit` (a full Git commit SHA) and `conn.environment_id`
+        %%> - `phases.conn_bundle` records elapsed seconds and whether the agent copied the bundle (`copied`).
       else guest setup fails after the VM started
         H-->>N: Publish failed receipt<br/>phase · roll back the clone
         %%> Errors:
+        %%> - A missing bundle, a failed transfer, verification or swap, or a running executable that differs from the release fails phase `conn`. The agent reports a short message without paths or command output.
         %%> - a failed `home`, `model`, `conn` or `checkout` phase removes the clone and returns a failed receipt
       else host is at its VM limit
         Note over H: Remove the partial clone<br/>VZErrorVirtualMachineLimitExceeded
