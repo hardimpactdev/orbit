@@ -27,8 +27,8 @@ export async function record(
   try {
     const w = readWorld();
     if (w.topology !== topology) throw Error("wrong proof topology");
-    const { build_sha, candidates, release, ips, commits } = w;
-    Object.assign(receipt, { world: w.id, build_sha, candidates, release, ips, commits });
+    const { build_sha, candidates, release, image_fingerprint, ips, commits } = w;
+    Object.assign(receipt, { world: w.id, build_sha, candidates, release, image_fingerprint, ips, commits });
     const initial = attest(w);
     Object.assign(receipt, { initial });
     if (initial.digest !== w.attestation_digest) throw Error("world changed since enrollment");
