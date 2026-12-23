@@ -124,7 +124,7 @@ pub(crate) async fn consider(host: &Arc<dyn Host>, task: i64) -> HostResult<bool
     }
 }
 
-/// The part of [`consider`] up to the sleep: checks the task, takes the usage reading and, under the task lock, checks
+/// The part of [`consider`] up to the sleep: checks the task, reads usage, captures history and, under the task lock, checks
 /// again and starts the sleep. Answers the task instance and its running sleep Operation, or `None` when the task does
 /// not park now.
 async fn begin(host: &Arc<dyn Host>, task: i64) -> HostResult<Option<(i64, OperationFacts)>> {
@@ -135,12 +135,19 @@ async fn begin(host: &Arc<dyn Host>, task: i64) -> HostResult<Option<(i64, Opera
     let Some(instance) = parkable(&**host, task).await? else {
         return Ok(None);
     };
-    // The last usage reading, while the task instance is awake, so completing or cancelling a parked task reads none.
+    // Save usage and history while the task instance is awake. A parked completion reads neither.
     // It talks to the task instance, so it runs before the task lock: a `task:start` or `task:complete` that comes now
     // is not refused `extension.busy`. A round that started since would fail the check below, so a parked task's
     // agents did no work after this reading.
     if let Ok(id) = u64::try_from(instance) {
         workflow::complete(&**host, task, id).await?;
+        crate::capture::snapshot(
+            &**host,
+            task,
+            id,
+            tokio::time::Instant::now() + crate::capture::DEADLINE,
+        )
+        .await;
     }
     // Under the task lock only the check again and the record of the sleep Operation, which holds the task instance.
     let lock = host.lock(SLUG, &task.to_string()).await?;

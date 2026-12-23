@@ -72,19 +72,24 @@ sequenceDiagram
       %%> What it does:
       %%> - finds a copy created just before a Gateway restart by its reserved name, even when its ID was never recorded
       opt the Instance exists
-        opt force is not set
+        alt merged and parked with no running wake, except a Mac with Project teardown steps
+          G->>D: Finish without a task wake, slot claim or work read<br/>use the history saved at park
+          %%> What it does:
+          %%> - clear any queued completion and its wake request and release its slot. A running wake keeps the end until it resumes
+        else force is not set
           G->>I: Read its unsaved work<br/>task.work · Station GET /api/orbit/work · awake Instance only
           %%> What it does:
           %%> - the Technician reads Station's snapshot with a read-only session within 20 s; it never wakes the Instance
           %%> - Station's own `state` is not taken as proof: a checkout that is not a repository (`work: null`) and an empty list both read `clean` there, so the Gateway checks that the task checkout is reported and clean, and that no other checkout holds work
           alt the task checkout is reported and every checkout is clean
             I-->>G: Clean<br/>nothing unsaved
-          else the Instance sleeps, and this verb's one safety wake is unspent
+          else safety wake unspent and the Instance is busy or a parked Mac needs teardown steps
             G->>D: Record the pending teardown<br/>end · spent safety wake · wake request
             G-)I: Wake it once without the task lock<br/>tasks.wake · within 60 s · see task/park-and-wake
             G--xC: Operation failed<br/>tasks.instance_waking
             %%> What it does:
             %%> - the Operation ends and lets go of the task lock; the wake runs as its own Operation, and its end takes the task lock again and runs `task:complete` once more as `tasks.complete`, which reads the awake Instance
+            %%> - After the wake, Orbit retries a failed work read for up to 30 seconds in the resumed step. The first answer decides the check, including any unsaved or unknown work.
             %%> - a wake that fails or does not end within 60 s keeps the Instance as unknown work and flags `needs_attention` `unsaved_work`; no retry, Gateway start or later merge wakes it again for the same verb
             %%> - reading the task never wakes it
           else unsaved, unknown or unreadable work
@@ -97,12 +102,12 @@ sequenceDiagram
         end
         G->>G: Take a last usage reading and capture the history<br/>every agent of an awake Instance
         %%> What it does:
-        %%> - an Instance is never woken for either: a parked Instance's reading was taken when it parked, and no agent ran since (see `task/park-and-wake`)
-        %%> - every recorded conversation and each thread it delegated to directly is captured before the destroy; a capture that fails is stored as incomplete and never holds the end
+        %%> - an Instance is never woken for either: a parked Instance keeps the last usage and history captured before sleep (see `task/park-and-wake`)
+        %%> - every recorded conversation and each thread it delegated to directly is captured before the destroy; a failed or partial capture preserves earlier history and never holds the end
         G->>I: Destroy the task Instance<br/>instance.destroy
         %%> What it does:
         %%> - core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key and model guard go with it
-        %%> - core's destroy wakes a parked Instance only to run the Project's teardown steps; a wake that fails fails the destroy
+        %%> - core may wake a Linux Instance for Project teardown steps or nested fleets without a task slot. A failed wake fails the destroy
       end
       alt destroy fails
         I--xG: Operation failed

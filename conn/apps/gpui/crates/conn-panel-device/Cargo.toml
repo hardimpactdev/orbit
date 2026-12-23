@@ -24,6 +24,7 @@ tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
 conn-assets.workspace = true
 conn-ui = { workspace = true, features = ["test-support"] }
 gpui-kit = { workspace = true, features = ["test-support"] }

@@ -1,5 +1,5 @@
-//! Gates the destruction of a task instance on its unsaved work (`task/lifecycle`). Before `task:cancel`,
-//! `task:complete` or the end of a merged pull request removes the task instance, Hub reads Station's unsaved-work
+//! A merged, parked task can finish without a safety wake or work read unless its Mac VM needs Project teardown steps.
+//! Otherwise, before completing or cancelling a task, Hub reads Station's unsaved-work
 //! snapshot (`GET /api/orbit/work`, the Technician's `task.work`) and removes it only when every checkout Hub expects is
 //! there and explicitly clean, and no other checkout holds work.
 //!
@@ -21,10 +21,10 @@
 //! `force: true` on `task:cancel` or `task:complete` skips the check: it is recorded in the Operation's input and its
 //! result warns that unsaved work was not checked. It never skips the caller's authorization.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
-use orbit_extension::{Host, HostResult, Refusal};
+use orbit_extension::{Host, HostResult, InstanceFacts, Refusal};
 use orbit_proto::{
     INSTANCE_WORKSPACE,
     conn::{CheckoutState, CheckoutWork, Work, WorkSummary},
@@ -74,6 +74,8 @@ pub(crate) const FORCED: &str = "force: true skipped the unsaved-work check: any
 pub(crate) enum Check {
     /// Remove it only once its work is known to be safe.
     Work,
+    /// A safety wake resumed this end. Guest commands may still be unavailable.
+    AfterWake,
     /// `force: true`: remove it without reading its work.
     Skip,
 }
@@ -311,15 +313,81 @@ fn waking() -> Refusal {
     )
 }
 
+/// Core can remove a stopped Mac VM, but only Tasks may wake it to run Project teardown steps.
+async fn parked_completion(task: &Row, facts: &InstanceFacts) -> HostResult<bool> {
+    if task.merged_at.is_none() || facts.status != "active" || facts.busy || facts.power != "asleep"
+    {
+        return Ok(false);
+    }
+    Ok(facts.vm_template.is_none() || !store::has_teardown_steps(task.project_id).await?)
+}
+
+/// A queued end can outlive a Gateway restart. Check before either admitting its wake or deferring its merge.
+pub(crate) async fn queued_parked_completion(host: &dyn Host, task: i64) -> HostResult<bool> {
+    if store::teardown(task).await?.as_deref() != Some("complete")
+        || wake::running(host, task).await?.is_some()
+    {
+        return Ok(false);
+    }
+    let Some(instance) = store::task_instance(task)
+        .await?
+        .and_then(|binding| binding.instance_id)
+    else {
+        return Ok(false);
+    };
+    let Some(facts) = host.instance(instance).await? else {
+        return Ok(false);
+    };
+    parked_completion(&tasks::find(task).await?, &facts).await
+}
+
+/// Wake probes Conn, but a guest command can still fail. Retry only transport errors in this step.
+/// The deadline covers the RPCs too. Every actual work report goes straight to the evaluator.
+async fn read_work(
+    host: &dyn Host,
+    call: orbit_proto::rpc::TaskWork,
+    check: Check,
+) -> HostResult<Work> {
+    if check != Check::AfterWake {
+        return host.task_work(call).await;
+    }
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut result = host.task_work(call).await;
+        for offset in [1, 3, 7, 15, 23, 29] {
+            if result.is_ok() {
+                break;
+            }
+            let delay = if cfg!(test) {
+                Duration::from_millis(offset)
+            } else {
+                Duration::from_secs(offset)
+            };
+            tokio::time::sleep_until(started + delay).await;
+            result = host.task_work(call).await;
+        }
+        result
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(Refusal::new(
+            504,
+            "conn.work_failed",
+            "The work read timed out after the safety wake.",
+        ))
+    })
+}
+
 /// Whether task instance `instance` of `task` may be removed by `end`. Called with the task lock. `Ok` when its work is
 /// known to be safe; otherwise the end is held (`tasks.unsaved_work`, flagged) or waits for its one safety wake
 /// (`tasks.instance_waking`), which this starts without the task lock.
 pub(crate) async fn guard(
-    host: &dyn Host,
+    host: &Arc<dyn Host>,
     task: &Row,
     binding: &TaskInstance,
     instance: i64,
     end: End,
+    check: Check,
 ) -> HostResult<()> {
     let Some(facts) = host.instance(instance).await? else {
         // Nothing is left to lose.
@@ -327,6 +395,12 @@ pub(crate) async fn guard(
     };
     // A copy still being made, one that failed to be made or one already being removed ran no agent work to keep.
     if facts.status != "active" {
+        return Ok(());
+    }
+    if matches!(end, End::Complete)
+        && parked_completion(task, &facts).await?
+        && wake::finish_parked(host, task.id).await?
+    {
         return Ok(());
     }
     if facts.power == "awake" && !facts.busy {
@@ -338,11 +412,11 @@ pub(crate) async fn guard(
         let saved = crate::publish::pull_request(task.id)
             .await?
             .map(|pull| pull.commit);
-        let problems = match host.task_work(call).await {
+        let problems = match read_work(&**host, call, check).await {
             Ok(work) => problems(&work, &expected(binding), saved.as_ref()),
             Err(error) => vec![format!(
                 "its unsaved work could not be read, so it is unknown ({})",
-                error.message.trim_end().trim_end_matches('.')
+                orbit_redact::redact_credentials(error.message.trim_end().trim_end_matches('.'))
             )],
         };
         if problems.is_empty() {

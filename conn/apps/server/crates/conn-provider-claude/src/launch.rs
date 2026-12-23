@@ -934,7 +934,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_native_cli_runs_behind_the_agent_scope_launcher() {
         use conn_provider_support::agent_scope::{AgentScope, RealHost};
-        let unchanged = json!({"pathToClaudeCodeExecutable": "/bin/true", "env": {}});
+        let unchanged = json!({"pathToClaudeCodeExecutable": "/usr/bin/true", "env": {}});
         let mut options = unchanged.clone();
         assert_eq!(
             scope_query(&AgentScope::default(), &mut options, "t").await,
@@ -954,7 +954,7 @@ mod tests {
         assert_eq!(args.len(), 4);
         assert_eq!(args[0], "-c");
         assert_eq!(args[2], "t3-agent");
-        assert_eq!(args[3], "/bin/true");
+        assert_eq!(args[3], "/usr/bin/true");
 
         let mut script = json!({"pathToClaudeCodeExecutable": "/x/cli.mjs", "env": {}});
         let before = script.clone();

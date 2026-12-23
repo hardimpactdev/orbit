@@ -222,10 +222,10 @@ sequenceDiagram
     %%> - whoever merged it and whatever its merged head: the merge ends the task without `task:complete`, and nothing is published; a webhook that never arrived is found when Orbit's merge step ends or the Gateway starts (see `task/publish-and-merge`)
     %%> - a merge while the task is still `running` or `reviewing` does not stop its agents: it is held and flagged `pull_request_merged`, and the task ends once the round's approval leaves it only waiting, or earlier with `task:complete`; `task:cancel` is refused once a merge is recorded
     %%> - a pull request merged into another branch than the Project's default changes nothing
-    G->>I: Destroy the task Instance and model guard<br/>instance.destroy · after the unsaved-work check
+    G->>I: Destroy the task Instance and model guard<br/>instance.destroy · see task/complete
     %%> What it does:
-    %%> - first reads the Instance's unsaved work (`task.work`): a parked Instance is woken once, within 60 s and without the task lock, only for this read; unsaved, unknown or unreadable work, or a wake that fails or times out, keeps the Instance and flags `needs_attention` with reason `unsaved_work`, and no retry wakes it again (see `task/complete`)
-    %%> - core's destroy wakes a sleeping Instance only to run the Project's teardown steps (see `task/park-and-wake`)
+    %%> - a merged, parked Instance needs no task wake, slot or work read. Hub keeps the last park capture. Core can wake Linux for teardown steps or nested fleets without a task slot
+    %%> - a Mac with Project teardown steps still needs a safety wake. A busy or awake Instance still needs a work read. After a wake, Orbit retries failed reads for up to 30 seconds. Unsaved or unknown work or a failed wake keeps the Instance and flags `unsaved_work`
     G->>D: Mark completed<br/>merged_at · ended_at · reservation and slot released
     %%> What it does:
     %%> - a teardown that fails keeps the task `waiting_for_review` with `merged_at` and flags `needs_attention` with reason `cleanup_failed`; `task:complete` retries it, as does an automatic retry up to 5 times at 1, 3, 10, 30 and 60 minutes

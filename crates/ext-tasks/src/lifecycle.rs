@@ -2571,8 +2571,8 @@ pub(crate) async fn close(
             }
         };
         if let Some(instance) = instance {
-            if check == teardown::Check::Work {
-                teardown::guard(&**worker, &task, &binding, instance, end).await?;
+            if check != teardown::Check::Skip {
+                teardown::guard(worker, &task, &binding, instance, end, check).await?;
             }
             // Nothing can hold the end any more: the Project's reservation goes now, before the slow removal of the
             // Instance, and only if this task owns it. Without an Instance, `store::end` below gives it back.
@@ -2663,7 +2663,7 @@ async fn close_pull_request(worker: &Arc<dyn Host>, task: &Row) -> HostResult<()
 /// Takes the last usage reading, captures the agents' histories and destroys the task's Instance, once
 /// [`teardown::guard`] found its work safe or the end was forced. Both the reading and the capture
 /// ([`crate::capture`]) run only on a task instance that is awake now: a sleeping one is woken only by the one safety
-/// wake of the unsaved-work check, never for them; its reading was taken when it parked, and no agent ran since.
+/// wake of the unsaved-work check, never for them; it keeps the usage and history saved at park.
 /// Neither ever fails or holds up the destroy, on `task:complete`, `task:cancel` or a retry of either.
 async fn remove(host: &dyn Host, task: &Row, instance: i64, end: End) -> HostResult<()> {
     if let Some(id) = awake(host, instance).await {
@@ -2677,9 +2677,9 @@ async fn remove(host: &dyn Host, task: &Row, instance: i64, end: End) -> HostRes
                 "Could not take the last usage reading before the task Instance was removed"
             );
         }
-        crate::capture::teardown(
+        crate::capture::snapshot(
             host,
-            task,
+            task.id,
             id,
             tokio::time::Instant::now() + crate::capture::DEADLINE,
         )

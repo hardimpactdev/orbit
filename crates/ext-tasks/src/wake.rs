@@ -397,6 +397,11 @@ async fn admit_requested(host: &Arc<dyn Host>, task: i64, lock: HostLock) -> Hos
     if !store::wake_requested(task).await? || running(&**host, task).await?.is_some() {
         return Ok(());
     }
+    // Recovery and capacity changes may reach an old queued completion before merge reconciliation.
+    if crate::teardown::queued_parked_completion(&**host, task).await? {
+        crate::merged::schedule(task);
+        return Ok(());
+    }
     let slot = match claim_linux_slot(&state().await, &**host, task).await? {
         SlotAdmission::Ready(slot) => slot,
         SlotAdmission::Deferred => return Ok(()),
@@ -406,6 +411,20 @@ async fn admit_requested(host: &Arc<dyn Host>, task: i64, lock: HostLock) -> Hos
         Err(error) if error.code == orbit_extension::INSTANCE_TASK_CAPACITY_REACHED => Ok(()),
         result => result.map(drop),
     }
+}
+
+/// Serialize with wake admission so a queued request cannot claim a slot between the check and removal.
+/// The task lock already excludes explicit wakes. Leave a running wake or pending cancel to its owner.
+pub(crate) async fn finish_parked(host: &Arc<dyn Host>, task: i64) -> HostResult<bool> {
+    let _start = host.lock(SLUG, &start_key(task)).await?;
+    let pending = store::teardown(task).await?;
+    if running(&**host, task).await?.is_some() || pending.as_deref() == Some("cancel") {
+        return Ok(false);
+    }
+    if pending.is_some() || store::wake_requested(task).await? {
+        clear_pending_end(host, task).await?;
+    }
+    Ok(true)
 }
 
 /// The short claim under which a wake Operation starts and records itself, so one wake runs per task. Nothing waits for
@@ -793,6 +812,17 @@ async fn clear_operation(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     Ok(())
 }
 
+/// Retire the pending end and any slot held for a confirmed stop, whether the wake ran or became unnecessary.
+async fn clear_pending_end(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+    tasks::transaction(async {
+        store::clear_wake(task).await?;
+        store::clear_teardown(task).await?;
+        clear_operation(host, task).await?;
+        workflow::changed(task).await
+    })
+    .await
+}
+
 /// The end of a teardown's safety wake, with the task lock: the wake request and the pending teardown go, and the end
 /// runs again in its own Operation, which takes over the task lock, or is held when the task instance did not wake.
 async fn teardown_resume(
@@ -803,13 +833,7 @@ async fn teardown_resume(
     woken: HostResult<()>,
     output: impl FnOnce() -> HostResult<OperationOutput>,
 ) -> HostResult<OperationOutput> {
-    tasks::transaction(async {
-        store::clear_wake(task).await?;
-        store::clear_teardown(task).await?;
-        clear_operation(host, task).await?;
-        workflow::changed(task).await
-    })
-    .await?;
+    clear_pending_end(host, task).await?;
     if let Err(error) = woken {
         let held = crate::teardown::wake_failed(task, end, &error).await;
         drop(lock);
@@ -829,7 +853,7 @@ async fn teardown_resume(
         crate::operation_input(task),
         lock,
         Box::pin(async move {
-            lifecycle::close(&worker, task, end, crate::teardown::Check::Work).await?;
+            lifecycle::close(&worker, task, end, crate::teardown::Check::AfterWake).await?;
             Ok(OperationOutput::default())
         }),
     )

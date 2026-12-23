@@ -472,7 +472,7 @@ async fn a_merge_round_on_a_base_already_tried_parks_the_task_again(_app: Applic
         "{refused:?}"
     );
     parked(&fake).await;
-    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+    assert_eq!(fake.calls(), ["task_history", "instance_sleep_frozen"]);
 }
 
 #[laravel::test(app = app)]
@@ -844,7 +844,7 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     fake.calls.lock().unwrap().clear();
 
     assert!(consider(&fake, group.id).await);
-    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+    assert_eq!(fake.calls(), ["task_history", "instance_sleep_frozen"]);
     assert_eq!(fake.power(), "asleep");
 
     // `task:start` wakes the parked `check_failed` task and re-runs the pending check.
@@ -881,7 +881,7 @@ async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     fake.calls.lock().unwrap().clear();
 
     assert!(consider(&fake, group.id).await);
-    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+    assert_eq!(fake.calls(), ["task_history", "instance_sleep_frozen"]);
     assert_eq!(fake.power(), "asleep");
 
     // `task:start` wakes the parked instance and retries the failed turn.
@@ -889,7 +889,12 @@ async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     woken(&fake).await;
     assert_eq!(
         fake.calls(),
-        ["instance_sleep_frozen", "instance_wake", "task_turn"]
+        [
+            "task_history",
+            "instance_sleep_frozen",
+            "instance_wake",
+            "task_turn"
+        ]
     );
     assert_eq!(fake.power(), "awake");
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
@@ -1009,14 +1014,19 @@ async fn a_review_limit_task_parks_and_wakes_on_task_start(_app: Application) {
     fake.calls.lock().unwrap().clear();
 
     assert!(consider(&fake, group.id).await);
-    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+    assert_eq!(fake.calls(), ["task_history", "instance_sleep_frozen"]);
     assert_eq!(fake.power(), "asleep");
 
     start_claimed(&host, group.id, None).await.unwrap();
     woken(&fake).await;
     assert_eq!(
         fake.calls(),
-        ["instance_sleep_frozen", "instance_wake", "task_turn"]
+        [
+            "task_history",
+            "instance_sleep_frozen",
+            "instance_wake",
+            "task_turn"
+        ]
     );
     assert_eq!(fake.power(), "awake");
 }

@@ -24,6 +24,10 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/complete"
 - **History**: The task's subtasks, receipts, agents and usage stay readable with [`task:show`](/api/task/show) and [`task:agent:list`](/api/task/agent-list).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-complete` when `tasks` is enabled.
 
+## Unsaved work
+
+A parked Instance needs no task wake, slot claim or unsaved-work read. A Mac VM with Project teardown steps still needs a safety wake. Core can wake Linux for teardown steps or nested fleets without a task slot. Orbit checks work on a busy or awake Instance and waits for a running wake. After a safety wake, Orbit retries failed reads for up to 30 seconds. Unsaved or unknown work keeps the Instance and flags `unsaved_work`. Send `force: true` only if you intend to discard any remaining work.
+
 ## Flow
 
 <div className="flow-at" data-chart="task/complete"></div>

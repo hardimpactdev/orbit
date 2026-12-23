@@ -400,6 +400,9 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("forget role {role}: {e}")),
     }
+    if role == "app-dev" {
+        roles::ai_forwarder::disable(ctx)?;
+    }
     let vpn = if role == "vpn" {
         Some(super::vpn::role_removed(ctx, purge)?)
     } else {

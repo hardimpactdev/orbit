@@ -16,9 +16,8 @@
 //! The agent publishes ownership before admitting a guest and keeps both in-process listeners available
 //! until a PID-specific probe confirms handover. Only shared-network guests can use the services.
 //!
-//! The Gateway's model guards are followed only while a clone exists. A wake only checks the listener; the guard
-//! follower restarts on a reconnect or a clone registration, never on the state sync's wake. A guard follower that
-//! keeps failing the same way warns once, not on every retry.
+//! While a clone exists, failed guard subscriptions retry after a short delay. Reconnects and clone registrations
+//! wake retries immediately. The state sync's wake only checks the listener. Repeated failures warn once.
 //!
 //! macOS needs no `pf` rule for this: `pf` is disabled by default and Orbit installs no anchor, so the clone's
 //! connection to the bridge address reaches the listener out of the box. A host that enables `pf` with a default
@@ -571,6 +570,44 @@ pub(crate) async fn run(settings: Settings) {
     }
 }
 
+/// A Gateway restart can leave NATS connected with no responder for the initial snapshot.
+async fn retry_guards<F: Future<Output = anyhow::Result<()>>>(
+    clones: &Clones,
+    mut connection: orbit_ai_forwarder::Connection,
+    mut subscribe: impl FnMut() -> F,
+) {
+    let mut registered = clones.registrations();
+    let mut warned = WarnOnce::default();
+    loop {
+        if !clones.follows_guards() {
+            if registered.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        // Only events during this attempt or its backoff should shorten the delay.
+        connection.mark_unchanged();
+        registered.mark_unchanged();
+        let result = subscribe().await;
+        match &result {
+            Ok(()) => warned.clear(),
+            Err(error) => {
+                let error = error.to_string();
+                if warned.first(&error) {
+                    tracing::warn!(%error, "model guards stopped, retrying");
+                } else {
+                    tracing::debug!(%error, "model guards stopped again");
+                }
+            }
+        }
+        tokio::select! {
+            changed = connection.changed() => if changed.is_err() { return },
+            changed = registered.changed() => if changed.is_err() { return },
+            () = tokio::time::sleep(std::time::Duration::from_secs(2)), if result.is_err() => {}
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::Result<()> {
     let seed = settings.seed.as_str();
@@ -602,40 +639,15 @@ async fn supervise(settings: Settings, clones: &'static Arc<Clones>) -> anyhow::
             directory,
         )
     };
-    let guards = {
-        let (client, prefix, node) = (
-            client.clone(),
-            settings.subject_prefix.clone(),
-            settings.node.clone(),
-        );
-        let mut connection_changes = connection.clone();
-        let mut registered = clones.registrations();
-        async move {
-            // The guard follower ends only on a malformed Gateway message. Retry on the next reconnect or clone
-            // rather than on a timer. With no clone it idles until the first registration.
-            let mut warned = WarnOnce::default();
-            loop {
-                if clones.follows_guards() {
-                    match follow(&client, &prefix, &node, connection.clone(), current.clone()).await
-                    {
-                        Ok(()) => warned.clear(),
-                        Err(error) => {
-                            let error = error.to_string();
-                            if warned.first(&error) {
-                                tracing::warn!(%error, "model guards stopped; waiting for a reconnect or a clone");
-                            } else {
-                                tracing::debug!(%error, "model guards stopped again");
-                            }
-                        }
-                    }
-                }
-                tokio::select! {
-                    changed = connection_changes.changed() => if changed.is_err() { return },
-                    changed = registered.changed() => if changed.is_err() { return },
-                }
-            }
-        }
-    };
+    let guards = retry_guards(clones, connection.clone(), || {
+        follow(
+            &client,
+            &settings.subject_prefix,
+            &settings.node,
+            connection.clone(),
+            current.clone(),
+        )
+    });
     let credentials = || MacCredentials {
         hub: CredentialClient::new(client.clone(), &settings.subject_prefix, &settings.node),
         clones: Arc::clone(clones),
@@ -1301,6 +1313,88 @@ mod tests {
         clones.revoke(7);
         assert!(!registered.has_changed().unwrap());
         assert!(!woken.has_changed().unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guard_retry_recovers_after_transient_error_while_clone_exists() {
+        let clones = Clones::new();
+        clones.register(7, None);
+        let (_connection, connected) = watch::channel((1, true));
+        let attempts = std::cell::Cell::new(0);
+        let guards = retry_guards(&clones, connected, || async {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                anyhow::bail!("no responders");
+            }
+            Ok(())
+        });
+        tokio::pin!(guards);
+        assert!(futures::poll!(&mut guards).is_pending());
+        assert_eq!(attempts.get(), 1);
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(futures::poll!(&mut guards).is_pending());
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guard_retry_stays_idle_without_clones() {
+        let clones = Clones::new();
+        let (connection, connected) = watch::channel((1, true));
+        let attempts = std::cell::Cell::new(0);
+        let guards = retry_guards(&clones, connected, || async {
+            attempts.set(attempts.get() + 1);
+            anyhow::bail!("request timed out")
+        });
+        tokio::pin!(guards);
+        assert!(futures::poll!(&mut guards).is_pending());
+        assert_eq!(attempts.get(), 0);
+        clones.register(7, None);
+        assert!(futures::poll!(&mut guards).is_pending());
+        assert_eq!(attempts.get(), 1);
+        clones.revoke(7);
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        assert!(futures::poll!(&mut guards).is_pending());
+        connection.send_replace((3, true));
+        assert!(futures::poll!(&mut guards).is_pending());
+        assert_eq!(attempts.get(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guard_retry_keeps_warn_once_throttling() {
+        use tracing_subscriber::prelude::*;
+
+        struct Warnings(tokio::sync::mpsc::UnboundedSender<()>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.send(()).unwrap();
+                }
+            }
+        }
+
+        let (tx, mut warnings) = tokio::sync::mpsc::unbounded_channel();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(Warnings(tx)));
+        let clones = Clones::new();
+        clones.register(7, None);
+        let (connection, connected) = watch::channel((1, true));
+        let mut errors = ["no responders", "no responders", "request timed out"].into_iter();
+        let guards = retry_guards(&clones, connected, || {
+            std::future::ready(Err(anyhow::anyhow!(errors.next().unwrap())))
+        });
+        tokio::pin!(guards);
+        assert!(futures::poll!(&mut guards).is_pending());
+        warnings.try_recv().unwrap();
+        connection.send_replace((3, true));
+        assert!(futures::poll!(&mut guards).is_pending());
+        assert!(warnings.is_empty());
+        clones.register(8, None);
+        assert!(futures::poll!(&mut guards).is_pending());
+        warnings.try_recv().unwrap();
     }
 
     /// An idle node follows no guards; the first clone starts the follower and the last one leaving idles it again.

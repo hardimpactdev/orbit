@@ -3,7 +3,7 @@
 //!   delivers the event twice; nothing is published, and a `publish_failed` flag is cleared by the end;
 //! - a task checkout at the recorded publication ends cleanly, although Station counts the commits Orbit pushed from
 //!   Gateway as unpushed;
-//! - a parked task instance is woken once, only to read its unsaved work, then destroyed; unsaved work keeps the
+//! - a parked task instance is destroyed without waking or reading work. On an awake task, unsaved work keeps the
 //!   Instance and flags `unsaved_work` until `task:complete` with `force: true`; a park or a wake in flight holds the end
 //!   off, and the end runs once the hold is over;
 //! - a teardown that fails flags `cleanup_failed`, `task:cancel` is refused, and `task:complete` retries only the
@@ -422,10 +422,9 @@ async fn a_merged_pull_request_ends_its_task_with_factory_on(app: Application) {
     assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
 }
 
-/// A parked task instance is woken once, only to read its unsaved work, and destroyed once it is clean. Reading the
-/// task never wakes it, and nothing wakes it a second time.
+/// A merged, parked task needs no task wake or guest read, even across a Gateway restart.
 #[laravel::test(app = app)]
-async fn a_merge_wakes_a_parked_task_once_to_check_its_work_before_removing_it(app: Application) {
+async fn a_merge_removes_a_parked_task_without_waking_or_reading_work(app: Application) {
     let (s, project) = gateway(&app, false).await;
     let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
     parked(&s, instance).await;
@@ -437,16 +436,14 @@ async fn a_merge_wakes_a_parked_task_once_to_check_its_work_before_removing_it(a
     merged(&s, MERGED).await;
     completed(&s, task).await;
     assert!(instances::get(instance).await.unwrap().is_none());
-    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 1);
-    assert_eq!(node_runs(&s, rpc::kind::TASK_WORK), 1);
-    assert_eq!(operations("tasks.wake").await, [db::Status::Succeeded]);
-    // The merge's first end waited for the safety wake; the wake's end ran it again.
-    let ends = operations("tasks.complete").await;
-    assert_eq!(ends.last(), Some(&db::Status::Succeeded), "{ends:?}");
+    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
+    assert_eq!(node_runs(&s, rpc::kind::TASK_WORK), 0);
+    assert!(operations("tasks.wake").await.is_empty());
+    assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
     // Gateway start finds the task ended: no second wake.
     crate::extensions::reconcile_runtime("tasks").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 1);
+    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
 }
 
 /// Live tasks #587 and #594: the task checkout is clean at the recorded publication, but Station reads the commits
@@ -573,6 +570,7 @@ async fn a_merge_during_a_park_ends_the_task_once_the_sleep_ends(app: Applicatio
     s.bus.release_held();
     completed(&s, task).await;
     assert!(instances::get(instance).await.unwrap().is_none());
+    assert_eq!(operations("tasks.wake").await, [db::Status::Succeeded]);
     assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 1);
     assert_eq!(node_runs(&s, rpc::kind::TASK_WORK), 1);
 }
@@ -736,6 +734,48 @@ async fn gateway_start_ends_a_task_whose_merge_was_recorded(app: Application) {
     assert_eq!(node_runs(&s, action::INSTANCE_SLEEP_FROZEN), 0);
 }
 
+/// Wake recovery runs before merge reconciliation. A completion queued across a restart
+/// still finishes parked and serves its park snapshot through the Gateway.
+#[tokio::test]
+async fn gateway_start_finishes_a_queued_parked_merge_without_admitting_the_wake() {
+    let app = app_capture(false);
+    app.scope(async || {
+        let (s, project) = gateway(&app, false).await;
+        let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+        capture_fixture(task, instance).await;
+        parked(&s, instance).await;
+        crate::extensions::settle_background().await;
+        assert_eq!(node_runs(&s, rpc::kind::TASK_HISTORY), 1);
+
+        for statement in [
+            "UPDATE tasks SET merged_at = ?2 WHERE id = ?1",
+            "UPDATE task_instances SET teardown_end = 'complete', safety_wake_complete_at = ?2,
+             wake_requested_at = ?2 WHERE task_id = ?1",
+        ] {
+            db::sql(statement)
+                .unwrap()
+                .bind(task)
+                .bind(db::ts(Utc::now()))
+                .statement()
+                .await
+                .unwrap();
+        }
+        crate::extensions::reconcile_runtime("tasks").await;
+        completed(&s, task).await;
+        crate::extensions::settle_background().await;
+        assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
+        assert!(operations("tasks.wake").await.is_empty());
+        assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
+        assert_eq!(node_runs(&s, rpc::kind::TASK_WORK), 0);
+        assert_eq!(node_runs(&s, rpc::kind::TASK_HISTORY), 1);
+        let (status, body) = call(&s, Method::GET, &format!("{T}/{task}/history"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let history = &body["data"]["attempts"][0]["history"];
+        assert_eq!(history["messages"][0]["itemId"], "m1");
+    })
+    .await;
+}
+
 /// A pull request merged while its task is still at work: the agents are not stopped, the merge is held and flagged,
 /// Gateway start leaves it held, and `task:complete` ends it.
 #[laravel::test(app = app)]
@@ -868,12 +908,10 @@ async fn merged_into_another_branch_leaves_the_task_open(app: &Application, fact
     merged_into(&s, MERGED, Some("main")).await;
     completed(&s, task).await;
     assert!(merged_at(task).await.is_some());
-    // The task parked: the first end waited for its one safety wake, whose end ran it again.
-    assert_eq!(
-        operations("tasks.complete").await,
-        [db::Status::Failed, db::Status::Succeeded]
-    );
-    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 1);
+    assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
+    assert!(operations("tasks.wake").await.is_empty());
+    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
+    assert_eq!(node_runs(&s, rpc::kind::TASK_WORK), 0);
 }
 
 #[laravel::test(app = app)]

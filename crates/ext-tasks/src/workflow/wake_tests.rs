@@ -157,6 +157,7 @@ pub(crate) struct Fake {
     pub(super) receipt_refusal: Mutex<Option<Refusal>>,
     /// While set, the next receipt read answers only once it is notified, as a slow node does.
     receipt_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    work_failure: Mutex<Option<Refusal>>,
     /// What Station's unsaved-work read answers, while set; otherwise the task checkout is clean.
     pub(super) work_reply: Mutex<Option<HostResult<orbit_proto::conn::Work>>>,
     /// How many unsaved-work reads were made, and the power of the task instance at each.
@@ -846,6 +847,9 @@ impl Host for Fake {
             self.work_reads.lock().unwrap().push(self.power());
             // As the Gateway's: only an awake task instance has a Conn session to read.
             self.awake("conn.instance_unavailable")?;
+            if let Some(error) = self.work_failure.lock().unwrap().take() {
+                return Err(error);
+            }
             self.work_reply
                 .lock()
                 .unwrap()
@@ -3069,7 +3073,7 @@ async fn reconcile_flags_turn_failed_and_parks_when_conn_reports_missing_thread(
             .contains("Conn thread no longer exists")
     );
     assert_eq!(fake.power(), "asleep");
-    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+    assert_eq!(fake.calls(), ["task_history", "instance_sleep_frozen"]);
     let wf = store::workflow(group.id).await.unwrap().unwrap();
     assert!(matches!(
         wf.step,
@@ -4027,7 +4031,7 @@ async fn stalled_turn_retries_once_waking_asleep_instance_then_parks_on_second_s
             .is_none()
     );
     assert_eq!(fake.power(), "asleep");
-    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+    assert_eq!(fake.calls(), ["task_history", "instance_sleep_frozen"]);
 }
 
 /// If a claimed `stalled_turn` resend fails before the turn is sent, the next tick takes the
@@ -4118,7 +4122,7 @@ async fn stalled_turn_failed_resend_after_claim_exhausts_and_parks_on_next_tick(
             .is_none()
     );
     assert_eq!(fake.power(), "asleep");
-    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+    assert_eq!(fake.calls(), ["task_history", "instance_sleep_frozen"]);
 }
 
 /// A line diff read that fails while usage reads keeps the last diff: flapping between a
