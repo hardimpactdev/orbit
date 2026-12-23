@@ -13,7 +13,7 @@ use orbit_hub_operations::remote_control_token::{
     self as token_op, LIFECYCLE_CONFLICT, UNAVAILABLE, UNSUPPORTED_PLATFORM,
 };
 use orbit_proto::remote_control::{Rejection, Scope, verify};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::tests::{GatewayRequests, SERVING_NODE, instance_on, operation_count, state};
 use crate::db::{self, instances as idb};
@@ -280,6 +280,61 @@ fn node_remote_control_reserves_the_host_listener_even_in_custom_vm_ranges() {
         Some(3781)
     );
     assert_eq!(db::conn::next_port((3780, 3780), &[], None), None);
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn node_remote_control_waits_for_a_pre_upgrade_vm_to_release_3780(app: Application) {
+    super::tests::record_serving().await;
+    peer(ADMIN, "10.44.0.41", &[SERVING_NODE]).await;
+    peer("mini", "10.44.0.9", &[]).await;
+    peer("studio", "10.44.0.10", &[]).await;
+    let vm = instance_on("mini", "guest", "laravel-app", idb::status::ACTIVE).await;
+    idb::set_vm_template(vm, "mac-base").await.unwrap();
+    let env = db::conn::reserve(vm, "mini", "10.44.0.9", (3779, 3781), Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(env.port, 3779);
+    // The old allocator persisted the very next port for the VM's Remote Control route.
+    db::sql("UPDATE conn_environments SET remote_control_port = 3780 WHERE instance_id = ?1")
+        .unwrap()
+        .bind(vm)
+        .update()
+        .await
+        .unwrap();
+
+    let enable = async |node: &str| {
+        app.request(Method::PATCH, format!("/api/v1/nodes/{node}/settings"))
+            .with_ip(ADMIN_IP)
+            .json(json!({"remote_control": true}))
+            .await
+    };
+    assert_eq!(enable("studio").await.status(), StatusCode::OK);
+    let denied = enable("mini").await;
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    assert_eq!(denied.json()["error"]["code"], "remote_control.port_in_use");
+    let nested = app
+        .request(Method::PATCH, "/api/v1/nodes/mini")
+        .with_ip(ADMIN_IP)
+        .json(json!({"settings":{"remote_control":true,"max_concurrent_vms":1}}))
+        .await;
+    assert_eq!(nested.status(), StatusCode::CONFLICT);
+    let settings = db::get_node("mini").await.unwrap().unwrap().settings;
+    assert_eq!(settings.remote_control, None);
+    assert_eq!(settings.max_concurrent_vms, None);
+    node_refused(
+        &request_token(&app, "nodes/mini", ADMIN_IP).await,
+        &UNAVAILABLE,
+    );
+    let guest = issue(&app, vm, ADMIN_IP).await;
+    assert_eq!(guest.status, StatusCode::OK);
+    assert_eq!(guest.json["data"]["url"], "http://10.44.0.9:3780");
+
+    idb::delete(vm).await.unwrap();
+    assert_eq!(enable("mini").await.status(), StatusCode::OK);
+    let host = request_token(&app, "nodes/mini", ADMIN_IP).await;
+    assert_eq!(host.status, StatusCode::OK);
+    assert_eq!(host.json["data"]["url"], "http://10.44.0.9:3780");
 }
 
 #[laravel::test(app = crate::app::testing_mcp)]

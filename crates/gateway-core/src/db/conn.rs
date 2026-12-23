@@ -124,6 +124,11 @@ pub async fn free_port(node: &str, ports: (u16, u16)) -> Result<Option<u16>> {
     Ok(next_port(ports, &used, used.last().copied()))
 }
 
+/// Includes reservations made before the allocator excluded the host Remote Control port.
+pub async fn port_reserved(node: &str, port: u16) -> Result<bool> {
+    Ok(used_ports(node).await?.contains(&port))
+}
+
 /// The ports reserved on `node`, oldest first: the servers' ports, their Remote Control ports and those a transfer holds
 /// there. An Instance's Remote Control port follows its server's.
 async fn used_ports(node: &str) -> Result<Vec<u16>> {
