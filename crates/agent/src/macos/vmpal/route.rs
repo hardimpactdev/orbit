@@ -471,6 +471,23 @@ impl Routes {
         Ok(())
     }
 
+    /// Blocks until `expected` has been delivered into the held UDP socket's kernel receive buffer,
+    /// leaving the datagram queued (`peek` is non-destructive) so activation genuinely discards it.
+    #[cfg(test)]
+    fn wait_held_udp_queued(&self, key: Key, expected: &[u8], timeout: Duration) {
+        let socket = {
+            let state = self.state();
+            match state.open.get(&key).map(|route| &route.stage) {
+                Some(Stage::Held(_, Some(udp))) => udp.try_clone().expect("clone held UDP socket"),
+                _ => panic!("expected held UDP socket for {key}"),
+            }
+        };
+        socket.set_read_timeout(Some(timeout)).unwrap();
+        let mut buf = vec![0; expected.len().max(1) + 1];
+        let len = socket.peek(&mut buf).expect("held UDP datagram queued");
+        assert_eq!(&buf[..len], expected);
+    }
+
     /// Holds and activates at once, for a forward already known to reach the Instance's clone.
     ///
     /// # Errors
@@ -1544,6 +1561,8 @@ mod tests {
         let at = test.hold(7);
         assert!(UdpSocket::bind(at).is_err());
         a.send_to(b"before", at).unwrap();
+        test.routes
+            .wait_held_udp_queued(Key::remote_control(7), b"before", LIMIT);
         empty(&test.guest);
         test.routes.activate(Key::remote_control(7)).unwrap();
         let ready = test.wait(7, |p| p.target.is_some());
