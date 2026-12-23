@@ -4,7 +4,11 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
-## Devices and Remote Control, 22 December 2026
+## Devices and Remote Control, 23 December 2026
+
+Devices lists a host Mac when the Hub reports it online, opted in and ready. The host can appear even with no VMs or held Conn connection. Commander gets a fresh node token on each connection, verifies the node name in the version 1 descriptor and pins the socket to that peer. The viewer shares the VM controls, UDP video and carrier statistics. The interim route has a separate “via Conn Server” row.
+
+Headless tests cover discovery and selection. Loopback tests cover descriptor checks, token renewal and UDP video. Live control and UDP on a deployed host still need verification.
 
 Commander lists running Mac VMs whose Hub inventory reports Remote Control ready. Fleet events and manual refresh replace the list. Every VM screen connection gets a fresh Hub token and verifies the VM descriptor before upgrading to `/screen/ws`. An access denial, a mismatched instance or another viewer taking over stops automatic reconnects. The headless Devices test uses a fake Hub and a loopback Remote Control server.
 

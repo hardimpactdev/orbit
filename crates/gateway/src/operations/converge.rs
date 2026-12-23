@@ -688,7 +688,7 @@ async fn apply(
                 state,
                 &target.node,
                 action::NODE_CONVERGE,
-                crate::converge::mac_settings_params(state, &settings, full),
+                crate::converge::mac_settings_params(state, &target.node, &settings, full).await?,
                 orders.roles,
             )
             .await?;

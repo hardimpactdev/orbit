@@ -1,5 +1,5 @@
-//! Each VM connection gets a fresh Hub grant and verifies the VM identity before sending
-//! the token. Host Macs use their held Conn connection and verify the server environment.
+//! Each Hub connection verifies the VM or node identity before sending a fresh token.
+//! The interim Conn Server route verifies the environment on a held connection.
 //!
 //! The zero-copy decoder in `conn-video` produces `420f` `IOSurface` frames. A recoverable
 //! decode error resets the decoder and requests a keyframe. Only deltas are dropped under
@@ -18,9 +18,12 @@ use conn_client::device_hub::{
 use conn_client::screen::{
     MAX_SCREEN_CLIPBOARD_BYTES, ScreenClientError, ScreenClientEvent, ScreenClientMessage,
     ScreenCodec, ScreenCommandSender, ScreenDisplayMode, ScreenProbeOutcome, ScreenServerMessage,
-    ScreenTag, ScreenTccStatus, connect_screen, mods,
+    ScreenTag, ScreenTccStatus, connect_node_screen, connect_screen, mods,
 };
-use conn_orbit::{OrbitFleetClient, fleet::RemoteControlError};
+use conn_orbit::{
+    OrbitFleetClient,
+    fleet::{OrbitFleetNode, RemoteControlError},
+};
 use conn_video::{SurfaceFrame, VideoToolboxDecoder};
 use gpui_kit::Keystroke;
 use tokio::sync::{Notify, mpsc};
@@ -170,10 +173,16 @@ impl HostScreenCandidate {
     }
 }
 
-/// A VM authorized through the Hub or a Node sharing its screen through Conn Server.
+/// A Hub VM, a Hub host Mac or an interim screen shared through Conn Server.
 #[derive(Clone, Debug)]
 pub enum ScreenTarget {
     Instance(ScreenCandidate),
+    Node {
+        name: String,
+        current: bool,
+        hub: OrbitFleetClient,
+        runtime: tokio::runtime::Handle,
+    },
     Host(HostScreenCandidate),
 }
 
@@ -184,9 +193,33 @@ impl From<ScreenCandidate> for ScreenTarget {
 }
 
 impl ScreenTarget {
+    /// Build a direct host row from the Hub registry, independent of held connections.
+    #[must_use]
+    pub fn hub_host(
+        node: &OrbitFleetNode,
+        current_node: Option<&str>,
+        hub: &OrbitFleetClient,
+        runtime: &tokio::runtime::Handle,
+    ) -> Option<Self> {
+        (node.online
+            && node
+                .platform
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("macos"))
+            && node.remote_control_enabled
+            && node.remote_control.as_deref() == Some("ready"))
+        .then(|| Self::Node {
+            name: node.name.clone(),
+            current: current_node == Some(node.name.as_str()),
+            hub: hub.clone(),
+            runtime: runtime.clone(),
+        })
+    }
+
     pub(super) fn key(&self) -> String {
         match self {
             Self::Instance(vm) => vm.instance_id.to_string(),
+            Self::Node { name, .. } => format!("node:{name}"),
             Self::Host(host) => format!("host-{}", host.environment_id),
         }
     }
@@ -194,6 +227,7 @@ impl ScreenTarget {
     pub(super) fn label(&self) -> &str {
         match self {
             Self::Instance(vm) => &vm.label,
+            Self::Node { name, .. } => name,
             Self::Host(host) => &host.label,
         }
     }
@@ -201,6 +235,7 @@ impl ScreenTarget {
     pub(super) fn current(&self) -> bool {
         match self {
             Self::Instance(vm) => vm.current,
+            Self::Node { current, .. } => *current,
             Self::Host(host) => host.current,
         }
     }
@@ -208,13 +243,14 @@ impl ScreenTarget {
     pub(super) fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Instance(a), Self::Instance(b)) => a.instance_id == b.instance_id,
+            (Self::Node { name: a, .. }, Self::Node { name: b, .. }) => a == b,
             (Self::Host(a), Self::Host(b)) => a.same_target(b),
             _ => false,
         }
     }
 }
 
-/// Probe only connected Nodes, in parallel. The Hub already decided which VMs to list.
+/// Only the interim Conn Server rows need a status probe.
 pub(super) async fn probe_candidates(hosts: Vec<HostScreenCandidate>) -> Vec<String> {
     let probes = hosts.into_iter().map(|host| async move {
         match host
@@ -491,6 +527,7 @@ pub(super) fn start_vm_stream(
     let key = target.key();
     let runtime = match &target {
         ScreenTarget::Instance(vm) => vm.runtime.clone(),
+        ScreenTarget::Node { runtime, .. } => runtime.clone(),
         ScreenTarget::Host(host) => host.connection.runtime().clone(),
     };
     let surface_slot = Arc::new(VmFrameSlot::default());
@@ -582,6 +619,10 @@ impl Session {
                 let grant = vm.hub.remote_control_token(vm.instance_id).await?;
                 Ok(connect_screen(&grant.url, &grant.token, vm.instance_id).await?)
             }
+            ScreenTarget::Node { name, hub, .. } => {
+                let grant = hub.node_remote_control_token(name).await?;
+                Ok(connect_node_screen(&grant.url, &grant.token, name).await?)
+            }
             ScreenTarget::Host(host) => Ok(host
                 .connection
                 .connect_screen(host.server_environment_id.clone())
@@ -626,7 +667,7 @@ impl Session {
                     }
                     // One new grant both rechecks access and authorizes the next socket.
                     // A transport failure on this attempt resumes normal backoff.
-                    if reason.code.is_none() && matches!(self.target, ScreenTarget::Instance(_)) {
+                    if reason.code.is_none() && !matches!(self.target, ScreenTarget::Host(_)) {
                         attempt = 0;
                         continue;
                     }

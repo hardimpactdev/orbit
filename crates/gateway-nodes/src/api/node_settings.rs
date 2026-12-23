@@ -369,6 +369,11 @@ pub(super) fn apply_settings_patch(
             *value = Some(v.unwrap_or(false));
         }
     }
+    // The Mac's Screen contract requires an explicit switch, including on the
+    // first Simulators-only order. Persist it so the reported digest matches.
+    if map.contains_key("devices") || map.contains_key("devices_allow_agents") {
+        next.remote_control.get_or_insert(false);
+    }
     if let Some(v) = opt_bool(map, "task_instances")? {
         next.task_instances = v;
     }

@@ -78,29 +78,55 @@ pub fn resolve_unprivileged_user(name: &str) -> Result<UnprivilegedUser, String>
         return Err("invalid primary_user name".into());
     }
     let login = CString::new(name).map_err(|_| "invalid primary_user name")?;
+    resolve_account(Some(&login), 0)
+}
+
+/// Resolve the actual owner of /dev/console, independently of the VM account.
+pub fn account_by_uid(uid: u32) -> Result<UnprivilegedUser, String> {
+    resolve_account(None, uid)
+}
+
+fn resolve_account(login: Option<&CStr>, uid: u32) -> Result<UnprivilegedUser, String> {
     let mut buffer = vec![0; 4096];
     loop {
         let mut record = MaybeUninit::<libc::passwd>::uninit();
         let mut found = ptr::null_mut();
         // SAFETY: all pointers are valid for the call and buffer has the given length.
         let status = unsafe {
-            libc::getpwnam_r(
-                login.as_ptr(),
-                record.as_mut_ptr(),
-                buffer.as_mut_ptr(),
-                buffer.len(),
-                &raw mut found,
-            )
+            if let Some(login) = login {
+                libc::getpwnam_r(
+                    login.as_ptr(),
+                    record.as_mut_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &raw mut found,
+                )
+            } else {
+                libc::getpwuid_r(
+                    uid,
+                    record.as_mut_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    &raw mut found,
+                )
+            }
         };
         if status == libc::ERANGE {
             buffer.resize(buffer.len() * 2, 0);
             continue;
         }
         if status != 0 || found.is_null() {
-            return Err(format!("cannot resolve primary_user {name}"));
+            return Err("cannot resolve account".into());
         }
-        // SAFETY: getpwnam_r initialized record and its strings live in buffer.
+        // SAFETY: the successful account lookup initialized record and its strings live in buffer.
         let record = unsafe { record.assume_init() };
+        if record.pw_name.is_null() {
+            return Err("missing account name".into());
+        }
+        // SAFETY: pw_name points to the NUL-terminated username in the live buffer.
+        let name = unsafe { CStr::from_ptr(record.pw_name) }
+            .to_str()
+            .map_err(|_| "invalid username")?;
         if record.pw_uid == 0 {
             return Err("primary_user must be an unprivileged account".into());
         }

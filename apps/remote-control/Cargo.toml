@@ -18,6 +18,7 @@ path = "src/main.rs"
 orbit-proto = { path = "../../crates/proto" }
 screen-transport = { path = "../../contracts/screen-transport" }
 getrandom = "0.4"
+ipnet = "2"
 # The HTTP and WebSocket server. Same version and features as Conn Server's screen route.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros", "signal", "io-util"] }

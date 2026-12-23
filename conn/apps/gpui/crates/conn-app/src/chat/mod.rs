@@ -400,6 +400,9 @@ pub(super) struct TurnTailReserve {
     pub(super) applied_extra_pad_px: f32,
     /// Next extra bottom padding computed during prepaint and queued for the next render pass.
     pub(super) pending_extra_pad_px: Option<f32>,
+    /// Set during prepaint when the active turn's user bubble has scrolled above the viewport so
+    /// the next render clears any residual padding and retires the reserve cleanly.
+    pub(super) pending_retire: bool,
 }
 
 impl TurnTailReserve {
@@ -410,6 +413,7 @@ impl TurnTailReserve {
             high_water_mark_px: TURN_TAIL_MIN_PX,
             applied_extra_pad_px: 0.0,
             pending_extra_pad_px: None,
+            pending_retire: false,
         }
     }
 
@@ -420,6 +424,7 @@ impl TurnTailReserve {
             high_water_mark_px: TURN_TAIL_MIN_PX,
             applied_extra_pad_px: 0.0,
             pending_extra_pad_px: None,
+            pending_retire: false,
         }
     }
 }

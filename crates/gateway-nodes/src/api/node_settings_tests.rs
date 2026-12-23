@@ -1467,6 +1467,10 @@ async fn devices_patch_automatically_sends_setup_and_explicit_disable(app: Appli
             .find(|r| r.kind == orbit_proto::action::NODE_CONVERGE)
             .unwrap();
         assert_eq!(order.params["settings"]["devices"], enabled);
+        assert_eq!(order.params["settings"]["remote_control"], false);
+        assert!(order.params.get("host_identity").is_none());
+        let saved = db::get_node("mini").await.unwrap().unwrap().settings;
+        assert_eq!(order.params["settings"], json!(saved));
         assert_eq!(order.params.get("device_setup").is_some(), enabled);
     }
 }

@@ -27,7 +27,11 @@ sequenceDiagram
   C->>GW: node:converge<br/>POST /api/v1/nodes/{node}/converge
   %%> Request:
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
-  %%> - a single managed Mac with an explicit Screen, Simulators or device agent setting accepts an unscoped request. Hub sends settings automatically on change and reconnect. With Simulators enabled the order includes Homebrew Node, then npm expo-device-hub and agent-device with exact versions. Both enabling and disabling reach the Technician.
+  %%> - A single managed Mac with an explicit Screen, Simulators or device agent setting accepts an unscoped request. Hub sends settings automatically on change and reconnect. Manual convergence skips a matching digest and matching device Tools unless full is true.
+  %%> - With Simulators enabled the order includes Homebrew Node, then npm expo-device-hub and agent-device with exact versions. Both enabling and disabling reach the Technician.
+  %%> - Enabling Screen includes the Hub public key, node WireGuard address and network. Missing identity prevents Screen activation.
+  %%> - After signed app delivery the Technician writes the identity files and runs install --host in the console session. Updating restarts both jobs. The Technician reports not_running until the app connects and its helper answers, then needs_permissions or ready according to all three privacy grants.
+  %%> - Disabling Screen closes the link, boots out both jobs and removes both LaunchAgents and node.json. The bundle stays installed. If the setup record is missing, the Technician recovers the console user and reports the off digest only after cleanup succeeds.
   %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every managed Linux node when absent; a name listed twice is refused) and `full`; the Operation's node is `*`
   %%> - optional `Idempotency-Key` header (replays `202` on matching retry, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
   Note over GW: Validate, hold the nodes<br/>WireGuard peer · scope · all or none

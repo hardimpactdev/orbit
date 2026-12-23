@@ -52,6 +52,7 @@ pub struct MacContext {
     pub awaiting_fixed_path: bool,
     /// The private routes that publish the clones' Conn Servers on the node's Orbit address.
     pub(crate) routes: Arc<vmpal::Routes>,
+    pub(crate) remote_control: Arc<super::host_remote_control::Supervisor>,
     /// The clones' state links: whether each VM runs, its address and its Remote Control status.
     pub(crate) links: Arc<vmpal::Links>,
     /// Host-wide native macOS CI Scale Set runner (disabled by default; explicit opt-in on `nick` only).
@@ -117,7 +118,7 @@ impl MacContext {
             settings: String::new(),
             reserved: BTreeMap::new(),
             apt_repositories: BTreeMap::new(),
-            role_settings: None,
+            role_settings: self.remote_control.digest(),
             runtimes: None,
             station: None,
             station_observation: None,
@@ -129,7 +130,7 @@ impl MacContext {
             broker: None,
             dns_resolution: None,
             instance_power: BTreeMap::new(),
-            remote_control: None,
+            remote_control: self.remote_control.status(),
             device_platforms: None,
             vm_observations: self.links.observations(),
             vm_templates,
@@ -150,6 +151,8 @@ impl MacContext {
     /// straight away without waiting on package-manager or VMPal scans.
     pub fn refresh_network_state(&self, report: &mut NodeState) {
         report.observed_at = Utc::now();
+        report.remote_control = self.remote_control.status();
+        report.role_settings = self.remote_control.digest();
         report.lan_addresses = lan_peers::current_lan_addresses();
         report.wireguard = self.wireguard.observe();
     }
@@ -184,7 +187,7 @@ impl MacContext {
             settings: String::new(),
             reserved: BTreeMap::new(),
             apt_repositories: BTreeMap::new(),
-            role_settings: None,
+            role_settings: self.remote_control.digest(),
             runtimes: None,
             station: None,
             station_observation: None,
@@ -196,7 +199,7 @@ impl MacContext {
             broker: None,
             dns_resolution: None,
             instance_power: BTreeMap::new(),
-            remote_control: None,
+            remote_control: self.remote_control.status(),
             device_platforms: None,
             vm_observations: self.links.observations(),
             vm_templates: Vec::new(),
@@ -748,6 +751,23 @@ fn dispatch_order_with(
 ) -> ActionResult {
     let run_id = Uuid::new_v4();
     match kind {
+        action::NODE_CONVERGE => {
+            match ctx
+                .remote_control
+                .reconcile(&macos_app_install_env(ctx), Some(params))
+            {
+                Ok(()) => {
+                    ActionResult::success(run_id, json!({"state":ctx.fast_baseline_node_state()}))
+                }
+                Err(_) => ActionResult::failure(
+                    run_id,
+                    ActionError::coded(
+                        "remote_control.setup_failed",
+                        "could not apply host Remote Control settings",
+                    ),
+                ),
+            }
+        }
         action::PING => ActionResult::success(
             run_id,
             json!({
@@ -977,10 +997,14 @@ fn dispatch_order_with(
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
         },
-        action::REMOTE_CONTROL_DROP_PEER => match vmpal::drop_peer(&ctx.routes, params) {
-            Ok(output) => ActionResult::success(run_id, output),
-            Err(err) => ActionResult::failure(run_id, err),
-        },
+        action::REMOTE_CONTROL_DROP_PEER => {
+            match vmpal::drop_peer_with_host(&ctx.routes, params, |peer| {
+                ctx.remote_control.drop_peer(peer)
+            }) {
+                Ok(output) => ActionResult::success(run_id, output),
+                Err(err) => ActionResult::failure(run_id, err),
+            }
+        }
         action::INSTANCE_TASK_VERIFY => {
             vmpal_result(run_id, ctx, kind, params, |uid, _, params| {
                 vmpal::task_verify(uid, params)
@@ -1030,7 +1054,14 @@ fn dispatch_order_with(
                 },
             };
             match outcome {
-                Ok(output) => ActionResult::success(run_id, output),
+                Ok(output) => {
+                    if output["app"] == "remote-control"
+                        && let Err(err) = ctx.remote_control.reconcile(&env, None)
+                    {
+                        tracing::warn!(%err, "Remote Control delivered, activation pending");
+                    }
+                    ActionResult::success(run_id, output)
+                }
                 Err(err) => ActionResult::failure(run_id, err),
             }
         }
@@ -1130,10 +1161,11 @@ fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Val
 
 /// Builds the host environment for `macos.app_install` from `ctx`.
 fn macos_app_install_env(ctx: &MacContext) -> app_install::InstallEnv {
-    let resolved_user = ctx
-        .primary_user
-        .as_deref()
-        .and_then(|name| host::resolve_unprivileged_user(name).ok());
+    install_env(&ctx.state_dir, ctx.primary_user.as_deref())
+}
+
+pub(super) fn install_env(dir: &str, user: Option<&str>) -> app_install::InstallEnv {
+    let resolved_user = user.and_then(|name| host::resolve_unprivileged_user(name).ok());
     let primary_user_ids = resolved_user.as_ref().map(|user| (user.uid, user.gid));
     let user_home = resolved_user
         .map(|user| PathBuf::from(user.home()))
@@ -1144,7 +1176,7 @@ fn macos_app_install_env(ctx: &MacContext) -> app_install::InstallEnv {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
         });
-    app_install::InstallEnv::for_host(PathBuf::from(&ctx.state_dir), user_home, primary_user_ids)
+    app_install::InstallEnv::for_host(PathBuf::from(dir), user_home, primary_user_ids)
 }
 
 /// Executes `macos.app_install` asynchronously under `MacOrderHandler`.
@@ -1156,7 +1188,18 @@ async fn dispatch_macos_app_install(
 ) -> ActionResult {
     let env = macos_app_install_env(ctx);
     match app_install::run_with_controls(&env, params, &controls).await {
-        Ok(output) => ActionResult::success(run_id, output),
+        Ok(output) => {
+            let supervisor = ctx.remote_control.clone();
+            if output["app"] == "remote-control" {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(err) = supervisor.reconcile(&env, None) {
+                        tracing::warn!(%err, "Remote Control delivered, activation pending");
+                    }
+                })
+                .await;
+            }
+            ActionResult::success(run_id, output)
+        }
         Err(err) => ActionResult::failure(run_id, err),
     }
 }
@@ -1968,11 +2011,49 @@ mod tests {
             started_at: Utc::now(),
             runtime_version: None,
             awaiting_fixed_path: false,
+            remote_control: Default::default(),
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),
             scaleset,
             wireguard,
             lan_peers_trigger,
+        }
+    }
+
+    #[test]
+    fn host_remote_control_drop_requires_durable_storage_only_for_unscoped_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx();
+        ctx.remote_control = Arc::new(super::super::host_remote_control::Supervisor::new(
+            dir.path(),
+            "mac",
+            Arc::default(),
+        ));
+        let drop_order = |params| dispatch_order(&ctx, action::REMOTE_CONTROL_DROP_PEER, &params);
+        let peer = "10.44.0.10";
+        assert!(drop_order(json!({"peer_ip":peer})).ok);
+        // Keep the live supervisor and make atomic publication fail.
+        let file = dir.path().join("host-remote-control-refusals.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(file).unwrap();
+        assert!(drop_order(json!({"peer_ip":peer,"instance_id":7})).ok);
+        let failed = drop_order(json!({"peer_ip":peer}));
+        assert!(!failed.ok);
+        assert_eq!(
+            failed.error_code.as_deref(),
+            Some("remote_control.revocation_failed")
+        );
+    }
+
+    #[test]
+    fn host_remote_control_status_refreshes_cached_node_state() {
+        use orbit_proto::state::NodeRemoteControlStatus::{NeedsPermissions, NotRunning, Ready};
+        let ctx = ctx();
+        let mut state = ctx.fast_baseline_node_state();
+        for status in [NeedsPermissions, Ready, NotRunning] {
+            ctx.remote_control.report(Some(status));
+            ctx.refresh_network_state(&mut state);
+            assert_eq!(state.remote_control, Some(status));
         }
     }
 
@@ -2616,6 +2697,7 @@ mod tests {
             sync,
             runtime_version: None,
             awaiting_fixed_path: false,
+            remote_control: Default::default(),
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),
             scaleset,

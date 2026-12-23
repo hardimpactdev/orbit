@@ -6,6 +6,7 @@ pub(crate) mod app_install;
 pub(crate) mod app_sign;
 pub mod config;
 pub mod host;
+pub(crate) mod host_remote_control;
 pub(crate) mod ios_delivery;
 pub mod ipc;
 pub mod lan_peers;
@@ -489,6 +490,36 @@ async fn serve(
         .subject_prefix
         .unwrap_or_else(|| DEFAULT_SUBJECT_PREFIX.into());
     let primary_user = enrolled.primary_user;
+    let remote_control = Arc::new(host_remote_control::Supervisor::new(
+        Path::new(&state_dir),
+        &node,
+        network_changed.clone(),
+    ));
+    let _host_link = AbortOnDrop(tokio::spawn({
+        let supervisor = remote_control.clone();
+        let dir = state_dir.clone();
+        let user = primary_user.clone();
+        async move {
+            let env = nats::install_env(&dir, user.as_deref());
+            let monitor = async {
+                let mut tick = tokio::time::interval(Duration::from_secs(5));
+                loop {
+                    tick.tick().await;
+                    let supervisor = supervisor.clone();
+                    let env = env.clone();
+                    if let Ok(Err(err)) =
+                        tokio::task::spawn_blocking(move || supervisor.reconcile(&env, None)).await
+                    {
+                        tracing::warn!(%err, "could not supervise host Remote Control");
+                    }
+                }
+            };
+            tokio::select! {
+                () = monitor => {}
+                () = supervisor.serve(&env) => {}
+            }
+        }
+    }));
     let scaleset_cfg =
         build_scaleset_config(&node, primary_user.clone(), enrolled.ci_scaleset.as_ref());
     let scaleset = Arc::new(scaleset::NativeRunner::new(
@@ -650,6 +681,7 @@ async fn serve(
         awaiting_fixed_path: agent.awaiting_fixed_path,
         links,
         routes: Arc::new(routes),
+        remote_control,
         scaleset: Arc::clone(&scaleset),
         wireguard: wg.clone(),
         lan_peers_trigger: wg.tunnel_up_notify(),
@@ -1091,6 +1123,7 @@ mod tests {
             sync: Arc::new(sync::MacSync::new("/tmp/orbit-mac-unused")),
             runtime_version: None,
             awaiting_fixed_path: false,
+            remote_control: Default::default(),
             routes: Arc::new(vmpal::Routes::new(Box::new(|_| Err("no routes".into())))),
             links: Arc::new(vmpal::Links::unused()),
             scaleset: Arc::new(scaleset::NativeRunner::new(

@@ -321,12 +321,32 @@ pub fn device_platforms(
 }
 
 /// The Mac consumes Orbit Tools in dependency order as part of applying its sharing settings.
-pub fn mac_settings_params(
+pub async fn mac_settings_params(
     state: &crate::AppState,
+    node: &str,
     settings: &orbit_proto::RoleSettings,
     full: bool,
-) -> serde_json::Value {
+) -> crate::operations::JobResult {
     let mut params = serde_json::json!({"roles": [], "full": full, "settings": settings});
+    if settings.remote_control == Some(true) {
+        let network = crate::access::WireGuardNetwork::configured();
+        let address = db::get_node(node)
+            .await
+            .map_err(crate::operations::db_err)?
+            .and_then(|node| node.wireguard_ip)
+            .and_then(|ip| network.address(&ip));
+        let Some(std::net::IpAddr::V4(wireguard_ip)) = address else {
+            return Err("Remote Control needs a registered WireGuard IPv4 address".into());
+        };
+        params["host_identity"] = serde_json::json!(orbit_proto::host_link::Identity {
+            target: orbit_proto::host_link::Node {
+                node: node.to_owned(),
+                wireguard_ip,
+                wireguard_network: network.cidr(),
+            },
+            hub_key: state.nats_keys.remote_control_public_key(),
+        });
+    }
     if settings.devices == Some(true) {
         let setup = orbit_proto::devices::DeviceSetup {
             tools: orbit_proto::tool_pins::device_tools(),
@@ -334,7 +354,7 @@ pub fn mac_settings_params(
         };
         params["device_setup"] = serde_json::json!(setup);
     }
-    params
+    Ok(params)
 }
 
 /// Send the latest committed settings without blocking the presence follower or PATCH on the agent.
@@ -367,7 +387,13 @@ pub fn sync_mac_settings(state: &crate::AppState, node: &str) {
         {
             return;
         }
-        let params = mac_settings_params(&state, &node.settings, false);
+        let params = match mac_settings_params(&state, &name, &node.settings, false).await {
+            Ok(params) => params,
+            Err(error) => {
+                tracing::warn!(%name, %error, "preparing Mac settings failed");
+                return;
+            }
+        };
         if let Err(error) = crate::operations::send_action(
             &state,
             &name,
@@ -2205,11 +2231,21 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            mac_settings_params(&state, &settings, false)
-                .get("device_setup")
-                .is_none()
+            mac_settings_params(&state, "mini", &settings, false)
+                .await
+                .is_err()
         );
-        settings.remote_control = Some(false);
+        db::vpn::set_wireguard_ip("mini", Some("10.44.0.9".parse().unwrap()))
+            .await
+            .unwrap();
+        let screen = mac_settings_params(&state, "mini", &settings, false)
+            .await
+            .unwrap();
+        assert!(screen.get("device_setup").is_none());
+        assert_eq!(
+            screen["host_identity"]["target"]["wireguard_ip"],
+            "10.44.0.9"
+        );
         settings.devices = Some(true);
         db::node_settings::set_settings("mini", &settings)
             .await
@@ -2229,6 +2265,7 @@ mod tests {
             .unwrap()
             .params;
         assert_eq!(params["settings"]["devices"], true);
+        assert_eq!(params["host_identity"], screen["host_identity"]);
         let setup: orbit_proto::devices::DeviceSetup =
             serde_json::from_value(params["device_setup"].clone()).unwrap();
         assert_eq!(
