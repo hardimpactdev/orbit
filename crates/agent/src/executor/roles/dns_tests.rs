@@ -1,7 +1,12 @@
 //! The install, publication and retirement with fakes for each failure, and with a stand-in `orbit-dns` on loopback
 //! that answers the zone file over UDP and TCP. The Technician itself never binds the port.
 
-use std::{cell::RefCell, net::IpAddr, rc::Rc};
+use std::{
+    cell::RefCell,
+    net::IpAddr,
+    os::{linux::net::SocketAddrExt, unix::net::UnixDatagram},
+    rc::Rc,
+};
 
 use orbit_agent_vpn::dns::{
     probe,
@@ -359,15 +364,41 @@ fn retirement_keeps_the_zone_while_the_service_process_lives() {
 // With a stand-in `orbit-dns` on loopback: it binds the zone's addresses on one port and answers from the zone file, as
 // the service does, or from a fixed stale zone.
 
-/// A port free for UDP and TCP on loopback right now.
-fn free_port() -> u16 {
-    loop {
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = udp.local_addr().unwrap().port();
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
+fn ephemeral_ports() -> std::ops::RangeInclusive<u16> {
+    let range = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+    let mut bounds = range.split_whitespace().map(|n| n.parse().unwrap());
+    bounds.next().unwrap()..=bounds.next().unwrap()
+}
+
+#[test]
+fn dns_stand_ins_get_distinct_ports_outside_the_ephemeral_range() {
+    let (first, _first_guard) = reserve_port();
+    let (second, _second_guard) = reserve_port();
+    assert_ne!(first, second);
+    let ephemeral = ephemeral_ports();
+    assert!(!ephemeral.contains(&first), "{first} is in {ephemeral:?}");
+    assert!(!ephemeral.contains(&second), "{second} is in {ephemeral:?}");
+}
+
+/// Stay outside the ports Linux hands to concurrent clients and port-zero listeners.
+/// An abstract Unix socket reserves the number across Nextest processes while leaving
+/// TCP and UDP free to test before startup and after retirement.
+fn reserve_port() -> (u16, UnixDatagram) {
+    let ephemeral = ephemeral_ports();
+    for port in (1024..=u16::MAX).rev().filter(|p| !ephemeral.contains(p)) {
+        let name =
+            std::os::unix::net::SocketAddr::from_abstract_name(format!("orbit-dns-test-{port}"))
+                .unwrap();
+        let guard = match UnixDatagram::bind_addr(&name) {
+            Ok(guard) => guard,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(e) => panic!("reserve DNS test port {port}: {e}"),
+        };
+        if port_is_free(port) {
+            return (port, guard);
         }
     }
+    panic!("no free DNS test port outside {ephemeral:?}");
 }
 
 /// `orbit-dns.service` played by stand-ins on `port` at every address of the saved zone.
@@ -375,6 +406,7 @@ struct Loopback {
     file: ZoneFile,
     port: u16,
     servers: Vec<StandIn>,
+    _port_guard: UnixDatagram,
     staged: bool,
     fail_start: bool,
     /// Answers this zone whatever the file says: a service that never reloads.
@@ -382,11 +414,13 @@ struct Loopback {
 }
 
 impl Loopback {
-    fn new(file: &ZoneFile, port: u16) -> Self {
+    fn new(file: &ZoneFile) -> Self {
+        let (port, guard) = reserve_port();
         Self {
             file: file.clone(),
             port,
             servers: Vec::new(),
+            _port_guard: guard,
             staged: false,
             fail_start: false,
             stale: None,
@@ -476,10 +510,12 @@ fn technician_holds(port: u16) -> bool {
     })
 }
 
-/// Whether nothing at all holds UDP and TCP `port` on 127.0.0.1.
+/// Check both the WireGuard and LAN loopback addresses used by the stand-ins.
 fn port_is_free(port: u16) -> bool {
-    std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
-        && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    ["127.0.0.1", "127.0.0.2"].into_iter().all(|address| {
+        std::net::UdpSocket::bind((address, port)).is_ok()
+            && std::net::TcpListener::bind((address, port)).is_ok()
+    })
 }
 
 #[test]
@@ -487,8 +523,8 @@ fn cold_dns_install_starts_standalone_service_on_first_zone() {
     // A node that holds `dns` and not `vpn`, with no zone yet: the pinned install stages the build and is deferred
     // (never verified), and the first `dns.converge` starts orbit-dns.service on it; the Technician never serves.
     let (_dir, file) = state();
-    let port = free_port();
-    let mut service = Loopback::new(&file, port);
+    let mut service = Loopback::new(&file);
+    let port = service.port;
     assert_eq!(
         activate(&mut service, &file, Some(&pin())),
         Ok((Outcome::NoZone, false))
@@ -542,13 +578,13 @@ fn failed_dns_service_never_binds_port_53_in_technician() {
     // orbit-dns.service fails to start, at the install and at a cold publication: the errors say so, the previous
     // zone stays saved, and neither the Technician nor anything else holds the port afterwards.
     let (_dir, file) = state();
-    let port = free_port();
     let before = published("127.0.0.1");
     file.apply(before.clone()).unwrap();
     let mut service = Loopback {
         fail_start: true,
-        ..Loopback::new(&file, port)
+        ..Loopback::new(&file)
     };
+    let port = service.port;
     let err = activate(&mut service, &file, Some(&pin())).unwrap_err();
     assert!(
         err.starts_with("dns.service_failed: orbit-dns exited at start"),
@@ -598,13 +634,12 @@ fn failed_dns_service_never_binds_port_53_in_technician() {
 #[test]
 fn a_stale_service_answer_fails_publication_and_restores_the_previous_zone() {
     let (_dir, file) = state();
-    let port = free_port();
     let before = published("127.0.0.1");
     file.apply(before.clone()).unwrap();
     // A service that serves the zone it started with and never reloads its zone file.
     let mut service = Loopback {
         stale: Some(before.zone.clone()),
-        ..Loopback::new(&file, port)
+        ..Loopback::new(&file)
     };
     assert_eq!(
         activate(&mut service, &file, Some(&pin())),
@@ -634,9 +669,9 @@ fn a_stale_service_answer_fails_publication_and_restores_the_previous_zone() {
 #[test]
 fn retirement_with_the_stand_in_frees_the_port_and_deletes_the_zone() {
     let (_dir, file) = state();
-    let port = free_port();
     file.apply(published("127.0.0.1")).unwrap();
-    let mut service = Loopback::new(&file, port);
+    let mut service = Loopback::new(&file);
+    let port = service.port;
     activate(&mut service, &file, Some(&pin())).unwrap();
     assert!(service.serving());
     retire(&mut service, &file, || Ok(Vec::new())).unwrap();
