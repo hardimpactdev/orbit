@@ -1178,7 +1178,7 @@ async fn task_objective_upgrade_reminds_a_legacy_reviewer_on_the_same_commit(_ap
         }))
         .unwrap()));
     settle_receipt(&fake, &thread, "run-3", &fresh, &checkout_approval()).await;
-    settle(&fake).await;
+    wait_for_publication().await;
     assert_eq!(fake.check_operations().len(), 1);
     assert_eq!(fixups(task).await, [("review:9".into(), false, false)]);
     assert!(!should_publish(task).await.unwrap());
@@ -1187,6 +1187,14 @@ async fn task_objective_upgrade_reminds_a_legacy_reviewer_on_the_same_commit(_ap
     assert!(fake.prompts.lock().unwrap()[3].contains("Objective checkout-tests: passed"));
     let id = fake.request_ids.lock().unwrap()[3].to_string();
     settle_receipt(&fake, &reviewer, "run-4", &id, &checkout_approval()).await;
+    observe_ci(task, &commit(NEW), CiOutcome::Green, None)
+        .await
+        .unwrap();
+    assert!(
+        tasks::transaction(join(task, &commit(NEW), None))
+            .await
+            .unwrap()
+    );
     assert_eq!(fixups(task).await, [("review:9".into(), false, true)]);
     assert_eq!(
         approved_review(task).await.unwrap().unwrap().commit,
