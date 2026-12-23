@@ -234,6 +234,10 @@ impl StationPin {
 /// session token or an error message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationObservation {
+    /// A positively identified standalone Linux service. Omitted on older agents
+    /// and when the service is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostStationObservation>,
     /// Local provider work still needs a node order, even on a host without roles.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_cli_pending: bool,
@@ -247,6 +251,30 @@ pub struct StationObservation {
     /// An Instance the Technician has not reconciled since it started, or that stopped, has no entry.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instances: BTreeMap<u64, InstanceStation>,
+}
+
+/// Actual standalone service state, independent of the shared Instance runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostStationObservation {
+    /// Release directory of the running executable, never the desired pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    /// The service answers health and serves the expected environment.
+    pub healthy: bool,
+    /// Reason the last adoption did not finish, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<HostStationPending>,
+}
+
+/// Safe outcomes for standalone Station maintenance. Diagnostics stay out of reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostStationPending {
+    Busy,
+    ProbeFailed,
+    Failed,
+    #[serde(other)]
+    Unknown,
 }
 
 /// The state of the host Station install.
@@ -306,6 +334,33 @@ impl InstanceStationState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_station_rollout_round_trips_old_standalone_and_mixed_reports() {
+        use serde_json::json;
+        for wire in [
+            json!({"install":"missing"}),
+            json!({"install":"missing","host":{"healthy":false,"pending":"failed"}}),
+            json!({"install":"missing","host":{"active":"0.7.7-station-4ca9442a0171","healthy":false,"pending":"probe_failed"}}),
+            json!({"install":"current","active":"runtime","host":{"active":"other","healthy":true,"pending":"busy"},"instances":{"1":{"state":"current","target":"runtime"}}}),
+            json!({"install":"current","host":{"active":"verified","healthy":true}}),
+        ] {
+            let report: StationObservation = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(report).unwrap(), wire);
+        }
+        let report: StationObservation = serde_json::from_value(json!({
+            "install":"missing","host":{"active":"other","healthy":false,"pending":"future","token":"synthetic-private"}
+        })).unwrap();
+        assert_eq!(
+            report.host.as_ref().unwrap().pending,
+            Some(HostStationPending::Unknown)
+        );
+        assert!(
+            !serde_json::to_string(&report)
+                .unwrap()
+                .contains("synthetic-private")
+        );
+    }
 
     fn valid_identity() -> StationIdentity {
         StationIdentity {

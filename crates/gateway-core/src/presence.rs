@@ -1003,7 +1003,9 @@ async fn record_state(
 ) {
     let previous = state.node_states.reported(&node.name);
     if queue_events {
-        state.catalog_ready.reported(previous.as_ref(), &observed);
+        state
+            .catalog_ready
+            .reported(node.platform == "linux", previous.as_ref(), &observed);
     }
     let applied = crate::converge::settings_applied(&observed, node)
         && !previous

@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shlex
+import uuid
 
 import fleet
 import registry
@@ -231,4 +232,105 @@ def candidate_station(run, args):
         'approved_sha256': pin['sha256'], 'approved_bytes': pin['bytes'], 'mounted_over': target,
         'folder': folder, 'provider_instances': json.loads(seed or '{}'),
     }, indent=2, sort_keys=True))
+    return []
+
+
+# A synthetic standalone process on a disposable guest. Python is the fixture
+# executable so /proc/MainPID/exe identifies its release. The working directory
+# (also the account's home) supplies its two subcommands, serve and auth.
+HOST_FIXTURE = r"""
+set -eu
+base=/opt/conn-server
+home=/run/orbit-proof-host
+dropin=/etc/systemd/system/conn-server.service.d
+test ! -e "$base"
+test ! -e "$home"
+test ! -e "$dropin"
+test ! -e /var/lib/orbit/agent/host-station.pending
+test ! -e /var/lib/orbit/agent/provider-refresh.pending
+! id proof-station >/dev/null 2>&1 || exit 1
+test "$(systemctl show -p LoadState --value conn-server.service)" = not-found
+test -x /opt/orbit-runtime/conn-server/current/conn-server
+umask 022
+mkdir "$home"
+touch "$home/fixture-RUN_ID"
+mkdir "$base" "$dropin"
+useradd --system --home-dir "$home" --shell /bin/bash proof-station
+mkdir "$home/state"
+echo proof-local > "$home/state/environment-id"
+chown -R proof-station "$home/state"
+touch "$home/busy" "$home/reject"
+mkdir "$base/0.7.7-station-aaaaaaaaaaaa"
+cp -L /usr/bin/python3 "$base/0.7.7-station-aaaaaaaaaaaa/conn-server"
+ln -s 0.7.7-station-aaaaaaaaaaaa "$base/current"
+cat > "$home/auth" <<'END'
+import json, sys
+assert sys.argv[1:3] == ["session", "issue"] and "orchestration:read" in sys.argv
+print(json.dumps(dict(sessionId="00000000-0000-0000-0000-000000000001", token="proof-session")))
+END
+cat > "$home/serve" <<'END'
+import http.server, json, pathlib
+class Server(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith('/api/') and self.headers.get('Authorization') != 'Bearer proof-session':
+            return self.send_error(403)
+        busy = pathlib.Path('busy').exists()
+        data = {
+            '/.well-known/t3/environment': dict(environmentId='proof-local'),
+            '/health': dict(status='ok', server='conn-server'),
+            '/api/orchestration/shell': dict(snapshotSequence=1, threads=[],
+                archivedThreads=[dict(id='one',status='running')] if busy else []),
+            '/api/auth/logout': {},
+        }
+        if self.path not in data:
+            return self.send_error(404)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(data[self.path]).encode())
+    do_POST = do_GET
+http.server.HTTPServer(('127.0.0.2', 43773), Server).serve_forever()
+END
+cat > "$dropin/99-orbit-provider.conf" <<'END'
+[Service]
+EnvironmentFile=-/etc/systemd/system/conn-server.service.d/orbit-provider.env
+END
+cat > "$dropin/orbit-provider.env" <<'END'
+PATH='/opt/orbit-runtime/bin:/usr/bin:/bin'
+SHELL='/opt/orbit-runtime/conn-login'
+ORBIT_CONN_SHELL='/bin/bash'
+END
+cat > /run/systemd/system/conn-server.service <<'END'
+[Service]
+User=proof-station
+WorkingDirectory=/run/orbit-proof-host
+Environment=PATH=/opt/orbit-runtime/bin:/usr/bin:/bin
+ExecStartPre=/usr/bin/test ! -e /run/orbit-proof-host/reject -o ! -e /opt/conn-server/current/chrome.json
+ExecStart=/opt/conn-server/current/conn-server serve --state-dir /run/orbit-proof-host/state --listen 127.0.0.2:43773 --no-browser
+END
+systemctl daemon-reload
+systemctl start conn-server.service
+curl -fsS --noproxy '*' --retry 5 --retry-connrefused http://127.0.0.2:43773/health >/dev/null
+systemctl show -p MainPID --value conn-server.service
+"""
+
+HOST_CLEANUP = r"""
+test -f /run/orbit-proof-host/fixture-RUN_ID || exit 0
+systemctl stop conn-server.service
+rm -f /run/systemd/system/conn-server.service /var/lib/orbit/agent/host-station.pending /var/lib/orbit/agent/provider-refresh.pending
+rm -rf /etc/systemd/system/conn-server.service.d /opt/conn-server /run/orbit-proof-host
+systemctl daemon-reload
+userdel proof-station
+"""
+
+
+@registry.step('standalone_station', ('setup',), {'as'}, lock='global', binds=lambda args: (args['as'],))
+def standalone_station(run, args):
+    """Provide an isolated busy service. The real candidate comes from the approved publication."""
+    node = 'app-dev'
+    marker = uuid.uuid4().hex
+    run.background.append(fleet.Background(run.fleet, node, HOST_CLEANUP.replace('RUN_ID', marker)))
+    done = run.fleet.sh(node, 'sh -es', stdin_text=HOST_FIXTURE.replace('RUN_ID', marker), timeout=60)
+    if done.returncode or not re.fullmatch(r'[1-9][0-9]*', done.stdout.strip()):
+        raise steps.Infra('standalone_station: expected a clean guest with an approved Instance Station')
+    run.names[args['as']] = done.stdout.strip()
     return []

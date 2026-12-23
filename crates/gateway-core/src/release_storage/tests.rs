@@ -2574,6 +2574,15 @@ async fn max5_pruner_protects_station_revisions_from_macos_app_deliveries() {
 
 #[tokio::test]
 async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_pins() {
+    station_prune(false).await;
+}
+
+#[tokio::test]
+async fn host_station_rollout_prune_keeps_actual_release_until_service_advances() {
+    station_prune(true).await;
+}
+
+async fn station_prune(standalone: bool) {
     let mock = MockS3::start().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let app = test_app_in_memory();
@@ -2610,6 +2619,7 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
 
             let mut commits = Vec::new();
             let mut digests = Vec::new();
+            let mut releases = Vec::new();
             for idx in 0u8..7 {
                 let commit = commit_sha(0x60 + idx);
                 let filename = format!("orbit-station-{commit}-linux-x86_64.tar.gz");
@@ -2648,6 +2658,7 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 );
                 let id = record.station_identity().expect("valid station identity");
                 digests.push(id.digest());
+                releases.push(id.sha256);
                 commits.push(commit);
             }
 
@@ -2702,6 +2713,12 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 app_install_targets: Vec::new(),
                 ios_delivery_targets: Default::default(),
             };
+            if standalone {
+                node_report.station = None;
+                node_report.station_observation = Some(serde_json::from_value(json!({
+                    "install":"missing","host":{"active":releases[0],"healthy":true,"pending":"busy"}
+                })).unwrap());
+            }
             node_states.record(node_report.clone(), base_time + TimeDelta::minutes(10));
 
             // Defense-in-depth fail-closed guard: omitting `node_states` skips S3 deletion for
@@ -2733,6 +2750,20 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 "linux/station objects must survive when node_states is omitted"
             );
 
+            if standalone {
+                let mut legacy = node_report.clone();
+                legacy.station = Some(digests[0].clone());
+                legacy.station_observation.as_mut().unwrap().host.as_mut().unwrap().active =
+                    Some(format!("0.7.7-station-{}", &commits[1][..12]));
+                node_states.record(legacy, prune_now);
+                let protected = run_prune(Some(&mock.client), &PruneOptions {
+                    artifact_keys: Some(vec![ArtifactKey::linux_station()]),
+                    now: prune_now, node_states: Some(&node_states), ..PruneOptions::default()
+                }).await;
+                assert!(protected.errors.is_empty());
+                assert!(protected.artifacts[0].pinned_revisions.contains(&commits[1]));
+                node_states.record(node_report.clone(), prune_now);
+            }
             // Prune past the 10-minute grace window with `node_states`: commits[2..=6] are Top-5,
             // commits[6] is active pin, and commits[0] is protected by dev-host-1! Only commits[1]
             // is pruned.
@@ -2785,7 +2816,13 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
             );
 
             // Once dev-host-1 converges to commits[6], a subsequent prune deletes commits[0].
-            node_report.station = Some(digests[6].clone());
+            if standalone {
+                let host = node_report.station_observation.as_mut().unwrap().host.as_mut().unwrap();
+                host.active = Some(releases[6].clone());
+                host.pending = None;
+            } else {
+                node_report.station = Some(digests[6].clone());
+            }
             node_states.record(node_report, prune_now);
             let report2 = run_prune(
                 Some(&mock.client),

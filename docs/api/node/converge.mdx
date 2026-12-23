@@ -26,6 +26,10 @@ The body is optional. An empty body checks every assigned role, Tool, and manage
 | `roles` | array of role names | all assigned roles | Limit role work to the listed roles and skip Tools. Host checks still run. |
 | `full` | boolean | `false` | Run every role and Tool, even one the node reports as matching. |
 
+On Linux, Orbit updates an existing standalone Station service even on a node with no roles. The service and development Instances follow the same verified release independently. If a turn is running or Orbit cannot confirm the service is idle, it leaves the service running and retries later. A turn can still start between the check and restart.
+
+Orbit checks the replacement process and its health before reporting success. On failure it restores the previous link, restarts that release and verifies recovery. The Gateway sends the model catalog again when the replacement is ready.
+
 ## Converge several nodes
 
 `POST /api/v1/nodes/converge` converges a list of nodes, or all managed Linux nodes, in parallel. Each node follows the same rules as a single node, with all its assigned roles and Tools. The Operation has kind `node.converge` and node `*`.

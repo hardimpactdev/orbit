@@ -19,6 +19,7 @@ sequenceDiagram
   %%> - for each installed role: the keyed digest of the steps it would run now, the keyed digest of its last successful apply, and the steps that drifted
   %%> - the installed packages per Tool Manager (`apt`, `release`, `agent`) with their versions, and a keyed digest of the agent settings
   %%> - the SHA-256 of the Fleet Root CA PEM on Linux, or `missing` if its file is absent
+  %%> - separately from the Instance runtime, the standalone Linux Station service, its running release, health and pending work
   %%> When:
   %%> - on every NATS connect, after each action, and when dpkg's status or a role mark changes (checked every 5 s)
   B-->>GW: Record node state<br/>KV watch · kept in memory
@@ -75,6 +76,7 @@ sequenceDiagram
     %%> - a converge that sends `dns` carries the verified `orbit-dns` build in `dns` (commit, SHA-256 and a download URL only that node can use); without a release origin or build it carries none and the node keeps the DNS it serves
     %%> - every role is applied again when the node's role settings or certificates differ from what the node reports; only the app roles (`app-dev`, `app-prod`) are applied again when its PHP and Bun runtime set differs
     %%> - a role whose own inputs match gets no work, so a new promoted release, or a carried artifact the node already runs at an older revision, leaves in-sync roles untouched
+    %%> - For online Linux nodes, compare each installed standalone Station and each app-dev runtime independently against the same verified release. Schedule host work even with no roles. Keep reported active releases in storage until superseded.
     %%> - the host needs work when its firewall policy does not match the Gateway's transport ports or needs a reconcile, or when unattended apt upgrades are still on
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
     %%> - a pinned agent Tool matches when the online node reports the desired runtime version and the confirmed binary digest
@@ -137,13 +139,34 @@ sequenceDiagram
           %%> - Skip frozen, stopped nested and transitioning containers without keeping stale busy drift. Wake or start handles maintenance for sleeping and stopped nested Instances.
         end
       end
-      Note over N: Reconcile the firewall<br/>host policy · transport ports
-      %%> What it does:
-      %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the Gateway's transport ports
       opt app-dev converged or was already in sync
         Note over N: Reconcile Conn before reporting Node state
         %%> - Skip busy Instances without waiting. Queue Station work and include deferred Conn work in the role's problems and persistent drift.
       end
+      opt An existing standalone Linux Station needs the pinned release
+        %% path: host-station
+        Note over N: Verify archive and smoke test in the host release tree
+        %%> - Reject a failed check before changing the host link. Leave the Instance runtime link and service settings alone.
+        alt Busy or uncertain process, endpoint or turn activity
+          %% path: host-station-deferred
+          Note over N: Keep the running service and defer until a later pass
+          %%> - Provider refresh uses the same service address and idle check before restarting. A new turn can start after this check.
+        else Idle and still the same process
+          Note over N: Switch the host link and try-restart conn-server.service
+          alt Restart, process identity or health check fails
+            %% path: host-station-rollback
+            Note over N: Restore the prior link, restart and verify recovery
+            %%> - Report the failure, including any failed recovery. Retry with backoff.
+          else Replacement is healthy
+            %% path: host-station-ready
+            Note over GW,N: Report the running release and replay the authenticated model catalog
+            %%> - Retry failed deliveries. Skip unchanged healthy services and acknowledged catalogs.
+          end
+        end
+      end
+      Note over N: Reconcile the firewall<br/>host policy · transport ports
+      %%> What it does:
+      %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the Gateway's transport ports
       N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
       opt websocket listener needs configuration

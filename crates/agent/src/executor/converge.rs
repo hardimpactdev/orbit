@@ -49,6 +49,8 @@ struct Params {
     #[serde(default)]
     provider_cli: bool,
     #[serde(default)]
+    host_station: bool,
+    #[serde(default)]
     full: bool,
     #[serde(default)]
     settings: Option<orbit_proto::RoleSettings>,
@@ -195,7 +197,11 @@ pub(super) fn converge_with_hooks(
     // `app-dev` successfully installs, verifies, and flips `conn-server/current`.
     // When `p.station` is `None`, `s` keeps the persisted `<state>/station.json` loaded by
     // `effective()` even when `p.runtimes` is `Some(...)`.
-    let plan_settings = match &p.station {
+    let plan_settings = match p
+        .station
+        .as_ref()
+        .filter(|_| p.roles.iter().any(|r| r == "app-dev"))
+    {
         Some(pin) => s.with_station_pin(pin),
         None => s.clone(),
     };
@@ -337,6 +343,12 @@ pub(super) fn converge_with_hooks(
                 json!(app_dev_problems);
         }
     }
+    let host_result = if p.host_station {
+        let pin = p.station.as_ref().ok_or("conn.host_station_pin_missing")?;
+        host.adopt_station(pin)
+    } else {
+        Ok(())
+    };
     configure_firewall(&after, p.transport_ports)?;
     let state = crate::observer::state::with_instance_stations(
         observe_state(&after, &ctx.node, &ctx.session_key),
@@ -347,6 +359,15 @@ pub(super) fn converge_with_hooks(
         roles::runtime::prune_after_reconcile(&after);
     }
     let mut result = json!({"roles":outcomes,"state":state});
+    if let Err(code) = host_result {
+        let field = match code {
+            "conn.host_station_busy"
+            | "conn.host_station_probe_failed"
+            | "conn.host_station_unavailable" => "host_station_problem",
+            _ => "host_station_error",
+        };
+        result[field] = json!(code);
+    }
     if let Some(error) = problem {
         result["provider_cli_problem"] = json!(error);
     }

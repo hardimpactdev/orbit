@@ -462,3 +462,95 @@ cases:
             status: 200
             json:
               - {path: data.health, equals: healthy}
+
+  - id: standalone-station-busy-rollback-and-idle-retry
+    batch: service-fleet
+    exclusive: true
+    timeout: 600
+    covers: [host-station, host-station-deferred, host-station-rollback, host-station-ready, unchanged]
+    summary: >-
+      A standalone service with an archived running turn stays on its release.
+      After the turn ends a failed candidate start restores the prior service.
+      The next idle converge adopts the verified pin without moving the Instance link.
+    setup:
+      - standalone_station: {as: prior_pid}
+      - node_sh:
+          on: app-dev
+          cmd: readlink /opt/orbit-runtime/conn-server/current
+          save_stdout: pinned_release
+      # Refresh observed service state before asking for the scoped repair.
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [], full: true}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: nodes/app-dev/converge
+              body: {roles: []}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.nodes.app-dev.problems, contains: conn.host_station_busy}
+        expect:
+          - node_sh:
+              on: app-dev
+              cmd: >-
+                test "$(systemctl show -p MainPID --value conn-server)" = "${prior_pid}" &&
+                test "$(readlink /opt/conn-server/current)" = 0.7.7-station-aaaaaaaaaaaa
+      - act:
+          - node_sh: {on: app-dev, cmd: rm /run/orbit-proof-host/busy}
+          - api:
+              method: POST
+              path: nodes/app-dev/converge
+              body: {roles: []}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: failed}
+                  - {path: result.nodes.app-dev.error_code, equals: conn.host_station_restart_failed}
+        expect:
+          - node_sh:
+              on: app-dev
+              cmd: |
+                set -eu
+                pid=$(systemctl show -p MainPID --value conn-server)
+                test "$pid" != "${prior_pid}"
+                test "$(readlink /opt/conn-server/current)" = 0.7.7-station-aaaaaaaaaaaa
+                test "$(readlink /proc/$pid/exe)" = /opt/conn-server/0.7.7-station-aaaaaaaaaaaa/conn-server
+                curl --noproxy '*' -fsS http://127.0.0.2:43773/health
+      - act:
+          - node_sh: {on: app-dev, cmd: rm /run/orbit-proof-host/reject}
+          - api:
+              method: POST
+              path: nodes/app-dev/converge
+              body: {roles: []}
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+          - node_sh:
+              on: app-dev
+              cmd: |
+                set -eu
+                pid=$(systemctl show -p MainPID --value conn-server)
+                test "$(readlink /proc/$pid/exe)" = "/opt/conn-server/${pinned_release}/conn-server"
+                test "$(readlink /opt/orbit-runtime/conn-server/current)" = "${pinned_release}"
+                curl --noproxy '*' -fsS http://127.0.0.2:43773/health >/dev/null
+                echo "$pid"
+              save_stdout: ready_pid
+          - api:
+              method: POST
+              path: nodes/app-dev/converge
+              body: {roles: []}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.nodes.app-dev.status, equals: unchanged}
+        expect:
+          - node_sh:
+              on: app-dev
+              cmd: >-
+                test "$(systemctl show -p MainPID --value conn-server)" = "${ready_pid}" &&
+                test ! -e /var/lib/orbit/agent/host-station.pending

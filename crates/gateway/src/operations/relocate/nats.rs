@@ -581,6 +581,7 @@ async fn gateway_firewall(m: &Movement) -> JobResult {
             &target,
             &scope,
             false,
+            false,
             &m.state.domain_suffix,
             None,
             &m.state.github_api,

@@ -114,6 +114,7 @@ pub fn converge_runtimes<'a>(
             &target,
             &roles,
             false,
+            false,
             &state.domain_suffix,
             None,
             &state.github_api,
@@ -592,6 +593,14 @@ async fn prepare(
     } else {
         Vec::new()
     };
+    let observed = state
+        .presence
+        .is_online(&target.node)
+        .then(|| state.node_states.latest(&target.node))
+        .flatten();
+    let station = orbit_gateway_core::converge::station_target(&node, observed.as_ref())
+        .await
+        .map_err(db_err)?;
     let desired = Desired {
         roles: target.roles.iter().map(|(r, _)| r.clone()).collect(),
         tools: desired_tools(&tools),
@@ -603,17 +612,11 @@ async fn prepare(
         runtimes: orbit_gateway_core::converge::runtimes_digest(&node)
             .await
             .map_err(db_err)?,
-        station: orbit_gateway_core::converge::station_digest(&node)
-            .await
-            .map_err(db_err)?,
+        station: station.as_ref().map(|id| id.digest()),
+        host_station: station.map(|id| id.sha256),
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
         agent_roles: state.node_states.known_roles(&target.node),
     };
-    let observed = state
-        .presence
-        .is_online(&target.node)
-        .then(|| state.node_states.latest(&target.node))
-        .flatten();
     let agent = state.presence.online_agent(&target.node);
     Ok(Prepared {
         started,
@@ -702,6 +705,7 @@ async fn apply(
         let mut params = role_params(
             target,
             &work.roles,
+            work.host_station,
             full,
             &state.domain_suffix,
             work.fleet_root_ca.as_deref(),
@@ -775,8 +779,19 @@ async fn record_node_outcome(
         return Err(error.map_message(|text| format!("role {role}: {text}")));
     }
     out["roles"] = roles.clone();
-    if let Some(problem) = receipt["provider_cli_problem"].as_str() {
-        out["problems"] = json!([problem]);
+    let problems = ["provider_cli_problem", "host_station_problem"]
+        .into_iter()
+        .filter_map(|field| receipt[field].as_str())
+        .collect::<Vec<_>>();
+    if !problems.is_empty() {
+        out["problems"] = json!(problems);
+    }
+    if let Some(code) = receipt["host_station_error"].as_str() {
+        return Err(JobError::from_parts(
+            format!("standalone Station: {code}"),
+            Some(code.to_owned()),
+            None,
+        ));
     }
     Ok(())
 }
@@ -816,6 +831,7 @@ async fn settle_tools(node: &str, met: &[MetTool]) -> Result<(), JobError> {
 pub(crate) async fn role_params(
     target: &Target,
     roles: &[String],
+    host_station: bool,
     full: bool,
     domain: &str,
     fleet_root_ca: Option<&str>,
@@ -854,7 +870,8 @@ pub(crate) async fn role_params(
                 .collect::<Vec<_>>()
         );
     }
-    if roles.iter().any(|r| r == "app-dev") {
+    let app_dev = roles.iter().any(|r| r == "app-dev");
+    if app_dev {
         params["instances"] = json!(
             db::instances::development_addresses(&target.node)
                 .await
@@ -863,24 +880,29 @@ pub(crate) async fn role_params(
                 .map(|(id, address)| json!({"id": id, "address": address}))
                 .collect::<Vec<_>>()
         );
+    }
+    if (app_dev || host_station) && node.agent && node.platform == "linux" {
         // Mint the ephemeral 35-minute presigned S3 GET URL ONLY at dispatch time inside the
         // sealed `node.converge` payload (never persisted to `operations`, `operation_steps`, or logs).
         // Without an active release at or above the reader-capable floor
         // (`station::STATION_FLOOR_COMMIT`, by commit ancestry) the payload carries no `station`:
         // the agent keeps running existing Instances on their installed Station and refuses to
         // create new ones.
-        if node.agent && node.platform == "linux" {
-            match crate::gateway_release::station::mint_active_station_pin(github_api).await {
-                Ok(station) => params["station"] = json!(station),
-                Err(err) if err.is_unavailable() => {
-                    tracing::warn!(
-                        node = %node.name,
-                        code = err.code(),
-                        "app-dev converge carries no Linux Station pin: {err}"
-                    );
+        match crate::gateway_release::station::mint_active_station_pin(github_api).await {
+            Ok(station) => {
+                params["station"] = json!(station);
+                if host_station {
+                    params["host_station"] = json!(true);
                 }
-                Err(err) => return Err(err.to_string()),
             }
+            Err(err) if !host_station && err.is_unavailable() => {
+                tracing::warn!(
+                    node = %node.name,
+                    code = err.code(),
+                    "app-dev converge carries no Linux Station pin: {err}"
+                );
+            }
+            Err(err) => return Err(err.to_string()),
         }
     }
     Ok(params)

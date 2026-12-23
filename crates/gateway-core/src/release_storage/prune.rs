@@ -247,6 +247,14 @@ pub async fn run_prune_with_config(
             if pins.archive_sha256s.contains(&row.archive_sha256)
                 || (key.is_linux_station()
                     && (pins.station_releases.contains(&row.archive_sha256)
+                        || pins.station_releases.contains(&row.revision)
+                        || pins.station_releases.iter().any(|release| {
+                            // Standalone builds installed before digest directories
+                            // use <version>-station-<12-character commit prefix>.
+                            release.rsplit_once("-station-").is_some_and(|(_, short)| {
+                                short.len() == 12 && row.revision.starts_with(short)
+                            })
+                        })
                         || row
                             .station_identity()
                             .is_some_and(|id| pins.station_digests.contains(&id.digest()))))

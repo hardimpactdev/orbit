@@ -1,6 +1,9 @@
 //! Replay the collector's public KV entry when a Conn Server becomes reachable.
 
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use async_nats::jetstream::{self, kv};
 use futures::{Stream, StreamExt as _};
@@ -19,23 +22,30 @@ enum Scope {
 
 /// Readiness is an edge. With no collector, the next watch replays to everyone.
 #[derive(Clone)]
-pub struct Readiness(broadcast::Sender<Scope>);
+pub struct Readiness {
+    events: broadcast::Sender<Scope>,
+    retries: Arc<Mutex<BTreeMap<String, u64>>>,
+}
 
 impl Default for Readiness {
     fn default() -> Self {
-        Self(broadcast::channel(256).0)
+        Self {
+            events: broadcast::channel(256).0,
+            retries: Default::default(),
+        }
     }
 }
 
 impl Readiness {
     pub(crate) fn node(&self, node: &str) {
-        let _ = self.0.send(Scope::Node(node.to_owned()));
+        let _ = self.events.send(Scope::Node(node.to_owned()));
     }
 
     /// Reconcile a Station upgrade or a VM link opening even if power stayed awake.
     /// A report can only trigger delivery on the reporting node.
     pub(crate) fn reported(
         &self,
+        linux: bool,
         before: Option<&orbit_proto::state::NodeState>,
         now: &orbit_proto::state::NodeState,
     ) {
@@ -43,12 +53,31 @@ impl Readiness {
 
         let guest = |id: u64| {
             if let Ok(id) = i64::try_from(id) {
-                let _ = self.0.send(Scope::Instance(id, Some(now.node.clone())));
+                let _ = self
+                    .events
+                    .send(Scope::Instance(id, Some(now.node.clone())));
             }
         };
         if let Some(station) = &now.station_observation {
             let previous = before.and_then(|report| report.station_observation.as_ref());
-            if station.active.is_some()
+            if linux {
+                // A failed delivery is retried on the next healthy report, even
+                // when the collector revision and the running release are unchanged.
+                let ready = |host: &orbit_proto::station::HostStationObservation| {
+                    host.active.is_some() && host.healthy && host.pending.is_none()
+                };
+                if let Some(host) = station.host.as_ref().filter(|h| ready(h)) {
+                    let retry = self
+                        .retries
+                        .lock()
+                        .expect("catalog retries")
+                        .remove(&now.node)
+                        .is_some();
+                    if retry || previous.and_then(|old| old.host.as_ref()) != Some(host) {
+                        self.host(&now.node);
+                    }
+                }
+            } else if station.active.is_some()
                 && previous.and_then(|old| old.active.as_ref()) != station.active.as_ref()
             {
                 self.host(&now.node);
@@ -74,12 +103,12 @@ impl Readiness {
 
     /// The host registration has committed, including a re-registration of the same server.
     pub fn host(&self, node: &str) {
-        let _ = self.0.send(Scope::Host(node.to_owned()));
+        let _ = self.events.send(Scope::Host(node.to_owned()));
     }
 
     /// A create or wake may still be inside a transaction. Never relay before it commits.
     pub async fn instance(&self, id: i64) {
-        let ready = self.0.clone();
+        let ready = self.events.clone();
         if laravel::db::after_commit(move || async move {
             let _ = ready.send(Scope::Instance(id, None));
             Ok(())
@@ -129,7 +158,7 @@ pub async fn follow(bucket: &str, key: &str) {
 }
 
 async fn serve<E>(state: &AppState, mut entries: impl Stream<Item = Result<kv::Entry, E>> + Unpin) {
-    let mut ready = state.catalog_ready.0.subscribe();
+    let mut ready = state.catalog_ready.events.subscribe();
     let mut current: Option<Arc<ModelCatalog>> = None;
     loop {
         let scope = tokio::select! {
@@ -240,7 +269,21 @@ async fn send_one(
         )
         .await;
     // A peer can return arbitrary error text. Only acknowledge the requested revision.
-    if !answer.is_ok_and(|ack| ack.revision == catalog.revision) {
+    let acknowledged = answer.is_ok_and(|ack| ack.revision == catalog.revision);
+    if instance_id.is_none() {
+        let mut retries = state.catalog_ready.retries.lock().expect("catalog retries");
+        if retries
+            .get(&node)
+            .is_none_or(|revision| *revision <= catalog.revision)
+        {
+            if acknowledged {
+                retries.remove(&node);
+            } else {
+                retries.insert(node.clone(), catalog.revision);
+            }
+        }
+    }
+    if !acknowledged {
         tracing::warn!(%node, instance_id, revision = catalog.revision, "model catalog not acknowledged");
     }
     Ok(())
@@ -435,29 +478,104 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn host_station_replay_retries_until_the_replacement_acknowledges() {
+        use orbit_proto::state::NodeState;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = AtomicUsize::new(0);
+        let agent = Agent::new(move |kind, params| {
+            assert_eq!(kind, kind::MODEL_CATALOG_DELIVER);
+            assert_eq!(params["catalog"], fixture("list"));
+            assert_eq!(params["environment_id"], "local");
+            assert!(!params.to_string().contains("synthetic-admin"));
+            match count.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(orbit_proto::ActionError::coded(
+                    "rpc.unsupported",
+                    "synthetic-private",
+                )),
+                1 => Err(orbit_proto::ActionError::coded(
+                    "conn.unavailable",
+                    "synthetic-private",
+                )),
+                2 => Ok(json!({"revision":6,"applied":true})),
+                3 => Ok(json!({"revision":7,"applied":true})),
+                _ => panic!("duplicate replay"),
+            }
+        });
+        let app = hub(Arc::clone(&agent));
+        app.scope(async || {
+            let state = app.resolve::<AppState>().await;
+            node(&state, "n1", "192.0.2.1").await;
+            host("n1", "local").await;
+            state
+                .presence
+                .test_put(presence::test_beat("n1"), Utc::now());
+            let catalog = serde_json::from_value(fixture("list")).unwrap();
+            let ready = &state.catalog_ready;
+            let mut events = ready.events.subscribe();
+            let mut report: NodeState = serde_json::from_value(json!({
+                "node":"n1","observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                "station_observation":{"install":"missing","host":{"active":"old","healthy":true}}
+            }))
+            .unwrap();
+            deliver(&state, Scope::All, &catalog).await.unwrap();
+            let old = report.clone();
+            let service = report
+                .station_observation
+                .as_mut()
+                .unwrap()
+                .host
+                .as_mut()
+                .unwrap();
+            service.active = Some("new".into());
+            service.healthy = false;
+            ready.reported(true, Some(&old), &report);
+            assert!(events.is_empty());
+            let before = report.clone();
+            report
+                .station_observation
+                .as_mut()
+                .unwrap()
+                .host
+                .as_mut()
+                .unwrap()
+                .healthy = true;
+            ready.reported(true, Some(&before), &report);
+            for _ in 0..3 {
+                let event = events.try_recv().unwrap();
+                assert!(matches!(&event,Scope::Host(name) if name=="n1"));
+                deliver(&state, event, &catalog).await.unwrap();
+                ready.reported(true, Some(&report), &report);
+            }
+            assert!(events.is_empty());
+            assert_eq!(agent.runs().len(), 4);
+        })
+        .await;
+    }
+
     #[test]
     fn model_family_relay_replays_only_on_station_and_vm_readiness_changes() {
         use orbit_proto::{state::NodeState, vm_link::VmObservation};
 
         let ready = Readiness::default();
-        let mut events = ready.0.subscribe();
+        let mut events = ready.events.subscribe();
         let mut report: NodeState = serde_json::from_value(json!({
             "node":"mac", "observed_at":Utc::now(), "roles":{}, "tools":{}, "settings":"",
             "station_observation":{"install":"current","active":"release-1"},
             "vm_observations":{"7":VmObservation::stopped()}
         }))
         .unwrap();
-        ready.reported(None, &report);
+        ready.reported(false, None, &report);
         assert!(matches!(events.try_recv(), Ok(Scope::Host(node)) if node == "mac"));
         let before = report.clone();
         report.vm_observations.insert(7, VmObservation::opened());
-        ready.reported(Some(&before), &report);
+        ready.reported(false, Some(&before), &report);
         assert!(matches!(events.try_recv(), Ok(Scope::Instance(7, Some(node))) if node == "mac"));
         let before = report.clone();
         report.station_observation.as_mut().unwrap().active = Some("release-2".into());
-        ready.reported(Some(&before), &report);
+        ready.reported(false, Some(&before), &report);
         assert!(matches!(events.try_recv(), Ok(Scope::Host(node)) if node == "mac"));
-        ready.reported(Some(&report), &report);
+        ready.reported(false, Some(&report), &report);
         assert!(events.is_empty());
     }
 

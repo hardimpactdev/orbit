@@ -140,6 +140,28 @@ class SettingsTest(unittest.TestCase):
 
 
 class StepTest(unittest.TestCase):
+    def test_standalone_station_binds_only_a_pid_and_owns_its_cleanup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            run = runner.Run(Fleet(), None, Path(folder) / 'evidence', target='gateway')
+            for output in ('', '0', 'bad', '123\n'):
+                with patch.object(run.fleet, 'sh', return_value=subprocess.CompletedProcess([], 0, output, '')) as sh:
+                    if output == '123\n':
+                        station.standalone_station(run, {'as': 'pid'})
+                        self.assertEqual(run.names['pid'], '123')
+                    else:
+                        with self.assertRaises(steps.Infra):
+                            station.standalone_station(run, {'as': 'pid'})
+                setup = sh.call_args.kwargs['stdin_text']
+                cleanup = run.background[-1].stop_cmd
+                marker = setup.split('touch "$home/fixture-')[1].split('"')[0]
+                self.assertRegex(marker, '^[a-f0-9]{32}$')
+                self.assertIn('fixture-' + marker, cleanup)
+                for script in (setup, cleanup):
+                    subprocess.run(['sh', '-n'], input=script, text=True, check=True)
+                for command in ('auth', 'serve'):
+                    body = setup.split(f'cat > "$home/{command}"')[1].split('\n', 1)[1].split('\nEND')[0]
+                    compile(body, command, 'exec')
+
     def run_step(self, fleet, args, folder):
         run = runner.Run(fleet, None, Path(folder) / 'evidence', target='gateway')
         with patch.object(station, 'TARBALL_DIR', Path(folder) / 'tarballs'):

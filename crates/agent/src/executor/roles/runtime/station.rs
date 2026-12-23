@@ -252,12 +252,23 @@ pub(in crate::executor::roles) fn install(
     id: &str,
     archive: &Path,
 ) -> Result<bool, String> {
+    install_into(root, &root.join(DIR_NAME), id, archive)
+}
+
+/// A standalone service has its own release directory. Both installs smoke
+/// test the SDK with Node from the managed runtime when it is available.
+pub(crate) fn install_into(
+    runtime: &Path,
+    releases: &Path,
+    id: &str,
+    archive: &Path,
+) -> Result<bool, String> {
     if !stage::plain_name(id) || !is_station_id(id) {
         return Err(format!(
             "Station id {id:?} is not a valid SHA-256 digest, commit SHA or semver"
         ));
     }
-    let dir = root.join(DIR_NAME).join(id);
+    let dir = releases.join(id);
     let io = |what: &str, error: io::Error| format!("Station {id}: {what}: {error}");
     let existing = match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() => {
@@ -286,7 +297,7 @@ pub(in crate::executor::roles) fn install(
     .map_err(|e| format!("the Station {id} archive does not unpack: {e}"))?;
 
     verify_required_files(stage.path(), id)?;
-    smoke_test(root, stage.path(), id)?;
+    smoke_test(runtime, stage.path(), id)?;
 
     stage::seal(stage.path()).map_err(|e| io("set ownership and modes", e))?;
     stage.publish(existing).map_err(|e| io("publish", e))?;

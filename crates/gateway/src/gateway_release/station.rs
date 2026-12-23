@@ -1,5 +1,5 @@
 //! Automatic Hub Linux Agent Station (`conn-server`) discovery, UpCloud S3 mirroring, max-5
-//! retention pruning, presigned URL minting, and scoped `app-dev` fleet rollout.
+//! retention pruning, presigned URL minting, and scoped Linux Station rollout.
 //!
 //! Architecture & invariants:
 //! - Runs strictly error-isolated, non-blocking, and single-flight coalesced so Station sync
@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
-use orbit_gateway_core::converge::{StationRollout, station_rollout};
+use orbit_gateway_core::converge::{StationRollout, host_station_rollout, station_rollout};
 use orbit_gateway_core::db::{self, Status, activities::NewActivity};
 #[cfg(test)]
 use orbit_gateway_core::locks::ResourceKind;
@@ -68,7 +68,7 @@ const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = MAX_STATION_BYTES.saturating_mul(2);
 const BACKOFF_INITIAL: Duration = Duration::from_secs(60);
 /// Maximum capped backoff between retries for a single node on the same target digest.
 const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
-/// Retry delay when an eligible `app-dev` node is temporarily busy.
+/// Retry delay when an eligible Linux node is temporarily busy.
 const BUSY_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Retry delay after a transient GitHub or S3 error.
 const SOURCE_ERROR_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -896,7 +896,7 @@ pub(crate) struct ReconcileReport {
     pub deferred: Vec<String>,
     /// Nodes whose fresh report cannot show the Station (an unreadable install or an unknown state).
     pub skipped_unknown: Vec<String>,
-    /// Where each eligible `app-dev` node stands against the active Station this pass.
+    /// Where each eligible Linux node stands against the active Station this pass.
     pub states: BTreeMap<String, StationRollout>,
     pub retry_after: Option<Duration>,
     pub errors: Vec<String>,
@@ -906,7 +906,7 @@ pub(crate) struct ReconcileReport {
 }
 
 impl ReconcileReport {
-    /// Whether the active Station has reached every eligible `app-dev` node: each is verified
+    /// Whether the active Station has reached every eligible Linux node: each is verified
     /// current, with no running Instance deferred on an older Station. A matching host digest alone
     /// never completes the rollout.
     pub fn complete(&self) -> bool {
@@ -1121,7 +1121,7 @@ async fn publish_and_prune_linux_station(
     Ok(record)
 }
 
-/// Core injectable discovery + verification + S3 mirror + scoped `app-dev` rollout pass.
+/// Core injectable discovery + verification + S3 mirror + scoped Station rollout pass.
 ///
 /// Pass `fixed_now: None` in production so each stage (publish, prune, node freshness, backoff)
 /// samples a fresh `Utc::now()`, or `Some(ts)` in deterministic tests.
@@ -1384,8 +1384,7 @@ where
         return report;
     }
 
-    // 4. Roll out active Linux Station via scoped `node.converge` (`roles: ["app-dev"]`, `full: false`)
-    //    to online drifted Linux `app-dev` nodes.
+    // 4. One scoped order can advance either consumer or both.
     let nodes = match db::list_nodes(None, i64::MAX as usize).await {
         Ok(nodes) => nodes,
         Err(err) => {
@@ -1398,21 +1397,32 @@ where
     };
 
     for node in nodes {
-        if !node.agent
-            || node.platform != "linux"
-            || !node
-                .roles
-                .iter()
-                .any(|r| r.role == "app-dev" && r.status != "removing")
-        {
+        if !node.agent || node.platform != "linux" {
             continue;
         }
-
+        let app = node
+            .roles
+            .iter()
+            .any(|r| r.role == "app-dev" && r.status != "removing");
         let online = gateway.presence.is_online(&node.name);
-        let observed = online
-            .then(|| gateway.node_states.latest(&node.name))
-            .flatten();
-        let station = station_rollout(&target_digest, observed.as_ref());
+        let last = gateway.node_states.latest(&node.name);
+        let host = host_station_rollout(&identity.sha256, last.as_ref());
+        if !app && host.is_none() {
+            continue;
+        }
+        let observed = last.filter(|_| online);
+        let runtime = app.then(|| station_rollout(&target_digest, observed.as_ref()));
+        let station = if !online {
+            StationRollout::Unknown
+        } else if let Some(work) = runtime.filter(|r| r.needs_converge()) {
+            work
+        } else if let Some(work) = host.filter(|r| r.needs_converge()) {
+            work
+        } else if host == Some(StationRollout::Unknown) {
+            StationRollout::Unknown
+        } else {
+            runtime.unwrap_or(StationRollout::Current)
+        };
         report.states.insert(node.name.clone(), station);
         match station {
             StationRollout::Current => {
@@ -1552,7 +1562,11 @@ where
             }
         }
 
-        let scope = vec!["app-dev".to_owned()];
+        let scope = if runtime.is_some_and(|r| r.needs_converge() || observed.is_none()) {
+            vec!["app-dev".to_owned()]
+        } else {
+            Vec::new()
+        };
         match crate::api::transaction(async || {
             crate::api::converge::admit_node(gateway, &node.name, Some(&scope), false).await
         })
@@ -1577,7 +1591,7 @@ where
                     .expect("station backoff lock")
                     .record_failure(&node.name, &target_digest, current_time(fixed_now));
                 report.errors.push(format!(
-                    "admit scoped app-dev converge for {}: {} ({})",
+                    "admit scoped Station converge for {}: {} ({})",
                     node.name, err.message, err.code
                 ));
                 merge_retry(&mut report.retry_after, delay);
@@ -2426,6 +2440,7 @@ mod tests {
         instances: &[(u64, InstanceStationState, &str)],
     ) -> StationObservation {
         StationObservation {
+            host: None,
             provider_cli_pending: false,
             install,
             active: Some(active.to_owned()),
@@ -2461,6 +2476,161 @@ mod tests {
             async |_| Ok(true),
         )
         .await
+    }
+
+    fn with_standalone_agent() -> Application {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        crate::app::testing_with(|state| {
+            let attempts = AtomicUsize::new(0);
+            let agent = crate::bus::fake::Agent::new_with_node(move |node, kind, params| {
+                assert_eq!(kind, action::NODE_CONVERGE);
+                assert_eq!(node, "solo");
+                let mut receipt = json!({"roles":{}});
+                let mut service = json!({"active":"old","healthy":true});
+                match attempts.fetch_add(1, Ordering::Relaxed) {
+                    0 => {
+                        service["pending"] = json!("busy");
+                        receipt["host_station_problem"] = json!("conn.host_station_busy");
+                    }
+                    1 => {
+                        service["pending"] = json!("failed");
+                        receipt["host_station_error"] = json!("conn.host_station_restart_failed");
+                    }
+                    2 => service["active"] = params["station"]["sha256"].clone(),
+                    _ => panic!("unexpected standalone restart"),
+                }
+                receipt["state"] = json!({
+                    "node":node,"observed_at":Utc::now(),"roles":{},"tools":{},"settings":"",
+                    "station_observation":{"install":"missing","host":service}
+                });
+                Ok(receipt)
+            });
+            state.bus = Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = with_standalone_agent)]
+    async fn host_station_rollout_dispatches_only_reported_linux_services_and_retries(
+        app: Application,
+    ) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        let now = Utc::now();
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        let publication = seed_station_publication(STATION_FLOOR_COMMIT, 'a', 2048, now).await;
+        let identity = publication.station_identity().unwrap();
+        let report = |name: &str, active: &str, busy: bool| {
+            let mut o = observation(StationInstall::Missing, "unused", &[]);
+            o.active = None;
+            o.host = Some(orbit_proto::station::HostStationObservation {
+                active: Some(active.into()),
+                healthy: true,
+                pending: busy.then_some(orbit_proto::station::HostStationPending::Busy),
+            });
+            record_node_observation(&state, name, None, Some(o), now);
+        };
+        for name in ["solo", "absent", "unknown", "offline", "desktop", "current"] {
+            insert_node_with_roles(name, if name == "desktop" { "macos" } else { "linux" }, &[])
+                .await;
+            if name != "offline" {
+                db::record_seal_key(name, &agent.seal_key(name))
+                    .await
+                    .unwrap();
+                crate::presence::test_seen(name, "0.1.0", now)
+                    .await
+                    .unwrap();
+            }
+            match name {
+                "unknown" => {}
+                "absent" => record_node_state(&state, name, None, now),
+                "current" => report(name, &identity.sha256, false),
+                _ => report(name, "old", true),
+            }
+        }
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let first = rollout_pass(&state, &backoff, now).await;
+        assert_eq!(first.admitted_operations.len(), 1);
+        assert_eq!(first.admitted_operations[0].0, "solo");
+        assert_eq!(first.skipped_offline, ["offline"]);
+        assert_eq!(first.skipped_converged, ["current"]);
+        let busy = finished(&state, &first.admitted_operations[0].1.to_string()).await;
+        assert_eq!(busy["status"], "succeeded");
+        assert_eq!(
+            busy["result"]["nodes"]["solo"]["problems"],
+            json!(["conn.host_station_busy"])
+        );
+        let runs = agent.runs();
+        let order = runs
+            .iter()
+            .find(|r| r.kind == action::NODE_CONVERGE)
+            .unwrap();
+        assert_eq!(order.params["roles"], json!([]));
+        assert_eq!(order.params["host_station"], true);
+        assert_eq!(order.params["station"]["sha256"], identity.sha256);
+        assert!(order.params.get("instances").is_none());
+        let after = rollout_pass(&state, &backoff, now + TimeDelta::seconds(1)).await;
+        assert_eq!(after.skipped_backoff, ["solo"]);
+        let retry = rollout_pass(&state, &backoff, now + TimeDelta::minutes(10)).await;
+        assert_eq!(retry.admitted_operations.len(), 1);
+        let failed = finished(&state, &retry.admitted_operations[0].1.to_string()).await;
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(
+            failed["result"]["nodes"]["solo"]["error_code"],
+            "conn.host_station_restart_failed"
+        );
+        let wait = rollout_pass(&state, &backoff, now + TimeDelta::minutes(11)).await;
+        assert_eq!(wait.states["solo"], StationRollout::Failed);
+        assert_eq!(wait.skipped_backoff, ["solo"]);
+        let recovery = rollout_pass(&state, &backoff, now + TimeDelta::minutes(21)).await;
+        assert_eq!(recovery.admitted_operations.len(), 1);
+        let done = finished(&state, &recovery.admitted_operations[0].1.to_string()).await;
+        assert_eq!(done["status"], "succeeded");
+        let quiet = rollout_pass(&state, &backoff, now + TimeDelta::minutes(22)).await;
+        assert!(quiet.admitted_operations.is_empty());
+        assert_eq!(quiet.states["solo"], StationRollout::Current);
+    }
+
+    #[laravel::test(app = with_station_agent)]
+    async fn host_station_rollout_mixed_dispatch_uses_one_pin_for_both_consumers(app: Application) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        let now = Utc::now();
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        let pin = seed_station_publication(STATION_FLOOR_COMMIT, 'a', 2048, now).await;
+        let name = "mixed";
+        insert_node_with_roles(name, "linux", &[("app-dev", "active")]).await;
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "0.1.0", now)
+            .await
+            .unwrap();
+        for (host, runtime) in [(true, true), (false, true), (true, false)] {
+            let release = &pin.archive_sha256;
+            let mut observed = observation(StationInstall::Current, release, &[]);
+            observed.host = Some(orbit_proto::station::HostStationObservation {
+                active: Some(if host { "old".into() } else { release.clone() }),
+                healthy: true,
+                pending: host.then_some(orbit_proto::station::HostStationPending::Busy),
+            });
+            let digest = (!runtime).then(|| pin.station_identity().unwrap().digest());
+            record_node_observation(&state, name, digest, Some(observed), now);
+            let pass = rollout_pass(&state, &Mutex::new(RolloutBackoff::default()), now).await;
+            assert_eq!(pass.admitted_operations.len(), 1);
+            let done = finished(&state, &pass.admitted_operations[0].1.to_string()).await;
+            assert_eq!(done["status"], "succeeded");
+            let runs = agent.runs();
+            let order = runs
+                .iter()
+                .rev()
+                .find(|r| r.kind == action::NODE_CONVERGE)
+                .unwrap();
+            assert_eq!(order.params.get("instances").is_some(), runtime);
+            assert_eq!(order.params["host_station"] == true, host);
+            assert_eq!(order.params["station"]["sha256"], *release);
+        }
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -2566,6 +2736,7 @@ mod tests {
             "dev-missing",
             None,
             Some(StationObservation {
+                host: None,
                 provider_cli_pending: false,
                 install: StationInstall::Missing,
                 active: None,
