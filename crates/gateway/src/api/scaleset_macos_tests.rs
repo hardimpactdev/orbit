@@ -3607,7 +3607,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
             runner_id_b,
             MockRunner {
                 id: runner_id_b,
-                name: "orbit-ci-macos-inflight-1".to_owned(),
+                name: "orbit-ci-nick-inflight-1".to_owned(),
                 scale_set_id: set_id_b,
                 deleted: false,
                 busy: true,

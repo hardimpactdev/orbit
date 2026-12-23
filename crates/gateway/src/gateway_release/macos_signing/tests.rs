@@ -431,7 +431,7 @@ async fn no_public_http_mcp_or_node_action_signing_endpoint_is_exposed(app: Appl
 
     // Generic `node:action` cannot dispatch `macos.app_sign`.
     let action_resp = app
-        .post("/api/v1/nodes/mini/actions")
+        .post(format!("/api/v1/nodes/{SIGNING_HOST}/actions"))
         .with_ip(SERVING_IP)
         .json(json!({"kind": action::MACOS_APP_SIGN, "params": {}}))
         .await;
@@ -875,7 +875,7 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
     assert_eq!(body["error"]["code"], error_code::CALLER_FORBIDDEN);
 
     // Grant only to active gateway (`hub-2`), missing `mini` grant -> refused.
-    db::access::add_grant("nick", "hub-2", Utc::now())
+    db::access::add_grant(OPERATOR_NODE, "hub-2", Utc::now())
         .await
         .expect("grant nick -> hub-2");
     let only_gw = proof_request_builder(&spec, now, &test_signing_key())
@@ -890,8 +890,9 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
     db::access::add_grant(OPERATOR_NODE, SIGNING_HOST, Utc::now())
         .await
         .expect("grant nick -> mini");
-    db::sql("UPDATE nodes SET wireguard_public_key = NULL WHERE name = 'nick'")
+    db::sql("UPDATE nodes SET wireguard_public_key = NULL WHERE name = ?1")
         .expect("clear wg key")
+        .bind(OPERATOR_NODE)
         .update()
         .await
         .expect("clear wg key");
@@ -904,9 +905,10 @@ async fn proof_route_enforces_exact_nick_identity_grants_wg_key_and_no_control_p
     assert_eq!(body["error"]["code"], error_code::CALLER_FORBIDDEN);
 
     // Restore WG key, set platform to `linux` -> refused.
-    db::sql("UPDATE nodes SET wireguard_public_key = ?1, platform = 'linux' WHERE name = 'nick'")
+    db::sql("UPDATE nodes SET wireguard_public_key = ?1, platform = 'linux' WHERE name = ?2")
         .expect("set linux")
         .bind(NICK_WG_KEY)
+        .bind(OPERATOR_NODE)
         .update()
         .await
         .expect("set linux");
