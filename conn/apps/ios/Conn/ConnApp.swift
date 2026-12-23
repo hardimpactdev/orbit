@@ -1,6 +1,38 @@
 import SwiftUI
 
+#if DEBUG && targetEnvironment(simulator)
+// ConnTests runs inside Conn.app. Let XCTest connect without waiting for the
+// primary Rust session, keychain reads or workspace restoration. Tests create
+// their own scoped stores. The app launched by ConnUITests still runs ConnApp.
 @main
+enum SimulatorMain {
+    static let isUnitTestHost = hostsConnTests(bundlePath: ProcessInfo.processInfo.environment["XCTestBundlePath"])
+
+    static func hostsConnTests(bundlePath: String?) -> Bool {
+        guard let bundlePath else { return false }
+        return URL(fileURLWithPath: bundlePath).lastPathComponent == "ConnTests.xctest"
+    }
+
+    @MainActor
+    static func main() {
+        if isUnitTestHost {
+            UnitTestHost.main()
+        } else {
+            ConnApp.main()
+        }
+    }
+
+    private struct UnitTestHost: App {
+        var body: some Scene {
+            WindowGroup { Color.clear }
+        }
+    }
+}
+#endif
+
+#if !DEBUG || !targetEnvironment(simulator)
+@main
+#endif
 struct ConnApp: App {
     @State private var store: CoreStore
     @Environment(\.scenePhase) private var scenePhase
