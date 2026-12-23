@@ -11,6 +11,7 @@ private let width = 2004
 private let height = 2408
 private let fps = 60
 private let frameCount = 120
+private let maxShippingMbps = 30.0
 private let pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
 
 final class EncoderQualityTests: XCTestCase {
@@ -28,14 +29,16 @@ final class EncoderQualityTests: XCTestCase {
     }
 
     func testH264FallbackOpensInHardwareWithNewSettings() throws {
-        _ = try measureScene(.typing, settings: .shipping, codec: .h264)
+        for scene in [Scene.typing, .scrolling] {
+            _ = try measureScene(scene, settings: .shipping(for: .h264), codec: .h264)
+        }
     }
 
     func testHEVCRetinaTextQuality() throws {
         var caughtRegression = false
         for scene in [Scene.typing, .scrolling] {
             let baseline = try measureScene(scene, settings: .baseline)
-            let shipping = try measureScene(scene, settings: .shipping)
+            let shipping = try measureScene(scene, settings: .shipping(for: .hevc))
             let control = try measureScene(scene, settings: .realTimeControl)
             XCTAssertGreaterThanOrEqual(shipping, baseline - 0.5, "\(scene)")
             if control < baseline - 0.5 { caughtRegression = true }
@@ -113,8 +116,15 @@ final class EncoderQualityTests: XCTestCase {
         XCTAssertEqual(samples.count, frameCount / 10)
         let mean = samples.reduce(0, +) / Double(samples.count)
         // Use the media duration, independent of how fast the test runs.
+        let seconds = Double(frameCount) / Double(fps)
+        if case .quality = settings {
+            XCTAssertEqual(encoder.qualityStatus, noErr)
+            XCTAssertTrue(encoder.realTimeEnabled)
+            let mbps = Double(metrics.outputBytes) * 8 / (seconds * 1_000_000)
+            XCTAssertLessThanOrEqual(mbps, maxShippingMbps, "\(codec.rawValue) \(scene) Mbit/s")
+        }
         let stats = try XCTUnwrap(metrics.flushSummary(
-            nowNanos: UInt64(frameCount) * 1_000_000_000 / UInt64(fps),
+            nowNanos: UInt64(seconds * 1_000_000_000),
             hardwareEncoder: encoder.usingHardwareAcceleration, codec: codec
         ))
         print("\(scene) \(settings) PSNR-Y=\(String(format: "%.2f", mean)) dB \(stats)")

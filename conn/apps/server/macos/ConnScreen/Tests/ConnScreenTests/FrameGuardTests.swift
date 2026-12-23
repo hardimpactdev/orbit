@@ -163,6 +163,7 @@ final class FrameGuardTests: XCTestCase {
     func testEncoderDoesNotEmitPeriodicKeyframes() {
         for codec in [VideoCodec.h264, VideoCodec.hevc] {
             let lock = NSLock()
+            let ready = DispatchSemaphore(value: 0)
             var frameCount = 0
             var keyframeCount = 0
             var firstRecord: Data?
@@ -178,6 +179,7 @@ final class FrameGuardTests: XCTestCase {
                     }
                     lock.unlock()
                 }
+                ready.signal()
             }
             XCTAssertEqual(encoder.open(), noErr, "\(codec.rawValue) encoder must open")
             defer { encoder.invalidate() }
@@ -206,6 +208,11 @@ final class FrameGuardTests: XCTestCase {
                 CVPixelBufferUnlockBaseAddress(buffer, [])
                 let pts = CMTime(value: Int64(i), timescale: 60)
                 XCTAssertEqual(encoder.encode(buffer, pts: pts, forceKeyFrame: i == 0), noErr)
+                // As in the pipeline, finish this frame before reusing the buffer
+                // or changing the session's quality for the next frame.
+                guard ready.wait(timeout: .now() + 5) == .success else {
+                    return XCTFail("\(codec.rawValue) stalled on frame \(i)")
+                }
             }
             encoder.completeFrames()
 
