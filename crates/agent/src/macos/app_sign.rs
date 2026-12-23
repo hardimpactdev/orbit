@@ -2606,13 +2606,45 @@ pub(crate) fn is_arm64_macho(bytes: &[u8]) -> bool {
         && u32_le(bytes, 4) == Some(0x0100_000c)
 }
 
-/// Thin 64-bit little-endian arm64 `MH_EXECUTE` Mach-O (`CPU_SUBTYPE_ARM64_ALL`), matching
-/// [`retained_layout`].
-fn is_arm64_macho_execute(bytes: &[u8]) -> bool {
+/// Expected Mach-O `mach_header_64.filetype` for thin arm64 binaries verified during signing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExpectedMachoFileType {
+    /// `MH_EXECUTE` (`2`): main app executables, `.appex` / nested `.app` executables, helper
+    /// executables, and standalone signed binaries.
+    Execute,
+    /// `MH_DYLIB` (`6`): dynamic shared library helpers (`HelperKind::Dylib`).
+    Dylib,
+}
+
+impl ExpectedMachoFileType {
+    pub(super) const fn raw(self) -> u32 {
+        match self {
+            Self::Execute => 2,
+            Self::Dylib => 6,
+        }
+    }
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Execute => "MH_EXECUTE",
+            Self::Dylib => "MH_DYLIB",
+        }
+    }
+}
+
+/// Thin 64-bit little-endian arm64 Mach-O (`CPU_SUBTYPE_ARM64_ALL`) matching `expected` filetype,
+/// consistent with [`retained_layout_for`].
+pub(super) fn is_arm64_macho_filetype(bytes: &[u8], expected: ExpectedMachoFileType) -> bool {
     bytes.len() >= 32
         && is_arm64_macho(bytes)
         && u32_le(bytes, 8) == Some(0)
-        && u32_le(bytes, 12) == Some(2)
+        && u32_le(bytes, 12) == Some(expected.raw())
+}
+
+/// Thin 64-bit little-endian arm64 `MH_EXECUTE` Mach-O (`CPU_SUBTYPE_ARM64_ALL`), matching
+/// [`retained_layout_for`].
+fn is_arm64_macho_execute(bytes: &[u8]) -> bool {
+    is_arm64_macho_filetype(bytes, ExpectedMachoFileType::Execute)
 }
 
 /// Hard-capped byte reader preventing gzip bombs from decompressing past `remaining` bytes.
@@ -3682,7 +3714,10 @@ struct RetainedLayout {
     padding_start: usize,
 }
 
-fn retained_layout(pair: ExecutablePair<'_>) -> Option<RetainedLayout> {
+fn retained_layout_for(
+    pair: ExecutablePair<'_>,
+    expected_type: ExpectedMachoFileType,
+) -> Option<RetainedLayout> {
     const PAGE: usize = 16_384;
     const PAGE_U64: u64 = 16_384;
     const TEXT_NAME: [u8; 16] = *b"__TEXT\0\0\0\0\0\0\0\0\0\0";
@@ -3693,8 +3728,7 @@ fn retained_layout(pair: ExecutablePair<'_>) -> Option<RetainedLayout> {
     if file.len() < 32
         || !is_arm64_macho(file)
         || u32_le(file, 8) != Some(0) // CPU_SUBTYPE_ARM64_ALL
-        || u32_le(file, 12) != Some(2)
-    // MH_EXECUTE
+        || u32_le(file, 12) != Some(expected_type.raw())
     {
         return None;
     }
@@ -3840,23 +3874,27 @@ fn retained_layout(pair: ExecutablePair<'_>) -> Option<RetainedLayout> {
 }
 
 /// Compares unsigned and signed executables after `codesign --remove-signature`, always proving
-/// that both stripped outputs derive byte-for-byte from their immutable originals (preserving
-/// Station's exact byte-level checks in `conn/apps/server/tools/release/release-lib.mjs:486`).
-fn same_executable(unsigned: ExecutablePair<'_>, signed: ExecutablePair<'_>) -> bool {
+/// that both stripped outputs derive byte-for-byte from their immutable originals and match
+/// `expected_type` (`MH_EXECUTE` or `MH_DYLIB`).
+fn same_executable_for(
+    unsigned: ExecutablePair<'_>,
+    signed: ExecutablePair<'_>,
+    expected_type: ExpectedMachoFileType,
+) -> bool {
     let a = unsigned.stripped;
     let b = signed.stripped;
-    if a.len() != b.len() || a.len() < 32 || !is_arm64_macho(a) {
+    if a.len() != b.len() || !is_arm64_macho_filetype(a, expected_type) {
         return false;
     }
     // Always prove `signed.stripped` was produced from the immutable `signed.original` by removing
     // only `LC_CODE_SIGNATURE`, preventing a substituted `compare/` file from forging `a == b`.
-    let Some(candidate) = retained_layout(signed) else {
+    let Some(candidate) = retained_layout_for(signed, expected_type) else {
         return false;
     };
     let linker = if unsigned.original == unsigned.stripped {
         None
     } else {
-        let Some(layout) = retained_layout(unsigned) else {
+        let Some(layout) = retained_layout_for(unsigned, expected_type) else {
             return false;
         };
         Some(layout)
@@ -3900,17 +3938,23 @@ fn same_executable(unsigned: ExecutablePair<'_>, signed: ExecutablePair<'_>) -> 
     a.get(0..offset) == b.get(0..offset) && a.get(offset + 8..) == b.get(offset + 8..)
 }
 
+#[cfg(test)]
+fn same_executable(unsigned: ExecutablePair<'_>, signed: ExecutablePair<'_>) -> bool {
+    same_executable_for(unsigned, signed, ExpectedMachoFileType::Execute)
+}
+
 /// Verifies every signed executable (main binary + every approved helper) matches its immutable
 /// unsigned baseline byte-for-byte after `codesign --remove-signature` (modulo proven
-/// `__LINKEDIT.vmsize` page rounding). All mutable copies and `chmod`s run as `primary_user`.
-fn verify_signed_executables(
+/// `__LINKEDIT.vmsize` page rounding), enforcing each target's expected Mach-O `filetype`
+/// (`MH_EXECUTE` vs `MH_DYLIB`). All mutable copies and `chmod`s run as `primary_user`.
+fn verify_signed_executables_typed(
     tools: ToolContext<'_>,
     scratch: &SigningScratch,
     baseline: &BTreeMap<String, TreeEntry>,
     verified: &BTreeMap<String, TreeEntry>,
-    executables: &[String],
+    executables: &[(String, ExpectedMachoFileType)],
 ) -> Result<(), ActionError> {
-    for (idx, rel) in executables.iter().enumerate() {
+    for (idx, (rel, expected_type)) in executables.iter().enumerate() {
         let Some(TreeEntry {
             kind:
                 EntryKind::File {
@@ -4033,7 +4077,7 @@ fn verify_signed_executables(
                 )
             })?;
 
-        if !same_executable(
+        if !same_executable_for(
             ExecutablePair {
                 original: &unsigned_orig,
                 stripped: &unsigned_stripped,
@@ -4042,6 +4086,7 @@ fn verify_signed_executables(
                 original: &signed_orig,
                 stripped: &signed_stripped,
             },
+            *expected_type,
         ) {
             return Err(ActionError::coded(
                 error_code::VERIFY_FAILED,
@@ -4050,6 +4095,22 @@ fn verify_signed_executables(
         }
     }
     Ok(())
+}
+
+/// Verifies every signed executable matches its immutable unsigned baseline as an `MH_EXECUTE`
+/// binary after `codesign --remove-signature` (modulo proven `__LINKEDIT.vmsize` page rounding).
+fn verify_signed_executables(
+    tools: ToolContext<'_>,
+    scratch: &SigningScratch,
+    baseline: &BTreeMap<String, TreeEntry>,
+    verified: &BTreeMap<String, TreeEntry>,
+    executables: &[String],
+) -> Result<(), ActionError> {
+    let typed: Vec<(String, ExpectedMachoFileType)> = executables
+        .iter()
+        .map(|rel| (rel.clone(), ExpectedMachoFileType::Execute))
+        .collect();
+    verify_signed_executables_typed(tools, scratch, baseline, verified, &typed)
 }
 
 /// Parsed top-level keys plus `<string>` and `<integer>` values (and optional
@@ -6150,8 +6211,24 @@ mod tests {
 
     /// Builds a structurally valid thin arm64 `MH_EXECUTE` Mach-O with `__TEXT`, `__LINKEDIT`,
     /// and a trailing `LC_CODE_SIGNATURE` SuperBlob (`0xfade_0cc0`), matching Apple's linker
-    /// layout so both `same_executable` and `retained_layout` exercise real Mach-O parsing.
+    /// layout so both `same_executable_for` and `retained_layout_for` exercise real Mach-O parsing.
     fn build_arm64_macho(code_tag: &[u8], sig_payload: &[u8], extra_sig_pad: usize) -> Vec<u8> {
+        build_arm64_macho_with_type(
+            ExpectedMachoFileType::Execute,
+            code_tag,
+            sig_payload,
+            extra_sig_pad,
+        )
+    }
+
+    /// Builds a structurally valid thin arm64 Mach-O (`MH_EXECUTE` or `MH_DYLIB`) with `__TEXT`,
+    /// `__LINKEDIT`, and a trailing `LC_CODE_SIGNATURE` SuperBlob (`0xfade_0cc0`).
+    fn build_arm64_macho_with_type(
+        filetype: ExpectedMachoFileType,
+        code_tag: &[u8],
+        sig_payload: &[u8],
+        extra_sig_pad: usize,
+    ) -> Vec<u8> {
         let linkedit_payload = b"linkedit-symtab-data";
         let stripped_len = PAGE + linkedit_payload.len();
         let sig_offset = (stripped_len + 15) & !15;
@@ -6160,13 +6237,17 @@ mod tests {
         let total_len = sig_offset + sig_size;
         let linkedit_filesize = total_len - PAGE;
         let linkedit_vmsize = linkedit_filesize.div_ceil(PAGE) * PAGE;
+        let text_vmaddr: u64 = match filetype {
+            ExpectedMachoFileType::Execute => 0x1_0000_0000,
+            ExpectedMachoFileType::Dylib => 0,
+        };
 
         let mut buf = vec![0u8; total_len];
         // mach_header_64 (32 bytes)
         buf[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
         buf[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
         buf[8..12].copy_from_slice(&0u32.to_le_bytes()); // CPU_SUBTYPE_ARM64_ALL
-        buf[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        buf[12..16].copy_from_slice(&filetype.raw().to_le_bytes());
         buf[16..20].copy_from_slice(&3u32.to_le_bytes()); // ncmds
         buf[20..24].copy_from_slice(&(72u32 + 72 + 16).to_le_bytes()); // sizeofcmds
 
@@ -6175,7 +6256,7 @@ mod tests {
         buf[text_cmd..text_cmd + 4].copy_from_slice(&0x19u32.to_le_bytes());
         buf[text_cmd + 4..text_cmd + 8].copy_from_slice(&72u32.to_le_bytes());
         buf[text_cmd + 8..text_cmd + 14].copy_from_slice(b"__TEXT");
-        buf[text_cmd + 24..text_cmd + 32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        buf[text_cmd + 24..text_cmd + 32].copy_from_slice(&text_vmaddr.to_le_bytes());
         buf[text_cmd + 32..text_cmd + 40].copy_from_slice(&(PAGE as u64).to_le_bytes());
         buf[text_cmd + 40..text_cmd + 48].copy_from_slice(&0u64.to_le_bytes());
         buf[text_cmd + 48..text_cmd + 56].copy_from_slice(&(PAGE as u64).to_le_bytes());
@@ -6187,8 +6268,7 @@ mod tests {
         buf[le_cmd..le_cmd + 4].copy_from_slice(&0x19u32.to_le_bytes());
         buf[le_cmd + 4..le_cmd + 8].copy_from_slice(&72u32.to_le_bytes());
         buf[le_cmd + 8..le_cmd + 18].copy_from_slice(b"__LINKEDIT");
-        buf[le_cmd + 24..le_cmd + 32]
-            .copy_from_slice(&(0x1_0000_0000u64 + PAGE as u64).to_le_bytes());
+        buf[le_cmd + 24..le_cmd + 32].copy_from_slice(&(text_vmaddr + PAGE as u64).to_le_bytes());
         buf[le_cmd + 32..le_cmd + 40].copy_from_slice(&(linkedit_vmsize as u64).to_le_bytes());
         buf[le_cmd + 40..le_cmd + 48].copy_from_slice(&(PAGE as u64).to_le_bytes());
         buf[le_cmd + 48..le_cmd + 56].copy_from_slice(&(linkedit_filesize as u64).to_le_bytes());
@@ -6276,6 +6356,10 @@ mod tests {
 
     fn fake_macho(tag: &[u8]) -> Vec<u8> {
         build_arm64_macho(tag, b"linker-adhoc-sig", 0)
+    }
+
+    fn fake_dylib(tag: &[u8]) -> Vec<u8> {
+        build_arm64_macho_with_type(ExpectedMachoFileType::Dylib, tag, b"linker-adhoc-sig", 0)
     }
 
     fn sha256_bytes(bytes: &[u8]) -> String {
@@ -12377,7 +12461,7 @@ bundle_rel_dest = "Contents/PlugIns/AcmeExt.appex/Contents/embedded.provisionpro
 </dict></plist>"#
         );
         let main_exe = fake_macho(b"acme-main-bin");
-        let dylib_bin = fake_macho(b"acme-dylib-bin");
+        let dylib_bin = fake_dylib(b"acme-dylib-bin");
         let ext_exe = fake_macho(b"acme-ext-bin");
 
         let build_fixture =
@@ -12613,5 +12697,412 @@ bundle_rel_dest = "Contents/PlugIns/AcmeExt.appex/Contents/embedded.provisionpro
             1,
             "only outer valid Info.plist may invoke plutil; duplicate helper Info.plist must fail BEFORE plutil"
         );
+    }
+
+    #[test]
+    fn same_executable_for_supports_arm64_dylib_and_enforces_filetype() {
+        // 1. Ad-hoc linker-signed MH_DYLIB baseline re-signed across a 16 KiB __LINKEDIT.vmsize
+        // page boundary passes when ExpectedMachoFileType::Dylib is expected.
+        let linker_dylib =
+            build_arm64_macho_with_type(ExpectedMachoFileType::Dylib, b"acme-dylib", b"adhoc", 0);
+        let linker_dylib_stripped = strip_arm64_macho(&linker_dylib);
+        let signed_dylib_page_bump = resign_arm64_macho(&linker_dylib, &vec![0x42u8; PAGE + 64]);
+        let signed_dylib_stripped = strip_arm64_macho(&signed_dylib_page_bump);
+        assert_ne!(
+            linker_dylib_stripped, signed_dylib_stripped,
+            "fixture must cross a 16 KiB __LINKEDIT.vmsize page boundary"
+        );
+        assert!(
+            same_executable_for(
+                ExecutablePair {
+                    original: &linker_dylib,
+                    stripped: &linker_dylib_stripped,
+                },
+                ExecutablePair {
+                    original: &signed_dylib_page_bump,
+                    stripped: &signed_dylib_stripped,
+                },
+                ExpectedMachoFileType::Dylib,
+            ),
+            "ad-hoc linker-signed MH_DYLIB with __LINKEDIT page rounding must pass"
+        );
+
+        // 2. Stripped-unsigned MH_DYLIB baseline (unsigned.original == unsigned.stripped) re-signed
+        // cleanly, both within one page and across a 16 KiB __LINKEDIT.vmsize page boundary.
+        let unsigned_dylib = linker_dylib_stripped.clone();
+        let signed_from_unsigned_small = resign_arm64_macho(&unsigned_dylib, b"dev-id-sig");
+        let signed_from_unsigned_large =
+            resign_arm64_macho(&unsigned_dylib, &vec![0x55u8; PAGE + 128]);
+        for (label, signed) in [
+            ("same-page", signed_from_unsigned_small),
+            ("page-boundary-bump", signed_from_unsigned_large),
+        ] {
+            let stripped = strip_arm64_macho(&signed);
+            assert!(
+                same_executable_for(
+                    ExecutablePair {
+                        original: &unsigned_dylib,
+                        stripped: &unsigned_dylib,
+                    },
+                    ExecutablePair {
+                        original: &signed,
+                        stripped: &stripped,
+                    },
+                    ExpectedMachoFileType::Dylib,
+                ),
+                "stripped-unsigned MH_DYLIB ({label}) must pass"
+            );
+        }
+
+        // 3. MH_DYLIB is rejected when MH_EXECUTE is expected.
+        assert!(
+            !same_executable_for(
+                ExecutablePair {
+                    original: &linker_dylib,
+                    stripped: &linker_dylib_stripped,
+                },
+                ExecutablePair {
+                    original: &signed_dylib_page_bump,
+                    stripped: &signed_dylib_stripped,
+                },
+                ExpectedMachoFileType::Execute,
+            ),
+            "MH_DYLIB must be rejected when MH_EXECUTE is expected"
+        );
+
+        // 4. MH_EXECUTE is rejected when MH_DYLIB is expected.
+        let linker_exe = build_arm64_macho(b"acme-exec", b"adhoc", 0);
+        let signed_exe = resign_arm64_macho(&linker_exe, b"dev-id-sig");
+        assert!(
+            !same_executable_for(
+                ExecutablePair {
+                    original: &linker_exe,
+                    stripped: &strip_arm64_macho(&linker_exe),
+                },
+                ExecutablePair {
+                    original: &signed_exe,
+                    stripped: &strip_arm64_macho(&signed_exe),
+                },
+                ExpectedMachoFileType::Dylib,
+            ),
+            "MH_EXECUTE must be rejected when MH_DYLIB is expected"
+        );
+
+        // 5. Byte tampering outside LC_CODE_SIGNATURE on an MH_DYLIB is rejected.
+        let mut tampered_dylib = signed_dylib_page_bump.clone();
+        tampered_dylib[256] ^= 0x01;
+        assert!(
+            !same_executable_for(
+                ExecutablePair {
+                    original: &linker_dylib,
+                    stripped: &linker_dylib_stripped,
+                },
+                ExecutablePair {
+                    original: &tampered_dylib,
+                    stripped: &strip_arm64_macho(&tampered_dylib),
+                },
+                ExpectedMachoFileType::Dylib,
+            ),
+            "MH_DYLIB with a flipped __TEXT byte must be rejected"
+        );
+
+        // 6. Forged non-zero trailing SuperBlob padding on an MH_DYLIB is rejected.
+        let padded_dylib =
+            build_arm64_macho_with_type(ExpectedMachoFileType::Dylib, b"acme-dylib", b"adhoc", 32);
+        let mut forged_pad_dylib = build_arm64_macho_with_type(
+            ExpectedMachoFileType::Dylib,
+            b"acme-dylib",
+            &vec![0x77u8; PAGE],
+            32,
+        );
+        let last = forged_pad_dylib.len() - 1;
+        forged_pad_dylib[last] = 0xAA;
+        assert!(
+            !same_executable_for(
+                ExecutablePair {
+                    original: &padded_dylib,
+                    stripped: &strip_arm64_macho(&padded_dylib),
+                },
+                ExecutablePair {
+                    original: &forged_pad_dylib,
+                    stripped: &strip_arm64_macho(&forged_pad_dylib),
+                },
+                ExpectedMachoFileType::Dylib,
+            ),
+            "MH_DYLIB with forged trailing SuperBlob padding must be rejected"
+        );
+    }
+
+    #[test]
+    fn generic_policy_signs_dylib_helper_and_rejects_macho_filetype_mismatch() {
+        let policy_toml = format!(
+            r#"
+schema = 1
+[identity]
+team_id = "{TEST_TEAM_ID}"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+icon_name = "AcmeIcon"
+commit_plist_key = "AcmeSourceCommit"
+helper_layouts = [["acme-dylib", "acme-helper"]]
+
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+
+[[bundles.helpers]]
+id = "acme-dylib"
+kind = "dylib"
+executable_rel_path = "Contents/Frameworks/libacme.dylib"
+identifier = "com.example.acme.libacme"
+
+[[bundles.helpers]]
+id = "acme-helper"
+kind = "macho"
+executable_rel_path = "Contents/MacOS/acme-helper"
+identifier = "com.example.acme.helper"
+"#
+        );
+        let policy = parse_signing_policy_fixture(&policy_toml);
+        let host = generic_signing_host(policy, None);
+
+        let app_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleExecutable</key><string>acme-app</string>
+  <key>CFBundleIconFile</key><string>AcmeIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>AcmeSourceCommit</key><string>{SAMPLE_COMMIT}</string>
+</dict></plist>"#
+        );
+
+        let build_fixture =
+            |main_bytes: &[u8], dylib_bytes: &[u8], dylib_mode: u32, helper_bytes: &[u8]| {
+                build_zip(&[
+                    ZipFixtureEntry {
+                        path: "Acme.app/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/MacOS/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Frameworks/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Resources/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Info.plist",
+                        unix_mode: 0o100_644,
+                        data: app_plist.as_bytes(),
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Resources/AcmeIcon.icns",
+                        unix_mode: 0o100_644,
+                        data: b"icns-acme",
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/MacOS/acme-app",
+                        unix_mode: 0o100_755,
+                        data: main_bytes,
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Frameworks/libacme.dylib",
+                        unix_mode: dylib_mode,
+                        data: dylib_bytes,
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/MacOS/acme-helper",
+                        unix_mode: 0o100_755,
+                        data: helper_bytes,
+                    },
+                ])
+            };
+
+        let make_order = |zip_bytes: &[u8]| {
+            serde_json::json!({
+                "bundle": "acme-app",
+                "helpers": ["acme-dylib", "acme-helper"],
+                "expected_bundle_id": "com.example.acme",
+                "release_version": SAMPLE_VERSION,
+                "source_commit": SAMPLE_COMMIT,
+                "input": {
+                    "object": "sign-in-00000001",
+                    "sha256": sha256_bytes(zip_bytes),
+                    "bytes": zip_bytes.len(),
+                },
+                "output_object": "sign-out-0000001",
+            })
+        };
+
+        let main_exe = fake_macho(b"acme-main");
+        let helper_exe = fake_macho(b"acme-helper");
+        let linker_dylib = fake_dylib(b"acme-dylib");
+        let unsigned_dylib = strip_arm64_macho(&linker_dylib);
+
+        // 1. Positive end-to-end signing + verification with both ad-hoc linker-signed (0o644) and
+        // stripped-unsigned (0o755) MH_DYLIB helpers.
+        for (label, dylib_bytes, mode) in [
+            ("linker-signed 0o644", linker_dylib.as_slice(), 0o100_644),
+            (
+                "stripped-unsigned 0o755",
+                unsigned_dylib.as_slice(),
+                0o100_755,
+            ),
+        ] {
+            let valid_zip = build_fixture(&main_exe, dylib_bytes, mode, &helper_exe);
+            let objects = FakeObjects::with_input("sign-in-00000001", valid_zip.clone());
+            let runner = FakeRunner::new();
+            let res = run(&host, &objects, &runner, &make_order(&valid_zip))
+                .unwrap_or_else(|e| panic!("valid MH_DYLIB fixture ({label}) must sign: {e}"));
+            let receipt: AppSignReceipt = serde_json::from_value(res).expect("valid receipt");
+            assert_eq!(receipt.signed_helpers.len(), 2);
+            assert!(
+                objects.out_bucket.borrow().contains_key("sign-out-0000001"),
+                "signed archive must be uploaded ({label})"
+            );
+        }
+
+        // 2. Negative: MH_EXECUTE placed in a `kind = "dylib"` slot fails closed before codesign.
+        let wrong_dylib_zip = build_fixture(&main_exe, &helper_exe, 0o100_644, &helper_exe);
+        let objects = FakeObjects::with_input("sign-in-00000001", wrong_dylib_zip.clone());
+        let runner = FakeRunner::new();
+        let err = run(&host, &objects, &runner, &make_order(&wrong_dylib_zip))
+            .expect_err("MH_EXECUTE in kind=\"dylib\" slot must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(runner.signed_order.borrow().is_empty());
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 3. Negative: MH_DYLIB placed in the main executable (`MH_EXECUTE`) slot fails closed.
+        let dylib_as_main_zip = build_fixture(&linker_dylib, &linker_dylib, 0o100_644, &helper_exe);
+        let objects = FakeObjects::with_input("sign-in-00000001", dylib_as_main_zip.clone());
+        let runner = FakeRunner::new();
+        let err = run(&host, &objects, &runner, &make_order(&dylib_as_main_zip))
+            .expect_err("MH_DYLIB in main executable slot must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(runner.signed_order.borrow().is_empty());
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 4. Negative: MH_DYLIB placed in a `kind = "macho"` (`MH_EXECUTE`) helper slot fails closed.
+        let dylib_as_helper_zip = build_fixture(&main_exe, &linker_dylib, 0o100_644, &linker_dylib);
+        let objects = FakeObjects::with_input("sign-in-00000001", dylib_as_helper_zip.clone());
+        let runner = FakeRunner::new();
+        let err = run(&host, &objects, &runner, &make_order(&dylib_as_helper_zip))
+            .expect_err("MH_DYLIB in kind=\"macho\" slot must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(runner.signed_order.borrow().is_empty());
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 5. Negative: tampering executable bytes during signing on a dylib bundle fails post-sign.
+        let valid_zip = build_fixture(&main_exe, &linker_dylib, 0o100_644, &helper_exe);
+        let objects = FakeObjects::with_input("sign-in-00000001", valid_zip.clone());
+        let runner = FakeRunner::with_faults(Faults {
+            tamper_executable_code_on_sign: true,
+            ..Faults::default()
+        });
+        let err = run(&host, &objects, &runner, &make_order(&valid_zip))
+            .expect_err("tampered Mach-O during signing must fail verification");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // 6. Direct post-sign defense-in-depth: `verify_signed_executables_typed` rejects swapped
+        // filetypes even when both baseline and signed pairs are internally consistent.
+        let user = host.primary_user.as_ref().unwrap();
+        let scratch = SigningScratch::new_simulated(user.clone()).unwrap();
+        fs::create_dir(&scratch.compare_dir).unwrap();
+        let tools = ToolContext {
+            runner: &FakeRunner::new(),
+            user,
+            tmp_dir: &scratch.tmp_dir,
+        };
+        let signed_main = resign_arm64_macho(&main_exe, b"dev-id-sig");
+        let signed_dylib = resign_arm64_macho(&linker_dylib, &vec![0x42u8; PAGE + 64]);
+        for (name, bytes) in [
+            ("baseline-exe-0", main_exe.as_slice()),
+            ("baseline-exe-1", linker_dylib.as_slice()),
+            ("signed-exe-0", signed_main.as_slice()),
+            ("signed-exe-1", signed_dylib.as_slice()),
+        ] {
+            let mut f = scratch.create_in_file(name).unwrap();
+            f.write_all(bytes).unwrap();
+            scratch.seal_in_file_fd(&f).unwrap();
+        }
+        let file_entry = |bytes: &[u8], mode: u32| TreeEntry {
+            kind: EntryKind::File {
+                size: bytes.len() as u64,
+                sha256: sha256_bytes(bytes),
+                is_macho: true,
+                is_arm64_macho: true,
+            },
+            mode,
+        };
+        let main_rel = "Contents/MacOS/acme-app".to_owned();
+        let dylib_rel = "Contents/Frameworks/libacme.dylib".to_owned();
+        let baseline = BTreeMap::from([
+            (main_rel.clone(), file_entry(&main_exe, 0o755)),
+            (dylib_rel.clone(), file_entry(&linker_dylib, 0o644)),
+        ]);
+        let verified = BTreeMap::from([
+            (main_rel.clone(), file_entry(&signed_main, 0o755)),
+            (dylib_rel.clone(), file_entry(&signed_dylib, 0o644)),
+        ]);
+
+        // Matching types pass.
+        verify_signed_executables_typed(
+            tools,
+            &scratch,
+            &baseline,
+            &verified,
+            &[
+                (main_rel.clone(), ExpectedMachoFileType::Execute),
+                (dylib_rel.clone(), ExpectedMachoFileType::Dylib),
+            ],
+        )
+        .expect("matching Execute + Dylib targets must verify");
+
+        // Swapped types fail closed with VERIFY_FAILED.
+        let swapped_err = verify_signed_executables_typed(
+            tools,
+            &scratch,
+            &baseline,
+            &verified,
+            &[
+                (main_rel.clone(), ExpectedMachoFileType::Execute),
+                (dylib_rel.clone(), ExpectedMachoFileType::Execute),
+            ],
+        )
+        .expect_err("MH_DYLIB verified as Execute must fail closed");
+        assert_eq!(swapped_err.code(), error_code::VERIFY_FAILED);
+
+        let swapped_err2 = verify_signed_executables_typed(
+            tools,
+            &scratch,
+            &baseline,
+            &verified,
+            &[
+                (main_rel, ExpectedMachoFileType::Dylib),
+                (dylib_rel, ExpectedMachoFileType::Dylib),
+            ],
+        )
+        .expect_err("MH_EXECUTE verified as Dylib must fail closed");
+        assert_eq!(swapped_err2.code(), error_code::VERIFY_FAILED);
     }
 }
