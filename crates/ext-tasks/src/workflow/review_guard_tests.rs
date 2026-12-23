@@ -67,6 +67,7 @@ pub(super) async fn run_check(task: i64) -> Option<Refusal> {
     let pending = pending_check(task).await.unwrap().expect("a pending check");
     let refused = check::refusal(task, &pending).await.unwrap();
     let result = Ok(Checked {
+        objective_results: vec![],
         exit_code: i64::from(refused.is_some()),
         output: refused.unwrap_or("ok").into(),
         report: None,
@@ -87,6 +88,7 @@ pub(super) async fn run_check(task: i64) -> Option<Refusal> {
     }))
     .await
     .unwrap()
+    .0
 }
 
 /// The reviewer answers in run `run` with `verdict`.
@@ -240,6 +242,7 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
     deliver(same.id, "d1", &a).await;
     let pending = pending_check(same.id).await.unwrap().unwrap();
     let failed = Ok(Checked {
+        objective_results: vec![],
         exit_code: 1,
         output: "tests failed".into(),
         report: None,
@@ -260,6 +263,7 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
     deliver(same.id, "d2", &a).await;
     let pending = pending_check(same.id).await.unwrap().unwrap();
     let failed = Ok(Checked {
+        objective_results: vec![],
         exit_code: 1,
         output: "tests failed again".into(),
         report: None,
@@ -289,6 +293,7 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
         deliver(distinct.id, &format!("d-{n}"), &c).await;
         let pending = pending_check(distinct.id).await.unwrap().unwrap();
         let failed = Ok(Checked {
+            objective_results: vec![],
             exit_code: 1,
             output: format!("failure {n}"),
             report: None,
@@ -311,6 +316,7 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
     deliver(distinct.id, "d-4", &fourth).await;
     let pending = pending_check(distinct.id).await.unwrap().unwrap();
     let failed = Ok(Checked {
+        objective_results: vec![],
         exit_code: 1,
         output: "failure 4".into(),
         report: None,
@@ -711,6 +717,7 @@ async fn task_start_after_an_exhausted_repair_streak_sends_a_new_implementer_tur
         deliver(group.id, &format!("deliver-{n}"), &a).await;
         let pending = pending_check(group.id).await.unwrap().unwrap();
         let failed = Ok(Checked {
+            objective_results: vec![],
             exit_code: 1,
             output: "tests failed".into(),
             report: None,

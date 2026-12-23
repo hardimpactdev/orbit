@@ -38,18 +38,18 @@ sequenceDiagram
     else opt-in recovery from initial dispatch_failed
       G->>I: Verify clean checkout and baseline<br/>instance.check · no command · starting_commit
       %%> What it does:
-      %%> - calls the existing isolated `instance.check` with `command: null` and `merge_round` pinned to `starting_commit` to verify the reserved branch, exact `HEAD == candidate_commit`, clean work tree, and strict ancestry from `starting_commit` without running any Project command
+      %%> - calls the existing isolated `instance.check` with `command: null` and `merge_round` pinned to `starting_commit` to verify the reserved branch, exact `HEAD == candidate_commit`, clean work tree, and strict ancestry from `starting_commit` without running Project or objective commands
       %%> - refuses mismatched, dirty, wrong-branch, detached, or non-descendant checkouts (`409 tasks.recovery_checkout_mismatch`) without mutating workflow state
       G->>D: Recheck exact state under lock and transition to checking<br/>finished_commit · recovered_request_id · Step Checking · agent done · task.updated
       %%> What it does:
       %%> - commits no synthetic delivery receipt, turn, or run; keeps `turns: 0` and records `recovered_request_id` for idempotent retry matching
-      G->>I: Start guarded Project check<br/>tasks.check on candidate_commit
+      G->>I: Start guarded candidate check<br/>tasks.check on candidate_commit
       G-->>C: Operation succeeded<br/>task_id · candidate_commit · check_operation_id · already_finishing false
     else idle with one valid delivery candidate
       G->>D: Transition permanently to checking<br/>finished_commit · Step Checking · agent done · task.updated
-      G->>I: Start guarded Project check<br/>tasks.check on candidate_commit
+      G->>I: Start guarded candidate check<br/>tasks.check on candidate_commit
       %%> What it does:
-      %%> - verifies the clean checkout at `candidate_commit`, runs `task_check`, then hands the checked commit to an independent reviewer agent and the existing pull request and merge policy
+      %%> - verifies the clean checkout at `candidate_commit`, runs the configured Project and objective commands, then hands the checked commit to an independent reviewer agent and the existing pull request and merge policy
       %%> - the candidate is the latest turn's delivery receipt commit; once finishing, `task:turn` refuses `409 tasks.already_finishing`, so no later edit reaches the reviewed commit
       %%> - publication and merge follow the Project's policy unchanged (see `task/publish-and-merge`): the final approval publishes the task's one ready pull request and the task waits in `waiting_for_review`, and with `auto_merge` off a human merges; Finish never pushes, opens or merges on its own
       %%> - an interactive web task keeps its copy and private preview through check, review and an open pull request; they go only with the Instance, on `task:complete` or `task:cancel`

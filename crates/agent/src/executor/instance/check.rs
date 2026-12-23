@@ -1,4 +1,4 @@
-//! Runs the Project check in the task instance, using the existing checkout and dependencies: the stages of
+//! Runs the candidate check in the task instance, using the existing checkout and dependencies: the stages of
 //! [`task_check::check`] over `orbit_git` reads in the container and Incus execs as `agent`.
 //!
 //! Every exec runs as `agent` through `runuser`, which gives it `agent`'s supplementary groups (`www-data`) as systemd's
@@ -21,7 +21,7 @@ use orbit_git::{
 use orbit_incus::{Local, LocalCommand};
 use orbit_proto::{
     ActionError,
-    instance_check::{Check, Commit, MergeRound, REPORT_BYTES, TIMEOUT},
+    instance_check::{Check, Commit, MergeRound, REPORT_BYTES},
 };
 use serde_json::{Value, json};
 
@@ -157,13 +157,18 @@ impl Steps for Instance<'_> {
         }
     }
 
-    fn run(&self, folder: &str, command: &str) -> Result<(i64, Vec<u8>), ActionError> {
+    fn run(
+        &self,
+        folder: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<(i64, Vec<u8>), ActionError> {
         let argv = agent_argv(LAUNCH, &["orbit-check", &self.profile]);
         (self.exec)(
             &argv,
             folder,
             Some(command.as_bytes()),
-            TIMEOUT,
+            timeout,
             OUTPUT_BYTES,
             Execution::Cancellable,
         )
@@ -288,10 +293,7 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
             Execution::ReportFile => local.exec_read_stdout(&project, &name, &cmd, deadline, read),
         };
         result.map(|ran| (ran.code, ran.stdout)).map_err(|error| {
-            ActionError::coded(
-                error.code,
-                "Could not run the Project check in the Instance.",
-            )
+            ActionError::coded(error.code, "Could not run the task check in the Instance.")
         })
     };
     let instance = Instance {
@@ -428,6 +430,23 @@ mod tests {
             "/nonexistent/runtime.sh",
             &order(workspace, commit, branch, command),
         )
+    }
+
+    #[test]
+    fn objective_check_linux_launcher_uses_the_workspace_and_merges_stderr() {
+        let repo = tempfile::tempdir().unwrap();
+        let ws = repo.path();
+        let mut order = order(ws, &repository(ws), Some("task"), "cat version");
+        order.objectives = serde_json::from_value(json!([
+            {"id":"root","command":"cat app/version >&2; exit 7"},
+            {"id":"nested","command":"cat version","directory":"app"}
+        ]))
+        .unwrap();
+        let checked = check_with(ws, "/nonexistent/runtime.sh", &order).unwrap();
+        assert_eq!(checked.exit_code, 7);
+        assert_eq!(checked.output, "first");
+        assert_eq!(checked.objective_results[0].output, "first");
+        assert_eq!(checked.objective_results[1].exit_code, 0);
     }
 
     #[test]

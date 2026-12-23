@@ -38274,7 +38274,7 @@
                     "string",
                     "null"
                   ],
-                  "description": "Suggested command. Orbit does not execute it."
+                  "description": "Command to run in the task Instance on each candidate check."
                 },
                 "directory": {
                   "type": [
@@ -40531,6 +40531,7 @@
           "status",
           "exit_code",
           "summary",
+          "objective_results",
           "created_at"
         ],
         "properties": {
@@ -40563,7 +40564,7 @@
               "command",
               "verification"
             ],
-            "description": "`command`: the Project's `task_check` command. `verification`: no command is set, so only the candidate commit, its HEAD and a clean tree are verified."
+            "description": "`command`: a Project or objective command. `verification`: no command is set, so only the candidate commit, its HEAD and a clean tree are verified."
           },
           "commit": {
             "type": "string"
@@ -40592,6 +40593,47 @@
           },
           "created_at": {
             "type": "string"
+          },
+          "objective_results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "status",
+                "exit_code",
+                "output",
+                "seconds"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "Saved objective ID."
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "passed",
+                    "failed"
+                  ],
+                  "description": "Verdict of this command alone."
+                },
+                "exit_code": {
+                  "type": "integer",
+                  "description": "Shell exit code."
+                },
+                "output": {
+                  "type": "string",
+                  "description": "Bounded, redacted tail of combined stdout and stderr."
+                },
+                "seconds": {
+                  "type": "number",
+                  "description": "Elapsed time in seconds."
+                }
+              },
+              "description": "Evidence for one command, in objective position order."
+            },
+            "title": "Array_of_ObjectiveResult"
           }
         }
       },

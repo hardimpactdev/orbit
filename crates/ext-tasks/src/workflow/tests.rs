@@ -660,6 +660,7 @@ async fn check(task: i64) {
                 refusal: None,
             },
             &Ok(Checked {
+                objective_results: vec![],
                 exit_code: 0,
                 output: "ok".into(),
                 report: None,
@@ -2686,7 +2687,7 @@ async fn task_objective_integrated_delivery_and_independent_review(_app: Applica
     assert!(prompt.find("Empty search").unwrap() < prompt.find("Test queries").unwrap());
     assert!(
         prompt.contains("cargo test queries")
-            && prompt.contains("does not execute objective commands")
+            && prompt.contains("runs objective commands on each candidate check")
     );
     let implementer = accept(task, "delivery", Role::Implementer, "objective_evidence").await;
     let reports = json!([{"id":"second","evidence":"Queries passed locally"},{"id":"first","evidence":"Rendered empty results"}]);

@@ -471,6 +471,7 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
     let prompt = rendered(live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             exit_code: 0,
             output: "cargo test\n\u{1b}[32mok\u{1b}[0m 12 passed\n".into(),
             report: Some(report(&json!({
@@ -509,6 +510,7 @@ fn a_command_without_a_report_and_a_commandless_check_say_so() {
     let missing = rendered(live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             exit_code: 0,
             output: String::new(),
             report: None,
@@ -523,6 +525,7 @@ fn a_command_without_a_report_and_a_commandless_check_say_so() {
     let commandless = rendered(live(
         task_checks::Kind::Verification,
         Checked {
+            objective_results: vec![],
             exit_code: 0,
             output: "HEAD verified".into(),
             report: None,
@@ -545,6 +548,7 @@ fn only_a_setup_report_classifies_a_setup_failure() {
     let exit_two = rendered(live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             exit_code: 2,
             output: "usage".into(),
             report: None,
@@ -559,6 +563,7 @@ fn only_a_setup_report_classifies_a_setup_failure() {
     let setup = rendered(live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             exit_code: 2,
             output: "no docker".into(),
             report: Some(report(&json!({
@@ -590,6 +595,7 @@ fn dispatch_policy_the_output_tail_is_bounded_and_redacted() {
     let check = live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             exit_code: 0,
             output,
             report: None,
@@ -635,6 +641,7 @@ async fn kept_check(group: i64, work: i64, commit: &Commit, status: &str) -> i64
     .unwrap()
     .unwrap();
     let result = Ok(Checked {
+        objective_results: vec![],
         exit_code: i64::from(status != "passed"),
         output: "raw output never kept".into(),
         report: Some(report(&json!({
@@ -730,6 +737,7 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
     let current = live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             exit_code: 0,
             output: "fresh output".into(),
             report: None,
@@ -885,6 +893,7 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
     let mut observed = live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             exit_code: 0,
             output: "TOKEN=synthetic-private-value\nchecked 21 paths".into(),
             report: Some(report(&json!({"status":"passed","exit_code":0,

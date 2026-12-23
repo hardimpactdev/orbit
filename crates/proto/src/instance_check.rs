@@ -38,6 +38,17 @@ pub struct MergeRound {
     pub base_branch: String,
 }
 
+pub use orbit_hub_operations::task::{ObjectiveResult, ObjectiveStatus};
+
+/// An objective command relative to the root of the task checkout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectiveCommand {
+    pub id: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+}
+
 /// A Gateway-selected command and verified-delivery target.
 #[derive(Serialize, Deserialize)]
 pub struct Check {
@@ -45,6 +56,8 @@ pub struct Check {
     pub candidate_commit: Commit,
     pub application: String,
     pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objectives: Vec<ObjectiveCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_round: Option<MergeRound>,
     /// The task branch the checkout must have checked out, when the Gateway names it. Older Gateways omit it and
@@ -58,6 +71,8 @@ pub struct Check {
 pub struct Checked {
     pub exit_code: i64,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objective_results: Vec<ObjectiveResult>,
     /// The structured report of `monorepo/task-check.sh --report`, when the Project command is that script and it wrote
     /// a report that agrees with its exit status. Older agents never send it, and a report this side cannot read is
     /// `None`, so either way the check settles as an ordinary failure.
@@ -68,6 +83,9 @@ pub struct Checked {
     )]
     pub report: Option<CheckReport>,
 }
+
+/// Maximum bytes in each redacted objective output tail.
+pub const OBJECTIVE_OUTPUT_BYTES: usize = 2048;
 
 /// The most bytes of a raw report file an agent reads back.
 pub const REPORT_BYTES: usize = 256 * 1024;
@@ -232,6 +250,24 @@ mod tests {
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
     #[test]
+    fn objective_check_wire_preserves_order_directories_and_outcomes() {
+        let order = json!({"instance_id":7,"candidate_commit":SHA,"application":"/srv/workspace","command":null,
+            "objectives":[{"id":"z","command":"exit 7","directory":"api"},{"id":"a","command":"true"}]});
+        let reply = json!({"exit_code":7,"output":"","objective_results":[
+            {"id":"z","status":"failed","exit_code":7,"output":"tail","seconds":0.04},
+            {"id":"a","status":"passed","exit_code":0,"output":"","seconds":0.1}]});
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<Check>(order.clone()).unwrap()).unwrap(),
+            order
+        );
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<Checked>(reply.clone()).unwrap())
+                .unwrap(),
+            reply
+        );
+    }
+
+    #[test]
     fn the_branch_is_optional_on_the_wire_both_ways() {
         let older = json!({
             "instance_id": 7,
@@ -292,6 +328,7 @@ mod tests {
     #[test]
     fn instance_check_report_round_trips_and_older_agents_default_to_none() {
         let checked = Checked {
+            objective_results: vec![],
             exit_code: 2,
             output: "tail".into(),
             report: Some(setup_report()),

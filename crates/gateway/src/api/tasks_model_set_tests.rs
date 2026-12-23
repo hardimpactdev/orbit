@@ -208,6 +208,16 @@ fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application 
                     "line_diff": {"Ok": {"threadId": thread, "turns": 1, "files": 1, "additions": 1, "deletions": 0}},
                 }))
             }
+            action::INSTANCE_CHECK if params.get("objectives").is_some() => {
+                assert!(params["command"].is_null());
+                assert_eq!(params["objectives"],json!([{"id":"api","command":"test -f fixed","directory":"app"}]));
+                let failed = params["candidate_commit"] == C1;
+                let code = if failed {7} else {0};
+                Ok(json!({"exit_code":code, "output":"raw project log", "objective_results":[{
+                    "id":"api","status":if failed {"failed"} else {"passed"},"exit_code":code,
+                    "seconds":0.25,"output":format!("{}\nTOKEN=synthetic-private-value\nchecked", "a".repeat(9000))
+                }]}))
+            }
             action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "checks green"})),
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
             _ => Ok(json!({})),
@@ -2413,4 +2423,54 @@ async fn task_family_live_nats_guard_matches_implementer_reviewer_and_promotion(
         );
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn objective_check_operation_and_evidence_agree_after_reload() {
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let task = super::create_unqueued(&s, json!({
+            "project_id":project,"title":"Fix API","brief":READY,"status":"todo",
+            "objectives":[{"id":"api","position":1,"title":"Fixed","verify_command":"test -f fixed","directory":"app"}]
+        })).await["id"].clone();
+        let instance = started(&app, &s, project, &task).await;
+        for (index, commit, status, code, operation_status) in [
+            (0, C1, "failed", 7, db::Status::Failed),
+            (1, C2, "passed", 0, db::Status::Succeeded),
+        ] {
+            let mut receipt = delivery(commit);
+            receipt["objective_evidence"] = json!([{"id":"api","evidence":"Inspected file"}]);
+            conn.finish(instance, &conn.last(), receipt).await;
+            let id = last_check().await;
+            settle_check(&app, id).await;
+            restart(&app).await;
+            let operation = db::get_operation(id).await.unwrap().unwrap();
+            assert_eq!(operation.status, operation_status);
+            let summary = operation.result.unwrap();
+            let shown = show(&s, &task).await;
+            let checks = &shown["evidence"]["checks"];
+            assert_eq!(checks.as_array().unwrap().len(), index + 1);
+            let check = &checks[index];
+            assert_eq!(check["operation_id"],id.to_string());
+            assert_eq!(check["kind"],"command");
+            for result in [&summary,check] {
+                assert_eq!(result["commit"],commit);
+                assert_eq!(result["status"],status);
+                assert_eq!(result["exit_code"],code);
+                assert!(!result.to_string().contains("synthetic-private-value"));
+                assert!(!result.to_string().contains("raw project log"));
+            }
+            assert_eq!(check["objective_results"], summary["objective_results"]);
+            let item = &check["objective_results"][0];
+            assert_eq!(item["id"],"api");
+            assert_eq!(item["status"],status);
+            assert_eq!(item["exit_code"],code);
+            assert_eq!(item["seconds"],0.25);
+            let tail = item["output"].as_str().unwrap();
+            assert!(tail.len() <= orbit_proto::instance_check::OBJECTIVE_OUTPUT_BYTES);
+            assert!(tail.contains("[REDACTED]") && tail.ends_with("checked"));
+        }
+    }).await;
 }

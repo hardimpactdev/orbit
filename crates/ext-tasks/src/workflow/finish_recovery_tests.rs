@@ -371,6 +371,7 @@ async fn refuses_recovery_for_mismatch_empty_instance_and_checkout_failures(_app
 
     // Dirty / wrong-HEAD / wrong-branch checkout reported by `instance_check`.
     fake.check_results.lock().unwrap().push_back(Ok(Checked {
+        objective_results: vec![],
         exit_code: 1,
         output: "The task branch has uncommitted changes:\n M src/lib.rs".into(),
         report: None,
@@ -387,6 +388,7 @@ async fn refuses_recovery_for_mismatch_empty_instance_and_checkout_failures(_app
 
     // Non-ancestor refusal text from `instance_check` is rewritten to mention starting_commit.
     fake.check_results.lock().unwrap().push_back(Ok(Checked {
+        objective_results: vec![],
         exit_code: 1,
         output: CHECK_ANCESTRY_REFUSED.into(),
         report: None,
@@ -744,6 +746,7 @@ async fn handles_buffered_observations_and_delayed_delivery_before_and_after_rec
         gates.push_back(Some(Arc::clone(&gate)));
     }
     fake.check_results.lock().unwrap().push_back(Ok(Checked {
+        objective_results: vec![],
         exit_code: 0,
         output: String::new(),
         report: None,
@@ -885,6 +888,7 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
         .unwrap()
         .insert(task.id.to_string(), Arc::clone(&settlement));
     fake.check_results.lock().unwrap().push_back(Ok(Checked {
+        objective_results: vec![],
         exit_code: 0,
         output: String::new(),
         report: None,
@@ -1098,13 +1102,15 @@ async fn a_started_check_clears_a_stale_check_failed_while_it_runs(_app: Applica
 }
 
 #[laravel::test(app = app)]
-async fn task_objective_recovery_requires_and_records_the_exact_delivery(_app: Application) {
+async fn objective_check_task_objective_recovery_requires_and_records_the_exact_delivery(
+    _app: Application,
+) {
     let fake = fake("awake").await;
     let host = fake.host();
     let (mut task, request) = dispatch_failed_task(&fake).await;
     task.objectives = Some(
         serde_json::from_value(
-            json!([{"id":"api","position":1,"title":"Query","verify_note":"inspect"}]),
+            json!([{"id":"api","position":1,"title":"Query","verify_command":"test -f api"}]),
         )
         .unwrap(),
     );
@@ -1131,6 +1137,15 @@ async fn task_objective_recovery_requires_and_records_the_exact_delivery(_app: A
         request.to_string(),
         ReceiptFile::Present(receipt.to_string()),
     );
+    fake.check_results.lock().unwrap().extend([
+        Ok(serde_json::from_value(json!({"exit_code":0,"output":""})).unwrap()),
+        Ok(
+            serde_json::from_value(json!({"exit_code":0,"output":"","objective_results":[
+                {"id":"api","status":"passed","exit_code":0,"output":"verified","seconds":0.1}
+            ]}))
+            .unwrap(),
+        ),
+    ]);
     let gate = Arc::new(Notify::new());
     fake.check_gates
         .lock()
@@ -1151,4 +1166,31 @@ async fn task_objective_recovery_requires_and_records_the_exact_delivery(_app: A
             .status,
         OperationStatus::Succeeded
     );
+    let checks = fake.check_calls.lock().unwrap().clone();
+    assert_eq!(checks.len(), 2);
+    assert!(checks[0].objectives.is_empty() && checks[0].command.is_none());
+    assert_eq!(checks[1].objectives[0].id, "api");
+    let evidence = crate::evidence::of(task.id, None).await.unwrap();
+    assert_eq!(
+        evidence["checks"][0]["objective_results"][0]["output"],
+        "verified"
+    );
+    let kept = task_checks::observation(task.id, task.id, &checks[1].candidate)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.objective_results[0].id, "api");
+    assert!(
+        fake.prompts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("Objective api: passed")
+    );
+    let replay = interactive_finish(&host, task.id, recovery_input(HEAD, request))
+        .await
+        .unwrap();
+    assert!(replay.already_finishing);
+    assert_eq!(fake.check_calls.lock().unwrap().len(), 2);
 }

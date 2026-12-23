@@ -3126,6 +3126,7 @@ impl orbit_agent::task_check::Steps for LocalGitSteps {
         &self,
         _folder: &str,
         _command: &str,
+        _timeout: std::time::Duration,
     ) -> Result<(i64, Vec<u8>), orbit_proto::ActionError> {
         self.commands_run.fetch_add(1, Ordering::SeqCst);
         Ok((0, b"ok\n".to_vec()))

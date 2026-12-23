@@ -9,7 +9,7 @@ use orbit_extension::{
     Host, HostResult, OperationFacts, OperationOutput, OperationStatus, Refusal,
 };
 use orbit_proto::{
-    instance_check::{Checked, Commit},
+    instance_check::{Checked, Commit, ObjectiveCommand},
     rpc,
 };
 use serde_json::{Value, json};
@@ -111,6 +111,13 @@ pub(crate) fn start(
             .map(order_operation);
         let group = tasks::find(task).await?;
         let command = command(group.project_id).await?;
+        let objectives: Vec<_> = crate::objective::commands(group.objectives.as_deref())
+            .map(|(item, command)| ObjectiveCommand {
+                id: item.id.clone(),
+                command: command.to_owned(),
+                directory: item.directory.clone(),
+            })
+            .collect();
         let instance = store::task_instance(task)
             .await?
             .and_then(|binding| binding.instance_id)
@@ -128,7 +135,7 @@ pub(crate) fn start(
         let worker = Arc::clone(host);
         let unchanged = refusal(task, &pending).await?;
         let run = task_checks::Run {
-            kind: task_checks::Kind::of(command.as_deref()),
+            kind: task_checks::Kind::of(command.as_deref(), &objectives),
             refusal: unchanged,
         };
         let PendingCheck {
@@ -150,6 +157,7 @@ pub(crate) fn start(
                     let started = Instant::now();
                     let result = if let Some(output) = unchanged {
                         Ok(Checked {
+                            objective_results: vec![],
                             exit_code: 1,
                             output: output.into(),
                             report: None,
@@ -160,6 +168,7 @@ pub(crate) fn start(
                                 instance,
                                 commit.clone(),
                                 command,
+                                objectives,
                                 merge_round,
                                 order_operation,
                             )
@@ -168,10 +177,17 @@ pub(crate) fn start(
                     if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
                         return result.map(|_| OperationOutput::default());
                     }
-                    let summary = summary(task, &commit, run, &result);
-                    workflow::check_finished(&worker, task, handoff_id, commit, run, result)
-                        .await?;
-                    timed_output(summary, started.elapsed())
+                    let (failure, summary) =
+                        workflow::check_finished(&worker, task, handoff_id, commit, run, result)
+                            .await?;
+                    let output = timed_output(summary, started.elapsed())?;
+                    match failure {
+                        Some(error) if error.code == "tasks.check_failed" => {
+                            Err(error.with_details(output.into_json()))
+                        }
+                        Some(error) => Err(error),
+                        None => Ok(output),
+                    }
                 }),
             )
             .await?;
@@ -184,24 +200,29 @@ fn timed_output(mut summary: Value, elapsed: Duration) -> HostResult<OperationOu
     OperationOutput::new(summary)
 }
 
-/// Keep the settlement verdict and timing without command output.
-fn summary(
+/// Keep the settlement verdict, objective evidence and timing without raw Project output.
+pub(crate) fn summary(
     task: i64,
     commit: &Commit,
-    run: task_checks::Run,
+    settlement: &task_checks::Settlement,
     result: &HostResult<Checked>,
 ) -> Value {
-    let settlement = task_checks::Settlement::of(run, result);
     let mut value = json!({
         "task_id": task, "commit": commit, "status": settlement.status,
         "exit_code": settlement.exit_code,
     });
-    if let (None, Ok(checked)) = (run.refusal, result)
+    if !settlement.objective_results.is_empty() {
+        value["objective_results"] = json!(settlement.objective_results);
+    }
+    if let Ok(checked) = result
+        && settlement.exit_code.is_some()
         && let Some(report) = &checked.report
         && report.is_consistent()
         && report.exit_code == checked.exit_code
     {
-        value["status"] = json!(report.status);
+        if settlement.objective_results.is_empty() {
+            value["status"] = json!(report.status);
+        }
         value["steps"] = report.clone().bounded().steps.into_iter().map(|step| {
             let mut item = json!({"group": label(&step.group), "label": label(&step.step), "result": step.result});
             if let Some(seconds) = step.seconds {
@@ -294,7 +315,12 @@ mod tests {
             json!({"task_id":7,"commit":commit,"status":"passed","exit_code":0,"seconds":12.3});
         let receipt = |result: &HostResult<Checked>| {
             timed_output(
-                summary(7, &commit, run, result),
+                summary(
+                    7,
+                    &commit,
+                    &task_checks::Settlement::of(run, result),
+                    result,
+                ),
                 Duration::from_millis(12340),
             )
             .unwrap()

@@ -73,6 +73,7 @@ async fn replay(
         result,
     ))))
     .await
+    .map(|(failure, _)| failure)
 }
 
 fn unavailable() -> HostResult<Checked> {
@@ -86,6 +87,7 @@ fn unavailable() -> HostResult<Checked> {
 /// A check that ran with `exit_code` and `output`.
 fn checked(exit_code: i64, output: &str) -> Checked {
     Checked {
+        objective_results: vec![],
         exit_code,
         output: output.into(),
         report: None,
@@ -249,6 +251,7 @@ async fn dispatch_policy_failed_check_keeps_named_steps_and_redacted_tail(_app: 
     let (_, _, settled) = settle(
         group.id, Some(Uuid::new_v4()), task_checks::Kind::Command, |_| {
             Ok(Checked {
+                objective_results: vec![],
                 exit_code: 1,
                 output: "TOKEN=synthetic-private-value\nassertion failed in cart.rs:19".into(),
                 report: Some(serde_json::from_value(json!({
@@ -332,6 +335,7 @@ async fn durable_task_checks_the_reviewer_gets_the_check_before_its_row_is_kept(
         refusal: None,
     };
     let result = Ok(Checked {
+        objective_results: vec![],
         exit_code: 0,
         output: "12 passed".into(),
         report: Some(passing_report()),
@@ -375,6 +379,7 @@ async fn durable_task_checks_keep_the_reviewers_observation(_app: Application) {
         task_checks::Kind::Command,
         |_| {
             Ok(Checked {
+                objective_results: vec![],
                 exit_code: 0,
                 output: output.clone(),
                 report: Some(passing_report()),
@@ -392,6 +397,7 @@ async fn durable_task_checks_keep_the_reviewers_observation(_app: Application) {
         &pending.commit,
         run,
         &Ok(Checked {
+            objective_results: vec![],
             exit_code: 0,
             output,
             report: Some(passing_report()),
@@ -416,4 +422,41 @@ async fn durable_task_checks_keep_the_reviewers_observation(_app: Application) {
             .unwrap()
             .is_none()
     );
+}
+
+#[laravel::test(app = app)]
+async fn objective_check_missing_agent_results_hold_the_delivery_without_review(_app: Application) {
+    let mut group = group_task().await;
+    group.objectives = Some(
+        serde_json::from_value(json!([
+            {"id":"api","position":1,"title":"Queries","verify_command":"test -f api"}
+        ]))
+        .unwrap(),
+    );
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let turn = super::tests::accept(group.id, "delivery", Role::Implementer, "").await;
+    let mut receipt = super::review_guard_tests::delivery_of(&sha(1));
+    receipt["objective_evidence"] = json!([{"id":"api","evidence":"Inspected locally"}]);
+    super::tests::observe_receipt(group.id, &turn, "delivery", &receipt).await;
+
+    let (pending, _, settled) = settle(
+        group.id,
+        Some(Uuid::new_v4()),
+        task_checks::Kind::Command,
+        |_| {
+            let mut reply = checked(0, "ok");
+            reply.report = Some(passing_report());
+            Ok(reply)
+        },
+    )
+    .await;
+    assert_eq!(
+        settled.unwrap().unwrap().code,
+        "instance.check_reply_invalid"
+    );
+    assert_eq!(kept(group.id).await[0].2, "error");
+    let held = pending_check(group.id).await.unwrap().unwrap();
+    assert_eq!(held.handoff_id, pending.handoff_id);
+    assert_eq!(held.commit, sha(1));
+    assert!(held.operation.is_none());
 }

@@ -127,7 +127,7 @@ sequenceDiagram
     %%> - For each role, the Gateway checks the task override (`task:model-set`), the Project default (`task_models`), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
     %%> - The Gateway freezes each selection when it builds the turn request. Later changes apply to the next turn.
     I-->>G: Delivery receipt<br/>candidate commit
-    %%> - Send all ordered objectives in one prompt. Display commands without running them. Require one evidence entry per saved ID on delivery, including on recovery. Missing, duplicate or unknown IDs make the receipt unusable.
+    %%> - Send all ordered objectives in one prompt. Require one evidence entry per saved ID on delivery, including on recovery. Missing, duplicate or unknown IDs make the receipt unusable.
     alt delivery names the recorded starting commit outside a merge or fix-up round
       G->>D: End the turn and flag turn_failed<br/>nothing changed · no handoff or Project check
       %%> The message includes a short, single-line summary from the receipt. This also applies after a review or a nudge. The Instance can park and waits for `task:start` to resend the turn.
@@ -139,11 +139,16 @@ sequenceDiagram
       %%> - it is not a review round: the round count below does not change
       G->>I: Back to the implementer<br/>reason · last findings · failed check counted
     else a new commit or no recorded starting commit
-      G->>I: Run the Project check<br/>tasks.check
+      G->>I: Verify the candidate and run tasks.check<br/>optional Project command · objective commands in position order
+      %%> - Recovery preflight only verifies the checkout. A check verifies the clean branch, HEAD and any merge ancestry before commands and checks for drift afterward.
+      %%> - Run each saved command once in the task Instance, including checked objectives. Skip notes. Resolve objective directories physically from the workspace and refuse escapes.
+      %%> - Continue after nonzero exits. Any failure fails the check. A timeout, launch error or missing, mismatched or inconsistent result cannot pass. A setup failure keeps its classification.
+      I-->>G: Return the verdict and ordered objective results<br/>ID · status · exit code · bounded redacted output · seconds
+      G->>D: Keep the candidate and check evidence once<br/>reuse the same order on interrupted delivery
       %%> What it does:
-      %%> - a failed check sends the commit, exit code, named step results when available and a bounded, redacted output tail to the implementer. After three consecutive failed repairs the task needs attention with reason `check_failed`
+      %%> - a failed check sends the commit, exit code, objective results, named step results when available and a bounded, redacted output tail to the implementer. After three consecutive failed repairs the task needs attention with reason `check_failed`
       G->>I: Read-only reviewer turn<br/>checked diff and check evidence
-      %%> - the reviewer gets the candidate's check summary, named step results when available and a bounded, redacted output tail. The saved prompt preserves that evidence on resend. A new review rebuilt from the stored check has no output tail
+      %%> - the reviewer gets the candidate's check summary, objective results, named step results when available and a bounded, redacted output tail. The saved prompt preserves that evidence on resend. A new review rebuilt from the stored check keeps objective results and omits the Project output tail
       %%> Each fix-up starts a fresh conversation. Retries keep the round and its evidence. Recovery replaces an unrestricted conversation before sending work and ignores superseded replies.
       %%> The reviewer pages through changed files, patches and committed file contents with `orbit_review_read`. The task base, current round and last rejection define the available comparisons. Only `orbit_review_receipt` can submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. Unsupported review access flags `turn_failed`. A temporary Agent outage keeps the pending dispatch and its automatic retry.
       I-->>G: Review receipt<br/>verdict on the checked commit

@@ -5,14 +5,20 @@
 //! 2. Read the checkout: the delivery's commit at HEAD, on its branch when the order names one, with a clean work tree.
 //! 3. On a merge round, the candidate must be a new commit holding both the prior PR head and the pinned base.
 //! 4. Run the Project command, if any, as the task agent's account. Offer it a private report file, then read and remove it.
-//! 5. Read the checkout again: a command that exited 0 but changed it fails the check.
+//! 5. Run objective commands in order from the workspace.
+//! 6. Read the checkout again: a command that exited 0 but changed it fails the check.
 //!
 //! A checkout that differs is the task agent's to fix: a failed check (`exit_code: 1`) that says what differs. A step that
 //! cannot run or read (no repository, Git or the host failing, a missing application folder) is an error, so the Gateway
 //! does not ask the task agent to repair the host.
 
+use std::time::{Duration, Instant};
+
 use orbit_proto::ActionError;
-use orbit_proto::instance_check::{Check, CheckReport, Checked, Commit, MergeRound};
+use orbit_proto::instance_check::{
+    Check, CheckReport, Checked, Commit, MergeRound, OBJECTIVE_OUTPUT_BYTES, ObjectiveResult,
+    ObjectiveStatus, TIMEOUT,
+};
 
 /// The script whose structured report a check reads back, as the Project command names it.
 pub const REPORTING_COMMANDS: [&str; 2] = ["monorepo/task-check.sh", "./monorepo/task-check.sh"];
@@ -94,7 +100,12 @@ pub trait Steps {
     fn merged(&self, round: &MergeRound, candidate: &Commit) -> Result<bool, ActionError>;
     /// Runs `command` in `folder` as the task agent's account: its exit status and the end of its combined output. An
     /// error when it could not be run to an exit status (the host, a timeout).
-    fn run(&self, folder: &str, command: &str) -> Result<(i64, Vec<u8>), ActionError>;
+    fn run(
+        &self,
+        folder: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<(i64, Vec<u8>), ActionError>;
     /// Stops when the order was cancelled.
     fn checkpoint(&self) -> Result<(), ActionError> {
         Ok(())
@@ -131,9 +142,10 @@ fn run_command(
     steps: &dyn Steps,
     folder: &str,
     command: &str,
+    deadline: Instant,
 ) -> Result<(i64, Vec<u8>, Option<CheckReport>), ActionError> {
     let Some(path) = steps.report_file()? else {
-        let (code, output) = steps.run(folder, command)?;
+        let (code, output) = steps.run(folder, command, remaining(deadline)?)?;
         return Ok((code, output, None));
     };
     let mut script = format!("export ORBIT_CHECK_REPORT_PATH={}\n", quoted(&path));
@@ -142,7 +154,7 @@ fn run_command(
     } else {
         script.push_str(command);
     }
-    let ran = steps.run(folder, &script);
+    let ran = remaining(deadline).and_then(|timeout| steps.run(folder, &script, timeout));
     let raw = ran.as_ref().ok().and_then(|_| steps.read_report(&path));
     steps.remove_report(&path);
     let (code, output) = ran?;
@@ -170,11 +182,19 @@ pub fn branch(order: &Check) -> Result<Option<&str>, ActionError> {
     }
 }
 
+fn remaining(deadline: Instant) -> Result<Duration, ActionError> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| ActionError::coded("instance.exec_failed", "The task check timed out."))
+}
+
 /// Runs the stages for `order`.
 ///
 /// # Errors
 /// What a step answers, and `instance.check_candidate_unavailable` for an application folder outside the workspace.
 pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
+    let deadline = Instant::now() + TIMEOUT;
     let branch = branch(order)?;
     let commit = order.candidate_commit.as_str();
     let (workspace, folder) = steps.resolve(&order.application)?;
@@ -185,6 +205,7 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
     if !drift.is_empty() {
         let text = format!("{BEFORE_HEADING}\n{}\n", drift.join("\n"));
         return Ok(Checked {
+            objective_results: vec![],
             exit_code: 1,
             output: output_text(text.as_bytes()),
             report: None,
@@ -195,19 +216,61 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
             || !steps.merged(round, &order.candidate_commit)?)
     {
         return Ok(Checked {
+            objective_results: vec![],
             exit_code: 1,
             output: MERGE_ROUND_REFUSED.into(),
             report: None,
         });
     }
     steps.checkpoint()?;
-    let (exit_code, output, report) = match &order.command {
-        Some(command) => run_command(steps, &folder, command)?,
+    let (mut exit_code, output, report) = match &order.command {
+        Some(command) => run_command(steps, &folder, command, deadline)?,
         None => (0, Vec::new(), None),
     };
+    let mut results = Vec::with_capacity(order.objectives.len());
+    for objective in &order.objectives {
+        steps.checkpoint()?;
+        if order.command.is_some() || !results.is_empty() {
+            let drift = steps.read()?.drift(commit, branch);
+            if !drift.is_empty() {
+                return Ok(finish(exit_code, output, report, &drift, results));
+            }
+        }
+        let directory = objective.directory.as_deref().unwrap_or(".");
+        if directory.is_empty()
+            || directory.starts_with('/')
+            || directory.split('/').any(|part| part == "..")
+            || directory.contains(char::is_control)
+            || directory.contains(['\\', ':'])
+        {
+            return Err(unavailable());
+        }
+        let (root, cwd) = steps.resolve(&format!("./{directory}"))?;
+        if workspace != root || !inside(&workspace, &cwd) {
+            return Err(unavailable());
+        }
+        steps.checkpoint()?;
+        let started = Instant::now();
+        let (code, raw) = steps.run(&cwd, &objective.command, remaining(deadline)?)?;
+        let seconds = started.elapsed().as_secs_f64();
+        results.push(ObjectiveResult {
+            id: objective.id.clone(),
+            status: ObjectiveStatus::from_exit(code),
+            exit_code: code,
+            output: orbit_redact::redact_tail_bytes(
+                &String::from_utf8_lossy(&raw),
+                OBJECTIVE_OUTPUT_BYTES,
+            ),
+            seconds,
+        });
+        if exit_code == 0 {
+            exit_code = code;
+        }
+    }
     steps.checkpoint()?;
     let after = steps.read()?.drift(commit, branch);
-    Ok(finish(exit_code, output, report, &after))
+    remaining(deadline)?;
+    Ok(finish(exit_code, output, report, &after, results))
 }
 
 /// The answer: the command's status, output and report, failed and with what changed appended when it left the
@@ -217,6 +280,7 @@ fn finish(
     mut output: Vec<u8>,
     report: Option<CheckReport>,
     after: &[String],
+    objective_results: Vec<ObjectiveResult>,
 ) -> Checked {
     let setup_failure = report
         .as_ref()
@@ -236,6 +300,7 @@ fn finish(
     // A report that no longer agrees with the answer's status says nothing the Gateway may act on.
     let report = report.filter(|report| report.exit_code == exit_code);
     Checked {
+        objective_results,
         exit_code,
         output: output_text(&output),
         report,
@@ -354,7 +419,12 @@ mod tests {
             self.merged
                 .map_err(|code| ActionError::coded(code, "merged"))
         }
-        fn run(&self, folder: &str, command: &str) -> Result<(i64, Vec<u8>), ActionError> {
+        fn run(
+            &self,
+            folder: &str,
+            command: &str,
+            _: std::time::Duration,
+        ) -> Result<(i64, Vec<u8>), ActionError> {
             assert_eq!(folder, self.folder.1);
             self.calls.borrow_mut().push("run");
             self.commands.borrow_mut().push(command.to_owned());
@@ -602,6 +672,33 @@ mod tests {
     }
 
     #[test]
+    fn objective_check_preserves_setup_classification_and_propagates_launch_errors() {
+        let (mut fake, mut order) = reporting(
+            "monorepo/task-check.sh",
+            (2, b"setup"),
+            report_json("setup_failure", 2),
+        );
+        order.objectives =
+            serde_json::from_value(json!([{"id":"test","command":"exit 2"}])).unwrap();
+        fake.reads.borrow_mut().push(clean());
+        let reply = checked(&fake, &order);
+        assert!(reply.report.unwrap().is_setup_failure(reply.exit_code));
+        assert_eq!(reply.objective_results[0].exit_code, 2);
+        assert_eq!(fake.commands.borrow()[1], "exit 2");
+
+        order.command = None;
+        for code in [
+            "instance.exec_failed",
+            "instance.exec_timeout",
+            orbit_proto::rpc::CANCELLED,
+        ] {
+            fake.reads.borrow_mut().push(clean());
+            fake.ran = Err(code);
+            assert_eq!(check(&fake, &order).unwrap_err().code(), code);
+        }
+    }
+
+    #[test]
     fn task_check_reads_bounded_report_and_cleans_temp_file() {
         for command in ["monorepo/task-check.sh", "./monorepo/task-check.sh"] {
             let (fake, order) = reporting(
@@ -720,5 +817,144 @@ mod tests {
         let answer = checked(&fake, &order);
         assert_eq!((answer.exit_code, answer.report), (1, None));
         assert!(fake.commands.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod objective_tests {
+    use super::*;
+    use serde_json::json;
+    use std::{fs, process::Command};
+
+    struct Local(tempfile::TempDir);
+
+    impl Local {
+        fn git(&self, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .current_dir(self.0.path())
+                .args([
+                    "-c",
+                    "user.name=Tester",
+                    "-c",
+                    "user.email=test@example.test",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        }
+
+        fn repository() -> Self {
+            let local = Self(tempfile::tempdir().unwrap());
+            local.git(&["init", "-q", "-b", "task"]);
+            fs::create_dir(local.0.path().join("app")).unwrap();
+            fs::write(local.0.path().join("app/version"), "one").unwrap();
+            std::os::unix::fs::symlink("..", local.0.path().join("outside")).unwrap();
+            local.git(&["add", "."]);
+            local.git(&["commit", "-qm", "base"]);
+            local
+        }
+
+        fn order(&self, command: Option<&str>, objectives: serde_json::Value) -> Check {
+            serde_json::from_value(json!({
+                "instance_id":1, "candidate_commit":self.git(&["rev-parse","HEAD"]),
+                "branch":"task","application":"app","command":command,"objectives":objectives
+            }))
+            .unwrap()
+        }
+    }
+
+    impl Steps for Local {
+        fn resolve(&self, directory: &str) -> Result<(String, String), ActionError> {
+            let out = Command::new("bash")
+                .args(["-ec", RESOLVE, "resolve"])
+                .arg(self.0.path())
+                .arg(directory)
+                .output()
+                .unwrap();
+            resolved(&out.stdout).ok_or_else(unavailable)
+        }
+
+        fn read(&self) -> Result<Checkout, ActionError> {
+            Ok(Checkout {
+                head: Some(self.git(&["rev-parse", "HEAD"])),
+                branch: Some(self.git(&["branch", "--show-current"])),
+                changed: self.git(&["status", "--porcelain"]).lines().count(),
+                paths: vec![],
+            })
+        }
+
+        fn merged(&self, _: &MergeRound, _: &Commit) -> Result<bool, ActionError> {
+            unreachable!()
+        }
+
+        fn run(
+            &self,
+            folder: &str,
+            command: &str,
+            timeout: Duration,
+        ) -> Result<(i64, Vec<u8>), ActionError> {
+            assert!(timeout <= TIMEOUT);
+            let out = Command::new("bash")
+                .current_dir(folder)
+                .args(["-ec", command])
+                .output()
+                .unwrap();
+            Ok((i64::from(out.status.code().unwrap()), out.stdout))
+        }
+    }
+
+    #[test]
+    fn objective_check_runs_once_in_order_and_keeps_distinct_safe_tails() {
+        for (project, expected, trace) in [
+            (None, 7, "ab"),
+            (Some("printf p >> ../.git/trace"), 7, "pab"),
+            (Some("exit 4"), 4, "ab"),
+        ] {
+            let local = Local::repository();
+            let order = local.order(project, json!([
+                {"id":"z","directory":"app","command":"test -f version; printf a >> ../.git/trace; printf '%05000d\\nTOKEN=synthetic-value\\nfailed' 0; exit 7"},
+                {"id":"a","command":"printf b >> .git/trace; cat .git/trace"}
+            ]));
+            let answer = check(&local, &order).unwrap();
+            assert_eq!(answer.exit_code, expected);
+            let [first, second] = answer.objective_results.as_slice() else {
+                panic!("expected two runs")
+            };
+            assert_eq!(
+                (first.id.as_str(), first.status, first.exit_code),
+                ("z", ObjectiveStatus::Failed, 7)
+            );
+            assert!(first.output.len() <= OBJECTIVE_OUTPUT_BYTES);
+            assert!(first.output.contains("[REDACTED]") && first.output.ends_with("failed"));
+            assert!(!first.output.contains("synthetic-value"));
+            assert_eq!(
+                (second.id.as_str(), second.status, second.output.as_str()),
+                ("a", ObjectiveStatus::Passed, trace)
+            );
+            assert!(first.seconds > 0.0 && second.seconds > 0.0);
+        }
+    }
+
+    #[test]
+    fn objective_check_rejects_escape_and_drift() {
+        let local = Local::repository();
+        for directory in ["..", "/", "outside", "missing"] {
+            let order = local.order(
+                None,
+                json!([{"id":"x","directory":directory,"command":"true"}]),
+            );
+            assert_eq!(
+                check(&local, &order).unwrap_err().code(),
+                "instance.check_candidate_unavailable"
+            );
+        }
+        let order = local.order(None, json!([{"id":"x","command":"echo two > app/version"}]));
+        let changed = check(&local, &order).unwrap();
+        assert_ne!(changed.exit_code, 0);
+        assert!(changed.output.contains(AFTER_PASS_HEADING));
+        let refused = check(&local, &order).unwrap();
+        assert!(refused.objective_results.is_empty() && refused.output.contains(BEFORE_HEADING));
     }
 }

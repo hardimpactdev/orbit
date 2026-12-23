@@ -1317,7 +1317,20 @@ async fn resume_review_guard(
             .as_ref()
             .and_then(|attention| attention.message.clone())
             .unwrap_or_else(|| format!("The Project check on {} failed.", commit.as_str()));
-        format!("{message} {RESUME_REPAIR_INSTRUCTION}")
+        let mut prompt = format!("{message} {RESUME_REPAIR_INSTRUCTION}");
+        if let Some(check) = task_checks::observation(task, workflow.work, commit).await?
+            && check.handoff == pending.handoff_id
+            && !check.objective_results.is_empty()
+        {
+            prompt.push('\n');
+            context::evidence(
+                &mut prompt,
+                check.report.as_ref(),
+                None,
+                &check.objective_results,
+            );
+        }
+        prompt
     } else {
         // A check that could not run, such as an unavailable candidate: running it again needs no new turn.
         return Ok(false);
@@ -4452,7 +4465,7 @@ pub(crate) async fn check_finished(
     commit: Commit,
     run: task_checks::Run,
     result: HostResult<Checked>,
-) -> HostResult<()> {
+) -> HostResult<(Option<Refusal>, Value)> {
     let _lock = host.lock(SLUG, &task.to_string()).await?;
     if !host.extension_enabled(SLUG).await? {
         return Err(Refusal::conflict(
@@ -4466,9 +4479,9 @@ pub(crate) async fn check_finished(
             Step::Checking { operation, .. } => operation,
             _ => None,
         });
-    let failure = tasks::transaction(async {
-        let failure = Box::pin(settle_and_record(task, handoff, commit, run, result)).await?;
-        changed(task).await.map(|()| failure)
+    let (failure, summary) = tasks::transaction(async {
+        let outcome = Box::pin(settle_and_record(task, handoff, commit, run, result)).await?;
+        changed(task).await.map(|()| outcome)
     })
     .await?;
     if failure.is_some()
@@ -4480,7 +4493,7 @@ pub(crate) async fn check_finished(
     if failure.is_some() && needs_park_after_attention(task).await? {
         crate::park::schedule(task).await;
     }
-    failure.map_or(Ok(()), Err)
+    Ok((failure, summary))
 }
 
 /// Settles the check as [`settle_check`] does and keeps the settlement in `task_checks`, in the caller's transaction.
@@ -4491,18 +4504,22 @@ async fn settle_and_record(
     commit: Commit,
     run: task_checks::Run,
     result: HostResult<Checked>,
-) -> HostResult<Option<Refusal>> {
+) -> HostResult<(Option<Refusal>, Value)> {
     let checking = store::workflow(task)
         .await?
         .and_then(|workflow| match workflow.step {
             Step::Checking { operation, .. } => Some((workflow.work, operation)),
             _ => None,
         });
+    let group = tasks::find(task).await?;
+    let result =
+        result.and_then(|checked| task_checks::validate(group.objectives.as_deref(), checked));
     let settlement = task_checks::Settlement::of(run, &result);
+    let summary = check::summary(task, &commit, &settlement, &result);
     let failure = Box::pin(settle_check(task, handoff, commit.clone(), run, result)).await?;
     let (work, operation) = checking.ok_or_else(stale_check)?;
     task_checks::record(task, work, handoff, operation, &commit, &settlement).await?;
-    Ok(failure)
+    Ok((failure, summary))
 }
 
 /// Records the check's result on the task, with the task lock and inside the caller's transaction: the reviewer's
@@ -4536,6 +4553,11 @@ async fn settle_check(
                 1
             };
             let repeated_same_commit = same_streak >= SAME_COMMIT_CHECK_FAILURE_LIMIT;
+            let name = if checked.objective_results.is_empty() {
+                "Project"
+            } else {
+                "task"
+            };
             let message = if unchanged {
                 if repeated_same_commit {
                     format!(
@@ -4550,13 +4572,13 @@ async fn settle_check(
                 }
             } else if repeated_same_commit {
                 format!(
-                    "The Project check on {} failed twice consecutively with the same unchanged commit (exit code {}).",
+                    "The {name} check on {} failed twice consecutively with the same unchanged commit (exit code {}).",
                     commit.as_str(),
                     checked.exit_code
                 )
             } else {
                 format!(
-                    "The Project check on {} exited with code {}.",
+                    "The {name} check on {} exited with code {}.",
                     commit.as_str(),
                     checked.exit_code
                 )
@@ -4573,7 +4595,12 @@ async fn settle_check(
                         format!("{message} Fix the failure and deliver a new commit.\n");
                     let report = checked.report.map(task_checks::bounded_report);
                     let output = task_checks::Output::of(&checked.output);
-                    context::evidence(&mut repair, report.as_ref(), Some(&output));
+                    context::evidence(
+                        &mut repair,
+                        report.as_ref(),
+                        Some(&output),
+                        &checked.objective_results,
+                    );
                     repair
                 };
                 let failures = workflow.check_failures + 1;
@@ -5994,6 +6021,7 @@ pub(crate) async fn interactive_finish(
                     plan.instance_id,
                     plan.commit.clone(),
                     None,
+                    Vec::new(),
                     Some(baseline),
                     None,
                 )

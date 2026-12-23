@@ -1,7 +1,7 @@
 //! Durable Gateway check settlements. The transient workflow forgets a check once the task moves on or ends; each
 //! settlement is also kept here, inside the settlement's own transaction, so a task's evidence outlives it.
 //!
-//! A row keeps what the Gateway decided, never the raw output: an actual run of the Project command, a commandless
+//! A row keeps what the Gateway decided, never the raw output: a run of Project or objective commands, a commandless
 //! verification of the candidate, an unchanged-commit refusal that ran nothing, or an error. Each check Operation
 //! settles one row. A settlement with no recorded Operation keeps at most one row per handoff, kind and commit, so a
 //! replay never adds a second.
@@ -12,11 +12,14 @@
 //!
 //! The independent reviewer is told what the check verified ([`Observation`]): the live settlement as it settles, or the
 //! kept row of the same piece of work, delivery and commit when a later prompt is rebuilt. Only the live prompt
-//! carries the bounded, redacted output tail ([`Output`]). Resends use that saved prompt, never a new log read.
+//! carries the bounded, redacted Project output tail ([`Output`]). Resends use that saved prompt, never a new log read.
 
 use chrono::Utc;
-use orbit_extension::HostResult;
-use orbit_proto::instance_check::{CheckReport, Checked, Commit};
+use orbit_extension::{HostResult, Refusal};
+use orbit_proto::instance_check::{
+    CheckReport, Checked, Commit, OBJECTIVE_OUTPUT_BYTES, ObjectiveCommand, ObjectiveResult,
+    ObjectiveStatus, TIMEOUT,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -33,15 +36,15 @@ pub(crate) const OUTPUT_LINE_CHARS: usize = 160;
 /// What the Gateway ordered for a delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// The Project's `task_check` command at the candidate commit.
+    /// Project or objective commands at the candidate commit.
     Command,
-    /// No Project command: the node verifies the candidate commit, its HEAD and a clean tree only.
+    /// No commands: the node verifies the candidate commit, its HEAD and a clean tree only.
     Verification,
 }
 
 impl Kind {
-    pub(crate) fn of(command: Option<&str>) -> Self {
-        if command.is_some() {
+    pub(crate) fn of(command: Option<&str>, objectives: &[ObjectiveCommand]) -> Self {
+        if command.is_some() || !objectives.is_empty() {
             Self::Command
         } else {
             Self::Verification
@@ -72,6 +75,48 @@ pub(crate) struct Run {
     pub refusal: Option<&'static str>,
 }
 
+/// Bind the answer to the frozen checklist before either workflow or durable evidence can accept it.
+/// Checkout refusals and drift can end a failed check before all the commands have run.
+pub(crate) fn validate(
+    items: Option<&[orbit_hub_operations::task::TaskObjective]>,
+    mut checked: Checked,
+) -> HostResult<Checked> {
+    let invalid = || {
+        Refusal::new(
+            502,
+            "instance.check_reply_invalid",
+            "The Instance returned incomplete or inconsistent objective check evidence.",
+        )
+    };
+    let claimed_pass = checked.exit_code == 0;
+    let mut expected = crate::objective::commands(items);
+    for result in &mut checked.objective_results {
+        if expected.next().is_none_or(|(item, _)| item.id != result.id)
+            || result.status != ObjectiveStatus::from_exit(result.exit_code)
+            || !(0.0..=TIMEOUT.as_secs_f64()).contains(&result.seconds)
+        {
+            return Err(invalid());
+        }
+        result.output = orbit_redact::redact_tail_bytes(&result.output, OBJECTIVE_OUTPUT_BYTES);
+        if checked.exit_code == 0 && result.exit_code != 0 {
+            checked.exit_code = result.exit_code;
+        }
+    }
+    if claimed_pass
+        && (expected.next().is_some()
+            || checked
+                .report
+                .as_ref()
+                .is_some_and(|report| !report.is_consistent() || report.exit_code != 0))
+    {
+        return Err(invalid());
+    }
+    checked.report = checked
+        .report
+        .filter(|report| report.exit_code == checked.exit_code);
+    Ok(checked)
+}
+
 /// The valid setup-failure report of `checked`, if it has one: the node's structured report declares a setup failure
 /// that agrees with the command's status.
 pub(crate) fn setup_failure(checked: &Checked) -> Option<&CheckReport> {
@@ -82,7 +127,7 @@ pub(crate) fn setup_failure(checked: &Checked) -> Option<&CheckReport> {
 }
 
 /// One check settlement as it is kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Settlement {
     kind: Kind,
     pub(crate) status: &'static str,
@@ -92,12 +137,17 @@ pub(crate) struct Settlement {
     failure: Option<&'static str>,
     /// The bounded, redacted report as JSON, for a command run that sent one.
     report: Option<String>,
+    pub objective_results: Vec<ObjectiveResult>,
 }
 
 impl Settlement {
     /// `passed` and `failed` ran the command or the verification, `refused` ran nothing, `unverified` means the node
     /// found no clean candidate at the commit, and `error` means the check could not run.
     pub(crate) fn of(run: Run, result: &HostResult<Checked>) -> Self {
+        let objective_results = match (run.refusal, result) {
+            (None, Ok(checked)) => checked.objective_results.clone(),
+            _ => vec![],
+        };
         let mut failure = None;
         let (status, exit_code, summary) = match (run.refusal, result) {
             (Some(reason), _) => ("refused", None, reason.to_owned()),
@@ -105,6 +155,9 @@ impl Settlement {
                 "passed",
                 Some(0),
                 match run.kind {
+                    Kind::Command if !objective_results.is_empty() => {
+                        "The task check passed.".to_owned()
+                    }
                     Kind::Command => "The Project check passed.".to_owned(),
                     Kind::Verification => {
                         "The candidate commit verified. The Project has no check command."
@@ -122,7 +175,12 @@ impl Settlement {
                     )
                 } else {
                     failure = Some("check");
-                    format!("The Project check exited with code {exit_code}.")
+                    let name = if objective_results.is_empty() {
+                        "Project"
+                    } else {
+                        "task"
+                    };
+                    format!("The {name} check exited with code {exit_code}.")
                 };
                 ("failed", Some(exit_code), summary)
             }
@@ -160,6 +218,7 @@ impl Settlement {
             summary,
             failure,
             report,
+            objective_results,
         }
     }
 }
@@ -237,6 +296,7 @@ pub(crate) struct Observation {
     pub failure: Option<String>,
     /// The bounded, redacted report of a command run that sent one.
     pub report: Option<CheckReport>,
+    pub objective_results: Vec<ObjectiveResult>,
     /// The live output tail; `None` when the observation is rebuilt from its kept row, which never holds output.
     pub output: Option<Output>,
 }
@@ -261,6 +321,7 @@ impl Observation {
         Self {
             handoff,
             commit: commit.clone(),
+            objective_results: settlement.objective_results,
             kind: settlement.kind,
             status: settlement.status.to_owned(),
             exit_code: settlement.exit_code,
@@ -281,7 +342,7 @@ pub(crate) async fn observation(
 ) -> HostResult<Option<Observation>> {
     use crate::database_error as db;
     let rows = sql(
-        "SELECT c.handoff_id, c.kind, c.status, c.exit_code, c.safe_summary, c.failure, c.report
+        "SELECT c.handoff_id, c.kind, c.status, c.exit_code, c.safe_summary, c.failure, c.report, c.objective_results
          FROM task_checks c
          JOIN task_handoffs h ON h.id = c.handoff_id AND h.task_id = c.task_id AND h.work_id = c.work_id
                               AND h.kind = 'delivery' AND h.commit_sha = c.commit_sha
@@ -321,6 +382,7 @@ pub(crate) async fn observation(
             .map_err(db)?
             .and_then(|report| serde_json::from_str::<CheckReport>(&report).ok())
             .map(bounded_report),
+        objective_results: stored_results(&row.try_get::<String>(7).map_err(db)?)?,
         output: None,
     }))
 }
@@ -338,15 +400,15 @@ pub(crate) async fn record(
     let query = if operation.is_some() {
         "INSERT INTO task_checks
             (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,
-             failure, report)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             failure, report, objective_results)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT DO NOTHING"
     } else {
         // A settlement without its Operation repeats one already kept for this delivery and commit.
         "INSERT INTO task_checks
             (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,
-             failure, report)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+             failure, report, objective_results)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
          WHERE NOT EXISTS (SELECT 1 FROM task_checks
                            WHERE task_id = ?1 AND handoff_id = ?3 AND kind = ?5 AND commit_sha = ?6)
          ON CONFLICT DO NOTHING"
@@ -364,6 +426,7 @@ pub(crate) async fn record(
         .bind(ts(Utc::now()))
         .bind(settlement.failure)
         .bind(settlement.report.as_deref())
+        .bind(json!(settlement.objective_results).to_string())
         .statement()
         .await
         .map_err(crate::database_error)?;
@@ -374,7 +437,7 @@ pub(crate) async fn record(
 pub(crate) async fn list(group: i64, work: Option<i64>) -> HostResult<Vec<Value>> {
     sql(
         "SELECT id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,
-                failure, report
+                failure, report, objective_results
          FROM task_checks WHERE task_id = ?1 AND (?2 IS NULL OR work_id = ?2) ORDER BY id",
     )?
     .bind(group)
@@ -398,6 +461,7 @@ pub(crate) async fn list(group: i64, work: Option<i64>) -> HostResult<Vec<Value>
             "summary": row.try_get::<String>(8).map_err(db)?,
             "created_at": row.try_get::<String>(9).map_err(db)?,
             "failure": row.try_get::<Option<String>>(10).map_err(db)?,
+            "objective_results": stored_results(&row.try_get::<String>(12).map_err(db)?)?,
             "report": row
                 .try_get::<Option<String>>(11)
                 .map_err(db)?
@@ -405,4 +469,73 @@ pub(crate) async fn list(group: i64, work: Option<i64>) -> HostResult<Vec<Value>
         }))
     })
     .collect()
+}
+
+fn stored_results(raw: &str) -> HostResult<Vec<ObjectiveResult>> {
+    serde_json::from_str(raw).map_err(|_| {
+        Refusal::new(
+            500,
+            "tasks.check_invalid",
+            "Invalid stored objective check results.",
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn objective_check_rejects_missing_reordered_and_inconsistent_success() {
+        let items = crate::objective::from_stored(
+            &json!([
+                {"id":"a","position":1,"title":"A","verify_command":"true"},
+                {"id":"b","position":2,"title":"B","verify_command":"true"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let a = json!({"id":"a","status":"passed","exit_code":0,"output":"","seconds":0.5});
+        let mut b = a.clone();
+        b["id"] = json!("b");
+        let answer = |results: Value| {
+            serde_json::from_value::<Checked>(
+                json!({"exit_code":0,"output":"","objective_results":results}),
+            )
+            .unwrap()
+        };
+        for results in [
+            json!([]),
+            json!([a]),
+            json!([a, a]),
+            json!([b, a]),
+            json!([a, b, a]),
+        ] {
+            assert!(validate(Some(&items), answer(results)).is_err());
+        }
+        for (field, value) in [
+            ("id", json!("unknown")),
+            ("exit_code", json!(7)),
+            ("status", json!("failed")),
+            ("seconds", json!(-1)),
+        ] {
+            let mut bad = b.clone();
+            bad[field] = value;
+            assert!(validate(Some(&items), answer(json!([a, bad]))).is_err());
+        }
+        let mut project_failed = answer(json!([a, b]));
+        project_failed.exit_code = 4;
+        assert_eq!(validate(Some(&items), project_failed).unwrap().exit_code, 4);
+        assert!(validate(None, answer(json!([a]))).is_err());
+        for command in [None, Some("true")] {
+            let legacy = serde_json::from_value(json!({"exit_code":0,"output":""})).unwrap();
+            let checked = validate(None, legacy);
+            let run = Run {
+                kind: Kind::of(command, &[]),
+                refusal: None,
+            };
+            assert_eq!(Settlement::of(run, &checked).status, "passed");
+            assert_eq!(run.kind == Kind::Command, command.is_some());
+        }
+    }
 }

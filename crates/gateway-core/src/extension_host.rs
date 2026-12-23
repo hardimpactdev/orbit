@@ -185,7 +185,12 @@ async fn extension_job(
     job: impl Future<Output = HostResult<OperationOutput>>,
 ) -> crate::operations::JobResult {
     job.await.map(OperationOutput::into_json).map_err(|error| {
-        crate::operations::JobError::from_parts(error.message, Some(error.code.into()), None)
+        let failure =
+            crate::operations::JobError::from_parts(error.message, Some(error.code.into()), None);
+        match (error.code, error.details) {
+            ("tasks.check_failed", Some(summary)) => failure.with_details(summary),
+            _ => failure,
+        }
     })
 }
 
@@ -864,6 +869,7 @@ impl<S: Resources> Host for GatewayHost<S> {
         id: i64,
         candidate_commit: Commit,
         command: Option<String>,
+        objectives: Vec<orbit_proto::instance_check::ObjectiveCommand>,
         merge_round: Option<orbit_proto::instance_check::MergeRound>,
         order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<Checked>> {
@@ -902,6 +908,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                 candidate_commit,
                 application,
                 command,
+                objectives,
                 merge_round,
                 branch: instance.branch.clone(),
             };

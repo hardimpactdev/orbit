@@ -216,7 +216,7 @@ pub struct TaskObjective {
     /// Descriptive label only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area: Option<String>,
-    /// Suggested command. Orbit does not execute it.
+    /// Command to run in the task Instance on each candidate check.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_command: Option<String>,
     /// Repository-relative working directory for the command.
@@ -228,4 +228,42 @@ pub struct TaskObjective {
     /// The implementer reported this objective in an accepted delivery. Independent review is still required.
     #[serde(default)]
     pub checked: bool,
+}
+
+/// Verdict of one objective command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum ObjectiveStatus {
+    /// Exited successfully.
+    Passed,
+    /// Exited with a nonzero status.
+    Failed,
+}
+
+impl ObjectiveStatus {
+    /// Interpret a shell exit code.
+    pub fn from_exit(code: i64) -> Self {
+        if code == 0 {
+            Self::Passed
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+/// Evidence for one command, in objective position order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ObjectiveResult {
+    /// Saved objective ID.
+    pub id: String,
+    /// Verdict of this command alone.
+    pub status: ObjectiveStatus,
+    /// Shell exit code.
+    pub exit_code: i64,
+    /// Bounded, redacted tail of combined stdout and stderr.
+    pub output: String,
+    /// Elapsed time in seconds.
+    pub seconds: f64,
 }

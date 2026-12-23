@@ -51,6 +51,7 @@ pub(super) struct CheckCall {
     pub(super) instance: i64,
     pub(super) candidate: Commit,
     pub(super) command: Option<String>,
+    pub(super) objectives: Vec<orbit_proto::instance_check::ObjectiveCommand>,
     pub(super) merge_round: Option<MergeRound>,
     /// The Operation whose first order the check sent again, if any.
     pub(super) order_operation: Option<Uuid>,
@@ -722,6 +723,7 @@ impl Host for Fake {
         instance: i64,
         candidate: Commit,
         command: Option<String>,
+        objectives: Vec<orbit_proto::instance_check::ObjectiveCommand>,
         merge_round: Option<MergeRound>,
         order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<Checked>> {
@@ -732,6 +734,7 @@ impl Host for Fake {
             instance,
             candidate,
             command,
+            objectives,
             merge_round,
             order_operation,
         });
@@ -746,6 +749,7 @@ impl Host for Fake {
             }
             queued.unwrap_or_else(|| {
                 Ok(Checked {
+                    objective_results: vec![],
                     exit_code: 0,
                     output: String::new(),
                     report: None,
@@ -5642,6 +5646,7 @@ async fn dispatch_policy_replays_the_frozen_prompt_and_only_refreshes_new_turns(
                 refusal: None,
             },
             &Ok(Checked {
+                objective_results: vec![],
                 exit_code: 0,
                 output: format!("TOKEN={marker}\n42 checks passed"),
                 report: None,
@@ -5957,4 +5962,79 @@ async fn task_family_fixed_guard_denies_promotion_and_only_refused_request_resel
         panic!("expected one launch")
     };
     assert_eq!(model.model, turns[0]["model"]);
+}
+
+#[laravel::test(app = app)]
+async fn objective_check_dispatches_checked_commands_and_repairs_a_false_pass(_app: Application) {
+    let mut group = task_with_instance().await;
+    group.objectives = Some(serde_json::from_value(json!([
+        {"id":"last","position":3,"title":"Lint","verify_command":"lint","checked":true},
+        {"id":"read","position":2,"title":"Review","verify_note":"inspect"},
+        {"id":"first","position":1,"title":"Tests","verify_command":"test","directory":"api","checked":true}
+    ])).unwrap());
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Go.",
+    )
+    .await
+    .unwrap();
+    workflow.step = Step::Checking {
+        handoff: 1,
+        commit: commit(HEAD),
+        operation: None,
+    };
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("awake").await;
+    let host = fake.host();
+    fake.check_results.lock().unwrap().push_back(Ok(serde_json::from_value(json!({
+        "exit_code":0,"output":"","report":{"status":"passed","exit_code":0},
+        "objective_results":[
+            {"id":"first","status":"failed","exit_code":7,"output":"TOKEN=synthetic-secret\nfailed test","seconds":0.25},
+            {"id":"last","status":"passed","exit_code":0,"output":"ok","seconds":0.1}
+        ]
+    })).unwrap()));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    fake.check_gates
+        .lock()
+        .unwrap()
+        .push_back(Some(Arc::clone(&gate)));
+    check::start(
+        &host,
+        group.id,
+        pending_check(group.id).await.unwrap().unwrap(),
+    )
+    .await
+    .unwrap();
+    let id = fake.check_operations()[0];
+    gate.notify_one();
+    let op = fake.settle(id).await.unwrap();
+    assert_eq!(op.error_code.as_deref(), Some("tasks.check_failed"));
+    let calls = fake.check_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].command.is_none());
+    assert_eq!(
+        json!(calls[0].objectives),
+        json!([
+            {"id":"first","command":"test","directory":"api"},{"id":"last","command":"lint"}
+        ])
+    );
+    let checks = task_checks::list(group.id, None).await.unwrap();
+    assert_eq!(checks.len(), 1);
+    let check = &checks[0];
+    assert_eq!(check["status"], "failed");
+    assert_eq!(check["exit_code"], 7);
+    assert_eq!(check["kind"], "command");
+    assert_eq!(check["objective_results"][1]["id"], "last");
+    assert!(check["report"].is_null());
+    assert!(!check.to_string().contains("synthetic-secret"));
+    let prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(
+        prompt.contains("Objective first: failed, exit code 7") && prompt.contains("failed test")
+    );
+    assert!(prompt.contains("Objective last: passed") && !prompt.contains("synthetic-secret"));
 }

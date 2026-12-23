@@ -25,6 +25,7 @@ fn setup_report() -> CheckReport {
 
 fn setup_failure() -> Checked {
     Checked {
+        objective_results: vec![],
         exit_code: 2,
         output: "task-check: cannot start cargo: GITHUB_TOKEN=ghp_secret".into(),
         report: Some(setup_report()),
@@ -33,6 +34,7 @@ fn setup_failure() -> Checked {
 
 fn failure(exit_code: i64, output: &str) -> Checked {
     Checked {
+        objective_results: vec![],
         exit_code,
         output: output.into(),
         report: None,
@@ -56,6 +58,7 @@ async fn settle(task: i64, checked: Checked) -> Option<Refusal> {
     ))))
     .await
     .unwrap()
+    .0
 }
 
 async fn saved(task: i64) -> Workflow {
@@ -221,6 +224,7 @@ async fn setup_failure_raw_exit_2_without_report_stays_check_failure(_app: Appli
     let mut lying = setup_report();
     lying.exit_code = 1;
     let result = Checked {
+        objective_results: vec![],
         exit_code: 2,
         output: String::new(),
         report: Some(lying),
