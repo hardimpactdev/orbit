@@ -682,6 +682,8 @@ class SelectionTests(unittest.TestCase):
             },
         )
 
+        ios_script = "crates/agent/src/macos/ios_release.py"
+        self.assertIn("crates/agent/src/macos/ios_delivery.rs", surfaces.orbit_included_by(ROOT)[ios_script])
         for path, expected in (
             ("apps/remote-control/src/main.rs", asp.empty_outputs() | {"apple_sign_remote_control": True}),
             (
@@ -757,7 +759,7 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
-                "conn/apps/ios/scripts/ios_release.py",
+                ios_script,
                 {
                     "apple_sign_station": False,
                     "apple_sign_technician": True,
@@ -929,9 +931,8 @@ class SelectionTests(unittest.TestCase):
                 selected, _ = asp.select_targets(ROOT, [path], base="HEAD")
                 self.assertEqual(selected, expected)
 
-
         for path, expected in (
-            ("conn/apps/ios/scripts/ios_release.py", {"conn-ios", "lint", "macos-agent", "nats", "rust", "rust-clippy", "tooling"}),
+            (ios_script, {"lint", "macos-agent", "nats", "rust", "rust-clippy", "tooling"}),
             ("conn/apps/gpui/scripts/mini_sign_chromium_runtime.py", {"conn-gpui", "lint", "macos-agent", "nats", "rust", "rust-clippy"}),
         ):
             with self.subTest(embedded_agent_script=path):
