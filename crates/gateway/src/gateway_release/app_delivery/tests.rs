@@ -1709,7 +1709,9 @@ async fn future_skewed_installed_at_treats_cooldown_as_expired(app: Application)
     assert!(r2.next_cooldown_wake.is_none());
 }
 
-async fn publish_orbit_release(
+async fn publish_builtin_release(
+    app: ApprovedMacApp,
+    filename: &str,
     commit: &str,
     release_version: &str,
     archive_sha256: &str,
@@ -1720,38 +1722,110 @@ async fn publish_orbit_release(
         SIGNING_HOST,
         action::MACOS_APP_SIGN,
         json!({
-            "bundle": "orbit",
+            "bundle": signing_bundle_wire_for(app),
             "release_version": release_version,
             "source_commit": commit,
         }),
     )
     .await
-    .expect("record orbit signing op");
+    .expect("record app signing op");
     let mut finished_sign = sign_op.clone();
     finished_sign.status = Status::Succeeded;
     finished_sign.finished_at = Some(published_at);
     db::finish_operation(&finished_sign)
         .await
-        .expect("finish orbit signing op");
+        .expect("finish app signing op");
 
-    let paths = ArtifactKey::macos_orbit()
-        .object_paths(commit, "orbit-macos-arm64.zip")
-        .expect("orbit paths");
+    let paths = artifact_key_for(app)
+        .object_paths(commit, filename)
+        .expect("app paths");
     let sign_op_id_str = sign_op.id.to_string();
     storage_config::record_publication(&NewPublication {
-        artifact_key: &ArtifactKey::macos_orbit().as_str(),
+        artifact_key: &artifact_key_for(app).as_str(),
         revision: commit,
         s3_prefix: &paths.prefix,
-        archive_filename: "orbit-macos-arm64.zip",
+        archive_filename: filename,
         archive_sha256,
         archive_bytes,
         signing_operation_id: Some(sign_op_id_str.as_str()),
         published_at,
     })
     .await
-    .expect("record orbit publication");
+    .expect("record app publication");
 
     sign_op.id
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn remote_control_delivery_only_targets_opted_in_mac_hosts(app: Application) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).unwrap();
+        order.validate().unwrap();
+        assert_eq!(order.app, ApprovedMacApp::RemoteControl);
+        assert!(order.download_url.contains("macos/remote-control/"));
+        assert!(
+            order
+                .download_url
+                .contains("orbit-remote-control-macos-arm64.zip")
+        );
+        assert_eq!(order.expected_team_id, TRUSTED_TEAM_ID);
+        assert_eq!(
+            order.expected_bundle_id,
+            "dev.hardimpact.orbit.remote-control"
+        );
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, agent.clone()).await;
+    configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
+    for (name, ip) in [
+        ("mini", "10.44.0.9"),
+        ("studio", "10.44.0.10"),
+        ("linux", "10.44.0.12"),
+    ] {
+        setup_macos_node(&gateway, &agent, name, ip, true, Some(AGENT_COMMIT)).await;
+        db::node_settings::set_settings(
+            name,
+            &orbit_proto::RoleSettings {
+                remote_control: Some(name != "studio"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    db::node_settings::set_platform("linux", "linux")
+        .await
+        .unwrap();
+    let vm = crate::api::tests::instance_on(
+        "mini",
+        "guest",
+        "laravel-app",
+        db::instances::status::ACTIVE,
+    )
+    .await;
+    db::instances::set_vm_template(vm, "template")
+        .await
+        .unwrap();
+    let now = Utc::now();
+    publish_builtin_release(
+        ApprovedMacApp::RemoteControl,
+        "orbit-remote-control-macos-arm64.zip",
+        COMMIT_V1,
+        "1.0",
+        ARCHIVE_SHA_V1,
+        3200000,
+        now,
+    )
+    .await;
+    let report = reconcile_with_options(&gateway, &test_opts(now)).await;
+    let app = &report.apps[&ApprovedMacApp::RemoteControl];
+    assert_eq!(app.installed, ["mini"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1776,7 +1850,16 @@ async fn orbit_app_auto_delivers_to_nick_and_mini_and_respects_cooldown(app: App
 
     let t0 = Utc::now();
     configure_s3_storage().await;
-    publish_orbit_release(COMMIT_V1, "0.1.0", ARCHIVE_SHA_V1, 3_200_000, t0).await;
+    publish_builtin_release(
+        ApprovedMacApp::Orbit,
+        "orbit-macos-arm64.zip",
+        COMMIT_V1,
+        "0.1.0",
+        ARCHIVE_SHA_V1,
+        3_200_000,
+        t0,
+    )
+    .await;
 
     setup_macos_node(
         &gateway,
@@ -1819,7 +1902,16 @@ async fn orbit_app_auto_delivers_to_nick_and_mini_and_respects_cooldown(app: App
 
     // Upgrade within 15m coalescing window defers without burning retry attempts.
     let t_soon = t0 + TimeDelta::minutes(5);
-    publish_orbit_release(COMMIT_V2, "0.1.1", ARCHIVE_SHA_V2, 3_300_000, t_soon).await;
+    publish_builtin_release(
+        ApprovedMacApp::Orbit,
+        "orbit-macos-arm64.zip",
+        COMMIT_V2,
+        "0.1.1",
+        ARCHIVE_SHA_V2,
+        3_300_000,
+        t_soon,
+    )
+    .await;
     let r2 = reconcile_with_options(&gateway, &test_opts(t_soon)).await;
     let orbit_r2 = r2.apps.get(&ApprovedMacApp::Orbit).expect("orbit report");
     assert_eq!(orbit_r2.cooldown_deferred.len(), 2);

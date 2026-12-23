@@ -10,7 +10,7 @@ const ports = [19410, 19419];
 test(
   "firewall-rule:create controls fresh TCP connections",
   () =>
-    record("firewall", async (w, { facts, outcomes }, identity) => {
+    record("firewall", "firewall-rule/create", async (w, { facts, outcomes }, identity) => {
       const channel = await subscribe(w);
       const owned = new Set<number>();
       const source = w.ips.allowed + "/32";

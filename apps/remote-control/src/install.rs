@@ -1,4 +1,4 @@
-//! `orbit-remote-control install` retires both legacy jobs and installs the socket-activated
+//! `orbit-remote-control install` installs the socket-activated
 //! helper before the KeepAlive service in the logged-in user's GUI session.
 
 use std::{
@@ -59,6 +59,22 @@ pub fn install(
     uid: u32,
     launchctl: impl Fn(&[&str]) -> io::Result<bool>,
 ) -> Result<String, String> {
+    install_mode(app, home, uid, launchctl, Mode::Vm)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Host,
+    Vm,
+}
+
+pub fn install_mode(
+    app: &Path,
+    home: &Path,
+    uid: u32,
+    launchctl: impl Fn(&[&str]) -> io::Result<bool>,
+    mode: Mode,
+) -> Result<String, String> {
     let app =
         std::fs::canonicalize(app).map_err(|e| format!("cannot find {}: {e}", app.display()))?;
     if app.file_name().and_then(|name| name.to_str()) != Some("Orbit Remote Control.app") {
@@ -86,10 +102,38 @@ pub fn install(
     let service_template = read(app.join(format!("Contents/Resources/{SERVICE_LABEL}.plist")))?;
     let helper_template = read(helper.join(format!("Contents/Resources/{HELPER_LABEL}.plist")))?;
 
-    let paths = Paths::under(home);
+    let paths = match mode {
+        Mode::Vm => Paths::under(home),
+        Mode::Host => Paths::host(home),
+    };
+    let (service_template, helper_template) = if mode == Mode::Host {
+        // Specialize only the installed plists. The signed templates also serve VM installs.
+        let service = service_template.replace("<!-- HOST_ARGUMENT -->", "<string>--host</string>");
+        let helper = helper_template
+            .replace(
+                "<!-- HOST_ARGUMENT -->",
+                "<string>--socket</string><string>__SOCKET_PATH__</string>",
+            )
+            .replace(
+                "<!-- HOST_STATUS -->",
+                r#"<key>Status</key><dict>
+            <key>SockPathName</key><string>__STATUS_PATH__</string>
+            <key>SockPathMode</key><integer>384</integer></dict>"#,
+            );
+        if service == service_template
+            || !helper.contains("__STATUS_PATH__")
+            || !helper.contains("--socket")
+        {
+            return Err("unsupported host LaunchAgent template".into());
+        }
+        (service, helper)
+    } else {
+        (service_template, helper_template)
+    };
     let screen = config::load_screen(&paths.screen).map_err(|e| format!("cannot read {e}"))?;
     let socket = screen
         .socket_path
+        .filter(|_| mode == Mode::Vm)
         .unwrap_or_else(|| paths.default_socket.clone());
     let logs = home.join("Library/Logs");
     let service_plist = render(
@@ -104,6 +148,7 @@ pub fn install(
         &[
             ("__APP_PATH__", &helper),
             ("__SOCKET_PATH__", &socket),
+            ("__STATUS_PATH__", &socket.with_file_name("status.sock")),
             ("__LOG_PATH__", &logs.join("remote-control-helper.log")),
         ],
     )?;
@@ -129,14 +174,31 @@ pub fn install(
         launchctl(&["bootout", &format!("{domain}/{label}")])
             .map_err(|e| format!("cannot boot out {label}: {e}"))
     };
-    // launchd reads these again at login. Neither old job may reclaim the socket.
-    for label in ["com.nckrtl.remote-control", "com.nckrtl.conn-screen"] {
-        bootout(label)?;
-        let path = agents.join(format!("{label}.plist"));
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
+    if mode == Mode::Host
+        && !paths
+            .screen
+            .try_exists()
+            .map_err(write_error(&paths.screen))?
+    {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&paths.screen)
+            .and_then(|mut file| file.write_all(br#"{"enabled":true}"#))
+            .map_err(write_error(&paths.screen))?;
+    }
+    if mode == Mode::Vm {
+        // launchd reads these again at login. Neither old job may reclaim the socket.
+        for label in ["com.nckrtl.remote-control", "com.nckrtl.conn-screen"] {
+            bootout(label)?;
+            let path = agents.join(format!("{label}.plist"));
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
+            }
         }
     }
     let mut loaded = Vec::new();
@@ -244,6 +306,54 @@ mod tests {
             render(SERVICE_TEMPLATE, &[]).is_err(),
             "placeholders must all be filled"
         );
+    }
+
+    #[test]
+    fn host_install_keeps_factory_and_pins_both_socket_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let agents = home.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let old = agents.join("com.nckrtl.conn-screen.plist");
+        std::fs::write(&old, "untouched").unwrap();
+        let app = fake_app(root.path());
+        let calls = RefCell::new(Vec::new());
+        let install = || {
+            install_mode(
+                &app,
+                &home,
+                501,
+                |args| {
+                    calls.borrow_mut().push(args.join(" "));
+                    Ok(true)
+                },
+                Mode::Host,
+            )
+            .unwrap()
+        };
+        install();
+        let paths = Paths::host(&home);
+        assert!(config::load_screen(&paths.screen).unwrap().enabled);
+        std::fs::write(&paths.screen, br#"{"enabled":false}"#).unwrap();
+        install();
+        assert!(!config::load_screen(&paths.screen).unwrap().enabled);
+        assert_eq!(
+            calls
+                .borrow()
+                .iter()
+                .filter(|s| s.starts_with("bootstrap"))
+                .count(),
+            4
+        );
+        assert!(calls.borrow().iter().all(|s| !s.contains("com.nckrtl")));
+        assert_eq!(std::fs::read_to_string(old).unwrap(), "untouched");
+        assert!(!home.join(".conn").exists());
+        let plist = |label| std::fs::read_to_string(agents.join(format!("{label}.plist"))).unwrap();
+        assert!(plist(SERVICE_LABEL).contains("<string>--host</string>"));
+        let helper = plist(HELPER_LABEL);
+        assert!(helper.contains("<string>--socket</string>"));
+        assert!(helper.contains(".orbit/remote-control/screen.sock"));
+        assert!(helper.contains(".orbit/remote-control/status.sock"));
     }
 
     #[test]

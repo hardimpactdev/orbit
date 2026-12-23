@@ -587,6 +587,20 @@ async fn prepare(
     let Some(node) = db::get_node(&target.node).await.map_err(db_err)? else {
         return Err("node was removed".into());
     };
+    if node.platform == "macos" {
+        return Ok(Prepared {
+            started,
+            work: Plan {
+                macos_settings: Some(Box::new(node.settings)),
+                ..Plan::default()
+            },
+            observed_at: state
+                .node_states
+                .latest(&target.node)
+                .map(|s| s.observed_at),
+            agent_already_current: false,
+        });
+    }
     check_singleton_roles(&target.node, &target.roles).await?;
     let tools = if target.tools {
         db::tools::list(&target.node).await.map_err(db_err)?
@@ -626,6 +640,14 @@ async fn prepare(
     })
 }
 
+fn record_converge_receipt(state: &AppState, node: &str, res: &Value) {
+    if let Ok(fresh) = serde_json::from_value::<NodeState>(res["state"].clone())
+        && fresh.node == node
+    {
+        state.node_states.record_receipt(fresh, Utc::now());
+    }
+}
+
 async fn apply(
     state: &AppState,
     target: &Target,
@@ -650,6 +672,51 @@ async fn apply(
         "unchanged": work.unchanged,
         "observed_at": observed_at,
     });
+    if let Some(settings) = work.macos_settings {
+        match online(state, &target.node).await? {
+            None => return Err("node was removed".into()),
+            Some(false) => return Err("node is offline".into()),
+            Some(true) => {}
+        }
+        let digest = state
+            .node_states
+            .latest(&target.node)
+            .and_then(|s| s.role_settings);
+        if full || digest != Some(settings.digest()) {
+            let mut params = json!({"roles": [], "full": full, "settings": settings});
+            if settings.remote_control == Some(true) {
+                let network = crate::access::WireGuardNetwork::configured();
+                let address = db::get_node(&target.node)
+                    .await
+                    .map_err(db_err)?
+                    .and_then(|node| node.wireguard_ip)
+                    .and_then(|ip| network.address(&ip));
+                let Some(std::net::IpAddr::V4(wireguard_ip)) = address else {
+                    return Err("Remote Control needs a registered WireGuard IPv4 address".into());
+                };
+                params["host_identity"] = json!(orbit_proto::host_link::Identity {
+                    target: orbit_proto::host_link::Node {
+                        node: target.node.clone(),
+                        wireguard_ip,
+                        wireguard_network: network.cidr(),
+                    },
+                    hub_key: state.nats_keys.remote_control_public_key(),
+                });
+            }
+            let res = send_order(
+                state,
+                &target.node,
+                action::NODE_CONVERGE,
+                params,
+                orders.roles,
+            )
+            .await?;
+            record_converge_receipt(state, &target.node, &res);
+            out["status"] = json!("converged");
+        }
+        out["duration_ms"] = json!(started.elapsed().as_millis() as u64);
+        return Ok(out);
+    }
     let websocket = match target
         .roles
         .iter()
@@ -727,11 +794,7 @@ async fn apply(
             orders.roles,
         )
         .await?;
-        if let Ok(fresh) = serde_json::from_value::<NodeState>(res["state"].clone())
-            && fresh.node == target.node
-        {
-            state.node_states.record_receipt(fresh, Utc::now());
-        }
+        record_converge_receipt(state, &target.node, &res);
         record_node_outcome(target, &res, &mut out, ws_activation).await?;
         // The roles may have made or removed the bridge: compare with the state the agent answered.
         rebind = Rebind::of(state, target).await?;

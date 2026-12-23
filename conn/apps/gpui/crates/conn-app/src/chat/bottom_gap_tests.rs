@@ -1128,3 +1128,253 @@ fn older_prefetch_triggers_early_for_typical_short_and_partial_turns() {
         "oversized partial turn with 0 loaded prompts should prefetch on first upward scroll"
     );
 }
+
+/// A streaming response that grows past the viewport height (pushing the active turn's user
+/// bubble above `logical_scroll_top`) must keep the exact `28px` end gap without triggering a
+/// runaway padding feedback loop, and scrolling up while working or across the user bubble
+/// re-entering the viewport must stay smooth with no jump.
+#[test]
+fn tall_streaming_turn_past_viewport_keeps_end_gap_and_scrolls_smoothly() {
+    let mut ctx = headless();
+    let (window, app) = open(&mut ctx, "dark-ocean", idle_thread());
+
+    let mut t = idle_thread();
+    t.working = true;
+    t.entries.push(user(
+        "u-tall",
+        "Write a detailed multi-paragraph explanation.",
+        "run-tall",
+    ));
+    set_thread(&mut ctx, window, &app, t.clone());
+    assert_gap(
+        gap_below(&mut ctx, window, "user-actions-u-tall"),
+        180.0,
+        "new turn initializes 180px reserved runway",
+    );
+
+    // Grow the streaming assistant response paragraph by paragraph so `u-tall` first reaches the
+    // very top of the viewport (where `actual_tail_px` exceeds viewport height by
+    // `user_space_below`) and then scrolls completely above `logical_scroll_top`.
+    let mut body = String::new();
+    for step in 1..=10 {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(&format!("Paragraph {step}. {LONG}"));
+        let entry = TimelineEntry::Assistant {
+            id: "a-tall".into(),
+            markdown: body.clone(),
+            streaming: true,
+            created_at: None,
+            run_id: Some("run-tall".into()),
+            status: ItemStatus::Running,
+        };
+        if step == 1 {
+            t.entries.push(entry);
+        } else if let Some(last) = t.entries.last_mut() {
+            *last = entry;
+        }
+        set_thread(&mut ctx, window, &app, t.clone());
+    }
+
+    let chat = ctx.update(|cx| app.read(cx).chat_for_test());
+    let u_tall_offscreen = ctx.update(|cx| {
+        let view = chat.read(cx);
+        let top_ix = view.scroll_top_for_test().item_ix;
+        view.find_user_item_index("u-tall")
+            .is_some_and(|u_ix| u_ix < top_ix)
+    });
+    assert!(
+        u_tall_offscreen,
+        "expected tall streaming reply to push u-tall above logical_scroll_top"
+    );
+    assert_gap(
+        gap_below(&mut ctx, window, "assistant-meta-reserve-a-tall"),
+        28.0,
+        "tall streaming reply past viewport must sit at 28px end gap (no runaway padding)",
+    );
+
+    // Scroll up incrementally while still `working == true` until `u-tall` re-enters the viewport.
+    // Neither scrolling up while off-screen nor crossing `u-tall` may inflate padding or jump.
+    let mut prev_offset = ctx.update(|cx| f32::from(chat.read(cx).timeline_scroll_for_test().y));
+    let mut saw_u_tall_again = false;
+    for step in 0..12 {
+        scroll_timeline(&mut ctx, window, 120.0);
+        let next_offset = ctx.update(|cx| f32::from(chat.read(cx).timeline_scroll_for_test().y));
+        let delta = next_offset - prev_offset;
+        assert!(
+            delta > 0.0 && delta <= 160.0,
+            "upward scroll step {step} jumped unexpectedly (prev={prev_offset}, next={next_offset}, delta={delta})"
+        );
+        prev_offset = next_offset;
+        if ctx.update(|cx| chat.read(cx).entry_bounds_for_test("u-tall").is_some()) {
+            saw_u_tall_again = true;
+            break;
+        }
+    }
+    assert!(
+        saw_u_tall_again,
+        "expected upward scrolling to bring u-tall back into view"
+    );
+
+    // Finish the turn and return to the tail: final message must still sit cleanly at 28px.
+    t.working = false;
+    if let Some(last) = t.entries.last_mut() {
+        *last = assistant("a-tall", &body, "run-tall");
+    }
+    set_thread(&mut ctx, window, &app, t);
+    ctx.update(|cx| chat.update(cx, |chat, cx| chat.follow_latest(cx)));
+    settle(&mut ctx, window);
+    assert_gap(
+        gap_below(&mut ctx, window, "assistant-actions-a-tall"),
+        28.0,
+        "finished tall reply must sit at 28px end gap",
+    );
+}
+
+/// Scrolling up immediately after a streaming update splices a new item after a tall assistant
+/// row (before the next prepaint runs) must not clamp/jump upward due to zeroed `size_hint`s.
+#[test]
+fn scrolling_up_immediately_after_tail_splice_does_not_clamp_jump() {
+    let mut ctx = headless();
+    let mut t = idle_thread();
+    t.working = true;
+    t.entries
+        .push(user("u-2", "Stream a long answer.", "run-2"));
+    let tall_body = (1..=10)
+        .map(|n| format!("Section {n}. {LONG}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    t.entries.push(TimelineEntry::Assistant {
+        id: "a-2".into(),
+        markdown: tall_body,
+        streaming: true,
+        created_at: None,
+        run_id: Some("run-2".into()),
+        status: ItemStatus::Running,
+    });
+    let (window, app) = open(&mut ctx, "dark-ocean", t.clone());
+    let chat = ctx.update(|cx| app.read(cx).chat_for_test());
+
+    // Position the reader slightly scrolled up inside the tall assistant message.
+    scroll_timeline(&mut ctx, window, 40.0);
+    let top_before = ctx.update(|cx| {
+        chat.read(cx)
+            .entry_bounds_for_test("a-2")
+            .unwrap_or_else(|| panic!("expected a-2 bounds before splice"))
+            .top()
+    });
+    let scroll_top_before = ctx.update(|cx| chat.read(cx).scroll_top_for_test());
+
+    // Deliver a streaming transition that changes item count (`a-2` gains a trailing live tool
+    // row + `Working`, so `a-2`'s `next_lead` changes and `old_span != new_span`) WITHOUT calling
+    // `settle` before dispatching a tiny upward trackpad scroll event.
+    t.entries
+        .push(tool("t-2", "cargo test", ItemStatus::Running));
+    timing(&mut t, "t-2", 0, false);
+    t.revision = 999;
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_thread_for_test("thread-selected".to_owned(), t, cx);
+        });
+    });
+
+    // Dispatch a small 16px upward scroll directly on the pre-paint listener (simulating a
+    // trackpad event arriving between `set_thread` and the next frame's `List::prepaint`).
+    let at = Point::new(px(WIDTH_PX / 2.0 + 120.0), px(HEIGHT_PX / 3.0));
+    ctx.update_window(window, |_, w, c| {
+        w.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                position: at,
+                delta: gpui_kit::ScrollDelta::Pixels(Point::new(px(0.0), px(16.0))),
+                modifiers: w.modifiers(),
+                touch_phase: gpui_kit::TouchPhase::Moved,
+                ..Default::default()
+            }),
+            c,
+        );
+    })
+    .unwrap_or_else(|error| panic!("no scroll: {error}"));
+    settle(&mut ctx, window);
+
+    let top_after = ctx.update(|cx| {
+        chat.read(cx)
+            .entry_bounds_for_test("a-2")
+            .unwrap_or_else(|| panic!("expected a-2 bounds after splice"))
+            .top()
+    });
+    let scroll_top_after = ctx.update(|cx| chat.read(cx).scroll_top_for_test());
+    // Scrolling up by +16px moves `a-2`'s top DOWN on screen by ~+16px (never a massive clamp jump).
+    let dy_on_screen = f32::from(top_after - top_before);
+    assert!(
+        (8.0..=32.0).contains(&dy_on_screen),
+        "small upward scroll right after tail splice must move smoothly by ~16px \
+         (top {top_before:?} -> {top_after:?}, dy={dy_on_screen}, \
+         scroll_top {scroll_top_before:?} -> {scroll_top_after:?})"
+    );
+}
+
+/// When an active turn has a still-running tool (e.g. a waiting `schedule` timer) before a
+/// trailing assistant reply, the earlier work group folds into `"Worked"` above the reply and
+/// `"Working for …"` + the shimmering active tool render below the reply at the `28px` end gap.
+#[test]
+fn running_tool_before_reply_folds_above_and_shows_working_tool_below_reply() {
+    let mut ctx = headless();
+    let mut t = idle_thread();
+    t.working = true;
+    t.entries.push(user("u-sched", "Monitor PRs.", "run-sched"));
+    t.entries.push(thinking(
+        "th-sched",
+        "A lingering task instance has been running for ten minutes.",
+        false,
+    ));
+    t.entries
+        .push(tool("t-sched", "schedule", ItemStatus::Running));
+    t.entries.push(assistant(
+        "a-pulse",
+        "Option 1 pulse: next sweep in 4m.",
+        "run-sched",
+    ));
+    timing(&mut t, "th-sched", 0, true);
+    timing(&mut t, "t-sched", 1_000, false);
+
+    let (window, _app) = open(&mut ctx, "dark-ocean", t);
+    assert!(
+        has_element(&mut ctx, window, "work-header-work-group-th-sched"),
+        "work group before a reply must fold into a Worked header"
+    );
+    assert!(
+        !has_element(&mut ctx, window, "live-work-work-group-th-sched"),
+        "work group before a reply must not render as an unheaded live work block"
+    );
+    assert!(
+        has_element(&mut ctx, window, "timeline-working"),
+        "active turn with a running tool must show Working below the trailing reply"
+    );
+    assert!(
+        has_element(&mut ctx, window, "timeline-working-tool-t-sched"),
+        "active running tool must surface under Working below the trailing reply"
+    );
+
+    let fold = bounds_by_id(&mut ctx, window, "work-header-work-group-th-sched");
+    let reply = bounds_by_id(&mut ctx, window, "assistant-text-a-pulse");
+    let working = bounds_by_id(&mut ctx, window, "timeline-working");
+    let active_tool = bounds_by_id(&mut ctx, window, "timeline-working-tool-t-sched");
+    assert!(
+        fold.bottom() < reply.top(),
+        "folded Worked header ({fold:?}) must sit above the assistant reply ({reply:?})"
+    );
+    assert!(
+        working.top() > reply.bottom(),
+        "Working header ({working:?}) must sit below the assistant reply ({reply:?})"
+    );
+    assert!(
+        active_tool.top() >= working.bottom(),
+        "running tool row ({active_tool:?}) must sit beneath Working ({working:?})"
+    );
+    assert_gap(
+        gap_below(&mut ctx, window, "timeline-working-tool-t-sched"),
+        28.0,
+        "trailing running tool under Working must sit at 28px above the composer",
+    );
+}

@@ -395,6 +395,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         instance_power: &'a std::collections::BTreeMap<u64, orbit_proto::PowerState>,
         #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         vm_observations: &'a std::collections::BTreeMap<u64, orbit_proto::vm_link::VmObservation>,
+        remote_control: &'a Option<orbit_proto::state::NodeRemoteControlStatus>,
         vm_templates: &'a [String],
         agent: Option<&'a AgentState>,
     }
@@ -429,6 +430,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
         broker,
         dns_resolution,
         instance_power,
+        remote_control,
         vm_observations,
         vm_templates,
         agent,
@@ -478,6 +480,7 @@ fn content_digest(state: &NodeState) -> [u8; 32] {
             .as_ref()
             .and_then(|d| serde_json::to_value(d.facts()).ok()),
         instance_power,
+        remote_control,
         vm_observations,
         vm_templates,
         agent: agent.as_ref(),
@@ -1409,6 +1412,9 @@ pub struct Plan {
     /// Adopt the shared Station pin in the standalone host service.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_station: bool,
+    /// A single managed Mac applies settings without any Linux host or role work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_settings: Option<Box<orbit_proto::RoleSettings>>,
     /// Host Conn provider maintenance is independent of assigned roles.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_cli: bool,
@@ -1463,6 +1469,7 @@ impl Plan {
     /// Whether this plan needs a `node.converge` order, independent of Tools.
     pub fn has_node_work(&self) -> bool {
         self.host_station
+            || self.macos_settings.is_some()
             || self.provider_cli
             || !self.roles.is_empty()
             || self.firewall
@@ -1692,6 +1699,7 @@ mod tests {
             broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
+            remote_control: None,
             vm_observations: Default::default(),
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),

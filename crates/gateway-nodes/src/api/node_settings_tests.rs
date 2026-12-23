@@ -474,6 +474,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         broker: None,
         dns_resolution: None,
         instance_power: Default::default(),
+        remote_control: None,
         vm_observations: Default::default(),
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
@@ -582,6 +583,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         broker: None,
         dns_resolution: None,
         instance_power: Default::default(),
+        remote_control: None,
         vm_observations: Default::default(),
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
@@ -844,6 +846,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         broker: None,
         dns_resolution: None,
         instance_power: Default::default(),
+        remote_control: None,
         vm_observations: Default::default(),
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),
@@ -1219,4 +1222,97 @@ async fn node_list_and_show_expose_live_task_slots_used(app: Application) {
     let (st, show_beast) = call(&s, Method::GET, "/api/v1/nodes/beast", None).await;
     assert_eq!(st, StatusCode::OK, "{show_beast}");
     assert_eq!(show_beast["data"]["task_slots_used"], 1);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn remote_control_is_mac_only_and_requires_gateway_authority(app: Application) {
+    use orbit_gateway_test_support::GatewayRequests;
+    let state = state(&app).await;
+    node("linux", &[]).await;
+    let now = Utc::now();
+    for (name, ip) in [("mini", "10.44.0.9"), ("viewer", "10.44.0.10")] {
+        db::access::insert_operator_node(name, ip, "macos", now)
+            .await
+            .unwrap();
+    }
+    db::access::add_grant("viewer", "mini", now).await.unwrap();
+    let setting = json!({"remote_control":true});
+    for (path, body) in [
+        ("/api/v1/nodes/mini/settings", setting.clone()),
+        ("/api/v1/nodes/mini", json!({"settings":setting})),
+    ] {
+        let reply = app
+            .request(Method::PATCH, path)
+            .with_ip([10, 44, 0, 10])
+            .json(body)
+            .await;
+        assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+    }
+    let (status, _) = patch(&state, "linux", json!({"settings":setting})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let initial = db::get_node("mini").await.unwrap().unwrap().settings;
+    assert_eq!(initial.remote_control, None);
+    for enabled in [true, false] {
+        let (status, reply) = call(
+            &state,
+            Method::PATCH,
+            "/api/v1/nodes/mini/settings",
+            Some(json!({"remote_control":enabled})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["data"]["settings"]["remote_control"], enabled);
+        let saved = db::get_node("mini").await.unwrap().unwrap().settings;
+        assert_eq!(saved.remote_control, Some(enabled));
+        let mut toggled = saved.clone();
+        toggled.remote_control = Some(!enabled);
+        assert_ne!(saved.digest(), toggled.digest());
+    }
+    for (value, enabled) in [
+        (json!(true), true),
+        (json!(null), false),
+        (json!(true), true),
+    ] {
+        let (status, reply) =
+            patch(&state, "mini", json!({"settings":{"remote_control":value}})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["data"]["settings"]["remote_control"], enabled);
+    }
+    let (status, reply) = patch(&state, "mini", json!({"platform":"ipados"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(reply["data"]["settings"].get("remote_control").is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn remote_control_node_list_shows_the_last_host_report(app: Application) {
+    let state = state(&app).await;
+    let now = Utc::now();
+    db::access::insert_operator_node("mini", "10.44.0.9", "macos", now)
+        .await
+        .unwrap();
+    for status in [
+        None,
+        Some("ready"),
+        Some("needs_permissions"),
+        Some("not_running"),
+    ] {
+        if let Some(value) = status {
+            let report = serde_json::from_value(json!({
+                "node":"mini", "observed_at":now, "roles":{}, "tools":{}, "settings":"",
+                "reboot_required":false, "remote_control":value
+            }))
+            .unwrap();
+            assert!(state.node_states.record(report, now));
+        }
+        let (code, reply) = call(&state, Method::GET, "/api/v1/nodes", None).await;
+        assert_eq!(code, StatusCode::OK);
+        let mac = reply["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "mini")
+            .unwrap();
+        assert_eq!(mac["settings"]["remote_control"], false);
+        assert_eq!(mac.get("remote_control"), status.map(|v| json!(v)).as_ref());
+    }
 }

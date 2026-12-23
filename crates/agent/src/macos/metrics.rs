@@ -569,6 +569,7 @@ mod tests {
             sync: std::sync::Arc::new(crate::macos::sync::MacSync::new("")),
             runtime_version: None,
             awaiting_fixed_path: false,
+            remote_control: Default::default(),
             routes: std::sync::Arc::new(crate::macos::vmpal::Routes::new(Box::new(|_| {
                 Err("no routes".into())
             }))),

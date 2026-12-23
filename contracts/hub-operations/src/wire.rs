@@ -17,7 +17,20 @@ pub struct InstanceResolution {
     pub instance_id: i64,
 }
 
-/// A Remote Control connect token, as `remote-control:token` answers it. The token's format and claims are
+/// Last host Remote Control report from a macOS node. Check the node's online status separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum NodeRemoteControlStatus {
+    /// The app can accept connections.
+    Ready,
+    /// macOS permissions are missing.
+    NeedsPermissions,
+    /// The host app is stopped.
+    NotRunning,
+}
+
+/// A Remote Control connect token for a node or Instance. The token's format and claims are
 /// `orbit_proto::remote_control`'s.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -26,8 +39,7 @@ pub struct RemoteControlToken {
     pub token: String,
     /// When the token expires, Unix seconds: 60 seconds after it was issued.
     pub expires_at: i64,
-    /// Where the viewer connects: the private route on the Instance's node, `http://<node private address>:<Remote
-    /// Control port>`.
+    /// Where the viewer connects. A host uses port 3780 on its WireGuard address. An Instance uses its reserved private route.
     pub url: String,
 }
 

@@ -58,7 +58,16 @@ struct ManyBody {
 }
 
 /// Validates any requested role scope for `node` (before taking the per-node lock).
-fn validate_scope(node: &db::Node, scope: Option<&[String]>) -> ApiResult<()> {
+fn validate_scope(node: &db::Node, scope: Option<&[String]>, single: bool) -> ApiResult<()> {
+    // Managed Macs receive settings only, never the Linux fleet or role plan.
+    if single
+        && scope.is_none()
+        && node.platform == "macos"
+        && node.agent
+        && node.settings.remote_control.is_some()
+    {
+        return Ok(());
+    }
     check_managed_node_eligible(node, "Converging requires a managed Linux Node.")?;
     if let Some(scope) = scope {
         for role in scope {
@@ -231,7 +240,7 @@ async fn admit_operation(
         let n = db::get_node(name)
             .await?
             .ok_or_else(|| ApiError::not_found(format!("node {name} not found")))?;
-        validate_scope(&n, scope)?;
+        validate_scope(&n, scope, op_node != MANY)?;
         targets.push(admit(&n, scope, &mut batch_singletons).await?);
     }
     let operation = operations::record(op_node, kind::NODE_CONVERGE, input).await?;
@@ -351,7 +360,7 @@ async fn node_converge(
     let n = db::get_node(&node)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
-    validate_scope(&n, b.roles.as_deref())?;
+    validate_scope(&n, b.roles.as_deref(), true)?;
     let input = json!({"roles": b.roles, "full": b.full});
     let admitted = super::transaction(async || {
         admit_operation(
@@ -484,6 +493,7 @@ mod tests {
                 broker: None,
                 dns_resolution: None,
                 instance_power: Default::default(),
+                remote_control: None,
                 vm_observations: Default::default(),
                 vm_templates: Vec::new(),
                 lan_addresses: Vec::new(),
@@ -1092,6 +1102,58 @@ mod tests {
             runs[0].params["transport_ports"],
             json!(state.firewall_ports.transport())
         );
+    }
+
+    #[laravel::test(app = with_converge_agent)]
+    async fn remote_control_converges_only_settings_on_a_managed_mac(app: Application) {
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        node("mini", &[]).await;
+        db::node_settings::set_platform("mini", "macos")
+            .await
+            .unwrap();
+        db::record_seal_key("mini", &agent.seal_key("mini"))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat("mini", Utc::now())
+            .await
+            .unwrap();
+        db::vpn::set_wireguard_ip("mini", Some("10.44.0.9".parse().unwrap()))
+            .await
+            .unwrap();
+        report(&state, "mini", &[]).await;
+        for (index, enabled) in [true, true, false].into_iter().enumerate() {
+            let settings = orbit_proto::RoleSettings {
+                remote_control: Some(enabled),
+                ..Default::default()
+            };
+            db::node_settings::set_settings("mini", &settings)
+                .await
+                .unwrap();
+            let (status, body) = post(&state, "/api/v1/nodes/mini/converge", None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            let runs = agent.runs();
+            assert_eq!(runs.len(), [1, 1, 2][index]);
+            let order = runs.last().unwrap();
+            assert_eq!(order.kind, orbit_proto::action::NODE_CONVERGE);
+            let mut expected = json!({
+                "roles": [], "full": false, "settings": settings,
+                "transport_ports": state.firewall_ports.transport()
+            });
+            if enabled {
+                expected["host_identity"] = json!({
+                    "target": {"node":"mini","wireguard_ip":"10.44.0.9","wireguard_network":"10.44.0.0/24"},
+                    "hub_key": state.nats_keys.remote_control_public_key(),
+                });
+            }
+            assert_eq!(order.params, expected);
+            let mut observed = state.node_states.latest("mini").unwrap();
+            observed.role_settings = Some(settings.digest());
+            observed.observed_at = Utc::now();
+            state.node_states.record(observed, Utc::now());
+        }
     }
 
     #[laravel::test(app = with_converge_agent)]

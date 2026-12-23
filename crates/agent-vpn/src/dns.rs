@@ -522,7 +522,19 @@ pub mod stand_in {
         /// The address cannot be bound.
         pub fn serve(address: SocketAddr, source: Source) -> std::io::Result<Self> {
             let (udp, tcp) = bind(address)?;
+            Self::serve_on(udp, tcp, source)
+        }
+
+        /// Takes ownership of a reserved UDP/TCP pair without releasing the port between bind and start.
+        ///
+        /// # Errors
+        ///
+        /// The sockets have different addresses or cannot be configured.
+        pub fn serve_on(udp: UdpSocket, tcp: TcpListener, source: Source) -> std::io::Result<Self> {
             let address = udp.local_addr()?;
+            if address != tcp.local_addr()? {
+                return Err(std::io::Error::other("DNS sockets must share one address"));
+            }
             udp.set_read_timeout(Some(Duration::from_millis(20)))?;
             tcp.set_nonblocking(true)?;
             let stop = Arc::new(AtomicBool::new(false));
@@ -574,7 +586,12 @@ pub mod stand_in {
         }
     }
 
-    fn bind(address: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
+    /// Reserves UDP and TCP together for [`StandIn::serve_on`]. Port zero selects a port free for both.
+    ///
+    /// # Errors
+    ///
+    /// The address cannot be bound.
+    pub fn bind(address: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
         if address.port() != 0 {
             return Ok((UdpSocket::bind(address)?, TcpListener::bind(address)?));
         }

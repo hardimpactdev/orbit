@@ -30,6 +30,7 @@
     "is_root_call": "the root arms, expanded from their own function",
     "is_orbit_id": "narrows an id segment to an Orbit id; admits no other path",
     "is_key": "narrows an id segment to a key; admits no other path",
+    "is_node_name": "narrows a node segment to a valid node name and admits no other path",
     "is_operation_id": "narrows an id segment to an Operation id; admits no other path"
   },
   "boundaries": [
@@ -56,6 +57,7 @@
     {"consumer": "conn-orbit allowlist", "file": "conn/crates/conn-orbit/src/gateway.rs", "site": {"kind": "allowlist", "method": "PATCH", "shape": "/api/v1/projects/{}"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "conn-orbit allowlist", "file": "conn/crates/conn-orbit/src/gateway.rs", "site": {"kind": "allowlist", "method": "GET", "shape": "/api/v1/nodes"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "conn-orbit allowlist", "file": "conn/crates/conn-orbit/src/gateway.rs", "site": {"kind": "allowlist", "method": "POST", "shape": "/api/v1/instances/{}/remote-control/token"}, "status": "supported", "owner": "Orbit contracts/hub-operations (docs/openapi.json)"},
+    {"consumer": "conn-orbit allowlist", "file": "conn/crates/conn-orbit/src/gateway.rs", "site": {"kind": "allowlist", "method": "POST", "shape": "/api/v1/nodes/{}/remote-control/token"}, "status": "supported", "owner": "Orbit contracts/hub-operations (docs/openapi.json)"},
     {"consumer": "conn-orbit allowlist", "file": "conn/crates/conn-orbit/src/gateway.rs", "site": {"kind": "allowlist", "method": "GET", "shape": "/api/v1/instances"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "conn-orbit allowlist", "file": "conn/crates/conn-orbit/src/gateway.rs", "site": {"kind": "allowlist", "method": "GET", "shape": "/api/v1/tasks"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "conn-orbit allowlist", "file": "conn/crates/conn-orbit/src/gateway.rs", "site": {"kind": "allowlist", "method": "GET", "shape": "/api/v1/task-insights"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
@@ -109,6 +111,7 @@
     {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/client.rs", "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/task-insights"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/fleet.rs", "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/nodes"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/fleet.rs", "site": {"kind": "gateway-request", "method": "POST", "shape": "/api/v1/instances/{}/remote-control/token"}, "status": "supported", "owner": "Orbit contracts/hub-operations (docs/openapi.json)"},
+    {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/fleet.rs", "site": {"kind": "gateway-request", "method": "POST", "shape": "/api/v1/nodes/{}/remote-control/token"}, "status": "supported", "owner": "Orbit contracts/hub-operations (docs/openapi.json)"},
     {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/fleet.rs", "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/instances"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/fleet.rs", "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/projects"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/fleet.rs", "site": {"kind": "contract-request", "method": "*", "shape": "contract:instance_wake"}, "status": "supported", "calls": [{"method": "POST", "path": "/api/v1/instances/{instance}/wake"}], "owner": "Orbit contracts/gateway-operations (Rust definition, docs/openapi.json)", "fixture": "contracts/gateway-operations/tests/instance-wake.json"},

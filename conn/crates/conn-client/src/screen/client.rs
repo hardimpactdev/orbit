@@ -1,4 +1,4 @@
-//! Remote Control for Instances and Conn Server screen sharing for host Macs.
+//! Remote Control for VMs and host Macs, plus Conn Server screen sharing.
 //!
 //! [`connect_screen`] opens the socket and splits it into a [`ScreenSession`]: an event
 //! receiver ([`ScreenClientEvent`]: control messages, `avcC` records and access units, then
@@ -10,7 +10,7 @@
 //! or a keyframe request that does not fit the queue tears the socket down at once: it may be a
 //! key or button release, and the server releases everything when the socket goes.
 //!
-//! Check the descriptor against the Hub instance ID before sending a single-use token.
+//! Check the descriptor against the Hub instance ID or node name before sending a single-use token.
 
 mod udp;
 
@@ -504,14 +504,21 @@ pub fn screen_ws_url(http_base_url: &Url) -> Result<Url, ScreenClientError> {
 
 #[derive(Deserialize)]
 struct Descriptor {
-    instance_id: i64,
+    instance_id: Option<i64>,
+    node: Option<String>,
+    version: Option<u64>,
+}
+
+enum ScreenIdentity<'a> {
+    Instance(i64),
+    Node(&'a str),
 }
 
 /// Verify the unauthenticated descriptor on the same origin as the socket.
 /// A redirect would let another service vouch for the one receiving the token.
-async fn verify_instance(
+async fn verify_descriptor(
     base: &Url,
-    expected: i64,
+    expected: ScreenIdentity<'_>,
 ) -> Result<Option<SocketAddr>, ScreenClientError> {
     let descriptor = base
         .join("/.well-known/remote-control")
@@ -530,21 +537,32 @@ async fn verify_instance(
         return Err(ScreenClientError::from_status(response.status().as_u16()));
     }
     let peer = response.remote_addr();
-    let actual = response
-        .json::<Descriptor>()
-        .await
-        .map_err(|err| {
-            if err.is_decode() {
-                ScreenClientError::InvalidDescriptor
-            } else {
-                ScreenClientError::Connection(err.to_string())
+    let actual = response.json::<Descriptor>().await.map_err(|err| {
+        if err.is_decode() {
+            ScreenClientError::InvalidDescriptor
+        } else {
+            ScreenClientError::Connection(err.to_string())
+        }
+    })?;
+    // A descriptor must identify exactly one target. Only the original VM
+    // protocol accepts descriptors without a version.
+    match (expected, actual.instance_id, actual.node.as_deref()) {
+        (ScreenIdentity::Instance(expected), Some(actual), None) => {
+            if actual != expected {
+                return Err(ScreenClientError::InstanceMismatch { expected, actual });
             }
-        })?
-        .instance_id;
-    if actual != expected {
-        return Err(ScreenClientError::InstanceMismatch { expected, actual });
+            Ok(peer)
+        }
+        (ScreenIdentity::Node(expected), None, Some(name))
+            if actual.version == Some(1)
+                && name == expected
+                && !name.is_empty()
+                && peer.is_some() =>
+        {
+            Ok(peer)
+        }
+        _ => Err(ScreenClientError::InvalidDescriptor),
     }
-    Ok(peer)
 }
 
 /// Open one screen socket on the current Tokio runtime using a fresh Hub grant.
@@ -556,11 +574,40 @@ pub async fn connect_screen(
     bearer_token: &str,
     instance_id: i64,
 ) -> Result<ScreenSession, ScreenClientError> {
+    connect_hub_screen(
+        http_base_url,
+        bearer_token,
+        ScreenIdentity::Instance(instance_id),
+    )
+    .await
+}
+
+/// Open a host Mac screen using a fresh Hub node grant.
+///
+/// # Errors
+/// Refuses the upgrade unless the version 1 descriptor names this node and
+/// the socket can be pinned to the peer that served it.
+pub async fn connect_node_screen(
+    http_base_url: &Url,
+    bearer_token: &str,
+    node: &str,
+) -> Result<ScreenSession, ScreenClientError> {
+    connect_hub_screen(http_base_url, bearer_token, ScreenIdentity::Node(node)).await
+}
+
+async fn connect_hub_screen(
+    http_base_url: &Url,
+    bearer_token: &str,
+    expected: ScreenIdentity<'_>,
+) -> Result<ScreenSession, ScreenClientError> {
+    if bearer_token.is_empty() || !bearer_token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(ScreenClientError::Unauthorized);
+    }
     let ws_url = screen_ws_url(http_base_url)?;
     let handshake = async {
         // Pin both sockets to the peer that answered the descriptor, even
         // for a name with multiple addresses. Keep the URL for TLS and Host.
-        let peer = verify_instance(http_base_url, instance_id).await?;
+        let peer = verify_descriptor(http_base_url, expected).await?;
         let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {bearer_token}"))
             .map_err(|_| ScreenClientError::Unauthorized)?;
         auth.set_sensitive(true);
@@ -1051,13 +1098,20 @@ mod tests {
     }
 
     async fn descriptor(listener: &TcpListener, instance_id: i64) {
+        serve_descriptor(
+            listener,
+            &format!(r#"{{"instance_id":{instance_id},"version":1}}"#),
+        )
+        .await;
+    }
+
+    async fn serve_descriptor(listener: &TcpListener, body: &str) {
         let (mut tcp, _) = listener.accept().await.unwrap();
         let mut request = vec![0u8; 4096];
         let n = tcp.read(&mut request).await.unwrap();
         let head = String::from_utf8_lossy(&request[..n]).to_ascii_lowercase();
         assert!(head.starts_with("get /.well-known/remote-control "));
         assert!(!head.contains("authorization:"));
-        let body = format!(r#"{{"instance_id":{instance_id},"version":1}}"#);
         let reply = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
@@ -1167,6 +1221,44 @@ mod tests {
         );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_or_ambiguous_screen_identities_before_upgrade() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let ambiguous = r#"{"version":1,"node":"mini","instance_id":8}"#;
+        for body in [
+            r#"{"version":1,"node":"other"}"#,
+            r#"{"version":1,"instance_id":8}"#,
+            r#"{"node":"mini"}"#,
+            r#"{"version":2,"node":"mini"}"#,
+            ambiguous,
+        ] {
+            let ((), result) = tokio::join!(
+                serve_descriptor(&listener, body),
+                connect_node_screen(&base, "test", "mini")
+            );
+            assert_eq!(result.unwrap_err(), ScreenClientError::InvalidDescriptor);
+        }
+        for body in [r#"{"version":1,"node":"mini"}"#, ambiguous] {
+            let ((), result) = tokio::join!(
+                serve_descriptor(&listener, body),
+                connect_screen(&base, "test", 8)
+            );
+            assert_eq!(result.unwrap_err(), ScreenClientError::InvalidDescriptor);
+        }
+        for token in ["", " ", "test\r\n"] {
+            assert_eq!(
+                connect_node_screen(&base, token, "mini").await.unwrap_err(),
+                ScreenClientError::Unauthorized
+            );
+        }
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
                 .await
                 .is_err()
         );
@@ -1619,17 +1711,32 @@ mod tests {
         }
 
         async fn offer() -> Self {
+            Self::offer_for(ScreenIdentity::Instance(8)).await
+        }
+
+        async fn offer_for(target: ScreenIdentity<'_>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let udp = UdpSocket::bind(addr).await.unwrap();
             let base = Url::parse(&format!("http://{addr}/")).unwrap();
             let accept = async {
-                descriptor(&listener, 8).await;
+                match target {
+                    ScreenIdentity::Instance(id) => descriptor(&listener, id).await,
+                    ScreenIdentity::Node(_) => {
+                        serve_descriptor(&listener, r#"{"version":1,"node":"mini"}"#).await
+                    }
+                }
                 let (tcp, _) = listener.accept().await.unwrap();
                 tcp.set_nodelay(true).unwrap();
                 tokio_tungstenite::accept_async(tcp).await.unwrap()
             };
-            let (mut ws, session) = tokio::join!(accept, connect_screen(&base, "test", 8));
+            let connect = async {
+                match target {
+                    ScreenIdentity::Instance(id) => connect_screen(&base, "test", id).await,
+                    ScreenIdentity::Node(name) => connect_node_screen(&base, "test", name).await,
+                }
+            };
+            let (mut ws, session) = tokio::join!(accept, connect);
             let offer = Offer::new([173; 24]);
             let hello = offer.hello(r#"{"type":"hello","protocol_version":1,"control_granted":true,"tcc":{"screen_capture":true,"accessibility":true,"post_events":true},"secure_input":false,"screen_locked":false}"#).unwrap();
             ws.send(Message::text(hello)).await.unwrap();
@@ -1744,6 +1851,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn node_screen_uses_verified_peer_for_udp_video() {
+        let mut s = UdpStream::offer_for(ScreenIdentity::Node("mini")).await;
+        s.ready().await;
+        s.fragment(1, b"\x03node", 0, false).await;
+        s.video(b"\x03node").await;
+        assert!(s.session.commands.take_transport_stats().udp);
     }
 
     #[tokio::test]

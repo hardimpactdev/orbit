@@ -56,7 +56,7 @@ final class SocketServer: @unchecked Sendable {
     /// Takes the launchd listeners, or binds `socketPath` when launchd did not start us.
     func start() throws {
         let fds: [Int32]
-        if let launchd = Self.launchdListeners() {
+        if let launchd = Self.launchdListeners("Listeners") {
             connLog("using \(launchd.count) launchd socket(s)")
             fds = launchd
         } else {
@@ -64,12 +64,15 @@ final class SocketServer: @unchecked Sendable {
             ownedSocketPath = socketPath
             connLog("listening on \(socketPath)")
         }
+        // Host LaunchAgents provide a separate permission probe. It never starts capture
+        // or takes over the viewer's session.
+        let status = CommandLine.arguments.contains("--socket") ? Self.launchdListeners("Status") ?? [] : []
         queue.sync {
-            for fd in fds {
+            for fd in fds + status {
                 let flags = fcntl(fd, F_GETFL)
                 if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
                 let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-                source.setEventHandler { [weak self] in self?.acceptReady(on: fd) }
+                source.setEventHandler { [weak self] in self?.acceptReady(on: fd, statusOnly: status.contains(fd)) }
                 source.resume()
                 listeners.append(fd)
                 sources.append(source)
@@ -98,7 +101,7 @@ final class SocketServer: @unchecked Sendable {
 
     // MARK: Accept
 
-    private func acceptReady(on listener: Int32) {
+    private func acceptReady(on listener: Int32, statusOnly: Bool) {
         while true {
             let fd = accept(listener, nil, nil)
             if fd < 0 {
@@ -126,6 +129,13 @@ final class SocketServer: @unchecked Sendable {
             if flags >= 0 { _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) }
             var one: Int32 = 1
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            if statusOnly {
+                if let data = try? JSONEncoder().encode(Permissions.tcc()) {
+                    _ = data.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, MSG_DONTWAIT) }
+                }
+                close(fd)
+                continue
+            }
             let id = nextID
             nextID += 1
             let session = Session(fd: fd, id: id) { [weak self] ended in
@@ -148,10 +158,10 @@ final class SocketServer: @unchecked Sendable {
 
     /// The `Listeners` sockets launchd holds for this job, or nil when launchd did not start
     /// it (ESRCH) or the call failed.
-    private static func launchdListeners() -> [Int32]? {
+    private static func launchdListeners(_ key: String) -> [Int32]? {
         var fdsPointer: UnsafeMutablePointer<Int32>?
         var count = 0
-        let rc = "Listeners".withCString { name in
+        let rc = key.withCString { name in
             connLaunchActivateSocket(name, &fdsPointer, &count)
         }
         guard rc == 0, let fdsPointer else {

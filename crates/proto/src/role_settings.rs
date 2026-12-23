@@ -142,6 +142,9 @@ pub struct RoleSettings {
     /// fallback to the Instance image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nested_fleet_source: Option<String>,
+    /// Opt a macOS host into Remote Control. Only an explicit true enables it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_control: Option<bool>,
     /// The most task VMs the Gateway runs at once on a macOS node (`1` or `2`, default `2`). The Gateway reads it when it
     /// admits a task's VM, so it takes effect without `node:converge` and is not part of [`RoleSettings::digest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
