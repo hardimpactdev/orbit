@@ -229,13 +229,12 @@ async fn task(provenance: Option<(&str, &str)>) -> i64 {
     .unwrap();
     let id = store::insert(
         &store::New {
-            objectives: None,
-            project_id: 1,
             parent: None,
+            objectives: Some(&[crate::objective::review("look","Check totals.")]),
+            project_id: 1,
             title: "Work",
             brief: "## Problem\n- Fix checkout\n## Expected outcome\n- Works\n## Guardrails\n- Keep cart\n## Proof\n- Check totals",
             status: "todo",
-            deliverables: Some(&[crate::deliverable::Deliverable::Review { id: "look".into(), description: "Check totals.".into() }]),
             issue: None,
             runner: None,
             mode: None,

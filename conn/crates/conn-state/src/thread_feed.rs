@@ -371,8 +371,8 @@ mod tests {
             )) {
                 Some(FeedDetail::BriefProposal(proposal)) => {
                     assert_eq!(proposal.to_value(), body["orbitTaskBriefProposal"]);
-                    assert!(!proposal.readiness.ready);
-                    assert_eq!(proposal.readiness.issues[0].code, "tasks.one_subtask");
+                    assert!(proposal.readiness.ready);
+                    assert!(!proposal.submission_objectives().is_empty());
                 }
                 other => panic!("{other:?}"),
             }

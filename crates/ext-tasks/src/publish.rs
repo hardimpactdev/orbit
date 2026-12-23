@@ -1,4 +1,4 @@
-//! Receipt-gated publication. Every final approval publishes to one pull request; the task lock holds the approval
+//! Publication of checked candidates. The task lock holds the candidate
 //! steady across all three Operations, and a commit the pull request already carries is not published again.
 
 use std::{future::Future, sync::Arc, time::Duration};
@@ -73,9 +73,11 @@ pub(crate) fn schedule(host: Arc<dyn Host>, task: i64) {
 /// Follows up a publication retry that `task:start` ran under its own task lock, once that lock is released, as
 /// [`schedule`] does: after a publication, the merge queue looks at the pull request again, since a retried head may
 /// bring no new GitHub event; then the waiting task may park, whether the retry published or failed again.
-pub(crate) fn follow_up(host: Arc<dyn Host>, task: i64, retried: &HostResult<()>) {
+pub(crate) async fn follow_up(host: Arc<dyn Host>, task: i64, retried: &HostResult<()>) {
     let published = retried.is_ok();
+    let pending = crate::park::pending_follow_up().await;
     laravel::task::spawn(async move {
+        let _pending = pending;
         match host.lock(SLUG, &task.to_string()).await {
             Ok(lock) => drop(lock),
             Err(error) => {
@@ -111,11 +113,15 @@ pub(crate) fn follow_up(host: Arc<dyn Host>, task: i64, retried: &HostResult<()>
 pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     // A merged pull request is the task's result: nothing more is published to its branch, and the task, which only
     // waits now, ends (`crate::merged`).
-    if tasks::find(task).await?.merged_at.is_some() {
+    let group = tasks::find(task).await?;
+    if group.merged_at.is_some() {
         crate::merged::schedule(task);
         return Ok(());
     }
-    let Some(review) = workflow::approved_review(task).await? else {
+    if group.objectives.is_none() {
+        return Ok(());
+    }
+    let Some(review) = workflow::publication(task).await? else {
         return Ok(());
     };
     if already_published(task, &review.commit).await? {
@@ -173,7 +179,7 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     // Only now has the publication committed; a rolled-back one returned above and announces nothing.
     let published = result?;
     announce(task, &published).await;
-    Ok(())
+    workflow::dispatch_with_host(host, task).await
 }
 
 /// Tells the bound [`TaskPublicationHook`], if any, about a committed publication. It returns at once and cannot fail
@@ -197,7 +203,7 @@ async fn announce(task: i64, published: &PublishedPullRequest) {
 pub(crate) async fn published(task: i64, pull: &TaskPullRequest) -> HostResult<()> {
     record(task, pull, Utc::now()).await?;
     store::clear(task, Utc::now()).await?;
-    workflow::finish_merge_round(task, &pull.commit).await
+    workflow::published(task, &pull.commit).await
 }
 
 async fn mark_release_started(task: i64, now: DateTime<Utc>) -> HostResult<()> {
@@ -274,6 +280,18 @@ async fn append_revision(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) 
     Ok(())
 }
 
+pub(crate) async fn restore_draft(
+    task: i64,
+    previous: TaskPullRequest,
+    next: &Commit,
+) -> HostResult<()> {
+    laravel::resolve::<dyn TaskMergeQueue>()
+        .await
+        .map_err(crate::database_error)?
+        .restore_draft(task, previous, next.clone())
+        .await
+}
+
 async fn publish(
     host: &Arc<dyn Host>,
     task: i64,
@@ -298,6 +316,11 @@ async fn publish(
     })
     .await?;
 
+    if review.draft
+        && let Some(previous) = pull_request(task).await?
+    {
+        restore_draft(task, previous, &review.commit).await?;
+    }
     let worker = Arc::clone(host);
     let commit = review.commit.clone();
     step(host, task, "tasks.publish", async move {
@@ -384,13 +407,12 @@ mod tests {
         let first = Utc::now();
         let task = store::insert(
             &store::New {
+                parent: None,
                 objectives: None,
                 project_id: 1,
-                parent: None,
                 title: "t",
                 brief: "b",
                 status: "backlog",
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,
@@ -445,13 +467,12 @@ mod tests {
             .unwrap();
         store::insert(
             &store::New {
+                parent: None,
                 objectives: None,
                 project_id: 1,
-                parent: None,
                 title: "t",
                 brief: "b",
                 status,
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,
@@ -515,13 +536,12 @@ mod tests {
         let task = project_and_task("waiting_for_review").await;
         let legacy = store::insert(
             &store::New {
+                parent: None,
                 objectives: None,
                 project_id: 1,
-                parent: None,
                 title: "legacy",
                 brief: "b",
                 status: "completed",
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,
@@ -596,13 +616,12 @@ mod tests {
         let now = Utc::now();
         let task = store::insert(
             &store::New {
+                parent: None,
                 objectives: None,
                 project_id: 1,
-                parent: None,
                 title: "t",
                 brief: "b",
                 status: "waiting_for_review",
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,

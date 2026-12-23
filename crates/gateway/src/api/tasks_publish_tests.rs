@@ -236,9 +236,9 @@ impl GitHub {
     fn pull(&self, branch: &str, draft: bool) -> Value {
         json!({
             "number": 41, "node_id": "PR_fixture", "html_url": "https://github.com/acme/shop/pull/41",
-            "state": "open", "draft": draft, "user": {"login": "orbit-acme[bot]", "type": "Bot"},
+            "state": "open", "draft": draft, "merged":false,"mergeable":true,"user": {"id":18,"login": "orbit-acme[bot]", "type": "Bot"},
             "head": {"ref": branch, "sha": self.git.remote_head(branch).expect("the branch was pushed first"),
-                     "repo": {"full_name": "acme/shop"}},
+                     "repo": {"full_name": "acme/shop","id":ORBIT.repository_id}},
             "base": {"ref": "main", "sha": self.git.base,
                      "repo": {"full_name": "acme/shop", "id": ORBIT.repository_id}},
         })
@@ -255,7 +255,16 @@ impl GitHub {
             .route("/app/installations/5/access_tokens", post(mint))
             .route("/installation/token", delete(revoke))
             .route("/repos/acme/shop/pulls", get(list).post(open))
-            .route("/repos/acme/shop/pulls/{number}", patch(edit))
+            .route("/repos/acme/shop/pulls/{number}", patch(edit).get(read_pull))
+            .route("/users/{login}",get(||async { Json(json!({"id":18,"login":"orbit-acme[bot]","type":"Bot"})) }))
+            .route("/repos/acme/shop/rules/branches/main", get(|| async { Json(json!([])) }))
+            .route("/repos/acme/shop/branches/main", get(|| async { Json(json!({"protection":{}})) }))
+            .route("/repos/acme/shop/commits/{sha}/check-runs",get(|RoutePath(sha):RoutePath<String>|async move{
+                Json(json!({"total_count":1,"check_runs":[{"name":"tests","head_sha":sha,"status":"completed","conclusion":"success"}]}))
+            }))
+            .route("/repos/acme/shop/commits/{sha}/status",get(|RoutePath(sha):RoutePath<String>|async move{
+                Json(json!({"sha":sha,"total_count":0,"statuses":[]}))
+            }))
             .route("/graphql", post(mark_ready))
             .with_state(Arc::clone(&github));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -276,7 +285,9 @@ async fn installation(headers: HeaderMap) -> Json<Value> {
             .unwrap()
             .starts_with("Bearer ey")
     );
-    Json(json!({"id": 5, "permissions": {"contents": "write", "pull_requests": "write"}}))
+    Json(
+        json!({"id": 5, "app_id": 77, "app_slug": "orbit-acme", "permissions": {"contents": "write", "pull_requests": "write", "checks": "read", "statuses": "read"}}),
+    )
 }
 
 async fn mint(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
@@ -332,9 +343,9 @@ async fn open(
 ) -> Json<Value> {
     token(&headers);
     assert_eq!(body["base"], "main");
-    assert_eq!(body["draft"], false);
+    assert_eq!(body["draft"], true);
     let branch = body["head"].as_str().unwrap();
-    let pull = github.pull(branch, false);
+    let pull = github.pull(branch, true);
     github
         .pulls
         .lock()
@@ -362,6 +373,24 @@ async fn edit(
     Json(pull)
 }
 
+async fn read_pull(
+    State(github): State<Arc<GitHub>>,
+    RoutePath(number): RoutePath<u64>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    token(&headers);
+    Json(
+        github
+            .pulls
+            .lock()
+            .unwrap()
+            .values()
+            .find(|pull| pull["number"] == number)
+            .unwrap()
+            .clone(),
+    )
+}
+
 async fn mark_ready(
     State(github): State<Arc<GitHub>>,
     headers: HeaderMap,
@@ -374,12 +403,16 @@ async fn mark_ready(
             .unwrap()
             .contains("markPullRequestReadyForReview")
     );
-    assert_eq!(body["variables"]["id"], "PR_existing");
+    let mut pulls = github.pulls.lock().unwrap();
+    let pull = pulls
+        .values_mut()
+        .find(|pull| pull["node_id"] == body["variables"]["id"])
+        .unwrap();
+    assert_eq!(pull["draft"], true);
+    pull["draft"] = json!(false);
     github.writes.lock().unwrap().push(("ready", body));
     Json(
-        json!({"data": {"markPullRequestReadyForReview": {"pullRequest": {
-            "id": "PR_existing", "isDraft": false, "headRefOid": github.git.candidate, "state": "OPEN"
-        }}}}),
+        json!({"data":{"change":{"pullRequest":{"isDraft":false,"headRefOid":pull["head"]["sha"]}}}}),
     )
 }
 
@@ -398,12 +431,13 @@ async fn checked_task(
     s: &TestState,
     project: i64,
     candidate: &str,
+    existing: Option<&GitHub>,
 ) -> (Value, u64, String) {
     let task = create_unqueued(
         s,
         json!({
             "project_id": project, "title": "Fix checkout", "status": "todo", "brief": READY,
-            "deliverables": command(),
+            "objectives":command(),
         }),
     )
     .await["id"]
@@ -429,11 +463,31 @@ async fn checked_task(
         .unwrap()
         .branch
         .unwrap();
-    let delivery = json!({"candidate_commit": candidate, "check_results": [], "verification_summary": "Checked checkout"});
+    if let Some(github) = existing {
+        let git = &github.git;
+        let remote = git.remote.to_str().unwrap();
+        self::git(&git.guest, &["push", remote, &branch]);
+        let mut existing = github.pull(&branch, true);
+        existing["number"] = json!(42);
+        existing["node_id"] = json!("PR_existing");
+        github
+            .pulls
+            .lock()
+            .unwrap()
+            .insert(branch.clone(), existing);
+    }
+    let delivery = json!({"candidate_commit": candidate, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Verified tests"}],"verification_summary": "Checked checkout"});
     observe(s, instance, "agent", "delivery", delivery).await;
     assert_eq!(
         settle_check(app, last_check().await).await.status,
         db::Status::Succeeded
+    );
+    let published = publication_result(app, s, &task).await;
+    crate::api::tests::task_settled(app, &task).await;
+    assert!(
+        published["pull_request"]["commit"] == candidate
+            || published["attention"]["reason"] == "publish_failed",
+        "{published}"
     );
     (task, instance, branch)
 }
@@ -468,7 +522,7 @@ async fn observe(s: &TestState, instance: u64, role: &str, event: &str, receipt:
 }
 
 fn review(commit: &str, title: &str, body: &str) -> Value {
-    json!({"commit": commit, "verdict": "approved", "blocking_findings": [], "title": title, "body": body})
+    json!({"commit": commit, "objective_evidence":[{"id":"tests","evidence":"Verified tests"}],"verdict": "approved", "blocking_findings": [], "title": title, "body": body})
 }
 
 async fn publication_result(app: &Application, s: &TestState, task: &Value) -> Value {
@@ -505,7 +559,7 @@ async fn parked(app: &Application, instance: i64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_every_approval() {
+async fn live_nats_tasks_publication_publishes_the_checked_draft_before_review() {
     let live = crate::nats_auth::tests::Live::start(&[]).await;
     let git = Git::new();
     let (github, api) = GitHub::start(Arc::clone(&git)).await;
@@ -548,6 +602,14 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
             .unwrap();
         orbit_gateway_test_support::github::store_app(orbit_gateway_test_support::github::TEST_KEY)
             .await;
+        let (status, body) = call(
+            &s,
+            axum::http::Method::PATCH,
+            "/api/v1/projects/shop",
+            Some(json!({"default_branch":"main"})),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         let seed = db::instances::insert(
             &db::instances::NewInstance {
                 project_id: project,
@@ -571,7 +633,7 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
             .await
             .unwrap();
 
-        // The publish mode is gone: a Project refuses the old setting, and every approval publishes.
+        // The Project still refuses the old publication setting.
         let (status, body) = call(
             &s,
             axum::http::Method::PATCH,
@@ -585,7 +647,7 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
             "{body}"
         );
 
-        let (task, instance, branch) = checked_task(&app, &s, project, &git.candidate).await;
+        let (task, instance, branch) = checked_task(&app, &s, project, &git.candidate, None).await;
         observe(
             &s,
             instance,
@@ -594,8 +656,16 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
             review(&git.base, "Wrong", "Wrong"),
         )
         .await;
-        assert!(last_op("tasks.sync").await.is_none());
-        assert!(git.remote_head(&branch).is_none());
+        assert_eq!(
+            last_op("tasks.sync").await.unwrap().status,
+            db::Status::Succeeded
+        );
+        assert_eq!(
+            git.remote_head(&branch).as_deref(),
+            Some(git.candidate.as_str())
+        );
+        assert_eq!(github.pulls.lock().unwrap()[&branch]["draft"], true);
+        assert_eq!(github.writes.lock().unwrap().len(), 1);
         observe(
             &s,
             instance,
@@ -625,18 +695,10 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
         parked(&app, i64::try_from(instance).unwrap()).await;
         assert_eq!(show(&s, &task).await["status"], "waiting_for_review");
 
-        // A previously opened draft on the task branch is the pull request the approval publishes to.
-        let (adopted, instance, branch) = checked_task(&app, &s, project, &git.candidate).await;
-        let remote = git.remote.to_str().unwrap();
-        self::git(&git.guest, &["push", remote, &branch]);
-        let mut existing = github.pull(&branch, true);
-        existing["number"] = json!(42);
-        existing["node_id"] = json!("PR_existing");
-        github
-            .pulls
-            .lock()
-            .unwrap()
-            .insert(branch.clone(), existing);
+        // A previously opened draft on the task branch is updated in place.
+        let (adopted, instance, branch) =
+            checked_task(&app, &s, project, &git.candidate, Some(&github)).await;
+        assert_eq!(github.pulls.lock().unwrap()[&branch]["draft"], true);
         observe(
             &s,
             instance,
@@ -647,7 +709,7 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
         .await;
         let published = publication_result(&app, &s, &adopted).await;
         assert_eq!(published["pull_request"]["number"], 42, "{published}");
-        assert_eq!(published["status"], "waiting_for_review");
+        assert_eq!(published["pull_request"]["commit"], git.candidate);
         // Published and only waiting, it parks; nothing publishes the same commit again.
         let synced = last_op("tasks.sync").await.unwrap().id;
         parked(&app, i64::try_from(instance).unwrap()).await;
@@ -655,16 +717,19 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
         assert_eq!(show(&s, &adopted).await["status"], "waiting_for_review");
         assert_eq!(show(&s, &adopted).await["pull_request"]["number"], 42);
 
-        let (drifted, instance, branch) = checked_task(&app, &s, project, &git.candidate).await;
         git.drift.store(true, Ordering::SeqCst);
-        observe(
-            &s,
-            instance,
-            "mcp:review:reviewer",
-            "approved",
-            review(&git.candidate, "Do not publish", "HEAD changed"),
-        )
-        .await;
+        let (drifted, instance, branch) =
+            checked_task(&app, &s, project, &git.candidate, None).await;
+        assert!(
+            !s.bus
+                .agent()
+                .unwrap()
+                .runs()
+                .iter()
+                .any(|order| order.kind == rpc::kind::TASK_TURN
+                    && order.params["instance_id"] == instance
+                    && order.params["target"]["type"] == "review")
+        );
         let failed = publication_result(&app, &s, &drifted).await;
         assert_eq!(failed["attention"]["reason"], "publish_failed");
         assert_eq!(
@@ -686,14 +751,24 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
         let writes = github.writes.lock().unwrap();
         assert_eq!(
             writes.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
-            ["open", "edit"]
+            ["open", "ready", "edit", "ready"]
         );
-        assert_eq!(writes[0].1["title"], "Reviewed title");
-        assert_eq!(writes[0].1["body"], "Reviewed body\n\n- Evidence");
-        assert_eq!(
-            writes[1].1,
-            json!({"title": "Edited title", "body": "Edited body"})
+        assert_eq!(writes[0].1["title"], "Fix checkout");
+        assert!(
+            writes[0].1["body"]
+                .as_str()
+                .unwrap()
+                .contains(&git.candidate)
         );
+        assert_eq!(writes[1].1["variables"]["id"], "PR_fixture");
+        assert_eq!(writes[2].1["title"], "Fix checkout");
+        assert!(
+            writes[2].1["body"]
+                .as_str()
+                .unwrap()
+                .contains(&git.candidate)
+        );
+        assert_eq!(writes[3].1["variables"]["id"], "PR_existing");
     })
     .await;
 }

@@ -293,6 +293,7 @@ impl FfiBriefProposal {
     /// computes them again, so a record Swift changed can never carry a readiness the contents do not give.
     fn to_contract(&self) -> OrbitTaskBriefProposal {
         OrbitTaskBriefProposal {
+            objectives: Vec::new(),
             contract_version: self.contract_version,
             project: ProposalProject {
                 id: self.project_id,
@@ -521,15 +522,7 @@ mod tests {
             .iter()
             .map(|i| i.code.as_str())
             .collect();
-        assert!(
-            codes.contains(&"tasks.subtask_deliverables_missing"),
-            "{codes:?}"
-        );
-        assert!(codes.contains(&"tasks.brief_invalid"), "{codes:?}");
-        assert!(
-            codes.contains(&"tasks.command_deliverable_required"),
-            "{codes:?}"
-        );
+        assert_eq!(codes, ["validation_failed", "tasks.brief_invalid"]);
         assert_eq!(ffi.subtasks.len(), 2);
         assert_eq!(ffi.subtasks[1].slice, "Views");
         assert!(

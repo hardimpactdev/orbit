@@ -1,8 +1,8 @@
 sequenceDiagram
   %% command: task:request-changes
   %% kind: tasks.request_changes
-  %% scope: every final approval publishes the task's ready pull request (see `task/publish-and-merge`), so `task:request-changes` acts only on the head of the task's open pull request, where it starts the fixup round trusted GitHub feedback starts and publishes its new approval to the same pull request
-  %% internal: the request records the correction row, then queues the fixup on the task or a new subtask (source `correction:<round>`) with `feedback_base` exactly as `record_feedback` does for trusted GitHub feedback; its body dispatches through the same `dispatch_feedback` helper as `tasks.feedback_dispatch`, and the round's approval records its candidate on the correction row
+  %% scope: `task:request-changes` starts a fixup for the approved head and publishes the checked fix to the same draft (see `task/publish-and-merge`)
+  %% internal: the request records the correction row, then queues the fixup on the task (source `correction:<round>`) with `feedback_base` exactly as `record_feedback` does for trusted GitHub feedback; its body dispatches through the same `dispatch_feedback` helper as `tasks.feedback_dispatch`, and the round's approval records its candidate on the correction row
   %% internal: the row keeps the head as its `prior_candidate_commit`; `review_approval_id` is null on every round since requests name the head, and rounds recorded before keep theirs
   %% internal: review_approval_id is accepted alongside head_sha for compatibility and ignored
   autonumber
@@ -67,7 +67,7 @@ sequenceDiagram
       %%> - records `request_id`, the `feedback` and its `feedback_sha256`, `head_sha` as the prior candidate, and the next correction `round`, all under the task lock
       %%> - the approval stops being current in the same transaction, preventing publication. During the round task:complete requires a recorded merge (409 tasks.not_completable)
       %%> - keeps the task, its Instance, branch, pull request, agents, receipts, subtasks and earlier rounds; completed subtasks stay completed and none reruns
-      %%> - Tasks with objectives and interactive tasks keep the round on the task itself. A fixup subtask on other automated tasks carries the exact feedback, the round and the prior candidate
+      %%> - Keep the feedback, round and prior candidate on the task.
       G-)C: task.updated live event<br/>status running
       G-->>C: 202 Accepted<br/>tasks.request_changes
       %%> Result:
@@ -77,18 +77,19 @@ sequenceDiagram
   opt admitted: one fixup round on the same pull request, as trusted GitHub feedback
     G->>I: Wake if asleep, send the fixup turn<br/>tasks.feedback_dispatch path
     %%> What it does:
-    %%> - Check the changed commit with the configured Project check and ordered objective commands or applicable command deliverables. A fresh independent read-only reviewer assesses the checked commit before publication.
+    %%> - Check the changed commit with the configured Project check and ordered objective commands. A fresh independent read-only reviewer assesses the published draft.
     %%> - a failed check or a reviewer that requests changes stays in the round, as in any fixup round
     G->>I: tasks.check · new candidate
-    G->>I: On success, fresh read-only review
-    I-->>G: Approved fixup commit<br/>new approval
+    G->>H: Restore draft before pushing the checked commit
     G->>H: Push the branch without force, update the same pull request<br/>tasks.sync · tasks.publish · tasks.pr_ready
     alt the push is not a fast-forward, or the pull request closed, was replaced or moved
       G->>D: Flag publish_failed<br/>no other pull request is opened
       %%> Result:
       %%> - a rejected non-fast-forward push or a pull request that is no longer the task's open one fails closed (`tasks.branch_push_failed`, `tasks.pull_request_not_open`, `tasks.pull_request_head_mismatch`); Orbit never force-pushes and never opens a replacement pull request
     else updated
-      G->>D: Record the round's candidate and the publication<br/>waiting_for_review
+      G->>D: Record the publication
+      G->>I: Fresh independent review · see task/publish-and-merge
+      G->>D: Join approval and green CI before Ready
       %%> Result:
       %%> - the correction history shows the round `approved` with its new candidate, and `hub.head_sha` names the new head
     end

@@ -208,7 +208,7 @@ fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application 
                     "line_diff": {"Ok": {"threadId": thread, "turns": 1, "files": 1, "additions": 1, "deletions": 0}},
                 }))
             }
-            action::INSTANCE_CHECK if params.get("objectives").is_some() => {
+            action::INSTANCE_CHECK if params["objectives"][0]["id"]=="api" => {
                 assert!(params["command"].is_null());
                 assert_eq!(params["objectives"],json!([{"id":"api","command":"test -f fixed","directory":"app"}]));
                 let failed = params["candidate_commit"] == C1;
@@ -231,7 +231,7 @@ fn delivery(commit: &str) -> Value {
     json!({
         "candidate_commit": commit,
         "check_results": [{"command": "cargo test", "status": "passed"}],
-        "verification_summary": "Targeted checks passed.",
+        "objective_evidence":[{"id":"tests","evidence":"Verified tests"}],"verification_summary": "Targeted checks passed.",
     })
 }
 
@@ -503,7 +503,7 @@ async fn gateway(app: &Application) -> (TestState, i64) {
 async fn todo(s: &TestState, project: i64, title: &str) -> Value {
     super::create_unqueued(
         s,
-        json!({"project_id": project, "title": title, "status": "todo", "brief": READY, "deliverables": command()}),
+        json!({"project_id": project, "title": title, "status": "todo", "brief": READY, "objectives":command()}),
     )
     .await["id"]
         .clone()
@@ -535,7 +535,11 @@ async fn started(app: &Application, s: &TestState, project: i64, task: &Value) -
 /// Ends the current implementer turn with a delivery of `commit` and settles its check.
 async fn deliver(app: &Application, conn: &FakeConn, instance: u64, commit: &str) -> db::Operation {
     conn.finish(instance, &conn.last(), delivery(commit)).await;
-    settle_check(app, last_check().await).await
+    let check = settle_check(app, last_check().await).await;
+    if check.status == db::Status::Succeeded {
+        super::resume_legacy_review(app, instance).await;
+    }
+    check
 }
 
 /// A restart: pending Operations resume and the extension reconciles; background parks end first.
@@ -558,7 +562,7 @@ async fn a_task_choice_reaches_the_next_relay_request_of_its_role_and_survives_a
         // In backlog, so the restart's sweep of todo tasks does not start it.
         let (status, reply) = create(
             &s,
-            json!({"project_id": project, "title": "Fix", "brief": READY, "deliverables": command()}),
+            json!({"project_id": project, "title": "Fix", "brief": READY, "objectives":command()}),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{reply}");
@@ -746,13 +750,14 @@ async fn a_change_after_turn_one_configures_the_thread_and_never_rewrites_histor
             "the first turn is untouched"
         );
 
-        // Turn three: nothing changed since turn two, so the thread is only continued. The same holds for the reviewer.
+        // Turn three: nothing changed since turn two, so the thread is only continued. The reviewer gets a fresh conversation.
         assert_eq!(
             deliver(&app, &conn, instance, C2).await.status,
             db::Status::Succeeded
         );
         let rereview = conn.last();
-        assert_eq!(rereview["target"]["type"], "existing", "{rereview}");
+        assert_eq!(rereview["target"]["type"], "new", "{rereview}");
+        assert_ne!(conn.thread(&rereview), conn.thread(&review));
         conn.finish(instance, &rereview, rejection(C2)).await;
         let third = conn.last();
         assert_eq!(third["target"]["type"], "existing", "{third}");
@@ -1307,14 +1312,8 @@ async fn refusals_change_nothing() {
         );
 
         // A subtask has no agents of its own.
-        let (status, reply) = create(&s, json!({
-            "project_id": project, "title": "Split", "brief": READY, "status": "todo", "subtasks": [
-                {"title": "First", "brief": "**Slice:** the table", "deliverables": command()},
-                {"title": "Second", "brief": "**Slice:** the page", "deliverables": command()},
-            ],
-        })).await;
-        assert_eq!(status, StatusCode::CREATED, "{reply}");
-        let slice = show(&s, &reply["data"]["id"]).await["subtasks"][0]["id"].clone();
+        let historical = super::backlog_task(&s, project).await;
+        let slice = super::historical_child(&historical, 1).await;
         let (status, reply) = put(&s, &slice, "implementer", valid.clone()).await;
         assert_eq!(
             (status, code(&reply)),
@@ -1490,7 +1489,7 @@ async fn unacknowledged_request_replays_its_recorded_selection(how: Unacknowledg
         assert_eq!(history(&reviewer), std::slice::from_ref(&a));
         assert_eq!(states(&reviewer), ["accepted"]);
 
-        // The new choice reaches the next reviewer turn only, as a configuration of the same thread.
+        // The new choice reaches the next reviewer turn only, in a fresh conversation.
         let first = conn.last();
         assert_eq!(first["request_id"], json!(request));
         let thread = conn.thread(&first);
@@ -1501,8 +1500,8 @@ async fn unacknowledged_request_replays_its_recorded_selection(how: Unacknowledg
             db::Status::Succeeded
         );
         let next = conn.last();
-        assert_eq!(next["target"]["type"], "configure", "{how:?}: {next}");
-        assert_eq!(next["target"]["thread_id"], json!(thread));
+        assert_eq!(next["target"]["type"], "new", "{how:?}: {next}");
+        assert_ne!(conn.thread(&next), thread);
         assert_eq!(next["target"]["model"], b, "{how:?}: {next}");
         let reviewer = agent(&s, &task, "reviewer").await;
         assert_eq!(history(&reviewer), [a, b]);

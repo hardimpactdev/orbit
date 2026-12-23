@@ -13,7 +13,7 @@ sequenceDiagram
     C->>G: task:show<br/>GET /api/v1/tasks/{task}
     G-->>C: 200 OK<br/>task · brief_review version · state · verdict
     %%> Result:
-    %%> - `brief_review.version` is the task's current brief version: an immutable snapshot of its title, brief, ordered objectives, own deliverables and its subtasks' titles, briefs and deliverables in position order, numbered from 1
+    %%> - `brief_review.version` is the task's current brief version: an immutable snapshot of its title, brief, ordered objectives and any historical deliverables and children, numbered from 1
     %%> - `brief_review.state` is the latest verdict on that version (`approved` or `changes_requested`), or `pending`; a verdict on an older version never counts
   end
   C->>G: task:brief-review<br/>POST /api/v1/tasks/{task}/brief-reviews

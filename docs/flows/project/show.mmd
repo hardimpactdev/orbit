@@ -29,7 +29,7 @@ sequenceDiagram
     %%> Result:
     %%> - Project records include their own ordered `egress_allow_domains` list, initially empty
     %%> - the Project record in `data`
-    %%> - with the Tasks extension enabled, `data` also carries its Project settings: `task_orchestration`, `task_check` and `task_runner`
+    %%> - with the Tasks extension enabled, `data` also carries its Project settings: `task_check` and `task_runner`
   else refused
     G--xC: Error reply<br/>403 · 404 · 500
     %%> Errors:

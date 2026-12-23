@@ -23,7 +23,7 @@ pub(super) fn delivery_of(commit: &Commit) -> Value {
     json!({
         "candidate_commit": commit.as_str(),
         "check_results": [{"command": "cargo test", "status": "passed"}],
-        "verification_summary": "The targeted tests passed.",
+        "objective_evidence":[{"id":"test","evidence":"Checked checkout."}], "verification_summary": "The targeted tests passed.",
     })
 }
 
@@ -37,7 +37,7 @@ pub(super) fn changes_on(commit: &Commit, finding: &str) -> Value {
 
 pub(super) fn approval_of(commit: &Commit) -> Value {
     json!({
-        "verdict": "approved",
+        "verdict": "approved","objective_evidence":[{"id":"test","evidence":"Checked checkout."}],
         "commit": commit.as_str(),
         "blocking_findings": [],
         "title": "Fix checkout",
@@ -128,24 +128,19 @@ pub(super) async fn implementer_prompt(task: i64) -> String {
 }
 
 pub(super) async fn start(task: i64) -> bool {
-    tasks::transaction(async { prepare_start(task, None).await })
+    tasks::transaction(async { prepare_start(task).await })
         .await
         .unwrap()
 }
 
 pub(super) async fn group_task() -> Row {
     project().await;
-    let group = insert_task(None).await;
-    let initial = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Implement first.",
-    )
-    .await
-    .unwrap();
+    let mut group = insert_task(None).await;
+    group.objectives = Some(vec![crate::objective::review("test", "Check checkout")]);
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let initial = queue(&group, Role::Implementer, None, "Implement first.")
+        .await
+        .unwrap();
     store::save(group.id, &initial).await.unwrap();
     group
 }
@@ -373,24 +368,16 @@ async fn the_third_changes_requested_stops_the_task_with_review_limit(_app: Appl
 }
 
 /// `task:start` after the limit sends the held turn for exactly one more round. A rejection in it stops the task
-/// again; an approval completes the piece of work and the next subtask starts at zero; an approval of the last piece
-/// proceeds to publication.
+/// again. Approval proceeds to publication.
 #[laravel::test(app = app)]
 async fn task_start_after_the_limit_sends_one_more_round(_app: Application) {
     project().await;
-    let group = insert_task(None).await;
-    let first = insert_task(Some((group.id, 1))).await;
-    let second = insert_task(Some((group.id, 2))).await;
-    let initial = queue(
-        &group,
-        &first,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Implement first.",
-    )
-    .await
-    .unwrap();
+    let mut group = insert_task(None).await;
+    group.objectives = Some(vec![crate::objective::review("test", "Check checkout")]);
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let initial = queue(&group, Role::Implementer, None, "Implement first.")
+        .await
+        .unwrap();
     store::save(group.id, &initial).await.unwrap();
     for n in 1..=3 {
         let commit = sha(n);
@@ -415,7 +402,7 @@ async fn task_start_after_the_limit_sends_one_more_round(_app: Application) {
     assert_review_limit(flagged(group.id).await, "Still.");
     assert_eq!(recovery_of(group.id).await, Recovery::None);
 
-    // Another start, another single round: it ends in an approval, and the next subtask starts at zero.
+    // Another start allows a single round.
     assert!(start(group.id).await);
     assert_eq!(recovery_of(group.id).await, Recovery::Dispatch);
     let turn = accept(group.id, "deliver-1-5", Role::Implementer, "Still.").await;
@@ -423,47 +410,20 @@ async fn task_start_after_the_limit_sends_one_more_round(_app: Application) {
     observe_receipt(group.id, &turn, "deliver-1-5", &delivery_of(&sha(5))).await;
     assert!(run_check(group.id).await.is_none());
     review(group.id, "review-1-5", &approval_of(&sha(5))).await;
-    assert_eq!(tasks::find(first.id).await.unwrap().status, "completed");
-    assert_eq!(tasks::find(second.id).await.unwrap().status, "running");
-    assert!(flagged(group.id).await.is_none());
-
-    for n in 6..=7 {
-        let commit = sha(n);
-        round(
-            group.id,
-            &format!("2-{n}"),
-            &commit,
-            &changes_on(&commit, "Two."),
-        )
-        .await;
-        assert!(
-            flagged(group.id).await.is_none(),
-            "round {n} of the second subtask"
-        );
-    }
-    round(group.id, "2-8", &sha(8), &changes_on(&sha(8), "Three.")).await;
-    assert_review_limit(flagged(group.id).await, "Three.");
-
-    // An approval in the extra round of the last piece of work proceeds to publication.
-    assert!(start(group.id).await);
-    let turn = accept(group.id, "deliver-2-9", Role::Implementer, "Three.").await;
-    tasks_store::clear(group.id, Utc::now()).await.unwrap();
-    observe_receipt(group.id, &turn, "deliver-2-9", &delivery_of(&sha(9))).await;
-    assert!(run_check(group.id).await.is_none());
-    review(group.id, "review-2-9", &approval_of(&sha(9))).await;
+    assert!(tasks_store::subtasks(group.id).await.unwrap().is_empty());
     assert_eq!(
         tasks::find(group.id).await.unwrap().status,
         "waiting_for_review"
     );
     assert!(matches!(
         store::workflow(group.id).await.unwrap().unwrap().step,
-        Step::Approved(commit) if commit == sha(9)
+        Step::Approved(commit) if commit == sha(5)
     ));
 }
 
 /// A fix-up round after publication is its own piece of work: it starts at zero, whatever the rounds before it.
 #[laravel::test(app = super::wake_tests::app)]
-async fn task_review_boundary_fixup_resets_once_then_keeps_review(_app: Application) {
+async fn task_review_boundary_fixup_starts_a_fresh_reviewer_for_each_commit(_app: Application) {
     let group = group_task().await;
     round(group.id, "1", &sha(1), &changes_on(&sha(1), "One.")).await;
     round(group.id, "2", &sha(2), &changes_on(&sha(2), "Two.")).await;
@@ -473,7 +433,7 @@ async fn task_review_boundary_fixup_resets_once_then_keeps_review(_app: Applicat
         "waiting_for_review"
     );
 
-    // GitHub feedback opens a fix-up subtask on the approved commit, as `record_feedback` does.
+    // GitHub feedback opens a parent repair on the approved commit, as `record_feedback` does.
     let feedback = GitHubFeedback {
         repository: "owner/name".into(),
         source: FeedbackSource::Review(1),
@@ -483,14 +443,7 @@ async fn task_review_boundary_fixup_resets_once_then_keeps_review(_app: Applicat
         location: None,
         commit: Some(sha(3)),
     };
-    let reviewer = store::agent_for(
-        group.id,
-        group.id,
-        Role::Reviewer,
-        Role::Reviewer.scope(TaskOrchestration::default()),
-    )
-    .await
-    .unwrap();
+    let reviewer = store::agent_for(group.id, Role::Reviewer).await.unwrap();
     let previous = store::agent(reviewer)
         .await
         .unwrap()
@@ -499,12 +452,11 @@ async fn task_review_boundary_fixup_resets_once_then_keeps_review(_app: Applicat
     tasks::transaction(begin_fixup(
         group.id,
         &feedback.source.key(),
-        "Fix",
         &feedback::brief(&feedback),
     ))
     .await
     .unwrap();
-    let mut first = None;
+    let mut prior = previous.clone();
     for n in 4..=5 {
         let commit = sha(n);
         round(
@@ -515,18 +467,12 @@ async fn task_review_boundary_fixup_resets_once_then_keeps_review(_app: Applicat
         )
         .await;
         assert!(flagged(group.id).await.is_none(), "fix-up round {n}");
-        let current = store::workflow(group.id).await.unwrap().unwrap();
-        let id = store::agent_for(
-            group.id,
-            current.work,
-            Role::Reviewer,
-            Role::Reviewer.scope(current.orchestration),
-        )
-        .await
-        .unwrap();
+        assert!(tasks_store::subtasks(group.id).await.unwrap().is_empty());
+        let id = store::agent_for(group.id, Role::Reviewer).await.unwrap();
         let conversation = store::agent(id).await.unwrap().conversation_id.unwrap();
         assert_ne!(conversation, previous);
-        assert_eq!(&conversation, first.get_or_insert(conversation.clone()));
+        assert_ne!(conversation, prior);
+        prior = conversation;
     }
     round(
         group.id,
@@ -601,13 +547,12 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
     project().await;
     let id = tasks_store::insert(
         &tasks_store::New {
-            objectives: None,
-            project_id: 1,
             parent: None,
+            objectives: Some(&[crate::objective::review("test", "Check checkout")]),
+            project_id: 1,
             title: "Interactive Mac edit",
             brief: "Edit the macOS app",
             status: "running",
-            deliverables: None,
             issue: None,
             runner: None,
             mode: Some(crate::model::TaskMode::Interactive),
@@ -617,7 +562,7 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
     )
     .await
     .unwrap();
-    assert!(prepare_start(id, None).await.unwrap());
+    assert!(prepare_start(id).await.unwrap());
 
     // Four edit turns, each delivering a commit, as task:turn sends them.
     for n in 1..=4u8 {
@@ -794,4 +739,240 @@ async fn task_start_after_a_check_that_could_not_run_checks_again(_app: Applicat
         .expect("still checking");
     assert_eq!(pending.commit, a);
     assert_eq!(pending.operation, None);
+}
+
+/// The queued reviewer turn: its agent, candidate and prompt.
+pub(super) async fn reviewer_turn(task: i64) -> (i64, Commit, String) {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        id,
+        candidate: Some(candidate),
+        turn: Turn::Pending {
+            prompt: Some(prompt),
+            ..
+        },
+        ..
+    }) = workflow.step
+    else {
+        panic!("expected a queued reviewer turn, found {:?}", workflow.step)
+    };
+    assert_eq!(store::agent(id).await.unwrap().role, Role::Reviewer);
+    (id, candidate, prompt)
+}
+
+async fn assert_kept_check(task: i64, prompt: &str, commit: &Commit) {
+    let handoff = tasks_store::sql(
+        "SELECT max(id) FROM task_handoffs WHERE task_id = ?1 AND kind = 'delivery' AND commit_sha = ?2",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(commit.as_str())
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(prompt.matches("Project policy v1").count(), 1);
+    assert!(!prompt.contains("Write a delivery receipt"));
+    let observed = format!(
+        "- Verified check observations (from the Gateway, for delivery handoff {handoff} of {}):",
+        commit.as_str()
+    );
+    assert_eq!(prompt.matches(&observed).count(), 1, "{prompt}");
+    assert_eq!(
+        prompt.matches("- Verified check observations").count(),
+        1,
+        "{prompt}"
+    );
+    for expected in [
+        "  - Status: passed, exit code 0",
+        "  - Report: none.",
+        "  - Output: not kept",
+        "Write a review receipt",
+        "instead of re-running passing checks",
+    ] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+}
+
+/// The candidate is delivered and checked; the reviewer's turn is next.
+async fn checked(task: i64, n: &str, commit: &Commit) {
+    deliver(task, &format!("deliver-{n}"), commit).await;
+    assert!(
+        run_check(task).await.is_none(),
+        "round {n}: the check passes"
+    );
+}
+#[laravel::test(app = app)]
+async fn task_review_boundary_recovery_fences_unrestricted_reviewer(_app: Application) {
+    let task = group_task().await.id;
+    checked(task, "1", &sha(1)).await;
+    let (reviewer, _) = accept(task, "unrestricted", Role::Reviewer, "").await;
+    store::accept(
+        reviewer,
+        &AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: "old".into(),
+            run_id: "unrestricted".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(start(task).await);
+    let (_, commit, prompt) = reviewer_turn(task).await;
+    assert_eq!(commit, sha(1));
+    assert_kept_check(task, &prompt, &commit).await;
+    assert!(!start(task).await);
+    let old =
+        super::tests::observation("old", "late", super::tests::settled("unrestricted", &[]).0);
+    assert!(!buffer_pending_observation(task, &old).await.unwrap());
+    assert!(
+        prepare(task, &old, SettleReceipts::Read(&Vec::new()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+async fn publish_checked(task: i64, n: u8) -> Commit {
+    let head = sha(n);
+    checked(task, &n.to_string(), &head).await;
+    assert!(should_publish(task).await.unwrap());
+    let pr = publication(task).await.unwrap().unwrap();
+    assert!(pr.draft);
+    assert_eq!(pr.commit, head);
+    assert!(!dispatch_pending(task).await.unwrap());
+    publish::published(
+        task,
+        &orbit_extension::TaskPullRequest {
+            number: 42,
+            url: "https://github.com/acme/shop/pull/42".into(),
+            commit: head.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!should_publish(task).await.unwrap());
+    head
+}
+
+#[laravel::test(app = super::wake_tests::app)]
+async fn task_objective_hosted_review_waits_for_exact_evidence_even_when_red(_app: Application) {
+    let mut group = group_task().await;
+    group.objectives.as_mut().unwrap()[0].requires_hosted_ci = true;
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let task = group.id;
+    let head = publish_checked(task, 1).await;
+    observe_ci(task, &sha(2), CiOutcome::Green, Some("stale"))
+        .await
+        .unwrap();
+    observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+    assert!(!dispatch_pending(task).await.unwrap());
+    for _ in 0..2 {
+        observe_ci(task, &head, CiOutcome::Red, Some("tests failed in job 42"))
+            .await
+            .unwrap();
+    }
+    let prompt = reviewer_turn(task).await.2;
+    assert_eq!(prompt.matches("tests failed in job 42").count(), 1);
+    assert!(!prompt.contains("stale"));
+    assert!(dispatch_pending(task).await.unwrap());
+    review(task, "red", &approval_of(&head)).await;
+    assert!(join(task, &head, Some("tests failed")).await.unwrap());
+    let next = publish_checked(task, 2).await;
+    assert!(!dispatch_pending(task).await.unwrap());
+    observe_ci(
+        task,
+        &next,
+        CiOutcome::Green,
+        Some("tests passed in job 43"),
+    )
+    .await
+    .unwrap();
+    review(task, "green", &approval_of(&next)).await;
+    assert!(join(task, &next, None).await.unwrap());
+    assert!(flagged(task).await.is_none());
+    assert_eq!(approved_review(task).await.unwrap().unwrap().commit, next);
+}
+
+#[laravel::test(app = super::wake_tests::app)]
+async fn publication_tests_join_both_orders_once_and_stop_after_two_repairs(_app: Application) {
+    let task = group_task().await.id;
+    for n in 1..=3 {
+        let head = publish_checked(task, n).await;
+        assert!(dispatch_pending(task).await.unwrap());
+        let red = Some("CI regression");
+        if n == 1 {
+            observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+            assert!(!join(task, &head, red).await.unwrap());
+        }
+        review(
+            task,
+            &format!("review-{n}"),
+            &changes_on(&head, "missing validation"),
+        )
+        .await;
+        if n != 1 {
+            assert!(!join(task, &head, red).await.unwrap());
+            observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
+        }
+        assert!(!join(task, &sha(99), red).await.unwrap());
+        assert_eq!(join(task, &head, red).await.unwrap(), n < 3);
+        assert!(!join(task, &head, red).await.unwrap());
+        if n < 3 {
+            let prompt = implementer_prompt(task).await;
+            assert!(prompt.contains("CI regression") && prompt.contains("missing validation"));
+        }
+    }
+    assert_eq!(feedback::red_rounds(task).await.unwrap(), 2);
+    let (reason, findings) = flagged(task).await.unwrap();
+    assert_eq!(reason, "review_limit");
+    assert!(findings.contains("missing validation") && findings.contains("CI regression"));
+    assert!(!dispatch_pending(task).await.unwrap());
+    assert!(approved_review(task).await.unwrap().is_none());
+}
+
+#[laravel::test(app = app)]
+async fn historical_blocked_receipt_is_visible_but_cannot_approve_or_be_written(_app: Application) {
+    let task = group_task().await.id;
+    let head = sha(1);
+    checked(task, "delivery", &head).await;
+    review(task, "old", &approval_of(&head)).await;
+    let old = json!({"verdict":"blocked","commit":head.as_str(),"reason":"Awaiting prior CI"});
+    assert!(serde_json::from_value::<Review>(old.clone()).is_err());
+    tasks_store::sql("UPDATE task_handoffs SET receipt=?2 WHERE task_id=?1 AND kind='review'")
+        .unwrap()
+        .bind(task)
+        .bind(old.to_string())
+        .statement()
+        .await
+        .unwrap();
+    tasks_store::sql(
+        "UPDATE tasks SET attention_reason='review_blocked', attention_since=?2 WHERE id=?1",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    tasks_store::sql("UPDATE task_agents SET attention_reason='review_blocked' WHERE task_id=?1 AND role='reviewer'")
+        .unwrap().bind(task).statement().await.unwrap();
+    assert_eq!(flagged(task).await.unwrap().0, "turn_failed");
+    assert_eq!(
+        tasks::show(task).await.unwrap()["attention"]["reason"],
+        "turn_failed"
+    );
+    let agents = list(task).await.unwrap();
+    let reviewer = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["role"] == "reviewer")
+        .unwrap();
+    assert_eq!(reviewer["attention_reason"], "turn_failed");
+    assert_eq!(
+        crate::evidence::of(task, None).await.unwrap()["reviews"][0]["verdict"],
+        "blocked"
+    );
+    assert!(crate::merge::approval(task, &head).await.unwrap().is_none());
 }

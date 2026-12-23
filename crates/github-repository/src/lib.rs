@@ -80,6 +80,16 @@ impl fmt::Debug for Refresh {
     }
 }
 
+/// The requested GitHub pull request state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DraftState {
+    /// Keep a revision out of review and merge admission.
+    Draft,
+    /// Mark a verified draft ready for review.
+    Ready,
+}
+
 /// A client for one repository. The caller supplies the installation token minted by the Gateway's GitHub App. Clones
 /// share the token, so a token replaced after GitHub refused it serves every later call.
 #[derive(Debug, Clone)]
@@ -289,6 +299,79 @@ impl RepositoryClient {
         Ok(bot)
     }
 
+    /// Reads active status check rulesets applicable to the base branch, including inherited rules.
+    ///
+    /// # Errors
+    /// Returns an error if GitHub cannot supply the complete rules.
+    pub async fn ruleset_checks(&self, branch: &str) -> Result<Vec<RequiredCheck>> {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Rule {
+            RequiredStatusChecks {
+                parameters: Parameters,
+            },
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct Parameters {
+            required_status_checks: Vec<RequiredCheck>,
+        }
+
+        let url = path(&self.repository, &["rules", "branches", branch])?;
+        let rules = self
+            .pages(url, |rules: Vec<Rule>| Ok((rules, None)))
+            .await?;
+        let mut checks = Vec::new();
+        for rule in rules {
+            if let Rule::RequiredStatusChecks { parameters } = rule {
+                checks.extend(parameters.required_status_checks);
+            }
+        }
+        Ok(checks)
+    }
+
+    /// Reads classic branch protection with Contents access, without an Administration grant.
+    ///
+    /// # Errors
+    /// Returns an error if the branch cannot be read.
+    pub async fn protection_checks(&self, branch: &str) -> Result<Vec<RequiredCheck>> {
+        #[derive(Deserialize)]
+        struct Branch {
+            protection: Protection,
+        }
+        #[derive(Deserialize)]
+        struct Protection {
+            required_status_checks: Option<Checks>,
+        }
+        #[derive(Deserialize)]
+        struct Checks {
+            #[serde(default)]
+            checks: Vec<RequiredCheck>,
+            #[serde(default)]
+            contexts: Vec<String>,
+        }
+
+        let url = path(&self.repository, &["branches", branch])?;
+        let (_, branch): (_, Branch) = self.read(self.request(Method::GET, url)).await?;
+        let Some(Checks {
+            mut checks,
+            contexts,
+        }) = branch.protection.required_status_checks
+        else {
+            return Ok(Vec::new());
+        };
+        for context in contexts {
+            if !checks.iter().any(|check| check.context == context) {
+                checks.push(RequiredCheck {
+                    context,
+                    app_id: None,
+                });
+            }
+        }
+        Ok(checks)
+    }
+
     /// Reads the latest check runs for a full head SHA. Requires Checks read.
     ///
     /// # Errors
@@ -428,6 +511,52 @@ impl RepositoryClient {
         } else {
             QueueState::Unavailable
         })
+    }
+
+    /// Change draft status. GitHub has no expected-head input for these mutations.
+    /// The caller verifies ownership and reads the head before and after the write.
+    ///
+    /// # Errors
+    /// Refuses a missing payload, different head or unexpected draft status.
+    pub async fn set_draft(&self, pull: &PullRequest, target: DraftState) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Data {
+            change: Change,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Change {
+            pull_request: State,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct State {
+            head_ref_oid: String,
+            is_draft: bool,
+        }
+        let draft = target == DraftState::Draft;
+        if pull.draft == draft {
+            return Ok(());
+        }
+        let query = if draft {
+            "mutation Draft($id: ID!) { change: convertPullRequestToDraft(input:{pullRequestId:$id}) { pullRequest { headRefOid isDraft } } }"
+        } else {
+            "mutation Ready($id: ID!) { change: markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { headRefOid isDraft } } }"
+        };
+        let body = QueueRequest {
+            query,
+            variables: QueueVariables { id: &pull.node_id },
+        };
+        let request = self.request(Method::POST, self.graphql.clone()).json(&body);
+        let (_, reply): (_, GraphQlReply<Data>) = self.read(request).await?;
+        if !reply.errors.is_empty() {
+            return Err(Error::GraphQl);
+        }
+        let state = reply.data.ok_or(Error::Response)?.change.pull_request;
+        if state.head_ref_oid != pull.head.sha || state.is_draft != draft {
+            return Err(Error::Response);
+        }
+        Ok(())
     }
 
     /// Takes the pull request with node ID `id` out of the merge queue. Requires Pull requests write.
@@ -648,6 +777,27 @@ pub struct Actor {
     /// GitHub's account type, such as `Bot` or `User`.
     #[serde(rename = "type")]
     pub kind: String,
+}
+
+/// A required context, optionally restricted to its reporting GitHub App.
+#[derive(Debug, Deserialize)]
+pub struct RequiredCheck {
+    /// Check run name or commit status context.
+    pub context: String,
+    /// Rulesets call this `integration_id`. Classic protection uses `app_id` and -1 for any source.
+    #[serde(alias = "integration_id")]
+    pub app_id: Option<i64>,
+}
+
+impl RequiredCheck {
+    /// A commit status carries no App identity, so it only matches an unrestricted check.
+    pub fn matches(&self, context: &str, app: Option<u64>) -> bool {
+        self.context == context
+            && match self.app_id {
+                None | Some(-1) => true,
+                Some(id) => app.is_some_and(|app| u64::try_from(id) == Ok(app)),
+            }
+    }
 }
 
 /// A check run as reported by the Checks API.

@@ -4,20 +4,8 @@
 //! tool-output key, [`ORBIT_TASK_BRIEF_PROPOSAL_KEY`], never under `orbitTask`. Nothing here calls Hub or runs a
 //! proposed command.
 //!
-//! The shape follows Hub's todo brief contract (`crates/ext-tasks/src/brief.rs`) and typed deliverables
-//! (`crates/ext-tasks/src/deliverable.rs`), so a later Backlog submission sends it as it is:
-//!
-//! - a confirmed Project identity (`project.id`, `project.slug`), the `repo`, the `base_ref` and the full 40-character
-//!   `base_commit` the work starts from;
-//! - the brief as structured lists: `problem`, `expected_outcome`, `guardrails`, an optional `proof`, and
-//!   `excluded_changes`. [`OrbitTaskBriefProposal::render_brief`] writes Hub's Markdown brief from them;
-//! - either the task's own `deliverables` or ordered `subtasks`, each with a `slice` and its own deliverables.
-//!
-//! [`OrbitTaskBriefProposal::parse`] refuses a malformed proposal outright: an unknown field or contract version,
-//! missing identity, a malformed SHA, an invalid deliverable, or a proposal over [`MAX_BRIEF_PROPOSAL_BYTES`]. It
-//! never truncates. A well-formed proposal that Hub would not yet move to `todo` (no subtask, one subtask, an empty
-//! section, a missing command deliverable, an `<Owner:` marker) is still valid: its `readiness` says it is not ready
-//! and lists why, with Hub's error codes. A proposal cannot claim a readiness the rules do not give it.
+//! The station keeps version-one proposals readable. Save projects their criteria onto one
+//! ordered task checklist. New proposals can supply the checklist directly.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -39,7 +27,7 @@ pub const BRIEF_PROPOSAL_CONTRACT_VERSION: u32 = 1;
 /// a proposal up to this size whole instead of applying the generic metadata cap; a larger one is refused, never cut.
 pub const MAX_BRIEF_PROPOSAL_BYTES: usize = 65_536;
 
-/// Hub's limits (`crates/ext-tasks/src/tasks.rs` and `deliverable.rs`).
+/// Version-one proposal limits.
 const TITLE_MAX: usize = 160;
 const BRIEF_MAX: usize = 8000;
 const MAX_SUBTASKS: usize = 50;
@@ -52,6 +40,53 @@ const MAX_PATHS: usize = 100;
 const SLUG_MAX: usize = 100;
 const REPO_MAX: usize = 200;
 const REF_MAX: usize = 255;
+
+/// One criterion in an Orbit draft. Progress belongs to the Gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalObjective {
+    pub id: String,
+    pub position: u32,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_note: Option<String>,
+}
+
+impl ProposalObjective {
+    #[must_use]
+    pub fn valid_list(items: &[Self]) -> bool {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut positions = std::collections::BTreeSet::new();
+        let text = |s: &str| !s.trim().is_empty() && !s.contains('\0');
+        !items.is_empty()
+            && items.iter().all(|item| {
+                item.position > 0
+                    && positions.insert(item.position)
+                    && ids.insert(&item.id)
+                    && item.id.len() <= 64
+                    && valid_id(&item.id)
+                    && text(&item.title)
+                    && item.area.as_deref().is_none_or(text)
+                    && item.verify_command.as_deref().is_none_or(text)
+                    && item.verify_note.as_deref().is_none_or(text)
+                    && (item.verify_command.is_some() || item.verify_note.is_some())
+                    && item.directory.as_deref().is_none_or(|dir| {
+                        item.verify_command.is_some()
+                            && text(dir)
+                            && dir.trim() == dir
+                            && safe_path(dir)
+                            && !dir.contains([':', '\\'])
+                            && !dir.contains(char::is_control)
+                    })
+            })
+    }
+}
 
 /// The proposal envelope, as the wire carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +110,8 @@ pub struct OrbitTaskBriefProposal {
     /// Manual verification steps, for work no command deliverable can prove. `None` when the brief has no `Proof`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub objectives: Vec<ProposalObjective>,
     /// The task's own deliverables. A task has these or subtasks, never both.
     #[serde(default)]
     pub deliverables: Vec<Deliverable>,
@@ -149,7 +186,7 @@ pub struct ProposedSubtask {
     pub deliverables: Vec<Deliverable>,
 }
 
-/// A typed deliverable, the same shape Hub stores (`crates/ext-tasks/src/deliverable.rs`).
+/// A criterion in a version-one proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Deliverable {
@@ -394,6 +431,16 @@ impl OrbitTaskBriefProposal {
             items(&mut e, "proof", proof);
         }
         items(&mut e, "excluded_changes", &self.excluded_changes);
+        if !self.objectives.is_empty()
+            && (!self.deliverables.is_empty()
+                || !self.subtasks.is_empty()
+                || !ProposalObjective::valid_list(&self.objectives))
+        {
+            e.add(
+                "objectives",
+                "provide distinct verifiable objectives without other criteria",
+            );
+        }
         if !self.deliverables.is_empty() && !self.subtasks.is_empty() {
             e.add(
                 "subtasks",
@@ -438,8 +485,83 @@ impl OrbitTaskBriefProposal {
         e.finish()
     }
 
-    /// Hub's readiness rules (`readiness` in `crates/ext-tasks/src/brief.rs`) applied to the structured proposal:
-    /// its shape, then its briefs, then its proof.
+    /// Keep the order and command directories of older proposals. IDs in different lists
+    /// can repeat, so grouped criteria receive a unique position-based ID.
+    /// An incomplete group makes the entire checklist unavailable for submission.
+    #[must_use]
+    pub fn submission_objectives(&self) -> Vec<ProposalObjective> {
+        if self
+            .subtasks
+            .iter()
+            .any(|area| area.deliverables.is_empty())
+        {
+            return Vec::new();
+        }
+        if !self.objectives.is_empty() {
+            let mut list = self.objectives.clone();
+            list.sort_by_key(|item| item.position);
+            return list;
+        }
+        self.deliverables
+            .iter()
+            .map(|d| (None, d))
+            .chain(self.subtasks.iter().flat_map(|group| {
+                group
+                    .deliverables
+                    .iter()
+                    .map(move |d| (Some(group.title.clone()), d))
+            }))
+            .zip(1..)
+            .map(|((area, d), position)| {
+                let (title, verify_command, directory, verify_note) = match d {
+                    Deliverable::Command {
+                        description,
+                        command,
+                        directory,
+                        fails_on_base,
+                        paths,
+                        ..
+                    } => (
+                        description,
+                        Some(command.clone()),
+                        Some(directory.clone()),
+                        (*fails_on_base == Some(true)).then(|| format!(
+                            "Verify the command fails on the starting commit with only these paths applied: {}",
+                            serde_json::json!(paths)
+                        )),
+                    ),
+                    Deliverable::File {
+                        description,
+                        path,
+                        change,
+                        ..
+                    } => (
+                        description,
+                        None,
+                        None,
+                        Some(format!("Check {path} ({change:?}) in the diff.")),
+                    ),
+                    Deliverable::Review { description, .. } => {
+                        (description, None, None, Some(description.clone()))
+                    }
+                };
+                ProposalObjective {
+                    id: if area.is_some() {
+                        format!("criterion-{position}")
+                    } else {
+                        d.id().into()
+                    },
+                    position,
+                    title: title.clone(),
+                    area,
+                    verify_command,
+                    directory,
+                    verify_note,
+                }
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn compute_readiness(&self) -> Readiness {
         let mut issues = Vec::new();
@@ -449,36 +571,11 @@ impl OrbitTaskBriefProposal {
                 message,
             });
         };
-        let own = !self.deliverables.is_empty();
-        if !own {
-            match self.subtasks.len() {
-                0 => issue(
-                    "tasks.no_subtasks",
-                    "A task leaves backlog with its own deliverables, or with at least two subtasks that each have deliverables.".to_owned(),
-                ),
-                1 => issue(
-                    "tasks.one_subtask",
-                    "A task leaves backlog with no subtask or with at least two. Fold the one subtask into the task: give the task its deliverables and no subtask.".to_owned(),
-                ),
-                _ => {
-                    let missing: Vec<String> = self
-                        .subtasks
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, s)| s.deliverables.is_empty())
-                        .map(|(i, s)| subtask_label(i, s))
-                        .collect();
-                    if !missing.is_empty() {
-                        issue(
-                            "tasks.subtask_deliverables_missing",
-                            format!(
-                                "Every subtask needs at least one deliverable before the task moves to todo. Missing: {}.",
-                                missing.join(", ")
-                            ),
-                        );
-                    }
-                }
-            }
+        if !ProposalObjective::valid_list(&self.submission_objectives()) {
+            issue(
+                "validation_failed",
+                "Provide a verifiable objective for each proposed area.".to_owned(),
+            );
         }
         for (name, list) in [
             ("Problem", self.problem.len()),
@@ -497,50 +594,6 @@ impl OrbitTaskBriefProposal {
                 "tasks.brief_invalid",
                 "Task brief contains an unresolved <Owner: question marker.".to_owned(),
             );
-        }
-        if !own && self.subtasks.len() >= 2 {
-            for (i, subtask) in self.subtasks.iter().enumerate() {
-                let label = subtask_label(i, subtask);
-                if subtask.slice.trim().is_empty() {
-                    issue(
-                        "tasks.brief_invalid",
-                        format!("Subtask {label} brief must include a non-empty Slice section."),
-                    );
-                }
-                if has_owner_marker(&subtask.render_brief()) {
-                    issue(
-                        "tasks.brief_invalid",
-                        format!(
-                            "Subtask {label} brief contains an unresolved <Owner: question marker."
-                        ),
-                    );
-                }
-            }
-        }
-        let proof = self.proof.as_ref().is_some_and(|p| !p.is_empty());
-        if !proof {
-            if own {
-                if !self.deliverables.iter().any(Deliverable::is_command) {
-                    issue(
-                        "tasks.command_deliverable_required",
-                        "Task deliverables include no command deliverable and the task brief has no Proof section with a list item.".to_owned(),
-                    );
-                }
-            } else {
-                for (i, subtask) in self.subtasks.iter().enumerate() {
-                    if !subtask.deliverables.is_empty()
-                        && !subtask.deliverables.iter().any(Deliverable::is_command)
-                    {
-                        issue(
-                            "tasks.command_deliverable_required",
-                            format!(
-                                "Subtask {} has no command deliverable and the task brief has no Proof section with a list item.",
-                                subtask_label(i, subtask)
-                            ),
-                        );
-                    }
-                }
-            }
         }
         Readiness {
             ready: issues.is_empty(),
@@ -587,10 +640,6 @@ impl ProposedSubtask {
         }
         out
     }
-}
-
-fn subtask_label(i: usize, subtask: &ProposedSubtask) -> String {
-    format!("{} \"{}\"", i + 1, subtask.title)
 }
 
 fn section(out: &mut String, name: &str, list: &[String]) {
@@ -643,7 +692,7 @@ fn guardrails(e: &mut Errors, field: &str, list: &[Guardrail]) {
     }
 }
 
-/// Hub's deliverable list checks (`parse_one` and `parse_at` in `crates/ext-tasks/src/deliverable.rs`).
+/// Validate older proposal criteria.
 fn deliverables(e: &mut Errors, field: &str, list: &[Deliverable]) {
     let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
     for (i, d) in list.iter().enumerate() {
@@ -832,7 +881,7 @@ mod tests {
         json!({"type": "command", "id": id, "description": "Run the tests", "command": "cargo test"})
     }
 
-    /// A proposal Hub would move to `todo`: two subtasks, each with a slice and a command deliverable.
+    /// An older proposal whose two groups supply one checklist.
     fn ready() -> Value {
         json!({
             "contract_version": 1,
@@ -881,6 +930,25 @@ mod tests {
 
     fn codes(readiness: &Readiness) -> Vec<&str> {
         readiness.issues.iter().map(|i| i.code.as_str()).collect()
+    }
+
+    #[test]
+    fn brief_proposal_preserves_base_regression_requirements() {
+        let mut old = ready();
+        let command = &mut old["subtasks"][0]["deliverables"][0];
+        command["fails_on_base"] = json!(true);
+        command["paths"] = json!(["tests/proposal.rs"]);
+        let list = OrbitTaskBriefProposal::parse(&old)
+            .unwrap()
+            .submission_objectives();
+        assert_eq!(list[0].verify_command.as_deref(), Some("cargo test"));
+        assert!(
+            list[0]
+                .verify_note
+                .as_ref()
+                .unwrap()
+                .contains("tests/proposal.rs")
+        );
     }
 
     #[test]
@@ -1036,62 +1104,35 @@ mod tests {
 
     #[test]
     fn brief_proposal_represents_incomplete_proposals_honestly() {
-        // Zero subtasks and no deliverables: valid, not ready.
         let mut value = ready();
+        value["subtasks"][1]["deliverables"] = json!([]);
+        value["proof"] = json!(["Check the Station tool"]);
+        let incomplete = OrbitTaskBriefProposal::parse(&value).expect("preview");
+        assert_eq!(codes(&incomplete.readiness), ["validation_failed"]);
+        assert!(incomplete.submission_objectives().is_empty());
         value["subtasks"] = json!([]);
-        let proposal = OrbitTaskBriefProposal::parse(&value).expect("valid draft");
-        assert!(!proposal.readiness.ready);
-        assert_eq!(codes(&proposal.readiness), ["tasks.no_subtasks"]);
-
-        // One subtask: Hub never moves it to todo.
+        let draft = OrbitTaskBriefProposal::parse(&value).expect("draft");
+        assert_eq!(codes(&draft.readiness), ["validation_failed"]);
+        value["objectives"] = json!([{"id":"second","position":2,"title":"Review","verify_note":"Inspect diff"},{"id":"first","position":1,"title":"Check","verify_command":"cargo test","directory":"app"}]);
+        let proposal = OrbitTaskBriefProposal::parse(&value).expect("native objectives");
+        assert!(proposal.readiness.ready);
+        let list = proposal.submission_objectives();
+        assert_eq!(list[0].id, "first");
+        assert_eq!(list[0].directory.as_deref(), Some("app"));
+        assert_eq!(list[1].id, "second");
+        value["objectives"][0]["id"] = json!("first");
+        assert!(OrbitTaskBriefProposal::parse(&value).is_err());
         let mut value = ready();
         value["subtasks"].as_array_mut().expect("list").truncate(1);
-        let proposal = OrbitTaskBriefProposal::parse(&value).expect("valid draft");
-        assert_eq!(codes(&proposal.readiness), ["tasks.one_subtask"]);
-
-        // Missing sections, slice, deliverables and an owner marker, each reported.
-        let mut value = ready();
+        let proposal = OrbitTaskBriefProposal::parse(&value).expect("group");
+        assert!(proposal.readiness.ready);
+        assert!(proposal.submission_objectives()[0].verify_command.is_some());
         value["problem"] = json!([]);
         value["guardrails"] = json!([]);
-        value["expected_outcome"] = json!(["<Owner: which shape?>"]);
-        value["subtasks"][0]["slice"] = json!("");
-        value["subtasks"][1]["deliverables"] =
-            json!([{"type": "review", "id": "r", "description": "x"}]);
-        value["subtasks"]
-            .as_array_mut()
-            .expect("list")
-            .push(json!({"title": "Third"}));
-        let proposal = OrbitTaskBriefProposal::parse(&value).expect("valid draft");
-        assert!(!proposal.readiness.ready);
+        value["expected_outcome"] = json!(["<Owner: resolve>"]);
         assert_eq!(
-            codes(&proposal.readiness),
-            [
-                "tasks.subtask_deliverables_missing",
-                "tasks.brief_invalid",
-                "tasks.brief_invalid",
-                "tasks.brief_invalid",
-                "tasks.brief_invalid",
-                "tasks.brief_invalid",
-                "tasks.command_deliverable_required",
-            ]
-        );
-        assert!(proposal.readiness.issues[0].message.contains("3 \"Third\""));
-
-        // A Proof section stands in for command deliverables, as in Hub.
-        let mut value = ready();
-        value["subtasks"][0]["deliverables"] =
-            json!([{"type": "review", "id": "r", "description": "x"}]);
-        let not_proven = OrbitTaskBriefProposal::parse(&value).expect("valid");
-        assert_eq!(
-            codes(&not_proven.readiness),
-            ["tasks.command_deliverable_required"]
-        );
-        value["proof"] = json!(["Open the card and read it."]);
-        assert!(
-            OrbitTaskBriefProposal::parse(&value)
-                .expect("valid")
-                .readiness
-                .ready
+            codes(&OrbitTaskBriefProposal::parse(&value).unwrap().readiness),
+            ["tasks.brief_invalid"; 3]
         );
 
         // A task with its own deliverables needs no subtask.
@@ -1109,7 +1150,7 @@ mod tests {
     #[test]
     fn brief_proposal_cannot_claim_readiness() {
         let mut value = ready();
-        value["subtasks"].as_array_mut().expect("list").truncate(1);
+        value["subtasks"].as_array_mut().expect("list").clear();
         value["readiness"] = json!({"ready": true, "issues": []});
         assert_eq!(errors(&value), vec!["readiness".to_owned()]);
         // The computed readiness itself is accepted back.

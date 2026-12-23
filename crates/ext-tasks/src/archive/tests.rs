@@ -443,3 +443,35 @@ async fn task_history_storage_refuses_metadata_updates_once_archived(_app: Appli
         );
     }
 }
+
+#[laravel::test(app = app)]
+async fn task_archive_objective_upgrade_preserves_historical_group_and_snapshot(_app: Application) {
+    fixture().await;
+    run(r#"UPDATE tasks SET deliverables='[{"id":"read","type":"review","description":"Inspect"}]' WHERE id IN (10,11)"#).await;
+    run(r#"UPDATE task_publications SET pull_request='{"number":7,"url":"https://github.com/acme/shop/pull/7","commit":"1111111111111111111111111111111111111111"}' WHERE task_id=10"#).await;
+    run("UPDATE task_agent_conversations SET usage=NULL, line_diff=NULL WHERE agent_id IN (1,2)")
+        .await;
+    run("UPDATE task_agents SET scope='per_subtask' WHERE id=1").await;
+    run("UPDATE task_agents SET scope='per_task_group' WHERE id=2").await;
+    crate::brief_review::record(10, Utc::now()).await.unwrap();
+    archive(10).await.unwrap();
+    let snapshot = "SELECT snapshot FROM task_brief_versions WHERE task_id=?1";
+    let before = text(snapshot, 10).await.unwrap();
+    let task = tasks::show(10).await.unwrap();
+    assert_eq!(task["subtasks"][0]["deliverables"][0]["id"], "read");
+    let agents = crate::workflow::list(10).await.unwrap();
+    assert_eq!(agents[0]["scope"], "per_subtask");
+    assert_eq!(agents[1]["scope"], "per_task_group");
+    for _ in 0..2 {
+        crate::objective::run_upgrade().await;
+        assert_eq!(text(snapshot, 10).await.as_ref(), Some(&before));
+        assert_eq!(tasks::show(10).await.unwrap(), task);
+        assert_eq!(crate::workflow::list(10).await.unwrap(), agents);
+        assert_eq!(
+            text("SELECT receipt FROM task_handoffs WHERE task_id=?1", 10)
+                .await
+                .as_deref(),
+            Some(r#"{"findings":[]}"#)
+        );
+    }
+}

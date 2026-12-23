@@ -40,23 +40,16 @@ async fn stays_awake(fake: &Arc<Fake>, task: i64) {
 
 /// `group` approved `HEAD` with its reviewer's receipt and has not published it yet.
 pub(super) async fn approved(group: &Row) {
-    let mut workflow = queue(
-        group,
-        group,
-        TaskOrchestration::default(),
-        Role::Reviewer,
-        Some(commit(HEAD)),
-        "Review.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(group, Role::Reviewer, Some(commit(HEAD)), "Review.")
+        .await
+        .unwrap();
     let Step::Agent(active) = &workflow.step else {
         panic!("expected the reviewer")
     };
     let review: Review = serde_json::from_value(json!({
         "verdict": "approved",
         "commit": HEAD,
-        "blocking_findings": [],
+        "blocking_findings": [], "objective_evidence":[{"id":"test","evidence":"Reviewed checkout"}],
         "title": "Fix checkout",
         "body": "Describe what changed.",
     }))
@@ -72,7 +65,7 @@ pub(super) async fn approved(group: &Row) {
     .unwrap();
     workflow.step = Step::Approved(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();
-    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+    store::progress(group.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
 }
@@ -201,10 +194,10 @@ async fn an_approval_not_yet_republished_keeps_the_task_awake(_app: Application)
 }
 
 #[laravel::test(app = app)]
-async fn an_open_fixup_subtask_keeps_the_task_awake(_app: Application) {
+async fn an_pending_fixup_keeps_the_task_awake(_app: Application) {
     let group = task_with_instance().await;
     published(&group).await;
-    feedback::append(&group, "review:5", "Fix", &feedback::brief(&feedback()))
+    feedback::append(group.id, "review:5", &feedback::brief(&feedback()))
         .await
         .unwrap();
     let fake = fake("awake").await;
@@ -363,7 +356,7 @@ async fn a_wake_with_nothing_left_to_do_parks_again(_app: Application) {
     .await
     .unwrap();
     let fake = fake("asleep").await;
-    start_claimed(&fake.host(), group.id, None).await.unwrap();
+    start_claimed(&fake.host(), group.id).await.unwrap();
     woken(&fake).await;
 
     assert_eq!(fake.calls(), ["instance_wake", "instance_sleep_frozen"]);
@@ -403,7 +396,7 @@ async fn wake_repark_running_task_with_pending_turn_stays_awake(_app: Applicatio
     // A missing acknowledgement leaves the turn pending even after dispatch.
     *fake.turn_refusal.lock().unwrap() =
         Some(Refusal::new(503, "conn.unavailable", "No acknowledgement."));
-    start_claimed(&fake.host(), group.id, None).await.unwrap();
+    start_claimed(&fake.host(), group.id).await.unwrap();
     woken(&fake).await;
 
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
@@ -469,14 +462,7 @@ async fn a_wake_for_a_fixup_round_does_not_park_while_the_round_runs(_app: Appli
 async fn a_merge_round_on_a_base_already_tried_parks_the_task_again(_app: Application) {
     let group = task_with_instance().await;
     approved(&group).await;
-    let implementer = store::agent_for(
-        group.id,
-        group.id,
-        Role::Implementer,
-        Role::Implementer.scope(TaskOrchestration::default()),
-    )
-    .await
-    .unwrap();
+    let implementer = store::agent_for(group.id, Role::Implementer).await.unwrap();
     store::accept(
         implementer,
         &AcceptedTaskTurn {
@@ -490,7 +476,7 @@ async fn a_merge_round_on_a_base_already_tried_parks_the_task_again(_app: Applic
     let delivery: Delivery = serde_json::from_value(json!({
         "candidate_commit": HEAD,
         "check_results": [],
-        "verification_summary": "Ready.",
+        "objective_evidence":[{"id":"test","evidence":"Checked checkout"}],"verification_summary": "Ready.",
     }))
     .unwrap();
     store::handoff(
@@ -580,7 +566,6 @@ async fn a_workflow_saved_before_parking_existed_parks(_app: Application) {
     // The waiting state as a Gateway from before this change wrote it, with none of the later optional fields.
     let state = json!({
         "work": group.id,
-        "orchestration": TaskOrchestration::default(),
         "step": {"Approved": HEAD},
     });
     tasks_store::sql("UPDATE task_workflows SET state = ?2 WHERE task_id = ?1")
@@ -697,7 +682,7 @@ async fn an_interactive_linux_task_never_parks_also_after_finish_and_publication
     });
     workflow.step = Step::Approved(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();
-    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+    store::progress(group.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
     tasks_store::sql(
@@ -888,12 +873,12 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start_claimed(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id).await.unwrap();
     let agent = store::agents(group.id, None).await.unwrap()[0].id;
     let delivery: Delivery = serde_json::from_value(json!({
         "candidate_commit": HEAD,
         "check_results": [],
-        "verification_summary": "Ready.",
+        "objective_evidence":[{"id":"test","evidence":"Checked checkout"}],"verification_summary": "Ready.",
     }))
     .unwrap();
     let handoff = store::handoff(
@@ -929,7 +914,7 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     assert_eq!(fake.power(), "asleep");
 
     // `task:start` wakes the parked `check_failed` task and re-runs the pending check.
-    start_claimed(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id).await.unwrap();
     woken(&fake).await;
     assert_eq!(fake.power(), "awake");
     assert!(fake.calls().contains(&"instance_wake"));
@@ -937,7 +922,7 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
 }
 
 async fn failed_turn(fake: &Arc<Fake>, task: i64) {
-    start_claimed(&fake.host(), task, None).await.unwrap();
+    start_claimed(&fake.host(), task).await.unwrap();
     edit(task, |workflow| {
         let Step::Agent(ActiveAgent {
             turn: Turn::Accepted { terminal, .. },
@@ -972,7 +957,7 @@ async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     assert_eq!(fake.power(), "asleep");
 
     // `task:start` wakes the parked instance and retries the failed turn.
-    start_claimed(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id).await.unwrap();
     woken(&fake).await;
     assert_eq!(
         fake.calls(),
@@ -1076,17 +1061,10 @@ async fn a_review_limit_task_parks_and_wakes_on_task_start(_app: Application) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start_claimed(&host, group.id, None).await.unwrap();
-    let mut workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Fix review findings.",
-    )
-    .await
-    .unwrap();
+    start_claimed(&host, group.id).await.unwrap();
+    let mut workflow = queue(&group, Role::Implementer, None, "Fix review findings.")
+        .await
+        .unwrap();
     workflow.review.count = REVIEW_LIMIT;
     workflow.review.held = true;
     store::save(group.id, &workflow).await.unwrap();
@@ -1104,7 +1082,7 @@ async fn a_review_limit_task_parks_and_wakes_on_task_start(_app: Application) {
     assert_eq!(fake.calls(), ["task_history", "instance_sleep_frozen"]);
     assert_eq!(fake.power(), "asleep");
 
-    start_claimed(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id).await.unwrap();
     woken(&fake).await;
     assert_eq!(
         fake.calls(),
@@ -1141,7 +1119,7 @@ async fn turn_finished_after_turn_failed_does_not_schedule_spurious_park_before_
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start_claimed(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -1213,131 +1191,6 @@ async fn turn_finished_after_turn_failed_does_not_schedule_spurious_park_before_
     );
 }
 
-/// A blocked review parks the task instance as its receipt is applied, frees its slot, and `task:start` with evidence
-/// wakes it and sends the held review of the same commit with that evidence.
-#[laravel::test(app = app)]
-async fn a_blocked_review_parks_and_task_start_with_evidence_reviews_the_same_commit(
-    _app: Application,
-) {
-    let group = task_with_instance().await;
-    let candidate = Commit::parse(&format!("{:040x}", 7)).unwrap();
-    let workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Reviewer,
-        Some(candidate.clone()),
-        "Independently review the candidate.",
-    )
-    .await
-    .unwrap();
-    store::save(group.id, &workflow).await.unwrap();
-    let fake = fake("awake").await;
-    let host = fake.host();
-    dispatch_with_host(&host, group.id).await.unwrap();
-    let Step::Agent(ActiveAgent {
-        id: reviewer,
-        turn: Turn::Accepted { run_id, .. },
-        handoffs,
-        ..
-    }) = store::workflow(group.id).await.unwrap().unwrap().step
-    else {
-        panic!("expected the accepted review")
-    };
-    let handoff = handoffs.last().expect("the review's handoff ID").clone();
-    let thread_id = store::agent(reviewer)
-        .await
-        .unwrap()
-        .conversation_id
-        .unwrap();
-    let obs = |id: &str, event| orbit_proto::conn::Observation {
-        instance_id: u64::try_from(INSTANCE).unwrap(),
-        event_id: id.into(),
-        thread_id: thread_id.clone(),
-        project_id: "project".into(),
-        delegated: false,
-        occurred_at: Utc::now(),
-        initial: false,
-        event,
-    };
-    let receipt = json!({
-        "verdict": "blocked",
-        "commit": candidate.as_str(),
-        "capability": "swamp_proof_verify",
-        "reason": "Swamp proof-verify runs only on the fan-out hosts.",
-        "required_evidence": ["swamp proof-verify task/start"],
-    });
-    fake.receipts
-        .lock()
-        .unwrap()
-        .insert(handoff.clone(), ReceiptFile::Present(receipt.to_string()));
-    fake.calls.lock().unwrap().clear();
-    observe(
-        Arc::clone(&host),
-        &obs("finished", crate::workflow::tests::finished(&run_id)),
-    )
-    .await
-    .unwrap();
-    observe(
-        Arc::clone(&host),
-        &obs("settled", crate::workflow::tests::settled(&run_id, &[]).0),
-    )
-    .await
-    .unwrap();
-    assert_eq!(*fake.receipt_reads.lock().unwrap(), [handoff]);
-    park::settled().await;
-
-    // The receipt pauses the review and the task instance parks: no turn is sent for the held review.
-    assert_eq!(
-        attention(&tasks::find(group.id).await.unwrap()),
-        Some(AttentionReason::ReviewBlocked)
-    );
-    let workflow = store::workflow(group.id).await.unwrap().unwrap();
-    assert!(workflow.review.held);
-    assert!(matches!(
-        &workflow.step,
-        Step::Agent(ActiveAgent {
-            candidate: Some(kept),
-            turn: Turn::Pending { event_id: None, .. },
-            ..
-        }) if *kept == candidate
-    ));
-    assert!(!fake.calls().contains(&"task_turn"), "{:?}", fake.calls());
-    assert!(
-        fake.calls().contains(&"instance_sleep_frozen"),
-        "{:?}",
-        fake.calls()
-    );
-    assert_eq!(fake.power(), "asleep");
-
-    start_claimed(
-        &host,
-        group.id,
-        Some("swamp proof-verify task/start passed on Beast."),
-    )
-    .await
-    .unwrap();
-    woken(&fake).await;
-    assert!(
-        fake.calls().ends_with(&["instance_wake", "task_turn"]),
-        "{:?}",
-        fake.calls()
-    );
-    let sent = fake.prompts.lock().unwrap().last().cloned().unwrap();
-    assert!(sent.contains("swamp_proof_verify"), "{sent}");
-    assert!(
-        sent.contains(&format!(
-            "Evidence the operator supplied for commit {}",
-            candidate.as_str()
-        )),
-        "{sent}"
-    );
-    assert!(sent.contains("passed on Beast."), "{sent}");
-    let workflow = store::workflow(group.id).await.unwrap().unwrap();
-    assert!(!workflow.review.held);
-    assert!(attention(&tasks::find(group.id).await.unwrap()).is_none());
-}
-
 /// `task:start` on an awake task flagged `publish_failed` retries the publication at once. Once the start lets go of
 /// the task lock, the task parks whether the retry failed again, keeping its error, or published; only a publication
 /// tells the merge queue, as a retried head may bring no new GitHub event.
@@ -1353,7 +1206,7 @@ async fn an_awake_publish_failed_retry_parks_either_way_and_tells_the_merge_queu
 
     *fake.publish_refusal.lock().unwrap() =
         Some(Refusal::conflict("github.refused", "GitHub refused again."));
-    let refused = start_claimed(&host, group.id, None).await.unwrap_err();
+    let refused = start_claimed(&host, group.id).await.unwrap_err();
     assert_eq!(refused.code, "github.refused", "{refused:?}");
     parked(&fake).await;
     assert_eq!(fake.calls()[..3], PUBLICATION);
@@ -1369,7 +1222,7 @@ async fn an_awake_publish_failed_retry_parks_either_way_and_tells_the_merge_queu
 
     *fake.publish_refusal.lock().unwrap() = None;
     *fake.power.lock().unwrap() = "awake";
-    start_claimed(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id).await.unwrap();
     parked(&fake).await;
     assert!(!fake.calls().contains(&"instance_wake"));
     assert!(
@@ -1393,7 +1246,7 @@ async fn an_asleep_publish_failed_retry_that_fails_again_still_parks(_app: Appli
 
     *fake.publish_refusal.lock().unwrap() =
         Some(Refusal::conflict("github.refused", "GitHub refused again."));
-    let refused = start_claimed(&host, group.id, None).await.unwrap_err();
+    let refused = start_claimed(&host, group.id).await.unwrap_err();
     assert_eq!(refused.code, "tasks.instance_waking", "{refused:?}");
     woken(&fake).await;
     parked(&fake).await;

@@ -101,14 +101,14 @@ cases:
                   - {path: data.status, equals: cancelled}
                   - {path: data.pull_request, equals: null}
 
-  - id: resolve-conflicts-refuses-a-subtask-and-leaves-the-group-unchanged
+  - id: resolve-conflicts-refuses-a-backlog-task-and-leaves-the-group-unchanged
     batch: enrolled-nodes
     exclusive: true
     covers:
-      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a subtask with 409 tasks.subtask_lifecycle; a group resolves conflicts only at its top-level task"
-      - "MCP task-resolve-conflicts refuses a subtask with isError and tasks.subtask_lifecycle"
-      - "the refusal starts no Operation and leaves the group and its subtask unchanged"
-    summary: Verify task:resolve-conflicts refuses a subtask over HTTP and MCP.
+      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a backlog task with 409 tasks.merge_round_unavailable; a group resolves conflicts only at its top-level task"
+      - "MCP task-resolve-conflicts refuses a backlog task with isError and tasks.merge_round_unavailable"
+      - "the refusal starts no Operation and leaves the group unchanged"
+    summary: Verify task:resolve-conflicts refuses a backlog task over HTTP and MCP.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -119,6 +119,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Proof conflict group
                 brief: Verify that a conflict round applies to a group only at its top-level task.
@@ -131,24 +132,13 @@ cases:
                   - {path: data.status, equals: backlog}
           - api:
               method: POST
-              path: tasks
-              body: {parent_id: "${group_id}", title: Proof conflict slice, brief: Verify that a slice resolves no conflict.}
-              save:
-                data.id: slice_id
-              expect:
-                status: 201
-                request: none
-                json:
-                  - {path: data.parent_id, equals: "${group_id}"}
-          - api:
-              method: POST
-              path: "tasks/${slice_id}/resolve-conflicts"
-              expect: {status: 409, code: tasks.subtask_lifecycle, request: none}
+              path: "tasks/${group_id}/resolve-conflicts"
+              expect: {status: 409, code: tasks.merge_round_unavailable, request: none}
           - mcp:
               tool: task-resolve-conflicts
-              arguments: {task: "${slice_id}"}
+              arguments: {task: "${group_id}"}
               is_error: true
-              expect: {status: 200, code: tasks.subtask_lifecycle, request: none}
+              expect: {status: 200, code: tasks.merge_round_unavailable, request: none}
         expect:
           - unchanged: {since: act, what: [operations]}
           - api:

@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use conn_contract::brief_proposal::ProposalObjective;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -43,6 +44,7 @@ pub struct TaskDraftSubmission {
     pub project_id: u64,
     pub title: String,
     pub brief: String,
+    pub objectives: Vec<ProposalObjective>,
     /// Left out, or `"backlog"`. A draft is never submitted in `todo`.
     pub status: Option<String>,
     pub issue: Option<u32>,
@@ -68,6 +70,7 @@ struct TaskCreateBody<'a> {
     project_id: u64,
     title: &'a str,
     brief: &'a str,
+    objectives: &'a [ProposalObjective],
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,6 +200,12 @@ fn check_text(errors: &mut FieldErrors, field: &str, value: &str, max: usize) {
 /// be saved is refused before it is sent.
 fn validate(draft: &TaskDraftSubmission, start: bool) -> Result<(), TaskSubmitError> {
     let mut errors = FieldErrors::default();
+    if !ProposalObjective::valid_list(&draft.objectives) {
+        errors.add(
+            "objectives",
+            "provide a nonempty list of distinct verifiable objectives",
+        );
+    }
     if draft.project_id == 0 {
         errors.add("project_id", "must be a Project id, a whole number from 1");
     }
@@ -244,6 +253,7 @@ pub(crate) fn create_body(
         project_id: draft.project_id,
         title: &draft.title,
         brief: &draft.brief,
+        objectives: &draft.objectives,
         status: draft.status.as_deref(),
         issue: draft.issue,
         mode: draft.mode.as_deref(),

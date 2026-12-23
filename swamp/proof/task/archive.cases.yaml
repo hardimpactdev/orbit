@@ -30,20 +30,19 @@ baseline: [operations]
 parallel: 1
 
 cases:
-  - id: archive-an-ended-task-once-and-refuse-open-tasks-and-subtasks
+  - id: archive-an-ended-task-once-and-refuse-open-tasks
     batch: enrolled-nodes
     exclusive: true
     covers:
       - "POST /api/v1/tasks/{task}/archive refuses a backlog task with 409 tasks.not_archivable and leaves archived_at null"
-      - "POST /api/v1/tasks/{task}/archive refuses a subtask with 409 tasks.subtask_lifecycle"
       - "POST /api/v1/tasks/{task}/archive refuses an invalid task ID with 422 validation_failed and an unknown one with 404 not_found"
       - "a cancelled task keeps archived_at null until task:archive is called"
       - "POST /api/v1/tasks/{task}/archive archives a cancelled task with 200, the task as task:show returns it, and archived_at set"
       - "repeating task:archive over HTTP and MCP returns the same archived_at and starts no Operation"
       - "an archived task stays readable with task:show, task:list and task:agent:list"
-      - "task:archive records the task and its subtask in archived_annotation_tasks"
+      - "task:archive records the task in archived_annotation_tasks"
       - "a refused task:archive records no task in archived_annotation_tasks"
-    summary: Archive a cancelled task, repeat it over HTTP and MCP, and refuse a backlog task and a subtask.
+    summary: Archive a cancelled task, repeat it over HTTP and MCP, and refuse an open task.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -53,18 +52,8 @@ cases:
       - act:
           - api:
               method: POST
-              path: tasks
-              body: {parent_id: "${task.id}", title: Proof archived subtask, brief: Verify subtask refusal.}
-              save: {data.id: subtask_id}
-              expect: {status: 201, request: none}
-          - api:
-              method: POST
               path: "tasks/${task.id}/archive"
               expect: {status: 409, code: tasks.not_archivable, request: none}
-          - api:
-              method: POST
-              path: "tasks/${subtask_id}/archive"
-              expect: {status: 409, code: tasks.subtask_lifecycle, request: none}
           - api:
               method: POST
               path: tasks/0/archive
@@ -82,10 +71,10 @@ cases:
                 status: 200
                 request: none
                 json:
-                  - {path: data.status, equals: backlog}
+                  - {path: data.status, equals: todo}
                   - {path: data.archived_at, is_null: true}
           - sqlite_facts:
-              query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id IN (${task.id}, ${subtask_id})"
+              query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id = ${task.id}"
               expect:
                 - {path: count, equals: 0}
       - act:
@@ -119,7 +108,7 @@ cases:
                   - {path: data.id, equals: "${task.id}"}
                   - {path: data.status, equals: cancelled}
                   - {path: data.archived_at, not_null: true}
-                  - {path: data.subtasks.0.id, equals: "${subtask_id}"}
+                  - {path: data.subtasks, equals: []}
           - api:
               method: POST
               path: "tasks/${task.id}/archive"
@@ -165,6 +154,6 @@ cases:
                 json:
                   - {path: data, type: array}
           - sqlite_facts:
-              query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id IN (${task.id}, ${subtask_id})"
+              query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id = ${task.id}"
               expect:
-                - {path: count, equals: 2}
+                - {path: count, equals: 1}

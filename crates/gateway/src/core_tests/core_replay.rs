@@ -268,7 +268,13 @@ async fn live_nats_realtime_jetstream_replays_commits_and_only_the_granted_profi
             .post("/api/v1/tasks")
             .with_ip(peer)
             .header("x-test-transaction", tx)
-            .json(json!({"project_id": project, "title": "Task", "brief": "private task brief"}))
+            .json(json!({
+                "project_id": project, "title": "Task", "brief": "private task brief",
+                "objectives": [{
+                    "id": "replay", "position": 1, "title": "Verify task replay",
+                    "verify_note": "Confirm the replay omits fixture-private-objective."
+                }]
+            }))
             .await;
         assert_eq!(
             response.status(),
@@ -351,6 +357,7 @@ async fn live_nats_realtime_jetstream_replays_commits_and_only_the_granted_profi
             assert_eq!(event["id"], id);
         }
         assert_eq!(event["data"], data);
+        assert!(!event.to_string().contains("fixture-private-objective"));
         assert_eq!(next_mutation(&second_client, &second_grant).await.0, seq);
         fleet_seq = seq;
     }

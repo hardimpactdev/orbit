@@ -82,23 +82,16 @@ fn hint(task: i64, head: &str) -> TaskPublished {
 
 /// `group`'s reviewer approved `head` in its agent run `run`, and it is not published yet.
 async fn approve(group: &Row, head: &str, run: &str) {
-    let mut workflow = queue(
-        group,
-        group,
-        TaskOrchestration::default(),
-        Role::Reviewer,
-        Some(commit(head)),
-        "Review.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(group, Role::Reviewer, Some(commit(head)), "Review.")
+        .await
+        .unwrap();
     let Step::Agent(active) = &workflow.step else {
         panic!("expected the reviewer")
     };
     let review: Review = serde_json::from_value(json!({
         "verdict": "approved",
         "commit": head,
-        "blocking_findings": [],
+        "blocking_findings": [], "objective_evidence":[{"id":"test","evidence":"Reviewed checkout"}],
         "title": "Fix checkout",
         "body": "Describe what changed.",
     }))
@@ -108,7 +101,7 @@ async fn approve(group: &Row, head: &str, run: &str) {
         .unwrap();
     workflow.step = Step::Approved(commit(head));
     store::save(group.id, &workflow).await.unwrap();
-    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+    store::progress(group.id, TaskStatus::WaitingForReview)
         .await
         .unwrap();
 }
@@ -354,4 +347,245 @@ async fn task_status_and_merge_behaviour_without_a_hook(_app: Application) {
     let fake = fake("awake").await;
     schedule(&fake, group.id).await;
     assert_eq!(outcome(&fake, group.id).await, published_outcome(group.id));
+}
+
+#[laravel::test(app = hooked)]
+async fn local_check_exports_and_pushes_before_the_fresh_reviewer(_app: Application) {
+    let group = task_with_instance().await;
+    let task = group.id;
+    let first = queue(&group, Role::Implementer, None, "Implement")
+        .await
+        .unwrap();
+    store::save(task, &first).await.unwrap();
+    let head = commit(HEAD);
+    crate::workflow::review_guard_tests::deliver(task, "delivery", &head).await;
+    assert!(
+        crate::workflow::review_guard_tests::run_check(task)
+            .await
+            .is_none()
+    );
+    let fake = fake("awake").await;
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert!(publication(task).await.unwrap().unwrap().draft);
+    publish::release(&fake.host(), task).await.unwrap();
+    assert_eq!(
+        fake.calls(),
+        [
+            "export_task_branch",
+            "push_task_branch",
+            "ready_task_pull_request",
+            "task_turn"
+        ]
+    );
+    assert!(publish::already_published(task, &head).await.unwrap());
+    assert!(approved_review(task).await.unwrap().is_none());
+    publish::release(&fake.host(), task).await.unwrap();
+    assert_eq!(fake.calls().len(), 4);
+}
+
+#[laravel::test(app = hooked)]
+async fn failed_project_or_objective_check_never_exports_or_starts_review(_app: Application) {
+    let mut group = task_with_instance().await;
+    let task = group.id;
+    let objective = &mut group.objectives.as_mut().unwrap()[0];
+    objective.verify_command = Some("test -f cart".into());
+    objective.directory = Some(".".into());
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let first = queue(&group, Role::Implementer, None, "Implement")
+        .await
+        .unwrap();
+    store::save(task, &first).await.unwrap();
+    let fake = fake("awake").await;
+    for (run, sha, project, objective, status) in [
+        ("project", HEAD, 1, 0, "passed"),
+        ("objective", NEWER, 0, 1, "failed"),
+    ] {
+        let head = commit(sha);
+        crate::workflow::review_guard_tests::deliver(task, run, &head).await;
+        let pending = pending_check(task).await.unwrap().unwrap();
+        let checked = serde_json::from_value(json!({
+            "exit_code":project, "project_exit_code":project, "output":"checked",
+            "objective_results":[{"id":"test","status":status,"exit_code":objective,"output":"checked","seconds":0.1}]
+        })).unwrap();
+        let (failure, _) = tasks::transaction(settle_and_record(
+            task,
+            pending.handoff_id,
+            head,
+            task_checks::Run {
+                kind: task_checks::Kind::Command,
+                refusal: None,
+            },
+            Ok(checked),
+        ))
+        .await
+        .unwrap();
+        assert!(failure.is_some());
+        assert!(!should_publish(task).await.unwrap());
+        publish::release(&fake.host(), task).await.unwrap();
+        assert_eq!(fake.calls(), Vec::<&str>::new());
+        assert!(publish::pull_request(task).await.unwrap().is_none());
+        assert!(
+            crate::workflow::review_guard_tests::implementer_prompt(task)
+                .await
+                .contains("Fix the failure")
+        );
+    }
+}
+
+#[laravel::test(app = hooked)]
+async fn restore_failure_retries_before_relay_and_success_consumes_the_marker(_app: Application) {
+    use crate::retries::{self, RetryKind};
+    let group = task_with_instance().await;
+    published(&group).await;
+    let task = group.id;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let queue_service = merge_queue().await;
+    *queue_service.restore_error.lock().unwrap() =
+        Some(Refusal::new(503, "github.unavailable", "Transient failure"));
+    let mut next = queue(&group, Role::Implementer, None, "Correct the delivery")
+        .await
+        .unwrap();
+    next.review.restore = Some(commit(HEAD));
+    store::save(task, &next).await.unwrap();
+    dispatch_with_host(&host, task).await.unwrap();
+    assert_eq!(
+        attention(&tasks::find(task).await.unwrap()),
+        Some(AttentionReason::TurnFailed)
+    );
+    assert!(
+        retries::get(task, RetryKind::TurnDispatch)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(fake.calls(), Vec::<&str>::new());
+    assert_eq!(
+        store::workflow(task).await.unwrap().unwrap().review.restore,
+        Some(commit(HEAD))
+    );
+
+    // Restoration succeeds, then Conn is unavailable. The next retry only resends the turn.
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.timeout", "Lost reply."));
+    retries::tick_at(&host, Utc::now() + chrono::TimeDelta::hours(1))
+        .await
+        .unwrap();
+    assert!(
+        store::workflow(task)
+            .await
+            .unwrap()
+            .unwrap()
+            .review
+            .restore
+            .is_none()
+    );
+    *fake.turn_refusal.lock().unwrap() = None;
+    retries::tick_at(&host, Utc::now() + chrono::TimeDelta::hours(2))
+        .await
+        .unwrap();
+    assert_eq!(fake.calls(), ["task_turn", "task_turn"]);
+    assert_eq!(
+        *queue_service.restores.lock().unwrap(),
+        [commit(HEAD), commit(HEAD)]
+    );
+    assert!(turn_accepted(
+        &store::workflow(task).await.unwrap().unwrap()
+    ));
+}
+
+#[laravel::test(app = hooked)]
+async fn merged_round_continues_local_repairs_without_restoring_the_closed_pull(_app: Application) {
+    let group = task_with_instance().await;
+    let task = group.id;
+    published(&group).await;
+    tasks_store::sql("UPDATE tasks SET merged_at=?2 WHERE id=?1")
+        .unwrap()
+        .bind(task)
+        .bind(tasks_store::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    let fake = fake("awake").await;
+    let mut work = queue(&group, Role::Implementer, None, "Continue")
+        .await
+        .unwrap();
+    work.review.restore = Some(commit(HEAD));
+    store::save(task, &work).await.unwrap();
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    let mut saved = store::workflow(task).await.unwrap().unwrap();
+    assert!(saved.review.restore.is_none());
+    queue_repair(&group, &mut saved, "Fix the local check".into())
+        .await
+        .unwrap();
+    store::save(task, &saved).await.unwrap();
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    assert_eq!(fake.calls(), ["task_turn", "task_turn"]);
+    assert_eq!(
+        *merge_queue().await.restores.lock().unwrap(),
+        Vec::<Commit>::new()
+    );
+}
+
+#[laravel::test(app = hooked)]
+async fn conflict_draft_reviewer_and_repair_retry_their_own_pending_turn(_app: Application) {
+    use crate::retries::{self, RetryKind};
+    let group = task_with_instance().await;
+    let task = group.id;
+    published(&group).await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    for role in [Role::Reviewer, Role::Implementer] {
+        let candidate = (role == Role::Reviewer).then(|| commit(HEAD));
+        let mut next = queue(&group, role, candidate, "Continue the conflict round")
+            .await
+            .unwrap();
+        next.merge_round = Some(MergeRound {
+            head: commit(BASE),
+            base: commit(NEWER),
+            base_branch: "main".into(),
+        });
+        if role == Role::Reviewer {
+            next.review.draft = Some(Draft {
+                head: commit(HEAD),
+                ready: false,
+                needs_evidence: false,
+                ci: None,
+                reviewed: false,
+            });
+        } else {
+            next.review.rejected = Some(commit(HEAD));
+        }
+        store::save(task, &next).await.unwrap();
+        assert!(dispatch_pending(task).await.unwrap());
+        *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(503, "conn.timeout", "Lost reply."));
+        dispatch_with_host(&host, task).await.unwrap();
+        assert_eq!(
+            attention(&tasks::find(task).await.unwrap()),
+            Some(AttentionReason::TurnFailed)
+        );
+        assert!(
+            conflict_view(task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unacknowledged
+                .is_none()
+        );
+        assert!(
+            retries::get(task, RetryKind::TurnDispatch)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        *fake.turn_refusal.lock().unwrap() = None;
+        retries::tick_at(&host, Utc::now() + chrono::TimeDelta::hours(1))
+            .await
+            .unwrap();
+        assert!(turn_accepted(
+            &store::workflow(task).await.unwrap().unwrap()
+        ));
+        assert!(attention(&tasks::find(task).await.unwrap()).is_none());
+    }
+    assert_eq!(fake.calls(), ["task_turn"; 4]);
 }

@@ -8,8 +8,7 @@ use orbit_extension::{NodeFacts, Refusal};
 use orbit_hub_operations::task::TaskObjective;
 use orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED;
 
-use crate::deliverable::Deliverable;
-use crate::model::{AgentScope, AttentionReason, TaskMode, TaskOrchestration};
+use crate::model::{AttentionReason, TaskMode};
 
 #[derive(Debug)]
 pub(crate) struct Error(laravel::Error);
@@ -69,7 +68,7 @@ pub(crate) struct Row {
     pub brief: String,
     pub status: String,
     pub objectives: Option<Vec<TaskObjective>>,
-    pub deliverables: Option<Vec<Deliverable>>,
+    pub deliverables: Option<Vec<serde_json::Value>>,
     pub issue: Option<i64>,
     /// The task's own macOS runner; none inherits its Project's.
     pub runner: Option<crate::runner::Runner>,
@@ -109,7 +108,7 @@ pub(crate) struct Deploy {
 fn row(r: &SqlRow) -> Result<Row> {
     let attention = match r.try_get::<Option<String>>(9)? {
         Some(reason) => Some(Attention {
-            reason: reason.parse().map_err(|error| {
+            reason: AttentionReason::stored(&reason).map_err(|error| {
                 laravel::Error::msg(format!("stored attention reason: {error}"))
             })?,
             message: r.try_get(10)?,
@@ -133,7 +132,10 @@ fn row(r: &SqlRow) -> Result<Row> {
         status: r.try_get(6)?,
         deliverables: r
             .try_get::<Option<String>>(7)?
-            .map(|text| Deliverable::from_stored(&text))
+            .map(|text| {
+                serde_json::from_str(&text)
+                    .map_err(|_| laravel::Error::msg("Invalid historical task data"))
+            })
             .transpose()?,
         objectives: r
             .try_get::<Option<String>>(28)?
@@ -232,20 +234,15 @@ pub(crate) fn objectives_text(items: Option<&[TaskObjective]>) -> Option<String>
     items.map(|items| serde_json::to_string(items).expect("objectives serialize"))
 }
 
-fn deliverables_text(deliverables: Option<&[Deliverable]>) -> Option<String> {
-    deliverables.map(|d| serde_json::to_string(d).expect("deliverables serialize"))
-}
-
-/// A new task or subtask. `parent` is `(task, position)` for a subtask.
 #[derive(Debug)]
 pub(crate) struct New<'a> {
     pub project_id: i64,
+    #[cfg(test)]
     pub parent: Option<(i64, i64)>,
     pub title: &'a str,
     pub brief: &'a str,
     pub status: &'a str,
     pub objectives: Option<&'a [TaskObjective]>,
-    pub deliverables: Option<&'a [Deliverable]>,
     pub issue: Option<i64>,
     pub runner: Option<&'a crate::runner::Runner>,
     pub mode: Option<TaskMode>,
@@ -261,17 +258,14 @@ fn stored_mode(mode: TaskMode) -> Option<&'static str> {
 
 pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     let id = sql(
-        "INSERT INTO tasks (project_id, parent_id, position, title, brief, status, deliverables, issue, ready_at,
+        "INSERT INTO tasks (project_id, title, brief, status, issue, ready_at,
              created_at, updated_at, runner_node, runner_template, mode, objectives)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14) RETURNING id",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11) RETURNING id",
     )?
     .bind(new.project_id)
-    .bind(new.parent.map(|(p, _)| p))
-    .bind(new.parent.map(|(_, position)| position))
     .bind(new.title)
     .bind(new.brief)
     .bind(new.status)
-    .bind(deliverables_text(new.deliverables))
     .bind(new.issue)
     .bind(new.ready_at.map(ts))
     .bind(ts(now))
@@ -281,21 +275,30 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     .bind(objectives_text(new.objectives))
     .insert_returning_id()
     .await?;
-    id.ok_or_else(|| laravel::Error::msg("the task insert returned no id").into())
+    let id = id.ok_or_else(|| laravel::Error::msg("the task insert returned no id"))?;
+    #[cfg(test)]
+    if let Some((parent, position)) = new.parent {
+        sql("UPDATE tasks SET parent_id=?2, position=?3 WHERE id=?1")?
+            .bind(id)
+            .bind(parent)
+            .bind(position)
+            .statement()
+            .await?;
+    }
+    Ok(id)
 }
 
 /// Writes the fields `task:update` changes.
 pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     sql(
-        "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, deliverables = ?5, ready_at = ?6, updated_at = ?7,
-            runner_node = ?8, runner_template = ?9, mode = ?10, objectives = ?11
+        "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, ready_at = ?5, updated_at = ?6,
+            runner_node = ?7, runner_template = ?8, mode = ?9, objectives = ?10
          WHERE id = ?1",
     )?
     .bind(r.id)
     .bind(&r.title)
     .bind(&r.brief)
     .bind(&r.status)
-    .bind(deliverables_text(r.deliverables.as_deref()))
     .bind(r.ready_at.map(ts))
     .bind(ts(now))
     .bind(r.runner.as_ref().and_then(|r| r.hint_node.as_deref()))
@@ -312,24 +315,6 @@ pub(crate) async fn delete(id: i64) -> Result<()> {
         .bind(id)
         .statement()
         .await?;
-    Ok(())
-}
-
-/// Gives a task's subtasks the positions 1, 2, … in the order of `ids`. Positions move out of the way first, so no
-/// two subtasks ever share one on the way.
-pub(crate) async fn assign_positions(parent: i64, ids: &[i64], now: DateTime<Utc>) -> Result<()> {
-    sql("UPDATE tasks SET position = -position WHERE parent_id = ?1")?
-        .bind(parent)
-        .statement()
-        .await?;
-    for (position, id) in (1_i64..).zip(ids) {
-        sql("UPDATE tasks SET position = ?2, updated_at = ?3 WHERE id = ?1")?
-            .bind(*id)
-            .bind(position)
-            .bind(ts(now))
-            .statement()
-            .await?;
-    }
     Ok(())
 }
 
@@ -381,59 +366,6 @@ pub(crate) async fn open_tasks(project: i64) -> Result<i64> {
     .scalar::<i64>()
     .await?
     .unwrap_or(0))
-}
-
-/// A Project's `task_orchestration`; the default when it has none stored.
-pub(crate) async fn orchestration(project: i64) -> Result<TaskOrchestration> {
-    let Some(r) = sql(
-        "SELECT implementer_agent, reviewer_agent FROM task_project_settings WHERE project_id = ?1",
-    )?
-    .bind(project)
-    .select_one()
-    .await?
-    else {
-        return Ok(TaskOrchestration::default());
-    };
-    let scope = |i: usize| -> Result<AgentScope> {
-        let word: String = r.try_get(i)?;
-        word.parse().map_err(|e| {
-            laravel::Error::msg(format!("stored task_orchestration {word:?}: {e}")).into()
-        })
-    };
-    Ok(TaskOrchestration {
-        implementer_agent: scope(0)?,
-        reviewer_agent: scope(1)?,
-    })
-}
-
-/// Stores a Project's `task_orchestration`; `None` goes back to the default.
-pub(crate) async fn set_orchestration(
-    project: i64,
-    value: Option<TaskOrchestration>,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    match value {
-        None => {
-            sql("DELETE FROM task_project_settings WHERE project_id = ?1")?
-                .bind(project)
-                .statement()
-                .await?;
-        }
-        Some(o) => {
-            sql(
-                "INSERT INTO task_project_settings (project_id, implementer_agent, reviewer_agent, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (project_id) DO UPDATE SET implementer_agent = ?2, reviewer_agent = ?3, updated_at = ?4",
-            )?
-            .bind(project)
-            .bind(o.implementer_agent.as_str())
-            .bind(o.reviewer_agent.as_str())
-            .bind(ts(now))
-            .statement()
-            .await?;
-        }
-    }
-    Ok(())
 }
 
 /// Marks a task as needing attention. A task that already needs attention keeps the time it first did. A trigger on

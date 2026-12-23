@@ -674,13 +674,16 @@ fn linux_updating_agent_app() -> Application {
 async fn waiting_task(project: i64, instance: i64) -> i64 {
     let head = "0123456789abcdef0123456789abcdef01234567";
     let now = db::ts(Utc::now());
+    let mut objectives = super::command();
+    objectives[0]["checked"] = json!(true);
     let task: i64 = db::sql(
-        "INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at)
-         VALUES (?1, 'waiting', 'waiting', 'waiting_for_review', ?2, ?2) RETURNING id",
+        "INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at, objectives)
+         VALUES (?1, 'waiting', 'waiting', 'waiting_for_review', ?2, ?2, ?3) RETURNING id",
     )
     .unwrap()
     .bind(project)
     .bind(&now)
+    .bind(objectives.to_string())
     .scalar()
     .await
     .unwrap()
@@ -694,11 +697,7 @@ async fn waiting_task(project: i64, instance: i64) -> i64 {
         .statement()
         .await
         .unwrap();
-    let state = json!({
-        "work": task,
-        "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
-        "step": {"Approved": head},
-    });
+    let state = json!({"step": {"Approved": head}});
     db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
         .unwrap()
         .bind(task)
@@ -826,16 +825,20 @@ async fn linux_task_waiting_task_parks_when_its_offline_node_comes_online(app: A
     waiting_task(project, copy).await;
 
     crate::extensions::reconcile_runtime("tasks").await;
-    let failed = loop {
-        if let Some(op) = db::latest_instance_operation(copy, crate::operations::power::SLEEP)
-            .await
-            .unwrap()
-            && op.status != db::Status::Running
-        {
-            break op;
+    let failed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(op) = db::latest_instance_operation(copy, crate::operations::power::SLEEP)
+                .await
+                .unwrap()
+                && op.status != db::Status::Running
+            {
+                break op;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    };
+    })
+    .await
+    .expect("startup should attempt to park the published task on the offline node");
     assert_eq!(failed.status, db::Status::Failed);
     assert_eq!(idb::get(copy).await.unwrap().unwrap().power, "awake");
 
@@ -1847,7 +1850,7 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
     let default_id = add_default(project, "beast").await;
     patch_task_settings(&s, "beast", json!(true), json!(1)).await;
     let held = add_active_task_copy(project, default_id, "beast", "held-1").await;
-    let todo = json!({"project_id": project, "title": "Fix", "status": "todo", "brief": super::READY, "deliverables": super::command()});
+    let todo = json!({"project_id": project, "title": "Fix", "status": "todo", "brief": super::READY, "objectives":super::command()});
 
     // task:create in todo.
     let (st, body) = super::create(&s, todo.clone()).await;
@@ -2120,7 +2123,7 @@ async fn queued_task_edit_capacity_wait_keeps_position_until_release(app: Applic
             T,
             Some(json!({
                 "project_id": project, "title": "Routine", "brief": super::READY,
-                "deliverables": super::command(), "status": "todo"
+                "objectives":super::command(), "status": "todo"
             })),
         )
         .await;

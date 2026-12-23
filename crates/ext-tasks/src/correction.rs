@@ -61,7 +61,7 @@ impl Input {
         if matches!(map.get("head_sha"), None | Some(Value::Null)) {
             return Err(head_sha_required());
         }
-        let mut errors = crate::deliverable::Errors::default();
+        let mut errors = crate::validation::Errors::default();
         for key in map.keys() {
             if !matches!(
                 key.as_str(),
@@ -301,18 +301,16 @@ pub(crate) async fn with_context(task: i64, source: &str, prompt: String) -> Hos
 
 pub(crate) async fn approved(
     task: i64,
-    work: i64,
     source: Option<&str>,
     commit: &Commit,
     approval: Option<&str>,
 ) -> HostResult<()> {
     store::sql(
-        "UPDATE task_corrections SET candidate_commit = ?4, approval_id = ?5, approved_at = ?6
-         WHERE task_id = ?1 AND 'correction:' || round = COALESCE(?2, (SELECT source FROM task_feedback_fixups WHERE subtask_id = ?3))",
+        "UPDATE task_corrections SET candidate_commit = ?3, approval_id = ?4, approved_at = ?5
+         WHERE task_id = ?1 AND 'correction:' || round = ?2",
     )?
     .bind(task)
     .bind(source)
-    .bind(work)
     .bind(commit.as_str())
     .bind(approval)
     .bind(store::ts(Utc::now()))
@@ -325,17 +323,15 @@ pub(crate) async fn approved(
 /// Keeps the earlier reviewer's conversation and metrics with the round before its fresh reviewer replaces them.
 pub(crate) async fn record_prior_reviewer(
     task: i64,
-    work: i64,
     source: Option<&str>,
     reviewer: &Value,
 ) -> HostResult<()> {
     store::sql(
-        "UPDATE task_corrections SET prior_reviewer = coalesce(prior_reviewer, ?4)
-         WHERE task_id = ?1 AND 'correction:' || round = COALESCE(?2, (SELECT source FROM task_feedback_fixups WHERE subtask_id = ?3))",
+        "UPDATE task_corrections SET prior_reviewer = coalesce(prior_reviewer, ?3)
+         WHERE task_id = ?1 AND 'correction:' || round = ?2",
     )?
     .bind(task)
     .bind(source)
-    .bind(work)
     .bind(reviewer.to_string())
     .statement()
     .await
@@ -632,10 +628,7 @@ pub(crate) async fn request(
                 .await
                 .map_err(database_error)?;
                 // Revokes the approval in the same transaction: the new workflow holds no approval.
-                let brief = format!(
-                    "**Slice:** Address the requested change on the task pull request.\n\n{context}"
-                );
-                workflow::begin_fixup(id, &format!("correction:{round}"), "Address requested changes", &brief)
+                workflow::begin_fixup(id, &format!("correction:{round}"), &context)
                     .await
             })
             .await
@@ -745,13 +738,12 @@ mod tests {
             .unwrap();
         store::insert(
             &store::New {
+                parent: None,
                 objectives: None,
                 project_id: 1,
-                parent: None,
                 title: "t",
                 brief: "b",
                 status: "waiting_for_review",
-                deliverables: None,
                 issue: None,
                 runner: None,
                 mode: None,

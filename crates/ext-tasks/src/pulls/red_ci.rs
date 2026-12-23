@@ -18,9 +18,6 @@ use super::{
 };
 use crate::github::{CheckRun, CommitStatus, PullRequest};
 
-/// The only App whose check runs count for red CI, as for the Required check.
-const CHECK_APP: &str = "github-actions";
-
 /// The internal Operation that sends a recorded fix-up round's turn, waking the task instance first when it sleeps.
 pub(super) const DISPATCH: &str = "tasks.feedback_dispatch";
 
@@ -108,8 +105,7 @@ pub(super) struct RedCi<'a> {
     /// GitHub's ID of the repository, which reads a job's log.
     pub repository_id: Option<u64>,
     pub checked: Checked<'a>,
-    pub runs: &'a [CheckRun],
-    pub statuses: &'a [CommitStatus],
+    pub ci: &'a super::Ci,
 }
 
 /// One failing check run or commit status.
@@ -141,16 +137,16 @@ pub(super) enum Red {
     Held,
 }
 
-/// Red CI on a published task pull request: once every GitHub Actions run and commit status on the head settled and
+/// Red CI on a published task pull request: once every selected check on the head settled and
 /// one failed, or GitHub evicted the green head's merge group for red CI, the failing checks start a fix-up round, as
 /// trusted feedback does. A head that is still being checked, is green or already had its round starts nothing; one
 /// whose every concrete failing check is red on the base branch too waits for the shared repairs of that branch.
 pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
-    let Some(failing) = failing(red.runs, red.statuses, red.checked) else {
+    let Some(failing) = failing(&red.ci.runs, &red.ci.statuses, red.checked) else {
         return Ok(Red::Not);
     };
     let (host, reviews) = resolve_services().await?;
-    if ci_infra_only(red.checked, red.statuses, &failing) {
+    if ci_infra_only(red.checked, &red.ci.statuses, &failing) {
         let _lock = host.lock(TASKS, &red.task.to_string()).await?;
         if !published(&*host, &*reviews, &red).await? {
             return Ok(Red::Round(false));
@@ -184,8 +180,11 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     // Shared repairs and job logs cost GitHub reads: only red CI on the task's own publication that the task would act
     // on pays for them.
     let lock = host.lock(TASKS, &red.task.to_string()).await?;
+    let draft = crate::workflow::draft(red.task)
+        .await?
+        .filter(|d| matches!(red.checked, Checked::Head) && d.head == *red.head && !d.ready);
     let admits = published(&*host, &*reviews, &red).await?
-        && reviews.admits_feedback(red.task, &feedback).await?;
+        && (draft.is_some() || reviews.admits_feedback(red.task, &feedback).await?);
     drop(lock);
     if !admits {
         return Ok(Red::Round(false));
@@ -219,7 +218,23 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
             true
         }
     };
-    if let Some(repository_id) = red.repository_id {
+    let evidence = if draft.as_ref().is_some_and(|d| d.needs_evidence) {
+        let id = red.repository_id.ok_or_else(super::outside_task)?;
+        Some(
+            host.github_review_evidence(
+                red.repository.project,
+                id,
+                red.head.clone(),
+                red.ci.action_checks()?,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    if let Some(repository_id) = red.repository_id
+        && evidence.is_none()
+    {
         logs(
             &*host,
             red.repository.project,
@@ -229,7 +244,52 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         )
         .await;
     }
-    let round = handle(red.repository.project, red.number, feedback).await?;
+    let round = if draft.is_some() {
+        let _lock = host.lock(TASKS, &red.task.to_string()).await?;
+        let Some(current) = crate::workflow::draft(red.task)
+            .await?
+            .filter(|d| d.head == *red.head && !d.ready)
+        else {
+            return Ok(Red::Not);
+        };
+        let group = crate::tasks::find(red.task).await?;
+        if group.attention.is_some()
+            || group.ended_at.is_some()
+            || group.merged_at.is_some()
+            || (current.needs_evidence && evidence.is_none())
+        {
+            return Ok(Red::Not);
+        }
+        let live = red.repository.pull(red.number).await?;
+        if live.head.sha != red.head.as_str()
+            || live.head.name != red.head_branch
+            || live.base.name != red.base_branch
+            || live.state != "open"
+            || live.merged
+        {
+            return Ok(Red::Not);
+        }
+        crate::workflow::observe_ci(
+            red.task,
+            red.head,
+            crate::workflow::CiOutcome::Red,
+            evidence.as_deref(),
+        )
+        .await?;
+        if current.needs_evidence {
+            crate::workflow::dispatch_with_host(&host, red.task).await?;
+        }
+        let brief = orbit_redact::redact_tail_bytes(&feedback.body, MAX_BODY_BYTES);
+        let acted =
+            crate::tasks::transaction(crate::workflow::join(red.task, red.head, Some(&brief)))
+                .await?;
+        if acted {
+            crate::workflow::dispatch_with_host(&host, red.task).await?;
+        }
+        acted
+    } else {
+        handle(red.repository.project, red.number, feedback).await?
+    };
     // A real fix-up round ends a wait for shared repairs or for CI infrastructure.
     if round && (released || refusal.as_deref() == Some(CI_INFRA_FAILURE)) {
         reviews.set_admission_refusal(red.task, None).await?;
@@ -277,7 +337,7 @@ async fn published(
     )
 }
 
-/// The failing checks, once every GitHub Actions run and commit status settled and one failed. On an evicted merge
+/// The failing checks, once every check run and commit status settled and one failed. On an evicted merge
 /// group a check that never finished fails too.
 pub(super) fn failing<'a>(
     runs: &'a [CheckRun],
@@ -297,10 +357,7 @@ pub(super) fn failing<'a>(
         _ => None,
     };
     let mut failing = Vec::new();
-    for run in runs
-        .iter()
-        .filter(|run| run.app.as_ref().and_then(|app| app.slug.as_deref()) == Some(CHECK_APP))
-    {
+    for run in runs {
         let conclusion = match (run.status.as_str(), run.conclusion.as_deref()) {
             ("completed", Some("success" | "neutral" | "skipped")) => continue,
             ("completed", conclusion) => conclusion.unwrap_or("failure"),
@@ -309,7 +366,11 @@ pub(super) fn failing<'a>(
         failing.push(Failing {
             name: &run.name,
             conclusion,
-            job: run.job(),
+            job: run.job().filter(|_| {
+                run.app
+                    .as_ref()
+                    .is_some_and(|app| app.id == super::GITHUB_ACTIONS_APP_ID)
+            }),
             details: run.details_url.as_deref(),
         });
     }
@@ -563,6 +624,8 @@ mod tests {
     use super::*;
     use crate::github::CheckApp;
 
+    const CHECK_APP: &str = "github-actions";
+
     fn run(name: &str, status: &str, conclusion: Option<&str>, slug: Option<&str>) -> CheckRun {
         CheckRun {
             name: name.into(),
@@ -570,7 +633,7 @@ mod tests {
             status: status.into(),
             conclusion: conclusion.map(Into::into),
             app: slug.map(|slug| CheckApp {
-                id: 1,
+                id: super::super::GITHUB_ACTIONS_APP_ID,
                 slug: Some(slug.into()),
             }),
             id: None,
@@ -599,6 +662,101 @@ mod tests {
     }
 
     #[test]
+    fn only_required_checks_decide_admission_draft_readiness_and_repairs() {
+        use crate::github::RequiredCheck;
+        use crate::pulls::{Ci, REQUIRED_CHECKS};
+
+        let required = [RequiredCheck {
+            context: REQUIRED_CHECKS.into(),
+            app_id: Some(15368),
+        }];
+        let ci = |aggregate, optional, rules: &[RequiredCheck]| {
+            Ci::from_checks(
+                "hardimpactdev/orbit",
+                "main",
+                Commit::parse(&"a".repeat(40)).unwrap(),
+                vec![aggregate, optional],
+                vec![status("traffic", "failure")],
+                rules,
+            )
+        };
+        let actions = Some(CHECK_APP);
+        let passed = || run(REQUIRED_CHECKS, "completed", Some("success"), actions);
+        let pending = |name| run(name, "in_progress", None, actions);
+        let failed = |name| run(name, "completed", Some("failure"), actions);
+        for optional in [pending("proofs-spike"), failed("build")] {
+            let selected = ci(passed(), optional, &required);
+            assert!(selected.green && selected.settled());
+            assert!(selected.failure().is_none());
+            assert_eq!(red(&selected.runs, &selected.statuses), None);
+        }
+        let waiting = ci(pending(REQUIRED_CHECKS), failed("build"), &required);
+        assert!(!waiting.green && !waiting.settled());
+        assert_eq!(red(&waiting.runs, &waiting.statuses), None);
+        let repair = ci(failed(REQUIRED_CHECKS), pending("proofs-spike"), &required);
+        assert!(!repair.green && repair.settled());
+        assert_eq!(
+            red(&repair.runs, &repair.statuses).as_deref(),
+            Some("- Required checks (failure)\n")
+        );
+
+        let waiting = ci(passed(), pending("proofs-spike"), &[]);
+        assert!(!waiting.green && !waiting.settled());
+        let repair = ci(passed(), failed("build"), &[]);
+        assert!(!repair.green && repair.settled());
+        assert_eq!(
+            red(&repair.runs, &repair.statuses).as_deref(),
+            Some("- build (failure)\n- traffic (failure)\n")
+        );
+    }
+
+    #[test]
+    fn each_required_context_needs_its_own_result_from_the_configured_source() {
+        use crate::github::RequiredCheck;
+        use crate::pulls::Ci;
+
+        let required = [
+            RequiredCheck {
+                context: "lint".into(),
+                app_id: Some(15368),
+            },
+            RequiredCheck {
+                context: "external".into(),
+                app_id: None,
+            },
+        ];
+        let read = |app, statuses| {
+            Ci::from_checks(
+                "org/app",
+                "release",
+                Commit::parse(&"a".repeat(40)).unwrap(),
+                vec![run("lint", "completed", Some("success"), app)],
+                statuses,
+                &required,
+            )
+        };
+        let actions = Some(CHECK_APP);
+        let missing = read(actions, vec![status("other", "success")]);
+        assert!(!missing.green && !missing.settled());
+        let untrusted = read(
+            None,
+            vec![status("lint", "success"), status("external", "success")],
+        );
+        assert!(!untrusted.green && !untrusted.settled());
+        let green = read(
+            actions,
+            vec![status("external", "success"), status("other", "pending")],
+        );
+        assert!(green.green && green.settled());
+        let failure = read(actions, vec![status("external", "error")]);
+        assert!(!failure.green && failure.settled());
+        assert_eq!(
+            red(&failure.runs, &failure.statuses).as_deref(),
+            Some("- external (error)\n")
+        );
+    }
+
+    #[test]
     fn red_ci_needs_every_actions_run_and_status_settled_and_one_failed() {
         let actions = Some(CHECK_APP);
         let lint = run("lint", "completed", Some("failure"), actions);
@@ -618,12 +776,9 @@ mod tests {
             red(&[lint.clone(), passed.clone()], &[]).as_deref(),
             Some("- lint (failure)\n")
         );
-        // Only GitHub Actions runs count; a red status counts too.
+        // An unfinished check from another provider also prevents settlement.
         let other = run("deploy", "in_progress", None, Some("vercel"));
-        assert_eq!(
-            red(&[lint.clone(), other], &[]).as_deref(),
-            Some("- lint (failure)\n")
-        );
+        assert_eq!(red(&[lint.clone(), other], &[]), None);
         assert_eq!(
             red(&[passed.clone(), lint.clone()], &[status("build", "error")]).as_deref(),
             Some("- lint (failure)\n- build (error)\n")

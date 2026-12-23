@@ -91,7 +91,7 @@ pub(super) fn runner(node: &str, template: &str) -> Value {
 pub(super) async fn todo(s: &TestState, project: i64, extra: Value) -> Value {
     let mut body = json!({
         "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY,
-        "deliverables": command(),
+        "objectives":command(),
     });
     body.as_object_mut()
         .unwrap()
@@ -181,7 +181,7 @@ async fn tasks_runner_configuration_is_checked_when_it_is_set(app: Application) 
         );
         let (status, body) = create(
             &s,
-            json!({"project_id": project, "title": "Fix", "brief": "x", "runner": bad}),
+            json!({"project_id": project, "title": "Fix", "brief": "x", "runner": bad, "objectives": command()}),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
@@ -291,7 +291,7 @@ async fn tasks_runner_web_lab_ignores_stored_mac_and_rejects_overrides(app: Appl
         set_project_runner(&s, mac.clone()).await,
         create(
             &s,
-            json!({"project_id":project,"title":"Fix","brief":"x","runner":mac}),
+            json!({"project_id":project,"title":"Fix","brief":"x","runner":mac,"objectives":command()}),
         )
         .await,
         update(&s, &inherited["id"], json!({"runner":mac})).await,
@@ -333,7 +333,7 @@ async fn tasks_runner_start_refuses_an_unavailable_node_without_reserving(app: A
 
     // POST checks the declared runner even before a new task's first brief approval.
     let mut draft = json!({
-        "project_id": project, "title": "Fix", "brief": super::READY, "deliverables": command(),
+        "project_id": project, "title": "Fix", "brief": super::READY, "objectives":command(),
         "status": "todo",
     });
     let (status, body) = call(&s, Method::POST, T, Some(draft.clone())).await;
@@ -506,7 +506,7 @@ async fn blocked_mac_start(app: &Application) -> (TestState, Value) {
         &s,
         json!({
             "project_id": project, "title": "Blocked", "status": "todo", "brief": super::READY,
-            "deliverables": command(), "runner": mac, "blocked_by": [blocker],
+            "objectives":command(), "runner": mac, "blocked_by": [blocker],
         }),
     )
     .await;
@@ -710,7 +710,7 @@ async fn entering_todo_refuses_a_structural_runner_problem_and_flags_an_offline_
     let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let ready_body = json!({
-        "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY, "deliverables": command(),
+        "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY, "objectives":command(),
     });
 
     // A missing default branch refuses both direct creation in todo and promotion.
@@ -789,7 +789,7 @@ async fn an_offline_runner_nodes_start_retries_once_its_agent_returns(app: Appli
         &s,
         json!({
             "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY,
-            "deliverables": command(),
+            "objectives":command(),
         }),
     )
     .await;
@@ -835,7 +835,7 @@ async fn a_core_refusal_of_an_automatic_start_records_no_retry(app: Application)
         &s,
         json!({
             "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY,
-            "deliverables": command(),
+            "objectives":command(),
         }),
     )
     .await;

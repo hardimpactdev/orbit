@@ -81,9 +81,14 @@ async fn vault(s: &TestState) -> (Value, i64) {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let project = body["data"]["id"].as_i64().unwrap();
+    // A retired scope setting remains in SQLite across conversion.
+    sql(
+        "INSERT INTO task_project_settings VALUES (?1,'per_subtask','per_task_group','t')",
+        project,
+    )
+    .await;
     let settings = json!({
         "task_runner": {"node": "nick", "vm_template": "nick-vm"},
-        "task_orchestration": {"reviewer_agent": "per_subtask"},
     });
     let (status, body) = call(s, Method::PATCH, VAULT, Some(settings)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -114,7 +119,7 @@ async fn vault(s: &TestState) -> (Value, i64) {
     for title in ["Ended", "Open"] {
         let (status, body) = create(
             s,
-            json!({"project_id": project, "title": title, "brief": "b"}),
+            json!({"project_id": project, "title": title, "brief":"b","objectives":super::command()}),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -165,7 +170,6 @@ async fn a_generic_project_keeps_documents_tasks_and_settings_through_conversion
         "name",
         "instructions",
         "task_runner",
-        "task_orchestration",
         "created_at",
     ] {
         assert_eq!(after[field], before[field], "{field}");

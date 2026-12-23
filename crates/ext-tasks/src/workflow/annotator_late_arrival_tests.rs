@@ -40,13 +40,12 @@ async fn owner() -> Option<i64> {
 async fn new_task(status: &str) -> i64 {
     tasks_store::insert(
         &tasks_store::New {
+            parent: None,
             objectives: None,
             project_id: 1,
-            parent: None,
             title: "Annotations",
             brief: "Work the annotations.",
             status,
-            deliverables: None,
             issue: None,
             runner: None,
             mode: None,

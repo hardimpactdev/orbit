@@ -13,7 +13,7 @@ cases:
     exclusive: true
     covers:
       - "a lint-clean draft offers move_to_todo with a pending verdict or changes_requested"
-      - "an unchanged title records no version, a deliverables edit records version 2, and a verdict on version 1 is refused with 409 tasks.brief_review_stale and details.current_version 2"
+      - "an unchanged title records no version, an objective edit records version 2, and a verdict on version 1 is refused with 409 tasks.brief_review_stale and details.current_version 2"
       - "a Gateway reviewer name, a missing finding, an invalid task ID and an unknown task are refused with 422 or 404"
       - "an approval of the current version over HTTP and MCP keeps todo_readiness ready and offers move_to_todo, and starts no Operation"
       - "an invalid edit with promotion returns 422 tasks.brief_invalid and preserves the approved version"
@@ -39,8 +39,8 @@ cases:
 
                   **Guardrails:**
                   - Must hold: nothing else changes.
-                deliverables:
-                  - {id: tests, type: command, description: Tests pass., command: "true"}
+                objectives:
+                  - {id: tests, position: 1, title: Tests pass., verify_command: "true"}
               save: {data.id: task_id}
               expect:
                 status: 201
@@ -65,9 +65,9 @@ cases:
               method: PATCH
               path: "tasks/${task_id}"
               body:
-                deliverables:
-                  - {id: tests, type: command, description: Tests pass., command: "true"}
-                  - {id: look, type: review, description: Reads well.}
+                objectives:
+                  - {id: tests, position: 1, title: Tests pass., verify_command: "true"}
+                  - {id: look, position: 2, title: Review, verify_note: Reads well.}
               expect:
                 status: 200
                 request: none

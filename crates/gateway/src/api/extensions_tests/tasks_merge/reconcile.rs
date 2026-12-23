@@ -452,6 +452,8 @@ async fn a_tick_reads_each_pending_task_pull_request_once_and_mints_and_reads_th
                 format!("GET /repos/acme/probe-project/pulls/{number}"),
                 format!("GET /repos/acme/probe-project/commits/{PENDING}/check-runs"),
                 format!("GET /repos/acme/probe-project/commits/{PENDING}/status"),
+                "GET /repos/acme/probe-project/rules/branches/main".to_owned(),
+                "GET /repos/acme/probe-project/branches/main".to_owned(),
             ]
         };
         let pass = |first: bool| {

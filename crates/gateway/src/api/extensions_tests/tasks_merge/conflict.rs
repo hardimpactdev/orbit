@@ -342,6 +342,8 @@ async fn resolve_conflicts_resumes_an_undelivered_turn_with_its_own_request_id()
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(HEAD);
         assert_eq!(turns().len(), 1);
 
+        // A managed PR is already back in draft when its first relay attempt fails.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
         // Conn still does not answer: delivery stays uncertain and the task stays flagged.
         REFUSED_TURNS.store(1, Ordering::SeqCst);
         let (status, body) = call(&s, Method::POST, &path(task), None).await;
@@ -602,26 +604,22 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
 
         // A delivery that names the pinned head again is not a merge: refused without running the check.
         observe(&s, instance, "implementer", json!({
-            "candidate_commit": HEAD, "check_results": [], "verification_summary": "Nothing merged"
+            "candidate_commit": HEAD, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Nothing merged"
         })).await;
         let unchanged = operations("tasks.check").await.remove(0);
         assert_eq!(settled(&app, unchanged.id, task).await.status, db::Status::Failed);
         assert!(webhook::runs(&s, action::INSTANCE_CHECK).is_empty());
 
-        observe(&s, instance, "implementer", json!({
-            "candidate_commit": MOVED, "check_results": [], "verification_summary": "Merged main"
-        })).await;
-        let check = operations("tasks.check").await.into_iter().find(|op| op.id != unchanged.id).unwrap();
-        assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
-        // The approval publishes, and the failed publication parks the task under its task lock. The node holds that
-        // freeze-only sleep, so the park is known to have started before any retry.
+        // A passing check attempts publication. Hold the resulting park until it can be observed.
         let agent = s.bus.agent().unwrap();
         let sleeps = || webhook::runs(&s, action::INSTANCE_SLEEP_FROZEN).len();
         assert_eq!(sleeps(), 0);
         agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
-        observe(&s, instance, "mcp:review:reviewer", json!({
-            "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Merge main", "body": "Reviewed"
+        observe(&s, instance, "implementer", json!({
+            "candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Merged main"
         })).await;
+        let check = operations("tasks.check").await.into_iter().find(|op| op.id != unchanged.id).unwrap();
+        assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
         flagged_publication(&app, &s, task).await;
         park_refused(&app, task, instance).await;
         let turns = webhook::runs(&s, rpc::kind::TASK_TURN).len();
@@ -653,6 +651,21 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(webhook::runs(&s, action::INSTANCE_CHECK).len(), 1);
         assert_eq!(exports(), 2, "the retry ran the export again");
 
+        // The same round can already have a published draft between the pinned
+        // head and this failed repair. Retry against that recorded revision.
+        publication(task, 61, PENDING).await;
+        {
+            let mut gh = github.lock().unwrap();
+            let pull = gh.pulls.get_mut(&61).unwrap();
+            pull["head"]["sha"] = json!(PENDING);
+            pull["draft"] = json!(true);
+        }
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let retry = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        assert_eq!(retry.status, db::Status::Failed, "export fails again before the push");
+        assert_eq!(exports(), 3);
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), turns);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
         // A publication step a restart cut off is still recorded: once the branch has the approved commit it holds
         // nothing, so the next request is not refused `tasks.repair_held`.
@@ -662,8 +675,19 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let done = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
         assert_eq!(done.result.unwrap()["outcome"], "already_published");
+        assert_eq!(webhook::runs(&s,rpc::kind::TASK_TURN).len(),turns+1);
+        crate::extensions::settle_background().await;
+        observe(&s, instance, "mcp:review:reviewer", json!({
+            "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Merge main", "body": "Reviewed"
+        })).await;
+        // Both the recovered publication and the receipt trigger a background
+        // read followed by a park check. Let those release the task lock.
+        crate::extensions::settle_background().await;
         // The round is complete: the next request asks GitHub about the new head.
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+        github.lock().unwrap().moved_green=true;
+        app.resolve::<dyn TaskMergeQueue>().await.task_published(task).await.unwrap();
+        assert_eq!(github.lock().unwrap().ready_calls,1);
         refused(&s, task, "tasks.no_conflict").await;
         let rounds: i64 = db::sql("SELECT COUNT(*) FROM task_conflict_rounds WHERE completed_at IS NOT NULL")
             .unwrap().scalar().await.unwrap().unwrap();

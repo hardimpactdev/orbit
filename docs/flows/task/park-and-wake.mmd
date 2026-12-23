@@ -18,7 +18,7 @@ sequenceDiagram
   opt park: the task reached a point where it only waits
     C->>G: Check for idle work<br/>published head · idle attention · Gateway startup · node agent back
     %%> What it does:
-    %%> - the extension looks at parking after each step that can leave a task waiting: a publication or republication recorded or failed (see `task/publish-and-merge`), an idle human-attention flag (`check_failed`, `publish_failed`, `review_limit`, `review_blocked`, `turn_failed`, `missing_receipt`), a merge round refused because its base was already tried, and a wake whose step turned out to have nothing left to do
+    %%> - the extension looks at parking after each step that can leave a task waiting: a publication or republication recorded or failed (see `task/publish-and-merge`), an idle human-attention flag (`check_failed`, `publish_failed`, `review_limit`, `turn_failed`, `missing_receipt`), a merge round refused because its base was already tried, and a wake whose step turned out to have nothing left to do
     %%> - at Gateway start, when a node's agent comes back and every 5 minutes, the watchdog checks the Instance, environment and Conn thread without holding the task lock. It flags a missing thread but never fails a turn on an offline or inconclusive probe
     %%> - a live run or unsettled background work stalls after 30 minutes without progress. Conn events, new runs or items, thread updates, usage and Git diff changes reset the timer. When Conn reports `lastWorkProgressAt`, the watchdog also counts new command output, growing output files, changes to durable work and progress in child threads that hold the turn open, even when usage and diff reads fail
     %%> - an accepted turn with no observable progress stalls after 25 minutes. An ended, idle turn missing its final settle stalls 15 minutes after the later of its end and its last progress
@@ -29,15 +29,15 @@ sequenceDiagram
     alt automated task with no attention flag
       G->>D: Require waiting_for_review on the approved published head<br/>no feedback pending
     else automated task with attention
-      G->>D: Check idle reason · check_failed, publish_failed, review_limit,<br/>review_blocked, turn_failed or missing_receipt
+      G->>D: Check idle reason · check_failed, publish_failed, review_limit,<br/>turn_failed or missing_receipt
     end
     Note over G: Require an active unmerged task and idle Instance<br/>no question, approval request, wake or pending stall retry
     %%> Checks:
     %%> - No other attention reason qualifies. The task must be top-level.
     %%> - its restricted task instance is active, awake and free, with no pending or running wake
-    %%> - An accepted turn must be terminal. A pending turn qualifies only when held for review_limit or review_blocked. An unacknowledged dispatch stays awake.
+    %%> - An accepted turn must be terminal. A pending turn qualifies only when held for review_limit. An unacknowledged dispatch stays awake.
     %%> - no Project check (`tasks.check`) runs, and no publication step (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`) is in flight
-    %%> - for an unflagged waiting task: no round waits to start (no open fix-up subtask, no red CI round recorded and not yet run, no merge base fetched and not yet worked)
+    %%> - for an unflagged waiting task: no round waits to start (no pending feedback, no red CI round recorded and not yet run, no merge base fetched and not yet worked)
     %%> - `wake_failed`, `cleanup_failed`, `pull_request_merged`, `agent_question`, `approval`, interactive tasks, and tasks with an unspent automatic `stalled_turn` retry never park
     %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock only to check this again and to record the sleep Operation, which holds the task instance from then on; a first look, usage reading and history capture run before, without the task lock, so a `task:start` or `task:complete` meanwhile is never refused `extension.busy`
     alt work is pending or something runs
@@ -85,7 +85,7 @@ sequenceDiagram
     %%> What it does:
     %%> - every step that talks to the task instance asks one helper first: each agent turn (a fix-up round from trusted feedback, a merge round, a correction from `task:request-changes`, a turn resent by `task:start`), a merge round's fetch of the base, the Project check, and the export that starts a publication or republication
     %%> - nothing waits for a wake while it holds the task lock or the task instance: the step only reads the task instance's facts under the task lock, and a step that needs a wake records that and returns, so its caller lets go of the task lock at once
-    %%> - a turn the review round guard holds (`review_limit`, or the reviewer's turn after a blocked review, `review_blocked`) is no step yet: no dispatch, wake end or Gateway start sends it or wakes the task instance for it; `task:start` releases the one round first, then wakes the task instance if it sleeps, and the wake's end sends that turn
+    %%> - A review_limit hold prevents automatic dispatch and wake.
     %%> - opening a parked task in Station does not wake it: `task:show` reports the power without waking, and `hub.instance_state` reads `waking` for as long as a wake is requested or running, whoever asked for it; a sleep or a deploy that holds the task instance never reads `waking`
     %%> - an explicit `task:wake` (see `task/wake`) uses the same `tasks.wake` Operation and wake key: a step that comes while an explicit wake runs records its wake request and resumes when that wake ends, and an explicit request that comes while this wake runs gets this Operation back. An explicit wake can also retry a failed publication. The automatic wake takes no `instance_id`: it belongs to the step that needs the task, and only the explicit request names a task instance
     G->>D: Read the task instance's facts<br/>awake · asleep · held by an Operation · no lock taken

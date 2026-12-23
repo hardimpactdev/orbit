@@ -77,7 +77,7 @@ async fn running(app: &Application) -> (TestState, Value, u64) {
     let (s, project) = gateway(app).await;
     store_app_with_secret(TEST_KEY, Some(SECRET)).await;
     let task = create_unqueued(&s, json!({
-        "project_id": project, "title": "Fix", "status": "todo", "brief": READY, "deliverables": command(),
+        "project_id": project, "title": "Fix", "status": "todo", "brief": READY, "objectives":command(),
     }))
     .await["id"]
         .clone();
@@ -93,6 +93,7 @@ async fn approved_and_ended(
     instance: u64,
     task: &Value,
     commit: &str,
+    prior_exports: i64,
 ) {
     let review = conn.last();
     assert!(
@@ -125,7 +126,15 @@ async fn approved_and_ended(
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(ran, 0, "{step}");
+        assert_eq!(
+            ran,
+            if step == "tasks.sync" {
+                prior_exports
+            } else {
+                0
+            },
+            "no new {step} after merge"
+        );
     }
 }
 
@@ -150,7 +159,7 @@ async fn a_merge_held_while_running_stays_flagged_and_ends_at_the_approval() {
         assert_eq!(shown["status"], "reviewing", "{shown}");
         assert!(held(&shown), "the finished turn kept the hold: {shown}");
 
-        approved_and_ended(&s, &conn, instance, &task, C2).await;
+        approved_and_ended(&s, &conn, instance, &task, C2, 0).await;
     })
     .await;
 }
@@ -170,7 +179,7 @@ async fn a_merge_held_while_reviewing_ends_at_the_approval() {
         let shown = shown_until(&s, &task, held).await;
         assert_eq!(shown["status"], "reviewing", "{shown}");
 
-        approved_and_ended(&s, &conn, instance, &task, C2).await;
+        approved_and_ended(&s, &conn, instance, &task, C2, 1).await;
     })
     .await;
 }

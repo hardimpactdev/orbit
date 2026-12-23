@@ -1,6 +1,6 @@
 # Status
 
-The read-only Orbit review tool accepts per-objective evidence and forwards it to the receipt validator under the active handoff and checked commit. Orbit checks the IDs against the saved task.
+The read-only Orbit review tool accepts only approvals and change requests. It accepts per-objective evidence and forwards it to the receipt validator under the active handoff and checked commit. Orbit checks the IDs against the saved task.
 
 **The work is active.** It was parked on 2026-11-13 and Nick resumed it on 2026-11-14. This file
 says where the work stands, what is proven, and what is left, in order. Keep it true: update

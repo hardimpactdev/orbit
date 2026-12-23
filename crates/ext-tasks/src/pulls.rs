@@ -19,7 +19,8 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use crate::github::{
-    CheckRun, CommitStatus, Error, PullRequest, QueueState, Refresh, RepositoryClient,
+    CheckRun, CommitStatus, DraftState, Error, PullRequest, QueueState, Refresh, RepositoryClient,
+    RequiredCheck,
 };
 
 mod reactive;
@@ -87,6 +88,18 @@ impl PullRequestReactions {
 }
 
 impl TaskMergeQueue for PullRequestReactions {
+    fn restore_draft(
+        &self,
+        task: i64,
+        previous: orbit_extension::TaskPullRequest,
+        next: Commit,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            let (host, _) = services().await?;
+            restore_draft(&*host, task, &previous, &next).await
+        })
+    }
+
     fn github_event(&self, project: i64, event: MergeEvent) -> BoxFuture<'_, HostResult<usize>> {
         Box::pin(async move {
             match event {
@@ -95,7 +108,7 @@ impl TaskMergeQueue for PullRequestReactions {
                         .await
                         .map(usize::from)
                 }
-                event => reactive::github_event(project, event).await,
+                event => Box::pin(reactive::github_event(project, event)).await,
             }
         })
     }
@@ -473,6 +486,58 @@ async fn admit(
     }
 }
 
+async fn restore_draft(
+    host: &dyn Host,
+    task: i64,
+    previous: &orbit_extension::TaskPullRequest,
+    next: &Commit,
+) -> HostResult<()> {
+    let branch = crate::merge::Reviews
+        .branch(host, task)
+        .await?
+        .ok_or_else(outside_task)?;
+    let repository = connected_repository(host, branch.project).await?;
+    let pull = repository.pull(previous.number).await?;
+    check_direct_merge_base(host, branch.project, &pull).await?;
+    if pull.state != "open"
+        || pull.merged
+        || pull.head.name != branch.name
+        || (pull.head.sha != previous.commit.as_str() && pull.head.sha != next.as_str())
+    {
+        return Err(outside_task());
+    }
+    change_draft(&repository, &pull, DraftState::Draft)
+        .await
+        .map(drop)
+}
+
+async fn change_draft(
+    repository: &Repository,
+    pull: &PullRequest,
+    target: DraftState,
+) -> HostResult<PullRequest> {
+    let draft = target == DraftState::Draft;
+    if pull.draft == draft {
+        return Ok(pull.clone());
+    }
+    repository
+        .github
+        .set_draft(pull, target)
+        .await
+        .map_err(github_error)?;
+    let after = repository.pull(pull.number).await?;
+    if after.state != "open"
+        || after.merged
+        || after.head != pull.head
+        || after.base.name != pull.base.name
+        || after.node_id != pull.node_id
+        || after.draft != draft
+    {
+        return Err(outside_task());
+    }
+    Ok(after)
+}
+
 /// Manual, automatic and dependency admission use the same review, holds and CI for the live head.
 async fn admissible(
     reviews: &dyn TaskReviews,
@@ -487,6 +552,16 @@ async fn admissible(
             "The pull request must be open and ready for review.",
         ));
     }
+    eligible(reviews, task, repository, pull, cached).await
+}
+
+async fn eligible(
+    reviews: &dyn TaskReviews,
+    task: i64,
+    repository: &Repository,
+    pull: &PullRequest,
+    cached: Option<&Ci>,
+) -> HostResult<Commit> {
     let head = Commit::parse(&pull.head.sha).ok_or_else(|| github_error(Error::Response))?;
     if !reviews.approved(task, &head).await? {
         return Err(Refusal::conflict(
@@ -504,36 +579,160 @@ async fn admissible(
         return Err(conflicted(pull.number));
     }
     let green = match cached {
-        Some(ci) if ci.head == head => ci.green,
-        _ => Ci::read(repository, head.clone()).await?.green,
+        Some(ci) if ci.head == head && ci.base == pull.base.name => ci.green,
+        _ => {
+            Ci::read(repository, &pull.base.name, head.clone())
+                .await?
+                .green
+        }
     };
     if !green {
         return Err(ci_not_green());
     }
+    // A previous approval of a different revision must never admit a head
+    // that moved independently of this task's publication.
+    if reviews
+        .merge_target(task)
+        .await?
+        .and_then(|target| target.pull_request)
+        .is_some_and(|pr| pr.number != pull.number || pr.commit != head)
+    {
+        return Err(Refusal::conflict(
+            "tasks.pr_merge.review_required",
+            "The approved revision is not the task's current publication.",
+        ));
+    }
     Ok(head)
 }
 
-/// Check runs and commit statuses read on one head.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CiScope {
+    Required,
+    All,
+    /// Orbit's existing safeguard when GitHub has no required contexts.
+    AllWithAggregate,
+}
+
+/// The checks that gate this head against this base, shared by admission, review and repairs.
 struct Ci {
     head: Commit,
+    base: String,
+    scope: CiScope,
     green: bool,
     runs: Vec<CheckRun>,
     statuses: Vec<CommitStatus>,
 }
 
 impl Ci {
-    async fn read(repository: &Repository, head: Commit) -> HostResult<Self> {
-        let (runs, statuses) = futures::try_join!(
-            repository.github.check_runs(head.as_str()),
-            repository.github.commit_statuses(head.as_str()),
+    fn settled(&self) -> bool {
+        if self.green {
+            return true;
+        }
+        let mut required = self.scope == CiScope::AllWithAggregate;
+        let mut aggregate = false;
+        for run in &self.runs {
+            if run.status != "completed" || run.conclusion.is_none() {
+                return false;
+            }
+            if run.name == REQUIRED_CHECKS {
+                if run.app.as_ref().map(|a| a.id) != Some(GITHUB_ACTIONS_APP_ID) {
+                    return false;
+                }
+                aggregate = true;
+            }
+        }
+        for status in &self.statuses {
+            if !matches!(status.state.as_str(), "success" | "failure" | "error") {
+                return false;
+            }
+            required |= status.context == REQUIRED_CHECKS;
+        }
+        (!required || aggregate) && self.failure().is_some()
+    }
+
+    fn action_checks(&self) -> HostResult<Vec<orbit_extension::ActionCheck>> {
+        let mut checks = Vec::new();
+        for run in &self.runs {
+            if run.app.as_ref().map(|a| a.id) != Some(GITHUB_ACTIONS_APP_ID) {
+                continue;
+            }
+            checks.push(orbit_extension::ActionCheck {
+                required: self.scope == CiScope::Required,
+                run: run.workflow_run().ok_or_else(ci_not_green)?,
+                job: run.job().ok_or_else(ci_not_green)?,
+                conclusion: run.conclusion.clone().ok_or_else(ci_not_green)?,
+            });
+        }
+        if checks.is_empty() {
+            return Err(ci_not_green());
+        }
+        Ok(checks)
+    }
+
+    async fn read(repository: &Repository, base: &str, head: Commit) -> HostResult<Self> {
+        let github = &repository.github;
+        let (runs, statuses, mut required, protection) = futures::try_join!(
+            github.check_runs(head.as_str()),
+            github.commit_statuses(head.as_str()),
+            github.ruleset_checks(base),
+            github.protection_checks(base),
         )
         .map_err(github_error)?;
-        Ok(Self {
+        required.extend(protection);
+        Ok(Self::from_checks(
+            &repository.name,
+            base,
             head,
-            green: green_ci(&repository.name, &runs, &statuses),
             runs,
             statuses,
-        })
+            &required,
+        ))
+    }
+
+    fn from_checks(
+        repository: &str,
+        base: &str,
+        head: Commit,
+        mut runs: Vec<CheckRun>,
+        mut statuses: Vec<CommitStatus>,
+        required: &[RequiredCheck],
+    ) -> Self {
+        let scope = match required {
+            [] if repository.eq_ignore_ascii_case("hardimpactdev/orbit") => {
+                CiScope::AllWithAggregate
+            }
+            [] => CiScope::All,
+            _ => {
+                let matches_run = |check: &RequiredCheck, run: &CheckRun| {
+                    check.matches(&run.name, run.app.as_ref().map(|app| app.id))
+                };
+                runs.retain(|run| required.iter().any(|check| matches_run(check, run)));
+                statuses.retain(|status| {
+                    required
+                        .iter()
+                        .any(|check| check.matches(&status.context, None))
+                });
+                // A workflow may not have posted its first result yet. Never admit or repair a partial set.
+                if required.iter().any(|check| {
+                    !runs.iter().any(|run| matches_run(check, run))
+                        && !statuses
+                            .iter()
+                            .any(|status| check.matches(&status.context, None))
+                }) {
+                    runs.clear();
+                    statuses.clear();
+                }
+                CiScope::Required
+            }
+        };
+        Self {
+            head,
+            base: base.to_owned(),
+            scope,
+            green: green_ci(scope, &runs, &statuses),
+            runs,
+            statuses,
+        }
     }
 }
 
@@ -685,7 +884,7 @@ fn ci_not_green() -> Refusal {
 
 /// Orbit requires the aggregate even before its workflow reports a run. Elsewhere a reported
 /// aggregate also needs a trusted success. A commit status carries no App identity.
-fn green_ci(repository: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> bool {
+fn green_ci(scope: CiScope, runs: &[CheckRun], statuses: &[CommitStatus]) -> bool {
     let mut aggregate = false;
     let mut success = false;
     for run in runs {
@@ -701,7 +900,7 @@ fn green_ci(repository: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> b
         }
         success |= passed;
     }
-    let required = repository.eq_ignore_ascii_case("hardimpactdev/orbit")
+    let required = scope == CiScope::AllWithAggregate
         || statuses
             .iter()
             .any(|status| status.context == REQUIRED_CHECKS);
@@ -857,7 +1056,7 @@ mod tests {
     #[test]
     fn green_ci_requires_a_success_and_refuses_failed_or_unfinished_signals() {
         let green_ci = |runs: &[CheckRun], statuses: &[CommitStatus]| {
-            super::green_ci("annotator/design-kit", runs, statuses)
+            super::green_ci(CiScope::All, runs, statuses)
         };
         let mut run = CheckRun {
             name: "test".into(),
@@ -903,17 +1102,31 @@ mod tests {
         const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let routes = Router::new()
+            .route("/repos/hardimpactdev/orbit/rules/branches/main", get(|| async {
+                Json(json!([{"type":"merge_queue"}, {"type":"required_status_checks",
+                    "parameters":{"required_status_checks":[{"context":REQUIRED_CHECKS,
+                        "integration_id":GITHUB_ACTIONS_APP_ID}]}}]))
+            }))
+            .route("/repos/hardimpactdev/orbit/branches/main", get(|| async {
+                Json(json!({"protection":{"required_status_checks":{"contexts":[],"checks":[]}}}))
+            }))
+            .route("/repos/hardimpactdev/orbit/rules/branches/release", get(|| async { Json(json!([])) }))
+            .route("/repos/hardimpactdev/orbit/branches/release", get(|| async {
+                Json(json!({"protection":{"required_status_checks":{
+                    "contexts":["proofs-spike"],"checks":[{"context":"proofs-spike","app_id":15368}]
+                }}}))
+            }))
             .route("/repos/hardimpactdev/orbit/commits/{sha}/check-runs", get(
                 |Path(sha): Path<String>, Query(query): Query<HashMap<String, usize>>| async move {
                     // The second page always reports the earlier head.
                     let (name, checked) = if query["page"] == 1 {
-                        ("lint", sha.as_str())
+                        ("proofs-spike", sha.as_str())
                     } else {
                         (REQUIRED_CHECKS, HEAD)
                     };
                     Json(json!({"total_count": 2, "check_runs": [{
                         "name": name, "app": {"id": GITHUB_ACTIONS_APP_ID}, "head_sha": checked,
-                        "status": "completed", "conclusion": "success"
+                        "status": "completed", "conclusion": if name == REQUIRED_CHECKS {"success"} else {"failure"}
                     }]}))
                 },
             ))
@@ -933,13 +1146,19 @@ mod tests {
             app_slug: "orbit".into(),
             bot: Arc::default(),
         };
-        let ci = Ci::read(&repository, Commit::parse(HEAD).unwrap())
+        let ci = Ci::read(&repository, "main", Commit::parse(HEAD).unwrap())
             .await
             .unwrap();
         assert!(ci.green);
-        assert_eq!(ci.runs.len(), 2);
+        assert_eq!(ci.runs.len(), 1);
+        // Same head, different base. Classic branch protection makes the other job required.
+        let release = Ci::read(&repository, "release", ci.head.clone())
+            .await
+            .unwrap();
+        assert!(!release.green && release.settled());
+        assert_eq!(release.failure().unwrap().name, "proofs-spike");
         assert!(
-            Ci::read(&repository, Commit::parse(MOVED).unwrap())
+            Ci::read(&repository, "main", Commit::parse(MOVED).unwrap())
                 .await
                 .is_err()
         );
@@ -966,6 +1185,17 @@ mod tests {
             context: context.into(),
             state: "success".into(),
             target_url: None,
+        };
+        let green_ci = |repo: &str, runs: &[CheckRun], statuses: &[CommitStatus]| {
+            Ci::from_checks(
+                repo,
+                "main",
+                Commit::parse(&"a".repeat(40)).unwrap(),
+                runs.to_vec(),
+                statuses.to_vec(),
+                &[],
+            )
+            .green
         };
         let generic = "annotator/design-kit";
         assert!(green_ci(generic, &[auxiliary()], &[]));

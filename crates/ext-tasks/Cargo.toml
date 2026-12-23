@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The tasks extension: task and subtask records, the todo brief contract, needs_attention and the task_orchestration Project setting."
+description = "The tasks extension: ordered objectives, brief review, delivery checks and repairs."
 
 [dependencies]
 orbit-hub-operations.workspace = true

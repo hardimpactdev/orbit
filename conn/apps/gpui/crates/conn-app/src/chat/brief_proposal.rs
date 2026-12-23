@@ -26,7 +26,7 @@ use std::hash::{Hash as _, Hasher as _};
 
 use conn_contract::brief_proposal::{
     Deliverable, FieldError, FileChange, Guardrail, GuardrailKind, OrbitTaskBriefProposal,
-    Readiness,
+    ProposalObjective, Readiness,
 };
 use conn_desktop::orbit::{TaskDraftSubmission, TaskSubmitError, TaskSummary, TaskTodoReadiness};
 use conn_state::{ThreadState, TimelineEntry};
@@ -86,11 +86,16 @@ pub(crate) fn draft_submission(
     if brief.trim().is_empty() {
         missing.push("brief: is required".to_owned());
     }
+    let objectives = proposal.submission_objectives();
+    if !ProposalObjective::valid_list(&objectives) {
+        missing.push("Provide a verifiable objective for each proposed area.".to_owned());
+    }
     let (Some(project_id), true) = (project_id, missing.is_empty()) else {
         return Err(missing);
     };
     Ok(TaskDraftSubmission {
         project_id,
+        objectives,
         title: title.to_owned(),
         brief,
         status: Some("backlog".to_owned()),
@@ -330,6 +335,26 @@ pub(crate) fn revalidate(
     OrbitTaskBriefProposal::parse(&value).map_err(|invalid| invalid.errors)
 }
 
+/// Show the complete criterion in submission order, including the command's working directory.
+fn objective_line(item: &ProposalObjective) -> String {
+    let mut line = format!("{}. {} [{}]", item.position, item.title, item.id);
+    if let Some(area) = &item.area {
+        line.push_str(" · ");
+        line.push_str(area);
+    }
+    if let Some(command) = &item.verify_command {
+        line.push_str("\nRun in ");
+        line.push_str(item.directory.as_deref().unwrap_or("."));
+        line.push('\n');
+        line.push_str(command);
+    }
+    if let Some(note) = &item.verify_note {
+        line.push('\n');
+        line.push_str(note);
+    }
+    line
+}
+
 /// One deliverable as one line of text.
 fn deliverable_line(deliverable: &Deliverable) -> String {
     match deliverable {
@@ -366,9 +391,10 @@ pub(crate) struct SubtaskView {
     pub(crate) deliverables: Vec<String>,
 }
 
-/// The work the proposal splits into: the task's own deliverables, or ordered subtasks.
+/// The ordered checklist, or the original criteria of a version-one proposal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProposedWork {
+    Objectives(Vec<String>),
     Deliverables(Vec<String>),
     Subtasks(Vec<SubtaskView>),
 }
@@ -409,7 +435,15 @@ impl BriefCardModel {
             }
             _ => format!("{} (#{})", shown.project.slug, shown.project.id),
         };
-        let work = if shown.subtasks.is_empty() {
+        let work = if !shown.objectives.is_empty() {
+            ProposedWork::Objectives(
+                shown
+                    .submission_objectives()
+                    .iter()
+                    .map(objective_line)
+                    .collect(),
+            )
+        } else if shown.subtasks.is_empty() {
             ProposedWork::Deliverables(shown.deliverables.iter().map(deliverable_line).collect())
         } else {
             ProposedWork::Subtasks(
@@ -467,7 +501,9 @@ impl BriefCardModel {
             self.brief.clone(),
         ];
         match &self.work {
-            ProposedWork::Deliverables(lines) => out.extend(lines.iter().cloned()),
+            ProposedWork::Objectives(lines) | ProposedWork::Deliverables(lines) => {
+                out.extend(lines.iter().cloned())
+            }
             ProposedWork::Subtasks(subtasks) => {
                 for s in subtasks {
                     out.push(s.title.clone());
@@ -1035,6 +1071,17 @@ impl ChatView {
             .flex_col()
             .gap(px(4.0));
         match &model.work {
+            ProposedWork::Objectives(lines) => {
+                work = work
+                    .a11y_group(
+                        format!("chat.brief.{item}.objectives"),
+                        format!("Objectives, {}", lines.len()),
+                    )
+                    .child(small("Objectives".to_owned(), muted));
+                for line in lines {
+                    work = work.child(text(line.clone()));
+                }
+            }
             ProposedWork::Deliverables(lines) => {
                 work = work
                     .a11y_group(

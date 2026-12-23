@@ -1297,10 +1297,21 @@ mod tests {
     const SUBMISSION: &str = "0b6f6c4e-3f1a-4a5e-9d63-2f4b1c0d9e7a";
 
     fn draft() -> TaskDraftSubmission {
+        let proposal = conn_contract::brief_proposal::OrbitTaskBriefProposal::parse(&json!({
+            "contract_version":1,
+            "project":{"id":7,"slug":"demo"},
+            "repo":"acme/demo","base_ref":"main","base_commit":"a03df2450f0170f2b9b9814dd66bbd9192949e86",
+            "title":"Fix the demo",
+            "objectives":[
+                {"id":"review","position":2,"title":"Review","verify_note":"Inspect the result"},
+                {"id":"tests","position":1,"title":"Tests","verify_command":"cargo test","directory":"app"}
+            ]
+        })).unwrap();
         TaskDraftSubmission {
             project_id: 7,
             title: "Fix the demo".to_owned(),
             brief: "Deliver it".to_owned(),
+            objectives: proposal.submission_objectives(),
             submission_id: Some(SUBMISSION.to_owned()),
             ..TaskDraftSubmission::default()
         }
@@ -1343,6 +1354,10 @@ mod tests {
             transport.bodies()[0],
             json!({
                 "project_id": 7, "title": "Fix the demo", "brief": "Deliver it",
+                "objectives":[
+                    {"id":"tests","position":1,"title":"Tests","verify_command":"cargo test","directory":"app"},
+                    {"id":"review","position":2,"title":"Review","verify_note":"Inspect the result"}
+                ],
                 "submission_id": SUBMISSION
             })
         );
@@ -1381,6 +1396,10 @@ mod tests {
             bodies[0],
             json!({
                 "project_id": 7, "title": "Fix the demo", "brief": "Deliver it",
+                "objectives":[
+                    {"id":"tests","position":1,"title":"Tests","verify_command":"cargo test","directory":"app"},
+                    {"id":"review","position":2,"title":"Review","verify_note":"Inspect the result"}
+                ],
                 "status": "backlog", "issue": 12, "mode": "interactive",
                 "runner": { "node": "nick", "vm_template": "nick-vm" },
                 "submission_id": SUBMISSION, "repo": "hardimpactdev/orbit",
@@ -1410,6 +1429,10 @@ mod tests {
         assert_eq!(seen.len(), 1, "never a create followed by a start");
         assert_eq!(seen[0].path, "/tasks");
         assert_eq!(transport.bodies()[0]["start"], json!(true));
+        assert_eq!(
+            transport.bodies()[0]["objectives"],
+            json!(draft().objectives)
+        );
         assert_eq!(transport.bodies()[0]["submission_id"], json!(SUBMISSION));
     }
 
@@ -1617,6 +1640,28 @@ mod tests {
             TaskSubmitError::Validation { fields, .. } => fields,
             other => panic!("expected validation, got {other:?}"),
         };
+        let incomplete = conn_contract::brief_proposal::OrbitTaskBriefProposal::parse(&json!({
+            "contract_version":1, "project":{"id":7,"slug":"demo"},
+            "repo":"acme/demo","base_ref":"main","base_commit":"a03df2450f0170f2b9b9814dd66bbd9192949e86",
+            "title":"Fix the demo", "proof":["Open the card"],
+            "subtasks":[
+                {"title":"First","deliverables":[{"type":"command","id":"tests","description":"Tests","command":"cargo test"}]},
+                {"title":"Second","deliverables":[]}
+            ]
+        })).expect("previewable proposal");
+        for objectives in [vec![], incomplete.submission_objectives()] {
+            let invalid = TaskDraftSubmission {
+                objectives,
+                ..draft()
+            };
+            for result in [
+                client.save_task_draft(&invalid).await,
+                client.save_and_start_task(&invalid).await,
+            ] {
+                assert!(field_errors(result.unwrap_err()).contains_key("objectives"));
+            }
+        }
+        assert!(transport.seen().is_empty());
         let cases: Vec<(TaskDraftSubmission, bool, &str, &str)> = vec![
             (
                 TaskDraftSubmission {

@@ -191,6 +191,39 @@ impl Resources for GatewayResources {
         })
     }
 
+    fn github_review_evidence(
+        &self,
+        project: i64,
+        repository_id: u64,
+        head: orbit_proto::instance_check::Commit,
+        checks: Vec<orbit_extension::ActionCheck>,
+    ) -> BoxFuture<'_, HostResult<String>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let unavailable = || {
+                Refusal::conflict(
+                    "github.unavailable",
+                    "The current Actions attempt is incomplete or unavailable.",
+                )
+            };
+            let repository = projects::get_project_by_id(project)
+                .await
+                .map_err(db_error)?
+                .as_ref()
+                .and_then(crate::github::token::project_repository)
+                .ok_or_else(unavailable)?;
+            crate::github::actions::review_evidence(
+                &self.state.github_api,
+                &repository,
+                i64::try_from(repository_id).map_err(|_| unavailable())?,
+                head.as_str(),
+                checks,
+            )
+            .await
+            .map_err(|_| unavailable())
+        })
+    }
+
     fn github_job_log_tail(
         &self,
         project: i64,

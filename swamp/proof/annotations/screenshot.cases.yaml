@@ -266,12 +266,12 @@ cases:
           contains: [temp-files=0, stored=1]
       - unchanged: {since: act, what: [operations]}
 
-  - id: task-archive-purges-a-subtask-pins-screenshot-and-refuses-late-uploads
+  - id: task-archive-purges-a-task-pins-screenshot-and-refuses-late-uploads
     batch: no-grant
     covers: [archived, purge, summary, replay-refused, refused]
     timeout: 900
     summary: >-
-      An annotation bound to a subtask holds a screenshot. Archiving the ended parent task deletes the screenshot's
+      An annotation bound to a task holds a screenshot. Archiving the ended task deletes the screenshot's
       metadata and unlinks its file after the commit, empties the raw capture context to no origin and empty details,
       and keeps the comment, number and binding. The same bytes uploaded again are refused with 409
       annotations.task_archived before any replay, and the download is refused too; no file is left or queued.
@@ -301,18 +301,12 @@ cases:
     act:
       - api:
           method: POST
-          path: tasks
-          body: {parent_id: "${task.id}", title: Proof archived screenshot subtask, brief: Bind a pin.}
-          save: {data.id: subtask_id}
-          expect: {status: 201, request: none}
-      - api:
-          method: POST
           path: annotations
           as: app-prod
           body:
             environment_id: "${env_id}"
             thread_id: thread-archive
-            task_id: "${subtask_id}"
+            task_id: "${task.id}"
             capture: {environment_id: "${env_id}", capture_id: cap-archive-1, comment: Proof, details: {selector: "#pay"}}
             target: {surface: chrome, origin: "https://proof-screenshot-archive.example.com"}
           save: {data.id: annotation_id}
@@ -320,7 +314,7 @@ cases:
             status: 201
             request: none
             json:
-              - {path: data.binding.task_id, equals: "${subtask_id}"}
+              - {path: data.binding.task_id, equals: "${task.id}"}
               - {path: data.capture.origin, equals: "https://proof-screenshot-archive.example.com"}
       - api:
           method: PUT
@@ -375,12 +369,12 @@ cases:
               - {path: data.0.capture.details, equals: {}}
               - {path: data.0.comment, equals: Proof}
               - {path: data.0.number, equals: 1}
-              - {path: data.0.binding.task_id, equals: "${subtask_id}"}
+              - {path: data.0.binding.task_id, equals: "${task.id}"}
     expect:
       - sqlite_facts:
-          query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id IN (${task.id}, ${subtask_id})"
+          query: "SELECT task_id FROM archived_annotation_tasks WHERE task_id = ${task.id}"
           expect:
-            - {path: count, equals: 2}
+            - {path: count, equals: 1}
       - sqlite_facts:
           query: "SELECT storage_key FROM annotation_assets WHERE annotation_id = ${annotation_id} UNION ALL SELECT storage_key FROM annotation_purge_files WHERE storage_key LIKE '${annotation_id}/%'"
           expect:

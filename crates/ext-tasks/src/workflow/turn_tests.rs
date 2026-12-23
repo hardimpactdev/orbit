@@ -6,7 +6,7 @@ use crate::park;
 async fn failed_turn(class: Option<&str>, code: Option<&str>) -> String {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
-    start_claimed(&fake.host(), group.id, None).await.unwrap();
+    start_claimed(&fake.host(), group.id).await.unwrap();
     let failure = Event::TurnFailed {
         run_id: "run-1".into(),
         error_class: class.map(str::to_owned),
@@ -81,7 +81,7 @@ async fn delivery_task(base: Option<&str>) -> i64 {
 async fn start_delivery(base: Option<&str>) -> (i64, Arc<Fake>) {
     let task = delivery_task(base).await;
     let fake = fake("awake").await;
-    start_claimed(&fake.host(), task, None).await.unwrap();
+    start_claimed(&fake.host(), task).await.unwrap();
     (task, fake)
 }
 
@@ -95,7 +95,7 @@ async fn deliver(task: i64, fake: &Arc<Fake>, summary: &str) {
     };
     let file = ReceiptFile::Present(
         json!({
-            "candidate_commit": HEAD, "check_results": [], "verification_summary": summary
+            "candidate_commit": HEAD, "check_results": [], "objective_evidence":[{"id":"test","evidence":"Checked checkout."}], "verification_summary": summary
         })
         .to_string(),
     );
@@ -154,7 +154,7 @@ async fn hub_turn_starting_commit_delivery_parks_and_resends_on_task_start(_app:
     assert!(!crate::retries::pending_stalled_turn(task).await.unwrap());
     park_tests::parked(&fake).await;
     assert_eq!(fake.prompts.lock().unwrap().len(), 1);
-    start_claimed(&fake.host(), task, None).await.unwrap();
+    start_claimed(&fake.host(), task).await.unwrap();
     woken(&fake).await;
     assert!(tasks::find(task).await.unwrap().attention.is_none());
     assert_eq!(fake.check_operations(), Vec::<Uuid>::new());

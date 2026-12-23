@@ -215,6 +215,7 @@ def decide(body, rules):
             if not isinstance(page, str) or not all(marker in page for marker in rule['review']):
                 return 'text', 'Missing proof markers.', None
             approval = {'handoff_id': ids[0], 'commit': commit, 'verdict': 'approved', 'blocking_findings': [],
+                        'objective_evidence': [{'id': 'tests', 'evidence': 'Verified both markers on the checked page.'}],
                         'title': 'Add the proof markers', 'body': 'Synthetic proof edit.'}
             return 'tool', REVIEW_RECEIPT, {'input': approval, 'rule': rule['id']}
         tool = shell_tool(body)

@@ -812,17 +812,14 @@ fn delivery_revisions_is_derived_and_optional() {
 }
 
 #[test]
-fn queued_task_mutations_return_task_or_subtask() {
+fn queued_task_mutations_return_the_parent() {
     let doc = document();
     let task = &doc["paths"]["/api/v1/tasks/{task}"];
     for method in ["patch", "delete"] {
         let responses = &task[method]["responses"];
-        let alternatives = &responses["200"]["content"]["application/json"]["schema"]["properties"]
-            ["data"]["oneOf"];
-        assert_eq!(alternatives[0]["$ref"], "#/components/schemas/Task");
         assert_eq!(
-            alternatives[1]["allOf"][0]["$ref"],
-            "#/components/schemas/TaskSubtask"
+            responses["200"]["content"]["application/json"]["schema"]["properties"]["data"]["$ref"],
+            "#/components/schemas/Task"
         );
         assert!(
             responses["409"]["description"]
@@ -842,7 +839,23 @@ fn queued_task_mutations_return_task_or_subtask() {
 #[test]
 fn task_objective_inputs_and_derived_read_contract() {
     let mut doc = document();
-    for (path, method) in [("/api/v1/tasks", "post"), ("/api/v1/tasks/{task}", "patch")] {
+    for (path, method) in [
+        ("/api/v1/tasks", "post"),
+        ("/api/v1/tasks/{task}", "patch"),
+        ("/api/v1/tasks/annotator-batches", "post"),
+    ] {
+        let body =
+            &doc["paths"][path][method]["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(body["additionalProperties"], false);
+        for key in ["parent_id", "subtasks", "deliverables", "position"] {
+            assert!(body["properties"].get(key).is_none());
+        }
+        assert_eq!(
+            body["required"]
+                .as_array()
+                .is_some_and(|fields| fields.contains(&json!("objectives"))),
+            path == "/api/v1/tasks"
+        );
         let input = &doc["paths"][path][method]["requestBody"]["content"]["application/json"]["schema"]
             ["properties"]["objectives"];
         assert_eq!(input["minItems"], 1);
@@ -850,6 +863,20 @@ fn task_objective_inputs_and_derived_read_contract() {
             input["items"]["$ref"],
             "#/components/schemas/TaskObjectiveInput"
         );
+    }
+    let schemas = &doc["components"]["schemas"];
+    assert_eq!(
+        schemas["TaskObjectiveInput"]["properties"]["checked"]["const"],
+        false
+    );
+    assert!(schemas.get("TaskOrchestration").is_none());
+    assert!(
+        schemas["Project"]["properties"]
+            .get("task_orchestration")
+            .is_none()
+    );
+    for name in ["parent_id", "deliverables", "subtasks"] {
+        assert!(schemas["Task"]["properties"].get(name).is_some(), "{name}");
     }
     let task = &mut doc["components"]["schemas"]["Task"];
     assert!(

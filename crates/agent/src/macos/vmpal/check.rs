@@ -238,26 +238,6 @@ impl Steps for TaskClone<'_> {
         self.command("run", folder, command, timeout)
     }
 
-    fn run_limited(
-        &self,
-        folder: &str,
-        command: &str,
-        limit: Duration,
-    ) -> Result<task_check::TimedRun, ActionError> {
-        let argv = ["/bin/bash", "-ec", RUN_BODY, "orbit-check", folder, command];
-        let output = self
-            .guest
-            .exec(argv.map(str::to_owned).into(), limit)
-            .map_err(|_| exec_failed())?;
-        match ran("run_limited", &output) {
-            Ok((status, tail)) => Ok(task_check::TimedRun::Exited(status, tail)),
-            Err(_) if output.code == Some(124) => {
-                Ok(task_check::TimedRun::Deadline(output.stdout.into_bytes()))
-            }
-            Err(error) => Err(error),
-        }
-    }
-
     fn report_file(&self) -> Result<Option<String>, ActionError> {
         let (code, raw) =
             self.command("report_file", "/", task_check::REPORT_FILE, SCRIPT_TIMEOUT)?;
@@ -799,15 +779,12 @@ printf '{"status":"passed","exit_code":0,%20000s"steps":[{"group":"rust","step":
     }
 
     #[test]
-    fn a_125_never_repeats_a_project_command_objective_or_deliverable() {
+    fn a_125_never_repeats_a_project_command_objective() {
         let guest = LocalGuest::new();
         let head = guest.repository();
         let mut value = order(&head, Some("cat version"));
         value["objectives"] = json!([{"id": "verify", "command": "echo objective"}]);
-        value["deliverables"] = json!([{
-            "id": "test", "directory": "app", "command": "echo delivered", "covered": false
-        }]);
-        for command in ["cat version", "echo objective", "echo delivered"] {
+        for command in ["cat version", "echo objective"] {
             let host = Stopped::new(&guest, command, &[Some(125)], "");
             assert_eq!(
                 host.check(&value).unwrap_err().code(),
@@ -816,30 +793,6 @@ printf '{"status":"passed","exit_code":0,%20000s"steps":[{"group":"rust","step":
             assert_eq!(host.attempts.get(), 1, "{command}");
             assert!(host.elapsed.get().is_zero());
         }
-    }
-
-    #[test]
-    fn only_a_vmpal_deadline_times_out_a_deliverable() {
-        let guest = LocalGuest::new();
-        let head = guest.repository();
-        let mut value = order(&head, None);
-        value["deliverables"] = json!([{
-            "id": "test", "directory": "app", "command": "cat version; exit 124", "covered": false
-        }]);
-        let own = answer(&guest, &value).expect("command ran");
-        assert_eq!(own.failed_command().unwrap().exit_code, Some(124));
-        assert_eq!(own.deliverables[0].output, "first");
-        let stopped = answer(
-            &Stopped::new(&guest, "cat version; exit 124", &[Some(124)], ""),
-            &value,
-        )
-        .expect("deadline verdict");
-        assert_eq!(stopped.failed_command().unwrap().exit_code, None);
-        assert!(
-            stopped.deliverables[0]
-                .output
-                .contains("15-minute per-command")
-        );
     }
 
     #[test]

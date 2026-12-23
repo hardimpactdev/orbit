@@ -382,10 +382,8 @@ async fn orbit_waits_for_its_actions_aggregate_on_both_merge_paths() {
             {
                 let mut gh = github.lock().unwrap();
                 gh.status_page = None;
-                gh.actions = vec![PASS, ("test", "in_progress", None)];
+                gh.actions = vec![PASS, ("proofs-spike", "in_progress", None), ("traffic", "completed", Some("failure"))];
             }
-            denied(&app, &github, task, CI).await;
-            github.lock().unwrap().actions = vec![PASS];
             let reads = github.lock().unwrap().ci_reads;
             assert_eq!(tick_operation(&app, task).await.status, db::Status::Succeeded);
             // The admission read reused exactly this pass's runs and statuses.
@@ -535,6 +533,7 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
                 .ready_task_pull_request(
                     instance,
                     orbit_extension::ReviewedPullRequest {
+                        draft: false,
                         commit: orbit_proto::instance_check::Commit::parse(MOVED).unwrap(),
                         title: "Ready".into(),
                         body: "Reviewed".into(),
@@ -574,6 +573,156 @@ async fn a_reviewed_fix_updates_the_same_pr_despite_the_prior_ci_hold_and_never_
         );
         assert_eq!(merges(&github), [(61, MOVED.to_owned())]);
         assert!(enqueues(&github).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_merge_off() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(
+        Arc::clone(&github),
+        webhook::red_ci_node_order,
+        Some(webhook::TRUSTED),
+    );
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = webhook::red_ci_task(&s, &github).await;
+        managed_draft(task, HEAD, DraftReview::Received).await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        db::sql(
+            "UPDATE task_handoffs
+            SET receipt=json_remove(receipt,'$.objective_evidence')
+            WHERE task_id=?1 AND commit_sha=?2",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(HEAD)
+        .statement()
+        .await
+        .unwrap();
+        tick().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        db::sql(
+            "UPDATE task_handoffs
+            SET receipt=json_set(receipt,'$.objective_evidence',json(?3))
+            WHERE task_id=?1 AND commit_sha=?2",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(HEAD)
+        .bind(json!([{"id":"tests","evidence":"Verified checkout"}]).to_string())
+        .statement()
+        .await
+        .unwrap();
+        github.lock().unwrap().push_after_checks = Some(MOVED);
+        tick().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(HEAD);
+        tick().await;
+        tick().await;
+        assert_eq!(github.lock().unwrap().pulls[&61]["draft"], false);
+        // Keep a human's explicit conversion back to draft.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        tick().await;
+        let gh = github.lock().unwrap();
+        assert_eq!(gh.ready_calls, 1);
+        assert_eq!(gh.pulls[&61]["draft"], true);
+        assert!(gh.enqueues.is_empty() && gh.merges.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn hosted_evidence_requires_the_current_attempt_job_and_head() {
+    use orbit_proto::instance_check::Commit;
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let project = auto_merge_project(&s).await;
+        github.lock().unwrap().logs.insert(
+            "verify",
+            Ok("GITHUB_TOKEN=ghs_syntheticprivatevalue\nverification passed".into()),
+        );
+        let host = app.resolve::<dyn Host>().await;
+        let evidence = |head: &str, job, run, required| {
+            host.github_review_evidence(
+                project,
+                1,
+                Commit::parse(head).unwrap(),
+                vec![orbit_extension::ActionCheck {
+                    run,
+                    required,
+                    job,
+                    conclusion: "success".into(),
+                }],
+            )
+        };
+        let read = |head: &str, job| evidence(head, job, 7, false);
+        assert!(evidence(MOVED, JOB, 8, false).await.is_err());
+        assert!(evidence(MOVED, JOB + 1, 8, true).await.is_err());
+        let selected = evidence(MOVED, JOB, 8, true).await.unwrap();
+        assert!(selected.contains("verify") && !selected.contains("optional"));
+        assert!(read(HEAD, JOB).await.is_err());
+        assert!(read(MOVED, JOB + 1).await.is_err());
+        let report = read(MOVED, JOB).await.unwrap();
+        assert!(report.contains("attempt 1") && report.contains("verification passed"));
+        assert!(!report.contains("syntheticprivatevalue"));
+        for status in [404, 410] {
+            github.lock().unwrap().logs.insert("verify", Err(status));
+            let report = read(MOVED, JOB).await.unwrap();
+            assert!(report.contains("Success") && report.contains("log unavailable"));
+        }
+        for status in [401, 403, 429, 500] {
+            github.lock().unwrap().logs.insert("verify", Err(status));
+            assert!(read(MOVED, JOB).await.is_err(), "HTTP {status}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn in_flight_ci_joins_the_live_review_and_respects_a_later_human_draft_hold() {
+    use tokio::sync::Notify;
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = webhook::red_ci_task(&s, &github).await;
+        managed_draft(task, HEAD, DraftReview::Pending).await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        // Two callbacks start before review finishes. Only the first to return
+        // may mark the PR Ready, even after a human converts it back to draft.
+        let pause = || {
+            let started = Arc::new(Notify::new());
+            let resume = Arc::new(Notify::new());
+            github.lock().unwrap().pause_checks = Some((started.clone(), resume.clone()));
+            (started, resume)
+        };
+        let (started, resume) = pause();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (late, ()) = tokio::join!(queue.task_published(task), async {
+                started.notified().await;
+                let (second, finish) = pause();
+                let (first, ()) = tokio::join!(queue.task_published(task), async {
+                    second.notified().await;
+                    managed_draft(task, HEAD, DraftReview::Received).await;
+                    finish.notify_one();
+                });
+                first.unwrap();
+                assert_eq!(github.lock().unwrap().ready_calls, 1, "no tick required");
+                github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+                resume.notify_one();
+            });
+            late.unwrap();
+        })
+        .await
+        .unwrap();
+        let gh = github.lock().unwrap();
+        assert_eq!(gh.ready_calls, 1);
+        assert_eq!(gh.pulls[&61]["draft"], true);
     })
     .await;
 }

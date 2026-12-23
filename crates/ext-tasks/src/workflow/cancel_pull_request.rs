@@ -175,9 +175,7 @@ async fn a_merge_that_wins_the_race_with_task_cancel_is_held_on_a_task_still_at_
     _app: Application,
 ) {
     let (task, fake) = waiting("awake").await;
-    store::progress(task, task, TaskStatus::Running)
-        .await
-        .unwrap();
+    store::progress(task, TaskStatus::Running).await.unwrap();
     // Merged at another head than the publication: the running agents are not stopped.
     *queue().await.close.lock().unwrap() = Some(Ok(PullRequestState::Merged(MergedPullRequest {
         base_branch: "main".into(),

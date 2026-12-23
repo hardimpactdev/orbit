@@ -1,6 +1,11 @@
 # Tasks extension lifecycle: create, list, show, update, agent listing, start/complete/cancel
 # state machine guards, and destroy via /api/v1/tasks.
 #
+# The proof fleet has no GitHub branch rules. For task/publish-and-merge, the in-process GitHub fixtures in
+# crates/gateway/src/api/extensions_tests/tasks_merge/merge_queue.rs cover queue and direct admission while
+# optional jobs run or fail, and hosted evidence from the required job of an active run. The ext-tasks test
+# only_required_checks_decide_admission_draft_readiness_and_repairs also covers the all-checks fallback.
+#
 # A merged pull request ends its task (`task/publish-and-merge`, `task/complete`) only after a real GitHub merge and its
 # signed `pull_request` `closed` delivery, which a clean proof fleet cannot produce. The Gateway tests in
 # crates/gateway/src/api/tasks_merged_tests.rs prove it over the signed webhook with a fake node: the end whoever merged
@@ -79,7 +84,7 @@ cases:
       - "PATCH /api/v1/tasks/{task} updates title and brief while in backlog"
       - "POST /tasks/{task}/start refuses a backlog task with 409 tasks.not_ready and /complete refuses with 409 tasks.not_completable, also with force: true"
       - "POST /tasks/{task}/cancel runs Operation tasks.cancel and transitions the task to cancelled"
-      - "DELETE /api/v1/tasks/{task} refuses a top-level task and removes a subtask while the parent remains in backlog"
+      - "DELETE /api/v1/tasks/{task} refuses a backlog task. Missing or empty objectives and legacy writes are refused atomically"
       - "reads report hub.instance_state unassigned and hub.instance_id null for a backlog task, and unknown and null once it is cancelled, offer no wake action, and repeated reads over HTTP, the list, MCP and task:agent:list start no Operation and leave the task's agent list empty"
     summary: Exercise backlog task create, list, show, update, agent list, lifecycle refusals, cancel, and destroy.
     setup:
@@ -92,6 +97,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Proof backlog task
                 brief: Verify task CRUD and lifecycle guards on a clean fleet.
@@ -175,30 +181,33 @@ cases:
           - api:
               method: DELETE
               path: "tasks/${task_id}"
-              expect: {status: 409, code: tasks.not_a_subtask, request: none}
+              expect: {status: 409, code: tasks.not_ready, request: none}
           - api:
               method: POST
               path: tasks
-              body: {parent_id: "${task_id}", title: Disposable subtask, brief: Verify subtask removal.}
-              save: {data.id: subtask_id}
-              expect:
-                status: 201
-                request: none
-                json:
-                  - {path: data.parent_id, equals: "${task_id}"}
+              body: {parent_id: "${task_id}", title: Invalid child, brief: Refuse creation.}
+              expect: {status: 422, code: validation_failed, request: none}
           - api:
-              method: DELETE
-              path: "tasks/${subtask_id}"
-              expect:
-                status: 200
-                request: none
-                json:
-                  - {path: data.id, equals: "${subtask_id}"}
+              method: POST
+              path: tasks
+              body: {project_id: "${proj.id}", title: Missing objectives, brief: Draft}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: tasks
+              body: {project_id: "${proj.id}", title: Empty objectives, brief: Draft, objectives: []}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {title: Rejected, deliverables: [], objectives: [{id: tests, position: 1, title: Check, verify_command: "true"}]}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "tasks/${task_id}"
+              body: {subtasks: []}
+              expect: {status: 422, code: validation_failed, request: none}
         expect:
-          - api:
-              method: GET
-              path: "tasks/${subtask_id}"
-              expect: {status: 404, code: not_found, request: none}
           - api:
               method: GET
               path: "tasks/${task_id}"
@@ -304,13 +313,13 @@ cases:
           - api:
               method: POST
               path: tasks
-              body: {project_id: "${proj.id}", title: Proof blocker, brief: The work another task builds on.}
+              body: {objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}], project_id: "${proj.id}", title: Proof blocker, brief: The work another task builds on.}
               save: {data.id: blocker_id}
               expect: {status: 201, request: none}
           - api:
               method: POST
               path: tasks
-              body: {project_id: "${proj.id}", title: Proof dependant, brief: Builds on the blocker., blocked_by: ["${blocker_id}"]}
+              body: {objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}], project_id: "${proj.id}", title: Proof dependant, brief: Builds on the blocker., blocked_by: ["${blocker_id}"]}
               save: {data.id: task_id}
               expect:
                 status: 201
@@ -367,8 +376,8 @@ cases:
                   - The record stays in place.
                   ## Guardrails
                   - Keep blockers.
-                deliverables:
-                  - {id: tests, type: command, description: Tests pass., command: "true"}
+                objectives:
+                  - {id: tests, position: 1, title: Tests pass., verify_command: "true"}
               expect:
                 status: 200
                 request: none
@@ -436,7 +445,7 @@ cases:
                 project_id: "${proj.id}"
                 title: Proof Backlog draft
                 brief: Draft.
-                subtasks: [{title: Only subtask, brief: Not folded yet.}]
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 submission_id: 7d1c0f5e-2b4a-4c6e-9f3d-8a2b1c4d5e6f
                 base_ref: main
                 base_commit: 0123456789abcdef0123456789abcdef01234567
@@ -476,7 +485,7 @@ cases:
                 title: Proof Backlog draft
                 brief: Draft.
                 status: backlog
-                subtasks: [{title: Only subtask, brief: Not folded yet.}]
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 submission_id: 7d1c0f5e-2b4a-4c6e-9f3d-8a2b1c4d5e6f
                 base_ref: main
                 base_commit: 0123456789abcdef0123456789abcdef01234567
@@ -493,7 +502,7 @@ cases:
                 project_id: "${proj.id}"
                 title: Proof Backlog draft
                 brief: Draft.
-                subtasks: [{title: Only subtask, brief: Not folded yet.}]
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 submission_id: 7d1c0f5e-2b4a-4c6e-9f3d-8a2b1c4d5e6f
                 base_ref: main
                 base_commit: 0123456789abcdef0123456789abcdef01234567
@@ -508,6 +517,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Another draft
                 brief: Draft.
@@ -517,6 +527,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Foreign draft
                 brief: Draft.
@@ -526,6 +537,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Malformed draft
                 brief: Draft.
@@ -583,6 +595,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Proof Save and start
                 brief: Draft.
@@ -601,6 +614,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Proof Save and start
                 brief: Draft.
@@ -622,6 +636,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Proof Save and start
                 brief: Draft.
@@ -638,6 +653,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Unkeyed Save and start
                 brief: Draft.
@@ -773,6 +789,7 @@ cases:
               method: POST
               path: tasks
               body:
+                objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}]
                 project_id: "${proj.id}"
                 title: Proof rejected runner
                 brief: A task whose runner names a Linux node is refused.
@@ -924,7 +941,7 @@ cases:
               when: "PROOF-UNCHANGED"
               run: |
                 cd /srv/workspace
-                printf '{"check_results":[],"verification_summary":"No changes or commits made."}' | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
+                printf '{"check_results":[],"objective_evidence":[{"id":"tests","evidence":"Checked the proof fixture."}],"verification_summary":"No changes or commits made."}' | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
       - api:
           method: POST
           path: ai-router
@@ -1024,7 +1041,7 @@ cases:
           - api:
               method: POST
               path: tasks
-              body: {project_id: "${proj.id}", title: Blocker, brief: Draft}
+              body: {objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}], project_id: "${proj.id}", title: Blocker, brief: Draft}
               save: {data.id: blocker_id}
               expect: {status: 201, request: none}
           - api:

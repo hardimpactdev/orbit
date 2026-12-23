@@ -11,7 +11,7 @@ Finish an active interactive task (`mode: interactive`) once edits are ready. Th
 curl -s -X POST "$GATEWAY/api/v1/tasks/1/finish"
 ```
 
-Send no body or `{}` for a normal Finish. For [objectives](/concepts/tasks#ordered-objectives), the latest delivery must include evidence for every saved ID.
+Send no body or `{}` for a normal Finish. The latest delivery must include [evidence](/concepts/tasks#ordered-objectives) for every saved objective ID.
 
 ## Behavior
 
@@ -40,7 +40,7 @@ If the initial dispatch was never acknowledged, first try [task:start](/api/task
 }
 ```
 
-The restricted Instance must be awake and idle on its reserved branch. Orbit verifies a clean checkout at the named commit, a strict descendant of the recorded starting commit. A task with objectives requires a matching delivery receipt under the pending request ID with evidence for every ID. This preflight runs no commands. The normal candidate check follows once. Retry with the same pair.
+The restricted Instance must be awake and idle on its reserved branch. Orbit verifies a clean checkout at the named commit, a strict descendant of the recorded starting commit. Recovery requires a matching delivery receipt under the pending request ID with evidence for every ID. This preflight runs no commands. The normal candidate check follows once. Retry with the same pair.
 
 ## Flow
 

@@ -283,7 +283,11 @@ async fn factory_observe_records_changed_findings_only_for_maintenance_projects(
         let (status, body) = patch_project(&s, json!({"maintenance":"on"})).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let (status, task) = call(&s, Method::POST, "/api/v1/tasks", Some(json!({
-            "project_id":project_id, "title":"Update psr/log", "brief":"Update the dependency."
+            "project_id":project_id, "title":"Update psr/log", "brief":"Update the dependency.",
+            "objectives":[{
+                "id":"psr-log", "position":1, "title":"Update psr/log",
+                "verify_note":"Confirm composer.lock resolves the updated psr/log version."
+            }]
         }))).await;
         assert_eq!(status, StatusCode::CREATED, "{task}");
 
@@ -416,7 +420,12 @@ async fn factory_routine_creates_bounded_groups_and_finishes_after_the_last_task
         for group in groups {
             assert_eq!(group["project"]["id"], project_id);
             assert_eq!(group["status"], "todo");
-            assert_eq!(group["deliverables"][0]["type"], "review");
+            assert_eq!(group["objectives"][0]["id"],"review");
+            assert!(group["objectives"][0]["verify_note"].is_string());
+            assert_eq!(group["brief_review"]["state"],"approved");
+            assert_eq!(group["brief_review"]["verdict"]["reviewer"],"system:create_ready");
+            assert_eq!(group["subtasks"],json!([]));
+            assert!(group["deliverables"].is_null());
             let brief = group["brief"].as_str().unwrap();
             assert!(brief.contains(COMMIT));
             match group["title"].as_str().unwrap() {

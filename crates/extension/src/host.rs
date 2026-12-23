@@ -604,9 +604,24 @@ pub enum ConnEnvironmentAccess {
     Allowed,
 }
 
+/// A completed GitHub Actions check to match against the current workflow attempt.
+#[derive(Debug)]
+pub struct ActionCheck {
+    /// The branch requires this job specifically, so sibling jobs can still be running.
+    pub required: bool,
+    /// Workflow run ID.
+    pub run: u64,
+    /// Job ID from the check run.
+    pub job: u64,
+    /// Terminal conclusion reported by Checks.
+    pub conclusion: String,
+}
+
 /// Approved pull request text and the commit it applies to.
 #[derive(Debug)]
 pub struct ReviewedPullRequest {
+    /// Automated candidates open as drafts until the independent review and CI agree.
+    pub draft: bool,
     /// The exact commit approved by the reviewer.
     pub commit: orbit_proto::instance_check::Commit,
     /// The title from the approved receipt.
@@ -658,8 +673,6 @@ pub struct CheckCommands {
     pub project: Option<String>,
     /// Saved objective commands in position order, including checked items.
     pub objectives: Vec<orbit_proto::instance_check::ObjectiveCommand>,
-    /// Command deliverables for the current work in declaration order.
-    pub deliverables: Vec<orbit_proto::instance_check::Command>,
 }
 
 impl fmt::Debug for CheckCommands {
@@ -667,7 +680,6 @@ impl fmt::Debug for CheckCommands {
         f.debug_struct("CheckCommands")
             .field("project_configured", &self.project.is_some())
             .field("objectives", &self.objectives.len())
-            .field("deliverables", &self.deliverables.len())
             .finish()
     }
 }
@@ -755,6 +767,21 @@ pub trait Host: Transactions {
         &self,
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>>;
+    /// Read hosted evidence for the checked commit with Gateway-only Actions access.
+    fn github_review_evidence(
+        &self,
+        _project: i64,
+        _repository_id: u64,
+        _head: orbit_proto::instance_check::Commit,
+        _checks: Vec<ActionCheck>,
+    ) -> BoxFuture<'_, HostResult<String>> {
+        Box::pin(async {
+            Err(Refusal::conflict(
+                "github.unavailable",
+                "Hosted evidence is unavailable.",
+            ))
+        })
+    }
     /// Reads the redacted end, at most `max_bytes`, of GitHub Actions job `job`'s log on the Project's GitHub App
     /// repository, whose GitHub repository ID is `repository_id`, with an `actions: read` token.
     fn github_job_log_tail(

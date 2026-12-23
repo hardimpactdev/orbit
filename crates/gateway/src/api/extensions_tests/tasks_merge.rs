@@ -80,6 +80,9 @@ struct GitHub {
     /// GitHub Actions runs on every head, as `(name, status, conclusion)`, after the fixture's own run.
     actions: Vec<ActionsRun>,
     ci_reads: usize,
+    /// Pause a single CI response while another callback commits a result.
+    pause_checks: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    check_apps: HashMap<&'static str, Value>,
     /// Raw pages for malformed responses and checks from other Apps.
     check_page: Option<Value>,
     status_page: Option<Value>,
@@ -142,12 +145,20 @@ fn merge_app_with(
         .route("/pulls/{number}", get(pull).patch(close_pull))
         .route("/pulls/{number}/reviews", get(pull_reviews))
         .route("/pulls/{number}/merge", axum::routing::put(merge_pull))
+        .route(
+            "/branches/{branch}",
+            get(|| async { Json(json!({"protection":{}})) }),
+        )
         .route("/commits/{reference}", get(tip))
         .route("/commits/{sha}/check-runs", get(checks))
         .route("/commits/{sha}/status", get(statuses));
     let routes = Router::new()
-        .nest("/repos/acme/probe-project", repo.clone())
-        .nest("/repos/hardimpactdev/orbit", repo)
+        .nest("/repos/acme/probe-project", repo.clone().route("/rules/branches/{branch}", get(|| async { Json(json!([])) })))
+        .nest("/repos/hardimpactdev/orbit", repo.route("/rules/branches/main", get(|| async {
+            Json(json!([{"type":"required_status_checks","parameters":{
+                "required_status_checks":[{"context":"Required checks","integration_id":15368}]
+            }}]))
+        })))
         .route("/app/installations/5/access_tokens", post(mint))
         .route(
             "/installation/token",
@@ -162,6 +173,26 @@ fn merge_app_with(
                 Json(json!({"id": 1, "full_name": "acme/probe-project"}))
             }),
         )
+        .route("/repositories/1/actions/runs/7", get(||async {Json(json!({
+          "id":7,"run_attempt":1,"repository":{"id":1},"workflow_id":2,"head_sha":MOVED,
+          "event":"pull_request","status":"completed","conclusion":"success",
+          "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:01:00Z"
+        }))}))
+        .route("/repositories/1/actions/runs/7/attempts/1/jobs", get(||async {Json(json!({
+          "total_count":1,"jobs":[{"id":JOB,"run_id":7,"run_attempt":1,"name":"verify","head_sha":MOVED,
+          "status":"completed","conclusion":"success","created_at":"2026-01-01T00:00:00Z"}]
+        }))}))
+        .route("/repositories/1/actions/runs/8", get(||async {Json(json!({
+          "id":8,"run_attempt":1,"repository":{"id":1},"workflow_id":2,"head_sha":MOVED,
+          "event":"pull_request","status":"in_progress","conclusion":null,
+          "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:01:00Z"
+        }))}))
+        .route("/repositories/1/actions/runs/8/attempts/1/jobs", get(||async {Json(json!({
+          "total_count":2,"jobs":[{"id":JOB,"run_id":8,"run_attempt":1,"name":"verify","head_sha":MOVED,
+          "status":"completed","conclusion":"success","created_at":"2026-01-01T00:00:00Z"},
+          {"id":JOB+1,"run_id":8,"run_attempt":1,"name":"optional","head_sha":MOVED,
+          "status":"in_progress","conclusion":null,"created_at":"2026-01-01T00:00:00Z"}]
+        }))}))
         .route("/repositories/1/actions/jobs/{job}/logs", get(job_log))
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&github),
@@ -420,6 +451,11 @@ async fn checks(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     token_auth(&headers);
+    let pause = github.lock().unwrap().pause_checks.take();
+    if let Some((started, resume)) = pause {
+        started.notify_one();
+        resume.notified().await;
+    }
     let mut github = github.lock().unwrap();
     github.ci_reads += 1;
     if let Some(head) = github.push_after_checks.take() {
@@ -449,6 +485,9 @@ async fn checks(
             "name": name, "head_sha": checked, "status": status, "conclusion": conclusion,
             "app": {"id": 15368, "slug": "github-actions"}
         });
+        if let Some(app) = github.check_apps.get(name) {
+            run["app"] = app.clone();
+        }
         if let Some(job) = job_id(&github, name) {
             run["id"] = json!(job);
             run["details_url"] = json!(format!(
@@ -545,9 +584,16 @@ async fn graphql(
     token_auth(&headers);
     let query = body["query"].as_str().unwrap();
     let mut github = github.lock().unwrap();
-    if query.contains("markPullRequestReadyForReview") {
-        github.ready_calls += 1;
-        return Json(json!({"errors":[{"message":"draft promotion forbidden"}]}));
+    let draft = query.contains("convertPullRequestToDraft");
+    if draft || query.contains("markPullRequestReadyForReview") {
+        let number = pr_number(&body["variables"]["id"]);
+        github.ready_calls += usize::from(!draft);
+        let pull = github.pulls.get_mut(&number).unwrap();
+        assert_ne!(pull["draft"], draft);
+        pull["draft"] = json!(draft);
+        return Json(
+            json!({"data":{"change":{"pullRequest":{"headRefOid":pull["head"]["sha"],"isDraft":draft}}}}),
+        );
     }
     if query.contains("query QueueEntry") {
         if let Some(reply) = &github.queue_reply {
@@ -633,8 +679,8 @@ async fn task(project: i64, branch: &str, node: &str) -> (i64, i64) {
         .await
         .unwrap();
     let task: i64 = db::sql(
-        "INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at)
-         VALUES (?1, 'test', 'test', 'waiting_for_review', ?2, ?2) RETURNING id",
+        r#"INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at, objectives)
+           VALUES (?1,'test','test','waiting_for_review',?2,?2,'[{"id":"tests","position":1,"title":"Verify","verify_note":"Inspect the result"}]') RETURNING id"#,
     )
     .unwrap()
     .bind(project)
@@ -677,7 +723,7 @@ async fn approve(task: i64, head: &str) {
     .bind(task)
     .bind(head)
     .bind(json!({
-        "verdict": "approved", "commit": head, "blocking_findings": [],
+        "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "commit": head, "blocking_findings": [],
         "title": "Ready", "body": "Reviewed"
     }).to_string())
     .bind(db::ts(Utc::now()))
@@ -1053,8 +1099,9 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
             pull["mergeable"] = json!(true);
         }
         assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+        node.hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "implementer", json!({
-            "candidate_commit": MOVED, "check_results": [], "verification_summary": "Merged the default branch"
+            "candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Merged the default branch"
         })).await;
         let check = db::sql("SELECT id FROM operations WHERE kind = 'tasks.check'")
             .unwrap().scalar::<String>().await.unwrap().unwrap();
@@ -1062,11 +1109,6 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
         assert!(github.lock().unwrap().queued.is_empty());
 
-        node.hold_kind(action::INSTANCE_SLEEP_FROZEN);
-        observe(&s, instance, "mcp:review:reviewer", json!({
-            "commit": MOVED, "verdict": "approved", "blocking_findings": [],
-            "title": "Ready after conflict resolution", "body": "Reviewed"
-        })).await;
         // The push did not reach the bundle store in this fixture, but the head landed: record it without pushing.
         webhook::flagged_publication(&app, &s, task).await;
         webhook::park_refused(&app, task, instance).await;
@@ -1074,12 +1116,38 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
         assert_eq!(settled(&app, id, task).await.result.unwrap()["outcome"], "already_published");
+        crate::extensions::settle_background().await;
 
+        observe(&s, instance, "mcp:review:reviewer", json!({
+            "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [],
+            "title": "Ready after conflict resolution", "body": "Reviewed"
+        })).await;
+        // Recovery and review each schedule a CI read. Finish both while the head is still pending
+        // so only the explicit green delivery below can mark it ready and start admission.
+        crate::extensions::settle_background().await;
         // With auto_merge on, the repaired head still needs ordinary admission: green CI on the new head.
-        assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.ci_not_green"));
+        assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.not_ready"));
+        let before = webhook::operations("tasks.pr_merge").await;
         github.lock().unwrap().moved_green = true;
-        assert_eq!(run(&app, &*queue, task, 61).await.status, db::Status::Succeeded);
+        queue.task_published(task).await.unwrap();
+        let admission = webhook::operations("tasks.pr_merge").await.into_iter()
+            .find(|op| !before.iter().any(|old| old.id == op.id))
+            .expect("green CI starts admission for the reviewed head");
+        assert_eq!(settled(&app, admission.id, task).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().ready_calls,1);
         assert_eq!(github.lock().unwrap().queued, [61]);
         assert_operations_hold_none_of(&[TOKEN, READ_TOKEN]).await;
     }).await;
+}
+
+enum DraftReview {
+    Pending,
+    Received,
+}
+
+async fn managed_draft(task: i64, head: &str, review: DraftReview) {
+    let reviewed = matches!(review, DraftReview::Received);
+    db::sql("UPDATE task_workflows SET state=json_set(json_remove(state,'$.review.delivery'),'$.review.draft',json(?2)) WHERE task_id=?1")
+        .unwrap().bind(task).bind(json!({"head":head,"needs_evidence":false,"reviewed":reviewed,"ci":null}).to_string())
+        .statement().await.unwrap();
 }

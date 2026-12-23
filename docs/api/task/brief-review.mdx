@@ -28,10 +28,10 @@ The response includes the task as [task:show](/api/task/show) returns it. This e
 
 - **Body**: `version` is the brief version the reviewer read, `brief_review.version` on the task. `verdict` is `approved` or `changes_requested`. `reviewer` names who reviewed it (1 to 200 characters). `findings` (at most 8000 characters) is required with `changes_requested`.
 - **One exact version**: The verdict is stored only while `version` is still the task's current brief version, in one statement. A verdict on a brief edited after it was read is refused with `409 tasks.brief_review_stale`, and `details.current_version` names the version to review. Nothing is stored.
-- **Versions**: [`task:create`](/api/task/create) records version 1. Every change to the task's `title`, `brief`, `objectives` or own `deliverables` with [`task:update`](/api/task/update), and every subtask added, changed, moved or deleted, records the next version in the same transaction. No earlier verdict covers it, so `brief_review.state` returns to `pending`. A change that leaves the brief as it was records no version.
-- **Optional review.** `pending` and `changes_requested` leave [todo readiness](/api/task/update#behavior) unchanged. An approval cannot waive a missing proof or start a draft. Orbit still requires implementation review before publication.
+- **Versions**: [`task:create`](/api/task/create) records version 1. Every change to the task's `title`, `brief` or `objectives` with [`task:update`](/api/task/update) records the next version in the same transaction. No earlier verdict covers it, so `brief_review.state` returns to `pending`. A change that leaves the brief as it was records no version.
+- **Optional review.** `pending` and `changes_requested` leave [todo readiness](/api/task/update#behavior) unchanged. An approval cannot waive a missing proof or start a draft. Orbit still requires independent implementation review before Ready.
 - **Reviewer names.** Names reserved for system records, including the `system:` prefix, return `422 validation_failed`.
-- **Subtasks**: A subtask is part of its task's brief and has no review of its own (`409 tasks.not_a_task`).
+- **History.** A historical subtask has no separate brief review (`409 tasks.not_a_task`).
 - **Live update.** Recording a verdict emits `task.updated`. It leaves the task’s status and start request unchanged.
 
 ## Flow

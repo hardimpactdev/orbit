@@ -393,6 +393,9 @@ impl ActionsClient {
         if let Some(budget) = Budget::from_headers(&headers) {
             *self.budget.lock().unwrap_or_else(PoisonError::into_inner) = Some(budget);
         }
+        if status.as_u16() == 410 {
+            return Err(ReadError::NotAuthorized(Denial::NotFound));
+        }
         if !status.is_success() {
             let body = orbit_http::read_bounded_stream(None, answer.chunks(), LOG_REFUSAL_LIMIT)
                 .await
@@ -741,6 +744,17 @@ pub async fn repository_job_log_tail(
     job_id: i64,
     max_bytes: usize,
 ) -> Result<String> {
+    repository_client(api, repository, repository_id)
+        .await?
+        .job_log_tail(job_id, max_bytes)
+        .await
+}
+
+async fn repository_client(
+    api: &str,
+    repository: &Repository,
+    repository_id: i64,
+) -> Result<ActionsClient> {
     #[derive(serde::Deserialize)]
     struct Named {
         id: i64,
@@ -767,7 +781,103 @@ pub async fn repository_job_log_tail(
     {
         return Err(ReadError::Unavailable);
     }
-    client.job_log_tail(job_id, max_bytes).await
+    Ok(client)
+}
+
+/// Bind every Actions check to a terminal job of its latest attempt. Never
+/// pass installation credentials, log URLs or raw transport errors to guests.
+///
+/// # Errors
+/// A missing job, changed attempt or incomplete read leaves review pending.
+pub async fn review_evidence(
+    api: &str,
+    repository: &Repository,
+    repository_id: i64,
+    head: &str,
+    checks: Vec<orbit_extension::ActionCheck>,
+) -> Result<String> {
+    use std::fmt::Write as _;
+    if checks.is_empty() {
+        return Err(ReadError::Unavailable);
+    }
+    let client = repository_client(api, repository, repository_id).await?;
+    let mut runs = BTreeMap::new();
+    for check in checks {
+        runs.entry(check.run).or_insert_with(Vec::new).push(check);
+    }
+    let mut report = String::new();
+    let mut tails = Vec::new();
+    let mut observed = Vec::new();
+    for (id, checks) in runs {
+        let run = client
+            .run(i64::try_from(id).map_err(|_| ReadError::Unavailable)?)
+            .await?;
+        let whole_run = checks.iter().any(|check| !check.required);
+        if run.head_sha != head
+            || (whole_run
+                && (!run.completed() || matches!(run.conclusion, None | Some(Conclusion::Unknown))))
+        {
+            return Err(ReadError::Unavailable);
+        }
+        let jobs = client.jobs(run.id, run.attempt).await?;
+        if whole_run && jobs.len() != checks.len() {
+            return Err(ReadError::Unavailable);
+        }
+        let mut seen = HashSet::new();
+        for check in checks {
+            if !seen.insert(check.job) {
+                return Err(ReadError::Unavailable);
+            }
+            let job = jobs
+                .iter()
+                .find(|j| u64::try_from(j.id) == Ok(check.job))
+                .ok_or(ReadError::Unavailable)?;
+            let conclusion = serde_json::from_value::<Conclusion>(Value::String(check.conclusion))
+                .map_err(|_| ReadError::Unavailable)?;
+            if job.head_sha != head
+                || job.status != Status::Completed
+                || conclusion == Conclusion::Unknown
+                || job.conclusion != Some(conclusion)
+            {
+                return Err(ReadError::Unavailable);
+            }
+            let name = orbit_redact::redact_tail_bytes(&job.name, 160).replace(['\n', '\r'], " ");
+            let _ = writeln!(
+                report,
+                "| {name} (run {id}, attempt {}, job {}): {conclusion:?}",
+                run.attempt, job.id
+            );
+            if report.len() > 16_384 {
+                return Err(ReadError::Unavailable);
+            }
+            if !matches!(conclusion, Conclusion::Neutral | Conclusion::Skipped) {
+                tails.push((conclusion == Conclusion::Success, job.id));
+            }
+        }
+        observed.push(run);
+    }
+    tails.sort_unstable();
+    for (_, id) in tails.into_iter().take(3) {
+        let tail = match client.job_log_tail(id, 3072).await {
+            Ok(tail) => tail,
+            Err(ReadError::NotAuthorized(Denial::NotFound)) => {
+                let _ = writeln!(report, "| Job {id} log unavailable");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let _ = writeln!(report, "| Job {id} log tail");
+        for line in tail.lines() {
+            let _ = writeln!(report, "| {line}");
+        }
+    }
+    // A rerun during the jobs or log reads invalidates the entire report.
+    for run in observed {
+        if client.run(run.id).await? != run {
+            return Err(ReadError::Unavailable);
+        }
+    }
+    Ok(report)
 }
 
 /// One page of a run listing.

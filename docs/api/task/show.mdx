@@ -5,7 +5,7 @@ openapi: "/openapi.json GET /api/v1/tasks/{task}"
 description: "Show one task or subtask with its orchestration state and receipts."
 ---
 
-Inspect the [lifecycle status](/concepts/tasks#task-lifecycle), evidence and pull request of a task or subtask. On a task, read `needs_attention` separately from `status`. For example, a blocked review shows `status: reviewing`, `needs_attention: true` and `attention.reason: review_blocked`.
+Inspect the [lifecycle status](/concepts/tasks#task-lifecycle), evidence and pull request of a task or subtask. On a task, read `needs_attention` separately from `status`. A published automated draft can still be `reviewing` while hosted checks or review are pending.
 
 ```bash
 curl -s "$GATEWAY/api/v1/tasks/1"
@@ -27,18 +27,20 @@ For [ordered objectives](/concepts/tasks#ordered-objectives), match each ID acro
 
 ### Evidence by commit
 
+Earlier tasks retain their `deliverables`, `subtasks`, agent scopes and receipts. These fields describe history. Only objectives supply checks for active work.
+
 Each list in `evidence` is oldest first.
 
-- `checks`: each check the Gateway ran or refused on a delivered commit. `kind` is `command` (a Project or objective command) or `verification` (neither is set). `status` is `passed`, `failed`, `refused` (the delivery named a commit that cannot have changed, so nothing ran), `unverified` (no clean checkout at the candidate commit) or `error`. Each check has its overall `exit_code` when it ran, a bounded `summary`, the `failure` class (`check`, `setup` or `null`) and the Project’s own `report` when available. A passing Project report can accompany a failed objective or deliverable. The record contains no raw output.
+- `checks`: each check the Gateway ran or refused on a delivered commit. `kind` is `command` (a Project or objective command) or `verification` (neither is set). `status` is `passed`, `failed`, `refused` (the delivery named a commit that cannot have changed, so nothing ran), `unverified` (no clean checkout at the candidate commit) or `error`. Each check has its overall `exit_code` when it ran, a bounded `summary`, the `failure` class (`check`, `setup` or `null`) and the Project’s own `report` when available. A passing Project report can accompany a failed objective. The record contains no raw output.
 - `checks[].objective_results` lists results in objective position order. Match each `id` to a saved objective. Each command reports `status` (`passed` or `failed`), `exit_code`, elapsed `seconds` and `output` (the last 2 KiB of redacted combined output). A check that ran no objectives has an empty list.
-- `checks[].deliverables` lists [command results](/concepts/tasks#checks-before-review) in declaration order. Each has an `id`, `command`, `status` (`passed`, `failed`, `covered` or `not_run`), `seconds` and the command’s own `exit_code` (`null` for a timeout or a command that did not run). A command that exits zero but changes the checkout fails. Checks without command results return an empty list.
+- `checks[].deliverables` lists historical command results in declaration order. Each has an `id`, `command`, `status` (`passed`, `failed`, `covered` or `not_run`), `seconds` and the command’s own `exit_code` (`null` for a timeout or a command that did not run). A command that exits zero but changes the checkout fails. Checks without command results return an empty list.
 - `deliveries`: each delivery receipt, with the `reported_checks` the implementer says it ran and its `verification_summary`. The Gateway did not run `reported_checks`; `checks` holds the checks it ran.
 - `reviews`: each review receipt with its verdict and that verdict's own fields.
 - `findings`: every blocking finding a reviewer raised, including ones a later round resolved.
 - `conversations`: every Conn conversation the task's agents ran in, each with its own latest `usage` and `line_diff`. A correction or conflict round's new conversation does not erase an earlier one.
 - `usage`: those conversations' usage summed, each conversation's latest cumulative usage counted once, or `null` when none has usage. `costUsd` is `null` and `costSource` is `unreported` unless every conversation with usage reports a cost.
 
-A subtask's `evidence` holds its own checks, receipts and findings, and the conversations of its own `per_subtask` agents. A completed, cancelled or torn-down task answers the evidence it recorded. Conversations from before the Gateway kept them are recorded only if an agent still held them then. [`task:agent:list`](/api/task/agent-list) lists each agent's `conversations` and `usage_total` too.
+A historical subtask’s `evidence` holds its own checks, receipts and findings, and the conversations of its own `per_subtask` agents. A completed, cancelled or torn-down task answers the evidence it recorded. Conversations from before the Gateway kept them are recorded only if an agent still held them then. [`task:agent:list`](/api/task/agent-list) lists each agent's `conversations` and `usage_total` too.
 
 A top-level task’s read adds `delivery_revisions`, each revision Orbit published on the task's pull request, oldest first. It is empty before the first publication. A subtask read, [`task:list`](/api/task/list) rows and broadcast task events never carry it. See [Delivery revisions](#delivery-revisions).
 
@@ -74,7 +76,7 @@ A top-level task's `hub` reports four facts that change independently: the task'
 
 | Stage | States |
 | --- | --- |
-| `review` | The latest review receipt for the commit: `passed` (approved, with `at`), `failed` (changes requested) or `blocked`. `not_applicable` when no review of the commit was recorded. |
+| `review` | The latest review receipt for the commit: `passed` (approved, with `at`), `failed` (changes requested) or `blocked` on historical receipts. `not_applicable` when no review of the commit was recorded. |
 | `checks` | On the current revision, a red GitHub check recorded on the commit is `failed`, with the check's name in `detail`. Otherwise the latest check the Gateway ran on the delivered commit: `passed`, `failed` (also refused or errored) or `pending` (unverified). With no check, `pending` while the current revision's pull request is open, otherwise `not_applicable`. |
 | `preview` | `active` with its `url` only for the current revision of an interactive task that has not ended and shows a live `interactive.preview`. Otherwise `not_applicable`. |
 | `pr` | `superseded` for an earlier revision. On the current one: `passed` once merged, `failed` when the task was cancelled or the pull request was last seen closed unmerged, otherwise `active` with the pull request `url`. |

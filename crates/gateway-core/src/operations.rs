@@ -1531,11 +1531,11 @@ mod tests {
     }
 
     #[test]
-    fn instance_check_order_timeout_covers_deliverable_budget() {
-        for params in [json!({}), json!({"deliverables":[{"id":"tests"}]})] {
+    fn instance_check_order_timeout_covers_objective_budget() {
+        for params in [json!({}), json!({"objectives":[{"id":"tests"}]})] {
             assert_eq!(
                 order_timeout(action::INSTANCE_CHECK, &params),
-                orbit_proto::instance_check::TIMEOUT + Duration::from_secs(3600) + ACTION_TIMEOUT
+                orbit_proto::instance_check::TIMEOUT + ACTION_TIMEOUT
             );
         }
     }

@@ -1,7 +1,7 @@
 # Set a task's models in Hub (`task:model-set`, PUT /api/v1/tasks/{task}/models/{role}): a role's provider instance,
 # model and effort are saved for one task and reach that role's NEXT relay request; earlier turns keep the selection
 # they were sent with. Resolution is the task's own selection, then the Project's `task_models` default (a top-level
-# Project field on project:show and project:update, like `task_orchestration`), then the built-in default
+# Project field on project:show and project:update), then the built-in default
 # (claudeAgent claude-opus-5-5, effort medium for the implementer and high for the reviewer).
 #
 # Evidence. Hub's own record of each relay request is the `task_agent_turns` table (and the `turns` of
@@ -87,7 +87,7 @@ fixtures:
                 echo '<p>orbit-proof-marker-{{mark}}</p>' >> public/orbit-proof.html
                 git add public/orbit-proof.html
                 git -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker {{mark}}'
-                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker {{mark}}","status":"passed"}],"verification_summary":"Marker {{mark}} is on the proof page."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
+                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker {{mark}}","status":"passed"}],"objective_evidence":[{"id":"tests","evidence":"Checked the proof fixture."}],"verification_summary":"Marker {{mark}} is on the proof page."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{HANDOFF_ID}}'
       - api:
           method: POST
           path: ai-router
@@ -132,11 +132,11 @@ cases:
       - "a changed submission with the current expected_revision updates every field and raises the revision; explicit supported efforts (low, medium, high) and an omitted or null effort are each saved"
       - "a stale expected_revision (an old revision, or 0 once an override exists) with changed values is refused 409 tasks.model_revision_conflict with details.current_revision, and the newer selection stays"
       - "a missing, negative or non-integer expected_revision, an unknown role, an unknown field, an invalid provider_instance_id, model or effort are refused 422 validation_failed and save nothing"
-      - "an unknown task is refused 404 not_found, a subtask 409 tasks.subtask_lifecycle and an ended (cancelled) task 409 tasks.ended, each saving nothing"
+      - "an unknown task is refused 404 not_found, a child creation request 422 validation_failed and an ended (cancelled) task 409 tasks.ended, each saving nothing"
       - "task:start with an allowed_models list that lacks the task's effective role model is refused 422 validation_failed naming that model: the built-in profile no longer decides the check"
     summary: >-
       Save, duplicate, change and stale-edit a task's implementer and reviewer selections, refuse invalid input, an
-      unknown task, a subtask and an ended task, and see task:start judge allowed_models by the effective model.
+      unknown task, a refused child and an ended task, and see task:start judge allowed_models by the effective model.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -383,32 +383,25 @@ cases:
                   - {path: error.message, matches: "allowed_models must include the task role model (claude-sonnet-5-5|claude-opus-5-5\\[1m\\])"}
         expect:
           - unchanged: {since: act, what: [operations]}
-      # A subtask has no agents of its own.
       - act:
           - api:
               method: POST
               path: tasks
-              body: {project_id: "${proj.id}", title: Proof model parent, brief: Parent of a disposable subtask.}
+              body: {objectives: [{id: tests, position: 1, title: Verify the outcome, verify_note: Inspect the result.}], project_id: "${proj.id}", title: Proof model parent, brief: Parent of a disposable subtask.}
               save: {data.id: parent_id}
               expect: {status: 201, request: none}
           - api:
               method: POST
               path: tasks
               body: {parent_id: "${parent_id}", title: Proof model subtask, brief: A subtask takes no model of its own.}
-              save: {data.id: subtask_id}
-              expect: {status: 201, request: none}
-          - api:
-              method: PUT
-              path: "tasks/${subtask_id}/models/implementer"
-              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, expected_revision: 0}
-              expect: {status: 409, code: tasks.subtask_lifecycle, request: none}
+              expect: {status: 422, code: validation_failed, request: none}
         expect:
           - sqlite_facts:
-              query: "SELECT COUNT(*) AS n FROM task_role_models WHERE task_id = ${subtask_id}"
+              query: "SELECT COUNT(*) AS n FROM task_role_models WHERE task_id = ${parent_id}"
               expect: [{path: rows.0.n, equals: 0}]
           - api:
               method: DELETE
-              path: "tasks/${subtask_id}"
+              path: "tasks/${parent_id}"
               expect: {status: 200, request: none}
       # An ended task takes no change.
       - act:

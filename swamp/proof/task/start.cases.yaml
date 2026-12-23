@@ -3,20 +3,9 @@
 # An interactive task of a web Project starts on a restricted Linux copy with a private preview, placed, counted and
 # queued by core exactly like every other Linux task copy; the start names no node.
 #
-# The review round guard (`review_limit`) is proven here only as its published contract: the served API document names
-# the reason, and a task the guard never stopped shows no attention and still refuses `task:request-changes`. Not
-# proven here, and an explicit gap until an isolated agent provider can drive an implementer and a reviewer: the loop
-# itself. The unchanged candidate refusal, the third `changes_requested` stopping the task, `task:start` sending one
-# more round or a new implementer turn after the refusal's `check_failed`, the per-subtask and per-fixup counts, an
-# interactive task counting only after `task:finish`, and the count kept across a nudge, a reload and a restart are
-# proven by the Tasks workflow tests in crates/ext-tasks/src/workflow/review_guard_tests.rs.
-#
-# A blocked review (`review_blocked`) is proven here only as the same published contract: the served API document names
-# the reason. Not proven here, for the same reason: the reviewer's `blocked` receipt keeping the candidate, counting no
-# round, sending no implementer turn, waiting through a restart, and `task:start` sending the held review of the same
-# commit, also in conflict and correction rounds. Those are proven by
-# crates/ext-tasks/src/workflow/blocked_review_tests.rs and the wake test
-# `a_reviewer_turn_held_by_a_blocked_review_wakes_nothing_until_task_start_releases_it`.
+# This proof checks the published review contract and rejects operator evidence at start.
+# The workflow and Gateway integration tests exercise the draft, hosted evidence, two combined
+# repair rounds and Ready. Live verification requires an isolated GitHub App and agent provider.
 #
 # The wake case below resumes a turn. A wake that finds only a terminal `turn_failed` turn can park a `running` task
 # and release its Mac slot, as `wake_repark_running_task_with_nothing_to_run_parks` verifies. Not proven here, as with the
@@ -1176,7 +1165,8 @@ cases:
     exclusive: true
     covers:
       - "GET /api/v1/openapi.json lists review_limit among the TaskAttention reasons"
-      - "GET /api/v1/openapi.json lists review_blocked among the TaskAttention reasons"
+      - "The served schema offers requires_hosted_ci and omits the retired review_blocked reason"
+      - "task:start rejects operator-supplied evidence"
       - "a task the review round guard never stopped shows needs_attention false and no attention"
       - "POST /api/v1/tasks/{task}/request-changes still refuses a task that holds no approval with 409 tasks.not_correctable"
     summary: >-
@@ -1196,8 +1186,14 @@ cases:
             request: none
             json:
               - {path: components.schemas.TaskAttention.properties.reason.enum, contains: review_limit}
-              - {path: components.schemas.TaskAttention.properties.reason.enum, contains: review_blocked}
+              - {path: components.schemas.TaskAttention.properties.reason.enum, not_contains: review_blocked}
+              - {path: components.schemas.TaskObjectiveInput.properties.requires_hosted_ci.type, equals: boolean}
               - {path: components.schemas.TaskAttention.properties.reason.enum, contains: check_failed}
+      - api:
+          method: POST
+          path: "tasks/${task.id}/start"
+          body: {evidence: "synthetic proof"}
+          expect: {status: 422, code: validation_failed, request: none}
       - api:
           method: POST
           path: "tasks/${task.id}/request-changes"

@@ -312,9 +312,9 @@ pub(crate) async fn read(project: i64, number: u64) -> HostResult<LivePullReques
     }
 }
 
-/// The pull request is the task's own: same number, open, ready, on the task's branch.
+/// A saved round can already have returned its own pull request to draft.
 fn identity(branch: &str, number: u64, live: &LivePullRequest) -> HostResult<()> {
-    if live.number != number || !live.open || live.draft || live.head_branch != branch {
+    if live.number != number || !live.open || live.head_branch != branch {
         return Err(not_published());
     }
     Ok(())
@@ -442,6 +442,13 @@ async fn admissible(
 
     let live = read(task.project_id, publication.number).await?;
     identity(&branch, publication.number, &live)?;
+    if live.draft
+        && !workflow::draft(task.id)
+            .await?
+            .is_some_and(|d| d.head == live.head && d.reviewed && !d.ready)
+    {
+        return Err(not_published());
+    }
     if live.head != approved || live.base_branch != default_branch {
         return Err(moved(&live));
     }
@@ -475,7 +482,7 @@ pub(crate) fn instruction(round: &MergeRound) -> String {
         concat!(
             "GitHub confirmed a merge conflict between the published head {head} and {branch}. ",
             "The node fetched {branch} at {base} into this checkout. Merge that exact commit into the task branch, ",
-            "keeping the published head {head} as a parent and every completed subtask's work. Resolve the conflicts, ",
+            "keeping the published head {head} as a parent and all approved work. Resolve the conflicts, ",
             "run the relevant checks and commit the merge. ",
             "When only generated files or recorded digests conflicted and no source file changed, regenerate them and ",
             "run the checks that cover them instead of the full test suite."
@@ -697,7 +704,19 @@ async fn republish(
     if live.number != record.pull_request || !live.open || live.head_branch != binding.name {
         return Err(moved(&live));
     }
+    if live.base_branch != record.round.base_branch {
+        return Err(moved(&live));
+    }
+    let Some(candidate) = workflow::publication(task.id)
+        .await?
+        .filter(|candidate| candidate.commit == approved)
+    else {
+        return Err(unavailable());
+    };
     if live.head == approved {
+        if candidate.draft && !live.draft {
+            publish::restore_draft(task.id, recorded.clone(), &approved).await?;
+        }
         let pull = TaskPullRequest {
             number: recorded.number,
             url: recorded.url,
@@ -716,19 +735,12 @@ async fn republish(
             &record.round,
             "already_published",
         );
+        workflow::dispatch_with_host(&host, task.id).await?;
+        publish::follow_up(Arc::clone(&host), task.id, &Ok(())).await;
         return settled(&*host, lock, output).await;
     }
-    if live.head != record.round.head || live.draft || live.base_branch != record.round.base_branch
-    {
+    if live.head != recorded.commit {
         return Err(moved(&live));
-    }
-    if !workflow::approved_review(task.id)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|review| review.commit == approved)
-    {
-        return Err(unavailable());
     }
     if feedback::pending(task.id).await? {
         return Err(held(
@@ -751,6 +763,7 @@ async fn republish(
         Box::pin(async move {
             // The push is non-forced: it lands only over the pinned head, never over a racing push.
             publish::release(&worker, id).await?;
+            publish::follow_up(worker, id, &Ok(())).await;
             OperationOutput::new(output)
         }),
     )

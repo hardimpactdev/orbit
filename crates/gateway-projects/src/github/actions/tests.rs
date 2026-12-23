@@ -774,7 +774,7 @@ async fn a_job_log_tail_is_bounded_redacted_and_refused_cleanly() {
     );
     assert_eq!(
         actions.job_log_tail(77, 200).await,
-        Err(ReadError::Unavailable)
+        Err(ReadError::NotAuthorized(Denial::NotFound))
     );
     http.assert_sent(|r| {
         r.url().contains("/actions/jobs/77/logs")

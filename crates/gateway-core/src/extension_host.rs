@@ -316,6 +316,14 @@ pub trait Resources: Send + Sync + 'static {
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>>;
 
+    fn github_review_evidence(
+        &self,
+        project: i64,
+        repository_id: u64,
+        head: orbit_proto::instance_check::Commit,
+        checks: Vec<orbit_extension::ActionCheck>,
+    ) -> BoxFuture<'_, HostResult<String>>;
+
     fn github_job_log_tail(
         &self,
         project: i64,
@@ -466,6 +474,16 @@ impl<S: Resources> Host for GatewayHost<S> {
         Ok(self.state.nats.clone())
     }
 
+    fn github_review_evidence(
+        &self,
+        project: i64,
+        repository_id: u64,
+        head: orbit_proto::instance_check::Commit,
+        checks: Vec<orbit_extension::ActionCheck>,
+    ) -> BoxFuture<'_, HostResult<String>> {
+        self.resources
+            .github_review_evidence(project, repository_id, head, checks)
+    }
     fn github_job_log_tail(
         &self,
         project: i64,
@@ -875,7 +893,6 @@ impl<S: Resources> Host for GatewayHost<S> {
         let orbit_extension::CheckCommands {
             project: command,
             objectives,
-            deliverables,
         } = commands;
         Box::pin(async move {
             outside_transaction()?;
@@ -907,12 +924,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                 command.as_deref(),
                 crate::operations::instances::application(&instance, &project),
             );
-            let mut deliverables = deliverables;
-            for item in &mut deliverables {
-                item.covered = item.covered_by(command.as_deref(), &application);
-            }
             let check = Check {
-                deliverables,
                 instance_id: u64::try_from(id).map_err(|_| unavailable())?,
                 candidate_commit,
                 application,
@@ -953,9 +965,6 @@ impl<S: Resources> Host for GatewayHost<S> {
                 )
             };
             let checked: Checked = serde_json::from_value(output).map_err(|_| invalid())?;
-            if !checked.answers(&check.deliverables) {
-                return Err(invalid());
-            }
             Ok(checked)
         })
     }

@@ -77,13 +77,12 @@ async fn merged_task(merge_commit_sha: Option<&str>) -> i64 {
     .unwrap();
     let id = tasks_store::insert(
         &tasks_store::New {
+            parent: None,
             objectives: None,
             project_id: 1,
-            parent: None,
             title: "Work",
             brief: "Fix checkout",
             status: "completed",
-            deliverables: None,
             issue: None,
             runner: None,
             mode: None,

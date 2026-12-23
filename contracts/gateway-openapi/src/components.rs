@@ -91,6 +91,33 @@ pub(crate) fn task_list<T: schemars::JsonSchema>() -> Value {
     schema
 }
 
+/// Writes share the read model's fields, with progress reserved for receipts.
+/// The validation contract uses omitted optional members, never explicit nulls.
+pub(crate) fn objective_input() -> Value {
+    use serde_json::json;
+    let mut schema = task_list::<orbit_hub_operations::task::TaskObjective>()["items"].take();
+    schema["required"] = json!(["id", "position", "title"]);
+    let fields = &mut schema["properties"];
+    fields["id"]["pattern"] = json!("^[a-z0-9]+(-[a-z0-9]+)*$");
+    fields["id"]["maxLength"] = json!(64);
+    fields["position"]["minimum"] = json!(1);
+    fields["position"]["maximum"] = json!(u32::MAX);
+    for name in [
+        "title",
+        "area",
+        "verify_command",
+        "verify_note",
+        "directory",
+    ] {
+        fields[name]["type"] = json!("string");
+        fields[name]["pattern"] = json!(r"\S");
+    }
+    fields["checked"] = json!({"type":"boolean","const":false});
+    schema["anyOf"] = json!([{"required":["verify_command"]},{"required":["verify_note"]}]);
+    schema["dependentRequired"] = json!({"directory":["verify_command"]});
+    schema
+}
+
 /// `delivery_revisions` on the task GET: a list of the inlined
 /// [`orbit_hub_operations::task::TaskDeliveryRevision`] schema, like [`hub_task_state`].
 pub(crate) fn delivery_revisions() -> Value {

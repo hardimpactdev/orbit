@@ -13,7 +13,7 @@ use crate::workflow::wake_tests::{BASE, Fake, HEAD, app, fake};
 const READY: &str = "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes.";
 
 fn command() -> Value {
-    json!([{"id": "tests", "type": "command", "description": "Tests pass.", "command": "cargo test"}])
+    json!([{"id": "tests", "position": 1,"title":"Tests pass.","verify_command": "cargo test"}])
 }
 
 async fn project(id: i64) {
@@ -31,7 +31,7 @@ async fn backlog(project_id: i64) -> i64 {
     project(project_id).await;
     let created = tasks::create(
         None,
-        &json!({"project_id": project_id, "title": "Work", "brief": READY, "deliverables": command()}),
+        &json!({"project_id": project_id, "title": "Work", "brief": READY, "objectives": command()}),
     )
     .await
     .unwrap();
@@ -95,21 +95,16 @@ async fn blocked_by_refuses_self_subtasks_unknown_duplicates_and_cycles(_app: Ap
     let a = backlog(1).await;
     let b = backlog(2).await;
     let c = backlog(1).await;
-    let parent = tasks::create(
-        None,
-        &json!({"project_id": 1, "title": "Split", "brief": READY}),
+    let subtask = sql(
+        "INSERT INTO tasks(project_id,parent_id,position,status,title,brief,created_at,updated_at)
+         SELECT project_id,id,1,'todo',title,brief,created_at,updated_at FROM tasks WHERE id=?1 RETURNING id",
     )
+    .unwrap()
+    .bind(a)
+    .scalar::<i64>()
     .await
-    .unwrap()["id"]
-        .clone();
-    let subtask = tasks::create(
-        None,
-        &json!({"parent_id": parent, "title": "Part", "brief": "**Slice:** x"}),
-    )
-    .await
-    .unwrap()["id"]
-        .as_i64()
-        .unwrap();
+    .unwrap()
+    .unwrap();
     for (body, field) in [
         (json!({"blocked_by": [a]}), "blocked_by.0"),
         (json!({"blocked_by": [b, subtask]}), "blocked_by.1"),
@@ -141,14 +136,14 @@ async fn blocked_by_refuses_self_subtasks_unknown_duplicates_and_cycles(_app: Ap
     // A create checks the same rules, and the shown list carries each blocker's status.
     let refused = tasks::create(
         None,
-        &json!({"project_id": 1, "title": "W", "brief": READY, "blocked_by": [subtask]}),
+        &json!({"project_id": 1, "title": "W", "brief": READY,"objectives":command(), "blocked_by": [subtask]}),
     )
     .await
     .unwrap_err();
     assert_eq!(fields(&refused), ["blocked_by.0"]);
     let created = tasks::create(
         None,
-        &json!({"project_id": 1, "title": "W", "brief": READY, "blocked_by": [b, a]}),
+        &json!({"project_id": 1, "title": "W", "brief": READY,"objectives":command(), "blocked_by": [b, a]}),
     )
     .await
     .unwrap();
@@ -226,7 +221,7 @@ async fn queued_task_edit_reserved_blocker_wait_allows_only_blocked_by(_app: App
     // Every other change stays refused while the start is reserved.
     for body in [
         json!({"title": "New"}),
-        json!({"blocked_by": [second], "deliverables": command()}),
+        json!({"blocked_by": [second], "objectives": command()}),
         json!({"status": "backlog"}),
     ] {
         let refused = tasks::update(id, &body).await.unwrap_err();
@@ -615,8 +610,7 @@ async fn a_blocker_deleted_with_its_project_stays_gone_when_a_new_task_takes_its
 async fn queued_task_edit_deletion_keeps_edges_unresolved_after_id_reuse(_app: Application) {
     let fake = fake("awake").await;
     project(1).await;
-    let draft =
-        |title| json!({"project_id":1,"title":title,"brief":READY,"deliverables":command()});
+    let draft = |title| json!({"project_id":1,"title":title,"brief":READY,"objectives":command()});
     let first = tasks::create(None, &draft("First")).await.unwrap()["id"]
         .as_i64()
         .unwrap();
@@ -640,7 +634,7 @@ async fn queued_task_edit_deletion_keeps_edges_unresolved_after_id_reuse(_app: A
         "start_requested_at",
         "blocked_by",
         "start_waiting",
-        "deliverables",
+        "objectives",
         "brief",
     ] {
         assert_eq!(edited[field], created[field], "{field}");
@@ -674,8 +668,7 @@ async fn queued_task_edit_deletion_keeps_edges_unresolved_after_id_reuse(_app: A
 async fn queued_task_edit_restart_promotes_only_requested_clean_drafts_once(_app: Application) {
     let fake = fake("awake").await;
     project(1).await;
-    let draft =
-        |title| json!({"project_id":1,"title":title,"brief":READY,"deliverables":command()});
+    let draft = |title| json!({"project_id":1,"title":title,"brief":READY,"objectives":command()});
     let ordinary = tasks::create(None, &draft("Ordinary")).await.unwrap();
     let mut requested = Vec::new();
     for title in ["Pending", "Changes", "Invalid"] {
@@ -750,7 +743,7 @@ async fn queued_task_edit_dependency_release_rechecks_saved_work(_app: Applicati
     let fake = fake("awake").await;
     let blocker = backlog(2).await;
     let id = todo(&[blocker]).await;
-    sql("UPDATE tasks SET deliverables = '[]' WHERE id = ?1")
+    sql("UPDATE tasks SET objectives = NULL WHERE id = ?1")
         .unwrap()
         .bind(id)
         .statement()

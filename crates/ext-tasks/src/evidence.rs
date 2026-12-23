@@ -52,14 +52,16 @@ pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
                 deliveries.push(delivery);
             }
             "review" => {
-                let Ok(receipt) = serde_json::from_str::<Review>(&handoff.receipt) else {
+                let mut view: Value = serde_json::from_str(&handoff.receipt).unwrap_or_default();
+                let receipt = serde_json::from_str::<Review>(&handoff.receipt).ok();
+                if receipt.is_none() && view["verdict"] != "blocked" {
                     tracing::warn!(
                         handoff = handoff.id,
                         "Skipping an unreadable review receipt"
                     );
                     continue;
-                };
-                for finding in receipt.findings() {
+                }
+                for finding in receipt.iter().flat_map(Review::findings) {
                     findings.push(json!({
                         "handoff_id": handoff.id,
                         "subtask_id": subtask,
@@ -69,7 +71,7 @@ pub(crate) async fn of(group: i64, work: Option<i64>) -> HostResult<Value> {
                         "created_at": handoff.created_at,
                     }));
                 }
-                let mut view = serde_json::to_value(&receipt).unwrap_or_default();
+
                 if let Some(fields) = view.as_object_mut() {
                     fields.remove("commit");
                     fields.insert("handoff_id".into(), json!(handoff.id));

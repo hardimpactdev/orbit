@@ -12,9 +12,9 @@ sequenceDiagram
   participant NATS as NATS<br/>observations · orders
   participant Agent as Node agent<br/>orbit-agent
   participant Conn as Task instance<br/>Conn Server
-  Note over GW: Decide next role turn<br/>task_orchestration scope
+  Note over GW: Decide next role turn<br/>parent task
   %%> What it does:
-  %%> - picks the implementer or reviewer agent according to the Project's `task_orchestration` setting (`per_subtask` or `per_task_group`)
+  %%> - picks the implementer or reviewer agent on the task
   %%> - composes the role prompt pointing to the receipt skill and `orbit-receipt` helper installed outside the repository
   %% deviation: plain Gateway-internal task:turn request returning thread ID immediately replaces blocking tasks.copy_turn Operation — ADR 0279
   GW->>Agent: Send task:turn<br/>plain request · not an Operation

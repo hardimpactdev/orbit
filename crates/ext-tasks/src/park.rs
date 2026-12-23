@@ -46,6 +46,12 @@ async fn state() -> Arc<ParkState> {
         .map_or_else(|_| Arc::clone(&FALLBACK_STATE), Into::into)
 }
 
+/// Include a publication follow-up in the same barrier as background parks.
+/// Register before spawning so a caller cannot miss a pending lock acquisition.
+pub(crate) async fn pending_follow_up() -> impl Drop {
+    Pending::enter(state().await)
+}
+
 /// Waits until every park [`schedule`] started so far has ended. Tests use it; the Gateway never waits for a park.
 pub(crate) async fn settled() {
     let state = state().await;

@@ -38,7 +38,7 @@ pub(crate) const OUTPUT_LINE_CHARS: usize = 160;
 pub(crate) enum Kind {
     /// Project or objective commands at the candidate commit.
     Command,
-    /// No Project or objective command. The node still verifies the checkout before any deliverables.
+    /// No Project or objective command. The node still verifies the checkout.
     Verification,
 }
 
@@ -88,6 +88,7 @@ pub(crate) fn validate(
             "The Instance returned incomplete or inconsistent objective check evidence.",
         )
     };
+    crate::objective::require(items).map_err(|_| invalid())?;
     let claimed_pass = checked.exit_code == 0;
     let mut expected = crate::objective::commands(items);
     for result in &mut checked.objective_results {
@@ -103,7 +104,8 @@ pub(crate) fn validate(
         }
     }
     if claimed_pass
-        && (expected.next().is_some()
+        && (checked.project_exit_code.is_some_and(|code| code != 0)
+            || expected.next().is_some()
             || checked
                 .report
                 .as_ref()
@@ -137,7 +139,6 @@ pub(crate) struct Settlement {
     /// The bounded, redacted report as JSON, for a command run that sent one.
     report: Option<String>,
     pub objective_results: Vec<ObjectiveResult>,
-    deliverables: Vec<CommandRecord>,
 }
 
 impl Settlement {
@@ -151,18 +152,6 @@ impl Settlement {
         let mut failure = None;
         let (status, exit_code, summary) = match (run.refusal, result) {
             (Some(reason), _) => ("refused", None, reason.to_owned()),
-            (None, Ok(checked)) if let Some(record) = checked.failed_command() => {
-                failure = Some("check");
-                let project = match run.kind {
-                    Kind::Command => "The Project check passed.",
-                    Kind::Verification => "The candidate commit verified.",
-                };
-                (
-                    "failed",
-                    Some(checked.exit_code),
-                    format!("{project} Command deliverable {} failed.", record.id),
-                )
-            }
             (None, Ok(Checked { exit_code: 0, .. })) => (
                 "passed",
                 Some(0),
@@ -223,20 +212,7 @@ impl Settlement {
             ) => serde_json::to_string(&bounded_report(report.clone())).ok(),
             _ => None,
         };
-        let deliverables = match (run.refusal, result) {
-            (None, Ok(checked)) => checked
-                .deliverables
-                .iter()
-                .map(|answer| {
-                    let mut record = answer.record.clone();
-                    record.command = orbit_redact::redact_credentials(&record.command);
-                    record
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
         Self {
-            deliverables,
             kind: run.kind,
             status,
             exit_code,
@@ -328,7 +304,6 @@ pub(crate) struct Observation {
     pub objective_results: Vec<ObjectiveResult>,
     /// The live output tail; `None` when the observation is rebuilt from its kept row, which never holds output.
     pub output: Option<Output>,
-    pub deliverables: Vec<(CommandRecord, Option<Output>)>,
 }
 
 impl Observation {
@@ -348,14 +323,7 @@ impl Observation {
             ),
             _ => (None, None),
         };
-        let deliverables = settlement
-            .deliverables
-            .into_iter()
-            .zip(result.iter().flat_map(|checked| &checked.deliverables))
-            .map(|(record, answer)| (record, Some(Output::tail(&answer.output, 40))))
-            .collect();
         Self {
-            deliverables,
             handoff,
             commit: commit.clone(),
             objective_results: settlement.objective_results,
@@ -371,7 +339,8 @@ impl Observation {
 }
 
 /// The kept check of `commit` in piece of work `work` of task group `task`, for a rebuilt reviewer prompt: the latest
-/// settlement of a delivery handoff of that same work and commit. `None` when none is kept.
+/// settlement of a delivery handoff of that same work and commit. A parent which adopted an
+/// in-flight repair is pinned to that exact delivery until its next round. `None` when none is kept.
 pub(crate) async fn observation(
     task: i64,
     work: i64,
@@ -379,11 +348,13 @@ pub(crate) async fn observation(
 ) -> HostResult<Option<Observation>> {
     use crate::database_error as db;
     let rows = sql(
-        "SELECT c.handoff_id, c.kind, c.status, c.exit_code, c.safe_summary, c.failure, c.report, c.objective_results, c.deliverables
+        "SELECT c.handoff_id, c.kind, c.status, c.exit_code, c.safe_summary, c.failure, c.report, c.objective_results
          FROM task_checks c
          JOIN task_handoffs h ON h.id = c.handoff_id AND h.task_id = c.task_id AND h.work_id = c.work_id
                               AND h.kind = 'delivery' AND h.commit_sha = c.commit_sha
-         WHERE c.task_id = ?1 AND c.work_id = ?2 AND c.commit_sha = ?3
+         LEFT JOIN task_workflows w ON w.task_id=c.task_id AND ?1=?2
+         WHERE c.task_id = ?1 AND c.commit_sha = ?3
+           AND coalesce(json_extract(w.state,'$.review.migrated_delivery')=json_array(h.work_id,h.id), c.work_id=?2)
          ORDER BY c.id DESC LIMIT 1",
     )?
     .bind(task)
@@ -421,10 +392,6 @@ pub(crate) async fn observation(
             .map(bounded_report),
         objective_results: stored_results(&row.try_get::<String>(7).map_err(db)?)?,
         output: None,
-        deliverables: records(&row.try_get::<String>(8).map_err(db)?)?
-            .into_iter()
-            .map(|record| (record, None))
-            .collect(),
     }))
 }
 
@@ -446,15 +413,15 @@ pub(crate) async fn record(
     let query = if operation.is_some() {
         "INSERT INTO task_checks
             (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,
-             failure, report, objective_results, deliverables)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             failure, report, objective_results)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT DO NOTHING"
     } else {
         // A settlement without its Operation repeats one already kept for this delivery and commit.
         "INSERT INTO task_checks
             (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,
-             failure, report, objective_results, deliverables)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+             failure, report, objective_results)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
          WHERE NOT EXISTS (SELECT 1 FROM task_checks
                            WHERE task_id = ?1 AND handoff_id = ?3 AND kind = ?5 AND commit_sha = ?6)
          ON CONFLICT DO NOTHING"
@@ -473,7 +440,6 @@ pub(crate) async fn record(
         .bind(settlement.failure)
         .bind(settlement.report.as_deref())
         .bind(json!(settlement.objective_results).to_string())
-        .bind(json!(settlement.deliverables).to_string())
         .statement()
         .await
         .map_err(crate::database_error)?;
@@ -575,9 +541,11 @@ mod tests {
         project_failed.exit_code = 4;
         assert_eq!(validate(Some(&items), project_failed).unwrap().exit_code, 4);
         assert!(validate(None, answer(json!([a]))).is_err());
+        assert!(validate(None, answer(json!([]))).is_err());
+        let notes = [crate::objective::review("review", "Inspect the outcome")];
         for command in [None, Some("true")] {
             let legacy = serde_json::from_value(json!({"exit_code":0,"output":""})).unwrap();
-            let checked = validate(None, legacy);
+            let checked = validate(Some(&notes), legacy);
             let run = Run {
                 kind: Kind::of(command, &[]),
                 refusal: None,

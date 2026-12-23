@@ -29,9 +29,9 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use crate::deliverable::Errors;
 use crate::store::{self, sql, ts};
 use crate::trim_text;
+use crate::validation::Errors;
 
 /// The `task:create` members this module reads.
 pub(crate) const FIELDS: [&str; 7] = [
@@ -347,14 +347,72 @@ pub(crate) async fn authorize(
     Ok(scope.unwrap_or_default())
 }
 
+/// A converted draft keeps the original submission digest. Prove the new checklist
+/// is the exact conversion, then check every other member against that digest.
+/// The old parser stored the default directory even when the caller omitted it.
+fn converted_replay(map: &Map<String, Value>, raw: &str, recorded: &str) -> bool {
+    const MAX_DEFAULTS: usize = 8;
+    let Ok(Value::Array(commands)) = serde_json::from_str(raw) else {
+        return false;
+    };
+    let Some(converted) = crate::objective::convert(&commands) else {
+        return false;
+    };
+    let mut original = map.clone();
+    let Some(Value::Array(mut items)) = original.remove("objectives") else {
+        return false;
+    };
+    // These are the only optional defaults of a converted command objective.
+    for item in &mut items {
+        if let Some(fields) = item.as_object_mut() {
+            fields.entry("checked").or_insert(json!(false));
+            fields.entry("directory").or_insert(json!("."));
+        }
+    }
+    if json!(converted) != Value::Array(items) {
+        return false;
+    }
+    // Storage erased the presence bit for each default directory separately.
+    // Always support the caller's original spelling and both uniform spellings.
+    // Bound the extra compatibility work inside the create transaction when a
+    // client has expanded all defaults. Every variant must match the full digest.
+    let defaults: Vec<_> = commands
+        .iter()
+        .enumerate()
+        .filter_map(|(index, command)| (command["directory"] == ".").then_some(index))
+        .collect();
+    original.insert("deliverables".into(), Value::Array(commands));
+    let mut matches = |include: &dyn Fn(usize, usize) -> bool| {
+        for (bit, &index) in defaults.iter().enumerate() {
+            let item = &mut original["deliverables"][index];
+            if include(bit, index) {
+                item["directory"] = json!(".");
+            } else if let Some(fields) = item.as_object_mut() {
+                fields.remove("directory");
+            }
+        }
+        fingerprint(&original) == recorded
+    };
+    if matches(&|_, _| true)
+        || matches(&|_, _| false)
+        || matches(&|_, index| map["objectives"][index].get("directory").is_some())
+    {
+        return true;
+    }
+    defaults.len() <= MAX_DEFAULTS
+        && (1..(1 << defaults.len()) - 1).any(|mask| matches(&|bit, _| mask & (1 << bit) != 0))
+}
+
 /// The task an earlier submission of `id` by `caller` created, or a conflict when it was another request.
 pub(crate) async fn replay(
     caller: &str,
     id: Uuid,
     fingerprint: &str,
+    map: &Map<String, Value>,
 ) -> Result<Option<i64>, Refusal> {
     let Some(row) = sql(
-        "SELECT task_id, fingerprint FROM task_submissions WHERE caller = ?1 AND submission_id = ?2",
+        "SELECT s.task_id, s.fingerprint, CASE WHEN t.objectives IS NOT NULL THEN t.deliverables END
+         FROM task_submissions s JOIN tasks t ON t.id=s.task_id WHERE s.caller=?1 AND s.submission_id=?2",
     )?
     .bind(caller)
     .bind(id.to_string())
@@ -366,7 +424,8 @@ pub(crate) async fn replay(
     };
     let task: i64 = row.try_get(0).map_err(store::Error::from)?;
     let recorded: String = row.try_get(1).map_err(store::Error::from)?;
-    if recorded == fingerprint {
+    let legacy: Option<String> = row.try_get(2).map_err(store::Error::from)?;
+    if recorded == fingerprint || legacy.is_some_and(|raw| converted_replay(map, &raw, &recorded)) {
         Ok(Some(task))
     } else {
         Err(Refusal::conflict(

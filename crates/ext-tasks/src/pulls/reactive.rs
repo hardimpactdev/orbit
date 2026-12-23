@@ -55,7 +55,7 @@ const IDLE: [&str; 2] = ["extension.disabled", "source.github_app_required"];
 
 impl Ci {
     /// The first check run or commit status that finished red.
-    fn failure(&self) -> Option<FailedCheck> {
+    pub(super) fn failure(&self) -> Option<FailedCheck> {
         self.runs
             .iter()
             .find(|run| run.failed())
@@ -462,6 +462,142 @@ async fn record_named(
     }
 }
 
+/// Only publications explicitly tracked by the automated workflow may
+/// change draft status. User drafts keep their existing admission behavior.
+async fn candidate(
+    host: &Arc<dyn Host>,
+    reviews: &dyn TaskReviews,
+    repository: &Repository,
+    task: i64,
+    pull: &PullRequest,
+    draft: &crate::workflow::Draft,
+) -> HostResult<Option<PullRequest>> {
+    let project = repository.project;
+    let head = &draft.head;
+    if pull.head.sha != head.as_str()
+        || repository.author(pull).await? != Author::App
+        || !reviews
+            .branch(&**host, task)
+            .await?
+            .is_some_and(|b| b.project == project && b.name == pull.head.name)
+        || !crate::publish::already_published(task, head).await?
+    {
+        return Ok(None);
+    }
+    super::check_direct_merge_base(&**host, project, pull).await?;
+    if !draft.needs_evidence && !draft.reviewed && crate::workflow::dispatch_pending(task).await? {
+        let _lock = host.lock(TASKS, &task.to_string()).await?;
+        if crate::workflow::draft(task).await?.as_ref() == Some(draft)
+            && crate::tasks::find(task).await?.attention.is_none()
+        {
+            crate::workflow::dispatch_with_host(host, task).await?;
+        }
+    }
+    let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
+    if !ci.settled() {
+        return Ok(None);
+    }
+    // Red CI must clear the infrastructure and shared-base holds before
+    // red_ci::checks can fetch evidence for a waiting reviewer.
+    let evidence = if ci.green && draft.needs_evidence {
+        let id = pull
+            .base
+            .repo
+            .as_ref()
+            .map(|repo| repo.id)
+            .ok_or_else(outside_task)?;
+        Some(
+            host.github_review_evidence(project, id, head.clone(), ci.action_checks()?)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let lock = host.lock(TASKS, &task.to_string()).await?;
+    let Some(draft) = crate::workflow::draft(task)
+        .await?
+        .filter(|d| d.head == *head && !d.ready)
+    else {
+        return Ok(None);
+    };
+    let group = crate::tasks::find(task).await?;
+    if group.attention.is_some()
+        || group.merged_at.is_some()
+        || group.ended_at.is_some()
+        || (ci.green && draft.needs_evidence && evidence.is_none())
+    {
+        return Ok(None);
+    }
+    let live = repository.pull(pull.number).await?;
+    if live.state != "open"
+        || live.merged
+        || live.head != pull.head
+        || live.base.name != pull.base.name
+        || live.node_id != pull.node_id
+    {
+        return Ok(None);
+    }
+    if !ci.green {
+        if let Some(failed) = ci.failure() {
+            state::record_failure(project, pull.number, head, &failed).await?;
+            state::record_first_ci(task, project, pull.number, head, FirstCi::Failed(&failed))
+                .await?;
+        }
+        drop(lock);
+        super::red_ci::checks(RedCi {
+            task,
+            number: pull.number,
+            head,
+            head_branch: &pull.head.name,
+            base_branch: &pull.base.name,
+            repository,
+            repository_id: pull.base.repo.as_ref().map(|r| r.id),
+            checked: Checked::Head,
+            ci: &ci,
+        })
+        .await?;
+        return Ok(None);
+    }
+    crate::workflow::observe_ci(
+        task,
+        head,
+        crate::workflow::CiOutcome::Green,
+        evidence.as_deref(),
+    )
+    .await?;
+    if draft.needs_evidence {
+        crate::workflow::dispatch_with_host(host, task).await?;
+    }
+    state::record_first_ci(task, project, pull.number, head, FirstCi::Passed).await?;
+    if !draft.reviewed {
+        return Ok(None);
+    }
+    if crate::tasks::transaction(crate::workflow::join(task, head, None)).await? {
+        crate::workflow::dispatch_with_host(host, task).await?;
+    }
+    if !crate::workflow::draft(task)
+        .await?
+        .is_some_and(|d| d.head == *head && !d.ready)
+        || crate::tasks::find(task).await?.attention.is_some()
+        || !reviews.approved(task, head).await?
+    {
+        return Ok(None);
+    }
+    if live.mergeable == Some(false) {
+        return Ok(Some(live));
+    }
+    if let Err(refusal) = super::eligible(reviews, task, repository, &live, Some(&ci)).await {
+        if RECORDED.contains(&refusal.code) {
+            refuse(reviews, task, refusal.code).await?;
+            return Ok(None);
+        }
+        return Err(refusal);
+    }
+    let ready = super::change_draft(repository, &live, super::DraftState::Ready).await?;
+    crate::workflow::ready(task, head).await?;
+    Ok(Some(ready))
+}
+
 async fn reconcile_task(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
@@ -511,6 +647,18 @@ async fn reconcile_task(
         state::record_first_ci(task, project, number, &head, FirstCi::Failed(failed)).await?;
     }
 
+    let pull = if let Some(draft) = crate::workflow::draft(task).await?
+        && !draft.ready
+    {
+        let Some(ready) =
+            Box::pin(candidate(host, &**reviews, repository, task, &pull, &draft)).await?
+        else {
+            return Ok(false);
+        };
+        ready
+    } else {
+        pull
+    };
     // A confirmed conflict comes first, with or without `auto_merge`, and needs no CI read: a task under repair is
     // never admitted, and its repaired head clears what was recorded for this one. Tasks reads GitHub again only for the
     // conflict this read shows.
@@ -532,7 +680,7 @@ async fn reconcile_task(
     let ci = if pull.draft {
         None
     } else {
-        let ci = Ci::read(repository, head.clone()).await?;
+        let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
         if let Some(failed) = ci.failure() {
             state::record_failure(project, number, &head, &failed).await?;
             state::record_first_ci(task, project, number, &head, FirstCi::Failed(&failed)).await?;
@@ -542,12 +690,12 @@ async fn reconcile_task(
         Some(ci)
     };
 
-    // Red CI on the published head starts a fix-up round once every check on it settled, whichever check ended last;
+    // Red CI on the published head starts a fix-up round once every selected check settled, whichever check ended last;
     // so does red CI on the merge group GitHub evicted the green head from.
     let mut acted = false;
     if let Some(ci) = &ci {
         // A failed round leaves the head for a later event or tick; admission still goes on.
-        let red = red_ci(repository, &pull, task, &recorded, ci, veto).await;
+        let red = Box::pin(red_ci(repository, &pull, task, &recorded, ci, veto)).await;
         match &red {
             // The task waits for shared repairs of its base branch or for CI to run again, which its refusal says.
             Ok(Red::Held) => return Ok(false),
@@ -594,7 +742,9 @@ async fn red_ci(
     // Only a settled green head: a rerun still running may yet fail on the head itself.
     let evicted = ci.green && recorded.evicted_for_ci(&ci.head);
     let group = match recorded.evicted_group(&ci.head) {
-        Some(group) if evicted => Some(Ci::read(repository, commit(group)?).await?),
+        Some(group) if evicted => {
+            Some(Ci::read(repository, &pull.base.name, commit(group)?).await?)
+        }
         _ => None,
     };
     let (checked, read) = match (&group, evicted) {
@@ -627,8 +777,7 @@ async fn red_ci(
         repository,
         repository_id: pull.base.repo.as_ref().map(|repo| repo.id),
         checked,
-        runs: &read.runs,
-        statuses: &read.statuses,
+        ci: read,
     })
     .await
 }
@@ -858,7 +1007,7 @@ async fn reconcile_standalone(
     let head = commit(&pull.head.sha)?;
     state::observe(project, number, &head).await?;
     record_named(project, number, &head, named).await?;
-    let ci = Ci::read(repository, head.clone()).await?;
+    let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
     if let Some(failed) = ci.failure() {
         state::record_failure(project, number, &head, &failed).await?;
     }

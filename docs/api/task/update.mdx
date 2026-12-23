@@ -2,7 +2,7 @@
 title: "task:update"
 sidebarTitle: "task:update"
 openapi: "/openapi.json PATCH /api/v1/tasks/{task}"
-description: "Update a task or subtask."
+description: "Edit a task in backlog or before provisioning reserves it."
 ---
 
 Edit a task in `backlog` or correct queued work in `todo` until Orbit reserves provisioning. For example, suppose [task:show](/api/task/show) reports task 42 in `todo` with `start_waiting.position` equal to 2 in the Linux capacity queue. Correct the title in place.
@@ -21,11 +21,11 @@ To edit [objectives](/api/task/create#objectives), send the complete replacement
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
-- **Fields**: A task takes `title`, `brief`, `status`, `mode`, `objectives` or its own `deliverables`, `runner` and `blocked_by`. A subtask takes `title`, `brief`, `deliverables` and `position`. The whole update is one transaction, so a refusal changes nothing.
+- **Fields.** A task takes `title`, `brief`, `status`, `mode`, `objectives`, `runner` and `blocked_by`. Omit `objectives` to keep the current checklist. Supply a complete nonempty list to replace it.
 - **Backlog and todo.** Set `status` to `todo` to queue a start. You can edit and promote in one request. Orbit validates the resulting task, checks runner admission and records `ready_at` on the first move. Moving back to backlog withdraws the queued start. Only backlog tasks can change mode.
-- **Brief versions.** A material change to the title, brief, objectives, own deliverables or subtasks creates a version with `brief_review.state` set to `pending`. Previous verdicts remain on their versions. [Brief review](/api/task/brief-review) is optional.
+- **Brief versions.** A material change to the title, brief or objectives creates a version with `brief_review.state` set to `pending`. Previous verdicts remain on their versions. [Brief review](/api/task/brief-review) is optional.
 - **Todo checks.** Include a list item in each of `Problem`, `Expected outcome` and `Guardrails`. Resolve all `<Owner:` markers. Fenced examples do not count as headings or list items. Use [objectives](/api/task/create#objectives) alone for new work. Their commands or notes supply proof.
-- **Other supported forms.** Supply nonempty task deliverables or at least two subtasks with at least one open. Each open subtask needs deliverables and a nonempty `Slice` section. Include a command deliverable on the task or each open subtask unless the task brief has a `Proof` section with a list item.
+- **Atomic validation.** Orbit refuses `parent_id`, `subtasks`, `position` and `deliverables`, including empty or null values. A refusal leaves the task, dependencies, brief version and queue place unchanged.
 
 ### Queued edits and dependencies
 
@@ -33,7 +33,6 @@ The reservation determines which edits Orbit accepts.
 
 - **Queued tasks.** A start request, unresolved blockers or a capacity wait alone leave the task editable. After reservation, the same PATCH and [DELETE](/api/task/destroy) return `409 tasks.provisioning` even while `instance_id` is null. The only exception for a reserved top-level task is a `blocked_by`-only edit while it waits on `tasks.blocked`.
 - **`blocked_by`**: The top-level tasks, from any Project, that must complete before the task starts. It changes only in `backlog` or `todo` (`409 tasks.blocked_by_locked`), replaces the previous list, and an empty list clears it. The task itself, a subtask, an unknown task, an ID twice or a cycle is refused with `422 validation_failed`. It never changes the brief or its review. In `todo`, Orbit looks at the start again at once: it clears a resolved `blocker_ended` flag and starts the task when nothing blocks it. See [Wait for other tasks](/concepts/tasks#wait-for-other-tasks).
-- **Subtasks**: While the task is in `backlog`, a subtask changes freely. After that, only a subtask still in `todo` changes, under the todo brief contract, and it moves only within the tail of subtasks that have not started.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-update` when `tasks` is enabled.
 
 ## Flow
@@ -50,10 +49,8 @@ The reservation determines which edits Orbit accepts.
 | `409` | `tasks.provisioning` | Provisioning reserved this todo task. Read its current state before retrying or cancelling. |
 | `409` | `tasks.blocked_by_locked` | The task has left backlog and todo. |
 | `409` | `tasks.not_in_backlog` | The change is allowed only while the task is in `backlog`. |
-| `409` | `tasks.deliverables_locked` | The task has subtasks, has started, or the subtask has started. |
 | `409` | `tasks.runner_locked` | The runner changes only in `backlog` or `todo`. |
 | `422` | `validation_failed`, `validation.failed` | Unknown or invalid field, or an invalid runner. |
 | `422` | `tasks.update_required` | The body holds no change. |
 | `422` | `tasks.status_move_refused` | `task:update` moves a task only between `backlog` and `todo`. |
-| `422` | `tasks.no_subtasks`, `tasks.one_subtask`, `tasks.no_open_subtasks`, `tasks.subtask_deliverables_missing` | The task's shape does not meet the todo brief contract. |
-| `422` | `tasks.brief_invalid`, `tasks.command_deliverable_required` | A brief or the proof does not meet the todo brief contract. |
+| `422` | `tasks.brief_invalid` | The brief does not meet the todo requirements. |

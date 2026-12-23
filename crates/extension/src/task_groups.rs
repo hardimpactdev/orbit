@@ -4,7 +4,7 @@ use futures::future::BoxFuture;
 
 use crate::{Host, HostResult};
 
-/// A task group with its own review deliverable and proof in its brief.
+/// A system-authored task with a review objective and proof in its brief.
 #[derive(Debug)]
 pub struct ReadyTaskGroup {
     /// The title shown on the Tasks board.

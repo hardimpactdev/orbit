@@ -232,7 +232,7 @@ fn frame(writer: &EventWriter, id: &str, kind: &str, initial: bool, details: Val
 async fn task_instance(state: &crate::api::tests::TestState, project: i64, name: &str) -> i64 {
     let (status, task) = create(
         state,
-        json!({"project_id":project,"title":name,"brief":"Do the work"}),
+        json!({"project_id":project,"title":name,"brief":"Do the work","objectives":super::command()}),
     )
     .await;
     assert_eq!(status, 201);

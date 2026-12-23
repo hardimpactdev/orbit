@@ -43,7 +43,7 @@ async fn dispatch_failed_task(fake: &Arc<Fake>) -> (Row, Uuid) {
     let host = fake.host();
     *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(502, "conn.prompt_failed", "timed out"));
 
-    start_claimed(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id).await.unwrap();
     *fake.turn_refusal.lock().unwrap() = None;
 
     let task = tasks::find(group.id).await.unwrap();
@@ -78,7 +78,7 @@ fn delivery_receipt_file(commit: &str) -> ReceiptFile {
         json!({
             "candidate_commit": commit,
             "check_results": [{"command": "cargo test", "status": "passed"}],
-            "verification_summary": "Targeted checks passed.",
+            "objective_evidence":[{"id":"test","evidence":"Checked checkout."}], "verification_summary": "Targeted checks passed.",
         })
         .to_string(),
     )
@@ -178,6 +178,10 @@ async fn recovers_verified_commit_into_normal_check_and_independent_review_witho
     let fake = fake("awake").await;
     let host = fake.host();
     let (task, pending_request_id) = dispatch_failed_task(&fake).await;
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(pending_request_id.to_string(), delivery_receipt_file(HEAD));
     let original_prompt = fake.prompts.lock().unwrap()[0].clone();
     check::set_command(task.project_id, &json!("cargo test --locked"))
         .await
@@ -205,8 +209,8 @@ async fn recovers_verified_commit_into_normal_check_and_independent_review_witho
         .check_operation_id
         .expect("tasks.check operation started");
 
-    // No synthetic delivery receipt row in task_handoffs.
-    assert!(!store::has_handoffs(task.id).await.unwrap());
+    // The operator provided a real delivery receipt for the saved objective.
+    assert!(store::has_handoffs(task.id).await.unwrap());
 
     // Verify durable workflow & view right after recovery commits.
     let updated = tasks::find(task.id).await.unwrap();
@@ -224,7 +228,7 @@ async fn recovers_verified_commit_into_normal_check_and_independent_review_witho
     assert!(matches!(
         wf.step,
         Step::Checking {
-            handoff: RECOVERED_HANDOFF,
+            handoff: 1..,
             ref commit,
             operation: Some(op),
         } if commit.as_str() == HEAD && op == check_op
@@ -513,7 +517,7 @@ async fn refuses_recovery_for_non_initial_active_acknowledged_or_ended_states(_a
         .unwrap();
 
     // 5. Existing accepted/running turn (after `start` succeeds).
-    start_claimed(&host, task.id, None).await.unwrap();
+    start_claimed(&host, task.id).await.unwrap();
     let fresh = tasks::find(task.id).await.unwrap();
     let err = check_interactive_finish(&*host, &fresh, &input)
         .await
@@ -716,9 +720,13 @@ async fn handles_buffered_observations_and_delayed_delivery_before_and_after_rec
         .unwrap_err();
     assert_eq!(unreadable.code, "tasks.recovery_conflict");
     fake.receipts.lock().unwrap().clear();
-    check_interactive_finish(&*host, &fresh, &input)
-        .await
-        .unwrap();
+    assert_eq!(
+        check_interactive_finish(&*host, &fresh, &input)
+            .await
+            .unwrap_err()
+            .code,
+        "tasks.recovery_conflict"
+    );
 
     // 5. A matching receipt under the same handoff ID clears the conflict.
     fake.receipts
@@ -790,13 +798,7 @@ async fn handles_buffered_observations_and_delayed_delivery_before_and_after_rec
     .unwrap();
     let wf = store::workflow(task.id).await.unwrap().unwrap();
     assert!(
-        matches!(
-            wf.step,
-            Step::Checking {
-                handoff: RECOVERED_HANDOFF,
-                ..
-            }
-        ),
+        matches!(wf.step, Step::Checking { handoff: 1.., .. }),
         "late observation must not disturb Step::Checking"
     );
     gate.notify_one();
@@ -811,6 +813,10 @@ async fn refuses_recovery_when_late_acceptance_or_settlement_races_instance_chec
     let fake = fake("awake").await;
     let host = fake.host();
     let (task, pending_request_id) = dispatch_failed_task(&fake).await;
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(pending_request_id.to_string(), delivery_receipt_file(HEAD));
 
     let entered = Arc::new(Notify::new());
     let gate = Arc::new(Notify::new());
@@ -884,6 +890,10 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
     let fake = fake("awake").await;
     let host = fake.host();
     let (task, pending_request_id) = dispatch_failed_task(&fake).await;
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(pending_request_id.to_string(), delivery_receipt_file(HEAD));
     let input = recovery_input(HEAD, pending_request_id);
 
     // The node fails immediately. As in the Gateway, check_finished must wait for
@@ -991,7 +1001,7 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
     assert_eq!(normal_replay.check_operation_id, Some(op2));
 
     // `start` while checking runs must not redispatch the original implementer prompt.
-    start_claimed(&host, task.id, None).await.unwrap();
+    start_claimed(&host, task.id).await.unwrap();
     assert_eq!(
         fake.calls()
             .into_iter()
@@ -1124,7 +1134,7 @@ async fn objective_check_task_objective_recovery_requires_and_records_the_exact_
     );
     tasks_store::save(&task, Utc::now()).await.unwrap();
     let input = recovery_input(HEAD, request);
-    let mut receipt = json!({"candidate_commit":HEAD,"check_results":[],"verification_summary":"Inspected queries"});
+    let mut receipt = json!({"candidate_commit":HEAD,"check_results":[],"objective_evidence":[{"id":"test","evidence":"Checked checkout."}], "verification_summary":"Inspected queries"});
     for reports in [json!([]), json!([{"id":"other","evidence":"Inspected"}])] {
         receipt["objective_evidence"] = reports;
         fake.receipts.lock().unwrap().insert(

@@ -161,13 +161,13 @@ fn delivery(commit: &str) -> Value {
     json!({
         "candidate_commit": commit,
         "check_results": [{"command": "cargo test", "status": "passed"}],
-        "verification_summary": "Targeted checks passed.",
+        "objective_evidence":[{"id":"tests","evidence":"Verified tests"}],"verification_summary": "Targeted checks passed.",
     })
 }
 
 fn approval(commit: &str) -> Value {
     json!({
-        "verdict": "approved", "commit": commit, "blocking_findings": [],
+        "objective_evidence":[{"id":"tests","evidence":"Verified tests"}],"verdict": "approved", "commit": commit, "blocking_findings": [],
         "title": "Fix the missing Project answer", "body": "Reviewed.",
     })
 }
@@ -238,7 +238,11 @@ async fn started(app: &Application, s: &TestState, project: i64, task: &Value) -
 /// Ends the current implementer turn with a delivery of `commit` and settles its check.
 async fn deliver(app: &Application, conn: &FakeConn, instance: u64, commit: &str) -> db::Operation {
     conn.finish(instance, &conn.last(), delivery(commit)).await;
-    settle_check(app, last_check().await).await
+    let check = settle_check(app, last_check().await).await;
+    if check.status == db::Status::Succeeded {
+        super::resume_legacy_review(app, instance).await;
+    }
+    check
 }
 
 /// Delivers `commit`, then the reviewer approves it.
@@ -374,13 +378,9 @@ async fn an_unpublished_approval_is_refused_and_ineligible_requests_change_nothi
     app.scope(async || {
         let (s, project) = gateway(&app).await;
         let task = create_unqueued(&s, json!({
-            "project_id": project, "title": "Split", "brief": READY, "status": "todo", "subtasks": [
-                {"title": "First", "brief": "**Slice:** the table", "deliverables": command()},
-                {"title": "Second", "brief": "**Slice:** the page", "deliverables": command()},
-            ],
+ "project_id":project,"title":"Fix","brief":READY,"status":"todo","objectives":command(),
         })).await["id"].clone();
         let instance = started(&app, &s, project, &task).await;
-        deliver_and_approve(&app, &conn, instance, C1).await;
         deliver_and_approve(&app, &conn, instance, C2).await;
         let approval = current_approval(&task).await;
         let head = json!(C2);
@@ -398,8 +398,9 @@ async fn an_unpublished_approval_is_refused_and_ineligible_requests_change_nothi
         })).await;
         assert!(is_error && result["error"]["code"] == "tasks.pull_request_not_open", "{result}");
 
+        let historical = super::historical_child(&task, 1).await;
         let slices = show(&s, &task).await["subtasks"].clone();
-        let subtask = &slices[0]["id"];
+        let subtask = &historical;
         let (status, body) = request(&s, subtask, &head, F1, Uuid::new_v4()).await;
         assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.subtask_lifecycle"), "{body}");
         let (status, body) = request(&s, &json!(999_999), &head, F1, Uuid::new_v4()).await;
@@ -497,7 +498,7 @@ async fn a_published_approval_is_offered_while_asleep_and_refused_while_ineligib
     app.scope(async || {
         let (s, project) = gateway(&app).await;
         let task = create_unqueued(&s, json!({
-            "project_id": project, "title": "Fix", "status": "todo", "brief": READY, "deliverables": command(),
+            "project_id": project, "title": "Fix", "status": "todo", "brief": READY, "objectives":command(),
         })).await["id"].clone();
         let instance = started(&app, &s, project, &task).await;
         deliver_and_approve(&app, &conn, instance, C1).await;

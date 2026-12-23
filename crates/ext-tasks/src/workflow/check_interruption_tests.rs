@@ -7,16 +7,9 @@ use super::*;
 
 /// Task `group` checks `HEAD` under the check Operation `operation`, which ended before the restart.
 async fn checking(group: &Row, operation: Uuid) {
-    let mut workflow = queue(
-        group,
-        group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Fix it.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(group, Role::Implementer, None, "Fix it.")
+        .await
+        .unwrap();
     workflow.step = Step::Checking {
         handoff: 1,
         commit: commit(HEAD),
@@ -160,22 +153,11 @@ async fn consecutive_restarts_keep_sending_the_first_checks_order(_app: Applicat
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    let mut workflow = queue(
-        &group,
-        &group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Fix it.",
-    )
-    .await
-    .unwrap();
-    workflow.step = Step::Checking {
-        handoff: 1,
-        commit: commit(HEAD),
-        operation: None,
-    };
+    let workflow = queue(&group, Role::Implementer, None, "Fix it.")
+        .await
+        .unwrap();
     store::save(group.id, &workflow).await.unwrap();
+    crate::workflow::review_guard_tests::deliver(group.id, "delivery", &commit(HEAD)).await;
 
     // A new check sends its own Operation's next order.
     let _first_gate = gate_next_check(&fake);
@@ -221,6 +203,13 @@ async fn consecutive_restarts_keep_sending_the_first_checks_order(_app: Applicat
         .await
         .unwrap();
     assert_eq!(kept, Some(1));
+    wait_for_publication().await;
+    assert!(fake.calls().ends_with(&[
+        "export_task_branch",
+        "push_task_branch",
+        "ready_task_pull_request",
+        "task_turn"
+    ]));
     assert_eq!(
         fake.calls()
             .into_iter()
@@ -276,16 +265,9 @@ async fn another_hold_stays_untouched_by_an_interrupted_check(_app: Application)
 /// Task `group` waits in the check of delivery 1 at `HEAD` for its setup recovery `count`, as a setup failure leaves
 /// it while the Gateway's recovery timer runs.
 async fn awaiting_setup_recovery(group: &Row, count: u8) {
-    let mut workflow = queue(
-        group,
-        group,
-        TaskOrchestration::default(),
-        Role::Implementer,
-        None,
-        "Fix it.",
-    )
-    .await
-    .unwrap();
+    let mut workflow = queue(group, Role::Implementer, None, "Fix it.")
+        .await
+        .unwrap();
     workflow.step = Step::Checking {
         handoff: 1,
         commit: commit(HEAD),

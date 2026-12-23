@@ -135,13 +135,12 @@ async fn annotator_reservation_a_late_merge_of_an_earlier_task_keeps_its_success
     // The successor took the Project after the earlier task gave it back.
     let successor = tasks_store::insert(
         &tasks_store::New {
+            parent: None,
             objectives: None,
             project_id: group.project_id,
-            parent: None,
             title: "Annotations",
             brief: "Work the annotations.",
             status: "backlog",
-            deliverables: None,
             issue: None,
             runner: None,
             mode: None,

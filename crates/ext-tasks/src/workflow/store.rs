@@ -8,7 +8,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::{Agent, AgentState, Role, Workflow};
 use crate::{
-    model::{AgentScope, AttentionReason, TaskStatus},
+    model::{AttentionReason, TaskStatus},
     receipt::{Delivery, Review},
     store::{sql, ts},
 };
@@ -84,16 +84,7 @@ pub(super) async fn save(task: i64, workflow: &Workflow) -> HostResult<()> {
     Ok(())
 }
 
-pub(super) async fn agent_for(
-    task: i64,
-    work: i64,
-    role: Role,
-    scope: AgentScope,
-) -> HostResult<i64> {
-    let scope_id = match scope {
-        AgentScope::PerSubtask => work,
-        AgentScope::PerTaskGroup => task,
-    };
+pub(super) async fn agent_for(task: i64, role: Role) -> HostResult<i64> {
     let project = crate::tasks::find(task).await?.project_id;
     // A queued agent can still be waiting for a wake. Its provisional choice
     // becomes a concrete launch selection only when roles::freeze records the request.
@@ -103,9 +94,9 @@ pub(super) async fn agent_for(
             ON CONFLICT (task_id, scope_id, role) DO UPDATE SET state = 'idle', attention_reason = NULL, attention_message = NULL
             RETURNING id")?
         .bind(task)
-        .bind(scope_id)
+        .bind(task)
         .bind(role.as_str())
-        .bind(scope.as_str())
+        .bind("per_task_group")
         .bind(&selection.provider)
         .bind(&selection.model)
         .bind(selection.effort.as_deref().unwrap_or_default())
@@ -274,7 +265,7 @@ pub(super) async fn agent_attention(
         return Ok(None);
     };
     let reason: String = row.try_get(0).map_err(crate::database_error)?;
-    let reason = reason.parse().map_err(invalid_record)?;
+    let reason = AttentionReason::stored(&reason).map_err(invalid_record)?;
     Ok(Some((
         reason,
         row.try_get(1).map_err(crate::database_error)?,
@@ -296,13 +287,12 @@ pub(crate) async fn stop(task: i64) -> HostResult<()> {
     Ok(())
 }
 
-pub(super) async fn progress(task: i64, work: i64, status: TaskStatus) -> HostResult<()> {
-    sql("UPDATE tasks
-         SET status = ?3, started_at = coalesce(started_at, ?4), updated_at = ?4,
-             ended_at = CASE WHEN id = ?2 AND ?3 = 'completed' THEN ?4 ELSE ended_at END
-         WHERE id = ?1 OR id = ?2")?
+pub(super) async fn progress(task: i64, status: TaskStatus) -> HostResult<()> {
+    sql(
+        "UPDATE tasks SET status=?2, started_at=coalesce(started_at,?3), updated_at=?3
+         WHERE id=?1 AND parent_id IS NULL",
+    )?
     .bind(task)
-    .bind(work)
     .bind(status.as_str())
     .bind(ts(Utc::now()))
     .statement()
@@ -351,13 +341,14 @@ pub(super) async fn handoff(
     receipt: Receipt<'_>,
 ) -> HostResult<i64> {
     // Check the saved task again at the write boundary, including explicit recovery.
-    let mut items = crate::tasks::find(task)
-        .await?
+    let mut group = crate::tasks::find(task).await?;
+    let items = group
         .objectives
-        .unwrap_or_default();
+        .as_mut()
+        .ok_or_else(|| invalid_record("missing task objectives"))?;
     match receipt {
-        Receipt::Delivery(delivery) => delivery.validate_objectives(&items),
-        Receipt::Review(review) => review.validate_objectives(&items),
+        Receipt::Delivery(delivery) => delivery.validate_objectives(items),
+        Receipt::Review(review) => review.validate_objectives(items),
     }
     .map_err(invalid_record)?;
     let (kind, commit, json) = receipt.encoded()?;
@@ -374,14 +365,14 @@ pub(super) async fn handoff(
         .scalar::<i64>()
         .await.map_err(crate::database_error)?
         .ok_or_else(|| invalid_record("missing handoff ID"))?;
-    if matches!(receipt, Receipt::Delivery(_)) && !items.is_empty() {
+    if matches!(receipt, Receipt::Delivery(_)) {
         // Coverage was exact. Persist progress in the handoff transaction, never on a review.
-        for item in &mut items {
+        for item in items.iter_mut() {
             item.checked = true;
         }
         sql("UPDATE tasks SET objectives = ?2 WHERE id = ?1")?
             .bind(task)
-            .bind(crate::store::objectives_text(Some(&items)))
+            .bind(crate::store::objectives_text(Some(items)))
             .update()
             .await
             .map_err(crate::database_error)?;
@@ -391,40 +382,20 @@ pub(super) async fn handoff(
 
 /// The latest verdict on `commit` in this piece of work: an approval or a change request. A blocked review is no
 /// verdict on the commit, so it is skipped.
-pub(super) async fn review(task: i64, work: i64, commit: &Commit) -> HostResult<Review> {
-    let text = sql("SELECT receipt FROM task_handoffs
-                    WHERE task_id = ?1 AND work_id = ?2 AND kind = 'review' AND commit_sha = ?3
-                      AND coalesce(json_extract(receipt, '$.verdict'), '') <> 'blocked'
-                    ORDER BY id DESC LIMIT 1")?
+pub(super) async fn review(task: i64, commit: &Commit) -> HostResult<Review> {
+    let text = sql("SELECT h.receipt FROM task_handoffs h
+                    LEFT JOIN task_workflows w ON w.task_id=h.task_id
+                    WHERE h.task_id=?1 AND h.kind='review' AND h.commit_sha=?2
+                      AND coalesce(json_extract(w.state,'$.review.migrated')=json_array(h.work_id,h.id), h.work_id=h.task_id)
+                      AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'
+                    ORDER BY h.id DESC LIMIT 1")?
     .bind(task)
-    .bind(work)
     .bind(commit.as_str())
     .scalar::<String>()
     .await
     .map_err(crate::database_error)?
     .ok_or_else(|| invalid_record("missing review receipt for the checked commit"))?;
     serde_json::from_str(&text).map_err(invalid_record)
-}
-
-/// The latest approved commit of each piece of work in task `task`, oldest approval first.
-pub(super) async fn approvals(task: i64) -> HostResult<Vec<(i64, Commit)>> {
-    let rows = sql("SELECT work_id, commit_sha FROM task_handoffs
-                    WHERE task_id = ?1 AND kind = 'review' AND json_extract(receipt, '$.verdict') = 'approved'
-                    ORDER BY id")?
-    .bind(task)
-    .select()
-    .await
-    .map_err(crate::database_error)?;
-    let mut approvals: Vec<(i64, Commit)> = Vec::new();
-    for row in &rows {
-        let work: i64 = row.try_get(0).map_err(crate::database_error)?;
-        let sha: String = row.try_get(1).map_err(crate::database_error)?;
-        let commit =
-            Commit::parse(&sha).ok_or_else(|| invalid_record("invalid approved commit"))?;
-        approvals.retain(|(other, _)| *other != work);
-        approvals.push((work, commit));
-    }
-    Ok(approvals)
 }
 
 /// A bound task keeps its actual runner even if its Project changes placement.

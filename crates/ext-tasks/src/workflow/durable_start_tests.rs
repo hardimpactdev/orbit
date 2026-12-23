@@ -25,13 +25,12 @@ async fn task(status: &str, name: &str) -> i64 {
     .unwrap();
     let id = tasks_store::insert(
         &tasks_store::New {
-            objectives: None,
-            project_id: 1,
             parent: None,
+            objectives: Some(&[crate::objective::review("look","Check totals.")]),
+            project_id: 1,
             title: "Work",
             brief: "## Problem\n- Fix checkout\n## Expected outcome\n- Works\n## Guardrails\n- Keep cart\n## Proof\n- Check totals",
             status,
-            deliverables: Some(&[crate::deliverable::Deliverable::Review { id: "look".into(), description: "Check totals.".into() }]),
             issue: None,
             runner: None,
             mode: None,
@@ -170,7 +169,7 @@ async fn a_running_task_with_an_instance_and_no_workflow_is_flagged_and_task_sta
     assert_eq!(tasks_store::stranded().await.unwrap(), Vec::<i64>::new());
 
     // `task:start` queues and sends the first turn; its acceptance clears the flag.
-    start_claimed(&host, stranded, None).await.unwrap();
+    start_claimed(&host, stranded).await.unwrap();
     let (prompts, request_ids) = (
         fake.prompts.lock().unwrap().clone(),
         fake.request_ids.lock().unwrap().len(),
@@ -330,7 +329,7 @@ async fn a_revoked_credential_holds_the_first_turn_until_an_operator_reissues_it
     orbit_ext_ai_router::InstanceCredentials::reissue(&*host, INSTANCE)
         .await
         .unwrap();
-    start_claimed(&host, id, None).await.unwrap();
+    start_claimed(&host, id).await.unwrap();
     assert_eq!(*fake.request_ids.lock().unwrap(), [request_id]);
     assert!(tasks::find(id).await.unwrap().attention.is_none());
 }
@@ -462,53 +461,16 @@ async fn a_follow_up_turn_refused_for_its_credential_is_sent_by_replaying_task_t
     assert!(fake.prompts.lock().unwrap()[0].starts_with("PROOF-EDIT-B"));
 }
 
-const SLICE: &str = "**Slice:** the checkout page";
-
-/// A `todo` task of two subtasks with its start requested, its brief unreviewed: a start that is about to
-/// bind its copy.
-async fn queued_group() -> (i64, i64) {
+async fn queued_task() -> i64 {
     let id = task("todo", NAME).await;
-    tasks_store::sql("UPDATE tasks SET deliverables=NULL WHERE id=?1")
-        .unwrap()
-        .bind(id)
-        .statement()
-        .await
-        .unwrap();
-    let mut subtasks = Vec::new();
-    for position in 1..=2 {
-        subtasks.push(
-            tasks_store::insert(
-                &tasks_store::New {
-                    objectives: None,
-                    project_id: 1,
-                    parent: Some((id, position)),
-                    title: "Part",
-                    brief: SLICE,
-                    status: "todo",
-                    deliverables: Some(&[crate::deliverable::Deliverable::Review {
-                        id: "look".into(),
-                        description: "Reads well.".into(),
-                    }]),
-                    issue: None,
-                    runner: None,
-                    mode: None,
-                    ready_at: None,
-                },
-                Utc::now(),
-            )
-            .await
-            .unwrap(),
-        );
-    }
-    crate::brief_review::record(id, Utc::now()).await.unwrap();
     tasks_store::request_start(id, Utc::now()).await.unwrap();
-    (id, subtasks[1])
+    id
 }
 
 #[laravel::test(app = app)]
 async fn queued_task_edit_final_fence_rechecks_lint_before_first_turn(_app: Application) {
     let _fake = fake("awake").await;
-    let (id, subtask) = queued_group().await;
+    let id = queued_task().await;
     // Admission passes without a verdict.
     let group = tasks::find(id).await.unwrap();
     crate::lifecycle::check_start(&group, None).await.unwrap();
@@ -518,13 +480,11 @@ async fn queued_task_edit_final_fence_rechecks_lint_before_first_turn(_app: Appl
         .version
         .unwrap();
 
-    // While the copy is being made, a subtask edit commits: a new brief version no one approved.
-    tasks::update(
-        subtask,
-        &json!({"brief": format!("{SLICE}, with the totals")}),
-    )
-    .await
-    .unwrap();
+    // Simulate a changed snapshot between admission and binding.
+    let mut changed = group.clone();
+    changed.title = "Renamed".into();
+    tasks_store::save(&changed, Utc::now()).await.unwrap();
+    crate::brief_review::record(id, Utc::now()).await.unwrap();
     let review = crate::brief_review::state(id).await.unwrap();
     assert_eq!((review.version, review.approved()), (Some(read + 1), false));
 
@@ -584,14 +544,17 @@ async fn queued_task_edit_final_fence_rechecks_lint_before_first_turn(_app: Appl
 async fn brief_review_running_task_recovery_needs_no_fresh_approval(_app: Application) {
     let fake = fake("awake").await;
     let host = fake.host();
-    let (id, subtask) = queued_group().await;
+    let id = queued_task().await;
     crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
         .await
         .unwrap();
-    // A todo subtask of a running task still changes: the brief moves to a version no one approved.
-    tasks::update(subtask, &json!({"title": "Part, renamed"}))
-        .await
-        .unwrap();
+    assert_eq!(
+        tasks::update(id, &json!({"title":"Late"}))
+            .await
+            .unwrap_err()
+            .code,
+        "tasks.not_in_backlog"
+    );
     assert!(!crate::brief_review::state(id).await.unwrap().approved());
 
     // Recovery of the running task goes on: its start is admitted and the saved first turn is resent after a restart.
@@ -669,7 +632,7 @@ async fn queued_task_edit_save_and_start_recovered_once(_app: Application) {
             "project_id": 1,
             "title": "Work",
             "brief": "## Problem\n- Broken checkout.\n## Expected outcome\n- Works.\n## Guardrails\n- Preserve cart.\n## Proof\n- Inspect cart.",
-            "deliverables": [{"id": "look", "type": "review", "description": "Reads well."}],
+ "objectives":[crate::objective::review("look","Reads well.")],
             "submission_id": "0193f6d2-7a41-7c3e-9a55-3f1c2b7d8e91",
             "start": true,
         }),
@@ -825,12 +788,12 @@ async fn fencing_a_stale_attempt_moves_no_workflow_on(_app: Application) {
     let stale = crate::lifecycle::claim_for_test(id).await;
     let owner = crate::lifecycle::claim_for_test(id).await;
 
-    let refused = start(&host, id, None, &stale).await.unwrap_err();
+    let refused = start(&host, id, &stale).await.unwrap_err();
     assert_eq!(refused.code, crate::lifecycle::ATTEMPT_SUPERSEDED);
     assert!(store::workflow(id).await.unwrap().is_none());
     assert!(!fake.calls().contains(&"task_turn"));
 
-    start(&host, id, None, &owner).await.unwrap();
+    start(&host, id, &owner).await.unwrap();
     assert!(store::workflow(id).await.unwrap().is_some());
 }
 
@@ -1017,25 +980,25 @@ async fn queued_task_edit_reservation_wins_while_clone_is_in_flight(_app: Applic
 }
 
 #[laravel::test(app = app)]
-async fn queued_task_edit_single_child_cannot_be_edited_or_bound(_app: Application) {
+async fn queued_task_edit_missing_objectives_cannot_be_edited_or_bound(_app: Application) {
     let _fake = fake("awake").await;
-    let (id, child) = queued_group().await;
-    tasks_store::sql("DELETE FROM tasks WHERE id=?1")
+    let id = queued_task().await;
+    tasks_store::sql("UPDATE tasks SET objectives=NULL WHERE id=?1")
         .unwrap()
-        .bind(child)
+        .bind(id)
         .statement()
         .await
         .unwrap();
     let refusal = crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
         .await
         .unwrap_err();
-    assert_eq!(refusal.code, "tasks.one_subtask");
+    assert_eq!(refusal.code, "validation_failed");
     assert!(store::workflow(id).await.unwrap().is_none());
     tasks_store::release_reservation(id).await.unwrap();
     let before = tasks::show(id).await.unwrap();
     let refusal = tasks::update(id, &json!({"title":"Rejected"}))
         .await
         .unwrap_err();
-    assert_eq!(refusal.code, "tasks.one_subtask");
+    assert_eq!(refusal.code, "validation_failed");
     assert_eq!(tasks::show(id).await.unwrap(), before);
 }
