@@ -12,8 +12,8 @@ pub use chromium::{
     VerifiedChromiumRelease,
 };
 pub use signing::{
-    ArtifactDownloadError, DownloadedArtifactZip, PolarRevalidation, ProductContract,
-    ProductDiscovery, SigningInspection, SigningProduct, SigningSettledWatermarks,
+    ArtifactDownloadError, CiPipelineContract, DownloadedArtifactZip, PolarRevalidation,
+    ProductContract, ProductDiscovery, SigningInspection, SigningProduct, SigningSettledWatermarks,
     SigningVerificationError, SigningWatermark, VerifiedCiSigningInput,
     evaluate_commander_ios_revalidation,
 };

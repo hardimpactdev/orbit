@@ -149,6 +149,8 @@ pub struct Node {
     pub settings: orbit_proto::RoleSettings,
     /// When the node last went offline, persisted across Hub restarts; `None` while online or before the first disconnect.
     pub offline_since: Option<DateTime<Utc>>,
+    /// Lowercase `[a-z0-9-]{1,32}` tags used by release pipeline node selectors (e.g. `canary`, `workstation`).
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -371,11 +373,12 @@ fn node_row(r: &Row) -> Result<Node> {
         lan_ip: r.try_get(11)?,
         dns_server_override: r.try_get(12)?,
         offline_since: opt_time(r, 13)?,
+        tags: json(r, 14)?,
     })
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -392,7 +395,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override, offline_since, tags FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)

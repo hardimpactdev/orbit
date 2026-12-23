@@ -1283,22 +1283,24 @@ fn extract_meta_from_json_rejects_cef_binding_on_station() {
     )
     .expect("cef binding");
 
+    let station_spec = ManagedAppSpec::from_builtin(ApprovedMacApp::Station);
+    let commander_spec = ManagedAppSpec::from_builtin(ApprovedMacApp::Commander);
     let station_ok = json!({
         "release_version": "0.8.1",
     });
-    let meta = extract_meta_from_json(ApprovedMacApp::Station, &station_ok)
+    let meta = extract_meta_from_json(&station_spec, &station_ok)
         .expect("station meta without CEF must parse");
     assert_eq!(meta.release_version, "0.8.1");
     assert_eq!(meta.bundle_id, "com.nckrtl.conn-server");
     let mut harmonized = station_ok;
     harmonized["bundle_id"] = json!("dev.hardimpact.conn.server");
     assert_eq!(
-        extract_meta_from_json(ApprovedMacApp::Station, &harmonized)
+        extract_meta_from_json(&station_spec, &harmonized)
             .unwrap()
             .bundle_id,
         "dev.hardimpact.conn.server"
     );
-    assert!(extract_meta_from_json(ApprovedMacApp::Commander, &harmonized).is_none());
+    assert!(extract_meta_from_json(&commander_spec, &harmonized).is_none());
     assert!(meta.expected_cef_runtime.is_none());
 
     let station_with_cef = json!({
@@ -1306,7 +1308,7 @@ fn extract_meta_from_json_rejects_cef_binding_on_station() {
         "signed_cef_runtime": cef,
     });
     assert!(
-        extract_meta_from_json(ApprovedMacApp::Station, &station_with_cef).is_none(),
+        extract_meta_from_json(&station_spec, &station_with_cef).is_none(),
         "Station metadata with signed_cef_runtime must be rejected"
     );
 }
@@ -2194,4 +2196,241 @@ async fn skips_pass_without_marking_failed_when_signing_team_id_unavailable(app:
     assert!(r2.errors.is_empty(), "errors: {:?}", r2.errors);
     assert_eq!(r2.installed, vec![POLAR_HOST]);
     assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_without_regressing_builtins(
+    app: Application,
+) {
+    use orbit_gateway_core::release_pipelines::{
+        NodeSelector, PipelineDelivery, PipelineKind, PipelineSigning, PipelineSource,
+        PipelineStorage, ReleasePipeline, upsert_release_pipeline,
+    };
+    use orbit_proto::macos_signing::TargetId;
+
+    let seen_orders: Arc<Mutex<Vec<(String, AppInstallOrder)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_orders);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        seen_c
+            .lock()
+            .expect("seen")
+            .push((order.app.as_str().to_owned(), order.clone()));
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
+
+    // Register a configured external `acme-app` pipeline targeting `workstation` tagged Macs.
+    let pipeline = ReleasePipeline {
+        id: TargetId::parse("acme-app").expect("id"),
+        kind: PipelineKind::MacosApp,
+        enabled: true,
+        source: PipelineSource {
+            repository: "acme/desktop-app".into(),
+            branch: "main".into(),
+            workflow_path: ".github/workflows/release.yml".into(),
+            gate_jobs: vec!["Required checks".into()],
+            build_job: "Build Acme".into(),
+            attest_job: "Attest Acme".into(),
+            verify_job: "Verify Acme".into(),
+            verify_steps: vec!["Verify build provenance attestation".into()],
+            verified_artifact_prefix: "acme-verified".into(),
+            stage_artifact_prefix: None,
+            unpinned_bootstrap_step: None,
+            build_job_implies_signing_intent: true,
+            build_after_checks_verdict: true,
+            allowed_build_runner_labels: vec![],
+            max_inner_payload_bytes: None,
+        },
+        signing: Some(PipelineSigning {
+            target_id: TargetId::parse("acme-app").expect("signing target"),
+            node_selector: NodeSelector::default(),
+            commit_plist_key: Some("AcmeSourceCommit".into()),
+            helpers: vec![],
+            identifier: None,
+        }),
+        storage: Some(PipelineStorage {
+            artifact_key: "macos/acme-app".into(),
+            archive_filename: "acme-app-macos-arm64.zip".into(),
+            max_releases: Some(3),
+        }),
+        delivery: Some(PipelineDelivery {
+            enabled: true,
+            target_id: TargetId::parse("acme-app").expect("delivery target"),
+            scope: MacAppInstallScope::UserApplications,
+            node_selector: NodeSelector {
+                capability: Some("macos.app_install".into()),
+                platform: Some("macos".into()),
+                names: vec![],
+                tags: vec!["workstation".into()],
+            },
+            restart_if_running: true,
+        }),
+        ios_delivery: None,
+    };
+    upsert_release_pipeline(&pipeline)
+        .await
+        .expect("upsert acme-app pipeline");
+
+    // Publish signed `acme-app` release + signing operation metadata, AND a built-in Commander release.
+    let acme_sign_op = operations::record(
+        SIGNING_HOST,
+        action::MACOS_APP_SIGN,
+        json!({
+            "bundle": "acme-app",
+            "bundle_id": "com.example.acme",
+            "release_version": "1.2.0",
+            "source_commit": COMMIT_V1,
+        }),
+    )
+    .await
+    .expect("record acme sign op");
+    let mut finished_acme = acme_sign_op.clone();
+    finished_acme.status = Status::Succeeded;
+    finished_acme.finished_at = Some(t0);
+    db::finish_operation(&finished_acme)
+        .await
+        .expect("finish acme sign op");
+    let acme_key = ArtifactKey::macos("acme-app").expect("key");
+    let acme_paths = acme_key
+        .object_paths(COMMIT_V1, "acme-app-macos-arm64.zip")
+        .expect("paths");
+    let acme_sign_op_id = acme_sign_op.id.to_string();
+    storage_config::record_publication(&NewPublication {
+        artifact_key: &acme_key.as_str(),
+        revision: COMMIT_V1,
+        s3_prefix: &acme_paths.prefix,
+        archive_filename: "acme-app-macos-arm64.zip",
+        archive_sha256: ARCHIVE_SHA_V1,
+        archive_bytes: 12_000_000,
+        signing_operation_id: Some(&acme_sign_op_id),
+        published_at: t0,
+    })
+    .await
+    .expect("record acme publication");
+
+    publish_commander_release(COMMIT_V2, "0.9.5", ARCHIVE_SHA_V2, 50_000_000, t0).await;
+
+    // Node 1: `workstation-mac` — tagged `workstation`, advertises BOTH `acme-app` and `commander`.
+    setup_macos_node(
+        &gateway,
+        &agent,
+        "workstation-mac",
+        "10.44.0.41",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    db::node_settings::set_tags("workstation-mac", &["workstation".into()])
+        .await
+        .expect("tag workstation-mac");
+    gateway.node_states.record_known_roles(
+        "workstation-mac",
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec!["macos.app_install".into()],
+            apple_signing_team_id: None,
+            apple_signing_targets: vec![],
+            app_install_targets: vec!["acme-app".into(), "commander".into()],
+        },
+    );
+
+    // Node 2: `other-mac` — tagged `workstation` but does NOT advertise `acme-app` (only `commander`).
+    setup_macos_node(
+        &gateway,
+        &agent,
+        "other-mac",
+        "10.44.0.42",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    db::node_settings::set_tags("other-mac", &["workstation".into()])
+        .await
+        .expect("tag other-mac");
+    gateway.node_states.record_known_roles(
+        "other-mac",
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec!["macos.app_install".into()],
+            apple_signing_team_id: None,
+            apple_signing_targets: vec![],
+            app_install_targets: vec!["commander".into()],
+        },
+    );
+
+    // Node 3: `untagged-mac` — advertises `acme-app` but does NOT carry the `workstation` tag.
+    setup_macos_node(
+        &gateway,
+        &agent,
+        "untagged-mac",
+        "10.44.0.43",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    gateway.node_states.record_known_roles(
+        "untagged-mac",
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec!["macos.app_install".into()],
+            apple_signing_team_id: None,
+            apple_signing_targets: vec![],
+            app_install_targets: vec!["acme-app".into()],
+        },
+    );
+
+    let report = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+
+    // `acme-app` must be delivered STRICTLY to `workstation-mac` (and NOT `other-mac` or `untagged-mac`).
+    let acme_report = report.pipelines.get("acme-app").expect("acme-app report");
+    assert_eq!(acme_report.installed, vec!["workstation-mac"]);
+    assert!(
+        macos_app_deliveries::get("workstation-mac", "acme-app")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        macos_app_deliveries::get("other-mac", "acme-app")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        macos_app_deliveries::get("untagged-mac", "acme-app")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Built-in `commander` continues delivering cleanly to both nodes advertising `commander`.
+    let cmd_report = report
+        .apps
+        .get(&ApprovedMacApp::Commander)
+        .expect("commander report");
+    let mut cmd_installed = cmd_report.installed.clone();
+    cmd_installed.sort();
+    assert_eq!(cmd_installed, vec!["other-mac", "workstation-mac"]);
+
+    // Verify wire AppInstallOrder for `acme-app` carries zero local paths or launchd labels.
+    let orders = seen_orders.lock().expect("orders");
+    let acme_order = orders
+        .iter()
+        .find(|(id, _)| id == "acme-app")
+        .map(|(_, o)| o)
+        .expect("acme-app wire order");
+    assert_eq!(acme_order.expected_bundle_id, "com.example.acme");
+    assert_eq!(acme_order.expected_team_id, TRUSTED_TEAM_ID);
+    assert_eq!(
+        acme_order.install_scope,
+        MacAppInstallScope::UserApplications
+    );
+    assert!(acme_order.restart_if_running);
 }

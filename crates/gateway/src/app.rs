@@ -243,6 +243,7 @@ pub fn serve(
         .booted(async move |app| {
             check_key()?;
             migrate().await?;
+            orbit_gateway_core::release_pipelines::import_configured_file_on_startup().await;
             let rotated = crate::db::secrets::reencrypt().await?;
             if rotated > 0 {
                 tracing::info!(
@@ -1775,6 +1776,9 @@ mod tests {
                 "DROP TABLE hub_egress",
                 "ALTER TABLE projects DROP COLUMN egress_allow_domains",
                 "DELETE FROM migrations WHERE migration = '2026_12_21_180000_egress_allow_domains'",
+                "DROP TABLE release_pipelines",
+                "ALTER TABLE nodes DROP COLUMN tags",
+                "DELETE FROM migrations WHERE migration = '2026_12_23_000000_release_pipelines_and_node_tags'",
                 // A Gateway from before Project target metadata: no external domain or bundle ID tables.
                 "DROP TABLE project_external_domains",
                 "DROP TABLE project_app_bundle_ids",

@@ -437,6 +437,7 @@ async fn update(
             "wireguard_public_key",
             "settings",
             "dns_server_override",
+            "tags",
         ],
     )?;
     update_node(&state, &caller, &node, body).await
@@ -467,7 +468,7 @@ async fn update_node(
     if body.is_empty() {
         return Err(ApiError::validation(
             "body",
-            "The request body must contain at least one of name, platform, lan_ip, wireguard_ip, wireguard_public_key, settings, or dns_server_override.",
+            "The request body must contain at least one of name, platform, lan_ip, wireguard_ip, wireguard_public_key, settings, dns_server_override, or tags.",
         ));
     }
     let requested_name = string(&body, "name")?;
@@ -556,6 +557,24 @@ async fn update_node(
         Some(raw) => {
             let next = apply_settings_patch(&current, platform.unwrap_or(&current.platform), raw)?;
             (next != current.settings).then_some(next)
+        }
+    };
+    let tags = match body.get("tags") {
+        None => None,
+        Some(raw) => {
+            let arr = raw.as_array().ok_or_else(|| {
+                ApiError::validation("tags", "The tags field must be an array of strings.")
+            })?;
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let tag = item.as_str().ok_or_else(|| {
+                    ApiError::validation("tags", "Every entry in tags must be a string.")
+                })?;
+                parsed.push(tag.to_owned());
+            }
+            let normalized = orbit_gateway_core::release_pipelines::validate_node_tags(&parsed)
+                .map_err(|err| ApiError::validation("tags", err.to_string()))?;
+            (normalized != current.tags).then_some(normalized)
         }
     };
     if let Some(n) = name
@@ -756,7 +775,8 @@ async fn update_node(
         && settings.is_none()
         && address.is_none()
         && lan_ip.is_none()
-        && resolver.is_none();
+        && resolver.is_none()
+        && tags.is_none();
     let mut committed_lan_ip_none =
         lan_ip.map_or_else(|| current.lan_ip.is_none(), |next| next.is_none());
     let router_refresh = super::transaction(async || {
@@ -826,7 +846,11 @@ async fn update_node(
             && key.is_none()
             && fresh_settings.is_none()
             && address.is_none()
-            && lan_ip.is_none();
+            && lan_ip.is_none()
+            && tags.is_none();
+        if let Some(next_tags) = &tags {
+            sdb::set_tags(&fresh.name, next_tags).await?;
+        }
         if let Some(next) = &fresh_settings {
             sdb::set_settings(&fresh.name, next).await?;
             if fresh.platform == "macos"

@@ -366,7 +366,8 @@ fn verified_candidate(
     let contract = product.contract();
     let now = Utc::now();
     VerifiedCiSigningInput {
-        product,
+        pipeline_id: product.id().into(),
+        product: Some(product),
         repository: APPROVED_REPOSITORY.into(),
         repository_id: 1_486_801_149,
         source_commit: commit.into(),
@@ -694,20 +695,22 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             let gateway = state(&app1).await;
             register_mini_baseline(&gateway).await;
 
-            let inspection = SigningInspection {
-                branch_head: COMMIT_1.into(),
-                main_commits: vec![
+            let inspection = SigningInspection::new(
+                COMMIT_1.into(),
+                vec![
                     COMMIT_1.into(),
                     TRUSTED_BASELINE_SIGNER_COMMIT.into(),
                     OLD_AGENT.into(),
                 ],
-                agent_station: ProductDiscovery::Candidate(station_cand_1.clone()),
-                darwin_technician: ProductDiscovery::Candidate(tech_cand_1.clone()),
-                commander: ProductDiscovery::None,
-                orbit_app: ProductDiscovery::None,
-                remote_control: ProductDiscovery::None,
-                commander_ios: ProductDiscovery::None,
-            };
+            )
+            .with_discovery(
+                SigningProduct::AgentStation.id(),
+                ProductDiscovery::Candidate(station_cand_1.clone()),
+            )
+            .with_discovery(
+                SigningProduct::DarwinTechnician.id(),
+                ProductDiscovery::Candidate(tech_cand_1.clone()),
+            );
             let downloads = Arc::new(AtomicUsize::new(0));
             let downloads_cb = Arc::clone(&downloads);
             let outcome = reconcile(
@@ -719,7 +722,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 || async { Ok(true) },
                 |cand, dir| {
                     downloads_cb.fetch_add(1, Ordering::SeqCst);
-                    let bytes = match cand.product {
+                    let bytes = match cand.product.expect("builtin product") {
                         SigningProduct::AgentStation => station_zip_1.clone(),
                         SigningProduct::DarwinTechnician => tech_zip_1.clone(),
                         SigningProduct::Commander => unreachable!("no Commander in this test"),
@@ -853,16 +856,12 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                 9101,
                 &station_zip_rebuilt,
             );
-            let rebuilt_inspection = SigningInspection {
-                branch_head: COMMIT_1.into(),
-                main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
-                agent_station: ProductDiscovery::Candidate(station_cand_rebuilt),
-                darwin_technician: ProductDiscovery::None,
-                commander: ProductDiscovery::None,
-                orbit_app: ProductDiscovery::None,
-                remote_control: ProductDiscovery::None,
-                commander_ios: ProductDiscovery::None,
-            };
+            let rebuilt_inspection =
+                SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into(), OLD_AGENT.into()])
+                    .with_discovery(
+                        SigningProduct::AgentStation.id(),
+                        ProductDiscovery::Candidate(station_cand_rebuilt),
+                    );
             reconcile(
                 &gateway,
                 &db_path,
@@ -935,16 +934,16 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
         gateway.presence.test_put(beat, Utc::now());
 
         // Lost-reply restart replay on original CI candidate:
-        let restart_inspection = SigningInspection {
-            branch_head: COMMIT_1.into(),
-            main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
-            agent_station: ProductDiscovery::Candidate(station_cand_1.clone()),
-            darwin_technician: ProductDiscovery::Candidate(tech_cand_1.clone()),
-            commander: ProductDiscovery::None,
-            orbit_app: ProductDiscovery::None,
-            remote_control: ProductDiscovery::None,
-            commander_ios: ProductDiscovery::None,
-        };
+        let restart_inspection =
+            SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into(), OLD_AGENT.into()])
+                .with_discovery(
+                    SigningProduct::AgentStation.id(),
+                    ProductDiscovery::Candidate(station_cand_1.clone()),
+                )
+                .with_discovery(
+                    SigningProduct::DarwinTechnician.id(),
+                    ProductDiscovery::Candidate(tech_cand_1.clone()),
+                );
         reconcile(
             &gateway,
             &db_path,
@@ -953,7 +952,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             fast_timeouts(),
             || async { Ok(true) },
             |cand, dir| {
-                let bytes = match cand.product {
+                let bytes = match cand.product.expect("builtin product") {
                     SigningProduct::AgentStation => station_zip_1.clone(),
                     SigningProduct::DarwinTechnician => tech_zip_1.clone(),
                     SigningProduct::Commander => unreachable!("no Commander in this test"),
@@ -985,16 +984,12 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
             9201,
             &station_zip_changed,
         );
-        let conflict_inspection = SigningInspection {
-            branch_head: COMMIT_1.into(),
-            main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
-            agent_station: ProductDiscovery::Candidate(station_cand_changed),
-            darwin_technician: ProductDiscovery::None,
-            commander: ProductDiscovery::None,
-            orbit_app: ProductDiscovery::None,
-            remote_control: ProductDiscovery::None,
-            commander_ios: ProductDiscovery::None,
-        };
+        let conflict_inspection =
+            SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into(), OLD_AGENT.into()])
+                .with_discovery(
+                    SigningProduct::AgentStation.id(),
+                    ProductDiscovery::Candidate(station_cand_changed),
+                );
         reconcile(
             &gateway,
             &db_path,
@@ -1097,21 +1092,19 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         9301,
         &tech_zip,
     );
-    let inspection = SigningInspection {
-        branch_head: COMMIT_3.into(),
-        main_commits: vec![
+    let inspection = SigningInspection::new(
+        COMMIT_3.into(),
+        vec![
             COMMIT_3.into(),
             COMMIT_2.into(),
             COMMIT_1.into(),
             OLD_AGENT.into(),
         ],
-        agent_station: ProductDiscovery::None,
-        darwin_technician: ProductDiscovery::Candidate(cand),
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    )
+    .with_discovery(
+        SigningProduct::DarwinTechnician.id(),
+        ProductDiscovery::Candidate(cand),
+    );
 
     let outcome = reconcile(
         &gateway,
@@ -1158,21 +1151,25 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         9300,
         &station_zip,
     );
-    let mixed_inspection = SigningInspection {
-        branch_head: COMMIT_3.into(),
-        main_commits: vec![
+    let mixed_inspection = SigningInspection::new(
+        COMMIT_3.into(),
+        vec![
             COMMIT_3.into(),
             COMMIT_2.into(),
             COMMIT_1.into(),
             OLD_AGENT.into(),
         ],
-        agent_station: ProductDiscovery::Candidate(station_cand),
-        darwin_technician: inspection.darwin_technician.clone(),
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    )
+    .with_discovery(
+        SigningProduct::AgentStation.id(),
+        ProductDiscovery::Candidate(station_cand),
+    )
+    .with_discovery(
+        SigningProduct::DarwinTechnician.id(),
+        inspection
+            .get_product(SigningProduct::DarwinTechnician)
+            .clone(),
+    );
     let outcome = reconcile(
         &gateway,
         &db_path,
@@ -1494,23 +1491,19 @@ async fn automation_gating_blocks_when_disabled_paused_unadopted_or_during_self_
 
     // 4. Signing failure (rejected CI candidate + offline mini) records truthful error AND NEVER
     //    pauses main Gateway release automation!
-    let rejected_inspection = SigningInspection {
-        branch_head: COMMIT_2.into(),
-        main_commits: vec![COMMIT_2.into(), COMMIT_1.into()],
-        agent_station: ProductDiscovery::Rejected(SigningVerificationError {
-            code: "macos_signing.ci_post_verify_substitution",
-            source_commit: Some(COMMIT_2.into()),
-            run_id: Some(7001),
-            run_attempt: Some(1),
-            artifact_id: Some(8001),
-            message: "artifact modified after verification".into(),
-        }),
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let rejected_inspection =
+        SigningInspection::new(COMMIT_2.into(), vec![COMMIT_2.into(), COMMIT_1.into()])
+            .with_discovery(
+                SigningProduct::AgentStation.id(),
+                ProductDiscovery::Rejected(SigningVerificationError {
+                    code: "macos_signing.ci_post_verify_substitution",
+                    source_commit: Some(COMMIT_2.into()),
+                    run_id: Some(7001),
+                    run_attempt: Some(1),
+                    artifact_id: Some(8001),
+                    message: "artifact modified after verification".into(),
+                }),
+            );
     let gateway_ref = gateway.clone();
     let db_path_ref = db_path.clone();
     let called_cb = Arc::clone(&called);
@@ -1867,16 +1860,10 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         9501,
         &station_zip,
     );
-    let inspection = SigningInspection {
-        branch_head: COMMIT_1.into(),
-        main_commits: vec![COMMIT_1.into()],
-        agent_station: ProductDiscovery::Candidate(cand),
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let inspection = SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into()]).with_discovery(
+        SigningProduct::AgentStation.id(),
+        ProductDiscovery::Candidate(cand),
+    );
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
         max_recovery_attempts: 4,
@@ -1969,16 +1956,11 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         9502,
         &changed_zip,
     );
-    let changed_inspection = SigningInspection {
-        branch_head: COMMIT_1.into(),
-        main_commits: vec![COMMIT_1.into()],
-        agent_station: ProductDiscovery::Candidate(changed_cand),
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let changed_inspection = SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into()])
+        .with_discovery(
+            SigningProduct::AgentStation.id(),
+            ProductDiscovery::Candidate(changed_cand),
+        );
     let outcome = reconcile_with_policy(
         &gateway,
         &db_path,
@@ -2045,16 +2027,11 @@ async fn offline_login_and_locked_keychain_cases(app: Application) {
         9503,
         &rebuilt_zip,
     );
-    let rebuilt_inspection = SigningInspection {
-        branch_head: COMMIT_1.into(),
-        main_commits: vec![COMMIT_1.into()],
-        agent_station: ProductDiscovery::Candidate(rebuilt_cand),
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let rebuilt_inspection = SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into()])
+        .with_discovery(
+            SigningProduct::AgentStation.id(),
+            ProductDiscovery::Candidate(rebuilt_cand),
+        );
     reconcile_with_policy(
         &gateway,
         &db_path,
@@ -2158,16 +2135,10 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         9601,
         &zip_1,
     );
-    let insp_1 = SigningInspection {
-        branch_head: COMMIT_1.into(),
-        main_commits: vec![COMMIT_1.into()],
-        agent_station: ProductDiscovery::Candidate(cand_1),
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let insp_1 = SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into()]).with_discovery(
+        SigningProduct::AgentStation.id(),
+        ProductDiscovery::Candidate(cand_1),
+    );
     let outcome = reconcile_with_policy(
         &gateway,
         &db_path,
@@ -2197,16 +2168,11 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         9602,
         &zip_1_rerun,
     );
-    let insp_1_rerun = SigningInspection {
-        branch_head: COMMIT_1.into(),
-        main_commits: vec![COMMIT_1.into()],
-        agent_station: ProductDiscovery::Candidate(cand_1_rerun),
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let insp_1_rerun = SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into()])
+        .with_discovery(
+            SigningProduct::AgentStation.id(),
+            ProductDiscovery::Candidate(cand_1_rerun),
+        );
     let outcome = reconcile_with_policy(
         &gateway,
         &db_path,
@@ -2241,16 +2207,11 @@ async fn non_recoverable_failure_never_allocates_recovery_slot_and_exhausted_bud
         9603,
         &zip_2,
     );
-    let insp_2 = SigningInspection {
-        branch_head: COMMIT_2.into(),
-        main_commits: vec![COMMIT_2.into(), COMMIT_1.into()],
-        agent_station: ProductDiscovery::Candidate(cand_2),
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let insp_2 = SigningInspection::new(COMMIT_2.into(), vec![COMMIT_2.into(), COMMIT_1.into()])
+        .with_discovery(
+            SigningProduct::AgentStation.id(),
+            ProductDiscovery::Candidate(cand_2),
+        );
     let outcome_0 = reconcile_with_policy(
         &gateway,
         &db_path,
@@ -2339,16 +2300,10 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         9701,
         &station_zip,
     );
-    let inspection = SigningInspection {
-        branch_head: COMMIT_1.into(),
-        main_commits: vec![COMMIT_1.into()],
-        agent_station: ProductDiscovery::Candidate(cand.clone()),
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let inspection = SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into()]).with_discovery(
+        SigningProduct::AgentStation.id(),
+        ProductDiscovery::Candidate(cand.clone()),
+    );
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let policy = RecoveryPolicy {
         max_recovery_attempts: 3,
@@ -2395,7 +2350,7 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         settled_watermarks(&gateway_no_store)
             .await
             .unwrap()
-            .agent_station,
+            .get(SigningProduct::AgentStation.id()),
         None,
         "pre-admission recoverable failure must not advance settled watermark"
     );
@@ -2565,7 +2520,8 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
     let wm = settled_watermarks(&gateway)
         .await
         .unwrap()
-        .agent_station
+        .get(SigningProduct::AgentStation.id())
+        .cloned()
         .expect("settled Station watermark expected after signing");
     assert_eq!(wm.source_commit, COMMIT_1);
     assert_eq!(wm.run_id, 6001);
@@ -2582,16 +2538,11 @@ async fn pre_admission_transient_failure_recovers_with_same_key_while_post_admis
         9702,
         &zip_2,
     );
-    let insp_2 = SigningInspection {
-        branch_head: COMMIT_2.into(),
-        main_commits: vec![COMMIT_2.into(), COMMIT_1.into()],
-        agent_station: ProductDiscovery::Candidate(cand_2.clone()),
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let insp_2 = SigningInspection::new(COMMIT_2.into(), vec![COMMIT_2.into(), COMMIT_1.into()])
+        .with_discovery(
+            SigningProduct::AgentStation.id(),
+            ProductDiscovery::Candidate(cand_2.clone()),
+        );
     let post_outcome = reconcile_with_policy(
         &gateway,
         &db_path,
@@ -3159,16 +3110,12 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             )
             .await;
 
-            let inspection = SigningInspection {
-                branch_head: COMMIT_1.into(),
-                main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
-                agent_station: ProductDiscovery::None,
-                darwin_technician: ProductDiscovery::None,
-                commander: ProductDiscovery::Candidate(cmd_cand_1.clone()),
-                orbit_app: ProductDiscovery::None,
-                remote_control: ProductDiscovery::None,
-                commander_ios: ProductDiscovery::None,
-            };
+            let inspection =
+                SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into(), OLD_AGENT.into()])
+                    .with_discovery(
+                        SigningProduct::Commander.id(),
+                        ProductDiscovery::Candidate(cmd_cand_1.clone()),
+                    );
             let downloads = Arc::new(AtomicUsize::new(0));
             let downloads_cb = Arc::clone(&downloads);
             let outcome = reconcile_products(
@@ -3180,7 +3127,7 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 fast_timeouts(),
                 || async { Ok(true) },
                 |cand, dir| {
-                    assert_eq!(cand.product, SigningProduct::Commander);
+                    assert_eq!(cand.product, Some(SigningProduct::Commander));
                     downloads_cb.fetch_add(1, Ordering::SeqCst);
                     let bytes = outer_zip_1.clone();
                     let dir = dir.to_path_buf();
@@ -3220,9 +3167,12 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
 
             // Watermark advances ONLY for Commander, leaving Station and Technician independent.
             let watermarks = settled_watermarks(&gateway).await.unwrap();
-            assert_eq!(watermarks.agent_station, None);
-            assert_eq!(watermarks.darwin_technician, None);
-            let wm = watermarks.commander.expect("commander watermark set");
+            assert_eq!(watermarks.get(SigningProduct::AgentStation.id()), None);
+            assert_eq!(watermarks.get(SigningProduct::DarwinTechnician.id()), None);
+            let wm = watermarks
+                .get(SigningProduct::Commander.id())
+                .cloned()
+                .expect("commander watermark set");
             assert_eq!(wm.source_commit, COMMIT_1);
             assert_eq!(wm.run_id, 8001);
             assert_eq!(wm.run_attempt, 1);
@@ -3253,16 +3203,12 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
                 9802,
                 &outer_zip_rebuilt,
             );
-            let rebuilt_inspection = SigningInspection {
-                branch_head: COMMIT_1.into(),
-                main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
-                agent_station: ProductDiscovery::None,
-                darwin_technician: ProductDiscovery::None,
-                commander: ProductDiscovery::Candidate(cmd_cand_rebuilt),
-                orbit_app: ProductDiscovery::None,
-                remote_control: ProductDiscovery::None,
-                commander_ios: ProductDiscovery::None,
-            };
+            let rebuilt_inspection =
+                SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into(), OLD_AGENT.into()])
+                    .with_discovery(
+                        SigningProduct::Commander.id(),
+                        ProductDiscovery::Candidate(cmd_cand_rebuilt),
+                    );
             reconcile_products(
                 &gateway,
                 &db_path,
@@ -3309,16 +3255,12 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
         gateway.presence.test_put(beat, Utc::now());
 
         // 1. Restart replay on lost reply never calls mini.
-        let restart_inspection = SigningInspection {
-            branch_head: COMMIT_1.into(),
-            main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
-            agent_station: ProductDiscovery::None,
-            darwin_technician: ProductDiscovery::None,
-            commander: ProductDiscovery::Candidate(cmd_cand_1.clone()),
-            orbit_app: ProductDiscovery::None,
-            remote_control: ProductDiscovery::None,
-            commander_ios: ProductDiscovery::None,
-        };
+        let restart_inspection =
+            SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into(), OLD_AGENT.into()])
+                .with_discovery(
+                    SigningProduct::Commander.id(),
+                    ProductDiscovery::Candidate(cmd_cand_1.clone()),
+                );
         reconcile_products(
             &gateway,
             &db_path,
@@ -3354,16 +3296,12 @@ async fn commander_end_to_end_sign_retain_replay_restart_and_conflict_on_changed
             9803,
             &outer_zip_changed,
         );
-        let conflict_inspection = SigningInspection {
-            branch_head: COMMIT_1.into(),
-            main_commits: vec![COMMIT_1.into(), OLD_AGENT.into()],
-            agent_station: ProductDiscovery::None,
-            darwin_technician: ProductDiscovery::None,
-            commander: ProductDiscovery::Candidate(cmd_cand_changed),
-            orbit_app: ProductDiscovery::None,
-            remote_control: ProductDiscovery::None,
-            commander_ios: ProductDiscovery::None,
-        };
+        let conflict_inspection =
+            SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into(), OLD_AGENT.into()])
+                .with_discovery(
+                    SigningProduct::Commander.id(),
+                    ProductDiscovery::Candidate(cmd_cand_changed),
+                );
         reconcile_products(
             &gateway,
             &db_path,
@@ -3460,14 +3398,17 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
     );
     let cmd_outer = make_commander_outer_zip("0.9.0", &cmd_inner);
 
-    let inspection = SigningInspection {
-        branch_head: COMMIT_1.into(),
-        main_commits: vec![
+    let inspection = SigningInspection::new(
+        COMMIT_1.into(),
+        vec![
             COMMIT_1.into(),
             TRUSTED_BASELINE_SIGNER_COMMIT.into(),
             OLD_AGENT.into(),
         ],
-        agent_station: ProductDiscovery::Candidate(verified_candidate(
+    )
+    .with_discovery(
+        SigningProduct::AgentStation.id(),
+        ProductDiscovery::Candidate(verified_candidate(
             SigningProduct::AgentStation,
             COMMIT_1,
             8101,
@@ -3475,7 +3416,10 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             9811,
             &station_zip,
         )),
-        darwin_technician: ProductDiscovery::Candidate(verified_candidate(
+    )
+    .with_discovery(
+        SigningProduct::DarwinTechnician.id(),
+        ProductDiscovery::Candidate(verified_candidate(
             SigningProduct::DarwinTechnician,
             COMMIT_1,
             8101,
@@ -3483,7 +3427,10 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             9812,
             &tech_zip,
         )),
-        commander: ProductDiscovery::Candidate(verified_candidate(
+    )
+    .with_discovery(
+        SigningProduct::Commander.id(),
+        ProductDiscovery::Candidate(verified_candidate(
             SigningProduct::Commander,
             COMMIT_1,
             8101,
@@ -3491,10 +3438,7 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             9813,
             &cmd_outer,
         )),
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    );
 
     // 1. No published Chromium record yet:
     //    - Station and Technician sign cleanly!
@@ -3509,10 +3453,10 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
         |cand, dir| {
             assert_ne!(
                 cand.product,
-                SigningProduct::Commander,
+                Some(SigningProduct::Commander),
                 "Commander must NOT download when published Chromium runtime is absent"
             );
-            let bytes = match cand.product {
+            let bytes = match cand.product.expect("builtin product") {
                 SigningProduct::AgentStation => station_zip.clone(),
                 SigningProduct::DarwinTechnician => tech_zip.clone(),
                 SigningProduct::Commander
@@ -3543,9 +3487,9 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
         "Commander must NOT spend its idempotency key when CEF runtime is absent"
     );
     let wms = settled_watermarks(&gateway).await.unwrap();
-    assert!(wms.agent_station.is_some());
-    assert!(wms.darwin_technician.is_some());
-    assert_eq!(wms.commander, None);
+    assert!(wms.get(SigningProduct::AgentStation.id()).is_some());
+    assert!(wms.get(SigningProduct::DarwinTechnician.id()).is_some());
+    assert_eq!(wms.get(SigningProduct::Commander.id()), None);
 
     // 2. Corrupt/tampered Chromium records fail closed on Commander without downloading or calling mini:
     //    (a) Wrong team_id in ChromiumSignReceipt
@@ -3584,16 +3528,11 @@ async fn commander_missing_or_corrupt_published_cef_runtime_never_downloads_neve
             .unwrap();
         seed_published_cef_runtime(&gateway, &db_path, opts).await;
 
-        let cmd_only = SigningInspection {
-            branch_head: COMMIT_1.into(),
-            main_commits: vec![COMMIT_1.into()],
-            agent_station: ProductDiscovery::None,
-            darwin_technician: ProductDiscovery::None,
-            commander: inspection.commander.clone(),
-            orbit_app: ProductDiscovery::None,
-            remote_control: ProductDiscovery::None,
-            commander_ios: ProductDiscovery::None,
-        };
+        let cmd_only = SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into()])
+            .with_discovery(
+                SigningProduct::Commander.id(),
+                inspection.get_product(SigningProduct::Commander).clone(),
+            );
         let res = reconcile_products(
             &gateway,
             &db_path,
@@ -4146,15 +4085,18 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         CommanderBundleOpts::default(),
     );
     let cmd_outer = make_commander_outer_zip("0.9.1", &cmd_inner);
-    let inspection = SigningInspection {
-        branch_head: COMMIT_3.into(),
-        main_commits: vec![
+    let inspection = SigningInspection::new(
+        COMMIT_3.into(),
+        vec![
             COMMIT_3.into(),
             COMMIT_2.into(),
             COMMIT_1.into(),
             OLD_AGENT.into(),
         ],
-        agent_station: ProductDiscovery::Candidate(verified_candidate(
+    )
+    .with_discovery(
+        SigningProduct::AgentStation.id(),
+        ProductDiscovery::Candidate(verified_candidate(
             SigningProduct::AgentStation,
             COMMIT_2,
             8301,
@@ -4162,8 +4104,10 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
             9831,
             &station_zip,
         )),
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::Candidate(verified_candidate(
+    )
+    .with_discovery(
+        SigningProduct::Commander.id(),
+        ProductDiscovery::Candidate(verified_candidate(
             SigningProduct::Commander,
             COMMIT_2,
             8301,
@@ -4171,10 +4115,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
             9832,
             &cmd_outer,
         )),
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    );
 
     const ZERO_SCHEDULE: &[Duration] = &[Duration::from_secs(0)];
     let policy = RecoveryPolicy {
@@ -4269,7 +4210,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         policy,
         || async { Ok(true) },
         |cand, dir| {
-            let bytes = match cand.product {
+            let bytes = match cand.product.expect("builtin product") {
                 SigningProduct::AgentStation => station_zip.clone(),
                 SigningProduct::Commander => cmd_outer.clone(),
                 other => panic!("unexpected product download {other:?}"),
@@ -4293,7 +4234,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         policy,
         || async { Ok(true) },
         |cand, dir| {
-            assert_eq!(cand.product, SigningProduct::Commander);
+            assert_eq!(cand.product, Some(SigningProduct::Commander));
             let bytes = cmd_outer.clone();
             let dir = dir.to_path_buf();
             async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -4313,9 +4254,19 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         "Commander recovery slot :r1 must be stored after succeeding"
     );
     let wms = settled_watermarks(&gateway).await.unwrap();
-    assert_eq!(wms.agent_station.unwrap().source_commit, COMMIT_2);
-    assert_eq!(wms.darwin_technician, None);
-    assert_eq!(wms.commander.unwrap().source_commit, COMMIT_2);
+    assert_eq!(
+        wms.get(SigningProduct::AgentStation.id())
+            .unwrap()
+            .source_commit,
+        COMMIT_2
+    );
+    assert_eq!(wms.get(SigningProduct::DarwinTechnician.id()), None);
+    assert_eq!(
+        wms.get(SigningProduct::Commander.id())
+            .unwrap()
+            .source_commit,
+        COMMIT_2
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -4377,25 +4328,18 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         CommanderBundleOpts::default(),
     );
     let gpui_new_outer = make_commander_outer_zip("0.9.5", &gpui_new_inner);
-    let gpui_new_insp = SigningInspection {
-        branch_head: GPUI_ONLY_NEW.into(),
-        // Deliberately omit `AGENT_COMPATIBLE` from `main_commits` to prove equality with the
-        // fleet-selected `target_agent_sha` works even after >300 GPUI-only commits.
-        main_commits: vec![GPUI_ONLY_NEW.into()],
-        agent_station: ProductDiscovery::None,
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::Candidate(verified_candidate(
-            SigningProduct::Commander,
-            GPUI_ONLY_NEW,
-            8401,
-            1,
-            9841,
-            &gpui_new_outer,
-        )),
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let gpui_new_insp = SigningInspection::new(GPUI_ONLY_NEW.into(), vec![GPUI_ONLY_NEW.into()])
+        .with_discovery(
+            SigningProduct::Commander.id(),
+            ProductDiscovery::Candidate(verified_candidate(
+                SigningProduct::Commander,
+                GPUI_ONLY_NEW,
+                8401,
+                1,
+                9841,
+                &gpui_new_outer,
+            )),
+        );
 
     let outcome = reconcile_products(
         &gateway,
@@ -4406,7 +4350,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         fast_timeouts(),
         || async { Ok(true) },
         |cand, dir| {
-            assert_eq!(cand.product, SigningProduct::Commander);
+            assert_eq!(cand.product, Some(SigningProduct::Commander));
             let bytes = gpui_new_outer.clone();
             let dir = dir.to_path_buf();
             async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -4433,17 +4377,18 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         CommanderBundleOpts::default(),
     );
     let proof_old_outer = make_commander_outer_zip("0.9.0", &proof_old_inner);
-    let proof_old_insp = SigningInspection {
-        branch_head: GPUI_ONLY_NEW.into(),
-        main_commits: vec![
+    let proof_old_insp = SigningInspection::new(
+        GPUI_ONLY_NEW.into(),
+        vec![
             GPUI_ONLY_NEW.into(),
             AGENT_COMPATIBLE.into(),
             AGENT_PRE_ACTIVATION.into(),
             PROOF_OLD.into(),
         ],
-        agent_station: ProductDiscovery::None,
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::Candidate(verified_candidate(
+    )
+    .with_discovery(
+        SigningProduct::Commander.id(),
+        ProductDiscovery::Candidate(verified_candidate(
             SigningProduct::Commander,
             PROOF_OLD,
             8402,
@@ -4451,10 +4396,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
             9842,
             &proof_old_outer,
         )),
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    );
     let hub = hub_caller(&gateway).await.unwrap();
     let proof_old_key = idempotency_key(SigningProduct::Commander, PROOF_OLD);
 
@@ -4641,7 +4583,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         fast_timeouts(),
         || async { Ok(true) },
         |cand, dir| {
-            assert_eq!(cand.product, SigningProduct::Commander);
+            assert_eq!(cand.product, Some(SigningProduct::Commander));
             let bytes = proof_old_outer.clone();
             let dir = dir.to_path_buf();
             async move { Ok(write_downloaded_zip(&dir, &bytes)) }
@@ -4715,16 +4657,10 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         9851,
         &cmd_outer,
     );
-    let insp_1 = SigningInspection {
-        branch_head: COMMIT_1.into(),
-        main_commits: vec![COMMIT_1.into()],
-        agent_station: ProductDiscovery::None,
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::Candidate(cand_1.clone()),
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let insp_1 = SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into()]).with_discovery(
+        SigningProduct::Commander.id(),
+        ProductDiscovery::Candidate(cand_1.clone()),
+    );
 
     const TEST_SCHEDULE: &[Duration] = &[Duration::from_secs(60)];
     let recovery = RecoveryPolicy {
@@ -4858,16 +4794,11 @@ async fn commander_cef_resolver_retries_transient_io_unavailable_and_keeps_tampe
         9852,
         &cmd_outer,
     );
-    let insp_2 = SigningInspection {
-        branch_head: COMMIT_2.into(),
-        main_commits: vec![COMMIT_2.into(), COMMIT_1.into()],
-        agent_station: ProductDiscovery::None,
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::Candidate(cand_2.clone()),
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    let insp_2 = SigningInspection::new(COMMIT_2.into(), vec![COMMIT_2.into(), COMMIT_1.into()])
+        .with_discovery(
+            SigningProduct::Commander.id(),
+            ProductDiscovery::Candidate(cand_2.clone()),
+        );
 
     // 2a. Loose permissions (0644) -> terminal OUTPUT_MISMATCH:
     fs::set_permissions(&meta_path, Permissions::from_mode(0o644)).unwrap();
@@ -5182,12 +5113,9 @@ async fn commander_cef_resolver_verifies_real_228_persisted_sqlite_record_and_li
         CommanderBundleOpts::default(),
     );
     let cmd_outer = make_commander_outer_zip("0.9.7", &cmd_inner);
-    let insp = SigningInspection {
-        branch_head: COMMIT_1.into(),
-        main_commits: vec![COMMIT_1.into()],
-        agent_station: ProductDiscovery::None,
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::Candidate(verified_candidate(
+    let insp = SigningInspection::new(COMMIT_1.into(), vec![COMMIT_1.into()]).with_discovery(
+        SigningProduct::Commander.id(),
+        ProductDiscovery::Candidate(verified_candidate(
             SigningProduct::Commander,
             COMMIT_1,
             8601,
@@ -5195,10 +5123,7 @@ async fn commander_cef_resolver_verifies_real_228_persisted_sqlite_record_and_li
             9861,
             &cmd_outer,
         )),
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    );
     let out = reconcile_products(
         &gateway,
         &db_path,
@@ -5273,20 +5198,18 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         9601,
         &tech_zip_1,
     );
-    let insp_1 = SigningInspection {
-        branch_head: COMMIT_1.into(),
-        main_commits: vec![
+    let insp_1 = SigningInspection::new(
+        COMMIT_1.into(),
+        vec![
             COMMIT_1.into(),
             TRUSTED_BASELINE_SIGNER_COMMIT.into(),
             OLD_AGENT.into(),
         ],
-        agent_station: ProductDiscovery::None,
-        darwin_technician: ProductDiscovery::Candidate(tech_cand_1),
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    )
+    .with_discovery(
+        SigningProduct::DarwinTechnician.id(),
+        ProductDiscovery::Candidate(tech_cand_1),
+    );
 
     // 1. Arbitrary legacy/unsigned commit on mini (not 13e0444d and no retained signed record) -> REFUSED.
     register_mini(
@@ -5474,20 +5397,18 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         9602,
         &tech_zip_2,
     );
-    let insp_2 = SigningInspection {
-        branch_head: COMMIT_2.into(),
-        main_commits: vec![
+    let insp_2 = SigningInspection::new(
+        COMMIT_2.into(),
+        vec![
             COMMIT_2.into(),
             COMMIT_1.into(),
             TRUSTED_BASELINE_SIGNER_COMMIT.into(),
         ],
-        agent_station: ProductDiscovery::None,
-        darwin_technician: ProductDiscovery::Candidate(tech_cand_2),
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    )
+    .with_discovery(
+        SigningProduct::DarwinTechnician.id(),
+        ProductDiscovery::Candidate(tech_cand_2),
+    );
 
     // 4. After migration, re-admitting old 13e0444d baseline is PERMANENTLY REFUSED!
     let out = reconcile_products(
@@ -5680,20 +5601,18 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         9701,
         &tech_zip_2,
     );
-    let insp_2 = SigningInspection {
-        branch_head: COMMIT_2.into(),
-        main_commits: vec![
+    let insp_2 = SigningInspection::new(
+        COMMIT_2.into(),
+        vec![
             COMMIT_2.into(),
             COMMIT_1.into(),
             TRUSTED_BASELINE_SIGNER_COMMIT.into(),
         ],
-        agent_station: ProductDiscovery::None,
-        darwin_technician: ProductDiscovery::Candidate(tech_cand_2),
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    )
+    .with_discovery(
+        SigningProduct::DarwinTechnician.id(),
+        ProductDiscovery::Candidate(tech_cand_2),
+    );
 
     // 1. While tool.status is "updating" or "installing", signing MUST still be blocked.
     let out = reconcile_products(
@@ -5815,22 +5734,20 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         9702,
         &tech_zip_4,
     );
-    let insp_4 = SigningInspection {
-        branch_head: COMMIT_4.into(),
-        main_commits: vec![
+    let insp_4 = SigningInspection::new(
+        COMMIT_4.into(),
+        vec![
             COMMIT_4.into(),
             COMMIT_3.into(),
             COMMIT_2.into(),
             COMMIT_1.into(),
             TRUSTED_BASELINE_SIGNER_COMMIT.into(),
         ],
-        agent_station: ProductDiscovery::None,
-        darwin_technician: ProductDiscovery::Candidate(tech_cand_4),
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    )
+    .with_discovery(
+        SigningProduct::DarwinTechnician.id(),
+        ProductDiscovery::Candidate(tech_cand_4),
+    );
 
     // 3. After migration, rolled-back 13e0444d baseline is PERMANENTLY BARRED even with intact confirmed_intent.
     let out = reconcile_products(
@@ -6599,21 +6516,19 @@ async fn station_fleet_readiness_requires_technician_at_or_descending_from_targe
         9891,
         &station_zip,
     );
-    let inspection = SigningInspection {
-        branch_head: COMMIT_3.into(),
-        main_commits: vec![
+    let inspection = SigningInspection::new(
+        COMMIT_3.into(),
+        vec![
             COMMIT_3.into(),
             COMMIT_2.into(),
             COMMIT_1.into(),
             OLD_AGENT.into(),
         ],
-        agent_station: ProductDiscovery::Candidate(station_cand.clone()),
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::None,
-    };
+    )
+    .with_discovery(
+        SigningProduct::AgentStation.id(),
+        ProductDiscovery::Candidate(station_cand.clone()),
+    );
 
     // 1. Mini behind `target_agent_sha` (`COMMIT_1` vs `COMMIT_2`) -> WaitForPresence.
     register_mini(
@@ -6833,18 +6748,14 @@ async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
             HELPER_AGENT,
         );
         let product = SigningProduct::RemoteControl;
-        let inspection = SigningInspection {
-            branch_head: COMMIT_1.into(),
-            main_commits: vec![COMMIT_1.into(), TRUSTED_BASELINE_SIGNER_COMMIT.into()],
-            agent_station: ProductDiscovery::None,
-            darwin_technician: ProductDiscovery::None,
-            commander: ProductDiscovery::None,
-            orbit_app: ProductDiscovery::None,
-            remote_control: ProductDiscovery::Candidate(verified_candidate(
-                product, COMMIT_1, 4200, 1, 9420, &zip,
-            )),
-            commander_ios: ProductDiscovery::None,
-        };
+        let inspection = SigningInspection::new(
+            COMMIT_1.into(),
+            vec![COMMIT_1.into(), TRUSTED_BASELINE_SIGNER_COMMIT.into()],
+        )
+        .with_discovery(
+            SigningProduct::RemoteControl.id(),
+            ProductDiscovery::Candidate(verified_candidate(product, COMMIT_1, 4200, 1, 9420, &zip)),
+        );
         for _ in 0..2 {
             reconcile(
                 &gateway,
@@ -6854,7 +6765,7 @@ async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
                 fast_timeouts(),
                 || async { Ok(true) },
                 |candidate, dir| {
-                    assert_eq!(candidate.product, product);
+                    assert_eq!(candidate.product, Some(product));
                     let file = write_downloaded_zip(dir, &zip);
                     async move { Ok(file) }
                 },
@@ -6883,4 +6794,174 @@ async fn remote_control_dispatches_once_and_retains_its_own_signed_zip() {
         assert_eq!(filename, "orbit-remote-control-macos-arm64.zip");
     })
     .await;
+}
+
+#[test]
+fn extract_generic_app_outer_zip_validates_plist_commit_and_rejects_tampering() {
+    use orbit_proto::macos_signing::TargetId;
+
+    let commit = "abcdef0123456789abcdef0123456789abcdef01";
+    let target_id = TargetId::parse("acme-app").expect("target");
+    let make_inner = |plist_xml: &str, extra_entries: &[(&str, &[u8], Option<u32>)]| -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o100_644);
+            writer
+                .start_file("Acme.app/Contents/Info.plist", opts)
+                .unwrap();
+            writer.write_all(plist_xml.as_bytes()).unwrap();
+            writer
+                .start_file(
+                    "Acme.app/Contents/MacOS/Acme",
+                    zip::write::SimpleFileOptions::default().unix_permissions(0o100_755),
+                )
+                .unwrap();
+            writer.write_all(b"\xcf\xfa\xed\xfeacme-bin").unwrap();
+            for (name, bytes, mode) in extra_entries {
+                let mut eopts = zip::write::SimpleFileOptions::default();
+                if let Some(m) = mode {
+                    eopts = eopts.unix_permissions(*m);
+                }
+                writer.start_file(*name, eopts).unwrap();
+                writer.write_all(bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        cursor.into_inner()
+    };
+
+    let valid_plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.example.acme</string>
+    <key>CFBundleShortVersionString</key>
+    <string>2.1.0</string>
+    <key>AcmeSourceCommit</key>
+    <string>{commit}</string>
+</dict>
+</plist>"#
+    );
+
+    let make_candidate = |outer: &[u8]| VerifiedCiSigningInput {
+        pipeline_id: "acme-app".into(),
+        product: None,
+        repository: "acme/desktop-app".into(),
+        repository_id: 9001,
+        source_commit: commit.into(),
+        workflow_path: ".github/workflows/release.yml".into(),
+        run_id: 7001,
+        run_number: 7,
+        run_attempt: 1,
+        producer_job_id: 1,
+        producer_job_name: "Build Acme".into(),
+        attest_job_id: 2,
+        attest_job_name: "Attest Acme".into(),
+        verify_job_id: 3,
+        verify_job_name: "Verify Acme".into(),
+        checks_verdict_job_id: 4,
+        required_checks_job_id: 5,
+        artifact_id: 8001,
+        artifact_name: "acme-verified-7001-1".into(),
+        artifact_size_bytes: outer.len() as u64,
+        artifact_digest_sha256: sha256_hex(outer),
+        artifact_created_at: Utc::now() - TimeDelta::seconds(30),
+        artifact_updated_at: Utc::now() - TimeDelta::seconds(29),
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Valid outer ZIP with matching Info.plist + AcmeSourceCommit succeeds.
+    let inner_ok = make_inner(&valid_plist, &[]);
+    let outer_ok = make_outer_zip(&[("acme-app-unsigned.zip", &inner_ok, Some(0o100_644))]);
+    let ok_path = dir.path().join("ok.zip");
+    fs::write(&ok_path, &outer_ok).unwrap();
+    let bound = extract_generic_app_outer_zip(
+        &make_candidate(&outer_ok),
+        &ok_path,
+        &target_id,
+        &[],
+        Some("AcmeSourceCommit"),
+        50 * 1024 * 1024,
+    )
+    .expect("valid generic app outer zip");
+    assert_eq!(bound.input_sha256, sha256_hex(&inner_ok));
+    assert_eq!(bound.input_bytes, inner_ok.len() as u64);
+    match bound.artifact {
+        ApprovedArtifact::GenericApp(app) => {
+            assert_eq!(app.target_id().as_str(), "acme-app");
+            assert_eq!(app.bundle_id(), "com.example.acme");
+            assert_eq!(app.release_version(), "2.1.0");
+            assert_eq!(app.source_commit(), commit);
+        }
+        other => panic!("expected GenericApp artifact, got {other:?}"),
+    }
+
+    // 2. Mismatched commit_plist_key is rejected.
+    let wrong_commit_plist = valid_plist.replace(commit, &"9".repeat(40));
+    let inner_bad_commit = make_inner(&wrong_commit_plist, &[]);
+    let outer_bad_commit =
+        make_outer_zip(&[("acme-app-unsigned.zip", &inner_bad_commit, Some(0o100_644))]);
+    let bad_commit_path = dir.path().join("bad-commit.zip");
+    fs::write(&bad_commit_path, &outer_bad_commit).unwrap();
+    let err = extract_generic_app_outer_zip(
+        &make_candidate(&outer_bad_commit),
+        &bad_commit_path,
+        &target_id,
+        &[],
+        Some("AcmeSourceCommit"),
+        50 * 1024 * 1024,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+    // 3. Pre-existing _CodeSignature inside unsigned app ZIP is rejected.
+    let inner_signed = make_inner(
+        &valid_plist,
+        &[(
+            "Acme.app/Contents/_CodeSignature/CodeResources",
+            b"forged",
+            Some(0o100_644),
+        )],
+    );
+    let outer_signed = make_outer_zip(&[("acme-app-unsigned.zip", &inner_signed, Some(0o100_644))]);
+    let signed_path = dir.path().join("signed.zip");
+    fs::write(&signed_path, &outer_signed).unwrap();
+    let err = extract_generic_app_outer_zip(
+        &make_candidate(&outer_signed),
+        &signed_path,
+        &target_id,
+        &[],
+        Some("AcmeSourceCommit"),
+        50 * 1024 * 1024,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+
+    // 4. Symlink inside inner ZIP is rejected.
+    let inner_symlink = make_inner(
+        &valid_plist,
+        &[(
+            "Acme.app/Contents/MacOS/link",
+            b"/etc/passwd",
+            Some(0o120_777),
+        )],
+    );
+    let outer_symlink =
+        make_outer_zip(&[("acme-app-unsigned.zip", &inner_symlink, Some(0o100_644))]);
+    let symlink_path = dir.path().join("symlink.zip");
+    fs::write(&symlink_path, &outer_symlink).unwrap();
+    let err = extract_generic_app_outer_zip(
+        &make_candidate(&outer_symlink),
+        &symlink_path,
+        &target_id,
+        &[],
+        Some("AcmeSourceCommit"),
+        50 * 1024 * 1024,
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
 }

@@ -95,7 +95,8 @@ fn verified_candidate(commit: &str, run_id: u64, run_attempt: u32) -> VerifiedCi
     let outer = default_outer_ios_zip();
     let now = Utc::now();
     VerifiedCiSigningInput {
-        product: SigningProduct::CommanderIos,
+        pipeline_id: SigningProduct::CommanderIos.id().into(),
+        product: Some(SigningProduct::CommanderIos),
         repository: APPROVED_REPOSITORY.into(),
         repository_id: 42,
         source_commit: commit.into(),
@@ -122,16 +123,16 @@ fn verified_candidate(commit: &str, run_id: u64, run_attempt: u32) -> VerifiedCi
 
 // Cooldown tests keep several full product snapshots alive across await points.
 fn inspection_for(commits: &[&str], candidate: VerifiedCiSigningInput) -> Box<SigningInspection> {
-    Box::new(SigningInspection {
-        branch_head: commits[0].into(),
-        main_commits: commits.iter().map(|s| (*s).to_owned()).collect(),
-        agent_station: ProductDiscovery::None,
-        darwin_technician: ProductDiscovery::None,
-        commander: ProductDiscovery::None,
-        orbit_app: ProductDiscovery::None,
-        remote_control: ProductDiscovery::None,
-        commander_ios: ProductDiscovery::Candidate(candidate),
-    })
+    Box::new(
+        SigningInspection::new(
+            commits[0].into(),
+            commits.iter().map(|s| (*s).to_owned()).collect(),
+        )
+        .with_discovery(
+            SigningProduct::CommanderIos.id(),
+            ProductDiscovery::Candidate(candidate),
+        ),
+    )
 }
 
 fn eligible_revalidation(

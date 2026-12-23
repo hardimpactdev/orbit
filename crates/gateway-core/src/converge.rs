@@ -2379,6 +2379,7 @@ mod tests {
             agent: true,
             settings: Default::default(),
             offline_since: None,
+            tags: Vec::new(),
         }
     }
 

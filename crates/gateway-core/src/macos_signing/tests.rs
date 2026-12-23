@@ -5030,3 +5030,199 @@ fn retained_target_round_trips_legacy_and_custom_ids_and_rejects_invalid() {
         );
     }
 }
+
+#[laravel::test(app = crate::testing::testing)]
+async fn resolves_generic_signing_node_by_advertised_target_and_selector_and_signs_wire_clean(
+    app: Application,
+) {
+    use crate::release_pipelines::NodeSelector;
+    use orbit_proto::macos_signing::{SignBundleTarget, TargetId};
+
+    let received_params: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let received_c = Arc::clone(&received_params);
+    let agent = make_agent(move |agent, node, order| {
+        assert_eq!(node, "signing-mac");
+        received_c
+            .lock()
+            .expect("params")
+            .push(serde_json::to_value(order).expect("serialize order"));
+        assert_eq!(order.bundle.as_str(), "acme-app");
+        assert_eq!(order.expected_bundle_id, "com.example.acme");
+        assert!(order.helpers.is_empty());
+        assert!(order.signed_cef_runtime.is_none());
+
+        let out_bucket = object::out_bucket("orbit", node);
+        agent.put_object(
+            &out_bucket,
+            order.output_object.as_str(),
+            SIGNED_ZIP.to_vec(),
+        );
+        let receipt = AppSignReceipt {
+            bundle: order.bundle.clone(),
+            bundle_id: order.expected_bundle_id.clone(),
+            team_id: "TEAM123456".into(),
+            signed_helpers: vec![],
+            signed_cef_runtime: None,
+            sha256: sha256_hex(SIGNED_ZIP),
+            bytes: SIGNED_ZIP.len() as u64,
+            output: OutputObjectRef {
+                bucket: out_bucket,
+                object: order.output_object.clone(),
+            },
+        };
+        Ok(serde_json::to_value(receipt).expect("serialize receipt"))
+    });
+    let (s, agent) = state_with_agent(&app, agent).await;
+    let caller = hub_caller(&s).await.expect("hub caller");
+
+    let selector = NodeSelector {
+        capability: Some("macos.app_sign".into()),
+        platform: Some("macos".into()),
+        names: vec![],
+        tags: vec!["signing-pool".into()],
+    };
+
+    // 1. Zero matching nodes fails closed with node.not_found.
+    let err = resolve_signing_node_for(&s, "acme-app", &selector)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "node.not_found");
+
+    // Helper to register a managed macOS node with tags and known roles.
+    let register_node =
+        async |name: &str, ip: &str, tags: &[&str], targets: &[&str], online: bool| {
+            let seal = agent.seal_key(name);
+            db::sql(
+                "INSERT INTO nodes (name, host, wireguard_ip, platform, agent, seal_key, created_at)
+             VALUES (?1, ?2, ?2, 'macos', 1, ?3, ?4)",
+            )
+            .expect("insert node")
+            .bind(name)
+            .bind(ip)
+            .bind(&seal)
+            .bind(db::ts(Utc::now()))
+            .statement()
+            .await
+            .expect("insert node");
+            let tag_vec: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
+            db::node_settings::set_tags(name, &tag_vec)
+                .await
+                .expect("set tags");
+            s.node_states.record_known_roles(
+                name,
+                KnownRoles {
+                    known_roles: None,
+                    capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
+                    apple_signing_team_id: Some("TEAM123456".into()),
+                    apple_signing_targets: targets.iter().map(|t| (*t).to_owned()).collect(),
+                    app_install_targets: vec![],
+                },
+            );
+            if online {
+                let mut hb = crate::presence::test_beat(name);
+                hb.seal_key = seal;
+                s.presence.test_put(hb, Utc::now());
+            }
+        };
+
+    // 2. Register two macOS nodes: `workstation-mac` (no acme-app target) and `signing-mac`
+    //    (advertises `macos.app_sign` + `acme-app` + tag `signing-pool`).
+    register_node(
+        "workstation-mac",
+        "10.44.0.30",
+        &["workstation"],
+        &["other-app"],
+        true,
+    )
+    .await;
+    register_node(
+        "signing-mac",
+        "10.44.0.31",
+        &["signing-pool"],
+        &["acme-app"],
+        true,
+    )
+    .await;
+
+    let resolved = resolve_signing_node_for(&s, "acme-app", &selector)
+        .await
+        .expect("resolve signing-mac");
+    assert_eq!(resolved.node, "signing-mac");
+
+    // 3. Signing a generic app with `sign_artifact_retained_with_selector` dispatches cleanly
+    //    to `signing-mac` with zero entitlements, Team IDs, or local paths on the wire.
+    let target_id = TargetId::parse("acme-app").expect("target id");
+    let release = ApprovedGenericAppRelease::new(
+        target_id.clone(),
+        "acme/desktop-app",
+        "com.example.acme",
+        vec![],
+        "1.4.0",
+        SAMPLE_COMMIT,
+        sha256_hex(UNSIGNED_ZIP),
+    )
+    .expect("generic app release");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let storage_root = dir.path().join("retained");
+    let req = SignArtifactRequest::new(
+        ApprovedArtifact::GenericApp(release),
+        "auto:acme-app:generic-test",
+    )
+    .expect("valid request");
+    let retained = sign_artifact_retained_with_selector(
+        &s,
+        &caller,
+        req,
+        "acme-app",
+        &selector,
+        UNSIGNED_ZIP,
+        &storage_root,
+        SigningTimeouts::default(),
+    )
+    .await
+    .expect("sign generic app retained");
+    assert_eq!(retained.signed.sha256(), &sha256_hex(SIGNED_ZIP));
+    match &retained.signed.receipt {
+        SignReceipt::App(receipt) => {
+            assert_eq!(
+                receipt.bundle,
+                SignBundleTarget::parse("acme-app").expect("bundle")
+            );
+            assert_eq!(receipt.team_id, "TEAM123456");
+        }
+        other => panic!("expected App receipt, got {other:?}"),
+    }
+    assert_eq!(retained.signed.team_id(), "TEAM123456");
+
+    {
+        let wire = received_params.lock().expect("wire");
+        assert_eq!(wire.len(), 1);
+        let wire_text = wire[0].to_string();
+        assert!(
+            !wire_text.contains("TEAM123456"),
+            "wire order must not carry Team ID"
+        );
+        assert!(
+            !wire_text.contains("entitlement"),
+            "wire order must not carry entitlements"
+        );
+        assert!(
+            !wire_text.contains("/Applications"),
+            "wire order must not carry local paths"
+        );
+    }
+
+    // 4. Adding a second matching signing node fails closed as ambiguous.
+    register_node(
+        "signing-mac-2",
+        "10.44.0.32",
+        &["signing-pool"],
+        &["acme-app"],
+        true,
+    )
+    .await;
+    let ambiguous = resolve_signing_node_for(&s, "acme-app", &selector)
+        .await
+        .unwrap_err();
+    assert_eq!(ambiguous.code(), error_code::POLICY_VIOLATION);
+}

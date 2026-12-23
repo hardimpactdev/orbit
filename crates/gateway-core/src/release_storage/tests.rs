@@ -1405,6 +1405,7 @@ async fn max5_pruner_preserves_pins_in_flight_grace_and_deletes_reverse_commit_o
                 newly_published: None,
                 extra_pins: BTreeMap::new(),
                 max_releases_override: Some(5),
+                max_releases_by_artifact: BTreeMap::new(),
                 grace_window: Duration::from_secs(10 * 60),
                 now: prune_now,
                 node_states: None,
@@ -3314,6 +3315,180 @@ async fn pruner_dynamically_discovers_and_prunes_custom_artifact_keys() {
                 .expect("list active");
             let remaining_revs: Vec<String> = remaining.into_iter().map(|r| r.revision).collect();
             assert_eq!(remaining_revs, vec![commits[3].clone(), commits[2].clone()]);
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn prune_respects_per_pipeline_max_releases_and_pins_external_delivery_revisions() {
+    use crate::release_pipelines::{
+        NodeSelector, PipelineDelivery, PipelineKind, PipelineSigning, PipelineSource,
+        PipelineStorage, ReleasePipeline, upsert_release_pipeline,
+    };
+    use orbit_proto::macos_app_install::MacAppInstallScope;
+    use orbit_proto::macos_signing::TargetId;
+
+    let app = test_app_in_memory();
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            let mock = MockS3::start().await;
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 3
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure");
+
+            // Register configured external pipeline `acme-app` with per-pipeline `max_releases = 1`
+            // and delivery target `acme-app` -> `macos/acme-app`.
+            let pipeline = ReleasePipeline {
+                id: TargetId::parse("acme-app").expect("id"),
+                kind: PipelineKind::MacosApp,
+                enabled: true,
+                source: PipelineSource {
+                    repository: "acme/desktop-app".into(),
+                    branch: "main".into(),
+                    workflow_path: ".github/workflows/release.yml".into(),
+                    gate_jobs: vec!["Required checks".into()],
+                    build_job: "Build Acme".into(),
+                    attest_job: "Attest Acme".into(),
+                    verify_job: "Verify Acme".into(),
+                    verify_steps: vec!["Verify build provenance attestation".into()],
+                    verified_artifact_prefix: "acme-verified".into(),
+                    stage_artifact_prefix: None,
+                    unpinned_bootstrap_step: None,
+                    build_job_implies_signing_intent: true,
+                    build_after_checks_verdict: true,
+                    allowed_build_runner_labels: vec![],
+                    max_inner_payload_bytes: None,
+                },
+                signing: Some(PipelineSigning {
+                    target_id: TargetId::parse("acme-app").expect("target"),
+                    node_selector: NodeSelector::default(),
+                    commit_plist_key: Some("AcmeSourceCommit".into()),
+                    helpers: vec![],
+                    identifier: None,
+                }),
+                storage: Some(PipelineStorage {
+                    artifact_key: "macos/acme-app".into(),
+                    archive_filename: "acme-app-macos-arm64.zip".into(),
+                    max_releases: Some(1),
+                }),
+                delivery: Some(PipelineDelivery {
+                    enabled: true,
+                    target_id: TargetId::parse("acme-app").expect("delivery target"),
+                    scope: MacAppInstallScope::UserApplications,
+                    node_selector: NodeSelector::default(),
+                    restart_if_running: true,
+                }),
+                ios_delivery: None,
+            };
+            upsert_release_pipeline(&pipeline)
+                .await
+                .expect("upsert pipeline");
+
+            let custom_key = ArtifactKey::macos("acme-app").expect("key");
+            let base_time = Utc
+                .with_ymd_and_hms(2026, 12, 5, 10, 0, 0)
+                .single()
+                .expect("base");
+
+            let mut commits = Vec::new();
+            for idx in 1u8..=4 {
+                let sha = commit_sha(0xa0 + idx);
+                let paths = custom_key
+                    .object_paths(&sha, "acme-app-macos-arm64.zip")
+                    .expect("paths");
+                let pub_at = base_time + TimeDelta::minutes(i64::from(idx));
+                let payload = format!("acme-signed-{idx}");
+                let digest = sha256_hex(payload.as_bytes());
+                {
+                    let mut st = mock.state.lock().expect("state");
+                    let obj = |b: Vec<u8>| StoredObject {
+                        bytes: Bytes::from(b),
+                        content_type: "application/octet-stream".into(),
+                        etag: "\"e\"".into(),
+                        last_modified: pub_at,
+                    };
+                    st.objects
+                        .insert(paths.archive_key.clone(), obj(payload.into_bytes()));
+                    st.objects
+                        .insert(paths.manifest_key.clone(), obj(b"{}".to_vec()));
+                }
+                config::record_publication(&config::NewPublication {
+                    artifact_key: &custom_key.as_str(),
+                    revision: &sha,
+                    s3_prefix: &paths.prefix,
+                    archive_filename: "acme-app-macos-arm64.zip",
+                    archive_sha256: &digest,
+                    archive_bytes: 14,
+                    signing_operation_id: None,
+                    published_at: pub_at,
+                })
+                .await
+                .expect("record publication");
+                commits.push(sha);
+            }
+
+            // Pin oldest revision `commits[0]` as currently installed on `workstation-mac` in
+            // `macos_app_deliveries` under `app_id = "acme-app"`.
+            crate::db::insert_node("workstation-mac", "10.44.0.70", &[], base_time)
+                .await
+                .expect("insert workstation node");
+            crate::db::macos_app_deliveries::mark_installed(
+                "workstation-mac",
+                "acme-app",
+                &commits[0],
+                None,
+                None,
+                base_time,
+            )
+            .await
+            .expect("mark installed");
+
+            // Prune uses per-pipeline `max_releases = 1` (keeping newest `commits[3]`), AND pins
+            // `commits[0]` via `release_pipelines` delivery mapping so ONLY `commits[1]` and
+            // `commits[2]` are pruned!
+            let report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    now: base_time + TimeDelta::days(2),
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+            assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+            let summary = report
+                .artifacts
+                .iter()
+                .find(|a| a.artifact_key == "macos/acme-app")
+                .expect("acme-app summary");
+            assert_eq!(summary.pruned_s3_revisions.len(), 2);
+            assert!(summary.pruned_s3_revisions.contains(&commits[1]));
+            assert!(summary.pruned_s3_revisions.contains(&commits[2]));
+            assert!(!summary.pruned_s3_revisions.contains(&commits[0]));
+            assert!(!summary.pruned_s3_revisions.contains(&commits[3]));
+
+            let remaining = config::list_active_publications("macos/acme-app")
+                .await
+                .expect("list active");
+            let remaining_revs: Vec<String> = remaining.into_iter().map(|r| r.revision).collect();
+            assert_eq!(remaining_revs, vec![commits[3].clone(), commits[0].clone()]);
         })
         .await;
     })
