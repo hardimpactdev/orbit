@@ -36,6 +36,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zlib
 from typing import Any
 
@@ -784,6 +785,8 @@ def read_safe_file(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ReleaseError("unsafe_file", f"{label} must be a regular file")
+        if st.st_nlink != 1:
+            raise ReleaseError("unsafe_file", f"{label} must not be hardlinked")
         allowed_uids = (0, uid) if allow_root_owned else (uid,)
         if st.st_uid not in allowed_uids:
             raise ReleaseError("unsafe_ownership", f"{label} has unexpected owner")
@@ -875,6 +878,8 @@ def copy_staged_file_with_sha256(
         st = os.fstat(fd_in)
         if not stat.S_ISREG(st.st_mode):
             raise ReleaseError("unsafe_file", f"{label} must be a regular file")
+        if st.st_nlink != 1:
+            raise ReleaseError("unsafe_file", f"{label} must not be hardlinked")
         if st.st_uid != ctx.uid:
             raise ReleaseError("unsafe_ownership", f"{label} is not owned by current user")
         if (st.st_mode & 0o022) != 0:
@@ -1414,6 +1419,64 @@ def validate_target_entitlements(
     return dict(entitlements)
 
 
+_XML_ENTITY_DECL_RE = re.compile(r"<!\s*ENTITY\b", re.IGNORECASE)
+
+
+def _validate_xml_plist_structure(raw: bytes, *, err_code: str, label: str) -> None:
+    """Reject XML entity declarations, duplicate `<key>` entries in any `<dict>`, and misplaced `<key>`."""
+    if raw.startswith(b"bplist00"):
+        return
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ReleaseError(err_code, f"{label} is not valid UTF-8 XML plist")
+    if _XML_ENTITY_DECL_RE.search(text):
+        raise ReleaseError(err_code, f"{label} contains forbidden XML ENTITY declaration")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        raise ReleaseError(err_code, f"{label} is not well-formed XML plist")
+
+    def walk(elem: ET.Element, parent_tag: str | None) -> None:
+        if elem.tag.startswith("{"):
+            raise ReleaseError(err_code, f"{label} contains unexpected XML namespace")
+        if elem.tag == "key" and parent_tag != "dict":
+            raise ReleaseError(err_code, f"{label} contains <key> outside <dict>")
+        if elem.tag == "dict":
+            children = list(elem)
+            if len(children) % 2 != 0:
+                raise ReleaseError(err_code, f"{label} has unbalanced <dict> key/value entries")
+            seen_keys: set[str] = set()
+            for idx in range(0, len(children), 2):
+                key_elem = children[idx]
+                val_elem = children[idx + 1]
+                if key_elem.tag != "key":
+                    raise ReleaseError(err_code, f"{label} has non-<key> entry where <dict> key expected")
+                if val_elem.tag == "key":
+                    raise ReleaseError(err_code, f"{label} has <key> where <dict> value expected")
+                if len(key_elem) != 0:
+                    raise ReleaseError(err_code, f"{label} has nested element inside <key>")
+                key_name = key_elem.text or ""
+                if key_name in seen_keys:
+                    raise ReleaseError(err_code, f"{label} contains duplicate XML plist key")
+                seen_keys.add(key_name)
+                walk(val_elem, "dict")
+            return
+        for child in elem:
+            walk(child, elem.tag)
+
+    walk(root, None)
+
+
+def safe_loads_plist(raw: bytes, *, err_code: str, label: str) -> Any:
+    """Strictly validate XML plist structure (no <!ENTITY, no duplicate <key>) before `plistlib.loads`."""
+    _validate_xml_plist_structure(raw, err_code=err_code, label=label)
+    try:
+        return plistlib.loads(raw)
+    except Exception:
+        raise ReleaseError(err_code, f"{label} is not a valid plist")
+
+
 def decode_and_validate_profile(
     profile_bytes: bytes,
     device_pin: DevicePin,
@@ -1433,10 +1496,7 @@ def decode_and_validate_profile(
     res = run_tool([str(ctx.security_bin), "cms", "-D", "-i", str(staged_profile)], ctx, tmpdir)
     if res.returncode != 0 or not res.stdout:
         raise ReleaseError("profile_invalid", "provisioning profile CMS verification failed")
-    try:
-        plist = plistlib.loads(res.stdout)
-    except Exception:
-        raise ReleaseError("profile_invalid", "provisioning profile payload is not a valid plist")
+    plist = safe_loads_plist(res.stdout, err_code="profile_invalid", label="provisioning profile payload")
     if not isinstance(plist, dict):
         raise ReleaseError("profile_invalid", "provisioning profile payload must be a dictionary")
 
@@ -1651,10 +1711,7 @@ def _load_target_material(
         strict_private_mode=True,
         label=xcent_rel,
     )
-    try:
-        xcent_raw = plistlib.loads(xcent_bytes)
-    except Exception:
-        raise ReleaseError("entitlements_invalid", f"{xcent_rel} is not a valid plist")
+    xcent_raw = safe_loads_plist(xcent_bytes, err_code="entitlements_invalid", label=xcent_rel)
     xcent_entitlements = validate_target_entitlements(
         xcent_raw,
         team_id=ctx.spec.team_id,
@@ -2191,13 +2248,13 @@ def _validate_extension_member(
             raise ReleaseError("nested_code_refused", f"extension {ext.bundle_name} must be a directory")
         return
 
-    top = ext_parts[0].lower()
-    if top == "_codesignature":
+    if any(seg.lower() == "_codesignature" for seg in ext_parts):
         if not allow_signed_artifacts:
             raise ReleaseError("archive_unsafe", "unsigned input must not contain _CodeSignature")
         if ext_parts not in (("_CodeSignature",), ("_CodeSignature", "CodeResources")):
-            raise ReleaseError("archive_unsafe", f"unexpected file inside extension _CodeSignature: {path}")
+            raise ReleaseError("archive_unsafe", f"unexpected _CodeSignature path inside extension: {path}")
         return
+    top = ext_parts[0].lower()
     if top == "plugins" or top in FORBIDDEN_TOP_DIRS_ALWAYS:
         raise ReleaseError("nested_code_refused", f"disallowed directory inside {ext.bundle_name}: {ext_parts[0]}")
 
@@ -2260,13 +2317,6 @@ def _validate_bundle_member_policy(
         return
 
     top = parts[1].lower()
-    if top == "_codesignature":
-        if not allow_signed_artifacts:
-            raise ReleaseError("archive_unsafe", "unsigned input must not contain _CodeSignature")
-        if parts[1:] not in (("_CodeSignature",), ("_CodeSignature", "CodeResources")):
-            raise ReleaseError("archive_unsafe", f"unexpected file inside _CodeSignature: {path}")
-        return
-
     if top == "plugins":
         if not app.extensions:
             raise ReleaseError("nested_code_refused", "PlugIns directory refused when policy declares zero extensions")
@@ -2289,6 +2339,13 @@ def _validate_bundle_member_policy(
             ext=ext,
             allow_signed_artifacts=allow_signed_artifacts,
         )
+        return
+
+    if any(seg.lower() == "_codesignature" for seg in parts[1:]):
+        if not allow_signed_artifacts:
+            raise ReleaseError("archive_unsafe", "unsigned input must not contain _CodeSignature")
+        if parts[1:] not in (("_CodeSignature",), ("_CodeSignature", "CodeResources")):
+            raise ReleaseError("archive_unsafe", f"unexpected _CodeSignature path: {path}")
         return
 
     if top in FORBIDDEN_TOP_DIRS_ALWAYS:
@@ -2508,10 +2565,11 @@ def validate_outer_info_plist(
     expected_build: str,
     expected_commit: str,
 ) -> dict[str, Any]:
-    try:
-        info = plistlib.loads(plist_bytes)
-    except Exception:
-        raise ReleaseError("info_plist_invalid", f"{app.bundle_name}/Info.plist is not a valid plist")
+    info = safe_loads_plist(
+        plist_bytes,
+        err_code="info_plist_invalid",
+        label=f"{app.bundle_name}/Info.plist",
+    )
     if not isinstance(info, dict):
         raise ReleaseError("info_plist_invalid", f"{app.bundle_name}/Info.plist must be a dictionary")
     if "NSExtension" in info:
@@ -2546,10 +2604,11 @@ def validate_extension_info_plist(
     ext: ExtensionSpec,
     expected_build: str,
 ) -> dict[str, Any]:
-    try:
-        info = plistlib.loads(plist_bytes)
-    except Exception:
-        raise ReleaseError("info_plist_invalid", f"{ext.bundle_name}/Info.plist is not a valid plist")
+    info = safe_loads_plist(
+        plist_bytes,
+        err_code="info_plist_invalid",
+        label=f"{ext.bundle_name}/Info.plist",
+    )
     if not isinstance(info, dict):
         raise ReleaseError("info_plist_invalid", f"{ext.bundle_name}/Info.plist must be a dictionary")
     if info.get("CFBundleIdentifier") != ext.bundle_id:
@@ -3011,13 +3070,11 @@ def _verify_single_signed_target(
             "entitlements_verify_failed",
             f"signed {verified_target_dir.name} produced no XML entitlements plist",
         )
-    try:
-        signed_ent_raw = plistlib.loads(e_res.stdout[xml_start:])
-    except Exception:
-        raise ReleaseError(
-            "entitlements_verify_failed",
-            f"signed {verified_target_dir.name} entitlements are not valid XML plist",
-        )
+    signed_ent_raw = safe_loads_plist(
+        e_res.stdout[xml_start:],
+        err_code="entitlements_verify_failed",
+        label=f"signed {verified_target_dir.name} entitlements",
+    )
     signed_ent = validate_target_entitlements(
         signed_ent_raw,
         team_id=ctx.spec.team_id,

@@ -660,6 +660,173 @@ out.write_text(json.dumps(payload), encoding='utf-8')
             self.assertNotIn(COREDEVICE_ID, dumped)
             self.assertNotIn(cert_cn, dumped)
 
+    def test_rejects_nested_code_signature_in_app_and_appex(self) -> None:
+        spec = ios_release.parse_delivery_spec(make_spec_dict(with_extensions=True), ios_release.Redactor())
+        ext_by_name = {ext.bundle_name: ext for ext in spec.app.extensions}
+
+        # Top-level _CodeSignature/CodeResources allowed only when allow_signed_artifacts=True.
+        ios_release._validate_bundle_member_policy(
+            "Acme.app/_CodeSignature/CodeResources",
+            "file",
+            0o644,
+            b"<plist/>",
+            app=spec.app,
+            ext_by_name=ext_by_name,
+            allow_signed_artifacts=True,
+        )
+        ios_release._validate_bundle_member_policy(
+            "Acme.app/PlugIns/AcmeSafari.appex/_CodeSignature/CodeResources",
+            "file",
+            0o644,
+            b"<plist/>",
+            app=spec.app,
+            ext_by_name=ext_by_name,
+            allow_signed_artifacts=True,
+        )
+
+        # Nested _CodeSignature (and case variants) MUST be rejected at depth >= 2 regardless of allow_signed_artifacts.
+        bad_paths = [
+            "Acme.app/Resources/_CodeSignature/CodeResources",
+            "Acme.app/Resources/_codesignature/CodeResources",
+            "Acme.app/_codesignature/CodeResources",
+            "Acme.app/PlugIns/AcmeSafari.appex/Sub/_CodeSignature/CodeResources",
+            "Acme.app/PlugIns/AcmeSafari.appex/WebAssets.bundle/_CodeSignature/CodeResources",
+            "Acme.app/PlugIns/AcmeSafari.appex/_codesignature/CodeResources",
+        ]
+        for allow_signed in (False, True):
+            for bad_path in bad_paths:
+                with self.assertRaises(ios_release.ReleaseError, msg=f"{bad_path} allow_signed={allow_signed}") as ctx:
+                    ios_release._validate_bundle_member_policy(
+                        bad_path,
+                        "file",
+                        0o644,
+                        b"<plist/>",
+                        app=spec.app,
+                        ext_by_name=ext_by_name,
+                        allow_signed_artifacts=allow_signed,
+                    )
+                self.assertEqual(ctx.exception.code, "archive_unsafe")
+
+    def test_safe_loads_plist_rejects_duplicate_keys_entity_and_misplaced_key(self) -> None:
+        spec = ios_release.parse_delivery_spec(make_spec_dict(with_extensions=True), ios_release.Redactor())
+
+        # Duplicate top-level key in .xcent (last-key-wins bypass attempt)
+        dup_xcent = (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<plist version="1.0"><dict>\n'
+            b'  <key>get-task-allow</key><true/>\n'
+            b'  <key>get-task-allow</key><false/>\n'
+            b'</dict></plist>'
+        )
+        with self.assertRaises(ios_release.ReleaseError) as ctx:
+            ios_release.safe_loads_plist(dup_xcent, err_code="entitlements_invalid", label="acme.xcent")
+        self.assertEqual(ctx.exception.code, "entitlements_invalid")
+
+        # Duplicate key in outer Info.plist
+        dup_info = (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<plist version="1.0"><dict>\n'
+            b'  <key>CFBundleIdentifier</key><string>com.example.evil</string>\n'
+            b'  <key>CFBundleIdentifier</key><string>com.example.acme.ios</string>\n'
+            b'  <key>CFBundleExecutable</key><string>Acme</string>\n'
+            b'  <key>CFBundlePackageType</key><string>APPL</string>\n'
+            b'  <key>CFBundleShortVersionString</key><string>2.1.0</string>\n'
+            b'  <key>CFBundleVersion</key><string>106</string>\n'
+            b'  <key>OrbitAppCommit</key><string>' + SAMPLE_COMMIT.encode("ascii") + b'</string>\n'
+            b'</dict></plist>'
+        )
+        with self.assertRaises(ios_release.ReleaseError) as ctx:
+            ios_release.validate_outer_info_plist(dup_info, spec.app, "2.1.0", "106", SAMPLE_COMMIT)
+        self.assertEqual(ctx.exception.code, "info_plist_invalid")
+
+        # Duplicate key in nested <dict> (e.g. inside extension NSExtension)
+        dup_nested = (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<plist version="1.0"><dict>\n'
+            b'  <key>CFBundleIdentifier</key><string>com.example.acme.ios.autofill</string>\n'
+            b'  <key>CFBundleExecutable</key><string>AcmeAutoFill</string>\n'
+            b'  <key>CFBundlePackageType</key><string>XPC!</string>\n'
+            b'  <key>CFBundleVersion</key><string>106</string>\n'
+            b'  <key>NSExtension</key><dict>\n'
+            b'    <key>NSExtensionPointIdentifier</key><string>com.apple.evil</string>\n'
+            b'    <key>NSExtensionPointIdentifier</key><string>com.apple.authentication-services-credential-provider-ui</string>\n'
+            b'  </dict>\n'
+            b'</dict></plist>'
+        )
+        with self.assertRaises(ios_release.ReleaseError) as ctx:
+            ios_release.validate_extension_info_plist(dup_nested, spec.app.extensions[0], "106")
+        self.assertEqual(ctx.exception.code, "info_plist_invalid")
+
+        # <!ENTITY declaration refused
+        entity_xml = (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<!DOCTYPE plist [<!ENTITY xxe "boom">]>\n'
+            b'<plist version="1.0"><dict><key>a</key><string>&xxe;</string></dict></plist>'
+        )
+        with self.assertRaises(ios_release.ReleaseError) as ctx:
+            ios_release.safe_loads_plist(entity_xml, err_code="info_plist_invalid", label="Info.plist")
+        self.assertEqual(ctx.exception.code, "info_plist_invalid")
+
+        # <key> outside <dict> refused
+        key_in_array = (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<plist version="1.0"><dict>\n'
+            b'  <key>arr</key><array><key>bad</key><string>x</string></array>\n'
+            b'</dict></plist>'
+        )
+        with self.assertRaises(ios_release.ReleaseError) as ctx:
+            ios_release.safe_loads_plist(key_in_array, err_code="info_plist_invalid", label="Info.plist")
+        self.assertEqual(ctx.exception.code, "info_plist_invalid")
+
+    def test_refuses_hardlinked_files_in_read_and_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            os.chmod(root, 0o700)
+            src = root / "secret.xcent"
+            src.write_bytes(b"hello")
+            os.chmod(src, 0o600)
+            link = root / "hardlink.xcent"
+            os.link(src, link)
+
+            with self.assertRaises(ios_release.ReleaseError) as ctx:
+                ios_release.read_safe_file(
+                    src,
+                    os.getuid(),
+                    allowed_root_symlinks=frozenset({("/var", "private/var"), ("/tmp", "private/tmp")}),
+                    max_bytes=1024,
+                    strict_private_mode=True,
+                    label="secret.xcent",
+                )
+            self.assertEqual(ctx.exception.code, "unsafe_file")
+
+            spec = ios_release.parse_delivery_spec(make_spec_dict(with_extensions=False), ios_release.Redactor())
+            cfg = ios_release.RuntimeConfig(
+                platform="darwin",
+                uid=os.getuid(),
+                home=root,
+                config_dir=root,
+                state_dir=root,
+                login_keychain=root / "login.keychain-db",
+                temp_parent=root,
+                codesign_bin=Path("/usr/bin/codesign"),
+                security_bin=Path("/usr/bin/security"),
+                ditto_bin=Path("/usr/bin/ditto"),
+                xcrun_bin=Path("/usr/bin/xcrun"),
+                scutil_bin=Path("/usr/sbin/scutil"),
+                sysctl_bin=Path("/usr/sbin/sysctl"),
+                hostname_bin=Path("/bin/hostname"),
+                spec=spec,
+            )
+            with self.assertRaises(ios_release.ReleaseError) as ctx:
+                ios_release.copy_staged_file_with_sha256(
+                    src,
+                    root / "dst.zip",
+                    cfg,
+                    max_bytes=1024,
+                    label="unsigned.zip",
+                )
+            self.assertEqual(ctx.exception.code, "unsafe_file")
+
 
 if __name__ == "__main__":
     unittest.main()

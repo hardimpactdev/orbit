@@ -52,10 +52,10 @@ use crate::macos::policy_config;
 
 use app_sign::{
     CHMOD_PATH, CP_PATH, DITTO_PATH, LAUNCHCTL_PATH, MKDIR_PATH, ObjectChannel, PLUTIL_PATH,
-    RunControls, SigningScratch, SigningUser, ToolOutput, ToolRunError, ToolRunner,
-    TopLevelPlistValues, bounded_label, build_tool_argv, check_not_fenced, current_effective_uid,
-    hex_digest, is_arm64_macho, is_keychain_interaction_refused, is_macho_header,
-    parse_top_level_plist_values, sanitize_error, u32_le,
+    RunControls, SigningScratch, SigningUser, ToolOutput, ToolRunError, ToolRunner, bounded_label,
+    build_tool_argv, check_not_fenced, current_effective_uid, hex_digest, is_arm64_macho,
+    is_keychain_interaction_refused, is_macho_header, parse_top_level_plist_values, sanitize_error,
+    u32_le,
 };
 use policy_config::{
     IosAppPolicy, IosDeliveryDevice, IosDeliveryPolicy, IosExtensionPolicy,
@@ -796,9 +796,6 @@ fn write_atomic_file(dir: &Path, dest: &Path, data: &[u8], mode: u32) -> io::Res
     tmp.as_file().write_all(data)?;
     tmp.as_file().sync_all()?;
     fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))?;
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
-    }
     tmp.persist(dest).map_err(|err| err.error)?;
     Ok(())
 }
@@ -1275,7 +1272,7 @@ fn is_arm64_ios_execute(bytes: &[u8]) -> bool {
 
     if bytes.len() < 32
         || !is_arm64_macho(bytes)
-        || u32_le(bytes, 8) != Some(0) // CPU_SUBTYPE_ARM64_ALL
+        || u32_le(bytes, 8).map(|s| s & 0x00ff_ffff) != Some(0) // CPU_SUBTYPE_ARM64_ALL (mask capability bits)
         || u32_le(bytes, 12) != Some(2)
     // MH_EXECUTE
     {
@@ -1958,12 +1955,29 @@ fn read_and_convert_info_plist(
     Ok(out.stdout)
 }
 
+/// Parses canonical XML `Info.plist` into a full `plist::Dictionary` after strict duplicate-key
+/// validation has already passed.
+fn parse_full_plist_dict(xml: &str, label: &str) -> Result<plist::Dictionary, ActionError> {
+    let val = plist::Value::from_reader_xml(xml.as_bytes()).map_err(|_| {
+        ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("{label} Info.plist could not be parsed as full XML plist"),
+        )
+    })?;
+    val.into_dictionary().ok_or_else(|| {
+        ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!("{label} Info.plist root must be a dictionary"),
+        )
+    })
+}
+
 fn validate_outer_info_plist(
     xml: &str,
     app: &IosAppPolicy,
     expected_source_commit: &str,
     expected_build_number: Option<u64>,
-) -> Result<(String, TopLevelPlistValues), ActionError> {
+) -> Result<(String, plist::Dictionary), ActionError> {
     let plist = parse_top_level_plist_values(xml)
         .map_err(|err| err.with_code(error_code::POLICY_VIOLATION))?;
     if plist.all_keys.contains("NSExtension") {
@@ -2003,14 +2017,15 @@ fn validate_outer_info_plist(
             )
         })?
         .clone();
-    Ok((marketing, plist))
+    let full_dict = parse_full_plist_dict(xml, "outer")?;
+    Ok((marketing, full_dict))
 }
 
 fn validate_extension_info_plist(
     xml: &str,
     ext: &IosExtensionPolicy,
     expected_build_number: Option<u64>,
-) -> Result<TopLevelPlistValues, ActionError> {
+) -> Result<plist::Dictionary, ActionError> {
     let plist = parse_top_level_plist_values(xml)
         .map_err(|err| err.with_code(error_code::POLICY_VIOLATION))?;
     let check = |key: &str, want: &str| -> Result<(), ActionError> {
@@ -2041,7 +2056,7 @@ fn validate_extension_info_plist(
         let want_build = build_number.to_string();
         check("CFBundleVersion", &want_build)?;
     }
-    Ok(plist)
+    parse_full_plist_dict(xml, &ext.bundle_name)
 }
 
 /// Verifies every file outside the stamped `Info.plist` set matches byte-for-byte (same path,
@@ -2433,10 +2448,10 @@ fn run_prepare(
         &ci_inspected.outer_plist_in_name,
         "plutil convert CI outer Info.plist",
     )?;
-    let (ci_marketing_version, mut ci_outer_plist) =
+    let (ci_marketing_version, mut ci_outer_dict) =
         validate_outer_info_plist(&ci_outer_xml, app, &source_commit, None)?;
 
-    let mut ci_ext_plists = Vec::with_capacity(app.extensions.len());
+    let mut ci_ext_dicts = Vec::with_capacity(app.extensions.len());
     for (ext_idx, in_name) in &ci_inspected.ext_plist_in_names {
         let ext = &app.extensions[*ext_idx];
         let xml = read_and_convert_info_plist(
@@ -2446,7 +2461,7 @@ fn run_prepare(
             "plutil convert CI extension Info.plist",
         )?;
         let parsed = validate_extension_info_plist(&xml, ext, None)?;
-        ci_ext_plists.push(parsed);
+        ci_ext_dicts.push(parsed);
     }
 
     // Allocate strictly monotonic build number (> baseline, > installed, > high-water).
@@ -2587,7 +2602,7 @@ fn run_prepare(
         &inspected.outer_plist_in_name,
         "plutil convert stamped outer Info.plist",
     )?;
-    let (marketing_version, mut stamped_outer_plist) =
+    let (marketing_version, stamped_outer_dict) =
         validate_outer_info_plist(&stamped_outer_xml, app, &source_commit, Some(build_number))?;
     if marketing_version != ci_marketing_version {
         return Err(ActionError::coded(
@@ -2595,19 +2610,21 @@ fn run_prepare(
             "stamped outer Info.plist marketing version differs from verified CI archive",
         ));
     }
-    ci_outer_plist.strings.remove("CFBundleVersion");
-    stamped_outer_plist.strings.remove("CFBundleVersion");
-    if ci_outer_plist.strings != stamped_outer_plist.strings {
+    ci_outer_dict.insert(
+        "CFBundleVersion".into(),
+        plist::Value::String(build_num_str.clone()),
+    );
+    if ci_outer_dict != stamped_outer_dict {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
-            "stamping CFBundleVersion unexpectedly altered other outer Info.plist keys",
+            "stamping CFBundleVersion unexpectedly altered other outer Info.plist entries",
         ));
     }
 
-    for ((ext_idx, in_name), ci_ext) in inspected
+    for ((ext_idx, in_name), ci_ext_dict) in inspected
         .ext_plist_in_names
         .iter()
-        .zip(ci_ext_plists.iter_mut())
+        .zip(ci_ext_dicts.iter_mut())
     {
         let ext = &app.extensions[*ext_idx];
         let xml = read_and_convert_info_plist(
@@ -2616,15 +2633,15 @@ fn run_prepare(
             in_name,
             "plutil convert stamped extension Info.plist",
         )?;
-        let mut stamped_ext = validate_extension_info_plist(&xml, ext, Some(build_number))?;
-        ci_ext.strings.remove("CFBundleVersion");
-        stamped_ext.strings.remove("CFBundleVersion");
-        if ci_ext.strings != stamped_ext.strings
-            || ci_ext.ns_extension_point != stamped_ext.ns_extension_point
-        {
+        let stamped_ext_dict = validate_extension_info_plist(&xml, ext, Some(build_number))?;
+        ci_ext_dict.insert(
+            "CFBundleVersion".into(),
+            plist::Value::String(build_num_str.clone()),
+        );
+        if *ci_ext_dict != stamped_ext_dict {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                "stamping CFBundleVersion unexpectedly altered other extension Info.plist keys",
+                "stamping CFBundleVersion unexpectedly altered other extension Info.plist entries",
             ));
         }
     }
@@ -3283,6 +3300,9 @@ mod tests {
   <key>CFBundleShortVersionString</key><string>{version}</string>
   <key>CFBundleVersion</key><string>{build}</string>
   <key>OrbitAppCommit</key><string>{commit}</string>
+  <key>LSRequiresIPhoneOS</key><true/>
+  <key>UIDeviceFamily</key><array><integer>1</integer></array>
+  <key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoads</key><false/></dict>
 </dict></plist>"#
         )
     }
@@ -3535,6 +3555,9 @@ mod tests {
         installed_build: Option<String>,
         stamped_plists: RefCell<Vec<String>>,
         captured_spec: RefCell<Option<Value>>,
+        /// Optional `(path_suffix, find, replace)` mutation applied during `plutil -replace`
+        /// to test post-stamp full `plist::Value` integrity enforcement.
+        stamp_mutation: Option<(String, String, String)>,
     }
 
     impl FakeDeliveryTools {
@@ -3544,7 +3567,18 @@ mod tests {
                 installed_build: installed_build.map(str::to_owned),
                 stamped_plists: RefCell::new(Vec::new()),
                 captured_spec: RefCell::new(None),
+                stamp_mutation: None,
             }
+        }
+
+        fn with_stamp_mutation(
+            mut self,
+            path_suffix: impl Into<String>,
+            find: impl Into<String>,
+            replace: impl Into<String>,
+        ) -> Self {
+            self.stamp_mutation = Some((path_suffix.into(), find.into(), replace.into()));
+            self
         }
     }
 
@@ -3637,6 +3671,15 @@ mod tests {
                         let start = xml.find(&marker).unwrap() + marker.len();
                         let end = start + xml[start..].find("</string>").unwrap();
                         xml.replace_range(start..end, val);
+                        if let Some((suffix, find, replace)) = &self.stamp_mutation
+                            && plist_path.to_string_lossy().ends_with(suffix)
+                        {
+                            assert!(
+                                xml.contains(find),
+                                "test fixture missing expected snippet {find:?}"
+                            );
+                            xml = xml.replacen(find, replace, 1);
+                        }
                         fs::write(plist_path, xml).unwrap();
                         ok(String::new())
                     }
@@ -4040,5 +4083,76 @@ mod tests {
         drop(g1);
         let _g4 =
             ActiveDeliveryGuard::try_acquire("acme-ios", "primary-phone").expect("reacquire ok");
+    }
+
+    #[test]
+    fn post_stamp_check_rejects_non_string_plist_mutations_on_outer_and_extension() {
+        let _serial = serial_guard();
+        let home = tempfile::tempdir().unwrap();
+        let host = host_with_policy(home.path().to_path_buf(), Some(acme_policy(true)));
+        let zip = build_acme_zip(ZipFixtureOpts {
+            include_extensions: true,
+            ..Default::default()
+        });
+
+        let cases = [
+            // Boolean flip in outer Info.plist
+            (
+                "Acme.app/Info.plist",
+                "<key>LSRequiresIPhoneOS</key><true/>",
+                "<key>LSRequiresIPhoneOS</key><false/>",
+            ),
+            // Array mutation in outer Info.plist
+            (
+                "Acme.app/Info.plist",
+                "<key>UIDeviceFamily</key><array><integer>1</integer></array>",
+                "<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>",
+            ),
+            // Nested dict mutation in outer Info.plist (e.g. ATS weakening)
+            (
+                "Acme.app/Info.plist",
+                "<key>NSAllowsArbitraryLoads</key><false/>",
+                "<key>NSAllowsArbitraryLoads</key><true/>",
+            ),
+            // Extra non-string entry injected into extension Info.plist
+            (
+                "Acme.app/PlugIns/AcmeAutoFill.appex/Info.plist",
+                "</dict></plist>",
+                "  <key>UIFileSharingEnabled</key><true/>\n</dict></plist>",
+            ),
+        ];
+
+        for (suffix, find, replace) in cases {
+            let state_dir = tempfile::tempdir().unwrap();
+            let objects =
+                FakeObjectChannel::with_object("ios-in-acme-0123456789abcdef", zip.clone());
+            let tools =
+                FakeDeliveryTools::new(Some("105")).with_stamp_mutation(suffix, find, replace);
+            let err = run_with_controls(
+                &host,
+                state_dir.path(),
+                Some(&objects),
+                &tools,
+                &prepare_params("acme-ios", "primary-phone", "acme/mobile-app", &zip),
+                &RunControls::default(),
+            )
+            .expect_err("non-string Info.plist mutation during stamping must fail closed");
+            assert_eq!(
+                err.code(),
+                error_code::POLICY_VIOLATION,
+                "mutation on {suffix} ({find} -> {replace}) must return POLICY_VIOLATION"
+            );
+        }
+    }
+
+    #[test]
+    fn arm64_ios_macho_accepts_capability_bits_in_cpusubtype() {
+        let mut macho = build_arm64_ios_macho(2);
+        // Set top capability byte (e.g. CPU_SUBTYPE_LIB64 = 0x8000_0000) while keeping subtype 0.
+        macho[8..12].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        assert!(is_arm64_ios_execute(&macho));
+        // Non-zero low subtype bits (e.g. arm64e = 2) remain rejected.
+        macho[8..12].copy_from_slice(&0x8000_0002u32.to_le_bytes());
+        assert!(!is_arm64_ios_execute(&macho));
     }
 }
