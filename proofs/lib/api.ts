@@ -1,4 +1,7 @@
 import { exec, type World } from "./incus";
+import { protect } from "./diagnostics";
+import { appNodes } from "./topology";
+export const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
 export function api(w: World, path: string, method = "GET", body?: object, key?: string) {
   const raw = exec(
@@ -28,13 +31,13 @@ export function api(w: World, path: string, method = "GET", body?: object, key?:
     const { data, error, meta } = JSON.parse(raw.slice(0, split));
     return { status: Number(raw.slice(split)), data, code: error?.code, meta };
   } catch {
-    throw Error("invalid Gateway reply");
+    throw Error(`invalid Gateway reply to ${method} ${path} (HTTP ${Number(raw.slice(split))})`);
   }
 }
 
 export function get(w: World, path: string) {
   const reply = api(w, path);
-  if (reply.status !== 200) throw Error(`GET ${path} returned ${reply.status}`);
+  if (reply.status !== 200) throw Error(`GET ${path} returned ${reply.status} ${reply.code ?? ""}`);
   return reply.data;
 }
 
@@ -55,6 +58,7 @@ export class Events {
   finished = new Map<string, number>();
   updates = new Map<string, Update>();
   pong = false;
+  error?: Error;
   feed(bytes: Buffer, send: (line: string) => void, ready: () => void) {
     this.buffer = Buffer.concat([this.buffer, bytes]);
     for (;;) {
@@ -102,20 +106,19 @@ export async function subscribe(w: World) {
   const { url, subject } = get(w, "/realtime");
   const grant = api(w, "/realtime/auth", "POST");
   if (grant.status !== 200 || !grant.data?.token) throw Error("realtime discovery or grant failed");
+  protect(grant.data.token);
   // The disposable Gateway signs its own leaf. A TCP relay in that guest
   // originates the connection from the grant's IP on the private bridge.
   const ws = new WebSocket(relayUrl(url, w.ips.gateway), {
     tls: {
-      ca: exec(w, w.transfer ? "app-a" : "app-dev", [
-        "cat",
-        "/usr/local/share/ca-certificates/orbit-fleet-root.crt",
-      ]),
+      ca: exec(w, appNodes(w)[0], ["cat", "/usr/local/share/ca-certificates/orbit-fleet-root.crt"]),
     },
   });
   ws.binaryType = "arraybuffer";
   const send = (s: string) => ws.send(Buffer.from(s));
   await new Promise<void>((resolve) => {
     const timer = setTimeout(() => {
+      events.error = Error("timed out waiting for NATS PONG");
       resolve();
       ws.close();
     }, 5000);
@@ -123,8 +126,12 @@ export async function subscribe(w: World) {
       clearTimeout(timer);
       resolve();
     };
-    ws.onclose = ready;
+    ws.onclose = (event) => {
+      events.error ??= Error("realtime socket closed " + event.code);
+      ready();
+    };
     ws.onerror = () => {
+      events.error ??= Error("Gateway realtime WebSocket error");
       ws.close();
       ready();
     };
@@ -139,25 +146,22 @@ export async function subscribe(w: World) {
     ws.onmessage = (e) => {
       try {
         events.feed(Buffer.from(e.data), send, ready);
-      } catch {
+      } catch (error) {
+        events.error = Error("realtime frame rejected", { cause: error });
         ws.close();
         ready();
       }
     };
   });
+  if (events.error) throw events.error;
   return { events, pong: events.pong, close: () => ws.close() };
 }
 
-export async function observe(
-  id: string,
-  events: Events,
-  fetch: () => any,
-  limit = 60000,
-  eventWait = 1500,
-) {
+export async function observe(id: string, events: Events, fetch: () => any, limit = 60000, eventWait = 1500) {
   const start = performance.now();
   let next = start + eventWait;
   while (performance.now() - start < limit) {
+    if (events.error) throw events.error;
     const event = events.finished.get(id);
     if (event !== undefined || performance.now() >= next) {
       const op = fetch();
@@ -169,8 +173,8 @@ export async function observe(
         // WebSocket callbacks. Yield without polling HTTP again or extending
         // the Operation deadline. HTTP-only callers have no subscription.
         const deadline = Math.min(start + limit, terminalAt + 2000);
-        while (events.pong && !events.finished.has(id) && performance.now() < deadline)
-          await Bun.sleep(25);
+        while (events.pong && !events.finished.has(id) && performance.now() < deadline) await Bun.sleep(25);
+        if (events.error) throw events.error;
         const received = events.finished.get(id);
         const witnessed = received !== undefined && received <= deadline;
         return {
@@ -186,5 +190,51 @@ export async function observe(
     }
     await Bun.sleep(25);
   }
-  throw Error("Operation deadline exceeded");
+  throw Error("Operation deadline exceeded for " + id);
+}
+
+// Operation inputs and results may include credentials. Keep just the public
+// identifiers, release fields and observed error codes used in these proofs.
+export function operationFact({ id, node, kind, status, error_code, input, result }: any) {
+  return {
+    id,
+    node,
+    kind,
+    status,
+    error_code,
+    input: input && {
+      instance_id: input.instance_id,
+      commit: input.commit,
+      transfer: input.transfer,
+      source: input.source,
+      destination: input.destination,
+      address: input.address,
+      container: input.container,
+      artifact: input.artifact,
+      flavor: input.flavor,
+      trigger: input.trigger,
+      restore_database: input.restore_database,
+    },
+    result: result && {
+      rule_id: result.rule_id,
+      outcome: result.outcome,
+      error_code: result.error_code,
+      live: result.live,
+      old: result.old,
+      commit: result.commit,
+      best_effort_failed: result.best_effort_failed,
+      instance_id: result.instance_id,
+      bytes: result.bytes,
+      source: result.source,
+      destination: result.destination,
+      address: result.address,
+      container: result.container,
+      artifact: result.artifact,
+      power: result.power,
+    },
+  };
+}
+
+export function ruleFact({ id, label, port, protocol, action, source, status, drift }: any) {
+  return { id, label, port, protocol, action, source, status, drift };
 }
