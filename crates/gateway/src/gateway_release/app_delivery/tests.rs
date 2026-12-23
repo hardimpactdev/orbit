@@ -207,13 +207,17 @@ fn ok_install_receipt(order: &AppInstallOrder, previous_commit: Option<&str>) ->
         .app
         .as_builtin()
         .map_or("Custom.app", ApprovedMacApp::app_name);
+    let install_path = match order.install_scope {
+        MacAppInstallScope::Applications => format!("/Applications/{app_name}"),
+        MacAppInstallScope::UserApplications => format!("/Users/testuser/Applications/{app_name}"),
+    };
     serde_json::to_value(AppInstallReceipt {
         app: order.app.clone(),
         outcome: AppInstallOutcome::Installed,
         source_commit: order.source_commit.clone(),
         release_version: order.release_version.clone(),
         archive_sha256: order.expected_archive_sha256.clone(),
-        install_path: format!("/Applications/{app_name}"),
+        install_path,
         previous_commit: previous_commit.map(str::to_owned),
         running_relaunch_needed: false,
     })
@@ -2402,6 +2406,7 @@ async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_
 
     let report = reconcile_with_options(&gateway, &test_opts(t0)).await;
     assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
 
     // `acme-app` must be delivered STRICTLY to `workstation-mac` (and NOT `other-mac` or `untagged-mac`).
     let acme_report = report.pipelines.get("acme-app").expect("acme-app report");
@@ -2629,6 +2634,7 @@ async fn resolves_distinct_team_ids_per_pipeline_across_multiple_signing_nodes(a
 
     let report = reconcile_with_options(&gateway, &test_opts(t0)).await;
     assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
     assert_eq!(
         report.pipelines.get("acme-app").unwrap().installed,
         vec!["workstation-mac"]

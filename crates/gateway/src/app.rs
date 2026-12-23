@@ -1188,6 +1188,8 @@ mod tests {
             "ALTER TABLE projects DROP COLUMN icon".to_owned(),
             "DROP TABLE hub_egress".to_owned(),
             "ALTER TABLE projects DROP COLUMN egress_allow_domains".to_owned(),
+            "DROP TABLE release_pipelines".to_owned(),
+            "ALTER TABLE nodes DROP COLUMN tags".to_owned(),
             "DROP TABLE project_external_domains".to_owned(),
             "DROP TABLE project_app_bundle_ids".to_owned(),
             "ALTER TABLE nodes DROP COLUMN offline_since".to_owned(),
