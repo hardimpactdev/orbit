@@ -203,6 +203,7 @@ async fn check_restart() {
         assert_eq!(status(addr.parse().unwrap()).await, 204);
     }
     drop(clones);
+    tokio::time::pause();
     assert_eq!(
         owner(&dir.path().join("proxy"), GUEST).await,
         PeerIdentity::Unavailable
@@ -294,13 +295,22 @@ fn isolated(role: &str) {
     );
 }
 
+// Keep the revision locked across listener changes. Loopback has no owner
+// in this current inventory, so a restricted policy still denies it.
+fn publish_bridge_state(dir: &Path) -> Clones {
+    let file = Publish::new(0o600);
+    file.write(&dir.join(PROOF), PROOF_VALUE.as_bytes())
+        .unwrap();
+    let clones = Clones::new();
+    clones.publish_to(dir, file).unwrap();
+    clones
+}
+
 async fn check_bridge_rebind() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().to_owned();
-    Publish::new(0o600)
-        .write(&dir.join(PROOF), PROOF_VALUE.as_bytes())
-        .unwrap();
+    let _clones = publish_bridge_state(&dir);
     let (doors, listeners) = loopback_doors();
     let addr = doors.services;
     let internet_addr = doors.internet;
@@ -573,9 +583,7 @@ async fn mac_internet_door_covers_open_connect_during_job_replacement() {
 
 async fn check_internet_handover() {
     let dir = tempfile::tempdir().unwrap();
-    Publish::new(0o600)
-        .write(&dir.path().join(PROOF), PROOF_VALUE.as_bytes())
-        .unwrap();
+    let _clones = publish_bridge_state(dir.path());
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dialer = Arc::new(Origin(origin.local_addr().unwrap()));
     let (doors, old) = loopback_doors();
