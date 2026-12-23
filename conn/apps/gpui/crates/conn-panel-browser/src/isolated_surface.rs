@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use conn_theme::Tokens;
-use conn_web::host_runtime::{HostRuntime, HostView, ViewRequest};
+use conn_web::host_runtime::{HostRuntime, HostView, ReattachError, ViewRequest};
 use conn_web::{
     BrowserProfile, HiddenMode, LoadOutcome, LoadReport, LoadSignal, PageFailure, PageLoadState,
     Rect as WebRect, RequestPolicy, WebError, WebRuntimeState,
@@ -97,8 +97,29 @@ impl fmt::Debug for TestViewOpener {
     }
 }
 
+type RecordedPage = (conn_web::ipc::ProcessIncarnation, conn_web_proto::PageId);
+
+/// Simulates an attach reply and successful fresh loads without running Chromium.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct TestPageHost(pub fn(RecordedPage) -> Result<PageRecord, ReattachError>);
+
+#[cfg(test)]
+impl gpui_kit::Global for TestPageHost {}
+
+enum ViewOpen {
+    Created(Result<HostView, WebError>),
+    Reattached(Result<HostView, ReattachError>),
+    #[cfg(test)]
+    TestEvent(SurfaceEvent),
+}
+
 /// Whether Chromium can make views now (a test's stand-in counts).
 fn runtime_running(cx: &gpui_kit::App) -> bool {
+    #[cfg(test)]
+    if cx.has_global::<TestPageHost>() {
+        return true;
+    }
     #[cfg(any(test, feature = "test-support"))]
     if cx.has_global::<TestViewOpener>() {
         return true;
@@ -175,8 +196,7 @@ pub enum SurfaceEvent {
     /// The surface took over the page an earlier Commander left in the CEF host
     /// ([`IsolatedSurface::reattach_page`]); nothing was loaded, and no `PageLoaded` follows.
     Reattached(PageRecord),
-    /// The page to take over was gone, or lives in another host process: the surface made a new
-    /// page instead.
+    /// The page could not be taken over. A new page will load when needed.
     ReattachFailed,
 }
 
@@ -232,7 +252,7 @@ pub struct IsolatedSurface {
     sent_pointer: Vec<(&'static str, i32, i32)>,
     view: Rc<RefCell<Option<HostView>>>,
     /// The page of an earlier Commander to take over instead of making one, once.
-    reattach: Rc<RefCell<Option<(conn_web::ipc::ProcessIncarnation, conn_web_proto::PageId)>>>,
+    reattach: Rc<Cell<Option<RecordedPage>>>,
     annotator_surface: Option<PanelSurface>,
     /// Cached CDP hit-tester for the live `HostView`.
     hit_tester: Rc<RefCell<Option<Arc<dyn SurfaceHitTester>>>>,
@@ -379,7 +399,7 @@ impl IsolatedSurface {
             #[cfg(any(test, feature = "test-support"))]
             sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
-            reattach: Rc::new(RefCell::new(None)),
+            reattach: Rc::new(Cell::new(None)),
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
@@ -485,7 +505,7 @@ impl IsolatedSurface {
             #[cfg(any(test, feature = "test-support"))]
             sent_pointer: Vec::new(),
             view: Rc::new(RefCell::new(None)),
-            reattach: Rc::new(RefCell::new(None)),
+            reattach: Rc::new(Cell::new(None)),
             annotator_surface: None,
             hit_tester: Rc::new(RefCell::new(None)),
             rendered_frame: None,
@@ -553,7 +573,7 @@ impl IsolatedSurface {
         incarnation: conn_web::ipc::ProcessIncarnation,
         page: conn_web_proto::PageId,
     ) {
-        *self.reattach.borrow_mut() = Some((incarnation, page));
+        self.reattach.set(Some((incarnation, page)));
     }
 
     /// Where the page lives and what it shows, once the view exists.
@@ -697,28 +717,14 @@ impl IsolatedSurface {
         self.load_state.stamp()
     }
 
-    /// Makes the page while the surface is hidden, at `bounds` until it is laid out, so an
-    /// agent can drive it. Chromium starts first if it is not running yet.
+    /// Makes or reattaches the page while hidden, at `bounds` until the surface is laid out.
     pub fn make_view_while_hidden(&mut self, bounds: WebRect, cx: &mut Context<'_, Self>) {
         self.view_while_hidden.set(true);
         if self.last_bounds.get().is_none() {
             self.last_bounds.set(Some(bounds));
         }
-        if self.view.borrow().is_some() {
-            return;
-        }
-        // Hidden surfaces never started Chromium; this is the same start a shown one makes.
-        if self.page_url.is_empty() || runtime_warmup::disabled() {
+        if self.view.borrow().is_none() {
             self.start_runtime(cx);
-            return;
-        }
-        if runtime_running(cx) {
-            self.phase = SurfacePhase::Running;
-            self.maybe_create_view_deferred(cx);
-        } else {
-            runtime_warmup::begin(cx);
-            self.phase = runtime_phase(&runtime_warmup::state());
-            self.poll_runtime_ready(cx);
         }
     }
 
@@ -907,7 +913,7 @@ impl IsolatedSurface {
         let report_load_failures = self.report_load_failures.get();
         let load_stamp = self.load_state.stamp();
         let entity = cx.entity().downgrade();
-        let reattach = self.reattach.borrow_mut().take();
+        let reattach = self.reattach.clone();
 
         // Defer HostView creation until after GPUI finishes the current frame; the host makes the
         // page off the UI thread.
@@ -919,6 +925,12 @@ impl IsolatedSurface {
                 creating_flag.set(false);
                 return;
             }
+            // Only consume the record once the deferred open can actually run.
+            let reattach = reattach.take();
+            if reattach.is_some() {
+                // Permission to reclaim a parked page doesn't extend to creating a replacement.
+                view_while_hidden.set(false);
+            }
             let rect = last_bounds.get().unwrap_or(bounds);
             let scale = last_scale.get().max(1.0);
             let policy = request_policy.borrow().clone();
@@ -926,12 +938,18 @@ impl IsolatedSurface {
             let console_prefix_for_policy = console_prefix.clone();
             let popups = navigation_origin.borrow().is_some();
             let script = document_start_script.borrow().clone();
-            let finish = move |opened: Result<HostView, WebError>,
-                               reattached: Option<bool>,
-                               cx: &mut gpui_kit::App| {
+            let finish = move |opened: ViewOpen, cx: &mut gpui_kit::App| {
                 creating_flag.set(false);
+                let reattached = matches!(opened, ViewOpen::Reattached(_));
                 match opened {
-                    Ok(browser_view) => {
+                    #[cfg(test)]
+                    ViewOpen::TestEvent(event) => {
+                        if let Some(surface) = entity.upgrade() {
+                            surface.update(cx, |_, cx| cx.emit(event));
+                        }
+                    }
+                    ViewOpen::Created(Ok(browser_view))
+                    | ViewOpen::Reattached(Ok(browser_view)) => {
                         // A surface that went while its page was being made closes the page.
                         if view_slot.borrow().is_some() || entity.upgrade().is_none() {
                             return;
@@ -1049,16 +1067,9 @@ impl IsolatedSurface {
                             incarnation: browser_view.host_incarnation(),
                         };
                         *view_slot.borrow_mut() = Some(browser_view);
-                        match reattached {
-                            Some(true) => {
-                                let _ = reattach_tx
-                                    .try_send(Incoming::Event(SurfaceEvent::Reattached(record)));
-                            }
-                            Some(false) => {
-                                let _ = reattach_tx
-                                    .try_send(Incoming::Event(SurfaceEvent::ReattachFailed));
-                            }
-                            None => {}
+                        if reattached {
+                            let _ = reattach_tx
+                                .try_send(Incoming::Event(SurfaceEvent::Reattached(record)));
                         }
 
                         if let Some(surface) = entity.upgrade() {
@@ -1092,7 +1103,25 @@ impl IsolatedSurface {
                             });
                         }
                     }
-                    Err(err) => {
+                    ViewOpen::Reattached(Err(err)) => {
+                        let reason = match err {
+                            ReattachError::UnknownPage => "page expired",
+                            ReattachError::IncarnationChanged => "host replaced",
+                            ReattachError::NotRunning => "host not running",
+                            ReattachError::Failed(_) => "attach failed",
+                        };
+                        log::info!("the panel's page could not be taken over: {reason}");
+                        if let Some(surface) = entity.upgrade() {
+                            surface.update(cx, |surface, cx| {
+                                cx.emit(SurfaceEvent::ReattachFailed);
+                                // The owner may have shown the panel while the attach was pending.
+                                if surface.is_visible() || surface.view_while_hidden.get() {
+                                    surface.maybe_create_view_deferred(cx);
+                                }
+                            });
+                        }
+                    }
+                    ViewOpen::Created(Err(err)) => {
                         // A panel whose profile cannot open shows that, and gets no view anywhere
                         // else.
                         let phase = match err {
@@ -1108,10 +1137,20 @@ impl IsolatedSurface {
                     }
                 }
             };
+            #[cfg(test)]
+            if let Some(host) = cx.try_global::<TestPageHost>() {
+                let opened = match reattach.map(host.0) {
+                    Some(Ok(record)) => ViewOpen::TestEvent(SurfaceEvent::Reattached(record)),
+                    Some(Err(err)) => ViewOpen::Reattached(Err(err)),
+                    None => ViewOpen::TestEvent(SurfaceEvent::PageLoaded { url: page_url }),
+                };
+                finish(opened, cx);
+                return;
+            }
             #[cfg(any(test, feature = "test-support"))]
             if let Some(opener) = cx.try_global::<TestViewOpener>() {
-                let opened = (opener.0)(&profile, &policy);
-                finish(opened, reattach.map(|_| false), cx);
+                let opened = ViewOpen::Created((opener.0)(&profile, &policy));
+                finish(opened, cx);
                 return;
             }
             let mut request = ViewRequest::new(rect, scale, &page_url, &profile);
@@ -1123,21 +1162,20 @@ impl IsolatedSurface {
                     if let Some(view) =
                         crate::handover_observer::take_promoted_view(incarnation, page)
                     {
-                        return (Ok(view), Some(true));
+                        return ViewOpen::Reattached(Ok(view));
                     }
-                    match runtime.attach_view_for_incarnation(incarnation, page, rect, scale) {
-                        Ok(view) => return (Ok(view), Some(true)),
-                        Err(err) => {
-                            log::info!("the panel's page could not be taken over: {err}");
-                            return (runtime.create_view(request), Some(false));
-                        }
-                    }
+                    return ViewOpen::Reattached(runtime.attach_view_for_incarnation(
+                        incarnation,
+                        page,
+                        rect,
+                        scale,
+                    ));
                 }
-                (runtime.create_view(request), None)
+                ViewOpen::Created(runtime.create_view(request))
             });
             cx.spawn(async move |cx| {
-                let (opened, reattached) = pending.await;
-                cx.update(|cx| finish(opened, reattached, cx));
+                let opened = pending.await;
+                cx.update(|cx| finish(opened, cx));
             })
             .detach();
         });
