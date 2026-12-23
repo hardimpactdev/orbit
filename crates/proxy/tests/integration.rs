@@ -162,7 +162,7 @@ async fn start_proxy_with_limit(
     dialer: Arc<dyn Dialer>,
     max_connections: usize,
 ) -> RunningProxy {
-    start_with_policy(
+    let proxy = start_with_policy(
         client_cidr,
         upstream_proxy,
         dialer,
@@ -170,7 +170,9 @@ async fn start_proxy_with_limit(
         tempfile::tempdir().expect("policy directory"),
         DomainMode::Enforce,
     )
-    .await
+    .await;
+    proxy.publish(1, Some(7));
+    proxy
 }
 
 async fn start_with_policy(
@@ -581,7 +583,6 @@ async fn egress_enforce_allows_listed_and_wildcard() {
     let dialer = Arc::new(TestDialer::new(dns, routes));
     let proxy = start_proxy("127.0.0.1/32".parse().expect("cidr"), None, dialer).await;
 
-    proxy.publish(1, Some(7));
     proxy.policies.write().expect("write lock").insert(
         7,
         DomainPolicy::AllowList(vec!["api.github.com".into(), "*.npmjs.org".into()]),
@@ -760,20 +761,17 @@ impl RunningProxy {
         let list =
             orbit_proxy::identity::OwnerList::from_claims(revision, [(Ipv4Addr::LOCALHOST, id)]);
         std::fs::write(
-            self.dir.path().join("owners.revision"),
-            revision.to_string(),
-        )
-        .expect("write revision");
-        std::fs::write(
             self.dir.path().join("owners.json"),
             serde_json::to_vec(&list).expect("serialize owners"),
         )
         .expect("publish owners");
-        let mut publisher = self.publisher.lock().expect("publisher");
-        publisher.take();
-        let marker = std::fs::File::open(self.dir.path().join("owners.revision")).expect("marker");
+        let next = tempfile::NamedTempFile::new_in(self.dir.path()).expect("new marker");
+        std::fs::write(next.path(), revision.to_string()).expect("write revision");
+        let marker = next
+            .persist(self.dir.path().join("owners.revision"))
+            .expect("publish revision");
         marker.try_lock().expect("hold revision");
-        *publisher = Some(marker);
+        *self.publisher.lock().expect("publisher") = Some(marker);
     }
 
     fn restrict(&self) {
@@ -794,10 +792,13 @@ async fn identity_proxy() -> RunningProxy {
         HashMap::from([("public.example".into(), vec![public])]),
         HashMap::from([(public, start_http_origin().await)]),
     );
-    start_proxy(
+    start_with_policy(
         "127.0.0.1/32".parse().expect("client CIDR"),
         None,
         Arc::new(dialer),
+        orbit_proxy::DEFAULT_MAX_CONNECTIONS,
+        tempfile::tempdir().expect("policy directory"),
+        DomainMode::Enforce,
     )
     .await
 }
@@ -813,7 +814,7 @@ async fn proxy_identity_resolves_an_instance() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn proxy_identity_publisher_exit_invalidates_matching_files() {
     use orbit_proxy::identity::{Identity, resolve};
     let proxy = identity_proxy().await;
@@ -843,7 +844,7 @@ async fn proxy_identity_address_reuse_drops_the_old_policy() {
     assert_eq!(proxy.get().await.0, StatusCode::FORBIDDEN);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn proxy_identity_unavailable_with_restricted_policy_is_refused() {
     let proxy = identity_proxy().await;
     proxy.restrict();
@@ -873,7 +874,7 @@ async fn proxy_identity_unknown_with_restricted_policy_is_refused() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn egress_enforce_never_had_snapshot_allows_all() {
     let proxy = identity_proxy().await;
     assert_eq!(proxy.get().await.0, StatusCode::OK);
@@ -1012,7 +1013,7 @@ async fn egress_enforce_keeps_last_policy_on_disconnect() {
     assert_eq!(proxy.get().await.0, StatusCode::FORBIDDEN);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn egress_enforce_offline_reboot_loads_restriction_before_serving() {
     let policy = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -1221,4 +1222,26 @@ async fn mac_internet_door_hub_address_is_refused() {
 #[tokio::test]
 async fn mac_internet_door_forged_orbit_headers_are_stripped() {
     check_headers(Route::Mac).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn proxy_identity_unavailable_waits_then_refuses() {
+    use orbit_proxy::identity::{Identity, resolve};
+    use tokio::time::Instant;
+
+    let proxy = identity_proxy().await;
+    let lookup = || resolve(proxy.dir.path(), Ipv4Addr::LOCALHOST.into());
+    let start = Instant::now();
+    assert_eq!(lookup().await, Identity::Unavailable);
+    assert!((Duration::from_secs(30)..Duration::from_secs(31)).contains(&start.elapsed()));
+
+    let (identity, ()) = tokio::join!(lookup(), async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        proxy.publish(1, Some(7));
+    });
+    assert_eq!(identity, Identity::Instance(7));
+    proxy.publish(2, None);
+    let start = Instant::now();
+    assert_eq!(lookup().await, Identity::Unknown);
+    assert_eq!(start.elapsed(), Duration::ZERO);
 }

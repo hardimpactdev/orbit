@@ -618,6 +618,9 @@ pub async fn run(
     // Mark the current connection state seen so an already-connected startup does not race the first tick.
     let _ = connection.borrow_and_update();
     let mut owners = tokio::task::JoinSet::new();
+    if roles::egress::owners::installed(&settings) {
+        owners.spawn(roles::egress::owners::follow(settings.clone()));
+    }
     let mut last_stamp = None;
     let mut drift_backoff = DriftBackoff::default();
     let mut drift_next: Option<Instant> = None;
