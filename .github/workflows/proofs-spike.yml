@@ -95,16 +95,17 @@ jobs:
 
   image:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     outputs:
       fingerprint: ${{ steps.export.outputs.fingerprint }}
     steps:
       - *checkout
       - &incus
         name: Install Incus
-        timeout-minutes: 6
+        # At 70 kB/s the Ubuntu indexes and Incus packages alone take about 11 minutes.
+        timeout-minutes: &incus-install-minutes 15
         run: |
-          sudo apt-get update
+          sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y incus incus-client
           sudo usermod -aG incus-admin "$USER"
           sudo systemctl enable --now incus
@@ -256,11 +257,11 @@ jobs:
       - *nats
       - &nested
         name: Install Incus with nested container support
-        timeout-minutes: 6
+        timeout-minutes: *incus-install-minutes
         run: |
           # Reclaim the unused Android SDK on this disposable hosted runner.
           sudo rm -rf /usr/local/lib/android/sdk
-          sudo apt-get update
+          sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y incus incus-client btrfs-progs uidmap
           sudo modprobe btrfs
           sudo usermod -aG incus-admin "$USER"
