@@ -632,6 +632,8 @@ fn write_launchd_plist_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
             lchown(&staged, Some(0), Some(0))?;
         }
         fs::rename(&staged, path)?;
+        #[cfg(test)]
+        tests::PLIST_WRITES.set(tests::PLIST_WRITES.get() + 1);
         fs::File::open(parent)?.sync_all()
     })();
     if write_res.is_err() {
@@ -880,12 +882,52 @@ fn parse_string_array(
     Ok(items)
 }
 
+/// Apply layout and scheduling changes together. Without Interactive, launchd
+/// caps the WireGuard thread even when its user-interactive QoS request succeeds.
+fn apply_launchd_edits(
+    xml: &str,
+    entries: &[TopLevelEntry],
+    dict_close: usize,
+    mut edits: Vec<(usize, usize, String)>,
+) -> Result<Option<String>, String> {
+    const INTERACTIVE: &str = "<string>Interactive</string>";
+    let mut process_types = entries.iter().filter(|e| e.key == "ProcessType");
+    if let Some(entry) = process_types.next() {
+        if process_types.next().is_some() {
+            return Err("duplicate LaunchDaemon ProcessType".into());
+        }
+        if &xml[entry.val_start..entry.val_end] != INTERACTIVE {
+            edits.push((entry.val_start, entry.val_end, INTERACTIVE.into()));
+        }
+    } else {
+        edits.push((
+            dict_close,
+            dict_close,
+            format!("    <key>ProcessType</key>\n    {INTERACTIVE}\n"),
+        ));
+    }
+
+    if edits.is_empty() {
+        return Ok(None);
+    }
+
+    // Apply edits from end to start so byte offsets remain valid.
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+    let mut updated = xml.to_owned();
+    for (start, end, replacement) in edits {
+        updated.replace_range(start..end, &replacement);
+    }
+
+    Ok(Some(updated))
+}
+
 /// Reconciles an existing LaunchDaemon XML plist for an `Orbit Agent.app` activation.
 ///
 /// Ensures:
 /// 1. `ProgramArguments[0]` equals `expected_program` (preserving any trailing arguments).
 /// 2. `AssociatedBundleIdentifiers` contains `dev.hardimpact.orbit-agent`.
-/// 3. All other keys (`EnvironmentVariables`, `StandardOutPath`, `StandardErrorPath`,
+/// 3. `ProcessType` is `Interactive`.
+/// 4. All other keys (`EnvironmentVariables`, `StandardOutPath`, `StandardErrorPath`,
 ///    `KeepAlive`, `RunAtLoad`, `Label`, etc.) are preserved verbatim.
 ///
 /// Returns `Ok(None)` when the plist is already converged (idempotent no-op), or `Ok(Some(xml))`
@@ -969,16 +1011,9 @@ pub(crate) fn reconcile_launchd_plist(
         }
     }
 
-    if edits.is_empty() {
+    let Some(updated) = apply_launchd_edits(xml, &entries, dict_close, edits)? else {
         return Ok(None);
-    }
-
-    // Apply edits from end to start so byte offsets remain valid.
-    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
-    let mut updated = xml.to_owned();
-    for (start, end, replacement) in edits {
-        updated.replace_range(start..end, &replacement);
-    }
+    };
 
     // Self-consistency check: reconciled output must parse cleanly and require zero further edits.
     if reconcile_launchd_plist_converged(&updated, expected_program)? {
@@ -1022,17 +1057,15 @@ fn reconcile_launchd_plist_converged(xml: &str, expected_program: &str) -> Resul
 /// Reconciles an existing LaunchDaemon XML plist when downgrading/activating a legacy bare
 /// `bin/orbit-agent` build.
 ///
-/// Only touches the plist when `ProgramArguments[0]` still points at the `Orbit Agent.app`
-/// executable (e.g., after a previous upgrade to `Orbit Agent.app`). In that case, rewrites
-/// `ProgramArguments[0]` back to `bare_program` (preserving trailing arguments and all other
-/// keys verbatim). Bare -> Bare stays a zero-touch no-op (`Ok(None)`).
+/// Ensure Interactive scheduling, preserving the existing program unless
+/// switching back from the app bundle. Keep trailing arguments verbatim.
 pub(crate) fn reconcile_launchd_plist_for_bare(
     xml: &str,
     bundle_current_program: &str,
     bundle_live_program: &str,
     bare_program: &str,
 ) -> Result<Option<String>, String> {
-    let (entries, _) = parse_root_dict(xml)?;
+    let (entries, dict_close) = parse_root_dict(xml)?;
     let Some(prog_entry) = entries.iter().find(|e| e.key == "ProgramArguments") else {
         return Err("LaunchDaemon plist is missing ProgramArguments".into());
     };
@@ -1043,20 +1076,26 @@ pub(crate) fn reconcile_launchd_plist_for_bare(
     let Some((first_arg, first_start, first_end)) = prog_args.first() else {
         return Err("LaunchDaemon plist ProgramArguments array is empty".into());
     };
-    if first_arg != bundle_current_program && first_arg != bundle_live_program {
+    let mut edits = Vec::new();
+    let expected = if first_arg == bundle_current_program || first_arg == bundle_live_program {
+        edits.push((
+            *first_start,
+            *first_end,
+            format!("<string>{}</string>", xml_escape(bare_program)),
+        ));
+        bare_program
+    } else {
+        first_arg.as_str()
+    };
+    let Some(updated) = apply_launchd_edits(xml, &entries, dict_close, edits)? else {
         return Ok(None);
-    }
-    let mut updated = xml.to_owned();
-    updated.replace_range(
-        *first_start..*first_end,
-        &format!("<string>{}</string>", xml_escape(bare_program)),
-    );
+    };
     let (recheck_entries, _) = parse_root_dict(&updated)?;
     let Some(recheck_prog) = recheck_entries.iter().find(|e| e.key == "ProgramArguments") else {
         return Err("reconciled bare LaunchDaemon plist failed self-consistency check".into());
     };
     let recheck_args = parse_string_array(&updated, recheck_prog.val_start, recheck_prog.val_end)?;
-    if recheck_args.first().map(|(s, _, _)| s.as_str()) == Some(bare_program) {
+    if recheck_args.first().map(|(s, _, _)| s.as_str()) == Some(expected) {
         Ok(Some(updated))
     } else {
         Err("reconciled bare LaunchDaemon plist failed self-consistency check".into())
@@ -1067,11 +1106,19 @@ trait Launchctl {
     fn service(&self, label: &str) -> io::Result<Option<Service>>;
     fn unload(&self, label: &str) -> io::Result<()>;
     fn bootstrap(&self, path: &Path) -> bool;
+    fn kickstart(&self, label: &str) -> bool;
 }
 
 struct SystemLaunchctl;
 
 impl Launchctl for SystemLaunchctl {
+    fn kickstart(&self, label: &str) -> bool {
+        quiet(
+            "launchctl",
+            &["kickstart", "-k", &format!("system/{label}")],
+        )
+    }
+
     fn service(&self, label: &str) -> io::Result<Option<Service>> {
         let mut command = BoundedCommand::new("/bin/launchctl", super::COMMAND_LIMIT);
         command
@@ -1330,10 +1377,7 @@ impl Host for LaunchdHost {
             return self.control.unload(&self.job).is_ok()
                 && self.control.bootstrap(&self.job_path);
         }
-        quiet(
-            "launchctl",
-            &["kickstart", "-k", &format!("system/{}", self.job)],
-        )
+        self.control.kickstart(&self.job)
     }
 
     fn main_pid(&mut self, _unit: &str) -> Option<u32> {
@@ -1375,15 +1419,10 @@ impl Host for LaunchdHost {
         if changed {
             if self.relabel {
                 tracing::info!(unit, "staged replacement LaunchDaemon label");
-            } else if has_bundle {
-                tracing::info!(
-                    unit,
-                    "updated LaunchDaemon plist for Orbit Agent.app; will reload via bootout + bootstrap"
-                );
             } else {
                 tracing::info!(
                     unit,
-                    "reverted LaunchDaemon plist ProgramArguments to bin/orbit-agent; will reload via bootout + bootstrap"
+                    "updated Technician LaunchDaemon plist, reloading via bootout and bootstrap"
                 );
             }
         }
@@ -1907,6 +1946,19 @@ mod tests {
 </plist>
 "#;
 
+    thread_local! {
+        pub(super) static PLIST_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    const INTERACTIVE: &str = "    <key>ProcessType</key>\n    <string>Interactive</string>\n";
+
+    fn with_interactive(xml: &str) -> String {
+        xml.replace(
+            "</dict>\n</plist>",
+            &format!("{INTERACTIVE}</dict>\n</plist>"),
+        )
+    }
+
     #[derive(Default, Clone)]
     struct FakeLaunchctl(std::rc::Rc<std::cell::RefCell<FakeJobs>>);
 
@@ -1914,11 +1966,17 @@ mod tests {
     struct FakeJobs {
         loaded: std::collections::BTreeSet<String>,
         calls: Vec<String>,
-        fail_new: bool,
+        fail_next_bootstrap: bool,
         helper_exited: bool,
     }
 
     impl Launchctl for FakeLaunchctl {
+        fn kickstart(&self, label: &str) -> bool {
+            let mut jobs = self.0.borrow_mut();
+            jobs.calls.push(format!("kickstart -k {label}"));
+            jobs.loaded.contains(label)
+        }
+
         fn service(&self, label: &str) -> io::Result<Option<Service>> {
             let jobs = self.0.borrow();
             let stopped = label == LEGACY_HELPER && jobs.helper_exited;
@@ -1951,9 +2009,9 @@ mod tests {
             );
             assert_eq!(plist_path(dir, NEW_UNIT).is_file(), label == NEW_UNIT);
             jobs.calls.push(format!("bootstrap {label}"));
-            jobs.loaded.insert(label.clone());
+            jobs.loaded.insert(label);
             // Even a failed command can leave a registration behind.
-            !(label == NEW_UNIT && jobs.fail_new)
+            !std::mem::take(&mut jobs.fail_next_bootstrap)
         }
     }
 
@@ -1999,8 +2057,210 @@ mod tests {
     }
 
     #[test]
+    fn process_type_and_relabel_share_one_write_and_reload() {
+        let f = SwapFixture::new();
+        let mut host = f.host();
+        PLIST_WRITES.set(0);
+        assert!(
+            host.reconcile_plist_file(Path::new(RUNTIME), NEW_UNIT, false)
+                .unwrap()
+        );
+        assert!(staged_relabel(&f.dir));
+        assert_eq!(
+            fs::read_to_string(&host.job_path).unwrap(),
+            with_interactive(LEGACY_LAUNCHDAEMON_PLIST).replace(LEGACY_UNIT, NEW_UNIT)
+        );
+        assert_eq!(
+            fs::read_to_string(plist_path(&f.dir, LEGACY_UNIT)).unwrap(),
+            LEGACY_LAUNCHDAEMON_PLIST
+        );
+        assert!(host.restart(NEW_UNIT));
+        host.commit_launch_environment().unwrap();
+        finish_relabel_on(&f.control, &f.dir, &host.state).unwrap();
+        assert_eq!(PLIST_WRITES.get(), 1);
+        let jobs = f.control.0.borrow();
+        assert_eq!(
+            jobs.calls,
+            [
+                format!("bootout {LEGACY_UNIT}"),
+                format!("bootstrap {NEW_UNIT}")
+            ]
+        );
+        assert!(jobs.loaded.contains(LEGACY_HELPER));
+    }
+
+    fn assert_only_process_type_added(bundle: bool) {
+        let f = SwapFixture::new();
+        let mut host = f.host();
+        let custom = "dev.example.technician";
+        host.explicit = Some(custom.into());
+        let path = plist_path(&f.dir, LEGACY_UNIT);
+        let mut original = LEGACY_LAUNCHDAEMON_PLIST
+            .replace(LEGACY_UNIT, custom)
+            .replace(
+                "<key>ORBIT_NODE</key>",
+                &format!(
+                    "<key>ORBIT_AGENT_UNIT</key><string>{custom}</string>
+        <key>ProcessType</key><string>nested</string>
+        <key>ORBIT_NODE</key>"
+                ),
+            );
+        if bundle {
+            original = original
+                .replace(
+                    "current/bin/orbit-agent",
+                    "current/Orbit Agent.app/Contents/MacOS/orbit-agent",
+                )
+                .replace(
+                    "<key>KeepAlive</key>",
+                    &format!(
+                        "<key>AssociatedBundleIdentifiers</key>
+    <array><string>{ASSOCIATED_BUNDLE_ID}</string></array>
+    <key>KeepAlive</key>"
+                    ),
+                );
+        }
+        fs::write(&path, &original).unwrap();
+        assert!(
+            host.reconcile_plist_file(Path::new(RUNTIME), custom, bundle)
+                .unwrap()
+        );
+        assert_eq!(host.job, custom);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            with_interactive(&original)
+        );
+        assert!(
+            !host
+                .reconcile_plist_file(Path::new(RUNTIME), custom, bundle)
+                .unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            with_interactive(&original)
+        );
+    }
+
+    #[test]
+    fn process_type_preserves_bare_plist_and_custom_unit() {
+        assert_only_process_type_added(false);
+    }
+
+    #[test]
+    fn process_type_preserves_bundle_plist_and_custom_unit() {
+        assert_only_process_type_added(true);
+    }
+
+    #[test]
+    fn process_type_replaces_standard_and_adaptive_in_place() {
+        let expected = with_interactive(LEGACY_LAUNCHDAEMON_PLIST);
+        for value in ["Standard", "Adaptive"] {
+            let original = expected.replace("Interactive", value);
+            let updated =
+                reconcile_launchd_plist_for_bare(&original, "bundle", "live", "bare").unwrap();
+            assert_eq!(updated.as_deref(), Some(expected.as_str()));
+        }
+    }
+
+    #[test]
+    fn process_type_already_interactive_only_kickstarts() {
+        let f = SwapFixture::new();
+        let path = plist_path(&f.dir, LEGACY_UNIT);
+        let original = with_interactive(LEGACY_LAUNCHDAEMON_PLIST);
+        fs::write(&path, &original).unwrap();
+        let mut host = f.host();
+        PLIST_WRITES.set(0);
+        assert!(
+            !host
+                .reconcile_plist_file(Path::new(RUNTIME), LEGACY_UNIT, false)
+                .unwrap()
+        );
+        assert!(host.restart(LEGACY_UNIT));
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+        assert_eq!(PLIST_WRITES.get(), 0);
+        assert_eq!(
+            f.control.0.borrow().calls,
+            [format!("kickstart -k {LEGACY_UNIT}")]
+        );
+    }
+
+    #[test]
+    fn process_type_reloads_once_across_two_swaps() {
+        let f = SwapFixture::new();
+        PLIST_WRITES.set(0);
+        for changed in [true, false] {
+            let mut host = f.host();
+            assert_eq!(
+                host.reconcile_plist_file(Path::new(RUNTIME), LEGACY_UNIT, false)
+                    .unwrap(),
+                changed
+            );
+            assert!(host.restart(LEGACY_UNIT));
+            host.commit_launch_environment().unwrap();
+            assert_eq!(
+                fs::read_to_string(&host.job_path).unwrap(),
+                with_interactive(LEGACY_LAUNCHDAEMON_PLIST)
+            );
+        }
+        assert_eq!(PLIST_WRITES.get(), 1);
+        assert_eq!(
+            f.control.0.borrow().calls,
+            [
+                format!("bootout {LEGACY_UNIT}"),
+                format!("bootstrap {LEGACY_UNIT}"),
+                format!("kickstart -k {LEGACY_UNIT}")
+            ]
+        );
+    }
+
+    #[test]
+    fn process_type_failed_bootstrap_restores_plist_and_job() {
+        let f = SwapFixture::new();
+        let mut host = f.host();
+        assert!(
+            host.reconcile_plist_file(Path::new(RUNTIME), LEGACY_UNIT, false)
+                .unwrap()
+        );
+        f.control.0.borrow_mut().fail_next_bootstrap = true;
+        assert!(!host.restart(LEGACY_UNIT));
+        host.rollback_launch_environment(LEGACY_UNIT).unwrap();
+        assert_eq!(
+            fs::read(&host.job_path).unwrap(),
+            LEGACY_LAUNCHDAEMON_PLIST.as_bytes()
+        );
+        assert!(host.restart(LEGACY_UNIT));
+        assert!(host.active(LEGACY_UNIT));
+        assert_eq!(
+            f.control.0.borrow().calls,
+            [
+                format!("bootout {LEGACY_UNIT}"),
+                format!("bootstrap {LEGACY_UNIT}"),
+                format!("bootout {LEGACY_UNIT}"),
+                format!("bootstrap {LEGACY_UNIT}")
+            ]
+        );
+    }
+
+    #[test]
+    fn process_type_orbit_app_template_is_interactive() {
+        let xml = include_str!("../../../../apps/macos/Resources/dev.hardimpact.orbit-agent.plist");
+        let (entries, _) = parse_root_dict(xml).unwrap();
+        let values: Vec<_> = entries
+            .iter()
+            .filter(|e| e.key == "ProcessType")
+            .map(|e| &xml[e.val_start..e.val_end])
+            .collect();
+        assert_eq!(values, ["<string>Interactive</string>"]);
+    }
+
+    #[test]
     fn override_custom_and_current_default_never_relabel() {
         let f = SwapFixture::new();
+        fs::write(
+            plist_path(&f.dir, LEGACY_UNIT),
+            with_interactive(LEGACY_LAUNCHDAEMON_PLIST),
+        )
+        .unwrap();
         let mut host = f.host();
         let root = Path::new(RUNTIME);
         assert!(
@@ -2104,7 +2364,7 @@ mod tests {
             // The helper lost all in-memory state between bootout and bootstrap.
             let mut retry = f.host();
             retry.reconcile_plist_file(root, NEW_UNIT, false).unwrap();
-            f.control.0.borrow_mut().fail_new = failed;
+            f.control.0.borrow_mut().fail_next_bootstrap = failed;
             assert_eq!(retry.restart(NEW_UNIT), !failed);
             if failed {
                 retry.rollback_launch_environment(NEW_UNIT).unwrap();
@@ -2231,7 +2491,8 @@ mod tests {
             LEGACY_LAUNCHDAEMON_PLIST
         );
 
-        // Bare -> Bare is a zero-touch no-op when ProgramArguments[0] already points at bin/orbit-agent.
+        // Bare -> Bare is a zero-touch no-op for a converged plist.
+        fs::write(&plist_path, with_interactive(LEGACY_LAUNCHDAEMON_PLIST)).unwrap();
         host.pending_reload = false;
         assert!(
             !host

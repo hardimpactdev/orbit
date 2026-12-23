@@ -1,7 +1,10 @@
 import { chartName, outcomeRows, paths, type Cycle } from "./gateway/release";
-import { readWorld, type World } from "./lib/incus";
+import { exec, ExecFailure, readWorld, type World } from "./lib/incus";
 import { get } from "./lib/api";
-import { samples } from "./lib/https";
+import { samples, visits } from "./lib/https";
+import * as transfer from "./instance/transfer-evidence";
+import { snapshot } from "./instance/transfer-observations";
+import { attest } from "./lib/world";
 import * as deploy from "./instance/evidence";
 import { bin, verifiedBuild } from "./lib/candidates";
 import { isIPv4 } from "node:net";
@@ -10,7 +13,10 @@ import { readFileSync, writeFileSync } from "node:fs";
 // Each chart ID describes a particular request and a particular kind of evidence.
 // A missing Operation never converts a successful create into an HTTP refusal.
 const requirements = new Map([
-  ["applied-deny", { kind: "operation", action: "deny", ports: ["19410", "19419"], restricted: false }],
+  [
+    "applied-deny",
+    { kind: "operation", action: "deny", ports: ["19410", "19419"], restricted: false },
+  ],
   ["applied-allow", { kind: "operation", action: "allow", ports: ["19410"], restricted: true }],
   ["unchanged-repeat", { kind: "operation", action: "allow", ports: ["19410"], restricted: true }],
   ["refused-protected-port", { kind: "refusal", action: "deny", ports: ["22"], restricted: false }],
@@ -66,7 +72,9 @@ function witnessed(row: Outcome, { facts, ips }: Receipt) {
       return false;
 
     if (spec.kind === "refusal") {
-      return row.operation === undefined && http.status === Number(row.status) && http.code === row.code;
+      return (
+        row.operation === undefined && http.status === Number(row.status) && http.code === row.code
+      );
     }
     const { admission_ms, terminal_ms, effect_ms, verify_ms } = f;
     if (
@@ -175,7 +183,9 @@ function compareLocalRelease(receipt: ReleaseReceipt) {
 }
 
 type DeployReceipt = deploy.Cycle & ReturnType<typeof deploy.evidence> & { passed: boolean };
-type Binding = Pick<World, "id" | "commits" | "ips" | "attestation_digest" | "candidates" | "build_sha">;
+type Binding = Pick<World, "id" | "commits" | "attestation_digest" | "candidates" | "build_sha"> & {
+  ips: Record<string, string>;
+};
 
 export function compareDeploy(
   receipt: DeployReceipt,
@@ -243,10 +253,107 @@ function compareLocalDeploy(receipt: DeployReceipt) {
   return result;
 }
 
+type TransferReceipt = transfer.Cycle & { passed: boolean; outcomes: Outcome[] };
+
+export function compareTransfer(
+  receipt: TransferReceipt,
+  world: Binding,
+  exported = chart(transfer.chartName),
+) {
+  const covered: string[] = [];
+  const errors: string[] = [];
+  try {
+    const actual = transfer.evidence(receipt);
+    if (
+      receipt.passed !== true ||
+      receipt.world !== world.id ||
+      receipt.build_sha !== world.build_sha ||
+      receipt.identity.digest !== world.attestation_digest ||
+      !Bun.deepEquals(receipt.ips, world.ips, true) ||
+      !Bun.deepEquals(receipt.commits, world.commits, true) ||
+      !Bun.deepEquals(receipt.candidates, world.candidates, true)
+    )
+      throw Error();
+    for (const row of receipt.outcomes) {
+      const expected = exported.find((o) => o.id === row?.id);
+      const fact = actual.find((o) => o.id === row?.id);
+      if (!expected || !fact) errors.push("unknown transfer outcome");
+      else if (
+        covered.includes(row.id) ||
+        !Bun.deepEquals(row, fact, true) ||
+        expected.status !== row.status ||
+        expected.code !== row.code ||
+        expected.lane !== row.lane
+      )
+        errors.push("mismatched or unwitnessed " + expected.id);
+      else covered.push(row.id);
+    }
+  } catch {
+    errors.push("invalid transfer evidence or world");
+  }
+  for (const id of transfer.paths) if (!covered.includes(id)) errors.push("missing " + id);
+  return {
+    covered,
+    unexercised: exported.map((o) => o.id).filter((id) => !covered.includes(id)),
+    errors,
+  };
+}
+
+function compareLocalTransfer(receipt: TransferReceipt) {
+  const w = readWorld();
+  const result = compareTransfer(receipt, { ...w, ...verifiedBuild(bin) });
+  if (!result.errors.length) {
+    // The development guests were reused. Check the original observations on
+    // the peer, all stored Operations and the surviving production placement.
+    if (
+      !w.transfer ||
+      attest(w).digest !== receipt.identity.digest ||
+      !receipt.stages.every(
+        (s, i) =>
+          exec(w, "allowed", ["cat", `/run/visits-${i}/checkpoint`]) ===
+            deploy.digest(JSON.stringify(s)) &&
+          Bun.deepEquals(visits(w, i), s.trace, true) &&
+          Bun.deepEquals(
+            transfer.operationFact(get(w, "/operations/" + s.post.id)),
+            s.operation,
+            true,
+          ),
+      ) ||
+      !receipt.deploys.every((d) => {
+        const op = get(w, "/operations/" + d.id);
+        return (
+          op.id === d.id &&
+          op.kind === "instance.deploy" &&
+          op.status === "succeeded" &&
+          op.input.instance_id === receipt.production &&
+          op.result.live === d.commit &&
+          op.result.artifact === d.artifact
+        );
+      }) ||
+      !Bun.deepEquals(snapshot(w, receipt.production, true), receipt.stages[2].after, true)
+    )
+      throw Error("transfer receipt disagrees with running world");
+  }
+  return result;
+}
+
 if (import.meta.main) {
   const path = process.env.WORLD_RECEIPT || "receipt.json";
   const receipt = JSON.parse(readFileSync(path, "utf8"));
-  if (process.env.WORLD_DEPLOY === "1" || receipt.chart === deploy.chartName)
+  if (process.env.WORLD_TRANSFER === "1" || receipt.chart === transfer.chartName) {
+    try {
+      receipt.coverage = compareLocalTransfer(receipt);
+    } catch (error) {
+      // A stale or missing live world cannot lend coverage to a local fixture.
+      receipt.coverage = {
+        covered: [],
+        unexercised: chart(transfer.chartName).map((o) => o.id),
+        errors: ["transfer world, build or live observations could not be verified"],
+      };
+      if (error instanceof ExecFailure) receipt.exec = error.fact;
+    }
+    if (receipt.coverage.errors.length) receipt.passed = false;
+  } else if (process.env.WORLD_DEPLOY === "1" || receipt.chart === deploy.chartName)
     receipt.coverage = compareLocalDeploy(receipt);
   else if (receipt.chart !== undefined && receipt.chart !== chartName) throw Error("unknown chart");
   else
