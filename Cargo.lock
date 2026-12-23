@@ -3221,6 +3221,7 @@ dependencies = [
  "base64 0.23.1",
  "boringtun",
  "chrono",
+ "core-foundation",
  "flate2",
  "futures",
  "hmac 0.12.1",

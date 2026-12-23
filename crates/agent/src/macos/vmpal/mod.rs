@@ -347,7 +347,16 @@ pub(crate) fn session_revoke(guest: &SystemGuest, params: &Value) -> Result<Valu
 ///
 /// # Errors
 /// `remote_control.params_invalid` when `peer_ip` is not an IPv4 address or `instance_id` is not an Instance id.
+#[cfg(test)]
 pub(crate) fn drop_peer(routes: &Routes, params: &Value) -> Result<Value, ActionError> {
+    drop_peer_with_host(routes, params, |_| Ok(()))
+}
+
+pub(crate) fn drop_peer_with_host(
+    routes: &Routes,
+    params: &Value,
+    host: impl FnOnce(Ipv4Addr) -> std::io::Result<()>,
+) -> Result<Value, ActionError> {
     let invalid = |message: &str| ActionError::coded("remote_control.params_invalid", message);
     let peer = params["peer_ip"]
         .as_str()
@@ -360,7 +369,16 @@ pub(crate) fn drop_peer(routes: &Routes, params: &Value) -> Result<Value, Action
                 .ok_or_else(|| invalid("instance_id must be an Instance id"))?,
         ),
     };
+    // VM revocation must still take effect if the host cannot persist its block.
     let dropped = routes.drop_peer(instance, peer);
+    if instance.is_none() {
+        host(peer).map_err(|_| {
+            ActionError::coded(
+                "remote_control.revocation_failed",
+                "could not persist host Remote Control revocation",
+            )
+        })?;
+    }
     Ok(serde_json::json!({"dropped": dropped}))
 }
 

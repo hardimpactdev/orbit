@@ -460,11 +460,7 @@ impl Routes {
         let udp = held_udp.and_then(|held| {
             drop(held);
             let config = self.udp.as_ref()?;
-            #[cfg(not(test))]
             let socket = udp::bind(at, key.instance)?;
-            // A parallel test's fork can keep the held socket alive until exec.
-            #[cfg(test)]
-            let socket = fake::bind_released_udp(at).ok()?;
             Some(config.relay(socket, key.instance, Arc::clone(&self.peers)))
         });
         let task = runtime.spawn(serve_route(listener, forward, stop.clone(), track, udp));
@@ -891,7 +887,7 @@ pub(crate) mod fake {
 
     use std::collections::HashSet;
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-    use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+    use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
@@ -1381,21 +1377,10 @@ pub(crate) mod fake {
     /// Binds `at` after the route or fake guest that held it has been closed, polling briefly on
     /// `AddrInUse` while any concurrent `fork()` child finishes `execve()` or `_exit()`.
     pub(crate) fn bind_released(at: SocketAddrV4) -> std::io::Result<TcpListener> {
-        after_release(|| TcpListener::bind(at))
-    }
-
-    /// As for TCP, rebind the same address after the route has dropped its UDP
-    /// socket and any concurrent fork has released its duplicate.
-    pub(super) fn bind_released_udp(at: impl Into<SocketAddr>) -> std::io::Result<UdpSocket> {
-        let at = at.into();
-        after_release(|| UdpSocket::bind(at))
-    }
-
-    fn after_release<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
         let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
         loop {
-            match bind() {
-                Ok(socket) => return Ok(socket),
+            match TcpListener::bind(at) {
+                Ok(listener) => return Ok(listener),
                 Err(err)
                     if err.kind() == std::io::ErrorKind::AddrInUse
                         && std::time::Instant::now() < deadline =>
@@ -1577,8 +1562,39 @@ mod tests {
         }
     }
 
+    // The relay closes and immediately rebinds its UDP port even during activation.
+    // A concurrent fork (for example a scaleset isolation probe) can inherit the
+    // descriptor until exec or exit. Run each case alone so the release checks
+    // still require an immediate bind, with no grace period or retries.
+    fn isolated_udp_test(check: fn()) {
+        const CHILD: &str = "ORBIT_TEST_UDP_RELAY_CHILD";
+        let thread = std::thread::current();
+        let name = thread.name().expect("libtest test name");
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            check();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(CHILD, name)
+            .args(["--exact", name])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{name} exited with {}\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn udp_relay_held_queue_is_discarded_and_two_viewers_get_their_own_replies() {
+        isolated_udp_test(check_held_queue);
+    }
+
+    fn check_held_queue() {
         let test = UdpTest::new();
         let (a, b) = (datagrams(), datagrams());
         test.links.report(7, Some(VM), true);
@@ -1604,6 +1620,10 @@ mod tests {
 
     #[test]
     fn udp_relay_scoped_and_global_drop_end_both_carriers_and_refuse_until_expiry() {
+        isolated_udp_test(check_drop_peer);
+    }
+
+    fn check_drop_peer() {
         let mut test = UdpTest::new();
         let tcp = FakeGuest::start("env", &[TOKEN]);
         test.routes.test_forward = Some(tcp.forward);
@@ -1640,6 +1660,10 @@ mod tests {
 
     #[test]
     fn udp_relay_replacement_and_teardown_release_every_socket() {
+        isolated_udp_test(check_replacement_and_teardown);
+    }
+
+    fn check_replacement_and_teardown() {
         let test = UdpTest::new();
         let key = Key::remote_control(7);
         let at = test.open(7, VM);
@@ -1647,18 +1671,22 @@ mod tests {
         let viewer = datagrams();
         let old = test.request(&viewer, at, b"old");
         test.routes.open(key, at).unwrap();
-        let _released = bind_released_udp(old).expect("old upstream closed");
+        let _released = UdpSocket::bind(old).expect("old upstream closed");
         assert!(!test.routes.close_if_generation(key, generation));
         test.wait(7, |p| p.target.is_some() && p.packets == 0);
         let new = test.request(&viewer, at, b"new");
         test.routes.close(7);
         assert!(test.routes.peers.lock().live.is_empty());
-        bind_released_udp(new).expect("replacement upstream closed");
-        bind_released_udp(at).expect("private UDP endpoint released");
+        UdpSocket::bind(new).expect("replacement upstream closed");
+        UdpSocket::bind(at).expect("private UDP endpoint released");
     }
 
     #[test]
     fn udp_relay_requires_current_running_clone_ownership_and_stops_on_address_change() {
+        isolated_udp_test(check_guest_ownership);
+    }
+
+    fn check_guest_ownership() {
         for ip in [
             Ipv4Addr::LOCALHOST,
             super::super::BRIDGE,
@@ -1685,7 +1713,7 @@ mod tests {
         let changed = test.wait(7, |p| p.checks == 3);
         assert_eq!(changed.flows, 0);
         assert!(changed.target.is_none());
-        bind_released_udp(upstream).expect("address change closes upstream");
+        UdpSocket::bind(upstream).expect("address change closes upstream");
         viewer.send_to(b"stale", at).unwrap();
         test.wait(7, |p| p.packets == 4 && p.flows == 0);
         test.routes.close(7);
@@ -1702,6 +1730,10 @@ mod tests {
 
     #[test]
     fn udp_relay_late_host_proof_cannot_authorize_a_reconnected_guest() {
+        isolated_udp_test(check_late_host_proof);
+    }
+
+    fn check_late_host_proof() {
         let (entered, checking) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let wait = Mutex::new(Some(wait));
@@ -1728,6 +1760,10 @@ mod tests {
 
     #[test]
     fn udp_relay_missing_bridge_disables_udp_alone() {
+        isolated_udp_test(check_missing_bridge);
+    }
+
+    fn check_missing_bridge() {
         let mut test = UdpTest::new();
         let tcp = FakeGuest::start("env", &[TOKEN]);
         test.routes.test_forward = Some(tcp.forward);
@@ -1742,7 +1778,7 @@ mod tests {
         ));
         empty(&test.guest);
         assert!(test.routes.peers.lock().live.is_empty());
-        bind_released_udp(at).expect("failed relay released the listener");
+        UdpSocket::bind(at).expect("failed relay released the listener");
         let mut stream = open_stream(at, TOKEN);
         assert_eq!(echo(&mut stream, b"still TCP"), b"still TCP");
         test.routes.close(7);
@@ -1750,6 +1786,10 @@ mod tests {
 
     #[test]
     fn udp_relay_limits_flows_without_evicting_active_viewers() {
+        isolated_udp_test(check_flow_limit);
+    }
+
+    fn check_flow_limit() {
         let test = UdpTest::new();
         let at = test.open(7, VM);
         let viewers: Vec<_> = (0..udp::MAX_FLOWS).map(|_| datagrams()).collect();
@@ -1763,8 +1803,13 @@ mod tests {
         test.routes.close(7);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn udp_relay_idle_expiry_counts_guest_video_and_releases_the_flow() {
+    #[test]
+    fn udp_relay_idle_expiry_counts_guest_video_and_releases_the_flow() {
+        isolated_udp_test(check_idle_expiry);
+    }
+
+    #[tokio::main(flavor = "current_thread", start_paused = true)]
+    async fn check_idle_expiry() {
         use tokio::net::UdpSocket as AsyncSocket;
         use tokio::task::spawn_blocking;
         use tokio::time::timeout;
@@ -1813,11 +1858,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(peers.lock().live.is_empty());
-        bind_released_udp(from).expect("idle socket released");
+        UdpSocket::bind(from).expect("idle socket released");
     }
 
     #[test]
     fn udp_relay_occupied_port_keeps_remote_control_tcp_and_conn_working() {
+        isolated_udp_test(check_occupied_port);
+    }
+
+    fn check_occupied_port() {
         let mut test = UdpTest::new();
         let guest = FakeGuest::start("env", &[TOKEN]);
         test.routes.test_forward = Some(guest.forward);

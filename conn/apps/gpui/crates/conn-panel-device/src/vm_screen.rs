@@ -26,7 +26,7 @@
 //! view says so with a distributed notification, and taps the chord the Annotator hands back on
 //! the VM ([`super::vm_hotkey`]).
 //!
-//! The viewer closes when its VM leaves the Hub's ready list or its Node connection changes.
+//! The viewer closes when its target leaves the Hub’s ready list or its held connection changes.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -232,8 +232,7 @@ impl VmState {
         if self.probe_gen != generation {
             return false;
         }
-        self.entries
-            .retain(|c| matches!(c, ScreenTarget::Instance(_)));
+        self.entries.retain(|c| !matches!(c, ScreenTarget::Host(_)));
         self.entries.extend(
             self.hosts
                 .iter()
@@ -300,7 +299,7 @@ const fn screen_button(button: MouseButton) -> Option<ScreenButton> {
 }
 
 impl DevicePanel {
-    /// Publish Hub VMs immediately. Only connected Nodes need a status probe.
+    /// Publish Hub rows immediately. Only Conn Server rows need a status probe.
     pub fn set_screen_candidates(
         &mut self,
         candidates: Vec<impl Into<ScreenTarget>>,
@@ -316,7 +315,7 @@ impl DevicePanel {
         }
         let mut hosts = Vec::new();
         candidates.retain(|candidate| match candidate {
-            ScreenTarget::Instance(_) => true,
+            ScreenTarget::Instance(_) | ScreenTarget::Node { .. } => true,
             ScreenTarget::Host(host) => {
                 hosts.push(host.clone());
                 self.vm.entries.iter().any(|old| old.same_target(candidate))
@@ -1107,11 +1106,16 @@ impl DevicePanel {
         }
         for (idx, candidate) in self.vm.entries.iter().enumerate() {
             let key = candidate.key();
-            let node = match candidate {
+            let source = match candidate {
                 ScreenTarget::Instance(vm) => vm.host.as_deref().unwrap_or("Orbit"),
-                ScreenTarget::Host(_) => "Orbit",
+                ScreenTarget::Node { .. } => "Hub",
+                ScreenTarget::Host(_) => "via Conn Server",
             };
-            let mut subtitle = vec![node.to_owned()];
+            let mut action = format!("Open {} screen", candidate.label());
+            if matches!(candidate, ScreenTarget::Host(_)) {
+                action.push_str(" via Conn Server");
+            }
+            let mut subtitle = vec![source.to_owned()];
             if candidate.current() {
                 subtitle.push("this thread".to_owned());
             }
@@ -1122,7 +1126,7 @@ impl DevicePanel {
                     .id(SharedString::from(format!("vm-row-{key}")))
                     .a11y_button(
                         SharedString::from(format!("panel.device.vm.{key}")),
-                        SharedString::from(format!("Open {} screen", candidate.label())),
+                        SharedString::from(action),
                     )
                     .w_full()
                     .items_center()

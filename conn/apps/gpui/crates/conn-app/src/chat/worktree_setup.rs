@@ -276,10 +276,7 @@ impl ChatView {
         } else if stats.splice_start < stats.splice_old_end
             || stats.splice_start < stats.splice_new_end
         {
-            self.list_state.splice(
-                stats.splice_start..stats.splice_old_end,
-                stats.splice_new_end - stats.splice_start,
-            );
+            self.apply_list_splice(&stats);
             if let Some(position) = position {
                 self.restore_position(&position);
             }
