@@ -160,8 +160,18 @@ sequenceDiagram
         %%> - an online node whose latest report names another Instance bridge address than an active database server recorded gets `database_server.create` again, so the server binds the bridge as it is now
         %%> - the websocket listener is configured again for the same reason, also when the caller named only other roles
       end
-      opt app-dev converges or its Mailpit Route differs
-        Note over GW,N: Publish the node's Mailpit Route<br/>route.caddy_converge
+      opt mail converges or its private Route differs
+        GW->>N: Publish mailpit.&lt;suffix&gt; to loopback through Caddy
+        Note over GW: Exact private DNS points to the mail Node
+      end
+      opt app-dev converges
+        alt Active mail Node answers SMTP
+          N->>N: Allow its WireGuard address and port, persist the target and retarget development proxies
+          N->>N: After successful retargeting remove any per-Node Mailpit
+          GW->>N: Withdraw its per-Node Route
+        else No healthy holder
+          Note over N: Keep existing targets and any local Mailpit and Route
+        end
       end
       opt Tools differ
         GW->>B: Publish tool.converge order<br/>&lt;op&gt;.tool.converge.node-&lt;i&gt; on orbit.agent.{node}.orders

@@ -860,7 +860,7 @@ fn assert_mutable(route: &Route, extension: Option<&ExtensionRoute>) -> ApiResul
     if route.mailpit {
         return Err(ApiError::conflict(
             "route.target_conflict",
-            "The app-dev role manages this Mailpit Route.",
+            "Orbit manages this Mailpit Route.",
         ));
     }
     Ok(())
@@ -1876,6 +1876,10 @@ async fn converge_locked(
                 None => None,
             };
             if let Some(mut site) = site(r, target.as_ref())? {
+                if r.mailpit && r.domain == format!("mailpit.{}", state.domain_suffix) {
+                    site["client_network"] =
+                        json!(orbit_gateway_core::access::WireGuardNetwork::configured().cidr());
+                }
                 if r.publication == "private"
                     && let Some(label) = r
                         .domain

@@ -87,10 +87,6 @@ pub struct Settings {
     pub websocket_port: u16,
     /// The loopback port the PostgreSQL server publishes (`ORBIT_POSTGRES_PORT`).
     pub postgres_port: u16,
-    /// Mailpit's SMTP port on the Instance bridge's address and its web UI port on the node's loopback
-    /// (owned by Gateway `RoleSettings`, default 1025 / 8025).
-    pub mailpit_smtp_port: u16,
-    pub mailpit_ui_port: u16,
     /// Varnish's loopback HTTP, admin, and Caddy origin ports plus memory cap and ignored cookies
     /// on an ingress node (owned by Gateway `RoleSettings`).
     pub varnish_port: u16,
@@ -180,9 +176,9 @@ impl Settings {
     ) -> anyhow::Result<Self> {
         use anyhow::Context as _;
         use orbit_proto::role_settings::{
-            DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
-            DEFAULT_MAILPIT_UI_PORT, DEFAULT_VARNISH_ADMIN_PORT, DEFAULT_VARNISH_MEMORY_MB,
-            DEFAULT_VARNISH_ORIGIN_PORT, DEFAULT_VARNISH_PORT, default_varnish_ignore_cookies,
+            DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_VARNISH_ADMIN_PORT,
+            DEFAULT_VARNISH_MEMORY_MB, DEFAULT_VARNISH_ORIGIN_PORT, DEFAULT_VARNISH_PORT,
+            default_varnish_ignore_cookies,
         };
 
         let port = |name: &str, default: u16| -> anyhow::Result<u16> {
@@ -226,8 +222,6 @@ impl Settings {
             https_port: DEFAULT_CADDY_HTTPS_PORT,
             websocket_port: port("ORBIT_WEBSOCKET_PORT", 8790)?,
             postgres_port: port("ORBIT_POSTGRES_PORT", 5432)?,
-            mailpit_smtp_port: DEFAULT_MAILPIT_SMTP_PORT,
-            mailpit_ui_port: DEFAULT_MAILPIT_UI_PORT,
             varnish_port: DEFAULT_VARNISH_PORT,
             varnish_admin_port: DEFAULT_VARNISH_ADMIN_PORT,
             varnish_origin_port: DEFAULT_VARNISH_ORIGIN_PORT,
@@ -308,9 +302,9 @@ impl Settings {
     /// back to startup environment values for `RoleSettings`-owned fields.
     pub fn with_role_settings(&self, rs: &orbit_proto::RoleSettings) -> Self {
         use orbit_proto::role_settings::{
-            DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_MAILPIT_SMTP_PORT,
-            DEFAULT_MAILPIT_UI_PORT, DEFAULT_VARNISH_ADMIN_PORT, DEFAULT_VARNISH_MEMORY_MB,
-            DEFAULT_VARNISH_ORIGIN_PORT, DEFAULT_VARNISH_PORT, default_varnish_ignore_cookies,
+            DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT, DEFAULT_VARNISH_ADMIN_PORT,
+            DEFAULT_VARNISH_MEMORY_MB, DEFAULT_VARNISH_ORIGIN_PORT, DEFAULT_VARNISH_PORT,
+            default_varnish_ignore_cookies,
         };
         let mut out = self.clone();
         out.http_port = rs.caddy_http_port.unwrap_or(DEFAULT_CADDY_HTTP_PORT);
@@ -320,8 +314,6 @@ impl Settings {
         out.zfs_parent_dataset = rs.zfs_parent_dataset.clone();
         out.zfs_arc_max = rs.zfs_arc_max;
         out.release_pool_size = rs.release_pool_size;
-        out.mailpit_smtp_port = rs.mailpit_smtp_port.unwrap_or(DEFAULT_MAILPIT_SMTP_PORT);
-        out.mailpit_ui_port = rs.mailpit_ui_port.unwrap_or(DEFAULT_MAILPIT_UI_PORT);
         out.varnish_port = rs.varnish_port.unwrap_or(DEFAULT_VARNISH_PORT);
         out.varnish_admin_port = rs.varnish_admin_port.unwrap_or(DEFAULT_VARNISH_ADMIN_PORT);
         out.varnish_origin_port = rs
@@ -722,7 +714,7 @@ pub enum Step {
     ReverbContainer(websocket::Container),
     /// Remove the websocket role's container.
     RemoveReverb(String),
-    /// Mailpit's settings file from the Instance bridge's address ([`mailpit::Bind`]).
+    /// Mailpit's settings file from the WireGuard interface ([`mailpit::Bind`]).
     MailpitBind(mailpit::Bind),
     /// A change to the node's Caddy through its admin socket ([`caddy::Change`]).
     Caddy(caddy::Change),
@@ -796,10 +788,9 @@ pub enum Part {
 pub fn parts(role: &str) -> &'static [Part] {
     match role {
         // The container host goes first on removal: its containers mount the runtime folder.
-        // Mailpit and the egress proxy listen on the container bridge, so they go before the
+        // The services door and egress proxy listen on the container bridge, so they go before the
         // container host; the host's busy check runs before all of them ([`uninstall`]).
         "app-dev" => &[
-            Part::Mailpit,
             Part::ModelForwarder,
             Part::EgressProxy,
             Part::InstanceHost,
@@ -814,6 +805,7 @@ pub fn parts(role: &str) -> &'static [Part] {
             Part::Runtime,
             Part::RuntimeCache,
         ],
+        "mail" => &[Part::Mailpit, Part::Caddy],
         "websocket" => &[Part::Caddy],
         // The public edge: Caddy (TLS/HTTP3) + Varnish (opt-in HTTP edge cache).
         "ingress" => &[Part::Varnish, Part::Caddy],
@@ -828,6 +820,11 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         "app-dev" => app_dev::install(s),
         "app-prod" => app_prod::install(s),
         "database" => database::install(s),
+        "mail" => {
+            let mut steps = caddy::install(s);
+            steps.extend(mailpit::install(s));
+            steps
+        }
         "websocket" => websocket::install(s),
         "ingress" => {
             let mut steps = caddy::install(s);
@@ -894,6 +891,15 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
         )));
     }
     steps.extend(match role {
+        "app-dev" => {
+            let mut steps = vec![Step::Remove {
+                path: format!("{}/mailpit-target.json", s.state),
+            }];
+            if !remaining.iter().any(|r| r == "mail") {
+                steps.extend(mailpit::uninstall(s));
+            }
+            steps
+        }
         "database" => database::uninstall(s, purge),
         "websocket" => websocket::uninstall(s),
         "dns" => dns::uninstall(s),
@@ -1092,8 +1098,6 @@ pub(crate) mod tests {
             https_port: 443,
             websocket_port: 8790,
             postgres_port: 5432,
-            mailpit_smtp_port: 1025,
-            mailpit_ui_port: 8025,
             varnish_port: orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
             varnish_admin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ADMIN_PORT,
             varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
@@ -1256,7 +1260,13 @@ pub(crate) mod tests {
             )
         );
 
-        // app-prod keeps Caddy. App-dev owns Mailpit and the model forwarder.
+        // Removing app-dev clears its target but leaves the fleet holder intact.
+        let with_mail = uninstall("app-dev", &["mail".into()], false, &s);
+        assert!(with_mail.contains(&Step::Remove {
+            path: format!("{}/mailpit-target.json", s.state)
+        }));
+        assert!(!with_mail.iter().any(|st| matches!(st, Step::RemoveUnit { unit } if unit == "orbit-mailpit.service" || unit == "orbit-caddy.service")));
+        // Without the mail role, also clean up a legacy per-node Mailpit.
         let with_prod = uninstall("app-dev", &["app-prod".into()], false, &s);
         let units: Vec<&Step> = with_prod
             .iter()
@@ -1287,6 +1297,9 @@ pub(crate) mod tests {
         // The websocket role keeps Caddy. App-dev owns the other parts.
         let with_ws = uninstall("app-dev", &["websocket".into()], false, &s);
         let mut expected = vec![instances::removal_check(&s, runtime::Flavor::Development)];
+        expected.push(Step::Remove {
+            path: format!("{}/mailpit-target.json", s.state),
+        });
         expected.extend(mailpit::uninstall(&s));
         expected.extend(ai_forwarder::uninstall(&s));
         expected.extend(egress::uninstall(&s));

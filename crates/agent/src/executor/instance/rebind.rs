@@ -1,6 +1,6 @@
 //! The files inside a development container that name its node: the egress proxy in the runtime environment and apt,
-//! FrankenPHP's trusted proxy, and the mail proxies' target. Each node picks its own Instance bridge subnet and Mailpit
-//! port, and the Instance image bakes the values of the node it was built on, so a container made or imported
+//! FrankenPHP's trusted proxy, and the mail proxies' target. Each node has a bridge subnet and a stored fleet
+//! target, and the Instance image bakes the values of the node it was built on, so a container made or imported
 //! elsewhere names another node. [`rewrite`] writes them for this node while the container is stopped, before each
 //! boot of a development container (create, a wake that boots, a transfer's import) and with the web folders on a
 //! transfer's import and a seed archive's first start, so a boot reads only this node's values and nothing restarts.
@@ -1216,14 +1216,14 @@ pub struct File {
     pub only_over: Option<&'static str>,
 }
 
-/// Every node-bound file of a container that runs `selection` on the node whose bridge gateway is `gateway` and whose
-/// Mailpit listens on `smtp_port`. `web` is the Instance's web server, when it serves web pages. `pkg_cache` controls
+/// Every node-bound file of a container that runs `selection` on the node whose bridge gateway is `gateway` and
+/// whose fleet SMTP endpoint is `target`. `web` is the Instance's web server, when it serves web pages. `pkg_cache` controls
 /// whether shared package cache variables are emitted (true only on idmapped-capable development hosts).
 pub fn files(
     s: &Settings,
     rt: &instances::Runtime,
     gateway: &str,
-    smtp_port: u16,
+    target: Option<orbit_proto::MailpitTarget>,
     web: Option<&Web>,
     pkg_cache: bool,
 ) -> Result<Vec<File>, String> {
@@ -1248,18 +1248,30 @@ pub fn files(
             only_over: None,
         });
     }
-    // The mail sockets listen inside the container; only their services name the node's Mailpit.
-    files.extend(
-        mail::units(&s.prefix, gateway, smtp_port)
-            .into_iter()
-            .filter(|(unit, _)| unit.ends_with(".service"))
-            .map(|(unit, content)| File {
-                path: format!("/etc/systemd/system/{unit}"),
-                content,
-                only_over: Some(mail::MARKER),
-            }),
-    );
+    if let Some(target) = target {
+        files.extend(mail_files(s, target));
+    }
     Ok(files)
+}
+
+fn mail_files(s: &Settings, target: orbit_proto::MailpitTarget) -> impl Iterator<Item = File> {
+    mail::units(&s.prefix, &target.address.to_string(), target.port)
+        .into_iter()
+        .filter(|(unit, _)| unit.ends_with(".service"))
+        .map(|(unit, content)| File {
+            path: format!("/etc/systemd/system/{unit}"),
+            content,
+            only_over: Some(mail::MARKER),
+        })
+}
+
+pub(super) fn stopped_mail(
+    s: &Settings,
+    project: &str,
+    name: &str,
+    target: orbit_proto::MailpitTarget,
+) -> Result<(), String> {
+    write_files(project, name, mail_files(s, target))
 }
 
 const LEGACY_RUNTIME_MARKER: &str = "# Managed by Orbit.";
@@ -1318,11 +1330,30 @@ pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> R
     }
     let pkg_cache = super::dev_pkg_cache(&s, &client, project)?;
     let rt = super::runtime(project, name)?;
-    for file in files(&s, &rt, &gateway, s.mailpit_smtp_port, web, pkg_cache)? {
+    let target = crate::executor::roles::mailpit::State::load(&s.state).map(|state| state.target);
+    write_files(
+        project,
+        name,
+        files(&s, &rt, &gateway, target, web, pkg_cache)?,
+    )
+}
+
+fn write_files(
+    project: &str,
+    name: &str,
+    files: impl IntoIterator<Item = File>,
+) -> Result<(), String> {
+    for file in files {
         if let Some(marker) = file.only_over {
-            let managed = incus::pull_file(project, name, &file.path)?
-                .is_some_and(|(bytes, _)| bytes.starts_with(marker.as_bytes()));
-            if !managed {
+            let Some((bytes, owner)) = incus::pull_file(project, name, &file.path)? else {
+                continue;
+            };
+            if !bytes.starts_with(marker.as_bytes())
+                || (bytes == file.content.as_bytes()
+                    && owner.uid == 0
+                    && owner.gid == 0
+                    && owner.mode == "0644")
+            {
                 continue;
             }
         }
@@ -1344,8 +1375,7 @@ mod tests {
     use super::*;
     use crate::executor::roles::tests::settings;
 
-    /// A container made on node A, whose bridge gateway is 10.10.0.1 and whose Mailpit listens on 1025, is rewritten
-    /// for node B (10.20.0.1, 2025): every node-bound file names B, and none still names A.
+    /// The bridge and fleet mail target change independently on transfer.
     #[test]
     fn every_node_bound_file_names_the_destination() {
         let s = settings("orbit-alt");
@@ -1355,8 +1385,12 @@ mod tests {
             serve: crate::executor::instance::render::Serve::Php,
         };
         let sel = instances::Runtime::Legacy;
-        let a = files(&s, &sel, "10.10.0.1", 1025, Some(&web), true).unwrap();
-        let b = files(&s, &sel, "10.20.0.1", 2025, Some(&web), true).unwrap();
+        let first = orbit_proto::MailpitTarget::new(Ipv4Addr::new(10, 44, 0, 8));
+        let current = orbit_proto::MailpitTarget::new(Ipv4Addr::new(10, 44, 0, 9));
+        let untouched = files(&s, &sel, "10.10.0.1", None, None, true).unwrap();
+        assert!(!untouched.iter().any(|f| f.path.ends_with(".service")));
+        let a = files(&s, &sel, "10.10.0.1", first, Some(&web), true).unwrap();
+        let b = files(&s, &sel, "10.20.0.1", current, Some(&web), true).unwrap();
         let paths = |f: &[File]| f.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
         assert_eq!(paths(&a), paths(&b));
         for want in [
@@ -1372,6 +1406,12 @@ mod tests {
                 .any(|f| f.path.ends_with(".service") && f.only_over == Some(mail::MARKER))
         );
         for (old, new) in a.iter().zip(&b) {
+            if old.path.ends_with(".service") {
+                assert!(old.content.contains("10.44.0.8:1025"));
+                assert!(new.content.contains("10.44.0.9:1025"));
+                assert!(!new.content.contains("10.20.0.1"));
+                continue;
+            }
             assert!(
                 old.content.contains("10.10.0.1"),
                 "{} names the gateway",
@@ -1410,24 +1450,24 @@ mod tests {
         assert!(caddy.contains("remote_ip 10.20.0.1/32"));
         let service = b.iter().find(|f| f.path.ends_with(".service")).unwrap();
         assert!(
-            service.content.contains("10.20.0.1:2025"),
+            service.content.contains("10.44.0.9:1025"),
             "{}",
             service.content
         );
         // An Instance without web pages has no FrankenPHP configuration to write.
         assert!(
-            !paths(&files(&s, &sel, "10.20.0.1", 2025, None, true).unwrap())
+            !paths(&files(&s, &sel, "10.20.0.1", current, None, true).unwrap())
                 .iter()
                 .any(|p| p.ends_with("Caddyfile"))
         );
         // Nested / non-idmapped nodes emit no package cache env vars in runtime files.
-        let nested = files(&s, &sel, "10.20.0.1", 2025, None, false).unwrap();
+        let nested = files(&s, &sel, "10.20.0.1", current, None, false).unwrap();
         // The runtime environment names the container's own minors.
         let bun = instances::Runtime::Selected(instances::Selection {
             php: None,
             bun: Some("1.4".into()),
         });
-        let shell = files(&s, &bun, "10.20.0.1", 2025, None, false)
+        let shell = files(&s, &bun, "10.20.0.1", current, None, false)
             .unwrap()
             .into_iter()
             .find(|f| f.path.ends_with("90-orbit-alt-runtime.sh"))

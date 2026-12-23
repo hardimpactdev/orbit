@@ -2198,6 +2198,7 @@ mod tests {
         s.roles.insert(
             "app-dev".into(),
             orbit_proto::state::RoleState {
+                mailpit_target: None,
                 planned: "p".into(),
                 applied: Some("p".into()),
                 drift: vec![],

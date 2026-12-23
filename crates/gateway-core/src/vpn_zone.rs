@@ -136,7 +136,8 @@ pub fn serving(node: Option<&str>, listener: Option<std::net::SocketAddr>) -> Op
 }
 
 /// The role-derived platform names and the role whose node answers each (Orbit's `WebSocketHostname`).
-pub const PLATFORM_NAMES: &[(&str, &str)] = &[("reverb.orbit", "websocket")];
+pub const PLATFORM_NAMES: &[(&str, &str)] =
+    &[("reverb.orbit", "websocket"), ("mailpit.orbit", "mail")];
 
 /// The zone entry managed by a Node role.
 pub fn role_answer<'a>(node: &'a str, role: &str) -> Option<(&'static str, &'a str)> {
@@ -150,6 +151,11 @@ pub fn role_answer<'a>(node: &'a str, role: &str) -> Option<(&'static str, &'a s
 
 /// The `dns` part of `vpn.converge`. Requesters are the IPv4 WireGuard addresses of nodes and hub peers.
 pub fn build(facts: &Facts) -> Zone {
+    build_for_suffix(facts, &facts.domain)
+}
+
+/// A fleet's private Route suffix can differ from its VPN node domain.
+pub fn build_for_suffix(facts: &Facts, route_suffix: &str) -> Zone {
     let mut zone = Zone::default();
     let address_of = |node: &str| {
         facts
@@ -300,7 +306,16 @@ pub fn build(facts: &Facts) -> Zone {
             })
         });
         if let Some(a) = holder.and_then(|n| n.address) {
-            zone.records.insert((*name).into(), a);
+            let name = if *role == "mail" {
+                let name = normalize(&format!("mailpit.{route_suffix}"));
+                for overrides in zone.overrides.values_mut() {
+                    overrides.remove(&name);
+                }
+                name
+            } else {
+                (*name).into()
+            };
+            zone.records.insert(name, a);
         }
     }
     // Only the serving host answers the Gateway's name, even without a role or an agent.
@@ -795,7 +810,32 @@ mod tests {
     }
 
     #[test]
-    fn only_websocket_roles_carry_a_role_answer() {
+    fn fleet_mailpit_beats_wildcards_and_tracks_the_holder_under_the_fleet_suffix() {
+        let mut f = facts();
+        f.domain = "inner.test".into();
+        f.nodes
+            .push(node("services", "10.44.0.7", &[("mail", "active")]));
+        f.nodes
+            .push(node("next", "10.44.0.9", &[("mail", "pending")]));
+        f.routes.push(("*.inner.test".into(), "dev".into()));
+        let z = build(&f);
+        assert_eq!(z.records["mailpit.inner.test"], ip("10.44.0.7"));
+        assert!(!z.records.contains_key("mailpit.orbit"));
+        let custom = build_for_suffix(&f, "sites.test");
+        assert_eq!(custom.records["mailpit.sites.test"], ip("10.44.0.7"));
+        assert!(!custom.records.contains_key("mailpit.inner.test"));
+        f.nodes.retain(|n| n.name != "services");
+        assert_eq!(build(&f).records["mailpit.inner.test"], ip("10.44.0.9"));
+        f.nodes.retain(|n| n.name != "next");
+        assert!(!build(&f).records.contains_key("mailpit.inner.test"));
+    }
+
+    #[test]
+    fn role_owned_dns_answers() {
+        assert_eq!(
+            role_answer("services", "mail"),
+            Some(("record", "mailpit.orbit"))
+        );
         assert_eq!(role_answer("hub", "gateway"), None);
         assert_eq!(
             role_answer("hub", "websocket"),

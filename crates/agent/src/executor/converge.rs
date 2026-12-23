@@ -46,6 +46,8 @@ struct DevInstance {
 #[derive(Deserialize)]
 struct Params {
     roles: Vec<String>,
+    mailpit_target: Option<orbit_proto::MailpitTarget>,
+    mailpit_bind: Option<orbit_proto::MailpitTarget>,
     #[serde(default)]
     provider_cli: bool,
     #[serde(default)]
@@ -211,6 +213,9 @@ pub(super) fn converge_with_hooks(
             .collect();
         database_server::sync_active(&database_server::active_servers_file(&s.state), &recorded)?;
     }
+    if p.roles.iter().any(|r| r == "mail") {
+        roles::mailpit::configure(&s, p.mailpit_bind)?;
+    }
     let before = observe_state(&plan_settings, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
     let mut app_dev_ready = false;
@@ -305,6 +310,10 @@ pub(super) fn converge_with_hooks(
         if failed {
             break;
         }
+    }
+    if app_dev_ready && p.mailpit_target.is_some() {
+        outcomes["app-dev"]["mailpit_ready"] =
+            json!(roles::mailpit::converge(&s, p.mailpit_target)?);
     }
     // Reload `<state>/station.json` fresh from disk: if `app-dev` upgraded Station A -> B and
     // saved B, `after.station` sees B; if `app-dev` failed, `after.station` keeps A (never the
@@ -930,6 +939,7 @@ mod tests {
                     state.roles.insert(
                         "app-dev".into(),
                         orbit_proto::state::RoleState {
+                            mailpit_target: None,
                             planned: key.mark(&planned),
                             applied: Some(key.mark(&applied)),
                             drift: vec![],

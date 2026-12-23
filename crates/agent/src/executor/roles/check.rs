@@ -651,8 +651,12 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
             artifact.sha256,
             source,
         ),
-        // The address in the file comes from the bridge, which only the run reads; the plan digest covers the rest.
-        Step::MailpitBind(bind) => owned_as(&bind.file),
+        Step::MailpitBind(bind) => {
+            owned_as(&bind.file)
+                && bind.environment().is_ok_and(|wanted| {
+                    fs::read_to_string(&bind.file.path).is_ok_and(|actual| actual == wanted)
+                })
+        }
         Step::ReverbContainer(r) => super::websocket::in_place(r),
         // Creation and wake consume this small archive directly from the cache.
         Step::Fetch { url, sha256, dest } if url == super::pins::PHP_DATA_BRIDGE.url => {

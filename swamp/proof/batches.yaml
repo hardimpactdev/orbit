@@ -38,6 +38,20 @@ batches:
           roles:
             app-dev: [app-dev, database, websocket]
             app-prod: [app-prod]
+  mail-fleet:
+    summary: Development containers on app-dev use the fleet Mailpit on app-prod.
+    budget_seconds: 3600
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-dev: [app-dev]
+            app-prod: [app-prod, mail]
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev]}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
   database-pair:
     summary: Enrolled inner fleet with two database nodes, `app-dev` (`app-dev`, `database`) and `app-prod` (`app-prod`, `database`), for database server transfer.
     budget_seconds: 10800

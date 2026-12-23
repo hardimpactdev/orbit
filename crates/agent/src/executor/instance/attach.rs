@@ -370,7 +370,7 @@ fn converge_acl(
     } else {
         crate::executor::roles::runtime::Flavor::Development
     };
-    let mut changes = access::guard_ensure(&guard, &access::bridge_ports(s, flavor), gateway)?;
+    let mut changes = access::guard_ensure(&guard, &access::guard(s, flavor), gateway)?;
     changes += own_acl(s, instance_id, endpoints)?;
     changes += orbit_incus::device_ensure(&nic_order(s, instance_id, project, name))
         .map_err(incus::incus_error)?;

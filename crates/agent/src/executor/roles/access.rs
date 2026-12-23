@@ -4,11 +4,9 @@
 //! Every container NIC carries `security.port_isolation=true`, `security.ipv4_filtering=true`,
 //! `security.mac_filtering=true`, and two network ACLs with default `reject` both ways:
 //!
-//! - the guard ACL [`guard_acl`], in the default profile: egress ONLY to the node's bridge gateway
-//!   on the explicit bridge service ports (the `orbit-proxy` egress proxy on port 3128, and on `app-dev`
-//!   the services door and Mailpit's SMTP port), and ingress ONLY from the node over the bridge (Caddy and the agent).
-//!   Containers get no raw internet, no LAN, no WireGuard, and no direct access to the node's
-//!   PostgreSQL or Reverb servers.
+//! - The guard ACL allows the node's bridge egress proxy and ingress from the bridge gateway.
+//!   Development also gets the services door and one fleet SMTP endpoint. During a switch the
+//!   previous SMTP endpoint stays reachable until the agent has checked the new proxies.
 //! - the Instance's own ACL [`instance_acl`], on its NIC from its create ([`instance_nic`]): egress
 //!   to each attached server's address and port (Orbit's `incus.acl.ensure` on
 //!   `instance:database:add` and `instance:websocket:add`), nothing while none is attached. A copy of
@@ -44,16 +42,63 @@ pub fn instance_nic(s: &Settings, instance_id: u64) -> BTreeMap<String, String> 
     nic(&super::instances::bridge(s), &acls)
 }
 
-/// The TCP ports on the Instance bridge's gateway address that every container of `flavor` may
-/// reach: the egress proxy on 3128, plus Mailpit SMTP and the services door for development Instances.
-pub fn bridge_ports(s: &Settings, flavor: Flavor) -> BTreeSet<u16> {
-    let s = s.effective();
-    let mut ports = BTreeSet::from([egress::PORT]);
-    if flavor == Flavor::Development {
-        ports.insert(s.mailpit_smtp_port);
-        ports.insert(orbit_ai_forwarder::PORT);
+/// Only development profiles get the service door and the fleet SMTP grant.
+/// Resolve the persisted target at apply time so attach and forwarder sync preserve it too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Guard {
+    Production,
+    Development { state: String, environment: String },
+    Cutover(orbit_proto::MailpitTarget),
+}
+
+pub fn guard(s: &Settings, flavor: Flavor) -> Guard {
+    match flavor {
+        Flavor::Development => Guard::Development {
+            state: s.state.clone(),
+            environment: super::mailpit::environment_file(s),
+        },
+        Flavor::Production => Guard::Production,
     }
-    ports
+}
+
+impl Guard {
+    fn rules(&self, gateway: Ipv4Addr) -> (Vec<AclRule>, Vec<AclRule>) {
+        let mut ports = BTreeSet::from([egress::PORT]);
+        let mut targets = Vec::new();
+        if !matches!(self, Self::Production) {
+            ports.insert(orbit_ai_forwarder::PORT);
+        }
+        if let Self::Cutover(target) = self {
+            targets.push(*target);
+        }
+        if let Self::Development {
+            state: dir,
+            environment: env,
+        } = self
+        {
+            let state = super::mailpit::State::load(dir);
+            if state.is_none_or(|s| !s.ready)
+                && let Some(port) = super::mailpit::local_port(env, gateway)
+            {
+                ports.insert(port);
+            }
+            if let Some(state) = state {
+                targets.push(state.target);
+                if !state.ready {
+                    targets.extend(state.previous);
+                }
+            }
+        }
+        let (mut egress, ingress) = guard_rules(gateway, &ports);
+        for target in targets {
+            egress.push(allow_tcp(
+                "Orbit: fleet Mailpit",
+                &format!("{}/32", target.address),
+                target.port,
+            ));
+        }
+        (egress, ingress)
+    }
 }
 
 /// A container NIC on `bridge` with `acls`, isolated from the bridge's other ports, filtered to
@@ -145,13 +190,9 @@ pub fn valid_hostname(name: &str) -> bool {
         })
 }
 
-/// Ensures the guard ACL `name` for `gateway` and `bridge_ports`.
-pub fn guard_ensure(
-    name: &str,
-    bridge_ports: &BTreeSet<u16>,
-    gateway: Ipv4Addr,
-) -> Result<u32, String> {
-    let (egress, ingress) = guard_rules(gateway, bridge_ports);
+/// Ensure the guard ACL on this bridge.
+pub fn guard_ensure(name: &str, guard: &Guard, gateway: Ipv4Addr) -> Result<u32, String> {
+    let (egress, ingress) = guard.rules(gateway);
     orbit_incus::acl_ensure(&AclRequest {
         project: "default".into(),
         name: name.into(),
@@ -224,25 +265,49 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = settings("orbit-alt");
         s.state = dir.path().to_str().unwrap().into();
-        s.mailpit_smtp_port = 1125;
-        assert!(!super::super::ai_forwarder::enabled(&s));
         let gateway = Ipv4Addr::new(10, 253, 2, 1);
-        let (egress, _) = guard_rules(gateway, &bridge_ports(&s, Flavor::Development));
-        assert!(egress.iter().any(|rule| rule.destination == "10.253.2.1/32"
-            && rule.destination_port == "8319"
-            && rule.protocol == "tcp"
-            && rule.action == "allow"));
-        assert_eq!(
-            bridge_ports(&s, Flavor::Development),
-            BTreeSet::from([1125, 3128, orbit_ai_forwarder::PORT])
-        );
+        let mut dev = guard(&s, Flavor::Development);
+        let path = dir.path().join("mailpit.env");
+        std::fs::write(&path, "MP_SMTP_BIND_ADDR=10.253.2.1:1125\n").unwrap();
+        let Guard::Development { environment, .. } = &mut dev else {
+            panic!()
+        };
+        *environment = path.display().to_string();
+        assert!(!super::super::ai_forwarder::enabled(&s));
+        let before = dev.rules(gateway).0;
+        assert!(before.contains(&allow_tcp(
+            "Orbit: a bridge service on the node",
+            "10.253.2.1/32",
+            8319
+        )));
+        assert!(before.iter().any(|r| r.destination_port == "1125"));
         super::super::ai_forwarder::save(&s, super::super::ai_forwarder::Activation::Enabled)
             .unwrap();
+        assert_eq!(dev.rules(gateway).0, before);
+        let target = orbit_proto::MailpitTarget::new(Ipv4Addr::new(10, 44, 0, 9)).unwrap();
+        super::super::mailpit::State {
+            target,
+            previous: None,
+            ready: true,
+        }
+        .save(&s.state)
+        .unwrap();
+        let rules = dev.rules(gateway).0;
+        assert_eq!(rules, Guard::Cutover(target).rules(gateway).0);
+        assert!(!rules.iter().any(|r| r.destination_port == "1125"));
+        assert_eq!(rules.len(), 3);
         assert_eq!(
-            bridge_ports(&s, Flavor::Development),
-            BTreeSet::from([1125, 3128, orbit_ai_forwarder::PORT])
+            rules[2],
+            allow_tcp("Orbit: fleet Mailpit", "10.44.0.9/32", 1025)
         );
-        assert_eq!(bridge_ports(&s, Flavor::Production), BTreeSet::from([3128]));
+        assert_eq!(
+            guard(&s, Flavor::Production).rules(gateway).0,
+            vec![allow_tcp(
+                "Orbit: the node's egress proxy",
+                "10.253.2.1/32",
+                3128
+            )]
+        );
     }
 
     #[test]

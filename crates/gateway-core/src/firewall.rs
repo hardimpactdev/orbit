@@ -296,8 +296,8 @@ impl NodePorts {
             wireguard: None,
             http: settings.caddy_http_port.unwrap_or(d.http),
             https: settings.caddy_https_port.unwrap_or(d.https),
-            mailpit_smtp: settings.mailpit_smtp_port.unwrap_or(d.mailpit_smtp),
-            mailpit_ui: settings.mailpit_ui_port.unwrap_or(d.mailpit_ui),
+            mailpit_smtp: d.mailpit_smtp,
+            mailpit_ui: d.mailpit_ui,
         }
     }
 }
@@ -327,7 +327,7 @@ pub fn protected(
         let tcp = |name, port| entry(name, Some(role), port, "tcp");
         if matches!(
             role,
-            "gateway" | "ingress" | "app-dev" | "app-prod" | "websocket"
+            "gateway" | "ingress" | "app-dev" | "app-prod" | "websocket" | "mail"
         ) {
             out.extend([tcp("http", ports.http), tcp("https", ports.https)]);
         }
@@ -382,7 +382,7 @@ pub fn protected(
                     }
                 }
             }
-            "app-dev" => out.extend([
+            "mail" => out.extend([
                 tcp("mailpit-smtp", ports.mailpit_smtp),
                 tcp("mailpit-ui", ports.mailpit_ui),
             ]),
@@ -765,6 +765,24 @@ mod tests {
                 guarded.then_some("private-dns"),
                 "{names:?}"
             );
+        }
+    }
+
+    #[test]
+    fn only_the_mail_holder_protects_the_fixed_smtp_and_ui_ports() {
+        for role in ["app-dev", "app-prod", "mail"] {
+            let ports = protected(
+                &[role.into()],
+                GatewayPorts::default(),
+                NodePorts::default(),
+                &[],
+            );
+            for (port, name) in [("1025", "mailpit-smtp"), ("8025", "mailpit-ui")] {
+                assert_eq!(
+                    guard(&ports, port).map(|p| p.name),
+                    (role == "mail").then_some(name)
+                );
+            }
         }
     }
 

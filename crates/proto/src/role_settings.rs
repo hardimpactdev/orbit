@@ -106,12 +106,6 @@ pub struct RoleSettings {
     /// pool (default 5 GiB, minimum 1 GiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_pool_size: Option<u64>,
-    /// Mailpit's SMTP port on the Instance bridge (default 1025).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mailpit_smtp_port: Option<u16>,
-    /// Mailpit's web UI port on loopback (default 8025).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mailpit_ui_port: Option<u16>,
     /// Varnish's loopback HTTP port on an ingress node (default 16081).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub varnish_port: Option<u16>,
@@ -226,7 +220,7 @@ impl RoleSettings {
         *self == Self::default()
     }
 
-    /// Validates every field and cross-field constraints (distinct HTTP/HTTPS and Mailpit ports).
+    /// Validates every field and cross-field constraints (distinct HTTP/HTTPS ports).
     ///
     /// # Errors
     ///
@@ -336,26 +330,6 @@ impl RoleSettings {
                 format!("must be at least {MIN_RELEASE_POOL_SIZE_BYTES} bytes (1 GiB)"),
             ));
         }
-        if self.mailpit_smtp_port == Some(0) {
-            return Err(err(
-                "mailpit_smtp_port",
-                "must be a port from 1 to 65535".to_owned(),
-            ));
-        }
-        if self.mailpit_ui_port == Some(0) {
-            return Err(err(
-                "mailpit_ui_port",
-                "must be a port from 1 to 65535".to_owned(),
-            ));
-        }
-        let smtp = self.mailpit_smtp_port.unwrap_or(DEFAULT_MAILPIT_SMTP_PORT);
-        let ui = self.mailpit_ui_port.unwrap_or(DEFAULT_MAILPIT_UI_PORT);
-        if smtp == ui {
-            return Err(err(
-                "mailpit_smtp_port",
-                "mailpit_smtp_port and mailpit_ui_port must be two different ports".to_owned(),
-            ));
-        }
         for (field, value) in [
             ("varnish_port", self.varnish_port),
             ("varnish_admin_port", self.varnish_admin_port),
@@ -440,8 +414,6 @@ mod tests {
             zfs_parent_dataset: Some("fast".into()),
             zfs_arc_max: Some(16 * 1024 * 1024 * 1024),
             release_pool_size: Some(DEFAULT_RELEASE_POOL_SIZE_BYTES),
-            mailpit_smtp_port: Some(1125),
-            mailpit_ui_port: Some(8125),
             ..Default::default()
         };
         assert_eq!(s.validate(), Ok(()));
@@ -648,15 +620,13 @@ mod tests {
             .field,
             "zfs_arc_max"
         );
+        let stale: RoleSettings = serde_json::from_str(
+            r#"{"mailpit_smtp_port":"invalid","mailpit_ui_port":8125,"caddy_http_port":8080}"#,
+        )
+        .unwrap();
         assert_eq!(
-            RoleSettings {
-                mailpit_smtp_port: Some(8025),
-                ..Default::default()
-            }
-            .validate()
-            .unwrap_err()
-            .field,
-            "mailpit_smtp_port"
+            serde_json::to_string(&stale).unwrap(),
+            r#"{"caddy_http_port":8080}"#
         );
     }
 

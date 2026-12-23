@@ -267,7 +267,11 @@ async fn zone_snapshot(
     let routed_members = cluster_members(&clusters);
     let answers = store::cluster_answers().await?;
     let direct = store::direct_answers().await?;
-    let dns = zone::build(&zone::Facts {
+    let route_suffix = laravel::container::resolve::<AppState>().await.map_or_else(
+        |_| settings.domain.clone(),
+        |state| state.domain_suffix.to_string(),
+    );
+    let facts = zone::Facts {
         domain: settings.domain.clone(),
         nodes: nodes
             .iter()
@@ -298,7 +302,8 @@ async fn zone_snapshot(
             .collect(),
         imported: store::imported().await?,
         serving,
-    });
+    };
+    let dns = zone::build_for_suffix(&facts, &route_suffix);
     Ok(ZoneSnapshot {
         zone: dns,
         nodes,

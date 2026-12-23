@@ -1,0 +1,26 @@
+sequenceDiagram
+  participant C as Caller
+  participant G as Gateway
+  participant N as app-dev agent
+  C->>G: POST /instances/{instance}/mailpit/setup
+  alt Missing, busy, asleep or outside development containers
+    G-->>C: 404 or 409 instance.lifecycle_busy, process.target_inactive or instance.host_unavailable
+  else Active development container
+    G-->>C: 202 Operation
+    G->>N: instance.mailpit_setup with Project mail policy and this fleet's active mail target
+    alt No healthy holder
+      N-->>G: Skip with no_fleet_mailpit, preserve proxies and .env
+    else Foreign unit or busy port
+      N-->>G: Skip with mail_unit_conflict or mail_port_in_use
+    else Fleet SMTP answers
+      N->>N: Repair both loopback proxies and verify SMTP greetings
+      alt Proxy unreachable
+        N-->>G: instance.mail_unreachable
+      else Ready
+        opt Project uses Mailpit and exact stock log mailer
+          N->>N: Change log to smtp and refresh running services
+        end
+        N-->>G: Report proxy, mailer and restarts
+      end
+    end
+  end

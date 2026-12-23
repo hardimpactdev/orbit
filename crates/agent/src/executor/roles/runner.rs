@@ -418,13 +418,7 @@ impl Run {
             Step::ReverbContainer(container) => super::websocket::converge(container),
             Step::RemoveReverb(name) => super::websocket::remove(name),
             Step::MailpitBind(bind) => {
-                let gateway = crate::executor::instance::incus::bridge_address(&bind.bridge)?
-                    .ok_or_else(|| format!("bridge {} has no IPv4 address", bind.bridge))?;
-                let changed = write_file(
-                    &bind.file,
-                    super::mailpit::environment(bind, &gateway).as_bytes(),
-                    None,
-                )?;
+                let changed = write_file(&bind.file, bind.environment()?.as_bytes(), None)?;
                 self.mark(&bind.file.path, changed);
                 Ok(changed)
             }

@@ -79,3 +79,24 @@ cases:
             status: 200
             json:
               - {path: data, type: array, min_len: 1}
+
+  - id: one-private-mail-holder
+    batch: mail-fleet
+    covers: [singleton, mailpit]
+    summary: Only the mail Node runs Mailpit and the fleet refuses a second holder.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-dev/roles
+          body: {role: mail}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            systemctl is-active --quiet orbit-mailpit.service &&
+            grep -Fx MP_SMTP_BIND_ADDR=10.232.2.13:1025 /etc/orbit/mailpit.env &&
+            grep -Fx MP_UI_BIND_ADDR=127.0.0.1:8025 /etc/orbit/mailpit.env
+      - node_sh:
+          on: app-dev
+          cmd: test ! -e /etc/systemd/system/orbit-mailpit.service

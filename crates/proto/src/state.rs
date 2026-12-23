@@ -332,6 +332,9 @@ pub const PROTECTED: &str = "tool.package_protected";
 /// One installed role as the observer sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleState {
+    /// The mail role's bind or the last completed app-dev cutover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailpit_target: Option<crate::MailpitTarget>,
     /// Keyed digest of the steps the role would run now (this agent's code and settings).
     pub planned: String,
     /// Keyed digest of the steps of the role's last successful apply; `None` when it has none
@@ -586,6 +589,7 @@ mod tests {
     #[test]
     fn role_in_sync_needs_the_current_steps_and_no_drift() {
         let mut role = RoleState {
+            mailpit_target: None,
             planned: "a".into(),
             applied: Some("a".into()),
             drift: vec![],
@@ -639,6 +643,7 @@ mod tests {
         s.roles.insert(
             "websocket".into(),
             RoleState {
+                mailpit_target: None,
                 planned: "a".into(),
                 applied: None,
                 drift: vec!["service x".into()],

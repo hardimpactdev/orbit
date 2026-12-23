@@ -1481,6 +1481,7 @@ mod tests {
 
     fn role(in_sync: bool) -> RoleState {
         RoleState {
+            mailpit_target: None,
             planned: "p".into(),
             applied: Some(if in_sync { "p" } else { "q" }.into()),
             drift: vec![],
@@ -1864,6 +1865,7 @@ mod tests {
         state.roles.insert(
             "app-prod".into(),
             RoleState {
+                mailpit_target: None,
                 planned: "p".into(),
                 applied: None,
                 drift: vec![],

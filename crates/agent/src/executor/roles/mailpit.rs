@@ -1,19 +1,9 @@
-//! Mailpit, the development mail catcher of an app-dev node: every development Instance's mail ends up here.
-//!
-//! Orbit ran one Mailpit per node as a node Docker Process named `mailpit` (`instances.mailpit`, default
-//! `mailpit:1025`), published on the Instance bridge's own address, and each container's loopback mail proxies
-//! (`orbit-mail-1025`, `orbit-mail-2525`) forward to it (`DevelopmentMail.php`). Here the app-dev role installs it
-//! itself, as the release Tool `mailpit` from its pinned upstream tarball, and runs it as `<prefix>-mailpit.service`:
-//!
-//! - SMTP on the bridge's own address at `ORBIT_MAILPIT_SMTP_PORT` (default 1025), which only the node's containers
-//!   reach (guarded by Incus NIC ACLs and Orbit's netlink firewall floor). The bridge's address is chosen when the
-//!   container host converges, so [`bind`] reads it then and writes it into `/etc/<prefix>/mailpit.env`.
-//! - The web UI and API on the node's loopback at `ORBIT_MAILPIT_UI_PORT` (default 8025). The Gateway records a Route
-//!   for it; `route.caddy_converge` serves that Route like any other, with upstream `127.0.0.1:<ui port>`.
-//!
-//! On a node shared with the running Orbit, which has its own Mailpit on 1025, the two ports are set to free ones.
-
-use super::{Owned, Settings, Step, instances, pins, render};
+//! The fleet mail role binds SMTP to its WireGuard address and the UI to loopback.
+use super::{Owned, Settings, Step, pins, render};
+use orbit_proto::{MailpitTarget, role_settings::DEFAULT_MAILPIT_UI_PORT};
+use std::io::Read;
+use std::net::{Ipv4Addr, TcpStream};
+use std::time::Duration;
 
 const UNIT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -46,32 +36,196 @@ pub fn binary(s: &Settings) -> String {
     format!("{}/tools/bin/{PACKAGE}", s.opt())
 }
 
-/// What [`Step::MailpitBind`] needs: the bridge whose address SMTP listens on, and the settings file it writes.
+/// The holder's bind comes from its enrolled WireGuard identity in the sealed order.
+/// Store it separately from the app-dev proxy target on Nodes with both roles.
+pub fn binding(s: &Settings) -> Option<MailpitTarget> {
+    std::fs::read_to_string(format!("{}/mailpit-bind", s.state))
+        .ok()?
+        .parse()
+        .ok()
+        .and_then(MailpitTarget::new)
+}
+
+pub fn configure(s: &Settings, target: Option<MailpitTarget>) -> Result<(), String> {
+    let target = target
+        .filter(|t| t.valid())
+        .ok_or("mail requires a private WireGuard IPv4 address")?;
+    if binding(s) != Some(target) {
+        super::write_private(
+            &s.state,
+            &format!("{}/mailpit-bind", s.state),
+            target.address.to_string().as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bind {
-    pub bridge: String,
-    pub smtp_port: u16,
-    pub ui_port: u16,
+    pub address: Option<Ipv4Addr>,
     pub database: String,
     pub file: Owned,
 }
 
-/// The settings file for SMTP on `gateway`, the bridge's own address. Any SMTP login is accepted, so a Project whose
-/// `.env` keeps placeholder credentials still delivers here.
-pub fn environment(bind: &Bind, gateway: &str) -> String {
-    format!(
-        "# Managed by Orbit. role.add rewrites this file from the Instance bridge {bridge}.\n\
-         MP_SMTP_BIND_ADDR={gateway}:{smtp}\n\
-         MP_UI_BIND_ADDR=127.0.0.1:{ui}\n\
+impl Bind {
+    pub fn environment(&self) -> Result<String, String> {
+        environment(self, self.address)
+    }
+}
+
+fn environment(bind: &Bind, address: Option<Ipv4Addr>) -> Result<String, String> {
+    let target = address
+        .and_then(MailpitTarget::new)
+        .ok_or("mail requires a private WireGuard IPv4 address")?;
+    Ok(format!(
+        "# Managed by Orbit.\n\
+         MP_SMTP_BIND_ADDR={address}:{smtp}\n\
+         MP_UI_BIND_ADDR=127.0.0.1:{DEFAULT_MAILPIT_UI_PORT}\n\
          MP_DATABASE={database}/mailpit.db\n\
          MP_SMTP_AUTH_ACCEPT_ANY=true\n\
          MP_SMTP_AUTH_ALLOW_INSECURE=true\n\
          MP_DISABLE_VERSION_CHECK=true\n",
-        bridge = bind.bridge,
-        smtp = bind.smtp_port,
-        ui = bind.ui_port,
+        address = target.address,
+        smtp = target.port,
         database = bind.database,
+    ))
+}
+
+/// Require an SMTP greeting, not merely an open TCP port.
+pub fn answers(target: MailpitTarget) -> bool {
+    if !target.valid() {
+        return false;
+    }
+    let timeout = Duration::from_secs(3);
+    let Ok(mut stream) = TcpStream::connect_timeout(&(target.address, target.port).into(), timeout)
+    else {
+        return false;
+    };
+    let mut greeting = [0; 4];
+    stream.set_read_timeout(Some(timeout)).is_ok()
+        && stream.read_exact(&mut greeting).is_ok()
+        && matches!(&greeting, b"220 " | b"220-")
+}
+
+/// During a switch the guard keeps the previous listener until every running guest has moved.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct State {
+    pub target: MailpitTarget,
+    pub previous: Option<MailpitTarget>,
+    pub ready: bool,
+}
+
+impl State {
+    pub fn load(dir: &str) -> Option<Self> {
+        let state: Self =
+            serde_json::from_slice(&std::fs::read(format!("{dir}/mailpit-target.json")).ok()?)
+                .ok()?;
+        state.target.valid().then_some(Self {
+            previous: state.previous.filter(|p| p.valid()),
+            ..state
+        })
+    }
+
+    pub fn save(self, dir: &str) -> Result<(), String> {
+        let bytes = serde_json::to_vec(&self).map_err(|e| e.to_string())?;
+        super::write_private(dir, &format!("{dir}/mailpit-target.json"), &bytes)
+    }
+}
+
+pub fn applied(s: &Settings) -> Option<MailpitTarget> {
+    let state = State::load(&s.state)?;
+    state.ready.then_some(state.target)
+}
+
+/// A pre-cutover listener can have a nonstandard port. Keep only the actual bridge bind.
+pub fn local_port(path: &str, gateway: Ipv4Addr) -> Option<u16> {
+    let env = std::fs::read_to_string(path).ok()?;
+    let bind: std::net::SocketAddrV4 = env
+        .lines()
+        .find_map(|line| line.strip_prefix("MP_SMTP_BIND_ADDR="))?
+        .parse()
+        .ok()?;
+    (*bind.ip() == gateway && bind.port() != 0).then_some(bind.port())
+}
+
+/// Persist the new target for rebind. A retry preserves the prior grant until all guests move.
+fn stage_target(s: &Settings, target: MailpitTarget) -> Result<(), String> {
+    let old = State::load(&s.state);
+    if old.is_none_or(|o| o.target != target) {
+        State {
+            target,
+            previous: old.map(|o| o.target),
+            ready: false,
+        }
+        .save(&s.state)?;
+    }
+    Ok(())
+}
+
+pub fn stage(s: &Settings, target: MailpitTarget) -> Result<(), String> {
+    stage_target(s, target)?;
+    sync_guard(s, None)
+}
+
+fn sync_guard(s: &Settings, final_target: Option<MailpitTarget>) -> Result<(), String> {
+    use super::{access, runtime::Flavor};
+    let address = access::bridge_gateway(s)?.ok_or("missing development bridge")?;
+    let guard = final_target
+        .map(access::Guard::Cutover)
+        .unwrap_or_else(|| access::guard(s, Flavor::Development));
+    access::guard_ensure(&access::guard_acl(s), &guard, address)?;
+    Ok(())
+}
+
+/// Only app-dev calls this under the role lock. An interrupted switch stays retryable.
+pub fn converge(s: &Settings, target: Option<MailpitTarget>) -> Result<bool, String> {
+    converge_with(
+        s,
+        target,
+        answers,
+        |to| sync_guard(s, to),
+        |to| crate::executor::instance::sync_mail(s, to),
+        || super::run(&uninstall(s)).map(|_| ()),
     )
+}
+
+fn converge_with(
+    s: &Settings,
+    desired: Option<MailpitTarget>,
+    healthy: impl FnOnce(MailpitTarget) -> bool,
+    guard: impl Fn(Option<MailpitTarget>) -> Result<(), String>,
+    retarget: impl FnOnce(MailpitTarget) -> Result<bool, String>,
+    retire: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    let Some(target) = desired.filter(|t| t.valid() && healthy(*t)) else {
+        return Ok(false);
+    };
+    stage_target(s, target)?;
+    guard(None)?;
+    if !retarget(target)? {
+        return Ok(false);
+    }
+    let switching = applied(s) != Some(target);
+    if !std::path::Path::new(&s.role_marks()).join("mail").exists()
+        && (switching
+            || std::path::Path::new(&environment_file(s)).exists()
+            || std::path::Path::new("/etc/systemd/system")
+                .join(unit(s))
+                .exists())
+    {
+        retire()?;
+    }
+    if switching {
+        // Never advertise completion to the Gateway before the narrow ACL is installed.
+        guard(Some(target))?;
+        State {
+            target,
+            previous: None,
+            ready: true,
+        }
+        .save(&s.state)?;
+    }
+    Ok(true)
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {
@@ -97,9 +251,7 @@ pub fn install(s: &Settings) -> Vec<Step> {
             source: "mailpit".into(),
         },
         Step::MailpitBind(Bind {
-            bridge: instances::bridge(s),
-            smtp_port: s.mailpit_smtp_port,
-            ui_port: s.mailpit_ui_port,
+            address: binding(s).map(|t| t.address),
             database: data(s),
             file: Owned::new(file.clone(), "root", &user, 0o640),
         }),
@@ -120,6 +272,9 @@ pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
         Step::RemoveUnit { unit: unit(s) },
         Step::Remove {
+            path: format!("{}/mailpit-bind", s.state),
+        },
+        Step::Remove {
             path: environment_file(s),
         },
         Step::Remove { path: binary(s) },
@@ -137,10 +292,115 @@ mod tests {
     use crate::executor::roles::tests::settings;
 
     #[test]
-    fn mailpit_runs_the_release_tool_with_the_bridge_and_loopback_addresses() {
+    fn an_interrupted_cutover_retries_before_advertising_the_new_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = settings("orbit-test");
+        s.state = dir.path().display().to_string();
+        let first = MailpitTarget::new(Ipv4Addr::new(10, 44, 0, 8)).unwrap();
+        let next = MailpitTarget::new(Ipv4Addr::new(10, 44, 0, 9)).unwrap();
+        State {
+            target: first,
+            previous: None,
+            ready: true,
+        }
+        .save(&s.state)
+        .unwrap();
+        for desired in [None, Some(next)] {
+            assert!(
+                !converge_with(
+                    &s,
+                    desired,
+                    |_| false,
+                    |_| panic!(),
+                    |_| panic!(),
+                    || panic!()
+                )
+                .unwrap()
+            );
+            assert_eq!(applied(&s), Some(first));
+        }
+        let staged = State {
+            target: next,
+            previous: Some(first),
+            ready: false,
+        };
+        let attempt = |complete, fail_acl| {
+            let retired = std::cell::Cell::new(false);
+            converge_with(
+                &s,
+                Some(next),
+                |_| true,
+                |target| {
+                    assert_eq!(State::load(&s.state), Some(staged));
+                    assert_eq!(target.is_some(), retired.get());
+                    if target.is_some() && fail_acl {
+                        return Err("acl failed".into());
+                    }
+                    Ok(())
+                },
+                |target| {
+                    assert_eq!(target, next);
+                    assert!(!retired.get());
+                    Ok(complete)
+                },
+                || {
+                    assert!(complete);
+                    retired.set(true);
+                    Ok(())
+                },
+            )
+        };
+        assert!(!attempt(false, false).unwrap());
+        assert_eq!(State::load(&s.state), Some(staged));
+        assert!(attempt(true, true).is_err());
+        assert_eq!(applied(&s), None);
+        assert!(attempt(true, false).unwrap());
+        let done = State {
+            target: next,
+            previous: None,
+            ready: true,
+        };
+        assert_eq!(State::load(&s.state), Some(done));
+        assert!(
+            converge_with(
+                &s,
+                Some(next),
+                |_| true,
+                |to| {
+                    assert!(to.is_none());
+                    Ok(())
+                },
+                |_| Ok(true),
+                || panic!("already retired")
+            )
+            .unwrap()
+        );
+        assert_eq!(State::load(&s.state), Some(done));
+        assert!(!converge(&s, None).unwrap());
+        assert_eq!(applied(&s), Some(next));
+    }
+
+    #[test]
+    fn stale_or_non_private_target_files_cannot_be_used_for_rebind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailpit-target.json");
+        for bad in [
+            "stale",
+            r#"{"target":{"address":"0.0.0.0","port":1025},"ready":true}"#,
+            r#"{"target":{"address":"10.44.0.9","port":8025},"ready":true}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(State::load(dir.path().to_str().unwrap()).is_none());
+        }
+    }
+
+    #[test]
+    fn mailpit_runs_the_release_tool_with_the_wireguard_and_loopback_addresses() {
+        let dir = tempfile::tempdir().unwrap();
         let mut s = settings("orbit-alt");
-        s.mailpit_smtp_port = 1125;
-        s.mailpit_ui_port = 8125;
+        s.state = dir.path().to_str().unwrap().into();
+        assert!(configure(&s, None).is_err());
+        configure(&s, MailpitTarget::new(Ipv4Addr::new(10, 44, 0, 9))).unwrap();
         let steps = install(&s);
         let bind = steps
             .iter()
@@ -149,11 +409,19 @@ mod tests {
                 _ => None,
             })
             .expect("a bind step");
-        assert_eq!(bind.bridge, "orbitaltinst0");
+        assert_eq!(bind.address, Some(Ipv4Addr::new(10, 44, 0, 9)));
         assert_eq!(bind.file.path, "/etc/orbit-alt/mailpit.env");
-        let env = environment(&bind, "10.253.4.1");
-        assert!(env.contains("MP_SMTP_BIND_ADDR=10.253.4.1:1125\n"));
-        assert!(env.contains("MP_UI_BIND_ADDR=127.0.0.1:8125\n"));
+        for address in [
+            None,
+            Some(Ipv4Addr::UNSPECIFIED),
+            Some(Ipv4Addr::LOCALHOST),
+            Some(Ipv4Addr::new(8, 8, 8, 8)),
+        ] {
+            assert!(environment(&bind, address).is_err());
+        }
+        let env = bind.environment().unwrap();
+        assert!(env.contains("MP_SMTP_BIND_ADDR=10.44.0.9:1025\n"));
+        assert!(env.contains("MP_UI_BIND_ADDR=127.0.0.1:8025\n"));
         assert!(env.contains("MP_DATABASE=/var/lib/orbit-alt/mailpit/mailpit.db\n"));
         assert!(steps.contains(&Step::Release {
             prefix: "orbit-alt".into(),
@@ -174,16 +442,8 @@ mod tests {
         assert!(unit.contains("ExecStart=/opt/orbit-alt/tools/bin/mailpit\n"));
         assert!(unit.contains("User=orbit-alt-mailpit\n"));
         assert!(unit.contains("EnvironmentFile=/etc/orbit-alt/mailpit.env\n"));
-        // SMTP binds the bridge's address: the unit pulls the socket-activated Incus into the boot and starts after
-        // it, and restarts should the address still come late.
-        assert!(
-            unit.contains("\nWants=network-online.target incus.service\n"),
-            "{unit}"
-        );
-        assert!(
-            unit.contains("\nAfter=network-online.target incus.service\n"),
-            "{unit}"
-        );
+        assert!(unit.contains("\nWants=network-online.target\n"), "{unit}");
+        assert!(unit.contains("\nAfter=network-online.target\n"), "{unit}");
         assert!(unit.contains("\nStartLimitIntervalSec=0\n"), "{unit}");
         assert!(unit.contains("\nRestart=always\n"), "{unit}");
         // The service restarts when its settings or its binary change.

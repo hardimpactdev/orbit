@@ -615,9 +615,35 @@ async fn prepare(
         .then(|| state.node_states.latest(&target.node))
         .flatten();
     let agent = state.presence.online_agent(&target.node);
+    let mut work = plan(&desired, observed.as_ref(), agent.as_ref(), full);
+    if work.unchanged.iter().any(|entry| entry == "role:mail")
+        && observed
+            .as_ref()
+            .and_then(|s| s.roles.get("mail"))
+            .and_then(|r| r.mailpit_target)
+            != db::mailpit_bind(node.wireguard_ip.as_deref())
+    {
+        work.unchanged.retain(|entry| entry != "role:mail");
+        work.roles.push("mail".into());
+    }
+    if work.unchanged.iter().any(|entry| entry == "role:app-dev")
+        && let Some(target) = db::mailpit_target().await.map_err(db_err)?
+        && (observed
+            .as_ref()
+            .and_then(|s| s.roles.get("app-dev"))
+            .and_then(|r| r.mailpit_target)
+            != Some(target)
+            || db::routes::mailpit_on(&node.name)
+                .await
+                .map_err(db_err)?
+                .is_some_and(|r| r.domain != format!("mailpit.{}", state.domain_suffix)))
+    {
+        work.unchanged.retain(|entry| entry != "role:app-dev");
+        work.roles.push("app-dev".into());
+    }
     Ok(Prepared {
         started,
-        work: plan(&desired, observed.as_ref(), agent.as_ref(), full),
+        work,
         observed_at: observed.as_ref().map(|s| s.observed_at),
         agent_already_current: full && agent_in_sync(&desired, agent.as_ref()),
     })
@@ -668,13 +694,13 @@ async fn apply(
         WebsocketActivation::Immediate
     };
     let rebind = Rebind::of(state, target).await?;
-    let mailpit = if target.roles.iter().any(|(role, _)| role == "app-dev") {
+    let mailpit = if target.roles.iter().any(|(role, _)| role == "mail") {
         let node = db::get_node(&target.node)
             .await
             .map_err(db_err)?
             .ok_or("node was removed")?;
         let desired = mailpit::Desired::new(state, &node)?;
-        if work.roles.iter().any(|role| role == "app-dev") || desired.needs_converge().await? {
+        if work.roles.iter().any(|role| role == "mail") || desired.needs_converge().await? {
             Some(desired)
         } else {
             None
@@ -729,6 +755,14 @@ async fn apply(
             state.node_states.record_receipt(fresh, Utc::now());
         }
         record_node_outcome(target, &res, &mut out, ws_activation).await?;
+        if res["roles"]["app-dev"]["mailpit_ready"] == true
+            && db::get_role(&target.node, "mail")
+                .await
+                .map_err(db_err)?
+                .is_none()
+        {
+            mailpit::withdraw_site(state, &target.node, true, &orders.mailpit).await?;
+        }
         // The roles may have made or removed the bridge: compare with the state the agent answered.
         rebind = Rebind::of(state, target).await?;
     }
@@ -825,6 +859,12 @@ pub(crate) async fn role_params(
         return Err("node was removed".into());
     };
     let mut params = json!({"roles": roles, "full": full, "settings": node.settings});
+    if roles.iter().any(|r| r == "mail") {
+        params["mailpit_bind"] = json!(
+            db::mailpit_bind(node.wireguard_ip.as_deref())
+                .ok_or("mail needs a private WireGuard address")?
+        );
+    }
     if let Some(pem) = fleet_root_ca {
         params["fleet_root_ca"] = json!(pem);
     }
@@ -855,6 +895,7 @@ pub(crate) async fn role_params(
         );
     }
     if roles.iter().any(|r| r == "app-dev") {
+        params["mailpit_target"] = json!(db::mailpit_target().await.map_err(db_err)?);
         params["instances"] = json!(
             db::instances::development_addresses(&target.node)
                 .await

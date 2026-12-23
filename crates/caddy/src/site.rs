@@ -18,6 +18,9 @@ pub struct Site {
     /// The development Instance an app Route serves. Its upstream is set to the agent's `wake.sock` during sleep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<u64>,
+    /// Only clients in this fleet subnet may visit this private Route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_network: Option<String>,
     /// A Gateway check that must admit each request before it reaches a private proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<orbit_proto::ingress::Authorization>,

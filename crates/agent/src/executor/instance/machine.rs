@@ -104,9 +104,10 @@ struct CreateParams {
     seed: bool,
     #[serde(default)]
     php_index: super::phpactor::Policy,
-    /// The Project's mail setting: `mailpit` (the default) points the stock mailer line at the node's Mailpit.
+    /// The Project's mail setting: `mailpit` (the default) points the stock mailer line at the fleet Mailpit.
     #[serde(default)]
     mail: mail::Mail,
+    mailpit_target: Option<orbit_proto::MailpitTarget>,
     /// The Instance's Conn Server: the node address and port it is published on, its label and project title.
     conn: super::conn::Conn,
     /// The PHP and Bun minors the Instance runs with; none runs the default PHP minor and no Bun.
@@ -346,6 +347,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     m.application = p.application;
     m.environment = Some(p.environment);
     m.mail = p.mail;
+    m.mailpit_target = p.mailpit_target;
     m.web = p.web;
     m.processes = p.processes;
     m.dev_env = Some(p.dev_env);
@@ -587,6 +589,7 @@ struct Container<'a> {
     /// The units [`Machine::start_units`] waited for, which the check reads again.
     units: Vec<String>,
     mail: mail::Mail,
+    mailpit_target: Option<orbit_proto::MailpitTarget>,
     /// A create's Conn Server.
     conn: Option<super::conn::Conn>,
     /// The databases a create attaches.
@@ -650,6 +653,7 @@ impl<'a> Container<'a> {
             dev_env: None,
             units: Vec::new(),
             mail: mail::Mail::default(),
+            mailpit_target: None,
             conn: None,
             attachments: None,
             config_cache: None,
@@ -1506,7 +1510,13 @@ impl Machine for Container<'_> {
 
     fn set_up_mail(&mut self) -> Result<Value, ActionError> {
         // Nothing runs yet on a first create; a resumed one restarts its units in the start phase.
-        let proxy = mail_proxy(&self.ctx.roles, &self.project, &self.name, self.id)?;
+        let proxy = mail_proxy(
+            &self.ctx.roles,
+            &self.project,
+            &self.name,
+            self.id,
+            self.mailpit_target,
+        )?;
         let (mailer, _) = project_mailer(
             &self.project,
             &self.name,
@@ -2282,7 +2292,7 @@ mod tests {
             m = request();
         }
         m.rebind_before_start(true, || {
-            let files = super::super::rebind::files(s, &recorded, gateway, 1025, None, true)?;
+            let files = super::super::rebind::files(s, &recorded, gateway, None, None, true)?;
             writes.extend(
                 files
                     .into_iter()

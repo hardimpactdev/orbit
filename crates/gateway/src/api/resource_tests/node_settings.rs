@@ -562,6 +562,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             roles: std::collections::BTreeMap::from([(
                 "app-dev".into(),
                 orbit_proto::state::RoleState {
+                    mailpit_target: None,
                     planned: "p1".into(),
                     applied: Some("p1".into()),
                     drift: vec![],
@@ -648,19 +649,19 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
         let (status, _) = patch(
             &state,
             "beast-clear",
-            json!({"settings": {"caddy_http_port": 8480, "mailpit_smtp_port": 1125}}),
+            json!({"settings": {"caddy_http_port": 8480, "caddy_https_port": 1125}}),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         let both = orbit_proto::RoleSettings {
             caddy_http_port: Some(8480),
-            mailpit_smtp_port: Some(1125),
+            caddy_https_port: Some(1125),
             ..Default::default()
         };
         let (status, res) = patch(
             &state,
             "beast-clear",
-            json!({"settings": {"mailpit_smtp_port": null}}),
+            json!({"settings": {"caddy_https_port": null}}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{res}");
@@ -698,6 +699,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
                 (
                     "app-dev".into(),
                     orbit_proto::state::RoleState {
+                        mailpit_target: None,
                         planned: "p2".into(),
                         applied: Some("p2".into()),
                         drift: vec![],
@@ -706,6 +708,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
                 (
                     "database".into(),
                     orbit_proto::state::RoleState {
+                        mailpit_target: None,
                         planned: "p2".into(),
                         applied: Some("p2".into()),
                         drift: vec![],

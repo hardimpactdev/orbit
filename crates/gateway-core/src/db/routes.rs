@@ -26,7 +26,7 @@ pub struct Route {
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    /// Whether the app-dev role owns this Route.
+    /// Whether Orbit manages this fleet or legacy per-node Mailpit Route.
     #[serde(skip)]
     pub mailpit: bool,
     /// Path filter and TLS identity for a managed proxy.
@@ -283,7 +283,7 @@ pub async fn get(id: i64) -> Result<Option<Route>> {
         .transpose()
 }
 
-/// The private UI Route that the node's app-dev role owns.
+/// The private UI Route that the fleet mail role owns.
 pub async fn mailpit_on(node: &str) -> Result<Option<Route>> {
     sql(select_routes!("WHERE node = ?1 AND mailpit = 1"))?
         .bind(node)
@@ -303,7 +303,7 @@ pub async fn activate_mailpit(r: &Route, now: DateTime<Utc>) -> Result<()> {
         {
             super::vpn::retire_route_answer(&previous.domain).await?;
         }
-        sql("UPDATE routes SET domain = ?2, upstream = ?3 WHERE id = ?1 AND mailpit = 1")?
+        sql("UPDATE routes SET domain = ?2, upstream = ?3, publication = 'private' WHERE id = ?1 AND mailpit = 1")?
             .bind(r.id)
             .bind(&r.domain)
             .bind(&r.upstream)

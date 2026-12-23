@@ -902,6 +902,14 @@ fn wake_container_with_ready(
                 // The file and the dev servers follow the domain before any visitor reaches the app.
                 apply_dev_env(ctx, instance_id, &project, &name, env)?;
             }
+            // Frozen guests missed the running-container pass. A skipped guest must not
+            // acquire new proxies to a retired holder just because it woke up.
+            if let Some(state) = crate::executor::roles::mailpit::State::load(&ctx.roles.state)
+                && crate::executor::roles::mailpit::answers(state.target)
+            {
+                super::mail::install(&ctx.roles, &project, &name, instance_id, state.target)
+                    .map_err(|e| e.to_string())?;
+            }
             // A frozen Instance was skipped by app-dev. Reconcile before releasing held visits.
             let bridge_changed = wake.probe != WebProbe::NotConfigured
                 && super::php_bridge::existing(&ctx.roles.prefix, &project, &name, true)?;

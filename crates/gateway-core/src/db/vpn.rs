@@ -351,6 +351,10 @@ pub async fn retire_route_answer(domain: &str) -> Result<()> {
 
 /// A role that served an answer takes ownership of that name's imported global entry.
 pub(super) async fn retire_role_answer(node: &str, kind: &str, name: &str) -> Result<()> {
+    // The managed Route retires the captured answer for its actual suffix on activation.
+    if kind == "record" && name == "mailpit.orbit" {
+        return Ok(());
+    }
     sql(
         "DELETE FROM private_dns_records WHERE name = ?1 AND kind = ?2 AND requester = ''
          AND EXISTS (SELECT 1 FROM nodes WHERE name = ?3 AND wireguard_ip IS NOT NULL)",

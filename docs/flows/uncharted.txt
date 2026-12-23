@@ -16,7 +16,6 @@ factory/ci-runners.cases.yaml
 factory/insights.cases.yaml
 gateway/trust-and-openapi.cases.yaml
 instance/analytics-disable.cases.yaml
-instance/mailpit-setup.cases.yaml
 instance/node-service-attach.cases.yaml
 instance/node-service-detach.cases.yaml
 instance/seed-archive.cases.yaml

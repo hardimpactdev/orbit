@@ -400,6 +400,7 @@ async fn a_silent_node_is_offline_at_once(app: Application) {
 async fn report(state: &TestState, installed: &[&str]) {
     use orbit_proto::state::{NodeState, RoleState};
     let in_sync = RoleState {
+        mailpit_target: None,
         planned: "p".into(),
         applied: Some("p".into()),
         drift: Vec::new(),

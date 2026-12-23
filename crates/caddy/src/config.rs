@@ -121,6 +121,8 @@ pub struct Matcher {
     pub header: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_ip: Option<RemoteIp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<RemoteIp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not: Vec<Matcher>,
 }

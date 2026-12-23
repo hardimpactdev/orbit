@@ -6282,6 +6282,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             roles: std::collections::BTreeMap::from([(
                 "app-dev".into(),
                 orbit_proto::state::RoleState {
+                    mailpit_target: None,
                     planned: "p".into(),
                     applied: Some("p".into()),
                     drift: vec![],

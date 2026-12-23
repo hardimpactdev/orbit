@@ -599,6 +599,7 @@ async fn create_phases(
                 "application": application(&i, &p),
                 "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
                 "mail": p.mail,
+                "mailpit_target": crate::db::mailpit_target().await.map_err(crate::operations::db_err)?,
                 "steps": steps,
                 "web": web(&i, &p),
                 "processes": jobs::instance_params(&plan.records),

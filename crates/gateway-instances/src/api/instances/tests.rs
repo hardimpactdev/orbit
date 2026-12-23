@@ -2196,6 +2196,7 @@ fn applied_report(
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {
+                mailpit_target: None,
                 planned: "with-nested".into(),
                 applied: Some(if applied { "with-nested" } else { "before" }.into()),
                 drift: vec![],

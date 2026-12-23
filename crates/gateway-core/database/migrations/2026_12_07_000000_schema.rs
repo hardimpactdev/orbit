@@ -670,8 +670,10 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     ensure_audit_scrub(tx).await
 }
 
-/// Adds the Project policy and the app-dev role's managed Route to the recorded schema.
+/// Keep the Project policy and managed Routes, dropping obsolete per-node port overrides.
 async fn ensure_development_mail(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.query("UPDATE nodes SET settings = json_remove(settings, '$.mailpit_smtp_port', '$.mailpit_ui_port')
+        WHERE json_valid(settings) AND (json_type(settings, '$.mailpit_smtp_port') IS NOT NULL OR json_type(settings, '$.mailpit_ui_port') IS NOT NULL)").statement().await?;
     let columns = [
         (
             "SELECT 1 FROM pragma_table_info('projects') WHERE name = 'mail'",

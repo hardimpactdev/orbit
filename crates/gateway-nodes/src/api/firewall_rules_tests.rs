@@ -336,17 +336,11 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
     node("ingress", &["ingress"]).await;
     node("vpn", &["vpn", "dns"]).await;
     node("reverb", &["websocket"]).await;
-    node("dev", &["app-dev"]).await;
-    for (name, settings) in [
-        (
-            "ingress",
-            json!({"caddy_http_port": 8081, "caddy_https_port": 8444}),
-        ),
-        (
-            "dev",
-            json!({"mailpit_smtp_port": 1125, "mailpit_ui_port": 8125}),
-        ),
-    ] {
+    node("dev", &["mail"]).await;
+    for (name, settings) in [(
+        "ingress",
+        json!({"caddy_http_port": 8081, "caddy_https_port": 8444}),
+    )] {
         let (status, res) = call(
             &state,
             Method::PATCH,
@@ -395,8 +389,8 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
         (
             "dev",
             &[
-                ("mailpit-smtp", "1125", "tcp"),
-                ("mailpit-ui", "8125", "tcp"),
+                ("mailpit-smtp", "1025", "tcp"),
+                ("mailpit-ui", "8025", "tcp"),
             ],
         ),
     ];
@@ -448,7 +442,7 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
         ("broker", "8452"),
         ("broker", "80"),
         ("dev", "4252"),
-        ("dev", "1025"),
+        ("dev", "1125"),
     ] {
         let (status, res) = create(&state, node, json!({"action": "deny", "port": port})).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{node}:{port} {res}");

@@ -14,10 +14,13 @@ use serde_json::Value;
 
 fn route_agent() -> Application {
     crate::app::testing_with(|s| {
-        let agent = Agent::new(|kind, _| {
+        let agent = Agent::new(|kind, params| {
             Ok(match kind {
                 action::ROLE_REMOVE => json!({"kept_for": ["websocket"]}),
-                action::NODE_CONVERGE => json!({"roles": {"app-dev": {"status": "converged"}}}),
+                action::NODE_CONVERGE if params["roles"] == json!(["app-dev"]) => {
+                    json!({"roles":{"app-dev":{"status":"converged","mailpit_ready":params["mailpit_target"]["address"]=="10.44.0.9"}}})
+                }
+                action::NODE_CONVERGE => json!({"roles": {"mail": {"status": "converged"}}}),
                 _ => json!({}),
             })
         });
@@ -26,9 +29,12 @@ fn route_agent() -> Application {
 }
 
 #[laravel::test(app = route_agent)]
-async fn app_dev_owns_a_private_route_through_add_converge_and_remove(app: Application) {
+async fn mail_owns_a_private_route_through_add_converge_and_remove(app: Application) {
     let s = state(&app).await;
     db::insert_node("dev", "10.44.0.5", &[], Utc::now())
+        .await
+        .unwrap();
+    db::vpn::set_wireguard_ip("dev", Some("10.44.0.5".parse().unwrap()))
         .await
         .unwrap();
     let agent = s.bus.agent().unwrap();
@@ -38,27 +44,44 @@ async fn app_dev_owns_a_private_route_through_add_converge_and_remove(app: Appli
     crate::presence::test_seen("dev", "0.1.0", Utc::now())
         .await
         .unwrap();
-    let domain = format!("mailpit.dev.{}", s.domain_suffix);
+    let domain = format!("mailpit.{}", s.domain_suffix);
+    db::insert_node("previous", "10.44.0.8", &[], Utc::now())
+        .await
+        .unwrap();
+    db::set_role("previous", "mail", "active", Utc::now())
+        .await
+        .unwrap();
+    seed_ready_route(&s, "previous").await;
+    db::delete_role("previous", "mail").await.unwrap();
     orbit_gateway_test_support::seed_private_dns_record("record", &domain, "10.44.0.8", "").await;
     let (status, body) = call(
         &s,
         Method::POST,
         "/api/v1/nodes/dev/roles",
         Some(json!({
-            "role": "app-dev",
-            "settings": {"mailpit_ui_port": 8125},
+            "role": "mail",
         })),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(routes::mailpit_on("previous").await.unwrap().is_none());
     let route = routes::mailpit_on("dev").await.unwrap().unwrap();
     assert_eq!(route.status, "active");
+    assert_eq!(
+        agent
+            .runs()
+            .iter()
+            .find(|r| r.kind == action::ROLE_ADD)
+            .unwrap()
+            .params["mailpit_bind"],
+        json!({"address":"10.44.0.5","port":1025})
+    );
     assert_eq!(route.domain, domain);
     assert!(db::vpn::imported().await.unwrap().is_empty());
     assert!(
-        db::node_removal::role_refusal("dev", "app-dev")
+        db::node_removal::role_refusal("dev", "mail")
             .await
             .unwrap()
             .is_none()
@@ -75,20 +98,15 @@ async fn app_dev_owns_a_private_route_through_add_converge_and_remove(app: Appli
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "route.target_conflict");
 
-    let (status, body) = call(
-        &s,
-        Method::PATCH,
-        "/api/v1/nodes/dev/settings",
-        Some(json!({"mailpit_ui_port": 8225})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut stale = route.clone();
+    stale.upstream = Some("http://127.0.0.1:8125".into());
+    routes::activate_mailpit(&stale, Utc::now()).await.unwrap();
     let (status, body) = call(
         &s,
         Method::POST,
         "/api/v1/nodes/dev/converge",
         Some(json!({
-            "roles": ["app-dev"],
+            "roles": ["mail"],
         })),
     )
     .await;
@@ -97,7 +115,7 @@ async fn app_dev_owns_a_private_route_through_add_converge_and_remove(app: Appli
     assert_eq!(done["status"], "succeeded", "{done}");
     let updated = routes::mailpit_on("dev").await.unwrap().unwrap();
     assert_eq!(updated.id, route.id);
-    assert_eq!(updated.upstream.as_deref(), Some("http://127.0.0.1:8225"));
+    assert_eq!(updated.upstream.as_deref(), Some("http://127.0.0.1:8025"));
 
     db::set_role("dev", "websocket", "active", Utc::now())
         .await
@@ -105,7 +123,7 @@ async fn app_dev_owns_a_private_route_through_add_converge_and_remove(app: Appli
     let (status, body) = call(
         &s,
         Method::DELETE,
-        "/api/v1/nodes/dev/roles/app-dev",
+        "/api/v1/nodes/dev/roles/mail",
         Some(json!({
             "force": true,
         })),
@@ -125,22 +143,28 @@ async fn app_dev_owns_a_private_route_through_add_converge_and_remove(app: Appli
         json!([{
             "id": route.id,
             "domain": route.domain,
+            "client_network": crate::access::WireGuardNetwork::configured().cidr(),
             "publication": "private",
             "upstream": format!("http://127.0.0.1:{port}"),
         }])
     };
-    assert_eq!(sent, [site(8125), site(8225), json!([])]);
+    assert_eq!(sent, [site(8025), site(8025), json!([])]);
 }
 
 pub(in crate::api) async fn seed_ready_route(state: &crate::AppState, node: &str) {
     let node = crate::db::get_node(node).await.unwrap().unwrap();
-    let port = node
-        .settings
-        .mailpit_ui_port
-        .unwrap_or(orbit_proto::role_settings::DEFAULT_MAILPIT_UI_PORT);
+    let port = orbit_proto::role_settings::DEFAULT_MAILPIT_UI_PORT;
     let id = routes::insert_mailpit(
         &routes::NewRoute {
-            domain: format!("mailpit.{}.{}", node.name, state.domain_suffix),
+            domain: if node
+                .roles
+                .iter()
+                .any(|r| r.role == "mail" && r.status == "active")
+            {
+                format!("mailpit.{}", state.domain_suffix)
+            } else {
+                format!("mailpit.{}.{}", node.name, state.domain_suffix)
+            },
             publication: "private".into(),
             node: node.name,
             instance_id: None,
@@ -153,4 +177,75 @@ pub(in crate::api) async fn seed_ready_route(state: &crate::AppState, node: &str
     .unwrap()
     .unwrap();
     routes::set_status(id, "active", Utc::now()).await.unwrap();
+}
+
+#[laravel::test(app = route_agent)]
+async fn cutover_waits_for_the_agent_and_follows_the_active_holder(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let now = Utc::now();
+    for (node, ip) in [
+        ("dev", "10.44.0.3"),
+        ("first", "10.44.0.8"),
+        ("next", "10.44.0.9"),
+    ] {
+        db::insert_node_with_settings(
+            node,
+            "host.example",
+            &[],
+            &Default::default(),
+            Some(ip),
+            now,
+        )
+        .await
+        .unwrap();
+    }
+    db::set_role("dev", "app-dev", "active", now).await.unwrap();
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("dev", "0.1.0", now)
+        .await
+        .unwrap();
+    seed_ready_route(&s, "dev").await;
+    for (holder, ready) in [(None, false), (Some("first"), false), (Some("next"), true)] {
+        if let Some(node) = holder {
+            db::set_role(node, "mail", "active", now).await.unwrap();
+        }
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/dev/converge",
+            Some(json!({"roles":["app-dev"],"full":true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(routes::mailpit_on("dev").await.unwrap().is_none(), ready);
+        if let Some(node) = holder {
+            db::delete_role(node, "mail").await.unwrap();
+        }
+    }
+    assert!(db::mailpit_target().await.unwrap().is_none());
+    let sent = agent.runs();
+    let targets: Vec<_> = sent
+        .iter()
+        .filter(|r| r.kind == action::NODE_CONVERGE)
+        .map(|r| r.params["mailpit_target"].clone())
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            Value::Null,
+            json!({"address":"10.44.0.8","port":1025}),
+            json!({"address":"10.44.0.9","port":1025})
+        ]
+    );
+    assert_eq!(
+        sent.iter()
+            .filter(|r| r.kind == action::ROUTE_CADDY_CONVERGE)
+            .count(),
+        1
+    );
 }

@@ -88,6 +88,26 @@ fn the_base_names_the_admin_socket_storage_and_ports() {
 }
 
 #[test]
+fn mailpit_checks_the_original_client_on_both_front_server_paths() {
+    let st = state(&[
+        json!({"id":31,"domain":"mailpit.orbit","publication":"private",
+        "upstream":"http://127.0.0.1:8025","client_network":"10.44.0.0/24"}),
+    ]);
+    let c = json_of(&config(&base(8480, 9443), &st));
+    let servers = &c["apps"]["http"]["servers"];
+    assert_eq!(servers["orbit"]["listen"], json!([":9443"]));
+    for (server, index) in [("orbit", 0), ("orbit_http", 1)] {
+        let routes = &servers[server]["routes"][0]["handle"][0]["routes"];
+        assert_eq!(
+            routes[index]["match"][0]["not"][0]["client_ip"]["ranges"],
+            json!(["10.44.0.0/24"])
+        );
+        assert_eq!(routes[index]["handle"][0]["abort"], true);
+        assert_eq!(dials(&routes[index + 1]), ["127.0.0.1:8025"]);
+    }
+}
+
+#[test]
 fn coexistence_ports_trust_loopback_and_serve_private_sites_on_loopback_http() {
     let st = state(&[
         json!({"id": 42, "domain": "nckrtl.alt", "publication": "private", "upstream": "http://10.253.2.15:8080"}),

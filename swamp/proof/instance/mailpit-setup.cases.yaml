@@ -1,5 +1,5 @@
 command: instance:mailpit:setup
-chart: instance/mail-update
+chart: instance/mailpit-setup
 target: app-dev
 sources: [gateway]
 baseline: [operations]
@@ -7,17 +7,20 @@ parallel: 1
 
 cases:
   - id: repairs-smtp-and-replays-without-restarts
-    batch: service-fleet
+    batch: mail-fleet
     exclusive: true
     covers: [smtp, repair, replay]
     timeout: 900
-    summary: Mailpit setup starts a stopped service, restores the Instance mail path, and replays without restarts.
+    summary: Repair stale proxy targets and deliver through both ports to the same fleet inbox.
     setup:
       - project_fixture: {as: proj, type: laravel-package}
       - instance_fixture: {as: inst, project: '${proj.slug}', node: app-dev}
       - node_sh:
           on: app-dev
-          cmd: systemctl stop orbit-mailpit.service
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -es
+          stdin: |
+            sed -i 's/10\.232\.2\.13:1025/10.253.0.1:1125/' /etc/systemd/system/orbit-mail-*.service
+            systemctl daemon-reload
     act:
       - api:
           method: POST
@@ -27,8 +30,8 @@ cases:
             json: [{path: data.kind, equals: instance.mailpit_setup}]
             operation:
               - {path: status, equals: succeeded}
-              - {path: result.mailpit.state, equals: started}
-              - {path: result.proxy.status, in: [applied, unchanged]}
+              - {path: result.mailpit.target.address, equals: '10.232.2.13'}
+              - {path: result.proxy.status, equals: applied}
       - api:
           method: POST
           path: 'instances/${inst.id}/mailpit/setup'
@@ -39,5 +42,44 @@ cases:
               - {path: result.mailpit.state, equals: running}
               - {path: result.proxy.status, equals: unchanged}
               - {path: result.restarted, equals: []}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- python3 -
+          stdin: |
+            import smtplib
+            for port in (1025, 2525):
+                with smtplib.SMTP("127.0.0.1", port, timeout=10) as smtp:
+                    smtp.sendmail("sender@example.test", "inbox@example.test", f"Subject: proof-${inst.id}-{port}\r\n\r\nhello")
     expect:
-      - node_sh: {on: app-dev, cmd: systemctl is-active orbit-mailpit.service, contains: [active]}
+      - node_sh:
+          on: app-prod
+          cmd: curl --noproxy '*' -fsS http://127.0.0.1:8025/api/v1/messages
+          contains: ['proof-${inst.id}-1025', 'proof-${inst.id}-2525']
+
+  - id: no-fleet-holder
+    batch: prod-fleet
+    covers: [skipped, no_fleet_mailpit]
+    timeout: 900
+    summary: Without a holder repair leaves the exact stock mailer alone.
+    setup:
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: '${proj.slug}', node: app-dev}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- sh -c 'echo MAIL_MAILER=log > /srv/workspace/.env'
+    act:
+      - api:
+          method: POST
+          path: 'instances/${inst.id}/mailpit/setup'
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.proxy.status, equals: skipped}
+              - {path: result.proxy.reason, equals: no_fleet_mailpit}
+              - {path: result.mailer, is_null: true}
+              - {path: result.restarted, equals: []}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- grep -Fx MAIL_MAILER=log /srv/workspace/.env

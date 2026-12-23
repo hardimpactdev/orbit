@@ -10,7 +10,7 @@ sequenceDiagram
   %% deviation: `stage: "default"` stages a nested default beside the Project's default from the node's `nested_fleet_source` pair; nested Instances live in the node's own nested Incus project, keep their fleet on `inner-{id}`, and take a paired `seed-{commit}` only after the fleet phase proves the fleet runs the commit
   %% deviation: a node whose `platform` is `macos` runs the Instance as a VMPal copy-on-write clone of a typed `vm_template` instead of an Incus container; the Linux path is unchanged
   %% not built yet: hostname files before first start
-  %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
+  %% not built yet: database_server provisioning, and nested-fleet image selection
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -107,8 +107,8 @@ sequenceDiagram
     end
     opt Not built yet (Orbit container steps)
       %% not built yet: hostname files before first start
-      %% not built yet: database_server provisioning, development mail units, and nested-fleet image selection
-      Note over A: hostname · mail<br/>not built yet
+      %% not built yet: database_server provisioning, and nested-fleet image selection
+      Note over A: Configure both development mail proxies before setup when fleet SMTP answers<br/>Otherwise skip with no_fleet_mailpit and leave .env alone
     end
     A--)N: Progress per phase<br/>orbit.agent.{node}.progress
     N--)G: Record Operation progress

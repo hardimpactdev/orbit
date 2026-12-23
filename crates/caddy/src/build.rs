@@ -184,7 +184,9 @@ pub fn config(base: &Base, state: &State) -> Config {
         Some(_) => 1,
         None => 2,
     });
-    let checks_peer = sites.iter().any(|site| site.authorization.is_some());
+    let checks_peer = sites
+        .iter()
+        .any(|site| site.authorization.is_some() || site.client_network.is_some());
     let mut trusted_sources: BTreeSet<String> = state
         .clusters
         .values()
@@ -576,7 +578,28 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
     }
     let application = application_handler(base, state, site);
     let mut routes = Vec::new();
-    if site.publication == Publication::Private {
+    if let Some(network) = &site.client_network {
+        // Caddy resolves the original client through the trusted front server, right to left.
+        routes.push(Route {
+            matches: vec![Matcher {
+                not: vec![Matcher {
+                    client_ip: Some(RemoteIp {
+                        ranges: vec![network.clone()],
+                    }),
+                    ..Matcher::default()
+                }],
+                ..Matcher::default()
+            }],
+            handle: vec![Handler::StaticResponse {
+                status_code: None,
+                abort: true,
+                headers: BTreeMap::new(),
+                body: None,
+            }],
+            terminal: true,
+            ..Route::default()
+        });
+    } else if site.publication == Publication::Private {
         // A node can be a member or Router of several Clusters: each Cluster's sources may reach its sites.
         let union = |sources: fn(&orbit_proto::cluster::Config) -> &Vec<String>| {
             let mut all: Vec<String> = Vec::new();

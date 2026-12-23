@@ -91,6 +91,11 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         .iter()
         .map(|(r, steps)| {
             let state = RoleState {
+                mailpit_target: match r.as_str() {
+                    "app-dev" => roles::mailpit::applied(s),
+                    "mail" => roles::mailpit::binding(s),
+                    _ => None,
+                },
                 planned: key.mark(&check::plan_digest(steps)),
                 applied: role::applied(s, r).map(|d| key.mark(&d)),
                 drift: check::drift(steps, &facts),
@@ -772,6 +777,7 @@ mod tests {
         let mut roles = BTreeMap::from([(
             "app-dev".into(),
             RoleState {
+                mailpit_target: None,
                 planned: "new".into(),
                 applied: Some("old".into()),
                 drift: vec![],

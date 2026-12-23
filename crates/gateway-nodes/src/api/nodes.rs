@@ -316,8 +316,7 @@ struct AddBody {
     #[serde(default)]
     instance_proxy: Option<String>,
     /// Per-node role settings (`caddy_http_port`, `caddy_https_port`, `instance_project`,
-    /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`,
-    /// `mailpit_smtp_port`, `mailpit_ui_port`).
+    /// `instance_pool`, `zfs_parent_dataset`, `zfs_arc_max`, `release_pool_size`).
     #[serde(default)]
     settings: orbit_proto::RoleSettings,
     #[serde(default)]

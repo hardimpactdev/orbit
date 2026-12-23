@@ -1143,7 +1143,7 @@ pub fn install(s: &Settings, flavor: Flavor) -> Vec<Step> {
         vp_home: vp_home(s),
         egress: egress::Config::from_settings(s),
         guard_acl: access::guard_acl(s),
-        allowed_bridge_ports: access::bridge_ports(s, flavor),
+        guard: access::guard(s, flavor),
         isolated: flavor == Flavor::Development,
         nested_project: (flavor == Flavor::Development && hosts_nested(s))
             .then(|| nested_project(s)),
@@ -1747,8 +1747,8 @@ pub struct Host {
     pub egress: egress::Config,
     /// The guard ACL every container NIC carries ([`access`]).
     pub guard_acl: String,
-    /// The bridge gateway TCP ports the guard ACL admits (egress proxy + Mailpit on app-dev).
-    pub allowed_bridge_ports: BTreeSet<u16>,
+    /// The service destinations permitted for this container flavor.
+    pub guard: access::Guard,
     /// Admit only containers with an isolated ID map (development). Release containers share the default unprivileged
     /// map instead, as Orbit's do: every release of an Instance mounts its one shared volume, which Incus maps to a
     /// single ID map.
@@ -2221,7 +2221,7 @@ pub fn converge(
         .parse()
         .map_err(|_| format!("the bridge address {address} is not IPv4"))?;
     // The profile's NICs name the guard ACL, so it exists first.
-    changes += access::guard_ensure(&host.guard_acl, &host.allowed_bridge_ports, gateway_ip)?;
+    changes += access::guard_ensure(&host.guard_acl, &host.guard, gateway_ip)?;
 
     changes += orbit_incus::project_ensure(&ProjectRequest {
         name: host.project.clone(),
@@ -4979,7 +4979,7 @@ mod tests {
             vp_home: vp_home(&s),
             egress: egress::Config::from_settings(&s),
             guard_acl: "orbit-instances".into(),
-            allowed_bridge_ports: [1025, 3128].into(),
+            guard: access::guard(&s, Flavor::Development),
             isolated: true,
             nested_project: None,
             address_problems: s.address_problems(),

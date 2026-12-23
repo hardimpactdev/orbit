@@ -1,6 +1,6 @@
 use crate::api::{ApiError, ApiResult};
 
-const RESERVED_PLATFORM_LABELS: [&str; 3] = ["gateway", "hub", "reverb"];
+const RESERVED_PLATFORM_LABELS: [&str; 4] = ["gateway", "hub", "reverb", "mailpit"];
 
 /// A single lowercase DNS label: 1 to 63 ASCII lowercase letters, digits or inner hyphens.
 pub fn valid_dns_label(label: &str) -> bool {
@@ -75,8 +75,7 @@ pub fn domain_conflict(domain: &str) -> ApiError {
     )
 }
 
-/// Another Route holds the domain with conflicting create intent (Orbit's `route.retry_conflict`).
-/// Reserves the node-specific Mailpit hostname under the private suffix.
+/// Keep legacy per-node Mailpit names reserved during cutover.
 pub(super) fn reserved_domain(domain: &str, suffix: &str) -> bool {
     let Some(rest) = domain.strip_prefix("mailpit.") else {
         return false;
@@ -86,7 +85,7 @@ pub(super) fn reserved_domain(domain: &str, suffix: &str) -> bool {
 }
 
 /// Roles that install Caddy, so a node with one of them can serve Routes.
-pub const CADDY_ROLES: [&str; 4] = ["app-dev", "app-prod", "websocket", "ingress"];
+pub const CADDY_ROLES: [&str; 5] = ["app-dev", "app-prod", "websocket", "ingress", "mail"];
 
 pub fn serves_routes(node: &crate::db::Node) -> bool {
     node.roles
@@ -100,7 +99,14 @@ mod tests {
 
     #[test]
     fn hub_is_reserved_directly_under_the_configured_suffix_and_orbit() {
-        for domain in ["hub.orbit", "HUB.dev.test", "gateway.dev.test"] {
+        for domain in [
+            "hub.orbit",
+            "HUB.dev.test",
+            "gateway.dev.test",
+            "mailpit.orbit",
+            "mailpit.dev.test",
+            "mailpit.beast.orbit",
+        ] {
             let normalized = normalize_domain(domain).unwrap();
             assert!(is_reserved_domain(&normalized, "dev.test"), "{domain}");
         }

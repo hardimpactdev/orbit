@@ -145,7 +145,7 @@ pub struct Node {
     pub dns_server_override: Option<String>,
     /// Whether this node runs a managed agent.
     pub agent: bool,
-    /// Per-node role settings (Caddy ports, Incus project/pool, ZFS dataset/ARC cap, Mailpit ports).
+    /// Per-node role settings (Caddy ports, Incus project/pool, ZFS dataset/ARC cap).
     pub settings: orbit_proto::RoleSettings,
     /// When the node last went offline, persisted across Hub restarts; `None` while online or before the first disconnect.
     pub offline_since: Option<DateTime<Utc>>,
@@ -664,6 +664,26 @@ pub async fn get_role(node: &str, role: &str) -> Result<Option<Role>> {
         .as_ref()
         .map(role_row)
         .transpose()
+}
+
+/// Resolve an enrolled WireGuard address, never the SSH host or a public listener.
+pub fn mailpit_bind(ip: Option<&str>) -> Option<orbit_proto::MailpitTarget> {
+    let ip = crate::access::WireGuardNetwork::configured().address(ip?)?;
+    match ip {
+        std::net::IpAddr::V4(ip) => orbit_proto::MailpitTarget::new(ip),
+        _ => None,
+    }
+}
+
+/// Only an installed role in this Gateway's own fleet can supply development SMTP.
+pub async fn mailpit_target() -> Result<Option<orbit_proto::MailpitTarget>> {
+    let ip = sql(
+        "SELECT n.wireguard_ip FROM nodes n JOIN node_roles r ON r.node = n.name
+        WHERE r.role = 'mail' AND r.status = 'active' AND n.wireguard_ip IS NOT NULL",
+    )?
+    .scalar::<String>()
+    .await?;
+    Ok(mailpit_bind(ip.as_deref()))
 }
 
 /// Another node holding `role`, ordered by name, or `None` when no other node holds it.

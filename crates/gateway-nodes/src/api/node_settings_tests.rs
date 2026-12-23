@@ -249,9 +249,7 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
                 "instance_pool": "alt-instances",
                 "zfs_parent_dataset": "fast",
                 "zfs_arc_max": 16_466_888_192_u64,
-                "release_pool_size": 5_368_709_120_u64,
-                "mailpit_smtp_port": 1125,
-                "mailpit_ui_port": 8125
+                "release_pool_size": 5_368_709_120_u64
             }
         }),
     )
@@ -280,6 +278,8 @@ async fn node_settings_patch_persists_validates_and_guards_active_app_dev(app: A
     // Invalid fields are refused with 422.
     for bad in [
         json!({"settings": {"unknown_key": 1}}),
+        json!({"settings": {"mailpit_smtp_port": 1125}}),
+        json!({"settings": {"mailpit_ui_port": 8125}}),
         json!({"settings": {"caddy_http_port": 8444}}),
         json!({"settings": {"instance_project": "default"}}),
         json!({"settings": {"zfs_parent_dataset": "/fast"}}),
@@ -499,6 +499,7 @@ async fn converge_plan_detects_changed_role_settings(app: Application) {
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {
+                mailpit_target: None,
                 planned: "a".into(),
                 applied: Some("a".into()),
                 drift: vec![],
@@ -607,6 +608,7 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {
+                mailpit_target: None,
                 planned: "a".into(),
                 applied: Some("a".into()),
                 drift: vec![],
@@ -875,6 +877,7 @@ async fn linux_task_node_settings_validate_persist_clear_and_keep_zero_drift(app
         roles: std::collections::BTreeMap::from([(
             "app-dev".into(),
             orbit_proto::state::RoleState {
+                mailpit_target: None,
                 planned: "a".into(),
                 applied: Some("a".into()),
                 drift: vec![],

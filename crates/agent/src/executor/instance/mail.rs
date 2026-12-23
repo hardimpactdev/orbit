@@ -1,10 +1,10 @@
-//! Development mail in an Instance container: the mail path to the node's Mailpit and the stock `.env` mailer line.
+//! Development mail in an Instance container: the mail path to the fleet Mailpit and the stock `.env` mailer line.
 //!
 //! Ported from Orbit (hardimpactdev/orbit `main`):
 //!
 //! - The mail path is Orbit's two loopback socket proxies (`DevelopmentMail::units`): `<prefix>-mail-1025.socket` and
 //!   `<prefix>-mail-2525.socket` listen on the container's `127.0.0.1`, and their `systemd-socket-proxyd` services
-//!   forward to Mailpit's SMTP on the bridge's own address. [`proxy`] refuses a unit Orbit did not write
+//!   forward to Mailpit's SMTP on the holder's WireGuard address. [`proxy`] refuses a unit Orbit did not write
 //!   (`mail_unit_conflict`) or a port another program holds
 //!   (`mail_port_in_use`), records the units it must activate before it writes one (so a run cut short activates them
 //!   next time), then writes, reloads, restarts the changed services and enables or starts the sockets.
@@ -14,7 +14,7 @@
 //!
 //! Left out: Orbit's staged `.env` publication that also kept ACLs and xattrs (the file is written through Incus with
 //! its owner and mode, as `instance.connection_environment` writes it). Incus NIC guard ACLs and Orbit's netlink
-//! firewall floor admit Mailpit SMTP on the Instance bridge.
+//! firewall floor admit SMTP to the holder over WireGuard.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -207,10 +207,30 @@ pub fn forget(state: &str, id: u64) -> std::io::Result<()> {
     }
 }
 
+pub(super) fn install(
+    s: &crate::executor::roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    target: orbit_proto::MailpitTarget,
+) -> Result<Value, ActionError> {
+    proxy(
+        project,
+        name,
+        &Target {
+            prefix: &s.prefix,
+            host: &target.address.to_string(),
+            smtp_port: target.port,
+            state: &s.state,
+            instance_id: id,
+        },
+    )
+}
+
 /// Where the proxies point and where the agent keeps its record.
 pub struct Target<'a> {
     pub prefix: &'a str,
-    /// The bridge's own address, where Mailpit's SMTP listens.
+    /// The mail holder's WireGuard address.
     pub host: &'a str,
     pub smtp_port: u16,
     /// The agent's state folder.
@@ -715,6 +735,37 @@ pub fn apply_mailer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_fleet_mail_skips_both_proxy_and_mailer() {
+        let s = crate::executor::roles::tests::settings("orbit-alt");
+        for target in [
+            None,
+            Some(orbit_proto::MailpitTarget {
+                address: std::net::Ipv4Addr::LOCALHOST,
+                port: 1025,
+            }),
+        ] {
+            let proxy = super::super::mail_proxy(&s, "dev", "instance-1", 1, target).unwrap();
+            assert_eq!(
+                proxy,
+                json!({"status":"skipped","reason":"no_fleet_mailpit","units":[]})
+            );
+            for setting in [Mail::Mailpit, Mail::Project] {
+                assert_eq!(
+                    super::super::project_mailer(
+                        "dev",
+                        "instance-1",
+                        "/srv/workspace",
+                        setting,
+                        &proxy
+                    )
+                    .unwrap(),
+                    (Value::Null, false)
+                );
+            }
+        }
+    }
 
     fn changed(data: &str) -> String {
         match mailer_line(data.as_bytes()) {

@@ -61,7 +61,7 @@ fn sync_bridge(s: &Settings) -> Result<bool, String> {
     };
     access::guard_ensure(
         &access::guard_acl(s),
-        &access::bridge_ports(s, Flavor::Development),
+        &access::guard(s, Flavor::Development),
         gateway,
     )?;
     Ok(true)
