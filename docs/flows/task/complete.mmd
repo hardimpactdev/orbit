@@ -1,7 +1,6 @@
 sequenceDiagram
   %% command: task:complete
   %% kind: tasks.complete
-  %% not built yet: the optional `pull_request` in the body, for a task whose work merged through another pull request, with its guard (the opt below)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -15,33 +14,16 @@ sequenceDiagram
   participant GH as GitHub<br/>pull request
   C->>G: task:complete<br/>POST /api/v1/tasks/{task}/complete
   %%> Request:
-  %%> - `POST /api/v1/tasks/{task}/complete` with no body, `{}`, or `{ "force": true }` to remove the Instance without the unsaved-work check (recorded in the Operation's input, with a warning in its result; it never skips authorization or the checks below), or with `{ "pull_request": <number> }` when the task's work reached the default branch through a pull request the task did not publish
-  %%> - MCP: `tools/call` `task-complete` with `{ "task": <id> }`, or `{ "task": <id>, "pull_request": <number> }`
+  %%> - Send no body, {} or an optional boolean force. Unknown fields or a nonboolean force return 422 validation_failed. A forced Operation records the choice and warns of possible work loss.
+  %%> - MCP: task-complete with task and optional force.
   Note over G: Authenticate and check the task<br/>switch · top-level · task lock · status
   %%> Checks:
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
-  %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`); `task:complete` and `task:request-changes` on a held approval take the same task lock, so only the first acts and the other is refused
+  %%> - Another Operation holding the task lock returns 409 extension.busy.
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
-  %%> - the task is `waiting_for_review` or already `completed` (`409 tasks.not_completable`); a task in a correction round from `task:request-changes` is `running` or `reviewing` with its approval revoked, so it is refused until the correction holds a new approval
-  %%> - a task whose pull request merged while it was still at work (flagged `pull_request_merged`, see `task/publish-and-merge`) is accepted while `running` or `reviewing` too
-  %%> - with `pull_request`, the task may be in any status from `running` on that is not an end (`409 tasks.not_completable`); `pull_request` is a positive integer (`422 validation_failed`)
+  %%> - Accept waiting_for_review, completed, or active work with a recorded merge. Other states return 409 tasks.not_completable, including an unmerged correction still running or reviewing.
   %%> - a `waiting_for_review` task's pull request merged: `merged_at` is recorded, or GitHub reports the merge when it is not (`409 tasks.not_merged`); a task with no published pull request is refused the same way
   %%> - `force: true` never skips this check: it skips only the unsaved-work read below
-  opt pull_request named · work merged through another pull request
-    G->>GH: Read the named pull request<br/>Gateway's GitHub App · state · base · merge commit
-    GH-->>G: merged · merged_at · merge_commit_sha
-    G->>GH: Compare the task's newest commit with the merge commit<br/>GET compare/{commit}...{merge_commit_sha}
-    GH-->>G: identical · behind · ahead · diverged
-    %%> Checks:
-    %%> - the task has no open pull request of its own (`409 tasks.pull_request_open`): its own pull request ends the task when it merges, or `task:cancel` closes it
-    %%> - the named pull request is in the Project's repository, merged, into the Project's default branch (`409 tasks.not_merged`)
-    %%> - the newest commit the task holds a receipt for, a delivery or a review, is in the merged result: the compare answers `identical` or `behind` (`409 tasks.merge_unrelated`); a task with no receipt is refused the same way, so this cannot end a task whose work did not merge
-    %%> - GitHub refuses or is unreachable (`503 github.unavailable`): nothing changes
-    G->>D: Record the merge and the pull request<br/>merged_at · pull_request · merged by the operator
-    %%> What it does:
-    %%> - from here the task ends as a merged task below: completed subtasks stay completed, any open subtask and an accepted agent turn that never settled stop, and every receipt, agent thread and usage reading stays readable
-    %%> - `task:show` shows the named pull request with `merged_via: operator`, so its history says how its work reached the default branch
-  end
   opt waiting_for_review with no recorded merge
     G->>GH: Read the task's pull request<br/>Gateway's GitHub App
     GH-->>G: state · merged · merged_at
@@ -50,7 +32,7 @@ sequenceDiagram
     %%> - only GitHub's own `merged` answer is a merge: a closed pull request is never taken for a merged one
     %%> - still open, or closed without merging (`409 tasks.not_merged`): an open pull request still needs its Instance for CI, review and conflict fixups, and a task whose pull request closed without merging ends with `task:cancel`
     %%> - merged into another branch than the Project's default (`409 tasks.not_merged`): the work is not on the default branch, as for the merged webhook
-    %%> - GitHub refuses or is unreachable (`503 github.unavailable`): nothing changes; repeat `task:complete` once GitHub answers
+    %%> - An unreadable GitHub service returns 503 github.unavailable. A pull request outside the repository or not opened by the App cannot confirm a merge.
     G->>D: Record merged_at and the merge commit<br/>only when GitHub reports the merge · before any teardown
     %%> What it does:
     %%> - records the merge as the merged webhook does, in one transaction with the return of the Project reservation: `merged_at`, the merge commit of a merge into the default branch, and `external_commit` when the merged head is no commit Orbit knows
@@ -68,7 +50,7 @@ sequenceDiagram
       Note over G: Never publish<br/>the merged pull request is the result
       %%> What it does:
       %%> - no export, push or pull request step runs: an approval that differs from the recorded publication, a record older than the merged head, and a `publish_failed` flag are all left behind, and the flag is cleared with the end
-      G->>D: Read the task's Instance<br/>reservation · recorded ID or reserved name
+      G->>D: Invalidate the start attempt and cancel any running check<br/>find the Instance by recorded ID or reserved name
       %%> What it does:
       %%> - finds a copy created just before a Gateway restart by its reserved name, even when its ID was never recorded
       opt the Instance exists
@@ -81,7 +63,8 @@ sequenceDiagram
           %%> What it does:
           %%> - the Technician reads Station's snapshot with a read-only session within 20 s; it never wakes the Instance
           %%> - Station's own `state` is not taken as proof: a checkout that is not a repository (`work: null`) and an empty list both read `clean` there, so the Gateway checks that the task checkout is reported and clean, and that no other checkout holds work
-          alt the task checkout is reported and every checkout is clean
+          alt work is safe
+            %%> - Commits reported as unpushed are safe only if confined to the current branch at the recorded published HEAD with no additional local work.
             I-->>G: Clean<br/>nothing unsaved
           else safety wake unspent and the Instance is busy or a parked Mac needs teardown steps
             G->>D: Record the pending teardown<br/>end · spent safety wake · wake request
@@ -96,15 +79,15 @@ sequenceDiagram
             G->>D: Keep the Instance and flag it<br/>needs_attention unsaved_work · what was found
             G--xC: Operation failed<br/>tasks.unsaved_work
             %%> Errors:
-            %%> - uncommitted, untracked, unpushed or stashed work, a checkout that is not a repository or could not be read (`not_a_repository`, `git_failed`), a truncated or unknown answer, a missing task checkout, a read that fails, or a sleeping Instance whose one safety wake already ran
-            %%> - nothing is committed, pushed, uploaded or discarded; the task keeps its status, its Instance and any Mac VM slot it holds; save or push the work and repeat `task:complete`, or repeat it with `force: true`
+            %%> - Uncommitted, untracked, unsaved commits or stashes, missing task checkout or incomplete work information hold removal.
+            %%> - Preserve the work before retrying task:complete. Use force only to discard remaining work.
           end
         end
         G->>G: Take a last usage reading and capture the history<br/>every agent of an awake Instance
         %%> What it does:
         %%> - an Instance is never woken for either: a parked Instance keeps the last usage and history captured before sleep (see `task/park-and-wake`)
         %%> - every recorded conversation and each thread it delegated to directly is captured before the destroy; a failed or partial capture preserves earlier history and never holds the end
-        G->>I: Destroy the task Instance<br/>instance.destroy
+        G->>I: Once cleared, destroy the task Instance<br/>instance.destroy
         %%> What it does:
         %%> - core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key and model guard go with it
         %%> - core may wake a Linux Instance for Project teardown steps or nested fleets without a task slot. A failed wake fails the destroy
@@ -113,7 +96,7 @@ sequenceDiagram
         I--xG: Operation failed
         G--xC: Operation failed<br/>tasks.instance_operation_failed
         %%> Errors:
-        %%> - the task keeps `waiting_for_review`, `merged_at`, its merge commit, `needs_attention` `cleanup_failed` and any Mac VM slot it holds; repeat `task:complete` to retry, or let the automatic retry run it with its backoff and budget; `task:cancel` is refused
+        %%> - Keep the current status, recorded merge and any held slot. Orbit backs off between automatic cleanup retries. Retry manually with task:complete. Cancellation stays unavailable.
       else Instance gone, or none was left
         G->>D: Mark completed and release the task<br/>ended_at · attention cleared · reservation and slot
         %%> What it does:

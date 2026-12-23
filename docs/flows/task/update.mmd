@@ -39,7 +39,7 @@ sequenceDiagram
       %%> - briefs: the task brief has `Problem`, `Expected outcome` and `Guardrails` sections, each with a list item, and no unresolved `<Owner:` marker; each open subtask brief has a non-empty `Slice` section (`422 tasks.brief_invalid` with `details.issues` and `details.required_template`)
       %%> - proof: each objective has a verification command or note, or a `command` deliverable on the task, or on every open subtask, unless the task brief has a `Proof` section with a list item (`422 tasks.command_deliverable_required`)
       %%> - `todo_readiness` on a `backlog` task runs the same checks, so `ready: true` means the mechanical checks pass
-      %%> - on promotion, an interactive task needs a macOS runner or a web-serving Project (`422 tasks.macos_runner_required`); a runner on an unknown or non-macOS node, or in a Project without a `default_branch`, is refused (`422 validation.failed`). An offline runner node is no refusal here
+      %%> - Promotion checks Project execution policy and runner admission. Interactive tasks need a Mac runner or a web-serving Project (422 tasks.macos_runner_required). A Mac runner needs a default branch and valid template. See task/start for offline nodes.
       %%> - Check all fields together. A valid edit keeps the task ID, queue times, provenance and any unchanged dependencies. Brief review is optional.
       alt contract not met or the task cannot start
         G--xC: Error reply<br/>409 · 422 · issues · required_template

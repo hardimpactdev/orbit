@@ -1,7 +1,7 @@
 sequenceDiagram
   %% command: task:brief-review
   %% scope: optional independent review of one brief version
-  %% internal: brief versions are recorded by the writes that change a brief (`task:create`, `task:update`, subtask create and delete, a GitHub feedback fix-up), never by this command; Gateway-written briefs carry the Gateway's own approval (`system:create_ready` for task groups created ready, `system:github_feedback` for a fix-up of an approved brief, `migrated_legacy_todo` for tasks already in `todo` when brief review was introduced)
+  %% internal: changes to brief content record versions separately from advisory verdicts
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -23,7 +23,7 @@ sequenceDiagram
   Note over G: Authenticate and check the verdict<br/>switch · body · top-level task
   %%> Checks:
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
-  %%> - the body: `version` a whole number from 1, `verdict` `approved` or `changes_requested`, `reviewer` 1 to 200 characters and never a name the Gateway keeps for itself (`system:*`, `migrated_legacy_todo`), `findings` at most 8000 characters and required with `changes_requested`, and no other field (`422 validation_failed`)
+  %%> - Supply version from 1, verdict approved or changes_requested and a reviewer name of 1 to 200 characters. System names are reserved. Findings are required for changes_requested and limited to 8000 characters. Unknown fields fail with 422 validation_failed.
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.not_a_task`): its subtasks are part of its brief
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422
@@ -39,7 +39,7 @@ sequenceDiagram
     else stored
       D-->>G: Verdict on the current version
       G-)C: task.updated live event<br/>task ID only
-      G-->>C: 200 OK<br/>task · brief_review
+      G-->>C: 200 OK · task with brief_review<br/>readiness and start request unchanged
       %%> Result:
       %%> - The verdict is advisory. Neither pending nor changes_requested stops a valid start. Implementation review still applies.
     end
