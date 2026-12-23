@@ -1812,6 +1812,18 @@ class TestIosPolarRelease(unittest.TestCase):
                 parser.parse_args(missing_args)
             self.assertNotEqual(ctx.exception.code, 0, missing_args)
 
+        # Policy argument validators reject option-like values and out-of-range inputs
+        for bad_name in ("", "-bad", "--help", " leading", "trailing ", "A" * 65, "a\nb"):
+            with self.assertRaises(R.ReleaseError):
+                R.validate_device_name(bad_name)
+        self.assertEqual(R.validate_device_name("Dev iPhone"), "Dev iPhone")
+        self.assertEqual(R.validate_device_name("D" * 64), "D" * 64)
+
+        for bad_dir in ("", "foo/bar", "-flag", ".hidden", "..", "a" * 65):
+            with self.assertRaises(R.ReleaseError):
+                R.validate_config_dir_name(bad_dir)
+        self.assertEqual(R.validate_config_dir_name("ios-signing"), "ios-signing")
+
 
 if __name__ == "__main__":
     unittest.main()

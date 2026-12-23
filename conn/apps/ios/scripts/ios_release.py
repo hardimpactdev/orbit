@@ -102,6 +102,7 @@ def validate_device_name(device_name: str) -> str:
         or not device_name
         or len(device_name) > 64
         or device_name != device_name.strip()
+        or device_name.startswith("-")
         or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in device_name)
     ):
         raise ReleaseError("invalid_arguments", "--device-name must be a non-empty printable device name")

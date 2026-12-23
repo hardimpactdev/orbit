@@ -20,6 +20,7 @@ use std::fs;
 use std::io::Read as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use orbit_command::{BoundedCommand, Overflow};
 use orbit_proto::macos_signing::{
@@ -60,32 +61,64 @@ fn invalid(detail: impl Into<String>) -> ToolError {
 /// Environment variable optionally supplying the trusted 10-character Apple Developer Team ID.
 pub const ENV_APPLE_TEAM_ID: &str = "ORBIT_APPLE_TEAM_ID";
 
+/// Cached self-executable Apple TeamIdentifier lookup for production builds (the running binary's
+/// own signature is immutable for the lifetime of the process, so periodic `node_state` scans do
+/// not repeatedly spawn `/usr/bin/codesign -dvv`).
+#[cfg(not(test))]
+static SELF_SIGNATURE_TEAM_ID: OnceLock<Result<String, String>> = OnceLock::new();
+
 /// Resolves the trusted Apple Developer TeamIdentifier from `ORBIT_APPLE_TEAM_ID` or by inspecting
 /// the currently running executable's own Apple Developer ID signature (`codesign -dvv`).
+///
+/// In non-test builds, when `ORBIT_APPLE_TEAM_ID` is unset, the running executable's own
+/// `codesign -dvv` TeamIdentifier lookup is cached in a process-wide [`OnceLock`].
 ///
 /// Fails closed if neither yields a valid 10-character uppercase alphanumeric Apple Team ID.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn resolve_trusted_team_id() -> Result<String, ToolError> {
     let env_val = std::env::var(ENV_APPLE_TEAM_ID).ok();
-    let current_exe = std::env::current_exe().ok();
-    resolve_trusted_team_id_with(env_val.as_deref(), current_exe.as_deref(), run_codesign)
+    if let Some(raw) = env_val.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return validate_env_team_id(raw);
+    }
+
+    #[cfg(not(test))]
+    {
+        resolve_self_team_id_cached(&SELF_SIGNATURE_TEAM_ID, || {
+            let current_exe = std::env::current_exe().ok();
+            resolve_self_team_id_with(current_exe.as_deref(), run_codesign)
+        })
+    }
+
+    #[cfg(test)]
+    {
+        let current_exe = std::env::current_exe().ok();
+        resolve_self_team_id_with(current_exe.as_deref(), run_codesign)
+    }
 }
 
-/// Testable implementation of [`resolve_trusted_team_id`].
-pub(super) fn resolve_trusted_team_id_with(
-    env_team_id: Option<&str>,
+fn validate_env_team_id(raw: &str) -> Result<String, ToolError> {
+    if !is_valid_apple_team_id(raw) {
+        return Err(invalid(format!(
+            "{ENV_APPLE_TEAM_ID} must be a 10-character uppercase alphanumeric Apple Team ID"
+        )));
+    }
+    Ok(raw.to_owned())
+}
+
+fn resolve_self_team_id_cached(
+    cache: &OnceLock<Result<String, String>>,
+    resolve: impl FnOnce() -> Result<String, ToolError>,
+) -> Result<String, ToolError> {
+    match cache.get_or_init(|| resolve().map_err(|err| err.detail)) {
+        Ok(team_id) => Ok(team_id.clone()),
+        Err(detail) => Err(invalid(detail.clone())),
+    }
+}
+
+fn resolve_self_team_id_with(
     current_exe: Option<&Path>,
     mut run: impl FnMut(&[&OsStr]) -> Result<CodesignOutput, String>,
 ) -> Result<String, ToolError> {
-    if let Some(raw) = env_team_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if !is_valid_apple_team_id(raw) {
-            return Err(invalid(format!(
-                "{ENV_APPLE_TEAM_ID} must be a 10-character uppercase alphanumeric Apple Team ID"
-            )));
-        }
-        return Ok(raw.to_owned());
-    }
-
     let Some(exe) = current_exe else {
         return Err(invalid(
             "cannot determine trusted Apple Team ID: ORBIT_APPLE_TEAM_ID is unset and current executable path is unavailable",
@@ -98,6 +131,19 @@ pub(super) fn resolve_trusted_team_id_with(
     )?;
     let combined = format!("{}\n{}", out.stdout, out.stderr);
     extract_self_team_id(&combined)
+}
+
+/// Testable implementation of [`resolve_trusted_team_id`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn resolve_trusted_team_id_with(
+    env_team_id: Option<&str>,
+    current_exe: Option<&Path>,
+    run: impl FnMut(&[&OsStr]) -> Result<CodesignOutput, String>,
+) -> Result<String, ToolError> {
+    if let Some(raw) = env_team_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return validate_env_team_id(raw);
+    }
+    resolve_self_team_id_with(current_exe, run)
 }
 
 /// Extracts and validates the non-ad-hoc `TeamIdentifier` from `codesign -dvv` output on the
@@ -1071,6 +1117,43 @@ mod tests {
         // Neither env nor current_exe fails closed.
         let err = resolve_trusted_team_id_with(None, None, |_| ok("", "")).unwrap_err();
         assert_eq!(err.code, SIGNATURE_INVALID);
+    }
+
+    #[test]
+    fn self_team_id_cache_invokes_codesign_once() {
+        let exe = Path::new("/opt/orbit-agent/live/bin/orbit-agent");
+        let cache = OnceLock::new();
+        let mut invocations = 0usize;
+
+        let first = resolve_self_team_id_cached(&cache, || {
+            invocations += 1;
+            resolve_self_team_id_with(Some(exe), |_| ok("", &valid_details(exe)))
+        })
+        .expect("first lookup");
+        let second = resolve_self_team_id_cached(&cache, || {
+            invocations += 1;
+            panic!("cached self signature lookup must not re-run codesign")
+        })
+        .expect("cached lookup");
+        assert_eq!(first, TEST_TEAM_ID);
+        assert_eq!(second, TEST_TEAM_ID);
+        assert_eq!(invocations, 1);
+
+        let err_cache = OnceLock::new();
+        let mut err_invocations = 0usize;
+        let first_err = resolve_self_team_id_cached(&err_cache, || {
+            err_invocations += 1;
+            resolve_self_team_id_with(None, |_| ok("", ""))
+        })
+        .unwrap_err();
+        let second_err = resolve_self_team_id_cached(&err_cache, || {
+            err_invocations += 1;
+            panic!("cached failure must not re-run codesign")
+        })
+        .unwrap_err();
+        assert_eq!(first_err.code, SIGNATURE_INVALID);
+        assert_eq!(second_err, first_err);
+        assert_eq!(err_invocations, 1);
     }
 
     #[test]

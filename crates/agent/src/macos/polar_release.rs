@@ -792,20 +792,23 @@ fn run_ios_release_status(
             "ios-delivery.toml defines no target device",
         )
     })?;
+    let team_id_arg = format!("--team-id={}", policy.identity.team_id);
+    let device_name_arg = format!("--device-name={}", device.name);
+    let config_dir_arg = format!("--config-dir={}", policy.identity.config_dir);
+    let expected_udid_arg = device
+        .udid
+        .as_deref()
+        .map(|udid| format!("--expected-udid={udid}"));
     let mut args = vec![
         "-I",
         script_str,
         "status",
-        "--team-id",
-        policy.identity.team_id.as_str(),
-        "--device-name",
-        device.name.as_str(),
-        "--config-dir",
-        policy.identity.config_dir.as_str(),
+        team_id_arg.as_str(),
+        device_name_arg.as_str(),
+        config_dir_arg.as_str(),
     ];
-    if let Some(udid) = device.udid.as_deref() {
-        args.push("--expected-udid");
-        args.push(udid);
+    if let Some(udid_arg) = expected_udid_arg.as_deref() {
+        args.push(udid_arg);
     }
     let out = tools.run_raw(
         PYTHON3_PATH,
@@ -2430,16 +2433,20 @@ fn run_deliver(
         )
     })?;
     let release_budget = tools.remaining_budget()?;
+    let team_id_arg = format!("--team-id={}", policy.identity.team_id);
+    let device_name_arg = format!("--device-name={}", device.name);
+    let config_dir_arg = format!("--config-dir={}", policy.identity.config_dir);
+    let expected_udid_arg = device
+        .udid
+        .as_deref()
+        .map(|udid| format!("--expected-udid={udid}"));
     let mut release_args = vec![
         "-I",
         script_str,
         "release",
-        "--team-id",
-        policy.identity.team_id.as_str(),
-        "--device-name",
-        device.name.as_str(),
-        "--config-dir",
-        policy.identity.config_dir.as_str(),
+        team_id_arg.as_str(),
+        device_name_arg.as_str(),
+        config_dir_arg.as_str(),
         "--artifact",
         user_zip_str,
         "--evidence",
@@ -2449,9 +2456,8 @@ fn run_deliver(
         "--expected-evidence-sha256",
         evidence_sha256.as_str(),
     ];
-    if let Some(udid) = device.udid.as_deref() {
-        release_args.push("--expected-udid");
-        release_args.push(udid);
+    if let Some(udid_arg) = expected_udid_arg.as_deref() {
+        release_args.push(udid_arg);
     }
     let out = tools.run_raw(
         PYTHON3_PATH,

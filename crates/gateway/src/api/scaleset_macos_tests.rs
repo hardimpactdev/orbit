@@ -2845,11 +2845,6 @@ async fn denial_cases_opt_in_public_sabre_fork_untrusted_job_bad_actor_and_visib
             public_repo["repository_id"] = json!(FORBIDDEN_PUBLIC_REPOSITORY_ID);
             bad_cases.push(("public_repo", public_repo));
 
-            let mut unlisted_repo = repo_a_body(5401, "macos-swift-a", 9401);
-            unlisted_repo["repository"] = json!(FORBIDDEN_UNLISTED_REPOSITORY);
-            unlisted_repo["repository_id"] = json!(FORBIDDEN_UNLISTED_REPOSITORY_ID);
-            bad_cases.push(("unlisted_repo", unlisted_repo));
-
             let mut unlisted_label = repo_a_body(5401, "macos-swift-a", 9401);
             unlisted_label["scale_set_name"] = json!(FORBIDDEN_UNLISTED_SCALE_SET_NAME);
             bad_cases.push(("unlisted_label", unlisted_label));
@@ -2900,7 +2895,8 @@ async fn denial_cases_opt_in_public_sabre_fork_untrusted_job_bad_actor_and_visib
         assert_eq!(st, StatusCode::CONFLICT, "{b}");
         assert_eq!(b["error"]["code"], "scaleset.not_authorized");
 
-        // Mismatched (label, job_name) pair must be refused at admission (422 validation.failed).
+        // Mismatched (label, job_name) pair and unlisted private repository must be refused at
+        // admission (422 validation.failed).
         let mut wrong_pair = repo_a_body(5402, "macos-swift-a", 9402);
         wrong_pair["scale_set_name"] = json!(REPO_A_LABEL_B);
         let (st_pair, b_pair) = call(
@@ -2912,6 +2908,23 @@ async fn denial_cases_opt_in_public_sabre_fork_untrusted_job_bad_actor_and_visib
         .await;
         assert_eq!(st_pair, StatusCode::UNPROCESSABLE_ENTITY, "{b_pair}");
         assert_eq!(b_pair["error"]["code"], "validation.failed");
+
+        let mut unlisted_repo = repo_a_body(5402, "macos-swift-a", 9402);
+        unlisted_repo["repository"] = json!(FORBIDDEN_UNLISTED_REPOSITORY);
+        unlisted_repo["repository_id"] = json!(FORBIDDEN_UNLISTED_REPOSITORY_ID);
+        let (st_unlisted, b_unlisted) = call(
+            &s,
+            Method::POST,
+            "/api/v1/ci/scaleset/macos-native",
+            Some(unlisted_repo),
+        )
+        .await;
+        assert_eq!(
+            st_unlisted,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unlisted_repo: {b_unlisted}"
+        );
+        assert_eq!(b_unlisted["error"]["code"], "validation.failed");
 
         // Update App ID to approved 5011494.
         db::sql("UPDATE github_app SET app_id = ?1")
@@ -3704,7 +3717,7 @@ async fn hub_restart_reconciliation_busy_runner_protection_and_verified_quaranti
                 set_id_b,
                 &session_id_b,
                 runner_id_b,
-                "orbit-ci-macos-inflight-1",
+                "orbit-ci-nick-inflight-1",
             ),
         ] {
             let set_uuid = Uuid::new_v4();

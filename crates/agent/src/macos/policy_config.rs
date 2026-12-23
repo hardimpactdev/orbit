@@ -180,13 +180,9 @@ impl IosDeliveryPolicy {
                     "ios-delivery.toml device alias {alias:?} is invalid"
                 ));
             }
-            if device.name.is_empty()
-                || device.name.len() > 128
-                || device.name.trim() != device.name
-                || device.name.bytes().any(|b| b < 0x20 || b == 0x7f)
-            {
+            if !is_valid_device_name(&device.name) {
                 return Err(format!(
-                    "ios-delivery.toml devices.{alias}.name must be a non-empty printable name"
+                    "ios-delivery.toml devices.{alias}.name must be a 1..=64 char printable trimmed name not starting with '-'"
                 ));
             }
             if let Some(udid) = &device.udid
@@ -595,18 +591,20 @@ fn is_valid_notary_profile(profile: &str) -> bool {
 }
 
 fn is_valid_relative_config_dir(dir: &str) -> bool {
-    !dir.is_empty()
-        && dir.len() <= 128
-        && !dir.starts_with('/')
-        && !dir.ends_with('/')
-        && dir.split('/').all(|seg| {
-            !seg.is_empty()
-                && seg != "."
-                && seg != ".."
-                && seg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        })
+    let bytes = dir.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_device_name(name: &str) -> bool {
+    let char_len = name.chars().count();
+    (1..=64).contains(&char_len)
+        && name.trim() == name
+        && !name.starts_with('-')
+        && !name.chars().any(|ch| (ch as u32) < 0x20 || ch == '\x7f')
 }
 
 fn is_valid_device_alias(alias: &str) -> bool {
@@ -621,7 +619,16 @@ fn is_valid_device_alias(alias: &str) -> bool {
 }
 
 fn is_valid_ios_udid(udid: &str) -> bool {
-    (8..=64).contains(&udid.len()) && udid.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    let bytes = udid.as_bytes();
+    match bytes.len() {
+        25 => {
+            bytes[8] == b'-'
+                && bytes[..8].iter().all(u8::is_ascii_hexdigit)
+                && bytes[9..].iter().all(u8::is_ascii_hexdigit)
+        }
+        40 => bytes.iter().all(u8::is_ascii_hexdigit),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -827,5 +834,106 @@ trusted_team_ids = ["TEAMID1234"]
             err.contains("root") || err.contains("group/world-writable"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn rejects_invalid_ios_delivery_config_dir_device_name_and_udid() {
+        let dir = private_dir();
+        let make_ios_toml = |config_dir: &str, name: &str, udid: Option<&str>| {
+            let udid_line = udid.map_or_else(String::new, |u| format!("udid = {u:?}\n"));
+            format!(
+                "schema = 1\n[identity]\nteam_id = \"TEAMID1234\"\ncertificate_class = \"Apple Development\"\nconfig_dir = {config_dir:?}\n[devices.primary]\nname = {name:?}\n{udid_line}"
+            )
+        };
+
+        // Valid boundaries: 64-char config_dir, 64-char device.name, and 40-hex legacy UDID.
+        let max_dir = "a".repeat(64);
+        let max_name = "D".repeat(64);
+        let legacy_udid = "0123456789abcdef0123456789abcdef01234567";
+        write_policy(
+            dir.path(),
+            IOS_DELIVERY_POLICY_FILE,
+            &make_ios_toml(&max_dir, &max_name, Some(legacy_udid)),
+            0o600,
+        );
+        load_ios_delivery_with_security(dir.path(), false)
+            .expect("valid boundary ios-delivery.toml")
+            .expect("present");
+
+        // Multi-segment, leading '-', leading '.', empty, and >64-char config_dir rejected.
+        let over_dir = "a".repeat(65);
+        for bad_dir in [
+            "",
+            "foo/bar",
+            "a/b/c",
+            "-flag",
+            "--config",
+            ".hidden",
+            "..",
+            ".",
+            "/abs",
+            over_dir.as_str(),
+        ] {
+            write_policy(
+                dir.path(),
+                IOS_DELIVERY_POLICY_FILE,
+                &make_ios_toml(bad_dir, "Dev iPhone", None),
+                0o600,
+            );
+            assert!(
+                load_ios_delivery_with_security(dir.path(), false).is_err(),
+                "expected bad config_dir {bad_dir:?} to fail"
+            );
+        }
+
+        // Leading '-', >64-char, empty, untrimmed, and control-char device.name rejected.
+        let over_name = "D".repeat(65);
+        for bad_name in [
+            "",
+            "-bad-device",
+            "--help",
+            " Dev iPhone",
+            "Dev iPhone ",
+            "Dev\nPhone",
+            over_name.as_str(),
+        ] {
+            write_policy(
+                dir.path(),
+                IOS_DELIVERY_POLICY_FILE,
+                &make_ios_toml("ios-signing", bad_name, None),
+                0o600,
+            );
+            assert!(
+                load_ios_delivery_with_security(dir.path(), false).is_err(),
+                "expected bad device.name {bad_name:?} to fail"
+            );
+        }
+
+        // Leading '-', arbitrary dashes, wrong lengths, and non-hex UDIDs rejected.
+        let short_40 = "a".repeat(39);
+        let long_40 = "a".repeat(41);
+        for bad_udid in [
+            "",
+            "-0008110-001234567890001E",
+            "--------",
+            "-------------------------",
+            "00008110-001234567890001",
+            "000081100-01234567890001E",
+            "00008110-001234567890001EE",
+            "ZZZZZZZZ-001234567890001E",
+            short_40.as_str(),
+            long_40.as_str(),
+        ] {
+            write_policy(
+                dir.path(),
+                IOS_DELIVERY_POLICY_FILE,
+                &make_ios_toml("ios-signing", "Dev iPhone", Some(bad_udid)),
+                0o600,
+            );
+            assert!(
+                load_ios_delivery_with_security(dir.path(), false).is_err(),
+                "expected bad udid {bad_udid:?} to fail"
+            );
+        }
     }
 }

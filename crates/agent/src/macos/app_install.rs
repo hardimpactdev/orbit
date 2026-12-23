@@ -160,16 +160,27 @@ impl InstallEnv {
         match policy_config::load_app_install(&self.state_dir) {
             Ok(Some(policy)) => Ok(policy.trusted_team_ids),
             Ok(None) => {
-                let team_id = orbit_agent_tools::agent_install::macos_signature::resolve_trusted_team_id()
-                    .map_err(|err| {
-                        ActionError::coded(
-                            error_code::HOST_REFUSED,
-                            format!(
-                                "macos.app_install requires app-install.toml or a signed orbit-agent binary ({err})"
-                            ),
-                        )
-                    })?;
-                Ok(vec![team_id])
+                #[cfg(target_os = "macos")]
+                {
+                    let team_id =
+                        orbit_agent_tools::agent_install::macos_signature::resolve_trusted_team_id()
+                            .map_err(|err| {
+                                ActionError::coded(
+                                    error_code::HOST_REFUSED,
+                                    format!(
+                                        "macos.app_install requires app-install.toml or a signed orbit-agent binary ({err})"
+                                    ),
+                                )
+                            })?;
+                    Ok(vec![team_id])
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Err(ActionError::coded(
+                        error_code::HOST_REFUSED,
+                        "macos.app_install requires macOS or app-install.toml",
+                    ))
+                }
             }
             Err(err) => Err(ActionError::coded(
                 error_code::HOST_REFUSED,
