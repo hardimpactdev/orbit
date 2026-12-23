@@ -4,6 +4,14 @@ import XCTest
 /// The app shows the Commander identity, keeps its Conn bundle identifier and opens both `orbit://` and
 /// `conn://` links.
 final class AppMetadataTests: XCTestCase {
+    #if DEBUG && targetEnvironment(simulator)
+    func testOnlyConnTestsUsesTheLightweightHost() {
+        XCTAssertTrue(SimulatorMain.isUnitTestHost)
+        XCTAssertFalse(SimulatorMain.hostsConnTests(bundlePath: nil))
+        XCTAssertFalse(SimulatorMain.hostsConnTests(bundlePath: "/PlugIns/ConnUITests.xctest"))
+    }
+    #endif
+
     private var info: [String: Any] {
         get throws { try XCTUnwrap(Bundle(for: CoreStore.self).infoDictionary) }
     }

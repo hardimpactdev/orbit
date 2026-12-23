@@ -813,6 +813,35 @@ class ProducerCoverage(unittest.TestCase):
                     self.assertEqual(entry, env["manifest"]["artifacts"][name])
                     self.assertEqual(set(prepared["pending"]), {name})
 
+    def test_external_workflow_cannot_claim_to_be_the_candidate(self):
+        for workflow in (*rs.LINUX_SERVER_WORKFLOWS, RUN["workflow"] + "@main"):
+            with self.assertRaises(rm.ManifestError):
+                rm.verify_run(RUN | {"workflow": workflow}, "candidate")
+
+    def test_harmonized_producers_keep_exact_workflow_and_selected_ids(self):
+        targets = [rs.STATION_DARWIN, rs.TECHNICIAN_DARWIN, rs.COMMANDER_MACOS, rs.COMMANDER_IOS]
+        with tempfile.TemporaryDirectory() as folder:
+            inputs = producer_inputs(Path(folder), "a" * 40, [*targets, rs.STATION_LINUX])
+            workflow = ".github/workflows/conn-server-linux.yml"
+            inputs["station"]["workflow"] = workflow
+            signing = {rs.HARMONIZED_IDS[name]: record for name, record in inputs["signing_inputs"].items()}
+            inputs["signing_inputs"] = signing
+            for names in ([*targets, rs.STATION_LINUX], [*signing, "conn-server-linux-x86_64"]):
+                builds = rm.collect_builds(Path(folder), candidate="a" * 40, run=RUN, version="1.0.1",
+                                           repository="example/orbit", selected=names, **inputs)
+                self.assertEqual(set(builds["artifacts"]), set(names))
+                server = names[-1]
+                producer = rm.verified_external(builds, RUN)[server]
+                self.assertEqual(producer["workflow"], workflow)
+                rm.verify_build(producer | {"source_commit": "a" * 40}, "server", server)
+                with self.assertRaises(rm.ManifestError):
+                    rm.verify_build(producer | {"source_commit": "a" * 40, "workflow": workflow + "@main"},
+                                    "server", server)
+            signing[rs.COMMANDER_IOS] = signing["conn-ios-arm64"]
+            with self.assertRaisesRegex(rm.ManifestError, "mixed"):
+                rm.collect_builds(Path(folder), candidate="a" * 40, run=RUN, version="1.0.1",
+                                  repository="example/orbit", **inputs)
+
     def test_the_linux_station_binds_its_own_workflow_run(self):
         select = off.stand_in([rs.STATION_LINUX])
         with synthetic(("change", {HUB_SOURCE: fx.appended("// x\n")})) as env:

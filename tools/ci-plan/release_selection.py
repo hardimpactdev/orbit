@@ -88,6 +88,11 @@ def logical_artifact(name):
 
 
 STATION = (STATION_LINUX, STATION_DARWIN)
+LINUX_SERVER_WORKFLOWS = (".github/workflows/station-linux.yml", ".github/workflows/conn-server-linux.yml")
+PACKAGING_ALIASES = {
+    LINUX_SERVER_WORKFLOWS[1]: LINUX_SERVER_WORKFLOWS[0],
+    ".github/workflows/conn-server-linux-build.yml": ".github/workflows/station-linux-build.yml",
+}
 
 # plan.BINARIES -> artifacts. ci.yml builds orbit-agent for Linux (release-binaries) and macOS
 # (release-agent-darwin) from the same `agent_changed`, so both follow the agent. orbit-dns builds for
@@ -131,7 +136,7 @@ PACKAGING = {
     f"{IOS}/scripts/build-core.sh": ((COMMANDER_IOS,), "builds ConnCore.xcframework from conn-ffi"),
     f"{IOS}/scripts/ios-bindings.sh": ((COMMANDER_IOS,), "generates the committed Swift bindings"),
     **{path: ((STATION_LINUX,), why) for path, why in (
-        (".github/workflows/station-linux.yml", "builds, publishes and verifies the Linux Station on main"),
+        (LINUX_SERVER_WORKFLOWS[0], "builds, publishes and verifies the Linux Station on main"),
         (".github/workflows/station-linux-build.yml",
          "the Linux Station build and archive checks that pull requests and main both run"),
         (f"{SERVER}/tools/release/station-verify.sh", "verifies the Linux Station archive before and after upload"),
@@ -1160,8 +1165,9 @@ def _conn(root, paths, result, graph, older, generated_unchanged, unknown):
             if selected or len(result.uncertainties) > doubts:
                 continue
         # 1c. A file a packaging script copies, even from inside a package folder (chrome.json).
-        if path in PACKAGING or any(path.startswith(t) for t in PACKAGING_TREES):
-            ids, why = PACKAGING.get(path) or next(v for t, v in PACKAGING_TREES.items() if path.startswith(t))
+        packaging = PACKAGING.get(PACKAGING_ALIASES.get(path, path))
+        if packaging or any(path.startswith(t) for t in PACKAGING_TREES):
+            ids, why = packaging or next(v for t, v in PACKAGING_TREES.items() if path.startswith(t))
             if not plan.test_path(path):
                 result.add(ids, f"{path}: {why}", path)
             continue

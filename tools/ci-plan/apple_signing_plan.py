@@ -161,8 +161,32 @@ TARGETS = {
 }
 
 
+# Index the complete CI contract by the spelling of the target. TARGETS stays
+# the live workflow's vocabulary. iOS keeps its own neutral job and step names.
+def _harmonized_target(target, legacy_label, label):
+    spec = TARGETS[target].copy()
+    for key in ("build_job", "attest_job", "verify_job", "unpinned_bootstrap_step"):
+        if key in spec:
+            spec[key] = spec[key].replace(legacy_label, label)
+    spec["verify_steps"] = tuple(step.replace(legacy_label, label) for step in spec["verify_steps"])
+    for key in ("stage_artifact_prefix", "verified_artifact_prefix"):
+        spec[key] = spec[key].replace(target, rs.HARMONIZED_IDS[target])
+    return spec
+
+
+SIGNING_CONTRACTS = {
+    **TARGETS,
+    **{rs.HARMONIZED_IDS[target]: _harmonized_target(target, old, new) for target, old, new in (
+        (rs.STATION_DARWIN, "Station", "Conn Server"),
+        (rs.TECHNICIAN_DARWIN, "Darwin Technician", "Orbit Agent"),
+        (rs.COMMANDER_MACOS, "Commander", "Conn"),
+        (rs.COMMANDER_IOS, "iOS", "iOS"),
+    )},
+}
+
+
 def verified_artifact_name(target: str, run_id: int | str, run_attempt: int | str) -> str:
-    prefix = TARGETS[target]["verified_artifact_prefix"]
+    prefix = SIGNING_CONTRACTS[target]["verified_artifact_prefix"]
     return f"{prefix}-{run_id}-{run_attempt}"
 
 
@@ -275,19 +299,15 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
         return empty_outputs(), []
     chromium_changed = chromium_pin_changed(root, paths, base=base)
     answer = rs.select(root, paths, base=base)
-    artifacts = set(answer["artifacts"])
-    current_releases = set(answer["current_releases"])
-    selected = {
-        "apple_sign_station": rs.STATION_DARWIN in artifacts,
-        "apple_sign_technician": (
-            rs.TECHNICIAN_DARWIN in artifacts and rs.TECHNICIAN_DARWIN in current_releases
-        ),
-        "apple_sign_commander": rs.COMMANDER_MACOS in artifacts,
-        "apple_sign_remote_control": rs.REMOTE_CONTROL in artifacts,
-        "apple_sign_orbit": rs.ORBIT_MACOS in artifacts,
-        POLAR_OUTPUT_KEY: rs.COMMANDER_IOS in artifacts,
-        CHROMIUM_OUTPUT_KEY: chromium_changed,
-    }
+    selected = empty_outputs()
+    selected[CHROMIUM_OUTPUT_KEY] = chromium_changed
+    for target in answer["artifacts"]:
+        spec = SIGNING_CONTRACTS.get(target)
+        if spec is None:
+            continue
+        if rs.logical_artifact(target) == rs.TECHNICIAN_DARWIN and target not in answer["current_releases"]:
+            continue
+        selected[spec["output_key"]] = True
     return selected, list(answer["uncertainties"])
 
 

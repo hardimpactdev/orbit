@@ -778,7 +778,8 @@ class StationLinuxOfflineTests(unittest.TestCase):
         return rs.station_linux(ROOT, list(paths), graph=no_graph, **options)
 
     def test_its_own_workflows_and_verifier_select_it(self):
-        for path in (".github/workflows/station-linux.yml", ".github/workflows/station-linux-build.yml"):
+        for path in (".github/workflows/station-linux.yml", ".github/workflows/station-linux-build.yml",
+                     ".github/workflows/conn-server-linux.yml", ".github/workflows/conn-server-linux-build.yml"):
             result = self.station(path)
             self.assertTrue(result["selected"], path)
             self.assertTrue(any(reason.startswith(f"{path}:") for reason in result["reasons"]), result)
