@@ -1,4 +1,4 @@
-//! The teardown capture: before `task:complete` or `task:cancel` destroys a task instance, the Hub keeps one redacted
+//! Before parking or removing an awake task instance, Hub keeps one redacted
 //! export of each recorded conversation of the task and of the threads each delegated to directly, in its temporary
 //! history ([`crate::archive::history`]), so an ended task stays debuggable after its task instance is gone.
 //!
@@ -8,8 +8,7 @@
 //! - one fixed deadline ([`DEADLINE`]) covers the whole capture, every conversation and child thread together, and
 //!   each thread reads at most [`MAX_PAGES`] pages, [`MAX_THREAD_BYTES`] of entries and, for a conversation,
 //!   [`MAX_CHILDREN`] delegated threads; a cursor that does not move stops the thread;
-//! - an attempt already stored `complete` is skipped, and a write never replaces a `complete` capture, so a teardown
-//!   retry never erases what an earlier attempt kept;
+//! - a complete snapshot can gain turns on the next park or awake teardown. A partial read cannot displace it;
 //! - whatever fails or runs out is stored `incomplete` with a safe, fixed reason; a conversation nothing could be read
 //!   of is stored `incomplete` with no entries and a `capture_unavailable` or `capture_timed_out` reason;
 //! - no failure, refusal or timeout here is returned to the caller.
@@ -27,10 +26,9 @@ use serde_json::json;
 use tokio::time::Instant;
 
 use crate::archive::history::{self, Capture, Export};
-use crate::conversations::{self, Attempt, AttemptScope};
-use crate::store::{Row, sql};
+use crate::store::sql;
 
-/// The whole teardown capture of one task ends within this.
+/// The whole history capture of one task ends within this.
 pub(crate) const DEADLINE: Duration = Duration::from_secs(60);
 /// Pages one thread's capture reads at most.
 pub(crate) const MAX_PAGES: usize = 64;
@@ -39,19 +37,18 @@ pub(crate) const MAX_THREAD_BYTES: usize = 8 * 1024 * 1024;
 /// Delegated threads one conversation's capture keeps at most.
 pub(crate) const MAX_CHILDREN: usize = 32;
 /// Conversations one task's capture reads at most, newest first.
-const MAX_ATTEMPTS: usize = 256;
-const ATTEMPT_PAGE: usize = 64;
+const MAX_ATTEMPTS: i64 = 256;
 
 pub(crate) const UNAVAILABLE: &str =
-    "capture_unavailable: the task history could not be read before the task instance was removed";
+    "capture_unavailable: the task history could not be read from the task instance";
 pub(crate) const TIMED_OUT: &str =
-    "capture_timed_out: the teardown capture deadline passed before the whole history was read";
+    "capture_timed_out: the history capture deadline passed before the whole history was read";
 pub(crate) const PAGE_LIMIT: &str =
-    "capture_page_limit: the history has more pages than a teardown capture reads";
+    "capture_page_limit: the history has more pages than a history capture reads";
 pub(crate) const BYTE_LIMIT: &str =
-    "capture_byte_limit: the history is larger than a teardown capture keeps";
+    "capture_byte_limit: the history is larger than a history capture keeps";
 pub(crate) const CHILD_LIMIT: &str =
-    "capture_child_limit: the thread delegated to more threads than a teardown capture keeps";
+    "capture_child_limit: the thread delegated to more threads than a history capture keeps";
 pub(crate) const STALLED: &str =
     "capture_cursor_stalled: Conn returned a cursor that did not move, so the capture stopped";
 pub(crate) const MALFORMED: &str =
@@ -63,65 +60,58 @@ const PAGE_INCOMPLETE: &str = "capture_page_incomplete: Conn left entries out of
 
 /// Captures the history of every recorded conversation of `task` on its awake task `instance` before `deadline`.
 /// Never fails: every problem is logged and stored as an incomplete capture.
-pub(crate) async fn teardown(host: &dyn Host, task: &Row, instance: u64, deadline: Instant) {
-    if task.archived_at.is_some() {
-        // The archive guards would refuse every write; nothing is read.
-        return;
-    }
-    let attempts = match pending(task.id).await {
+pub(crate) async fn snapshot(host: &dyn Host, task: i64, instance: u64, deadline: Instant) {
+    let attempts = match conversations(task).await {
         Ok(attempts) => attempts,
         Err(error) => {
             tracing::warn!(
-                task = task.id,
+                task,
                 code = error.code,
                 "Could not list the task's conversations to capture"
             );
             return;
         }
     };
-    for attempt in attempts.iter().rev() {
+    for attempt in &attempts {
         if let Err(error) = conversation(host, instance, attempt, deadline).await {
             tracing::warn!(
-                task = task.id,
+                task,
                 attempt = attempt.id,
                 code = error.code,
-                "Could not store a teardown capture"
+                "Could not store a history capture"
             );
         }
     }
 }
 
-/// The task's recorded conversations whose stored capture is not `complete`, oldest first.
-async fn pending(task: i64) -> HostResult<Vec<Attempt>> {
-    let mut pending = Vec::new();
-    let mut after = None;
-    loop {
-        let page = conversations::attempts(AttemptScope {
-            group: task,
-            work: None,
-            attempt: None,
-            after,
-            limit: ATTEMPT_PAGE,
+/// Read only thread identities, newest first. Loading the previous exports here could cost
+/// [`MAX_THREAD_BYTES`] per conversation, and a complete export may have gained turns since park.
+struct Attempt {
+    id: i64,
+    environment_id: String,
+    thread_id: String,
+}
+
+async fn conversations(task: i64) -> HostResult<Vec<Attempt>> {
+    use crate::database_error as db;
+    sql("SELECT c.id, c.environment_id, c.conversation_id
+         FROM task_agent_conversations c JOIN task_agents a ON a.id = c.agent_id
+         JOIN tasks t ON t.id = a.task_id
+         WHERE t.id = ?1 AND t.archived_at IS NULL ORDER BY c.id DESC LIMIT ?2")?
+    .bind(task)
+    .bind(MAX_ATTEMPTS)
+    .select()
+    .await
+    .map_err(db)?
+    .iter()
+    .map(|row| {
+        Ok(Attempt {
+            id: row.try_get(0).map_err(db)?,
+            environment_id: row.try_get(1).map_err(db)?,
+            thread_id: row.try_get(2).map_err(db)?,
         })
-        .await?;
-        let Some(last) = page.last() else { break };
-        after = Some(last.id);
-        let full = page.len() == ATTEMPT_PAGE;
-        pending.extend(page.into_iter().filter(|attempt| {
-            attempt
-                .export
-                .as_ref()
-                .is_none_or(|e| e.status != "complete")
-        }));
-        if !full {
-            break;
-        }
-    }
-    // Newest first under the cap: the last attempts are the ones a reader opens first.
-    if pending.len() > MAX_ATTEMPTS {
-        pending.drain(..pending.len() - MAX_ATTEMPTS);
-    }
-    Ok(pending)
+    })
+    .collect()
 }
 
 /// Captures one conversation and the threads it delegated to directly.
@@ -162,9 +152,6 @@ async fn conversation(
     }
     let mut children_whole = read.children_problem.is_none();
     for child in &children {
-        if stored_complete(attempt.id, &parent.environment_id, child).await? {
-            continue;
-        }
         let child_read = self::read(
             host,
             &parent.environment_id,
@@ -217,20 +204,6 @@ fn related(child: &HistoryChild, parent: &DelegatedFrom) -> bool {
     !child.thread_id.trim().is_empty()
         && child.thread_id != parent.thread_id
         && child.delegated_from.as_ref() == Some(parent)
-}
-
-async fn stored_complete(conversation: i64, environment: &str, child: &str) -> HostResult<bool> {
-    Ok(sql(
-        "SELECT status = 'complete' FROM task_conversation_child_exports
-         WHERE conversation_id = ?1 AND environment_id = ?2 AND child_thread_id = ?3",
-    )?
-    .bind(conversation)
-    .bind(environment)
-    .bind(child)
-    .scalar::<bool>()
-    .await
-    .map_err(crate::database_error)?
-    .unwrap_or(false))
 }
 
 /// What one thread's capture read.

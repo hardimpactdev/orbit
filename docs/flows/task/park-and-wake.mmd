@@ -1,7 +1,6 @@
 sequenceDiagram
   %% kind: tasks.park_and_wake
   %% internal: `tasks.park_and_wake` names the tasks extension's own reactions that put a waiting task's task instance to sleep and wake it before work resumes; it is not a public API command, HTTP endpoint or MCP tool. It uses core's `instance.sleep` and `instance.wake` Operations (see `instance/sleep` and `instance/wake`) and adds no endpoint
-  %% not built yet: the finish below for `task:cancel` and a pull request closed without merging, where `task/cancel` still lists it; a merged pull request and `task:complete` end a parked task as below; the park and the wake are built, decided by the owner on 2026-12-16: a task whose agents are finished and that is only waiting must not hold room on its node
   %% not built yet: `parked_at` on `task:show` and `task:list`; today they show the task instance's power
   %% not built yet: core's task liveness guard on `instance.sleep` (listed in `instance/sleep`), so the agent's idle sweep and `instance:sleep` refuse a task instance; only this reaction puts it to sleep, under the task lock
   autonumber
@@ -37,15 +36,16 @@ sequenceDiagram
     %%> - no Project check (`tasks.check`) runs, and no publication step (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`) is in flight
     %%> - for an unflagged waiting task: no round waits to start (no open fix-up subtask, no red CI round recorded and not yet run, no merge base fetched and not yet worked)
     %%> - `wake_failed`, `cleanup_failed`, `pull_request_merged`, `agent_question`, `approval`, interactive tasks, and tasks with an unspent automatic `stalled_turn` retry never park
-    %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock only to check this again and to record the sleep Operation, which holds the task instance from then on; a first look and the last usage reading run before, without the task lock, so a `task:start` or `task:complete` meanwhile is never refused `extension.busy`
+    %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock only to check this again and to record the sleep Operation, which holds the task instance from then on; a first look, usage reading and history capture run before, without the task lock, so a `task:start` or `task:complete` meanwhile is never refused `extension.busy`
     alt work is pending or something runs
       G->>D: Leave the task instance awake<br/>nothing recorded
       %%> What it does:
       %%> - whatever runs ends at a step that looks at parking again
     else only waiting
-      G->>T: Take a last usage reading<br/>every agent of the task
+      G->>T: Read usage and capture history before sleep<br/>every agent of the task
       %%> What it does:
-      %%> - usage is read while the task instance is still awake, so completing or cancelling a parked task needs no wake to read it (its one safety wake reads only its unsaved work, see `task/complete`); it is read before the task lock is taken, and a round that started since fails the check under the lock, so a parked task's agents did no work after the reading
+      %%> - both run before taking the task lock. Orbit checks again under the lock that the task still only waits
+      %%> - Hub keeps one redacted snapshot per conversation and directly delegated thread. The next park or awake teardown refreshes it with later turns. Failed or partial captures preserve earlier history and never prevent sleep
       G->>I: Put the task instance to sleep<br/>instance.sleep · release the task lock
       %%> What it does:
       %%> - parking lets go of the task lock once the sleep Operation is recorded and waits for the sleep without it: nothing holds the task lock while it waits on a node, so GitHub deliveries, `task:start`, `task:cancel`, `task:complete` and `task:request-changes` go on meanwhile
@@ -80,7 +80,7 @@ sequenceDiagram
   opt wake: a step needs the task instance
     C->>G: A step that needs the task instance<br/>fix-up or merge round · correction · task:start · check · publication
     %%> What it does:
-    %%> - every step that talks to the task instance asks one helper first: each agent turn (a fix-up round from trusted feedback, a merge round, a correction from `task:request-changes`, a turn resent by `task:start`), a merge round's fetch of the base, the Project check, and the export that starts a publication or republication, also the one `task:complete` runs for a held approval today
+    %%> - every step that talks to the task instance asks one helper first: each agent turn (a fix-up round from trusted feedback, a merge round, a correction from `task:request-changes`, a turn resent by `task:start`), a merge round's fetch of the base, the Project check, and the export that starts a publication or republication
     %%> - nothing waits for a wake while it holds the task lock or the task instance: the step only reads the task instance's facts under the task lock, and a step that needs a wake records that and returns, so its caller lets go of the task lock at once
     %%> - a turn the review round guard holds (`review_limit`, or the reviewer's turn after a blocked review, `review_blocked`) is no step yet: no dispatch, wake end or Gateway start sends it or wakes the task instance for it; `task:start` releases the one round first, then wakes the task instance if it sleeps, and the wake's end sends that turn
     %%> - opening a parked task in Station does not wake it: `task:show` reports the power without waking, and `hub.instance_state` reads `waking` for as long as a wake is requested or running, whoever asked for it; a sleep or a deploy that holds the task instance never reads `waking`
@@ -94,7 +94,7 @@ sequenceDiagram
       %%> What it does:
       %%> - the step returns and its caller lets go of the task lock: a second GitHub delivery, `task:cancel` and `task:start` take the lock as usual, and a node's power notice for the task instance is never refused because of the step
       %%> - a fix-up round's turn stays queued, a correction keeps its round, a pending check and an unstarted publication stay pending; a conflict round stays recorded with its turn queued and fetches its pinned base only after the wake (see `task/resolve-conflicts`)
-      %%> - `task:start` answers once the wake is requested; `task:complete` that must publish a held approval fails with `409 tasks.instance_waking` and is repeated once the task instance is awake
+      %%> - `task:start` answers once the wake is requested. Before claiming a slot for a queued completion, Orbit checks whether it can finish parked instead (see below)
       G->>D: Check capacity on the task instance's node<br/>pinned Mac host or Linux task node
       %%> Checks:
       %%> - a stopped VM needs a slot on its original `host`, even when another Mac has the same template. A sleeping Linux container needs room under `task_slots`, counting awake copies and wakes in flight
@@ -143,11 +143,19 @@ sequenceDiagram
   %% not built yet: a round after a sleep that stopped the container starts a new agent thread for the same role and reads the earlier receipts in `.git/orbit/receipts`, decided on 2026-12-16; today the round's turn goes to the agent's existing Conn thread
   opt finish: the task ends while its task instance is parked
     C->>G: Pull request merged or closed<br/>task:cancel · task:complete
-    G->>I: Destroy the task instance as it is<br/>instance.destroy · tasks does not wake it
+    alt merged and parked without a running wake, except a Mac with Project teardown steps
+      G->>D: Use the last park capture<br/>no task wake, slot claim or work read
+      %%> What it does:
+      %%> - a queued completion drops its pending end and wake request and releases its slot. A running wake finishes normally
+    else cancel, unmerged end or a Mac with teardown steps, unless forced
+      G-)I: Request one safety wake and resume the end<br/>see task/cancel and task/complete
+      G->>I: Read unsaved work before removal<br/>retry failed reads for up to 30 seconds
+      %%> What it does:
+      %%> - a failed wake, an unreadable Instance or unsaved or unknown work keeps the Instance and flags `unsaved_work`
+    end
+    G->>I: Destroy the task instance once cleared<br/>instance.destroy
     %%> What it does:
-    %%> - no check runs and no agent works on a parked task, so nothing needs cancelling inside it; its last usage reading was taken when it parked
-    %%> - core can delete a stopped Mac VM directly. On Linux, core wakes a sleeping Instance first only for Project teardown steps (see `instance/destroy`)
-    %%> - a park or a wake still in flight holds the task instance, so its destroy is refused: the end flags `cleanup_failed` and runs again as soon as that park or wake ends; a wake that ends for a merged task that only waits resumes no step (see `task/publish-and-merge`)
+    %%> - core can delete a stopped Mac VM directly. For Linux teardown steps or nested fleets, core can wake the Instance without a task slot (see `instance/destroy`)
     alt task instance gone
       I-->>G: Operation succeeded
       G->>D: Mark completed or cancelled<br/>as in task/complete and task/cancel

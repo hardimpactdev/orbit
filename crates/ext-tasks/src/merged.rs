@@ -533,12 +533,13 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
     // A task that only waits ends, also one whose merge was held while its agents finished their round. A task still at
     // work ends too when its reviewed publication is what merged into the default branch.
     let cleanup = cleanup_failed && matches!(merged, MergedHead::Cleanup | MergedHead::Hold);
+    let pending = store::teardown(task).await?.is_some();
+    let parked = pending && crate::teardown::queued_parked_completion(&*host, task).await?;
     if status == TaskStatus::WaitingForReview
-        || (status.active() && (merged == MergedHead::Published || cleanup))
+        || (status.active() && (merged == MergedHead::Published || cleanup || parked))
     {
-        // The safety wake owns the pending end, even while it waits for a node slot. Check under the
-        // task lock before recording another Operation that would only fail with tasks.instance_waking.
-        if store::teardown(task).await?.is_some() {
+        // A running wake or an end that still needs a safety wake owns the pending end.
+        if pending && !parked {
             return Ok(());
         }
         let worker = Arc::clone(&host);

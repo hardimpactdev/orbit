@@ -186,7 +186,7 @@ sequenceDiagram
     %%> - who merged it does not matter: Orbit's merge step, GitHub's merge queue or a person
     %%> - its merged head does not have to be the recorded publication: a branch repaired by hand, or a round whose record lagged, still ends the task; nothing is published, and a `publish_failed` flag does not stop the end
     %%> - the end runs as the internal Operation `tasks.complete` and waits for the task lock, so a running publication or fixup step ends first; it holds no lock while a park or a wake runs on the node, and a destroy that park or wake refuses flags `cleanup_failed` and runs again once it ends
-    %%> - while a teardown waits for its safety wake, another merge notification starts no `tasks.complete` Operation. Once the task ends, later deliveries change nothing.
+    %%> - a running safety wake owns the end. A queued completion that can now finish parked drops the wake request and releases any claimed slot. Once the task ends, later deliveries change nothing.
     G->>D: Record merged_at · merge_commit_sha<br/>nothing more is published to the branch
     %%> What it does:
     %%> - the task ends at once when it only waits (`waiting_for_review`)
@@ -203,14 +203,17 @@ sequenceDiagram
       %%> - open point for the owner: this chart earlier ended the task at once, the round's work dying with the Instance
     end
     %% not built yet: `merged_at` and a `completing` phase on `task:show`; today the flag carries the state
-    G->>I: Read the Instance's unsaved work first<br/>task.work · one bounded safety wake · see task/complete
-    %%> What it does:
-    %%> - the same check as `task:complete`: the Instance is destroyed only when its task checkout is reported and clean and no other checkout holds work
-    %%> - a parked Instance is woken once, without the task lock and within 60 s, only for this read; the wake's end runs the end again, and no retry, Gateway start or second delivery wakes it again
-    %%> - unsaved, unknown or unreadable work, or a wake that fails or times out, keeps the Instance and flags `needs_attention` `unsaved_work`; `task:complete` with `force: true` removes it anyway; `task:cancel` is refused once the merge is recorded
+    alt parked without a running wake, except a Mac with Project teardown steps
+      G->>D: Keep the last park capture<br/>skip the task wake, slot claim and work read
+    else awake, busy or a Mac with teardown steps
+      G->>I: Read unsaved work before removal<br/>task.work · see task/complete
+      %%> What it does:
+      %%> - wait for a running wake or request one safety wake if needed. Retry a failed read after wake for up to 30 seconds
+      %%> - unsaved, unknown or unreadable work or a failed wake keeps the Instance and flags `unsaved_work`. Use `task:complete` with `force: true` to skip the check. A merged task refuses `task:cancel`
+    end
     G->>I: Destroy the task Instance and model guard<br/>instance.destroy
     %%> What it does:
-    %%> - takes a last usage reading for every agent of an awake Instance, then destroys the Instance; core's destroy removes the task's AI Router key, so the model guard goes with it
+    %%> - reads usage and refreshes history for every agent of an awake Instance, then destroys the Instance; core's destroy removes the task's AI Router key, so the model guard goes with it
     alt Instance destroyed
       I-->>G: Instance gone
       G->>D: Mark completed<br/>ended_at · workflow stopped · reservation and any held slot released

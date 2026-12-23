@@ -6,11 +6,10 @@
 # crates/gateway/src/api/tasks_merged_tests.rs prove it over the signed webhook with a fake node: the end whoever merged
 # it and at a head other than the recorded publication, with Factory off and on, once for a delivery GitHub sends twice
 # (`a_merged_pull_request_ends_its_task_whoever_merged_it_and_at_any_head`,
-# `a_merged_pull_request_ends_its_task_with_factory_on`); a parked task instance woken once, within its own short
-# deadline, only to read its unsaved work through `task.work` before it is destroyed, and never woken again by a retry
-# (`a_merge_wakes_a_parked_task_once_to_check_its_work_before_removing_it`); a task instance with unsaved work kept and
+# `a_merged_pull_request_ends_its_task_with_factory_on`). A parked task completes without a task wake or work read
+# (`a_merge_removes_a_parked_task_without_waking_or_reading_work`); a task instance with unsaved work kept and
 # flagged `unsaved_work` (`a_merge_keeps_a_task_instance_with_unsaved_work`); a park or a wake in flight that holds the
-# end off and flags `cleanup_failed` until it ends (`a_merge_during_a_park_ends_the_task_once_the_sleep_ends`,
+# end until the safety check reads the awake Instance (`a_merge_during_a_park_ends_the_task_once_the_sleep_ends`,
 # `a_merge_during_a_wake_ends_the_task_once_the_wake_ends`); a failed teardown and its `task:complete` retry
 # (`a_teardown_that_fails_flags_cleanup_failed_and_task_complete_retries_it`); `task:complete` on a merged task with a
 # stale record and a newer approval, which publishes nothing (`task_complete_on_a_merged_task_never_publishes`); Gateway
@@ -30,10 +29,18 @@
 # tasks_merged_tests.rs proves `task:cancel` refused once the cleanup failed, and the `task:complete` retry keeping
 # `merged_at`; crates/ext-tasks proves the same against a fake Host and merge queue, with a merge recorded during a
 # cancel winning and the history captured before a live-confirmed completion (`workflow::wake_tests::complete_tests`,
-# `task_history_capture_runs_before_a_live_confirmed_completion_and_never_archives`). The unsaved-work gate itself, `force: true`,
-# the empty-body compatibility, duplicate merge notifications during a safety wake, and recovery after a failed
-# or timed-out wake are proven in crates/ext-tasks against a fake Host
-# (`task_teardown_safety`). `task:cancel` closing a published pull request (taken out of the merge queue first) before
+# `task_history_capture_runs_before_a_live_confirmed_completion_and_never_archives`).
+# The extension tests (`task_teardown_safety`) cover parked Linux and Mac completion with both Mac slots
+# occupied, a queued completion releasing its slot, and a running wake keeping its end. A Mac with Project
+# teardown steps, a cancel or an unmerged end still needs the safety wake and work read unless forced.
+# A failed read after wake retries for up to 30 seconds. A real report of unsaved work or a persistent
+# failure blocks removal. The tests also cover duplicate merges, failed or timed-out wakes and `force: true`.
+# `gateway_start_finishes_a_queued_parked_merge_without_admitting_the_wake` checks that recovery
+# skips wake admission and serves the saved history through the API.
+# `task_history_capture` proves that Hub captures history before sleep, keeps it after parked completion,
+# refreshes turns without duplicates on later parks and awake teardown, and preserves earlier history
+# through failed or partial reads. A failed capture still lets the task park.
+# `task:cancel` closing a published pull request (taken out of the merge queue first) before
 # any teardown, `github.unavailable` leaving the task, its start attempt and its Instance as they were with or without
 # `force`, a pull request Orbit can never close (gone, a fork, another author) not holding the cancel, a merge that wins
 # the race (directly or after GitHub refuses the close with `422`) refused with `tasks.not_cancellable` and ended as

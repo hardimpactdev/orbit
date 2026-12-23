@@ -26,7 +26,7 @@
 //! view says so with a distributed notification, and taps the chord the Annotator hands back on
 //! the VM ([`super::vm_hotkey`]).
 //!
-//! The open screen closes when its instance leaves the Hub's ready list.
+//! The viewer closes when its VM leaves the Hub's ready list or its Node connection changes.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -61,9 +61,10 @@ use super::ui::{
 };
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
 use super::vm_stream::{
-    HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenCandidate, VmConfig, VmDisplayMode, VmEvent,
-    VmFrame, VmHello, VmStatus, VmStreamHandle, clipboard_payload, configure_message, dynamic_size,
-    input_epoch, is_resize, is_stale_frame, mods_of, route_key_down, start_vm_stream,
+    HeldKeys, HostScreenCandidate, KeyRoute, RESIZE_DEBOUNCE, ScreenTarget, VmConfig,
+    VmDisplayMode, VmEvent, VmFrame, VmHello, VmStatus, VmStreamHandle, clipboard_payload,
+    configure_message, dynamic_size, input_epoch, is_resize, is_stale_frame, mods_of,
+    probe_candidates, route_key_down, start_vm_stream,
 };
 use super::vm_stream_stats::{FrameStamp, REPORT_INTERVAL, VmStreamStats};
 
@@ -76,12 +77,15 @@ const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The Virtual Machines list and the open VM screen, kept on [`DevicePanel`].
 pub(super) struct VmState {
-    entries: Vec<ScreenCandidate>,
+    /// Connected Nodes, including ones whose screen is off.
+    hosts: Vec<HostScreenCandidate>,
+    pub(super) probe_gen: u64,
+    entries: Vec<ScreenTarget>,
     /// Set when the user clicked "Find VMs" or "Refresh", so an empty result ends in a visible
     /// "No Mac VMs found on your nodes" state instead of disappearing silently.
     pub(super) searched: bool,
 
-    pub(super) selected: Option<ScreenCandidate>,
+    pub(super) selected: Option<ScreenTarget>,
     pub(super) stream: Option<VmStreamHandle>,
     /// The tasks that read the session's frames and events. Dropped on this thread before the
     /// session stops, so its end never wakes a GPUI task from a tokio thread.
@@ -139,7 +143,7 @@ impl std::fmt::Debug for VmState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VmState")
             .field("entries", &self.entries.len())
-            .field("selected", &self.selected.as_ref().map(|c| c.instance_id))
+            .field("selected", &self.selected.as_ref().map(ScreenTarget::key))
             .field("status", &self.status)
             .finish_non_exhaustive()
     }
@@ -176,6 +180,8 @@ impl VmState {
             })
         });
         Self {
+            hosts: Vec::new(),
+            probe_gen: 0,
             entries: Vec::new(),
             searched: false,
             selected: None,
@@ -215,6 +221,28 @@ impl VmState {
             #[cfg(test)]
             announced: Vec::new(),
         }
+    }
+
+    fn sort_entries(&mut self) {
+        self.entries
+            .sort_by_cached_key(|c| (!c.current(), c.label().to_ascii_lowercase()));
+    }
+
+    pub(super) fn apply_probe(&mut self, generation: u64, usable: &[String]) -> bool {
+        if self.probe_gen != generation {
+            return false;
+        }
+        self.entries
+            .retain(|c| matches!(c, ScreenTarget::Instance(_)));
+        self.entries.extend(
+            self.hosts
+                .iter()
+                .filter(|host| usable.contains(&host.environment_id))
+                .cloned()
+                .map(ScreenTarget::Host),
+        );
+        self.sort_entries();
+        true
     }
 
     /// Forget local input when focus or the socket goes away. Dropping the timer also
@@ -272,25 +300,61 @@ const fn screen_button(button: MouseButton) -> Option<ScreenButton> {
 }
 
 impl DevicePanel {
-    /// Apply a complete Hub snapshot without probing the guests.
+    /// Publish Hub VMs immediately. Only connected Nodes need a status probe.
     pub fn set_screen_candidates(
         &mut self,
-        mut candidates: Vec<ScreenCandidate>,
+        candidates: Vec<impl Into<ScreenTarget>>,
         cx: &mut Context<'_, Self>,
     ) {
+        let mut candidates: Vec<_> = candidates.into_iter().map(Into::into).collect();
         if let Some(selected) = &self.vm.selected {
-            if let Some(updated) = candidates
-                .iter()
-                .find(|vm| vm.instance_id == selected.instance_id)
-            {
+            if let Some(updated) = candidates.iter().find(|c| c.same_target(selected)) {
                 self.vm.selected = Some(updated.clone());
             } else {
                 self.vm_close(cx);
             }
         }
-        candidates.sort_by_cached_key(|vm| (!vm.current, vm.label.to_ascii_lowercase()));
+        let mut hosts = Vec::new();
+        candidates.retain(|candidate| match candidate {
+            ScreenTarget::Instance(_) => true,
+            ScreenTarget::Host(host) => {
+                hosts.push(host.clone());
+                self.vm.entries.iter().any(|old| old.same_target(candidate))
+            }
+        });
+        let changed = hosts.len() != self.vm.hosts.len()
+            || self
+                .vm
+                .hosts
+                .iter()
+                .any(|old| !hosts.iter().any(|new| new.same_target(old)));
         self.vm.entries = candidates;
+        self.vm.sort_entries();
+        self.vm.hosts = hosts;
+        if changed {
+            self.vm_probe(cx);
+        }
         cx.notify();
+    }
+
+    /// Invalidate outstanding probes even while hidden. A late reply must never
+    /// bring back a disconnected Node or replace a more recent Hub snapshot.
+    fn vm_probe(&mut self, cx: &mut Context<'_, Self>) {
+        self.vm.probe_gen = self.vm.probe_gen.wrapping_add(1);
+        if !self.visible || self.vm.hosts.is_empty() {
+            return;
+        }
+        let generation = self.vm.probe_gen;
+        let hosts = self.vm.hosts.clone();
+        cx.spawn(async move |this, cx| {
+            let usable = probe_candidates(hosts).await;
+            let _ = this.update(cx, |panel, cx| {
+                if panel.vm.apply_probe(generation, &usable) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn vm_find(&mut self, cx: &mut Context<'_, Self>) {
@@ -300,6 +364,9 @@ impl DevicePanel {
     }
 
     pub(super) fn vm_visibility_changed(&mut self, cx: &mut Context<'_, Self>) {
+        if self.visible && self.vm.selected.is_none() {
+            self.vm_probe(cx);
+        }
         if !self.visible {
             self.vm.searched = false;
         }
@@ -310,11 +377,17 @@ impl DevicePanel {
     /// Opens `candidate`'s screen in the panel.
     pub(crate) fn vm_open(
         &mut self,
-        candidate: ScreenCandidate,
+        candidate: impl Into<ScreenTarget>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.vm.selected.as_ref().map(|c| c.instance_id) != Some(candidate.instance_id) {
+        let candidate = candidate.into();
+        if !self
+            .vm
+            .selected
+            .as_ref()
+            .is_some_and(|c| c.same_target(&candidate))
+        {
             self.vm_stop_stream(cx);
         }
         self.vm.status = VmStatus::Connecting(None);
@@ -374,8 +447,8 @@ impl DevicePanel {
             return;
         }
         let desired = self.visible.then(|| self.vm.selected.clone()).flatten();
-        let running = self.vm.stream.as_ref().map(|s| s.instance_id);
-        if desired.as_ref().map(|c| c.instance_id) == running {
+        let running = self.vm.stream.as_ref().map(|s| &s.key);
+        if desired.as_ref().map(ScreenTarget::key).as_ref() == running {
             return;
         }
         self.vm_stop_stream(cx);
@@ -1023,19 +1096,23 @@ impl DevicePanel {
             );
         }
         for (idx, candidate) in self.vm.entries.iter().enumerate() {
-            let instance_id = candidate.instance_id;
-            let mut subtitle = vec![candidate.host.clone().unwrap_or_else(|| "Orbit".to_owned())];
-            if candidate.current {
+            let key = candidate.key();
+            let node = match candidate {
+                ScreenTarget::Instance(vm) => vm.host.as_deref().unwrap_or("Orbit"),
+                ScreenTarget::Host(_) => "Orbit",
+            };
+            let mut subtitle = vec![node.to_owned()];
+            if candidate.current() {
                 subtitle.push("this thread".to_owned());
             }
             subtitle.push("Screen ready".to_owned());
             let entity_open = entity.clone();
             card = card.child(
                 h_flex()
-                    .id(SharedString::from(format!("vm-row-{instance_id}")))
+                    .id(SharedString::from(format!("vm-row-{key}")))
                     .a11y_button(
-                        SharedString::from(format!("panel.device.vm.{instance_id}")),
-                        SharedString::from(format!("Open {} screen", candidate.label)),
+                        SharedString::from(format!("panel.device.vm.{key}")),
+                        SharedString::from(format!("Open {} screen", candidate.label())),
                     )
                     .w_full()
                     .items_center()
@@ -1048,9 +1125,7 @@ impl DevicePanel {
                     .on_click(move |_, window, cx| {
                         entity_open.update(cx, |p, cx| {
                             // A fleet update may have removed the row since it was painted.
-                            if let Some(vm) =
-                                p.vm.entries.iter().find(|vm| vm.instance_id == instance_id)
-                            {
+                            if let Some(vm) = p.vm.entries.iter().find(|vm| vm.key() == key) {
                                 p.vm_open(vm.clone(), window, cx);
                             }
                         });
@@ -1078,7 +1153,7 @@ impl DevicePanel {
                                     .line_height(px(SM_LINE_HEIGHT_PX))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(fg)
-                                    .child(candidate.label.clone()),
+                                    .child(candidate.label().to_owned()),
                             )
                             .child(
                                 div()
@@ -1173,7 +1248,7 @@ impl DevicePanel {
                     .a11y(
                         gpui_kit::Role::Label,
                         "panel.device.vm-name",
-                        candidate.label.clone(),
+                        candidate.label().to_owned(),
                     )
                     .min_w_0()
                     .truncate()
@@ -1181,7 +1256,7 @@ impl DevicePanel {
                     .line_height(px(SM_LINE_HEIGHT_PX))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(to_hsla(tokens.foreground))
-                    .child(candidate.label.clone())
+                    .child(candidate.label().to_owned())
                     .test_support(),
             );
 

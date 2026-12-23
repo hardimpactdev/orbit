@@ -17,7 +17,7 @@ use crate::tasks;
 use crate::workflow::wake_tests::{Fake, fake};
 
 const EXPORT: Export<'static> = Export {
-    messages: "[redacted messages]",
+    messages: r#"[{"itemId":"saved"}]"#,
     tool_activity: "[redacted tool calls]",
     capture: Capture::COMPLETE,
 };
@@ -128,7 +128,7 @@ async fn drains() -> usize {
     fake("awake").await.annotation_drains.load(Ordering::SeqCst)
 }
 
-/// One export per conversation, never replaced once complete; an incomplete one gives way to a complete one in place;
+/// One export per conversation, a disjoint snapshot cannot erase it; an incomplete one gives way to a complete one in place;
 /// child threads apart; a deleted conversation takes its exports with it; content never sits in
 /// `task_agent_conversations`.
 #[laravel::test(app = app)]
@@ -138,7 +138,7 @@ async fn task_history_storage_keeps_one_export_per_conversation_apart_from_metad
     fixture().await;
     assert_eq!(exports(10).await, 5);
     let newer = Export {
-        messages: "[newer]",
+        messages: r#"[{"itemId":"newer"}]"#,
         tool_activity: "[]",
         capture: Capture::COMPLETE,
     };
@@ -154,11 +154,15 @@ async fn task_history_storage_keeps_one_export_per_conversation_apart_from_metad
         )
         .await
     };
-    assert_eq!(messages().await.as_deref(), Some("[redacted messages]"));
+    assert_eq!(messages().await.as_deref(), Some(r#"[{"itemId":"saved"}]"#));
     run("UPDATE task_conversation_exports SET status = 'incomplete', reason = 'r' WHERE conversation_id = 100").await;
-    assert!(store_export(100, newer).await.unwrap());
+    let fuller = Export {
+        messages: r#"[{"itemId":"saved"},{"itemId":"newer"}]"#,
+        ..newer
+    };
+    assert!(store_export(100, fuller).await.unwrap());
     assert_eq!(exports(10).await, 5);
-    assert_eq!(messages().await.as_deref(), Some("[newer]"));
+    assert_eq!(messages().await.as_deref(), Some(fuller.messages));
     run("DELETE FROM task_agent_conversations WHERE id = 101").await;
     assert_eq!(exports(10).await, 2);
 }

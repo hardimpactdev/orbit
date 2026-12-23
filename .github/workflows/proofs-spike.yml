@@ -1,4 +1,4 @@
-name: Firewall and Gateway proof spikes
+name: Firewall, Gateway and Instance proof spikes
 on:
   workflow_dispatch:
   pull_request:
@@ -6,6 +6,7 @@ on:
       - proofs/**
       - docs/flows/firewall-rule/create.mmd
       - docs/flows/gateway/release-deploy.mmd
+      - docs/flows/instance/deploy-production.mmd
       - docs/flows/check.py
       - .github/workflows/proofs-spike.yml
 
@@ -25,21 +26,25 @@ jobs:
       WORLD_STATE: /tmp/firewall-world.json
       WORLD_RECEIPT: /tmp/firewall-receipt.json
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.ORBIT_GATEWAY_BUILD_COMMIT }}
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - &bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.3
       - run: bun test ./proofs/offline/
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - &cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: proofs-spike
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build candidates
         run: time bun proofs/build.ts
-      - name: Install NATS
+      - &nats
+        name: Install NATS
         working-directory: ${{ runner.temp }}
         run: |
           archive=nats-server-v2.15.2-linux-amd64
@@ -111,4 +116,74 @@ jobs:
         with:
           name: release-receipt
           path: /tmp/release-receipt.json
+          if-no-files-found: error
+
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      MIG_CARGO_SLOTS: "1"
+      MIG_CARGO_MIN_DISK_GB: "10"
+      ORBIT_GATEWAY_BUILD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      WORLD_STATE: /tmp/deploy-world.json
+      WORLD_RECEIPT: /tmp/deploy-receipt.json
+    steps:
+      - *checkout
+      - *bun
+      - run: bun test ./proofs/offline/
+      - *cache
+      - name: Build candidates
+        timeout-minutes: 45
+        run: time bun proofs/build.ts
+      - *nats
+      - name: Install Incus with nested container support
+        timeout-minutes: 6
+        run: |
+          # Reclaim the unused Android SDK on this disposable hosted runner.
+          sudo rm -rf /usr/local/lib/android/sdk
+          sudo apt-get update
+          sudo apt-get install -y incus incus-client btrfs-progs uidmap
+          sudo modprobe btrfs
+          sudo usermod -aG incus-admin "$USER"
+          for kind in uid gid; do
+            if ! grep -q '^root:' "/etc/sub$kind"; then
+              echo root:1000000:1000000000 | sudo tee -a "/etc/sub$kind" >/dev/null
+            fi
+          done
+          sudo systemctl restart incus
+          sg incus-admin -c 'incus admin init --minimal'
+      - name: Provision nested app guests and private origin
+        id: deploy_world
+        timeout-minutes: 45
+        env:
+          WORLD_DEPLOY: "1"
+          WORLD_RUNNER_FORWARDING: "1"
+        run: time sg incus-admin -c 'bun proofs/world.ts up'
+      - name: Attest running Gateway and Agents and measure guest memory
+        timeout-minutes: 3
+        run: time sg incus-admin -c 'bun proofs/world.ts attest'
+      - name: Exercise production deploy with continuous HTTPS
+        id: deploy
+        timeout-minutes: 42
+        run: time sg incus-admin -c 'bun test ./proofs/instance/deploy.test.ts --timeout 2400000'
+      - name: Verify deploy receipt against the chart and running world
+        if: always() && steps.deploy.outcome != 'skipped'
+        timeout-minutes: 3
+        env:
+          WORLD_DEPLOY: "1"
+        run: time sg incus-admin -c 'bun proofs/diff.ts'
+      - name: Tear down deploy world including partial setup and loop pool
+        if: always()
+        timeout-minutes: 6
+        run: |
+          if test -f "$WORLD_STATE"; then
+            time sg incus-admin -c 'bun proofs/world.ts down'
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.deploy_world.outcome != 'skipped'
+        with:
+          name: deploy-receipt
+          path: ${{ env.WORLD_RECEIPT }}
           if-no-files-found: error
