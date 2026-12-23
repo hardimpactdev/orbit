@@ -4994,6 +4994,7 @@ where
                     SigningProduct::AgentStation
                         | SigningProduct::Commander
                         | SigningProduct::OrbitApp
+                        | SigningProduct::RemoteControl
                 )
             ) {
                 crate::gateway_release::app_delivery::spawn_reconcile(

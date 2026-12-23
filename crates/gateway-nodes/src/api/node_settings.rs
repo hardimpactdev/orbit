@@ -103,6 +103,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "nested_fleet_source",
     "nested_memory_cap_gib",
     "max_concurrent_vms",
+    "remote_control",
     "task_instances",
     "task_priority",
     "task_slots",
@@ -350,6 +351,16 @@ pub(super) fn apply_settings_patch(
             ),
         };
     }
+    if let Some(v) = opt_bool(map, "remote_control")? {
+        if effective_platform != "macos" {
+            return Err(ApiError::validation(
+                "remote_control",
+                "Only a macOS node takes remote_control.",
+            ));
+        }
+        // Keep an explicit off after clearing so the next converge can disable the host.
+        next.remote_control = Some(v.unwrap_or(false));
+    }
     if let Some(v) = opt_bool(map, "task_instances")? {
         next.task_instances = v;
     }
@@ -552,6 +563,13 @@ async fn update_node(
             }
         }
     };
+    // A grant holder cannot opt a screen into control. Role addition already requires Gateway authority.
+    if body
+        .get("settings")
+        .is_some_and(|patch| patch.get("remote_control").is_some())
+    {
+        super::require_access(state, caller, &access::Scope::Gateway).await?;
+    }
     let settings = match body.get("settings") {
         None => None,
         Some(raw) => {
@@ -803,13 +821,19 @@ async fn update_node(
             }
             sdb::set_wireguard_key(&fresh.name, k).await?;
         }
-        let fresh_settings = match settings_patch {
+        let mut fresh_settings = match settings_patch {
             None => None,
             Some(raw) => {
                 let next = apply_settings_patch(&fresh, platform.unwrap_or(&fresh.platform), raw)?;
                 (next != fresh.settings).then_some(next)
             }
         };
+        // A later platform change back to macOS must not silently restore a screen grant.
+        if platform.is_some_and(|p| p != "macos") && fresh.settings.remote_control.is_some() {
+            fresh_settings
+                .get_or_insert_with(|| fresh.settings.clone())
+                .remote_control = None;
+        }
         let fresh_caddy_ports_changed = fresh_settings.as_ref().is_some_and(|next| {
             next.caddy_http_port != fresh.settings.caddy_http_port
                 || next.caddy_https_port != fresh.settings.caddy_https_port

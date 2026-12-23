@@ -2239,7 +2239,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Starts a `node.converge` Operation. While the node is online, its latest state report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. Orbit repairs reported Fleet Root CA drift in the Linux system trust store, including on nodes with no roles. With `full`, it also checks installation when the reported digest matches. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
+        "description": "Starts a `node.converge` Operation. A single managed Mac with an explicit Remote Control setting accepts a request without `roles` to apply settings only. While the node is online, its latest state report lets Orbit skip matching roles and owned Tools and record the versions it observed. A matching node gets no work unless `full` is true. Orbit repairs reported Fleet Root CA drift in the Linux system trust store, including on nodes with no roles. With `full`, it also checks installation when the reported digest matches. If a role encounters a conflicting host path or package, the Operation fails with `role.prerequisite_conflict`. To converge several nodes, use `POST /api/v1/nodes/converge`. With a ready Metrics stack, successful Linux nodes with WireGuard addresses and no exporter selection enroll in host mode. Convergence reconciles enabled host selections and preserves external, legacy Docker, and disabled selections. Exporter failures do not fail node convergence.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -21443,6 +21443,67 @@
         "x-orbit-http-only": false
       }
     },
+    "/api/v1/nodes/{node}/remote-control/token": {
+      "post": {
+        "operationId": "remote-control-node-token",
+        "summary": "Issue a Remote Control connect token for a Mac",
+        "tags": [
+          "Nodes"
+        ],
+        "description": "Requires a grant to the node or Gateway authority. The Hub signs single-use Ed25519 claims with `v` 2, `target_node`, viewer `node` and `wireguard_ip`, `scope` control, `iat`, `exp` 60 seconds later and a random `jti`. Connect at `http://<node wireguard_ip>:3780`. The Hub checks the setting independently of the last readiness report. No request body or node contact.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/NodeName"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The connect token, its expiry and where to connect (`Cache-Control: no-store`).",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always `no-store`: the answer carries a connect token.",
+                "schema": {
+                  "type": "string",
+                  "const": "no-store"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/RemoteControlToken"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The node does not run macOS (`node.unsupported_platform`), has Remote Control off or lacks a WireGuard address (`remote_control.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "x-orbit-http-only": true
+      }
+    },
     "/api/v1/instances/{instance}/remote-control/token": {
       "post": {
         "operationId": "remote-control-token",
@@ -31904,6 +31965,15 @@
         ],
         "description": "What one bounded DNS query got."
       },
+      "NodeRemoteControlStatus": {
+        "type": "string",
+        "enum": [
+          "ready",
+          "needs_permissions",
+          "not_running"
+        ],
+        "description": "Last host Remote Control report from a macOS node. Check the node's online status separately."
+      },
       "PrivateRouteHealth": {
         "type": "object",
         "required": [
@@ -32227,7 +32297,11 @@
           },
           "settings": {
             "$ref": "#/components/schemas/NodeRoleSettings",
-            "description": "Stored per-node role settings overrides (`{}` when every field uses its default)."
+            "description": "Stored per-node role settings. macOS nodes also show the effective Remote Control setting."
+          },
+          "remote_control": {
+            "$ref": "#/components/schemas/NodeRemoteControlStatus",
+            "description": "Absent until a macOS node reports its host status."
           },
           "task_slots_used": {
             "type": "integer",
@@ -35531,10 +35605,10 @@
           },
           "url": {
             "type": "string",
-            "description": "Where the viewer connects: the private route on the Instance's node, `http://<node private address>:<Remote Control port>`."
+            "description": "Where the viewer connects. A host uses port 3780 on its WireGuard address. An Instance uses its reserved private route."
           }
         },
-        "description": "A Remote Control connect token, as `remote-control:token` answers it. The token's format and claims are `orbit_proto::remote_control`'s."
+        "description": "A Remote Control connect token for a node or Instance. The token's format and claims are `orbit_proto::remote_control`'s."
       },
       "ProjectDestination": {
         "type": "object",
@@ -37682,6 +37756,13 @@
             "maximum": 1024,
             "example": 10,
             "description": "Optional ceiling in whole GiB for nested development copies. Replica admission and writable copies use the smaller of this cap and the Project request. Unset by default. Send null to clear. Run node:converge after changes. The default Instance and swap limit stay unchanged."
+          },
+          "remote_control": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Allow grant holders to control this Mac. Off by default. Only Gateway authority can change this on macOS. Run node converge to apply the setting."
           },
           "max_concurrent_vms": {
             "type": [

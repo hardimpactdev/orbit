@@ -581,7 +581,8 @@ fn resolve_install_spec(
         executable_name,
         allowed_executable_names,
         running_executable_names,
-        icon_name: Some(builtin.icon_name().to_owned()),
+        icon_name: (builtin != ApprovedMacApp::RemoteControl)
+            .then(|| builtin.icon_name().to_owned()),
         commit_plist_key: Some(builtin.source_commit_plist_key().to_owned()),
         allow_restart_if_running: builtin.allows_restart_if_running(),
         requires_cef_runtime: builtin.allows_cef_runtime(),
@@ -1603,8 +1604,38 @@ fn verify_bundle_against_order(
         )
     };
     expect_str("CFBundleShortVersionString", &order.release_version)?;
-    if let Some(commit_key) = &spec.commit_plist_key {
+    // As at signing, the headless service ships LaunchAgent templates instead of a dock icon.
+    // The verified archive digest binds its commit even when Info.plist omits OrbitSourceCommit.
+    let remote_control = spec.legacy_builtin == Some(ApprovedMacApp::RemoteControl);
+    if let Some(commit_key) = &spec.commit_plist_key
+        && (!remote_control || plist.all_keys.contains(commit_key))
+    {
         expect_str(commit_key, &order.source_commit)?;
+    }
+    if remote_control {
+        use orbit_proto::macos_signing::RemoteControlLaunchAgent;
+        for (role, path) in [
+            (
+                RemoteControlLaunchAgent::Service,
+                "Contents/Resources/dev.hardimpact.orbit.remote-control.plist",
+            ),
+            (
+                RemoteControlLaunchAgent::Helper,
+                "Contents/Helpers/Orbit Remote Control Helper.app/Contents/Resources/dev.hardimpact.orbit.remote-control.helper.plist",
+            ),
+        ] {
+            let resource = app_path.join(path);
+            verify_regular_nonempty_file(&resource, path)?;
+            if !fs::metadata(&resource)
+                .is_ok_and(|m| m.len() <= RemoteControlLaunchAgent::MAX_BYTES)
+                || !fs::read(&resource).is_ok_and(|bytes| role.accepts(&bytes))
+            {
+                return Err(ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    "Invalid Remote Control LaunchAgent template",
+                ));
+            }
+        }
     }
     if spec.icon_name.is_some() {
         match plist.strings.get("CFBundleIconFile").map(String::as_str) {
@@ -2123,7 +2154,7 @@ pub(crate) fn extract_hardened_app_zip(
         names[0],
         &names[1..],
         &exec_paths,
-        Some(builtin.icon_relative_path()),
+        (builtin != ApprovedMacApp::RemoteControl).then(|| builtin.icon_relative_path()),
         &symlink_policy,
     )
 }
@@ -6541,6 +6572,75 @@ mod tests {
         assert!(!live_app.exists());
 
         server.abort();
+    }
+
+    #[test]
+    fn remote_control_install_verifies_team_bundle_and_nested_helper_without_policy_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(&tmp);
+        let app = ApprovedMacApp::RemoteControl;
+        let helper = ApprovedHelper::RemoteControlHelper;
+        let mut order =
+            make_orbit_order("1.0", COMMIT_V1, 123, &"a".repeat(64), "remote-control.zip");
+        order.app = app.into();
+        order.expected_bundle_id = app.bundle_id().into();
+        order.validate().unwrap();
+        let spec = resolve_install_spec(&env, &order).unwrap();
+        assert!(spec.icon_relative_path().is_none());
+        let root = tmp.path().join(app.app_name());
+        let nested = root.join(helper.nested_bundle_path().unwrap());
+        for exe in [app.main_executable_path(), helper.relative_path()] {
+            let path = root.join(exe);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"executable").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let info = r#"<plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>dev.hardimpact.orbit.remote-control</string>
+            <key>CFBundleExecutable</key><string>orbit-remote-control</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+        </dict></plist>"#;
+        fs::write(root.join("Contents/Info.plist"), info).unwrap();
+        let verifier = FakeVerifier::new(root.clone());
+        for (bundle, id, xml) in [
+            (
+                &root,
+                app.bundle_id(),
+                include_str!(
+                    "../../../../apps/remote-control/resources/dev.hardimpact.orbit.remote-control.plist"
+                ),
+            ),
+            (
+                &nested,
+                helper.identifier(),
+                include_str!(
+                    "../../../../apps/remote-control/macos/Resources/dev.hardimpact.orbit.remote-control.helper.plist"
+                ),
+            ),
+        ] {
+            let resources = bundle.join("Contents/Resources");
+            fs::create_dir_all(&resources).unwrap();
+            fs::write(resources.join(format!("{id}.plist")), xml).unwrap();
+            verifier.custom_identifiers.lock().unwrap().insert(
+                bundle.file_name().unwrap().to_str().unwrap().into(),
+                id.into(),
+            );
+        }
+        let verify = || {
+            verify_bundle_against_order(&root, &order, &spec, &verifier, &RunControls::default())
+        };
+        verify().unwrap();
+        assert_eq!(
+            *verifier.verify_calls.lock().unwrap(),
+            [(root.clone(), true), (nested.clone(), true)]
+        );
+        verifier.bad_team_id.store(true, Ordering::SeqCst);
+        assert!(verify().is_err());
+        verifier.bad_team_id.store(false, Ordering::SeqCst);
+        verifier.foreign_paths.lock().unwrap().push(nested);
+        assert!(verify().is_err());
+        order.expected_bundle_id = ApprovedMacApp::Orbit.bundle_id().into();
+        assert!(order.validate().is_err());
     }
 
     fn build_orbit_info_plist(

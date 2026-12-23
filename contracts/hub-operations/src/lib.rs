@@ -6,13 +6,14 @@
 //! schemas ([`schema`], with the `schema` feature) after the shared ones. No Conn crate depends on
 //! this crate, so a Hub-only contract change builds and tests no Conn client.
 //!
-//! The routes: [`instance_resolve`], [`project_destination_resolve`] and [`remote_control_token`].
+//! The routes: [`instance_resolve`], [`project_destination_resolve`], [`remote_control_token`] and [`node_remote_control_token`].
 //! The task read's Hub facts are in [`task`]; the Node observations the agent reports and the
 //! Gateway publishes are re-exported at the root.
 
 pub mod instance_resolve;
 mod kernel;
 mod network;
+pub mod node_remote_control_token;
 pub mod project_destination_resolve;
 pub mod remote_control_token;
 #[cfg(feature = "schema")]
@@ -32,7 +33,9 @@ use orbit_gateway_operations::Operation;
 pub use time::{
     DnsObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation, TimeSourceKind,
 };
-pub use wire::{InstanceResolution, ProjectDestination, RemoteControlToken};
+pub use wire::{
+    InstanceResolution, NodeRemoteControlStatus, ProjectDestination, RemoteControlToken,
+};
 
 /// Every operation defined here, in the order the exporter places them, after
 /// `orbit_gateway_operations::OPERATIONS`.
@@ -40,6 +43,7 @@ pub const OPERATIONS: &[&Operation] = &[
     &instance_resolve::OPERATION,
     &project_destination_resolve::OPERATION,
     &remote_control_token::OPERATION,
+    &node_remote_control_token::OPERATION,
 ];
 
 #[cfg(test)]
@@ -109,7 +113,8 @@ mod tests {
             [
                 "instance-resolve",
                 "project-destination-resolve",
-                "remote-control-token"
+                "remote-control-token",
+                "remote-control-node-token"
             ]
         );
     }

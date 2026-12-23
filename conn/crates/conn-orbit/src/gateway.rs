@@ -661,6 +661,10 @@ fn is_task_history_query(query: &BTreeMap<String, String>) -> bool {
     })
 }
 
+pub(crate) fn is_node_name(value: &str) -> bool {
+    value.len() <= 63 && is_key(value)
+}
+
 fn is_key(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
@@ -702,6 +706,7 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         | (Put | Delete, Some(["github", "personal-auth"])) => true,
         (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"]))
         | (Post, Some(["instances", id, "remote-control", "token"])) => is_orbit_id(id),
+        (Post, Some(["nodes", node, "remote-control", "token"])) => is_node_name(node),
         // Hub's passive task-agent reads, `task:agent:list` and `task:history`, for the Hub-first
         // agent link resolver in `agent_links.rs`. Neither wakes an Instance or opens a Station.
         (Get, Some(["tasks", id, "agents" | "history"])) => is_orbit_id(id),
@@ -1000,6 +1005,7 @@ mod tests {
                 .with_body(r#"{"project_id":7,"title":"T","brief":"B"}"#),
             GatewayRequest::post("/instances/42/wake").at_root(),
             GatewayRequest::post("/instances/42/remote-control/token").at_root(),
+            GatewayRequest::post("/nodes/mini/remote-control/token").at_root(),
             GatewayRequest::get("/projects").at_root(),
             GatewayRequest::get("/project-sync").at_root(),
             GatewayRequest::patch("/projects/orbit").at_root(),
@@ -1386,6 +1392,9 @@ mod tests {
             GatewayRequest::post("/instances/27/dependencies").at_root(),
             GatewayRequest::post("/instances/27/logs").at_root(),
             GatewayRequest::get("/instances/27/wake").at_root(),
+            GatewayRequest::get("/nodes/mini/remote-control/token").at_root(),
+            GatewayRequest::post("/nodes/../remote-control/token").at_root(),
+            GatewayRequest::post("/nodes/mini/remote-control/token"),
             GatewayRequest::get("/instances/27/remote-control/token").at_root(),
             GatewayRequest::post("/instances/0/remote-control/token").at_root(),
             GatewayRequest::post("/instances/27/remote-control/token"),

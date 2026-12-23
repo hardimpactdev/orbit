@@ -150,6 +150,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
                 BTreeMap::new()
             }
         },
+        remote_control: None,
         vm_observations: BTreeMap::new(),
         vm_templates: Vec::new(),
         lan_addresses: Vec::new(),

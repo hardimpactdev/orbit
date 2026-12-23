@@ -2,13 +2,13 @@
 //!
 //! Strictly error-isolated from Gateway releases, fleet rollouts, signing, and Polar automation:
 //! - Runs only when UpCloud S3 `release_artifact_storage` is configured and an active
-//!   `release_publications` row exists for an approved macOS app (`ArtifactKey::MacosCommander`
-//!   `macos/commander` or `ArtifactKey::MacosStation` `macos/station`).
+//!   `release_publications` row exists for an approved macOS app.
 //! - Under an active promotion, delivers the macOS Station only as the Hub-retained Mini-signed output
 //!   of the promoted `station-darwin-arm64` build: the publication at the entry's own `built_at`,
 //!   linked to the succeeded retained Agent Station signing run on `mini` that signed exactly the
 //!   entry's unsigned input. An unsigned, unlinked or mismatched publication, or an unrelated newer
-//!   one, is never delivered in its place. Commander and Orbit keep their latest-publication delivery.
+//!   one, is never delivered in its place. Commander, Orbit and Remote Control use the latest
+//!   publication. Only Macs opted into Remote Control receive it.
 //! - Discovers eligible online enrolled macOS nodes running a managed post-baseline Technician.
 //! - Reuses `fleet::macos_node_busy` so an active signing run, Polar release, CI Scale Set job,
 //!   or agent update is never interrupted (records `deferred_busy` without burning attempts).
@@ -101,11 +101,7 @@ const AUDIT_COMMAND: &str = "gateway:auto-app-delivery:reconcile";
 const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
 
 /// Approved macOS `.app` bundles reconciled automatically from UpCloud S3 onto enrolled Macs.
-const MANAGED_APPS: &[ApprovedMacApp] = &[
-    ApprovedMacApp::Commander,
-    ApprovedMacApp::Station,
-    ApprovedMacApp::Orbit,
-];
+const MANAGED_APPS: &[ApprovedMacApp] = ApprovedMacApp::ALL;
 
 /// Error code settled when an agent returns a malformed or mismatched `AppInstallReceipt`.
 const ERROR_BAD_RECEIPT: &str = "macos_app_install.bad_receipt";
@@ -115,6 +111,7 @@ fn artifact_key_for(app: ApprovedMacApp) -> ArtifactKey {
         ApprovedMacApp::Commander => ArtifactKey::macos_commander(),
         ApprovedMacApp::Station => ArtifactKey::macos_station(),
         ApprovedMacApp::Orbit => ArtifactKey::macos_orbit(),
+        ApprovedMacApp::RemoteControl => ArtifactKey::macos_remote_control(),
     }
 }
 
@@ -123,6 +120,7 @@ const fn signing_bundle_wire_for(app: ApprovedMacApp) -> &'static str {
         ApprovedMacApp::Commander => "conn_gpui",
         ApprovedMacApp::Station => "station",
         ApprovedMacApp::Orbit => "orbit",
+        ApprovedMacApp::RemoteControl => "remote_control",
     }
 }
 
@@ -237,6 +235,11 @@ impl ManagedAppSpec {
             node_selector: NodeSelector::default(),
             restart_if_running: app == ApprovedMacApp::Station,
         }
+    }
+
+    fn is_remote_control(&self) -> bool {
+        self.builtin == Some(ApprovedMacApp::RemoteControl)
+            || self.artifact_key == ArtifactKey::macos_remote_control()
     }
 
     fn is_station(&self) -> bool {
@@ -1064,6 +1067,12 @@ async fn discover_eligible_macos_nodes(gateway: &AppState) -> db::Result<Vec<db:
 }
 
 fn node_matches_app_spec(gateway: &AppState, node: &db::Node, spec: &ManagedAppSpec) -> bool {
+    // Only host nodes are discovered here. VMPal guests are Instances, never delivery targets.
+    if spec.is_remote_control()
+        && (node.platform != "macos" || node.settings.remote_control != Some(true))
+    {
+        return false;
+    }
     let known = gateway.node_states.known_roles(&node.name);
     if !spec.node_selector.matches(node, &known) {
         return false;
@@ -1462,6 +1471,14 @@ async fn reconcile_node(
     let fingerprint = format!("{app_id}:{node_name}:{commit}:{}", latest.archive_sha256);
 
     let admitted = db::transaction(async |_| {
+        // An earlier installation in this pass may have taken long enough for the Mac to opt out.
+        if spec.is_remote_control()
+            && !db::get_node(node_name).await?.is_some_and(|node| {
+                node.agent && node.platform == "macos" && node.settings.remote_control == Some(true)
+            })
+        {
+            return Ok(None);
+        }
         // Fence a pause written by a concurrent failure since the check above.
         if spec.is_station() && automation::mac_install_paused().await? {
             return Ok(None);

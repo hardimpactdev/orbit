@@ -112,11 +112,19 @@ pub enum ApprovedMacApp {
     Station,
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`).
     Orbit,
+    /// Orbit Remote Control and its nested helper.
+    #[serde(rename = "remote-control")]
+    RemoteControl,
 }
 
 impl ApprovedMacApp {
     /// All legacy built-in installable macOS apps.
-    pub const ALL: &'static [Self] = &[Self::Commander, Self::Station, Self::Orbit];
+    pub const ALL: &'static [Self] = &[
+        Self::Commander,
+        Self::Station,
+        Self::Orbit,
+        Self::RemoteControl,
+    ];
 
     /// Parses a legacy built-in app from its wire slug.
     #[must_use]
@@ -125,6 +133,7 @@ impl ApprovedMacApp {
             "commander" => Some(Self::Commander),
             "station" => Some(Self::Station),
             "orbit" => Some(Self::Orbit),
+            "remote-control" => Some(Self::RemoteControl),
             _ => None,
         }
     }
@@ -136,6 +145,7 @@ impl ApprovedMacApp {
             Self::Commander => "commander",
             Self::Station => "station",
             Self::Orbit => "orbit",
+            Self::RemoteControl => "remote-control",
         }
     }
 
@@ -152,6 +162,7 @@ impl ApprovedMacApp {
             Self::Commander => ApprovedBundle::ConnGpui,
             Self::Station => ApprovedBundle::Station,
             Self::Orbit => ApprovedBundle::Orbit,
+            Self::RemoteControl => ApprovedBundle::RemoteControl,
         }
     }
 
@@ -290,7 +301,7 @@ impl ApprovedMacApp {
     pub const fn allows_restart_if_running(self) -> bool {
         match self {
             Self::Station => true,
-            Self::Commander | Self::Orbit => false,
+            Self::Commander | Self::Orbit | Self::RemoteControl => false,
         }
     }
 
