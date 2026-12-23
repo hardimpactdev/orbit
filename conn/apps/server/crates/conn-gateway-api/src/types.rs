@@ -918,14 +918,19 @@ pub struct RealtimeInfoSubjects {
 pub struct RealtimeShowResponse {
     pub data: RealtimeInfo,
 }
-///A Remote Control connect token, as `remote-control:token` answers it. The token's format and claims are `orbit_proto::remote_control`'s.
+///`RemoteControlNodeTokenResponse`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct RemoteControlNodeTokenResponse {
+    pub data: RemoteControlToken,
+}
+///A Remote Control connect token for a node or Instance. The token's format and claims are `orbit_proto::remote_control`'s.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct RemoteControlToken {
     ///When the token expires, Unix seconds: 60 seconds after it was issued.
     pub expires_at: i64,
     ///The signed connect token: `base64url(claims JSON).base64url(ed25519 signature)`, unpadded. Single use.
     pub token: ::std::string::String,
-    ///Where the viewer connects: the private route on the Instance's node, `http://<node private address>:<Remote Control port>`.
+    ///Where the viewer connects. A host uses port 3780 on its WireGuard address. An Instance uses its reserved private route.
     pub url: ::std::string::String,
 }
 ///`RemoteControlTokenResponse`

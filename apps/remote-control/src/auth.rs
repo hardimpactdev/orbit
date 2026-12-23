@@ -31,6 +31,7 @@ pub struct Trust {
 pub enum Refusal {
     /// No `Authorization: Bearer` header.
     Missing,
+    WrongPeer,
     /// `hub.pub` or `instance.json` is missing or invalid: every token is refused.
     NotConfigured,
     /// The verifier refused it.
@@ -48,12 +49,14 @@ impl Refusal {
     #[must_use]
     pub const fn code(self) -> &'static str {
         match self {
+            Self::WrongPeer => "wrong_peer",
             Self::Missing => "missing_token",
             Self::NotConfigured => "not_configured",
             Self::Token(Rejection::Malformed) => "malformed_token",
             Self::Token(Rejection::BadSignature) => "bad_signature",
             Self::Token(Rejection::UnknownVersion) => "unknown_version",
             Self::Token(Rejection::UnknownScope) => "unknown_scope",
+            Self::Token(Rejection::WrongNode) => "wrong_node",
             Self::Token(Rejection::WrongInstance) => "wrong_instance",
             Self::Token(Rejection::Expired) => "expired",
             Self::BeforeStart => "issued_before_start",
@@ -96,7 +99,12 @@ impl Gate {
         let instance = i64::try_from(trust.instance_id).map_err(|_| Refusal::NotConfigured)?;
         let now = now_ms.div_euclid(1000);
         let claims = verify(token, &trust.hub_key, instance, now).map_err(Refusal::Token)?;
-        if claims.iat.saturating_mul(1000) <= self.started_ms {
+        self.consume(claims.iat, claims.exp, &claims.jti, now)?;
+        Ok(claims)
+    }
+
+    pub(crate) fn consume(&self, iat: i64, exp: i64, jti: &str, now: i64) -> Result<(), Refusal> {
+        if iat.saturating_mul(1000) <= self.started_ms {
             return Err(Refusal::BeforeStart);
         }
         let mut seen = self
@@ -104,17 +112,14 @@ impl Gate {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         seen.retain(|_, forget_after| *forget_after >= now);
-        if seen.contains_key(&claims.jti) {
+        if seen.contains_key(jti) {
             return Err(Refusal::Replayed);
         }
         if seen.len() >= MAX_REMEMBERED {
             return Err(Refusal::Busy);
         }
-        seen.insert(
-            claims.jti.clone(),
-            claims.exp.saturating_add(CLOCK_SKEW_SECS),
-        );
-        Ok(claims)
+        seen.insert(jti.to_owned(), exp.saturating_add(CLOCK_SKEW_SECS));
+        Ok(())
     }
 
     /// How many `jti`s are remembered now.

@@ -1122,6 +1122,8 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
             &ctx.roles.effective(),
             &project,
             &container_name(p.instance_id),
+            p.instance_id,
+            &ctx.deferred_stations,
         )?;
     }
     if !p.production && p.restore_autostart {

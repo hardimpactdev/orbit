@@ -1,14 +1,11 @@
 # Remote Control
 
-Remote Control serves a macOS VM's screen, keyboard, mouse and clipboard to one viewer at a time. It replaces the
-screen view inside Factory, which keeps its own copy until "Remote Control 9" removes it.
+Remote Control serves a Mac or macOS VM’s screen, keyboard, mouse and clipboard to one viewer at a time. Hub approves each connection with a [short-lived, single-use token](../../docs/concepts/remote-control.mdx) that grants full control.
 
 ```text
-Commander ──► host Technician's private route ──► guest :3780 remote-control ──► ~/.conn/run/screen.sock helper
+Host   viewer ──► Mac WireGuard address:3780 ──► Orbit helper
+VM     viewer ──► Technician’s private route ──► guest:3780 ──► VM helper
 ```
-
-The stream never goes over vsock and never through Factory. The Hub approves every connection with a short-lived,
-single-use signed token ([Remote Control tokens](../../docs/concepts/remote-control.mdx)). A token grants full control.
 
 ## The bundle
 
@@ -23,12 +20,30 @@ Orbit Remote Control.app/Contents/
     └── Resources/dev.hardimpact.orbit.remote-control.helper.plist
 ```
 
-On each Mac or VM template, approve Screen Recording and Accessibility for Orbit Remote Control Helper
-after installing the release. Grants for Factory’s helper do not carry over.
+The helper needs Screen Recording, Accessibility and event posting. On a host the orchestrator grants these once for Orbit Remote Control Helper. The app checks permissions without prompting.
 
 ## Contract
 
-Tasks "Remote Control 3", "6" and "7" rely on these values.
+Both modes serve `GET /screen/ws` and `GET /.well-known/remote-control`. They share the viewer protocol, replay protection, close codes and UDP transport. They use separate identities and helper paths.
+
+### Mac host
+
+Enable `remote_control` on a managed Mac and run `node:converge`. The Technician waits for the signed app and a logged-in console user. It writes `hub.pub` and `node.json` with mode 0600 under `~/.orbit/remote-control/`, then runs `install --host` in that user’s GUI session. An update reloads both LaunchAgents. Opting out and converging unloads the jobs and removes their plists and `node.json`. If the setup record is missing, cleanup waits for a console user. The Technician reports the off setting only after cleanup succeeds. The bundle stays installed.
+
+An example `node.json` for a host on the fleet network follows.
+
+```json
+{"node":"mini","wireguard_ip":"10.44.0.9","wireguard_network":"10.44.0.0/24"}
+```
+
+- The service waits for the Technician to confirm the node identity and retries binding TCP and UDP port 3780 on that address. The descriptor returns `{"version":1,"node":"mini"}`.
+- Only a v2 Hub token for this node works. The TCP peer must be in the configured WireGuard network and match the signed viewer `wireguard_ip`. Only this address can use the UDP offer. VM tokens work only in a VM.
+- The host switch is `~/.orbit/remote-control/screen.json`. First install creates it with `{"enabled":true}`. Reinstall preserves the switch. The helper uses `screen.sock` and answers permission probes on `status.sock` in the same folder. A host ignores socket overrides.
+- The service connects to the root Technician at `/var/run/orbit-remote-control.sock`. The Technician checks the console UID and validates the connecting process’s audit token against the delivered Developer ID team and bundle identifier. The [local link](../../crates/proto/src/host_link.rs) carries readiness and revocations. Video goes directly to the viewer.
+- Losing the link immediately ends the viewer and blocks new admissions. The service retries every 250 ms. After a disconnect, only tokens issued after reconnection work. An unscoped `remote_control.drop_peer` ends that viewer’s TCP and UDP session and blocks its address for 70 seconds. The Technician saves the deadline before acknowledging the order, even while the app is offline. It replays the remaining time before each activation, including after a restart. An order naming an Instance affects only that VM.
+- The node reports `ready` when the service is listening, the switch is on, the helper answers and all three permissions are granted. A missing grant produces `needs_permissions`. An unavailable service or helper produces `not_running`.
+
+### VM guest
 
 | What | Value |
 | --- | --- |
@@ -57,9 +72,10 @@ Both ends answer pings. The guest pings every 5 seconds and closes after 15 seco
 | --- | --- | --- |
 | `400` | | Not a WebSocket upgrade. |
 | `401` | `missing_token` | No `Authorization: Bearer` header. |
-| `401` | `not_configured` | `hub.pub` or `instance.json` is missing or invalid. |
+| `401` | `not_configured` | The key or identity is missing or invalid, or the host lacks a matching Technician link. |
+| `401` | `wrong_node`, `wrong_peer`, `access_revoked` | The target or viewer address failed the host check, or access ended during admission. |
 | `401` | `malformed_token`, `bad_signature`, `unknown_version`, `unknown_scope`, `wrong_instance`, `expired` | `orbit_proto::remote_control::verify` refused the token. |
-| `401` | `issued_before_start` | The token's `iat` (seconds × 1000) is at or before the service's start, in Unix milliseconds. |
+| `401` | `issued_before_start` | The token's `iat` (seconds × 1000) is at or before the service's start or the host's last reconnection, in Unix milliseconds. |
 | `401` | `replayed` | Its `jti` was accepted before. |
 | `403` | `screen_disabled` | `screen.json` has the screen view off. |
 | `502` | `helper_unavailable` | The helper's socket did not accept. |
@@ -73,7 +89,7 @@ same second as the start counts as before it, and the client asks the Hub for a 
 | Code | When |
 | --- | --- |
 | `4409` | A newer viewer took over. The old socket closes cleanly, so a viewer that reconnects replaces its own stale session. |
-| `4401` | `hub.pub` or `instance.json` no longer hold what admitted this viewer. |
+| `4401` | The key or identity changed, the host link closed or the Technician revoked the viewer. |
 | `4403` | `screen.json` turned the screen view off. |
 | `1011` | The helper went away, or another dialer took the helper over. |
 | `1008` | The viewer did not read its control messages. |
@@ -94,7 +110,7 @@ one viewer always controls, so `claim_control` changes nothing.
 
 ## Video transport
 
-Video starts on the authenticated WebSocket. When UDP is available, the service adds a fresh one-time offer to the viewer’s first `hello`. The client has 300 ms to bind from the gateway through the Technician’s private route. A missing offer or unsuccessful bind leaves video on the WebSocket. VM connections need a UDP relay on that route to use this option. Host Macs using Conn Server’s `/api/screen/ws` keep using the WebSocket.
+Video starts on the authenticated WebSocket. When UDP is available, the service adds a fresh one-time offer to the viewer’s first `hello`. The client has 300 ms to bind directly from the signed address on a host or through the Technician’s private route in a VM. A missing offer or unsuccessful bind leaves video on the WebSocket. VM connections need a UDP relay on that route to use this option. Host Macs using Conn Server’s `/api/screen/ws` keep using the WebSocket.
 
 Only keyframes and deltas move to UDP. The WebSocket carries the decoder record, input, clipboard, requests and receiver reports. The [shared wire format](../../contracts/screen-transport/src/lib.rs) identifies the first frame after each decoder record, so even a keyframe that arrives ahead of its record waits for it. The viewer can request missing fragments or whole frames from the last 32 frames (up to 24 MiB). After 120 ms without repair it asks for one keyframe and skips dependent deltas.
 
@@ -102,7 +118,7 @@ The viewer reports completed video every 125 ms while frames arrive. If the olde
 
 ## Coexisting with Factory
 
-The helpers share `~/.conn/run/screen.sock`. The installer boots out `com.nckrtl.remote-control` and
+Host mode leaves Factory Portal, its switch, socket and LaunchAgent alone. In a VM the helpers share `~/.conn/run/screen.sock`. The VM installer boots out `com.nckrtl.remote-control` and
 `com.nckrtl.conn-screen` and removes both plists from `~/Library/LaunchAgents` so they stay unloaded at login.
 
 ## Build
@@ -149,8 +165,9 @@ It creates `~/.orbit/remote-control` with mode 0700 and leaves `screen.json` alo
 
 | Flag | Effect |
 | --- | --- |
-| `--listen <addr:port>` | Listen elsewhere. Default `0.0.0.0:3780`. |
-| `--gateway <ip>` | Accept only this peer instead of the looked-up default gateway. |
+| `--host` | Pin host mode even when `node.json` is missing. A present `node.json` also selects host mode. |
+| `--listen <addr:port>` | VM only. Listen elsewhere. Default `0.0.0.0:3780`. |
+| `--gateway <ip>` | VM only. Accept only this peer instead of the looked-up default gateway. |
 | `--home <dir>` | Read the files under another home. Default `$HOME`. |
 
 ## Checks

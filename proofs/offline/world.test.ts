@@ -5,20 +5,23 @@ import { statSync, readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync 
 import { tmpdir } from "node:os";
 import { parse } from "../world";
 import { members, readWorld, command, type World } from "../lib/incus";
-import { verifyProcess, disks, down, manage, runnerForwarding } from "../lib/world";
+import { verifyProcess, disks, down, enroll, manage, runnerForwarding } from "../lib/world";
 
+import { diagnostic } from "../lib/diagnostics";
 import { apps, spec } from "../lib/topology";
 import { volumes } from "../lib/apps";
 const w = { id: "op0123456789ab", topology: "firewall" } as World;
 const guests = members(w);
 
 test("world commands use an explicit state and reject ambiguous arguments", () => {
-  for (const topology of ["firewall", "release", "deploy", "transfer"] as const)
+  for (const topology of ["firewall", "release", "deploy", "transfer"] as const) {
+    expect(spec({ topology })).not.toHaveProperty("chart");
     expect(parse(["up", "--topology", topology, "--state", "a.json"])).toEqual({
       action: "up",
       topology,
       path: "a.json",
     });
+  }
   for (const action of ["reset", "attest", "down"])
     expect(parse([action, "--state", "a.json"])).toEqual({ action, path: "a.json", topology: undefined });
   for (const invalid of [
@@ -172,6 +175,7 @@ function up(dir: string, incus: string) {
       env: {
         PATH: dir + ":" + process.env.PATH,
         WORLD_BIN: dir,
+        WORLD_IMAGE_FINGERPRINT: "e".repeat(64),
         WORLD_RECEIPT: dir + "/receipt",
       },
       timeout: 4000,
@@ -209,7 +213,8 @@ test("APT exit 100 fails up and leaves only sanitized setup evidence for upload"
       `
 case "$*" in
   "network get "*) echo 10.1.2.1/24 ;;
-  "exec "*' ip -4 addr show eth0') echo 'inet 10.1.2.11/24' ;;
+  "config get "*' volatile.base_image') echo "$WORLD_IMAGE_FINGERPRINT" ;;
+  "exec "*' ip -4 addr show eth0') echo 'inet 10.1.2.11/24 inet 10.1.2.12/24 inet 10.1.2.13/24 inet 10.1.2.14/24' ;;
   "exec "*' apt-get '*' APT::Update::Error-Mode=any update')
     echo 'Failed to fetch http://synthetic:secret@example.invalid' >&2
     exit 100 ;;
@@ -217,6 +222,7 @@ esac`,
     );
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain("gateway apt update failed (100)");
+    expect(result.stderr.toString()).toContain("app-dev apt update failed (100)");
     expect(result.stderr.toString()).not.toContain("synthetic:secret");
     const receipt = JSON.parse(readFileSync(dir + "/receipt", "utf8"));
     expect(receipt.build_sha).toBe(build_sha);
@@ -308,6 +314,48 @@ test("both nested worlds remove only owned volumes before the pool and check par
           },
         ),
       ).toThrow("cleanup incomplete");
+    }
+  }
+});
+
+test("both admissions precede waits and a sibling settles before failed setup returns", async () => {
+  const ids = apps.map(() => crypto.randomUUID());
+  for (const failure of ["admission", "operation", "duplicate", "none"]) {
+    const calls: string[] = [];
+    const gate = Promise.withResolvers<void>();
+    const result = enroll(
+      { ...w, topology: "transfer" },
+      (_, node) => {
+        calls.push("admit " + node);
+        if (node === "app-b" && failure === "admission") throw Error("refused");
+        return node === "app-a" || failure === "duplicate" ? ids[0] : ids[1];
+      },
+      async (_, id, remaining) => {
+        const node = apps[ids.indexOf(id)];
+        calls.push("wait " + node);
+        expect(remaining).toBeGreaterThan(0);
+        expect(remaining).toBeLessThanOrEqual(1200000);
+        if (node === "app-a") await gate.promise;
+        calls.push("done " + node);
+        const failed = node === "app-b" && failure === "operation";
+        return { node, kind: "node.add", status: failed ? "failed" : "succeeded", error: "token=synthetic" };
+      },
+    ).catch(diagnostic).finally(() => calls.push("teardown"));
+    const both = failure === "operation" || failure === "none";
+    const started = ["admit app-a", "admit app-b", "wait app-a"];
+    if (both) started.push("wait app-b", "done app-b");
+    // Let an early rejection reach teardown if setup failed to drain its sibling.
+    await new Promise<void>((done) => setImmediate(done));
+    expect(calls).toEqual(started);
+    gate.resolve();
+    const error = await result;
+    expect(calls).toEqual([...started, "done app-a", "teardown"]);
+    if (failure === "none") expect(error).toBeUndefined();
+    else {
+      expect(error).toContain(
+        failure === "admission" ? "refused" : failure === "duplicate" ? "invalid enrollment ID" : ids[1],
+      );
+      expect(error).not.toContain("synthetic");
     }
   }
 });

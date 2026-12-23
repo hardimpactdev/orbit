@@ -348,7 +348,7 @@ fn block_name(items: &[VirtualItem], index: usize, chat: &super::ChatView) -> St
         },
         VirtualItem::ChangedFiles { .. } => "changed files card".to_owned(),
         VirtualItem::WorktreeSetup { .. } => "worktree setup card".to_owned(),
-        VirtualItem::Working => {
+        VirtualItem::Working { .. } => {
             if matches!(
                 items.get(index + 1),
                 Some(VirtualItem::WorkGroup {

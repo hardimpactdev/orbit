@@ -23,4 +23,5 @@ pub fn register(generator: &mut SchemaGenerator) {
     generator.subschema_for::<BrokerHealth>();
     generator.subschema_for::<DnsResolutionHealth>();
     generator.subschema_for::<PrivateRouteHealth>();
+    generator.subschema_for::<crate::NodeRemoteControlStatus>();
 }

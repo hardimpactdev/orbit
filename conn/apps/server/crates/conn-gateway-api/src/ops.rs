@@ -15,6 +15,7 @@ pub const OPERATION_IDS: &[&str] = &[
     "project-list",
     "realtime-auth",
     "realtime-show",
+    "remote-control-node-token",
     "remote-control-token",
     "task-insights",
 ];
@@ -501,6 +502,47 @@ impl crate::GatewayOperation for RealtimeShow {
     type Error = crate::types::ErrorResponse;
     fn path(&self) -> String {
         "/api/v1/realtime".to_owned()
+    }
+    fn query(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    fn headers(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
+    fn body(&self) -> Option<&Self::Body> {
+        None
+    }
+    fn decode_success(
+        status: u16,
+        body: &[u8],
+    ) -> Result<Self::Success, crate::DecodeError> {
+        match status {
+            200 => crate::decode_json(status, body),
+            _ => Err(crate::DecodeError::UnexpectedStatus(status)),
+        }
+    }
+}
+///`POST /api/v1/nodes/{node}/remote-control/token`: Issue a Remote Control connect token for a Mac
+#[derive(Debug, Clone)]
+pub struct RemoteControlNodeToken {
+    /// Node name.
+    pub node: String,
+}
+impl crate::GatewayOperation for RemoteControlNodeToken {
+    const ID: &'static str = "remote-control-node-token";
+    const METHOD: crate::Method = crate::Method::Post;
+    const PATH_TEMPLATE: &'static str = "/api/v1/nodes/{node}/remote-control/token";
+    const AUTH: crate::AuthKind = crate::AuthKind::WireGuardPeer;
+    const SUCCESS_STATUSES: &'static [u16] = &[200];
+    const ERROR_STATUSES: &'static [u16] = &[403, 404, 409];
+    type Body = crate::NoBody;
+    type Success = crate::types::RemoteControlNodeTokenResponse;
+    type Error = crate::types::ErrorResponse;
+    fn path(&self) -> String {
+        format!(
+            "/api/v1/nodes/{}/remote-control/token", crate ::encode_component(& self
+            .node)
+        )
     }
     fn query(&self) -> Vec<(&'static str, String)> {
         Vec::new()

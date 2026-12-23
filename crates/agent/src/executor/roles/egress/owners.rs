@@ -45,8 +45,8 @@ struct RevisionLock(fs::File);
 
 impl Drop for RevisionLock {
     fn drop(&mut self) {
-        // Closing alone leaves the old revision authoritative while a forked
-        // child shares this open file description before exec.
+        // A concurrent fork can keep the file open until exec. Revoke the
+        // revision immediately, even while a child holds that descriptor.
         let _ = self.0.unlock();
     }
 }
@@ -644,8 +644,7 @@ mod tests {
         let session = publisher.subscribe();
         publish_entries(&publisher, dir.path(), BOTH);
         assert_eq!(resolve(dir.path(), peer).await, Identity::Instance(7));
-        // A child forked on another thread shares the marker until exec.
-        // Keep that descriptor alive across the restart without racing a real fork.
+        // Model a concurrent fork holding the old marker open until exec.
         let _inherited = {
             let guard = publisher.session();
             let (_, RevisionLock(marker)) = guard.as_ref().unwrap().current.as_ref().unwrap();

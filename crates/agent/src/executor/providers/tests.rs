@@ -77,6 +77,7 @@ fn fixtures(dir: &Path) -> [Pin; 4] {
         }
         let hash = orbit_agent_tools::agent_install::runtime::sha256_file(&archive).unwrap();
         fs::rename(archive, cache.join(&hash)).unwrap();
+        pin.artifact.url = "http://offline.invalid";
         pin.artifact.sha256 = hash.leak();
         pin
     })
@@ -241,6 +242,7 @@ exec /bin/sh -c "$2"
         Host {
             root: dir.join("runtime").display().to_string(),
             cache: dir.join("cache").display().to_string(),
+            station: None,
             pending: dir.join("pending"),
             systemd: dir.into(),
             host: self,
@@ -407,6 +409,69 @@ const ADOPT: &[&str] = &[
 ];
 
 #[test]
+fn warm_host_reclaims_four_downloads_and_repairs_links_offline() {
+    let f = Fixture::new(false);
+    let host = f.host();
+    let cache = Path::new(&host.cache);
+    assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
+    for pin in f.pins {
+        fs::write(cache.join(pin.artifact.sha256), "old download").unwrap();
+    }
+    assert!(host.needs_work());
+    assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
+    assert!(!host.needs_work());
+    assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
+    fs::remove_file(Path::new(&host.root).join("bin/agy")).unwrap();
+    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert!(host.installed());
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
+    assert_eq!(f.restarts.get(), 1);
+}
+
+#[test]
+fn standalone_upgrade_retains_retry_inputs_then_reclaims_both_generations() {
+    let mut f = Fixture::new(false);
+    let cache = f.dir.path().join("cache");
+    let old = f.pins[3];
+    let stale = cache.join(old.artifact.sha256);
+    let original = fs::read(&stale).unwrap();
+    assert!(f.converge(&[], ADOPT).0["provider_cli_problem"].is_null());
+    fs::write(&stale, original).unwrap();
+    let interrupted = cache.join(format!(".download-{}", uuid::Uuid::new_v4()));
+    fs::write(&interrupted, b"partial").unwrap();
+    let source = f.dir.path().join("next");
+    native_stub(&source, "echo grok 9.0.0");
+    let hash = orbit_agent_tools::agent_install::runtime::sha256_file(&source).unwrap();
+    let part = cache.join(&hash);
+    f.pins[3].version = "9.0.0";
+    f.pins[3].artifact.sha256 = hash.leak();
+
+    fs::write(&part, b"corrupt").unwrap();
+    assert_eq!(
+        f.converge(&[], &[]).0["provider_cli_problem"],
+        "conn.provider_install_failed"
+    );
+    let grok = f.dir.path().join("runtime/grok");
+    assert_eq!(
+        fs::read_link(grok.join("current")).unwrap(),
+        Path::new(old.version)
+    );
+    assert!(stale.is_file() && interrupted.is_file() && part.is_file());
+    fs::rename(source, &part).unwrap();
+    assert!(f.converge(&[], &["env", "ws", "logout"]).0["provider_cli_problem"].is_null());
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_link(grok.join("previous")).unwrap(),
+        Path::new(old.version)
+    );
+    assert!(grok.join("previous/grok").is_file() && f.host().installed());
+    assert!(f.converge(&[], &[]).0["provider_cli_problem"].is_null());
+    assert!(!f.host().needs_work());
+}
+
+#[test]
 fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repairs_without_restart()
 {
     let f = Fixture::new(true);
@@ -421,6 +486,7 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
         let (out, guests) = f.converge(&[], steps);
         assert!(guests.is_empty());
         assert_eq!(out["provider_cli_problem"], BUSY);
+        assert_eq!(fs::read_dir(&host.cache).unwrap().count(), 4);
         assert_eq!(f.restarts.get(), 0);
         assert!(host.needs_work());
     }
@@ -469,15 +535,22 @@ fn provider_cli_host_standalone_adopts_only_after_authenticated_idle_then_repair
 #[test]
 fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery() {
     let mut f = Fixture::new(false);
+    let codex = f.pins[1].artifact.sha256;
+    let archive = f.dir.path().join("cache").join(codex);
+    let repair = fs::read(&archive).unwrap();
     let (out, guests) = f.converge(&["app-dev", "app-prod"], ADOPT);
     assert!(out["provider_cli_problem"].is_null());
     assert_eq!(guests, [true]);
     assert_eq!(f.restarts.get(), 1);
     let root = f.dir.path().join("runtime");
+    assert!(!archive.exists());
     fs::remove_file(root.join("codex/current/codex-path/rg")).unwrap();
+    // Only the damaged provider needs its input again.
+    fs::write(&archive, repair).unwrap();
     assert!(f.host().needs_work());
     assert_eq!(f.converge(&["app-dev"], &["env", "ws", "logout"]).1, [true]);
     assert!(root.join("codex/current/codex-path/rg").exists());
+    assert!(!archive.exists());
     fs::remove_file(root.join("bin/claude")).unwrap();
     let grok = &mut f.pins[3];
     let bad = f.dir.path().join("bad");
@@ -486,7 +559,9 @@ fn provider_cli_host_system_colocation_partial_refresh_and_ambiguous_discovery()
         .unwrap()
         .leak();
     fs::rename(bad, f.dir.path().join("cache").join(grok.artifact.sha256)).unwrap();
+    let failed_input = f.dir.path().join("cache").join(grok.artifact.sha256);
     let (out, guests) = f.converge(&["app-dev"], &["env", "ws", "logout"]);
+    assert!(failed_input.is_file());
     assert_eq!(out["roles"]["app-dev"]["status"], "failed");
     assert_eq!(guests, [true]);
     assert_eq!(f.restarts.get(), 1);

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 412 915" width="412" height="915" fill="none">
+  <rect width="412" height="915" rx="34" fill="#111318"/>
+  <!-- Status bar & punch-hole camera -->
+  <text x="26" y="34" fill="#e2e8f0" font-family="Roboto, system-ui, sans-serif" font-size="14" font-weight="500">9:41</text>
+  <circle cx="206" cy="28" r="9" fill="#000000"/>
+  <rect x="356" y="23" width="22" height="11" rx="2.5" stroke="#e2e8f0" stroke-opacity="0.5" stroke-width="1.2"/>
+  <rect x="358.5" y="25.5" width="15" height="6" rx="1" fill="#e2e8f0"/>
+  <!-- Material top app bar -->
+  <text x="24" y="88" fill="#f1f5f9" font-family="Roboto, system-ui, sans-serif" font-size="24" font-weight="500">Orders App</text>
+  <rect x="24" y="108" width="364" height="44" rx="22" fill="#1b2029"/>
+  <text x="48" y="135" fill="#8b97ab" font-family="Roboto, system-ui, sans-serif" font-size="15">Search orders or SKU</text>
+  <!-- Summary metric cards -->
+  <rect x="24" y="172" width="174" height="92" rx="20" fill="#181d26" stroke="#262e3d"/>
+  <text x="40" y="202" fill="#8b97ab" font-family="Roboto, system-ui, sans-serif" font-size="12">Open Orders</text>
+  <text x="40" y="240" fill="#f8fafc" font-family="Roboto, system-ui, sans-serif" font-size="30" font-weight="600">42</text>
+  <rect x="214" y="172" width="174" height="92" rx="20" fill="#181d26" stroke="#262e3d"/>
+  <text x="230" y="202" fill="#8b97ab" font-family="Roboto, system-ui, sans-serif" font-size="12">In Transit</text>
+  <text x="230" y="240" fill="#93c5fd" font-family="Roboto, system-ui, sans-serif" font-size="30" font-weight="600">18</text>
+  <!-- Order rows -->
+  <text x="24" y="302" fill="#94a3b8" font-family="Roboto, system-ui, sans-serif" font-size="13" font-weight="500">Recent shipments</text>
+  <rect x="24" y="318" width="364" height="76" rx="18" fill="#181d26" stroke="#262e3d"/>
+  <text x="42" y="348" fill="#f1f5f9" font-family="Roboto, system-ui, sans-serif" font-size="15" font-weight="500">Order #10482 · Express</text>
+  <text x="42" y="372" fill="#8b97ab" font-family="Roboto, system-ui, sans-serif" font-size="13">San Francisco · €148.00 · Packed</text>
+
+  <rect x="24" y="406" width="364" height="76" rx="18" fill="#181d26" stroke="#262e3d"/>
+  <text x="42" y="436" fill="#f1f5f9" font-family="Roboto, system-ui, sans-serif" font-size="15" font-weight="500">Order #10479 · Standard</text>
+  <text x="42" y="460" fill="#8b97ab" font-family="Roboto, system-ui, sans-serif" font-size="13">Amsterdam · €84.50 · Delivered</text>
+
+  <rect x="24" y="494" width="364" height="76" rx="18" fill="#181d26" stroke="#262e3d"/>
+  <text x="42" y="524" fill="#f1f5f9" font-family="Roboto, system-ui, sans-serif" font-size="15" font-weight="500">Order #10475 · Priority</text>
+  <text x="42" y="548" fill="#8b97ab" font-family="Roboto, system-ui, sans-serif" font-size="13">Stockholm · €219.00 · Processing</text>
+
+  <!-- Material bottom navigation bar -->
+  <rect x="0" y="828" width="412" height="87" fill="#151921"/>
+  <rect x="44" y="842" width="64" height="32" rx="16" fill="#23334c"/>
+  <text x="58" y="863" fill="#dbeafe" font-family="Roboto, system-ui, sans-serif" font-size="12" font-weight="500">Orders</text>
+  <text x="184" y="863" fill="#8b97ab" font-family="Roboto, system-ui, sans-serif" font-size="12">Catalog</text>
+  <text x="306" y="863" fill="#8b97ab" font-family="Roboto, system-ui, sans-serif" font-size="12">Profile</text>
+  <!-- Gesture pill -->
+  <rect x="148" y="897" width="116" height="4" rx="2" fill="#e2e8f0" fill-opacity="0.6"/>
+</svg>

@@ -2675,6 +2675,7 @@ mod tests {
             broker: None,
             dns_resolution: None,
             instance_power: BTreeMap::new(),
+            remote_control: None,
             vm_observations: BTreeMap::new(),
             vm_templates: Vec::new(),
             lan_addresses,

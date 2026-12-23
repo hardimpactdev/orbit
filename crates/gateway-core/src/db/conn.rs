@@ -60,7 +60,8 @@ pub fn next_port(ports: (u16, u16), used: &[u16], last: Option<u16>) -> Option<u
     };
     (0..span)
         .map(|i| u16::try_from(u32::from(first) + (start + i) % span).expect("within the range"))
-        .find(|p| !used.contains(p))
+        // Configured ranges can include the host Remote Control listener.
+        .find(|p| *p != orbit_proto::remote_control::HOST_PORT && !used.contains(p))
 }
 
 /// Reserves the Instance's server a port on `node` and records the URL at `host`. `None` when the range is full.
@@ -121,6 +122,11 @@ pub async fn reserve_remote_control(
 pub async fn free_port(node: &str, ports: (u16, u16)) -> Result<Option<u16>> {
     let used = used_ports(node).await?;
     Ok(next_port(ports, &used, used.last().copied()))
+}
+
+/// Includes reservations made before the allocator excluded the host Remote Control port.
+pub async fn port_reserved(node: &str, port: u16) -> Result<bool> {
+    Ok(used_ports(node).await?.contains(&port))
 }
 
 /// The ports reserved on `node`, oldest first: the servers' ports, their Remote Control ports and those a transfer holds

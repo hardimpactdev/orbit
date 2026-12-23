@@ -103,6 +103,7 @@ const SETTINGS_KEYS: &[&str] = &[
     "nested_fleet_source",
     "nested_memory_cap_gib",
     "max_concurrent_vms",
+    "remote_control",
     "task_instances",
     "task_priority",
     "task_slots",
@@ -350,6 +351,16 @@ pub(super) fn apply_settings_patch(
             ),
         };
     }
+    if let Some(v) = opt_bool(map, "remote_control")? {
+        if effective_platform != "macos" {
+            return Err(ApiError::validation(
+                "remote_control",
+                "Only a macOS node takes remote_control.",
+            ));
+        }
+        // Keep an explicit off after clearing so the next converge can disable the host.
+        next.remote_control = Some(v.unwrap_or(false));
+    }
     if let Some(v) = opt_bool(map, "task_instances")? {
         next.task_instances = v;
     }
@@ -419,6 +430,32 @@ pub(super) fn apply_settings_patch(
         ));
     }
     Ok(next)
+}
+
+/// Check before revoking a changed identity and again in the transaction that saves the settings.
+async fn changed_settings(
+    node: &db::Node,
+    platform: Option<&str>,
+    patch: Option<&Value>,
+) -> ApiResult<Option<orbit_proto::RoleSettings>> {
+    let Some(raw) = patch else {
+        return Ok(None);
+    };
+    let next = apply_settings_patch(node, platform.unwrap_or(&node.platform), raw)?;
+    let port = orbit_proto::remote_control::HOST_PORT;
+    if next.remote_control == Some(true)
+        && node.settings.remote_control != Some(true)
+        && db::conn::port_reserved(&node.name, port).await?
+    {
+        return Err(ApiError::conflict(
+            "remote_control.port_in_use",
+            format!(
+                "Port {port} is reserved on {}. Enable Remote Control after the reservation is released.",
+                node.name
+            ),
+        ));
+    }
+    Ok((next != node.settings).then_some(next))
 }
 
 async fn update(
@@ -552,13 +589,15 @@ async fn update_node(
             }
         }
     };
-    let settings = match body.get("settings") {
-        None => None,
-        Some(raw) => {
-            let next = apply_settings_patch(&current, platform.unwrap_or(&current.platform), raw)?;
-            (next != current.settings).then_some(next)
-        }
-    };
+    // A grant holder cannot opt a screen into control. Role addition already requires Gateway authority.
+    if body
+        .get("settings")
+        .is_some_and(|patch| patch.get("remote_control").is_some())
+    {
+        super::require_access(state, caller, &access::Scope::Gateway).await?;
+    }
+    let settings_patch = body.get("settings");
+    let settings = changed_settings(&current, platform, settings_patch).await?;
     let tags = match body.get("tags") {
         None => None,
         Some(raw) => {
@@ -768,7 +807,6 @@ async fn update_node(
         access::revoke_identity(state, &current.name, access::Revocation::Identity).await?;
     }
     let renamed = name.unwrap_or(&current.name).to_owned();
-    let settings_patch = body.get("settings");
     let mut unchanged = name.is_none()
         && platform.is_none()
         && key.is_none()
@@ -803,13 +841,13 @@ async fn update_node(
             }
             sdb::set_wireguard_key(&fresh.name, k).await?;
         }
-        let fresh_settings = match settings_patch {
-            None => None,
-            Some(raw) => {
-                let next = apply_settings_patch(&fresh, platform.unwrap_or(&fresh.platform), raw)?;
-                (next != fresh.settings).then_some(next)
-            }
-        };
+        let mut fresh_settings = changed_settings(&fresh, platform, settings_patch).await?;
+        // A later platform change back to macOS must not silently restore a screen grant.
+        if platform.is_some_and(|p| p != "macos") && fresh.settings.remote_control.is_some() {
+            fresh_settings
+                .get_or_insert_with(|| fresh.settings.clone())
+                .remote_control = None;
+        }
         let fresh_caddy_ports_changed = fresh_settings.as_ref().is_some_and(|next| {
             next.caddy_http_port != fresh.settings.caddy_http_port
                 || next.caddy_https_port != fresh.settings.caddy_https_port

@@ -27,6 +27,9 @@ sequenceDiagram
   C->>GW: node:converge<br/>POST /api/v1/nodes/{node}/converge
   %%> Request:
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
+  %%> - a single managed Mac with an explicit Remote Control setting accepts an unscoped request. Hub skips a matching settings digest unless full is true. Enabling includes the Hub public key, node WireGuard address and network. Missing identity prevents activation.
+  %%> - After signed app delivery the Technician writes the identity files and runs install --host in the console session. Updating restarts both jobs. The Technician reports not_running until the app connects and its helper answers, then needs_permissions or ready according to all three privacy grants.
+  %%> - Disabling closes the link, boots out both jobs and removes both LaunchAgents and node.json. The bundle stays installed. If the setup record is missing, the Technician recovers the console user and reports the off digest only after cleanup succeeds.
   %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every managed Linux node when absent; a name listed twice is refused) and `full`; the Operation's node is `*`
   %%> - optional `Idempotency-Key` header (replays `202` on matching retry, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
   Note over GW: Validate, hold the nodes<br/>WireGuard peer · scope · all or none
@@ -44,7 +47,7 @@ sequenceDiagram
     GW--xC: Refused<br/>422 validation.failed · operation.kind_unavailable
     %%> Result:
     %%> - invalid JSON body or unknown field, invalid `Idempotency-Key`, unknown or unassigned role (single-node), or no node to converge (multi-node); message `The request data is invalid.` with per-field `details`
-    %%> - a named node that is not a managed Linux node, such as an operator device, answers `422 operation.kind_unavailable`
+    %%> - a named node outside the managed Linux and single managed Mac cases, such as an operator device, answers `422 operation.kind_unavailable`
   else singleton role held by another node
     %% path: singleton-conflict
     GW--xC: Refused<br/>422 node.role_conflict
@@ -76,6 +79,7 @@ sequenceDiagram
     %%> - every role is applied again when the node's role settings or certificates differ from what the node reports; only the app roles (`app-dev`, `app-prod`) are applied again when its PHP and Bun runtime set differs
     %%> - a role whose own inputs match gets no work, so a new promoted release, or a carried artifact the node already runs at an older revision, leaves in-sync roles untouched
     %%> - the host needs work when its firewall policy does not match the Gateway's transport ports or needs a reconcile, or when unattended apt upgrades are still on
+    %%> - A Linux Conn host reports pending provider work while it has disposable runtime downloads, even when its four CLIs are current. Without a host Conn service, the agent reports those downloads as drift on installed app roles. A Station seed awaiting installation does not trigger cleanup.
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
     %%> - a pinned agent Tool matches when the online node reports the desired runtime version and the confirmed binary digest
     %%> - compares the Fleet Root CA digest when the Gateway has a root and the online node's latest report includes the digest or `missing`
@@ -120,8 +124,9 @@ sequenceDiagram
       loop each role, in order
         Note over N: node.role_converge<br/>skip if in sync now
         %%> What it does:
-        %%> - reads the node again and skips a role that matches by now, unless `full`
+        %%> - reads the node again and skips a role that matches by now, unless `full`. If only disposable downloads remain, the agent skips installation and reclaims them after the order succeeds under the role lock.
         %%> - runs the role's install steps; each step checks before it acts
+        %%> - Linux runtime installers request SHA-256 verified downloads only when installation or repair needs them. Node and Vite+ setup share the Node archive.
         %%> - records the steps' digest in the role mark only after success
         %%> - On Linux Instance hosts, one unprivileged proxy serves internet on 3128 and Orbit services on 8319. Both use the same bridge owners and separate dialers. The proxy socket unit holds both queues across binary replacements. The previous process pauses accepts until the external readiness checks finish. If the promoted process stalls, the installer or converge signals the previous process directly to resume both queues and verifies both ports and the services response on the restored PID. Existing transfers keep running. During the drain, the previous process supervises the promoted child so both doors recover if it exits before the transfers finish. Rollback restores the stable unit so the next update can reload it. With models disabled, model routes return `404 model_route_not_found` and annotations use the egress snapshot’s Hub origin when the guard snapshot is absent.
         %%> - For the first cutover, log possible stream loss and stop the old forwarder before starting the merged unit. Require both listeners and a local services response within 15 seconds before removing the old unit. On failure log the rollback, stop the candidate, restore the previous unit and executable and restart both old services (`instance.host_unavailable`).
@@ -144,6 +149,8 @@ sequenceDiagram
         Note over N: Reconcile Conn before reporting Node state
         %%> - Skip busy Instances without waiting. Queue Station work and include deferred Conn work in the role's problems and persistent drift.
       end
+      Note over N: Reclaim Linux runtime downloads under the role lock
+      %%> - After all roles and host providers succeed, remove regular SHA-256 files and abandoned downloads from `runtime-parts`, including on a warm host. Keep Station archives awaiting installation and leave failed runs available for retry.
       N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
       opt websocket listener needs configuration

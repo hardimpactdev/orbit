@@ -484,6 +484,11 @@ pub fn thread_params(
         if let Some(conn) = config["mcp_servers.conn"].as_object_mut() {
             conn.remove("disabled_tools");
             conn.insert("enabled_tools".into(), json!(conn_provider::REVIEW_TOOLS));
+            let tools: serde_json::Map<String, Value> = conn_provider::REVIEW_TOOLS
+                .iter()
+                .map(|tool| ((*tool).to_owned(), json!({ "approval_mode": "approve" })))
+                .collect();
+            conn.insert("tools".into(), Value::Object(tools));
         }
         if let Some(config) = config.as_object_mut() {
             config
@@ -1382,22 +1387,40 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
     #[test]
     fn task_review_boundary_codex_load_and_turn() {
         let id = "mcp:review:round";
+        let conn_server = McpServer {
+            desktop: Default::default(),
+            device_tools: false,
+            name: "conn".into(),
+            url: "http://localhost/mcp".into(),
+            headers: vec![],
+        };
+        let other_server = McpServer {
+            name: "other".into(),
+            ..conn_server.clone()
+        };
         let load = thread_params(
             Some(id),
             Some("/w"),
             &ThreadModel::default(),
-            &[McpServer {
-                desktop: Default::default(),
-                device_tools: false,
-                name: "conn".into(),
-                url: "http://localhost/mcp".into(),
-                headers: vec![],
-            }],
+            &[conn_server.clone(), other_server.clone()],
         );
         assert!(load["config"].get("mcp_servers.conn-direct").is_none());
+        assert!(load["config"].get("mcp_servers.other").is_none());
         assert_eq!(
             load["config"]["mcp_servers.conn"]["enabled_tools"],
             json!(["orbit_review_receipt", "orbit_review_read"])
+        );
+        assert_eq!(
+            load["config"]["mcp_servers.conn"]["tools"],
+            json!({
+                "orbit_review_receipt": { "approval_mode": "approve" },
+                "orbit_review_read": { "approval_mode": "approve" },
+            })
+        );
+        assert!(
+            load["config"]["mcp_servers.conn"]
+                .get("default_tools_approval_mode")
+                .is_none()
         );
         assert!(
             load["config"]["mcp_servers.conn"]
@@ -1406,9 +1429,36 @@ if [ "$1" = --version ]; then echo 'codex-cli 0.177.4'; else read -r line; exit 
         );
         assert_eq!(load["sandbox"], "read-only");
         assert_eq!(load["approvalPolicy"], "never");
-        for feature in ["shell_tool", "unified_exec", "multi_agent", "apps"] {
+        assert_eq!(load["config"]["tools.shell"], false);
+        for feature in [
+            "shell_tool",
+            "unified_exec",
+            "multi_agent",
+            "js_repl",
+            "apps",
+            "apply_patch_freeform",
+        ] {
             assert_eq!(load["config"][format!("features.{feature}")], false);
         }
+
+        // Non-review threads must not pre-approve MCP tools or apply review sandbox overrides.
+        let normal = thread_params(
+            Some("thread-normal"),
+            Some("/w"),
+            &ThreadModel::default(),
+            &[conn_server, other_server],
+        );
+        assert!(normal["config"]["mcp_servers.conn"].get("tools").is_none());
+        assert!(
+            normal["config"]["mcp_servers.conn"]
+                .get("default_tools_approval_mode")
+                .is_none()
+        );
+        assert!(normal["config"].get("mcp_servers.conn-direct").is_some());
+        assert!(normal["config"].get("mcp_servers.other").is_some());
+        assert!(normal.get("sandbox").is_none());
+        assert!(normal.get("approvalPolicy").is_none());
+
         let mut policy: RuntimePolicy =
             from_json(json!({"runtimeMode":"full-access","interactionMode":"default"})).unwrap();
         policy.bind_task_review(id);
