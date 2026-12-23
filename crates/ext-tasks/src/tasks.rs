@@ -154,7 +154,11 @@ async fn task_view(
     });
     let review = brief_review::state(r.id).await?;
     let readiness = if status == TaskStatus::Backlog {
-        Some(brief::readiness(&r.brief, r.objectives.as_deref()))
+        Some(brief::readiness(
+            &r.brief,
+            r.objectives.as_deref(),
+            crate::check::command(r.project_id).await?.as_deref(),
+        ))
     } else {
         None
     };
@@ -780,7 +784,11 @@ async fn insert_task(group: NewTask) -> Result<i64, Refusal> {
         ));
     }
     if status == TaskStatus::Todo {
-        brief::assert_leaves_backlog(&brief, Some(&objectives))?;
+        brief::assert_leaves_backlog(
+            &brief,
+            Some(&objectives),
+            crate::check::command(project_id).await?.as_deref(),
+        )?;
     }
     dependencies::validate(None, &blocked_by).await?;
     let now = Utc::now();
@@ -991,8 +999,12 @@ async fn promote_requested(task: Row) -> Result<(), Refusal> {
     publish(UPDATED, id).await
 }
 
-pub(crate) fn check_todo(task: &Row) -> Result<(), Refusal> {
-    brief::assert_leaves_backlog(&task.brief, task.objectives.as_deref())
+pub(crate) async fn check_todo(task: &Row) -> Result<(), Refusal> {
+    brief::assert_leaves_backlog(
+        &task.brief,
+        task.objectives.as_deref(),
+        crate::check::command(task.project_id).await?.as_deref(),
+    )
 }
 
 fn provisioning() -> Refusal {
@@ -1032,7 +1044,7 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
         }
         if c.only_blocked_by() {
             if current == TaskStatus::Todo {
-                check_todo(&task)?;
+                check_todo(&task).await?;
             }
             return Ok(task.id);
         }
@@ -1092,7 +1104,7 @@ async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
         }
     }
     if status_of(&task)? == TaskStatus::Todo {
-        check_todo(&task)?;
+        check_todo(&task).await?;
     }
     store::save(&task, now).await?;
     // A material change makes a new brief version, which no earlier verdict covers, before the task can queue.

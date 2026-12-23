@@ -124,6 +124,10 @@ pub struct Checked {
     pub report: Option<CheckReport>,
 }
 
+/// The heading when a passing command left the checkout changed, which fails the check.
+pub const AFTER_PASS_HEADING: &str =
+    "The check command exited 0 but left the task checkout changed, so the check fails:";
+
 /// Maximum bytes in each redacted objective output tail.
 pub const OBJECTIVE_OUTPUT_BYTES: usize = 2048;
 

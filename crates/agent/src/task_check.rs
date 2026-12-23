@@ -5,7 +5,7 @@
 //! 2. Read the checkout: the delivery's commit at HEAD, on its branch when the order names one, with a clean work tree.
 //! 3. On a merge round, the candidate must be a new commit holding both the prior PR head and the pinned base.
 //! 4. Run the Project command, if any, as the task agent's account. Offer it a private report file, then read and remove it.
-//! 5. Run objective commands in order, even after ordinary failures. Verify the checkout after each command.
+//! 5. Run objective commands in order until the first failure. Verify the checkout after each command.
 //!
 //! A checkout that differs is the task agent's to fix: a failed check (`exit_code: 1`) that says what differs. A step that
 //! cannot run or read (no repository, Git or the host failing, a missing application folder) is an error, so the Gateway
@@ -29,9 +29,7 @@ pub const PREVIEW_PATHS: usize = 20;
 /// The heading of a refusal before the command ran.
 pub const BEFORE_HEADING: &str =
     "The task checkout does not match the delivery, so the check command did not run:";
-/// The heading when a passing command left the checkout changed, which fails the check.
-pub const AFTER_PASS_HEADING: &str =
-    "The check command exited 0 but left the task checkout changed, so the check fails:";
+pub use orbit_proto::instance_check::AFTER_PASS_HEADING;
 /// The heading when a failing command also left the checkout changed.
 pub const AFTER_FAIL_HEADING: &str = "The check command also left the task checkout changed:";
 /// The answer when a merge round's candidate does not hold both parents.
@@ -135,6 +133,19 @@ pub fn reports(command: &str) -> bool {
     REPORTING_COMMANDS.contains(&command.trim())
 }
 
+// Only the root script has known equivalent spellings. Never parse shell expressions.
+fn command_key(command: &str, root: bool) -> &str {
+    let command = command.trim();
+    if root {
+        let script = command.strip_prefix("exec ").unwrap_or(command);
+        let script = script.strip_prefix("bash ").unwrap_or(script);
+        if REPORTING_COMMANDS.contains(&script) {
+            return REPORTING_COMMANDS[0];
+        }
+    }
+    command
+}
+
 /// Offer every command the report path. Keep the explicit flag for older scripts.
 fn run_command(
     steps: &dyn Steps,
@@ -225,17 +236,28 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
         });
     }
     steps.checkpoint()?;
-    let (mut exit_code, output, report) = match &order.command {
+    let (project_code, output, report) = match &order.command {
         Some(command) => run_command(steps, &folder, command, deadline)?,
         None => (0, Vec::new(), None),
     };
+    let project = order.command.as_ref().map(|_| project_code);
+    let mut covered = std::collections::HashMap::new();
+    if let Some(command) = &order.command {
+        covered.insert(
+            (folder.clone(), command_key(command, folder == workspace)),
+            "project.task_check",
+        );
+    }
     let mut results = Vec::with_capacity(order.objectives.len());
     for objective in &order.objectives {
+        if project_code != 0 {
+            break;
+        }
         steps.checkpoint()?;
         if order.command.is_some() || !results.is_empty() {
             let drift = steps.read()?.drift(commit, branch);
             if !drift.is_empty() {
-                return Ok(finish(exit_code, output, report, &drift, results));
+                return Ok(finish(project, output, report, &drift, results));
             }
         }
         let directory = objective.directory.as_deref().unwrap_or(".");
@@ -252,6 +274,20 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
             return Err(unavailable());
         }
         steps.checkpoint()?;
+        let key = (
+            cwd.clone(),
+            command_key(&objective.command, cwd == workspace),
+        );
+        if let Some(source) = covered.get(&key) {
+            results.push(ObjectiveResult {
+                id: objective.id.clone(),
+                status: ObjectiveStatus::Passed,
+                exit_code: 0,
+                output: format!("covered by {source}"),
+                seconds: 0.0,
+            });
+            continue;
+        }
         let started = Instant::now();
         let (code, raw) = steps.run(&cwd, &objective.command, remaining(deadline)?)?;
         let seconds = started.elapsed().as_secs_f64();
@@ -265,28 +301,30 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
             ),
             seconds,
         });
-        if exit_code == 0 {
-            exit_code = code;
+        if code != 0 {
+            break;
         }
+        covered.insert(key, &objective.id);
     }
     steps.checkpoint()?;
     let after = steps.read()?.drift(commit, branch);
     remaining(deadline)?;
-    Ok(finish(exit_code, output, report, &after, results))
+    Ok(finish(project, output, report, &after, results))
 }
 
 /// The answer: the command's status, output and report, failed and with what changed appended when it left the
 /// checkout changed. A setup-failure report keeps its status: the setup failure, not the change, is the verdict.
 fn finish(
-    mut exit_code: i64,
+    project: Option<i64>,
     mut output: Vec<u8>,
     report: Option<CheckReport>,
     after: &[String],
     objective_results: Vec<ObjectiveResult>,
 ) -> Checked {
-    let setup_failure = report
-        .as_ref()
-        .filter(|report| report.is_setup_failure(exit_code));
+    let mut exit_code = objective_results
+        .last()
+        .map_or(project.unwrap_or(0), |result| result.exit_code);
+    let project_exit_code = project.filter(|&code| code != exit_code);
     if !after.is_empty() {
         let heading = if exit_code == 0 {
             exit_code = 1;
@@ -296,14 +334,10 @@ fn finish(
         };
         output.extend(format!("\n{heading}\n{}\n", after.join("\n")).into_bytes());
     }
-    if let Some(report) = setup_failure {
-        exit_code = report.exit_code;
-    }
-    // A report that no longer agrees with the answer's status says nothing the Gateway may act on.
-    let report = report.filter(|report| report.exit_code == exit_code);
+    let report = report.filter(|report| report.exit_code == project_exit_code.unwrap_or(exit_code));
     Checked {
         objective_results,
-        project_exit_code: None,
+        project_exit_code,
         deliverables: Vec::new(),
         exit_code,
         output: output_text(&output),
@@ -695,8 +729,8 @@ mod tests {
         fake.reads.borrow_mut().push(clean());
         let reply = checked(&fake, &order);
         assert!(reply.report.unwrap().is_setup_failure(reply.exit_code));
-        assert_eq!(reply.objective_results[0].exit_code, 2);
-        assert_eq!(fake.commands.borrow()[1], "exit 2");
+        assert!(reply.objective_results.is_empty());
+        assert_eq!(fake.commands.borrow().len(), 1);
 
         order.command = None;
         for code in [
@@ -919,20 +953,20 @@ mod objective_tests {
 
     #[test]
     fn objective_check_runs_once_in_order_and_keeps_distinct_safe_tails() {
-        for (project, expected, trace) in [
-            (None, 7, "ab"),
-            (Some("printf p >> ../.git/trace"), 7, "pab"),
-            (Some("exit 4"), 4, "ab"),
-        ] {
+        for (project, trace) in [(None, "a"), (Some("printf p >> ../.git/trace"), "pa")] {
             let local = Local::repository();
             let order = local.order(project, json!([
                 {"id":"z","directory":"app","command":"test -f version; printf a >> ../.git/trace; printf '%05000d\\nTOKEN=synthetic-value\\nfailed' 0; exit 7"},
                 {"id":"a","command":"printf b >> .git/trace; cat .git/trace"}
             ]));
             let answer = check(&local, &order).unwrap();
-            assert_eq!(answer.exit_code, expected);
-            let [first, second] = answer.objective_results.as_slice() else {
-                panic!("expected two runs")
+            assert_eq!(answer.exit_code, 7);
+            assert_eq!(
+                std::fs::read_to_string(local.0.path().join(".git/trace")).unwrap(),
+                trace
+            );
+            let [first] = answer.objective_results.as_slice() else {
+                panic!("expected only the failed command")
             };
             assert_eq!(
                 (first.id.as_str(), first.status, first.exit_code),
@@ -941,11 +975,48 @@ mod objective_tests {
             assert!(first.output.len() <= OBJECTIVE_OUTPUT_BYTES);
             assert!(first.output.contains("[REDACTED]") && first.output.ends_with("failed"));
             assert!(!first.output.contains("synthetic-value"));
-            assert_eq!(
-                (second.id.as_str(), second.status, second.output.as_str()),
-                ("a", ObjectiveStatus::Passed, trace)
-            );
-            assert!(first.seconds > 0.0 && second.seconds > 0.0);
+            assert!(first.seconds > 0.0);
+        }
+    }
+
+    #[test]
+    fn objective_check_reuses_only_equivalent_commands_in_the_same_directory() {
+        let local = Local::repository();
+        let order = local.order(
+            Some("pwd"),
+            json!([
+                {"id":"app","directory":"app/.","command":" pwd "},
+                {"id":"root","command":"pwd"},
+                {"id":"again","directory":".","command":"pwd"}
+            ]),
+        );
+        let answer = check(&local, &order).unwrap();
+        let [app, root, again] = answer.objective_results.as_slice() else {
+            panic!()
+        };
+        assert_eq!(app.output, "covered by project.task_check");
+        assert_eq!(root.output.trim(), local.0.path().to_str().unwrap());
+        assert_eq!(again.output, "covered by root");
+        assert_eq!((app.seconds, again.seconds), (0.0, 0.0));
+
+        let script = "monorepo/task-check.sh";
+        assert_eq!(
+            super::command_key("exec bash ./monorepo/task-check.sh", true),
+            script
+        );
+        assert_ne!(
+            super::command_key("./monorepo/task-check.sh", false),
+            script
+        );
+        for other in [
+            "X=1 monorepo/task-check.sh",
+            "monorepo/task-check.sh --plan",
+            "monorepo/task-check.sh 'arg'",
+            "monorepo/task-check.sh && true",
+            "monorepo/task-check.sh; true",
+            "monorepo/task-check.sh | cat",
+        ] {
+            assert_ne!(super::command_key(other, true), script);
         }
     }
 

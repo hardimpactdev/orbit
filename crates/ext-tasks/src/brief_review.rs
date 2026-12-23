@@ -451,6 +451,32 @@ mod tests {
     }
 
     #[laravel::test(app = crate::workflow::wake_tests::app)]
+    async fn task_objective_lint_uses_the_current_project_setting(_app: Application) {
+        project().await;
+        let body = json!({
+            "project_id":1, "title":"Search",
+            "brief":"## Problem\n- Empty search\n## Expected outcome\n- No matches\n## Guardrails\n- Keep filters",
+            "objectives":[{"id":"tests","position":1,"title":"Test","verify_command":"cargo test --workspace"}]
+        });
+        let task = create(body).await;
+        assert_eq!(
+            tasks::show(task).await.unwrap()["todo_readiness"]["ready"],
+            true
+        );
+        crate::check::set_command(1, &json!("monorepo/task-check.sh"))
+            .await
+            .unwrap();
+        assert_eq!(
+            tasks::show(task).await.unwrap()["todo_readiness"]["ready"],
+            false
+        );
+        let refusal = tasks::update(task, &json!({"status":"todo"}))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, "tasks.brief_invalid");
+    }
+
+    #[laravel::test(app = crate::workflow::wake_tests::app)]
     async fn task_objective_brief_version_and_proof_lint(_app: Application) {
         project().await;
         let brief = "## Problem\n- Empty search\n## Expected outcome\n- No matches\n## Guardrails\n- Keep existing filters";
@@ -469,7 +495,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated["todo_readiness"]["ready"], true);
-        tasks::check_todo(&tasks::find(task).await.unwrap()).unwrap();
+        tasks::check_todo(&tasks::find(task).await.unwrap())
+            .await
+            .unwrap();
         approve_for_test(task).await;
         tasks::update(task, &json!({"objectives":[b,a]}))
             .await

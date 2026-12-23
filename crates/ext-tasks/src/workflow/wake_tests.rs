@@ -5697,7 +5697,9 @@ async fn task_family_fixed_guard_denies_promotion_and_only_refused_request_resel
 }
 
 #[laravel::test(app = app)]
-async fn objective_check_dispatches_checked_commands_and_repairs_a_false_pass(_app: Application) {
+async fn objective_check_dispatches_checked_commands_and_repairs_the_failed_prefix(
+    _app: Application,
+) {
     let mut group = task_with_instance().await;
     group.objectives = Some(serde_json::from_value(json!([
         {"id":"last","position":3,"title":"Lint","verify_command":"lint","checked":true},
@@ -5777,7 +5779,7 @@ async fn task_objective_upgrade_never_drops_an_unconvertible_check(_app: Applica
         AttentionReason::CheckFailed
     );
     assert!(!repair_allows_merge(group.id, &commit(HEAD)).await.unwrap());
-    assert!(tasks::check_todo(&group).is_err());
+    assert!(tasks::check_todo(&group).await.is_err());
 }
 
 async fn check_failing_objectives(group: &Row, last: Value) {
@@ -5791,10 +5793,9 @@ async fn check_failing_objectives(group: &Row, last: Value) {
     let fake = fake("awake").await;
     let host = fake.host();
     fake.check_results.lock().unwrap().push_back(Ok(serde_json::from_value(json!({
-        "exit_code":0,"output":"","report":{"status":"passed","exit_code":0},
+        "exit_code":7,"output":"",
         "objective_results":[
-            {"id":"first","status":"failed","exit_code":7,"output":"TOKEN=synthetic-secret\nfailed test","seconds":0.25},
-            {"id":"last","status":"passed","exit_code":0,"output":"ok","seconds":0.1}
+            {"id":"first","status":"failed","exit_code":7,"output":"TOKEN=synthetic-secret\nfailed test","seconds":0.25}
         ]
     })).unwrap()));
     let gate = Arc::new(tokio::sync::Notify::new());
@@ -5828,12 +5829,12 @@ async fn check_failing_objectives(group: &Row, last: Value) {
     assert_eq!(check["status"], "failed");
     assert_eq!(check["exit_code"], 7);
     assert_eq!(check["kind"], "command");
-    assert_eq!(check["objective_results"][1]["id"], "last");
+    assert_eq!(check["objective_results"].as_array().unwrap().len(), 1);
     assert!(check["report"].is_null());
     assert!(!check.to_string().contains("synthetic-secret"));
     let prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
     assert!(
         prompt.contains("Objective first: failed, exit code 7") && prompt.contains("failed test")
     );
-    assert!(prompt.contains("Objective last: passed") && !prompt.contains("synthetic-secret"));
+    assert!(!prompt.contains("Objective last: passed") && !prompt.contains("synthetic-secret"));
 }
