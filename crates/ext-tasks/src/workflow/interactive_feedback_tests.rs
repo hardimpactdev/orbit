@@ -1088,7 +1088,9 @@ async fn task_objective_upgrade_settles_legacy_delivery_on_one_fresh_reminder(_a
     assert!(reviewer.starts_with(rpc::REVIEW_THREAD));
     let review_id = fake.request_ids.lock().unwrap()[2].to_string();
     settle_receipt(&fake, &reviewer, "run-3", &review_id, &checkout_approval()).await;
-    observe_ci(task, &commit(NEW), true, None).await.unwrap();
+    observe_ci(task, &commit(NEW), CiOutcome::Green, None)
+        .await
+        .unwrap();
     assert!(
         tasks::transaction(join(task, &commit(NEW), None))
             .await

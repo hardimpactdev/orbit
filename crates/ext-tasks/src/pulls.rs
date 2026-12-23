@@ -19,7 +19,7 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use crate::github::{
-    CheckRun, CommitStatus, Error, PullRequest, QueueState, Refresh, RepositoryClient,
+    CheckRun, CommitStatus, DraftState, Error, PullRequest, QueueState, Refresh, RepositoryClient,
 };
 
 mod reactive;
@@ -505,20 +505,23 @@ async fn restore_draft(
     {
         return Err(outside_task());
     }
-    change_draft(&repository, &pull, true).await.map(drop)
+    change_draft(&repository, &pull, DraftState::Draft)
+        .await
+        .map(drop)
 }
 
 async fn change_draft(
     repository: &Repository,
     pull: &PullRequest,
-    draft: bool,
+    target: DraftState,
 ) -> HostResult<PullRequest> {
+    let draft = target == DraftState::Draft;
     if pull.draft == draft {
         return Ok(pull.clone());
     }
     repository
         .github
-        .set_draft(pull, draft)
+        .set_draft(pull, target)
         .await
         .map_err(github_error)?;
     let after = repository.pull(pull.number).await?;

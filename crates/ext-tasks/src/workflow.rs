@@ -285,11 +285,17 @@ struct ReviewRounds {
     held: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum CiOutcome {
+    Green,
+    Red,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Draft {
     pub head: Commit,
     pub needs_evidence: bool,
-    pub ci: Option<bool>,
+    pub ci: Option<CiOutcome>,
     pub reviewed: bool,
     /// Once Ready, a human converting the PR back to draft is an explicit hold.
     #[serde(default)]
@@ -3021,7 +3027,7 @@ pub(crate) async fn ready(task: i64, head: &Commit) -> HostResult<()> {
         .review
         .draft
         .as_mut()
-        .filter(|d| d.head == *head && d.reviewed && d.ci == Some(true))
+        .filter(|d| d.head == *head && d.reviewed && d.ci == Some(CiOutcome::Green))
     else {
         return Err(stale_check());
     };
@@ -3034,7 +3040,7 @@ pub(crate) async fn ready(task: i64, head: &Commit) -> HostResult<()> {
 pub(crate) async fn observe_ci(
     task: i64,
     head: &Commit,
-    green: bool,
+    outcome: CiOutcome,
     evidence: Option<&str>,
 ) -> HostResult<()> {
     let Some(mut workflow) = store::workflow(task).await? else {
@@ -3068,10 +3074,10 @@ pub(crate) async fn observe_ci(
             head.as_str()
         );
         draft.needs_evidence = false;
-    } else if draft.ci == Some(green) {
+    } else if draft.ci == Some(outcome) {
         return Ok(());
     }
-    draft.ci = Some(green);
+    draft.ci = Some(outcome);
     store::save(task, &workflow).await
 }
 
@@ -3084,12 +3090,16 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
     let Some(mut workflow) = store::workflow(task).await? else {
         return Ok(false);
     };
-    let Some(draft) = workflow
-        .review
-        .draft
-        .take()
-        .filter(|d| d.head == *head && d.reviewed && d.ci == Some(red.is_none()))
-    else {
+    let Some(draft) = workflow.review.draft.take().filter(|d| {
+        d.head == *head
+            && d.reviewed
+            && d.ci
+                == Some(if red.is_none() {
+                    CiOutcome::Green
+                } else {
+                    CiOutcome::Red
+                })
+    }) else {
         return Ok(false);
     };
     let group = tasks::find(task).await?;

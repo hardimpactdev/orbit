@@ -861,13 +861,13 @@ async fn task_objective_hosted_review_waits_for_exact_evidence_even_when_red(_ap
     tasks_store::save(&group, Utc::now()).await.unwrap();
     let task = group.id;
     let head = publish_checked(task, 1).await;
-    observe_ci(task, &sha(2), true, Some("stale"))
+    observe_ci(task, &sha(2), CiOutcome::Green, Some("stale"))
         .await
         .unwrap();
-    observe_ci(task, &head, false, None).await.unwrap();
+    observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
     assert!(!dispatch_pending(task).await.unwrap());
     for _ in 0..2 {
-        observe_ci(task, &head, false, Some("tests failed in job 42"))
+        observe_ci(task, &head, CiOutcome::Red, Some("tests failed in job 42"))
             .await
             .unwrap();
     }
@@ -879,9 +879,14 @@ async fn task_objective_hosted_review_waits_for_exact_evidence_even_when_red(_ap
     assert!(join(task, &head, Some("tests failed")).await.unwrap());
     let next = publish_checked(task, 2).await;
     assert!(!dispatch_pending(task).await.unwrap());
-    observe_ci(task, &next, true, Some("tests passed in job 43"))
-        .await
-        .unwrap();
+    observe_ci(
+        task,
+        &next,
+        CiOutcome::Green,
+        Some("tests passed in job 43"),
+    )
+    .await
+    .unwrap();
     review(task, "green", &approval_of(&next)).await;
     assert!(join(task, &next, None).await.unwrap());
     assert!(flagged(task).await.is_none());
@@ -896,7 +901,7 @@ async fn publication_tests_join_both_orders_once_and_stop_after_two_repairs(_app
         assert!(dispatch_pending(task).await.unwrap());
         let red = Some("CI regression");
         if n == 1 {
-            observe_ci(task, &head, false, None).await.unwrap();
+            observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
             assert!(!join(task, &head, red).await.unwrap());
         }
         review(
@@ -907,7 +912,7 @@ async fn publication_tests_join_both_orders_once_and_stop_after_two_repairs(_app
         .await;
         if n != 1 {
             assert!(!join(task, &head, red).await.unwrap());
-            observe_ci(task, &head, false, None).await.unwrap();
+            observe_ci(task, &head, CiOutcome::Red, None).await.unwrap();
         }
         assert!(!join(task, &sha(99), red).await.unwrap());
         assert_eq!(join(task, &head, red).await.unwrap(), n < 3);

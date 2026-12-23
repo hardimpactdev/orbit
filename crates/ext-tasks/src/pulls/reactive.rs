@@ -531,7 +531,12 @@ async fn candidate(
     {
         return Ok(None);
     }
-    crate::workflow::observe_ci(task, head, ci.green, evidence.as_deref()).await?;
+    let outcome = if ci.green {
+        crate::workflow::CiOutcome::Green
+    } else {
+        crate::workflow::CiOutcome::Red
+    };
+    crate::workflow::observe_ci(task, head, outcome, evidence.as_deref()).await?;
     if draft.needs_evidence {
         crate::workflow::dispatch_with_host(host, task).await?;
     }
@@ -580,7 +585,7 @@ async fn candidate(
         }
         return Err(refusal);
     }
-    let ready = super::change_draft(repository, &live, false).await?;
+    let ready = super::change_draft(repository, &live, super::DraftState::Ready).await?;
     crate::workflow::ready(task, head).await?;
     Ok(Some(ready))
 }

@@ -186,7 +186,9 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     let lock = host.lock(TASKS, &red.task.to_string()).await?;
     let joining = crate::workflow::draft(red.task)
         .await?
-        .is_some_and(|draft| draft.head == *red.head && draft.ci == Some(false));
+        .is_some_and(|draft| {
+            draft.head == *red.head && draft.ci == Some(crate::workflow::CiOutcome::Red)
+        });
     let admits = published(&*host, &*reviews, &red).await?
         && (joining || reviews.admits_feedback(red.task, &feedback).await?);
     drop(lock);

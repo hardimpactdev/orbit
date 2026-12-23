@@ -80,6 +80,15 @@ impl fmt::Debug for Refresh {
     }
 }
 
+/// The requested GitHub pull request state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftState {
+    /// Keep a revision out of review and merge admission.
+    Draft,
+    /// Mark a verified draft ready for review.
+    Ready,
+}
+
 /// A client for one repository. The caller supplies the installation token minted by the Gateway's GitHub App. Clones
 /// share the token, so a token replaced after GitHub refused it serves every later call.
 #[derive(Debug, Clone)]
@@ -435,15 +444,7 @@ impl RepositoryClient {
     ///
     /// # Errors
     /// Refuses a missing payload, different head or unexpected draft status.
-    pub async fn set_draft(&self, pull: &PullRequest, draft: bool) -> Result<()> {
-        if pull.draft == draft {
-            return Ok(());
-        }
-        let query = if draft {
-            "mutation Draft($id: ID!) { change: convertPullRequestToDraft(input:{pullRequestId:$id}) { pullRequest { headRefOid isDraft } } }"
-        } else {
-            "mutation Ready($id: ID!) { change: markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { headRefOid isDraft } } }"
-        };
+    pub async fn set_draft(&self, pull: &PullRequest, target: DraftState) -> Result<()> {
         #[derive(Deserialize)]
         struct Data {
             change: Change,
@@ -459,6 +460,15 @@ impl RepositoryClient {
             head_ref_oid: String,
             is_draft: bool,
         }
+        let draft = target == DraftState::Draft;
+        if pull.draft == draft {
+            return Ok(());
+        }
+        let query = if draft {
+            "mutation Draft($id: ID!) { change: convertPullRequestToDraft(input:{pullRequestId:$id}) { pullRequest { headRefOid isDraft } } }"
+        } else {
+            "mutation Ready($id: ID!) { change: markPullRequestReadyForReview(input:{pullRequestId:$id}) { pullRequest { headRefOid isDraft } } }"
+        };
         let body = QueueRequest {
             query,
             variables: QueueVariables { id: &pull.node_id },
