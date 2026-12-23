@@ -247,8 +247,12 @@ pub(crate) async fn upgrade(tx: &mut laravel::db::Transaction<'_>) -> laravel::R
     )
     .statement()
     .await?;
+    // A previous reminder could not have shown the parent checklist. Allow one
+    // fresh reminder, without changing the saved prompt, dispatch or handoffs.
+    // Detaching the source below prevents a second upgrade resetting the limit.
     tx.query(
-        "UPDATE task_workflows AS w SET state=json_set(state,'$.work',w.task_id,'$.feedback_source',f.source)
+        "UPDATE task_workflows AS w SET state=json_set(
+             json_replace(state,'$.step.Agent.nudged',json('false')),'$.work',w.task_id,'$.feedback_source',f.source)
          FROM task_feedback_fixups f JOIN tasks s ON s.id=f.subtask_id JOIN tasks t ON t.id=f.task_id
          WHERE w.task_id=f.task_id AND s.parent_id=t.id AND t.status IN ('running','reviewing')
          AND json_valid(w.state) AND json_extract(w.state,'$.work')=s.id AND s.status IN ('running','reviewing')

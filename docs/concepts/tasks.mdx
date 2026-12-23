@@ -222,6 +222,8 @@ For a CI failure, Hub includes bounded, redacted GitHub Actions log excerpts in 
 
 Hub saves the prompt when it queues the turn. Resending a pending turn preserves its policy and evidence exactly, including prompts saved without a policy block. A new role prompt uses the current rules. Interactive [follow-ups](/api/task/turn) and receipt reminders continue the same thread without repeating the policy. Each dispatch has one receipt handoff.
 
+The receipt reminder lists the task objectives in order and explains what evidence the agent must provide. If a repair began with only its own criteria, the agent gets one reminder with the task objectives and a fresh handoff ID. The agent can correct the receipt in the same conversation without repeating the implementation.
+
 ## Interactive tasks
 
 Opt a task into interactive mode by setting `mode: interactive` on [`task:create`](/api/task/create) (or [`task:update`](/api/task/update) while in `backlog`). An interactive task with a macOS runner on the task or its Project always starts on that runner and never falls back to a Linux Instance. Without one, a web-serving Project's interactive task starts on Linux with a private preview. Any other Project is refused (`422 tasks.macos_runner_required`).

@@ -198,6 +198,7 @@ sequenceDiagram
   %%> - the watchdog allows 30 minutes without progress for live runs and unsettled background work. Command output, output file growth, changes to durable work and child thread progress reset the timer when Conn reports them, even if thread counts and the Git diff stay flat
   %%> - every turn's prompt names its handoff ID, the dispatch's Conn request ID, and the receipt instructions for its role; after the work settles, the Gateway reads the receipt from the node under the step's handoff IDs, newest first, one exact file per call; the 5-minute watchdog decides a settle the Gateway missed the same way (see `task/park-and-wake`)
   %%> - the one nudge and the `missing_receipt` message say why the receipt was unusable, with its ID: missing, invalid JSON or a field error, too large, or a review of another commit (both SHAs)
+  %%> - the reminder gives the same conversation the ordered task objectives, evidence instructions for its role and a fresh handoff ID. A repair already in progress gets one such reminder if its earlier instructions lacked the task objectives
   Note over G,D: Round count and rejected commit<br/>kept across a nudge · task:start · Gateway restart
   %%> What it does:
   %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the count and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other

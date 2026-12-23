@@ -937,6 +937,203 @@ async fn task_objective_upgrade_adopts_an_already_dispatched_repair_once(_app: A
     assert_eq!(turns(&fake), 1);
 }
 
+/// Dispatch with the pre-cutover prompt, then restore the child scope and its
+/// parent's stored command before the Gateway restarts.
+async fn dispatched_legacy_repair(fake: &Arc<Fake>, role: Role) -> (i64, String, String) {
+    let mut group = task_with_instance().await;
+    let task = group.id;
+    publication(task, HEAD).await;
+    group.objectives = None;
+    let candidate = (role == Role::Reviewer).then(|| commit(NEW));
+    let mut workflow = queue(&group, role, candidate, "Repair checkout.")
+        .await
+        .unwrap();
+    workflow.feedback_base = Some(commit(HEAD));
+    let Step::Agent(active) = &mut workflow.step else {
+        unreachable!()
+    };
+    let agent = active.id;
+    let Turn::Pending {
+        prompt: Some(prompt),
+        ..
+    } = &mut active.turn
+    else {
+        unreachable!()
+    };
+    *prompt = format!(
+        "Repair checkout.\n\nTask: Work\nFix checkout\n\nSubtask: Repair\nFix checkout\n\nDeliverables:\n{}\n",
+        review_only()
+    );
+    store::save(task, &workflow).await.unwrap();
+    dispatch_with_host(&fake.host(), task).await.unwrap();
+    let thread = thread_of(task).await;
+    let first = fake.request_ids.lock().unwrap()[0].to_string();
+    let original = fake.prompts.lock().unwrap()[0].clone();
+    assert!(original.contains("github-feedback") && original.contains(&first));
+    assert!(!original.contains("checkout-tests") && !original.contains("objective_evidence"));
+    let status = if role == Role::Reviewer {
+        // The reviewer already used the old reminder before the upgrade.
+        let mut saved = store::workflow(task).await.unwrap().unwrap();
+        let Step::Agent(active) = &mut saved.step else {
+            unreachable!()
+        };
+        active.nudged = true;
+        active.queue_prompt(format!("Write the review receipt for {NEW} now."));
+        store::save(task, &saved).await.unwrap();
+        dispatch_with_host(&fake.host(), task).await.unwrap();
+        "reviewing"
+    } else {
+        "running"
+    };
+    let child = legacy_repair(task, status, review_only()).await;
+    tasks_store::sql("UPDATE task_agents SET scope='per_subtask', scope_id=?2 WHERE id=?1")
+        .unwrap()
+        .bind(agent)
+        .bind(child)
+        .statement()
+        .await
+        .unwrap();
+    let commands = json!([{"id":"checkout-tests","type":"command","description":"Verify checkout",
+        "command":"test -f cart","directory":"shop"}]);
+    tasks_store::sql("UPDATE tasks SET deliverables=?2 WHERE id=?1")
+        .unwrap()
+        .bind(task)
+        .bind(commands.to_string())
+        .statement()
+        .await
+        .unwrap();
+    let mut before = json!(store::workflow(task).await.unwrap().unwrap().step);
+    if role == Role::Reviewer {
+        assert_eq!(before["Agent"]["nudged"], true);
+        before["Agent"]["nudged"] = json!(false);
+    }
+    let sent = turns(fake);
+    upgrade_twice().await;
+    let adopted = store::workflow(task).await.unwrap().unwrap();
+    assert_eq!(json!(adopted.step), before);
+    assert_eq!(adopted.feedback_source.as_deref(), Some("review:9"));
+    assert_eq!(adopted.feedback_base, Some(commit(HEAD)));
+    dispatch_feedback(&*fake.host(), task).await.unwrap();
+    assert_eq!(turns(fake), sent);
+    (task, thread, first)
+}
+
+fn checkout_approval() -> Value {
+    json!({"verdict":"approved","commit":NEW,"blocking_findings":[],
+        "title":"Checkout","body":"Fixed the cart.",
+        "objective_evidence":[{"id":"checkout-tests","evidence":"Checked the cart."}]})
+}
+
+async fn settle_receipt(fake: &Arc<Fake>, thread: &str, run: &str, handoff: &str, receipt: &Value) {
+    Box::pin(end_turn(
+        fake,
+        thread,
+        run,
+        &[(handoff, ReceiptFile::Present(receipt.to_string()))],
+    ))
+    .await;
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_settles_legacy_delivery_on_one_fresh_reminder(_app: Application) {
+    let fake = fake("awake").await;
+    let (task, thread, first) = Box::pin(dispatched_legacy_repair(&fake, Role::Implementer)).await;
+    let mut delivery =
+        json!({"candidate_commit":NEW,"check_results":[],"verification_summary":"Fixed checkout."});
+    settle_receipt(&fake, &thread, "run-1", &first, &delivery).await;
+    assert_eq!(turns(&fake), 2);
+    assert_eq!(thread_of(task).await, thread);
+    assert_eq!(fake.check_operations(), Vec::<Uuid>::new());
+    assert!(!store::has_handoffs(task).await.unwrap());
+    let reminder = fake.prompts.lock().unwrap()[1].clone();
+    let second = handoff_in(&reminder);
+    assert_ne!(first, second);
+    assert!(reminder.contains(&first));
+    crate::objective::run_upgrade().await;
+    let saved = store::workflow(task).await.unwrap().unwrap();
+    assert!(
+        matches!(saved.step, Step::Agent(active) if active.nudged && active.handoffs == [first.as_str(), second.as_str()])
+    );
+    for text in [
+        "checkout-tests",
+        "Verify checkout",
+        "test -f cart",
+        "shop",
+        "objective_evidence",
+        "nonblank evidence",
+        "delivery receipt",
+    ] {
+        assert!(reminder.contains(text), "{text}");
+    }
+    assert!(!reminder.contains("Repair checkout."));
+    assert_eq!(fixups(task).await, [("review:9".into(), false, false)]);
+    fake.check_results
+        .lock()
+        .unwrap()
+        .push_back(Ok(serde_json::from_value(json!({
+            "exit_code":0,"output":"ok","objective_results":[
+                {"id":"checkout-tests","status":"passed","exit_code":0,"output":"ok","seconds":0.1}]
+        }))
+        .unwrap()));
+    delivery["objective_evidence"] =
+        json!([{"id":"checkout-tests","evidence":"Restored the cart."}]);
+    settle_receipt(&fake, &thread, "run-2", &second, &delivery).await;
+    settle(&fake).await;
+    assert_eq!(fake.check_operations().len(), 1);
+    let calls = fake.check_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].candidate, commit(NEW));
+    assert_eq!(calls[0].objectives[0].id, "checkout-tests");
+    let reviewer = thread_of(task).await;
+    assert!(reviewer.starts_with(rpc::REVIEW_THREAD));
+    let review_id = fake.request_ids.lock().unwrap()[2].to_string();
+    settle_receipt(&fake, &reviewer, "run-3", &review_id, &checkout_approval()).await;
+    assert_eq!(
+        approved_review(task).await.unwrap().unwrap().commit,
+        commit(NEW)
+    );
+    assert_eq!(fixups(task).await, [("review:9".into(), false, true)]);
+    assert_eq!(
+        record_feedback(task, review_comment(9)).await.unwrap(),
+        FeedbackAdmission::Ignored
+    );
+    dispatch_feedback(&*fake.host(), task).await.unwrap();
+    assert_eq!(turns(&fake), 3);
+    assert_eq!(tasks_store::subtasks(task).await.unwrap().len(), 1);
+    assert!(tasks::find(task).await.unwrap().attention.is_none());
+}
+
+#[laravel::test(app = app)]
+async fn task_objective_upgrade_reminds_a_legacy_reviewer_on_the_same_commit(_app: Application) {
+    let fake = fake("awake").await;
+    let (task, thread, first) = Box::pin(dispatched_legacy_repair(&fake, Role::Reviewer)).await;
+    let mut old = checkout_approval();
+    old.as_object_mut().unwrap().remove("objective_evidence");
+    assert_eq!(turns(&fake), 2);
+    let prior = fake.request_ids.lock().unwrap()[1].to_string();
+    settle_receipt(&fake, &thread, "run-2", &prior, &old).await;
+    assert_eq!(turns(&fake), 3);
+    assert_eq!(thread_of(task).await, thread);
+    let reminder = fake.prompts.lock().unwrap()[2].clone();
+    for text in [
+        NEW,
+        "checkout-tests",
+        "Independently assess",
+        "objective_evidence",
+        "orbit_review_receipt",
+    ] {
+        assert!(reminder.contains(text), "{text}");
+    }
+    assert!(!should_publish(task).await.unwrap());
+    let fresh = fake.request_ids.lock().unwrap()[2].to_string();
+    assert_ne!(first, fresh);
+    assert_ne!(prior, fresh);
+    settle_receipt(&fake, &thread, "run-3", &fresh, &checkout_approval()).await;
+    assert_eq!(fixups(task).await, [("review:9".into(), false, true)]);
+    assert_eq!(turns(&fake), 3);
+    assert_eq!(fake.check_operations(), Vec::<Uuid>::new());
+}
+
 /// Restore the pre-cutover representation, including the work that owns the verdict.
 /// The parent's command passes, so a child-only check must not disappear behind it.
 async fn legacy_repair(task: i64, status: &str, criteria: Value) -> i64 {

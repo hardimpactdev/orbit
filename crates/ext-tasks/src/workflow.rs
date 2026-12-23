@@ -2485,9 +2485,13 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             let commit = active.candidate.as_ref().map_or_else(String::new, |sha| {
                 format!(" The review must name commit {}.", sha.as_str())
             });
-            // Dispatch binds the reminder to its own handoff.
+            // An adopted repair's original prompt may only name the child's criteria.
+            // Give the new handoff the same checklist and evidence rules as a fresh turn.
+            let group = tasks::find(task).await?;
+            let items = crate::objective::require(group.objectives.as_deref())?;
+            let checklist = context::objectives(items, active.candidate.as_ref());
             active.queue_prompt(format!(
-                "Your turn ended without a valid {required} receipt: {diagnosis}.{commit} Write the receipt for this turn now."
+                "Your turn ended without a valid {required} receipt: {diagnosis}.{commit} Write the receipt for this turn now.\n\n{checklist}"
             ));
         }
         Transition::MissingReceipt(diagnosis) => {
