@@ -10,7 +10,7 @@ const { jobs } = workflow;
 test("matching product changes select a single hosted build and image for all proof jobs", () => {
   const events = workflow.on;
   expect(events.push.branches).toEqual(["main"]);
-  expect(events.push.paths).toEqual(events.pull_request.paths);
+  expect(events.push.paths).toContain("crates/**");
   expect(events).not.toHaveProperty("merge_group");
   const matches = (file: string) => events.push.paths.some((path: string) => new Bun.Glob(path).match(file));
   for (const path of ["crates/agent/src/main.rs", "Cargo.toml", "Cargo.lock", "proofs/lib/world.ts"])
@@ -31,6 +31,40 @@ test("matching product changes select a single hosted build and image for all pr
   }
   const cache = jobs.build.steps.find((s: any) => s.uses?.startsWith("Swatinem/rust-cache@"));
   expect(cache.with["save-if"]).toBe("${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}");
+});
+
+test("pull requests select proof inputs without triggering on unrelated changes", () => {
+  const paths = workflow.on.pull_request.paths.map((path: string) => new Bun.Glob(path));
+  const matches = (file: string) => paths.some((path: Bun.Glob) => path.match(file));
+  for (const file of [
+    "proofs/lib/world.ts",
+    ".github/workflows/proofs-spike.yml",
+    "crates/firewall/src/rules.rs",
+    "crates/gateway-nodes/src/operations/firewall.rs",
+    "crates/gateway-instances/src/operations/production.rs",
+    "crates/gateway-instances/src/operations/transfer.rs",
+    "crates/agent/src/executor/firewall.rs",
+    "crates/agent/src/executor/instance/release/flow.rs",
+    "crates/agent/src/executor/instance/transfer.rs",
+    "crates/gateway/src/api/gateway_releases.rs",
+    "crates/gateway/src/gateway_release/swap.rs",
+    "dev/fanout/fanout-slots.sh",
+    "docs/flows/firewall-rule/create.mmd",
+    "docs/flows/firewall-rule/destroy.mmd",
+    "docs/flows/gateway/release-deploy.mmd",
+    "docs/flows/instance/deploy-production.mmd",
+    "docs/flows/instance/transfer.mmd",
+  ]) expect(matches(file), file).toBe(true);
+  for (const file of ["crates/ext-tasks/src/lib.rs", "crates/ext-conn/src/lib.rs", "Cargo.toml", "Cargo.lock", "docs/index.mdx"])
+    expect(matches(file), file).toBe(false);
+});
+
+test("every checkout and the candidate build use the workflow commit", () => {
+  expect(workflow.env.ORBIT_GATEWAY_BUILD_COMMIT).toBe("${{ github.sha }}");
+  for (const { steps } of Object.values<any>(jobs)) {
+    const checkout = steps.find((s: any) => s.uses?.startsWith("actions/checkout@"));
+    expect(checkout.with.ref).toBe("${{ github.sha }}");
+  }
 });
 
 test("each proof compares its receipt with the chart declared in record", () => {
