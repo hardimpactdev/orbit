@@ -1,5 +1,5 @@
 import Foundation
-@testable import OrbitApp
+@testable import Orbit
 import OrbitCore
 import ServiceManagement
 import Testing
@@ -21,7 +21,7 @@ private func identity(
         resolvedPath: resolved,
         bundleIdentifier: bundleIdentifier,
         resolvedParts: parts ?? [
-            "Contents/MacOS/OrbitApp": "\(base)/Contents/MacOS/OrbitApp",
+            "Contents/MacOS/Orbit": "\(base)/Contents/MacOS/Orbit",
             "Contents/MacOS/orbit-agent": "\(base)/Contents/MacOS/orbit-agent",
             "Contents/Library/LaunchDaemons/dev.hardimpact.orbit-agent.plist":
                 "\(base)/Contents/Library/LaunchDaemons/dev.hardimpact.orbit-agent.plist",
@@ -44,7 +44,7 @@ private final class ServiceFixture {
     var socketAppearsAfterRegistration: Bool
     var external: Bool
     var bundle: AppBundleIdentity
-    var agentSignature: TechnicianSignatureResult
+    var agentSignature: AgentSignatureResult
     var serviceStatus: SMAppService.Status = .notRegistered
     var statusAfterRegister: SMAppService.Status = .enabled
     var registerError: (any Error)?
@@ -59,7 +59,7 @@ private final class ServiceFixture {
 
     init(socketUp: Bool = false, socketAppearsAfterRegistration: Bool = true,
          external: Bool = false, bundle: AppBundleIdentity = identity(),
-         agentSignature: TechnicianSignatureResult = .valid) {
+         agentSignature: AgentSignatureResult = .valid) {
         self.socketUp = socketUp
         self.socketAppearsAfterRegistration = socketAppearsAfterRegistration
         self.external = external
@@ -138,7 +138,7 @@ private func message(of error: any Error) -> String {
 
     let refused: [(String, AppBundleIdentity)] = [
         ("workspace build", identity(path: "/srv/workspace/apps/macos/dist/Orbit.app")),
-        ("SwiftPM build dir", identity(path: "/srv/workspace/apps/macos/.build/debug/OrbitApp")),
+        ("SwiftPM build dir", identity(path: "/srv/workspace/apps/macos/.build/debug/Orbit")),
         ("user Applications", identity(path: NSHomeDirectory() + "/Applications/Orbit.app")),
         ("renamed copy", identity(path: "/Applications/Orbit 2.app")),
         ("translocated", identity(path: "/private/var/folders/x/AppTranslocation/ABC/d/Orbit.app")),
@@ -221,7 +221,7 @@ private func managedInstallWithoutSocketWaitsAndNeverRegisters(action: Action) a
                 try await action.run(state)
                 Issue.record("\(action) should wait for the managed agent, then fail")
             } catch {
-                #expect(message(of: error).contains("externally managed dev.hardimpact.orbit-agent"))
+                #expect(message(of: error).contains("externally managed Orbit Agent (dev.hardimpact.orbit-agent)"))
             }
         }
         #expect(fixture.probes > 2, "\(action) should keep probing the socket")
@@ -289,7 +289,7 @@ private func ineligibleCopyWithoutSocketRefusesRepeatedly(action: Action) async 
 @MainActor
 @Test(arguments: Action.allCases)
 private func canonicalInstallWithInvalidBundledAgentSignatureRefusesRepeatedly(action: Action) async throws {
-    let invalidSignatures: [(String, TechnicianSignatureResult)] = [
+    let invalidSignatures: [(String, AgentSignatureResult)] = [
         ("missing binary", .invalid("The bundled orbit-agent binary is missing or not a regular file.")),
         ("ad-hoc signature", .invalid("The bundled orbit-agent signature is ad-hoc; an Apple Developer ID Application signature is required.")),
         ("wrong team", .invalid("The bundled orbit-agent signature TeamIdentifier did not match trusted team TEAMID1234.")),

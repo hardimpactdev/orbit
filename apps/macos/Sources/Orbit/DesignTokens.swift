@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Minimal inlined design tokens, motion curves, toolbar chrome, status spinner, and Heroicons
-/// (20 pt solid) used by `OrbitApp`, matching `DesignKit` so `apps/macos` builds cleanly without
+/// (20 pt solid) used by `Orbit`, matching `DesignKit` so `apps/macos` builds cleanly without
 /// any external local package dependency.
 ///
 /// Heroicons paths are MIT-licensed — Copyright (c) Tailwind Labs, Inc.

@@ -217,7 +217,7 @@ struct OnboardingView: View {
                 icon: .lock,
                 iconColor: .orbitSecondary,
                 title: "Allow Orbit to run in the background",
-                detail: "The Technician runs before you log in, so Orbit can keep this Mac up to date. macOS asks you to allow it in System Settings."
+                detail: "Orbit Agent runs before you log in, so Orbit can keep this Mac up to date. macOS asks you to allow it in System Settings."
             )
             if let actionError {
                 Text(actionError)

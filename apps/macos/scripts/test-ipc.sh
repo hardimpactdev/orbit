@@ -5,9 +5,9 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 package="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/OrbitIPCTests.XXXXXX")"
 trap 'rm -rf "$package"' EXIT
-mkdir -p "$package/Sources/OrbitApp"
+mkdir -p "$package/Sources/Orbit"
 cp -R Sources/OrbitCore "$package/Sources"
-cp Sources/OrbitApp/{DaemonRegistration,DesignTokens,OrbitMark,OrbitState,TechnicianSignature}.swift "$package/Sources/OrbitApp"
+cp Sources/Orbit/{DaemonRegistration,DesignTokens,OrbitMark,OrbitState,AgentSignature}.swift "$package/Sources/Orbit"
 cp -R Tests "$package"
 cat > "$package/Package.swift" <<'SWIFT'
 // swift-tools-version: 6.2
@@ -17,9 +17,9 @@ let package = Package(
     platforms: [.macOS("27.0")],
     targets: [
         .target(name: "OrbitCore"),
-        .target(name: "OrbitApp", dependencies: ["OrbitCore"]),
+        .target(name: "Orbit", dependencies: ["OrbitCore"]),
         .testTarget(name: "OrbitCoreTests", dependencies: ["OrbitCore"]),
-        .testTarget(name: "OrbitAppTests", dependencies: ["OrbitApp"]),
+        .testTarget(name: "OrbitTests", dependencies: ["Orbit"]),
     ]
 )
 SWIFT

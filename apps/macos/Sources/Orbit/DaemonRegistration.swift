@@ -84,7 +84,7 @@ enum RegistrationEligibility: Equatable, Sendable {
 
     static func evaluate(
         _ bundle: AppBundleIdentity,
-        verifyBundledAgent: (String) async -> TechnicianSignatureResult
+        verifyBundledAgent: (String) async -> AgentSignatureResult
     ) async -> RegistrationEligibility {
         let base = evaluate(bundle)
         guard base == .eligible else { return base }
@@ -103,8 +103,8 @@ enum RegistrationEligibility: Equatable, Sendable {
 
     private static func refuse(_ reason: String) -> RegistrationEligibility {
         .refused(
-            "\(reason) Only Orbit installed at \(AppBundleIdentity.canonicalPath) with a Developer ID signed orbit-agent can set up the Technician, so this copy did not register it. "
-                + "If a Technician is already installed on this Mac, make sure it is running, then try again."
+            "\(reason) Only Orbit installed at \(AppBundleIdentity.canonicalPath) with a Developer ID signed orbit-agent can set up Orbit Agent, so this copy did not register it. "
+                + "If Orbit Agent is already installed on this Mac, make sure it is running, then try again."
         )
     }
 }
@@ -115,7 +115,7 @@ struct DaemonEffects {
     var status: () async throws -> AgentStatus
     var externalInstalled: () -> Bool
     var bundle: () -> AppBundleIdentity
-    var verifyBundledAgent: @Sendable (String) async -> TechnicianSignatureResult
+    var verifyBundledAgent: @Sendable (String) async -> AgentSignatureResult
     var serviceStatus: () -> SMAppService.Status
     var register: () throws -> Void
     var openSettings: () -> Void
@@ -130,7 +130,7 @@ struct DaemonEffects {
             bundle: { AppBundleIdentity.current() },
             verifyBundledAgent: { path in
                 await Task.detached {
-                    TechnicianSignatureVerifier.verify(binaryPath: path)
+                    AgentSignatureVerifier.verify(binaryPath: path)
                 }.value
             },
             serviceStatus: { SMAppService.daemon(plistName: plistName).status },

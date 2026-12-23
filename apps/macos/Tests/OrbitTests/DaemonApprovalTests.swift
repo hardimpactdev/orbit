@@ -1,4 +1,4 @@
-@testable import OrbitApp
+@testable import Orbit
 import OrbitCore
 import ServiceManagement
 import Testing
@@ -96,7 +96,7 @@ private func sampleStatus() throws -> AgentStatus {
         )
         Issue.record("expected an external daemon error")
     } catch AgentClientError.daemonError(let message) {
-        #expect(message.contains("externally managed dev.hardimpact.orbit-agent"))
+        #expect(message.contains("externally managed Orbit Agent (dev.hardimpact.orbit-agent)"))
     }
     #expect(approvals == 0)
 }
