@@ -2023,23 +2023,37 @@ class TaskCheckProfile(unittest.TestCase):
             self.assertEqual(log.read_text().splitlines(), ["nextest"])
 
     def test_conn_cargo_flags_preserve_inherited_flags_without_printing_them(self):
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, PATH=folder, RUSTFLAGS="synthetic-private"):
-            for name in ("mold", "ld.mold"):
-                self.assertNotIn("RUSTFLAGS", check.conn_cargo_env())
-                (Path(folder) / name).symlink_to("/bin/true")
-            steps, _ = check.plan(["conn/apps/server/src/main.rs", "conn/crates/conn-orbit/src/lib.rs"],
-                                  graphs=GRAPHS, workspace=WORKSPACE)
-            rust = [s for s in steps if s.group == "conn-core" or s.argv[0] == "tools/check.sh"]
-            self.assertEqual({s.group for s in rust}, {"conn-server", "conn-core"})
-            for step in rust:
-                self.assertEqual(step.env["CARGO_PROFILE_DEV_DEBUG"], "0")
-                self.assertEqual(step.env["CARGO_PROFILE_TEST_DEBUG"], "0")
-                self.assertEqual(step.env["CARGO_INCREMENTAL"], "0")
-                self.assertEqual(step.env["RUSTFLAGS"], f"synthetic-private -C link-arg=-fuse-ld=mold -C link-arg=-B{folder}")
-            with patch.object(check, "run_program", return_value=(0, [])), patch.object(check, "missing_tool", return_value=""):
-                code, out, document = self.strict_run(rust)
-            self.assertEqual(code, 0)
-            self.assertNotIn("synthetic-private", out + json.dumps(document))
+        for tools in ((), ("mold",), ("mold", "ld.mold")):
+            with self.subTest(tools=tools), tempfile.TemporaryDirectory() as folder, \
+                    patch.dict(os.environ, PATH=folder, RUSTFLAGS="synthetic-private"):
+                for name in tools:
+                    (Path(folder) / name).symlink_to("/bin/true")
+                server, _ = check.plan(["conn/apps/server/src/main.rs", "conn/crates/conn-orbit/src/lib.rs"],
+                                       graphs=GRAPHS, workspace=WORKSPACE)
+                fixture, _ = check.plan(["conn/apps/server/fixtures/decode-check/src/lib.rs"],
+                                        graphs=GRAPHS, workspace=WORKSPACE)
+                ffi, _ = check.plan(["conn/crates/conn-ffi/src/lib.rs"], graphs=GRAPHS, workspace=WORKSPACE)
+                rust = [s for s in server if s.group == "conn-core" or s.argv[0] == "tools/check.sh"]
+                self.assertEqual({s.group for s in rust}, {"conn-server", "conn-core"})
+                decode, = [s for s in fixture if s.group == "conn-decode-check"]
+                bindings, = [s for s in ffi if s.label == "UniFFI bindings current"]
+                core_test, = [s for s in ffi if s.group == "conn-core" and s.label == "test"]
+                self.assertEqual(bindings.env, core_test.env)
+                rust.extend([decode, bindings, core_test])
+                for step in rust:
+                    self.assertEqual(step.env["CARGO_PROFILE_DEV_DEBUG"], "0")
+                    self.assertEqual(step.env["CARGO_PROFILE_TEST_DEBUG"], "0")
+                    self.assertEqual(step.env["CARGO_INCREMENTAL"], "0")
+                    if "ld.mold" in tools:
+                        self.assertEqual(step.env["RUSTFLAGS"],
+                                         f"synthetic-private -C link-arg=-fuse-ld=mold -C link-arg=-B{folder}")
+                    else:
+                        self.assertNotIn("RUSTFLAGS", step.env)
+                with patch.object(check, "run_program", return_value=(0, [])), \
+                        patch.object(check, "missing_tool", return_value=""):
+                    code, out, document = self.strict_run(rust)
+                self.assertEqual(code, 0)
+                self.assertNotIn("synthetic-private", out + json.dumps(document))
 
     def test_planning_timing_fits_task_report_limits(self):
         steps = [check.Step("t", "test", ".", ["true"])] * 65

@@ -380,7 +380,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += typescript_steps()
     if sel.decode_check:
         steps.append(Step("conn-decode-check", "decode-check", "conn/apps/server",
-                          ["cargo", "test", "--locked", "--manifest-path", "fixtures/decode-check/Cargo.toml"], {"CARGO_INCREMENTAL": "0"}))
+                          ["cargo", "test", "--locked", "--manifest-path", "fixtures/decode-check/Cargo.toml"], conn_cargo_env()))
     if sel.panels:
         steps += panel_steps(sorted(sel.panels))
     if sel.panel_starter:
@@ -408,7 +408,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += [
             Step("conn-ios", "iOS script tests", "conn", [sys.executable, "-I", "-m", "unittest", "discover", "-s", "apps/ios/scripts", "-p", "test_*.py"]),
             Step("conn-ios", "project references", "conn", [sys.executable, "-I", "apps/ios/scripts/check_project.py"]),
-            Step("conn-ios", "UniFFI bindings current", "conn", ["apps/ios/scripts/ios-bindings.sh", "--check"], {"CARGO_INCREMENTAL": "0"}),
+            Step("conn-ios", "UniFFI bindings current", "conn", ["apps/ios/scripts/ios-bindings.sh", "--check"], conn_cargo_env()),
             Step("conn-ios", "ConnCore.xcframework", "conn", ["apps/ios/scripts/build-core.sh"], needs=mac, kind="platform"),
         ]
     if sel.gateway_inventory:
