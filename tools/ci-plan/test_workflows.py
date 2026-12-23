@@ -570,6 +570,57 @@ class WorkflowTests(unittest.TestCase):
         text = (WORKFLOWS / "ci.yml").read_text()
         self.assertEqual(set(re.findall(r"needs\.plan\.outputs\.(\w+)", text)) - outputs, set())
 
+    def test_screen_helper_steps_follow_the_plan_and_run_serially(self):
+        from test_publishing import evaluate
+        from test_surfaces import documents
+
+        swift = self.jobs["screen-helpers"]
+        self.assertEqual(swift["runs-on"], "xcode-27")
+        self.assertEqual(swift["if"], "contains(fromJSON(needs.plan.outputs.selected || '[]'), 'screen-helpers') "
+                                      "&& needs.plan.outputs.proved != 'true'")
+        self.assertNotIn("strategy", swift)
+        for gate_job in ("verdict", "required"):
+            self.assertIn("screen-helpers", self.jobs[gate_job]["needs"])
+        for name in ("screen_helpers", "compare_screen_helpers"):
+            self.assertEqual(self.jobs["plan"]["outputs"][name], "${{ steps.plan.outputs." + name + " }}")
+        compare, = [s for s in self.jobs["lint"]["steps"] if "check_screen_helpers.py" in s.get("run", "")]
+        self.assertEqual(compare["run"], "python3 monorepo/check_screen_helpers.py")
+        _, checkout, step = swift["steps"]
+        self.assertEqual(checkout, load("macos-ipc.yml")["jobs"]["swift"]["steps"][1])
+        self.assertEqual(step["env"], {"SCREEN_HELPERS": "${{ needs.plan.outputs.screen_helpers }}"})
+        self.assertNotIn("if", step)
+        self.assertNotRegex(step["run"], r"(?<!&)&(?!&)")
+        for item in (compare, step, swift):
+            self.assertNotIn("continue-on-error", item)
+
+        primary, conn = surfaces.SCREEN_HELPER, surfaces.CONN_SCREEN
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            graphs = surfaces.Graphs(documents(root), root)
+            (root / conn).mkdir(parents=True)
+            stub = root / "swift"
+            stub.write_text('#!/bin/sh\necho "$@" >> calls\nif [ "$3" = "$FAIL" ]; then exit 7; fi\n')
+            stub.chmod(0o755)
+            for packages in ([], [primary], [conn], [primary, conn]):
+                paths = {p + "/Package.swift" for p in packages} or {"apps/remote-control/src/main.rs"}
+                selection = surfaces.select(paths, root, graphs)
+                outputs = selection.conn_jobs()
+                self.assertEqual(evaluate(compare["if"], {
+                    "needs.plan.outputs.compare_screen_helpers": json.dumps(outputs["compare_screen_helpers"])
+                }), bool(packages))
+                self.assertEqual("screen-helpers" in selection.jobs(), bool(packages))
+                if not packages:
+                    continue
+                # Exercise the actual shell, including a failure before a later package passes.
+                for fail in ["", *packages]:
+                    calls = root / "calls"
+                    calls.write_text("")
+                    run = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, capture_output=True, text=True,
+                                         env={"PATH": f"{root}:/usr/bin:/bin", "FAIL": fail,
+                                              "SCREEN_HELPERS": outputs["screen_helpers"]})
+                    self.assertEqual(run.returncode, 7 if fail else 0, run.stderr)
+                    self.assertEqual(calls.read_text().splitlines(), [f"test --package-path {p}" for p in packages])
+
     def test_swift_ipc_static_php_and_nightly_run_through_ci_only(self):
         from test_publishing import evaluate
         # Swift IPC: a called workflow, required through ci.yml's plan and verdicts; no own trigger.
@@ -615,7 +666,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["nats_shards"], "${{ steps.plan.outputs.nats_shards }}")
         # A selected macos-ipc or tooling job that is missing, skipped, cancelled or failed fails both
         # verdicts, for pull requests and merge groups alike; only success passes.
-        for selected in (["macos-ipc"], ["tooling"], ["rust"]):
+        for selected in (["macos-ipc"], ["screen-helpers"], ["tooling"], ["rust"]):
             job = selected[0]
             base = {"plan": {"result": "success"}} | {j: {"result": "skipped"} for j in surfaces.CHECK_JOBS}
             for event in ("pull_request", "merge_group"):
@@ -2615,7 +2666,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(apple, ["apple-signing-inputs.yml build-station", "apple-signing-inputs.yml build-commander",
                                  "apple-signing-inputs.yml build-orbit", "apple-signing-inputs.yml build-remote-control",
                                  "apple-signing-inputs.yml build-ios",
-                                 "ci.yml macos-agent", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
+                                 "ci.yml macos-agent", "ci.yml screen-helpers", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
                                  "conn-ios-checks.yml apple", "conn-server-release.yml macos",
                                  "conn-server-release.yml verify-signed",
                                  "macos-cache-warmup.yml gpui-cache", "macos-cache-warmup.yml ios-cache",
