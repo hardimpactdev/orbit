@@ -53,14 +53,16 @@ check_tests() {
   cargo test --locked "${cargo_selection[@]}" --lib --bins --tests --no-fail-fast || status=$?
 
   # Rustdoc expands even crates with no executable examples. Skip crates whose doc comments only
-  # contain non-Rust fences (text, sh, json, ignore, etc.) while keeping #[doc = include_str!...]
-  # and block doc comments conservatively so real doctests are never missed.
+  # contain unambiguous non-Rust fences (text, sh, json, ignore, etc.) while keeping outer/inner
+  # #[doc = ...] attributes, block doc comments, blockquoted/list-nested fences, and any ambiguous
+  # fence conservatively so real doctests are never missed.
   packages=$(cargo metadata --locked --no-deps --format-version 1 | node -e '
     const fs = require("node:fs"), path = require("node:path");
     const selected = process.argv.slice(1);
     const docLine = /^\s*\/\/[\/!](.*)$/;
-    const docAttr = /#\[doc\s*=\s*(?:include_str!|[^\]]*(?:```|~~~))/;
+    const docAttr = /#!?\[doc\s*=\s*(?:include_str!|[^\]]*(?:```|~~~))/;
     const blockDoc = /\/\*[*!][\s\S]*?\*\//g;
+    const mdPrefix = /^(?:\s*(?:>|[-*+]|\d+[.)]))*\s*/;
     const nonRust = new Set([
       "text", "txt", "plain", "sh", "bash", "shell", "zsh", "console",
       "json", "yaml", "yml", "toml", "sql", "html", "css", "js", "ts",
@@ -70,10 +72,13 @@ check_tests() {
     function hasRustFence(lines) {
       let open = null;
       for (const raw of lines) {
-        const s = raw.trim();
+        const s = raw.replace(mdPrefix, "").trim();
         if (open === null) {
           const m = s.match(/^(`{3,}|~{3,})(.*)$/);
-          if (!m) continue;
+          if (!m) {
+            if (/(?:```|~~~)/.test(s)) return true;
+            continue;
+          }
           open = m[1][0].repeat(m[1].length);
           const tags = m[2].trim().split(/[\s,]+/).filter(Boolean).map(t => t.toLowerCase());
           if (tags.length === 0 || !tags.some(t => nonRust.has(t))) return true;
@@ -81,7 +86,7 @@ check_tests() {
           open = null;
         }
       }
-      return false;
+      return open !== null;
     }
     function fileHasRustDoctest(text) {
       if (docAttr.test(text)) return true;
