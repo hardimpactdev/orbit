@@ -1244,10 +1244,11 @@ fn vmpal_result(
     let state_dir = Path::new(&ctx.state_dir);
     let uid = vmpal_run_as(ctx.primary_user.as_deref());
     let outcome = uid.and_then(|uid| run(uid, state_dir, params));
-    match ai_forwarder::settle_order(kind, params, outcome) {
-        Ok(output) => ActionResult::success(run_id, output),
-        Err(err) => ActionResult::failure(run_id, err),
-    }
+    crate::orders::finalize(
+        run_id,
+        kind,
+        ai_forwarder::settle_order(kind, params, outcome),
+    )
 }
 
 /// Reads a missing address only when the forwarder sees a shared-network request.

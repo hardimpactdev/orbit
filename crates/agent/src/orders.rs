@@ -16,7 +16,9 @@ use orbit_proto::jetstream::{
     pull_on_demand_with_backoff, receipt_headers, settle,
 };
 use orbit_proto::seal::SealKey;
-use orbit_proto::{ActionRequest, ActionResult, Order, Receipt, action, stream, subject};
+use orbit_proto::{
+    ActionError, ActionRequest, ActionResult, Order, Receipt, action, stream, subject,
+};
 
 use crate::journal::{Answered, Journal, Recall, answer};
 
@@ -30,6 +32,28 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(5);
 pub const DRAIN_REDELIVERY: Duration = Duration::from_secs(5);
 /// Delay between receipt or acknowledgement retries for actions that request multiple tries.
 pub const RETRY_WAIT: Duration = Duration::from_secs(1);
+
+/// Redacts `Err` output and the named command-output fields in `Ok` results
+/// ([`orbit_redact::COMMAND_OUTPUT_FIELDS`]) with [`orbit_redact::redact_credentials`] before they
+/// enter the journal or receipts stream. Data results stay intact and keep their own redaction
+/// rules (for example, `database.read` redacts only its connection password plus `redact_text`).
+pub(crate) fn finalize(
+    id: uuid::Uuid,
+    kind: &str,
+    result: Result<serde_json::Value, ActionError>,
+) -> ActionResult {
+    match result {
+        Ok(mut output) => {
+            orbit_redact::redact_command_output(kind, &mut output);
+            ActionResult::success(id, output)
+        }
+        // One place for every action: a failed step's output can carry a secret, and the error reaches the Gateway.
+        Err(error) => ActionResult::failure(
+            id,
+            error.map_message(|text| orbit_redact::redact_credentials(&text)),
+        ),
+    }
+}
 
 /// Why an order cannot start right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +404,40 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn finalized_instance_check_redacts_project_and_deliverable_output() {
+        use orbit_proto::instance_check::{Checked, Command};
+
+        let commands =
+            [("test", "TOKEN=fixture cargo test"), ("fmt", "cargo fmt")].map(|(id, command)| {
+                Command {
+                    id: id.into(),
+                    command: command.into(),
+                    directory: ".".into(),
+                    covered: false,
+                }
+            });
+        let result = finalize(
+            uuid::Uuid::new_v4(),
+            action::INSTANCE_CHECK,
+            Ok(json!({
+                "exit_code": 1, "project_exit_code": 0, "output": "project TOKEN=synthetic",
+                "deliverables": [
+                    {"id": "test", "command": commands[0].command, "status": "passed",
+                     "exit_code": 0, "seconds": 1.0, "output": "tests TOKEN=synthetic"},
+                    {"id": "fmt", "command": commands[1].command, "status": "failed",
+                     "exit_code": 1, "seconds": 0.5, "output": "format TOKEN=synthetic"}
+                ]
+            })),
+        );
+        assert!(result.ok);
+        let checked: Checked = serde_json::from_value(result.output).unwrap();
+        assert!(checked.answers(&commands));
+        assert_eq!(checked.output, "project TOKEN=[REDACTED]");
+        assert_eq!(checked.deliverables[0].output, "tests TOKEN=[REDACTED]");
+        assert_eq!(checked.deliverables[1].output, "format TOKEN=[REDACTED]");
+    }
 
     struct FakeDelivery {
         payload: Vec<u8>,
