@@ -512,7 +512,7 @@ impl ChatView {
                 self.render_changed_files_card(summary, cx)
             }
             VirtualItem::WorktreeSetup { .. } => self.render_worktree_setup_row(cx),
-            VirtualItem::Working => self.render_working_row(),
+            VirtualItem::Working { active_tool_row } => self.render_working_row(*active_tool_row),
         };
 
         // Conn `.chat-content-lane`: centered `max-w-(--chat-content-max-width)` (736px) with
@@ -643,7 +643,7 @@ impl ChatView {
             | VirtualItem::BriefProposal { .. } => Tail::block(0.0),
             // Over the live group, the "Working for" row ends on its divider; alone, on its
             // "Thinking" row.
-            VirtualItem::Working => {
+            VirtualItem::Working { .. } => {
                 if self.has_live_work_group() {
                     Tail::divider()
                 } else {
