@@ -64,50 +64,62 @@ fn the_vite_plus_home_follows_the_vp_release_and_node() {
         })
         .collect();
     let r = "/opt/orbit-runtime".to_owned();
-    let cached = |sha: &str| format!("/var/cache/orbit/runtime-parts/{sha}");
+    let cached = |pin| Download::pinned("/var/cache/orbit/runtime-parts", pin);
     assert_eq!(
         tools,
         [
             &Tool::Composer {
                 root: r.clone(),
                 version: pins::COMPOSER_VERSION.into(),
-                phar: cached(pins::COMPOSER.sha256),
+                phar: cached(&pins::COMPOSER),
             },
             &Tool::Node {
                 root: r.clone(),
                 version: pins::NODE_VERSION.into(),
-                archive: cached(pins::NODE.sha256),
+                archive: cached(&pins::NODE),
             },
             &Tool::Vp {
                 root: r.clone(),
                 version: pins::VITE_PLUS_VERSION.into(),
-                archive: cached(pins::VP_CLI.sha256),
+                archive: cached(&pins::VP_CLI),
             },
             &Tool::ViteHome {
                 root: r,
                 id: vite_plus_home_id(),
                 node_version: pins::NODE_VERSION.into(),
-                node_archive: cached(pins::NODE.sha256),
+                node_archive: cached(&pins::NODE),
                 vp_version: pins::VITE_PLUS_VERSION.into(),
             },
         ]
     );
-    // Each download is fetched before the tools build, and every tool before the links that name it.
+    // The installers own their inputs. No eager fetch precedes them.
     let at = |pred: &dyn Fn(&Step) -> bool| steps.iter().position(pred).unwrap();
     let first_tool = at(&|st| matches!(st, Step::RuntimeTool(_)));
-    let last_fetch = at(&|st| matches!(st, Step::Fetch { url, .. } if url == pins::VP_CLI.url));
+    assert!(
+        !steps
+            .iter()
+            .any(|st| matches!(st, Step::Fetch { dest, .. } if dest.contains("/runtime-parts/")))
+    );
     let first_link = at(&|st| matches!(st, Step::Link { .. }));
-    assert!(last_fetch < first_tool && first_tool + 3 < first_link);
+    assert!(first_tool + 3 < first_link);
 }
 
 #[test]
 fn a_node_without_instances_installs_the_default_php_minor_alone() {
     let s = settings("orbit");
     let steps = install(&s);
-    let fetched: Vec<&str> = steps
+    let php = pins::php(pins::PHP_DEFAULT).unwrap();
+    let inputs: Vec<(&str, &str)> = steps
         .iter()
         .filter_map(|st| match st {
-            Step::Fetch { url, .. } => Some(url.as_str()),
+            Step::Fetch { url, sha256, .. } => Some((url.as_str(), sha256.as_str())),
+            Step::RuntimeTool(tool) => {
+                let (_, part) = tool.input();
+                Some((part.url.as_str(), part.sha256.as_str()))
+            }
+            Step::RuntimeAgentCli { archive, .. } | Step::RuntimeRelease { archive, .. } => {
+                Some((archive.url.as_str(), archive.sha256.as_str()))
+            }
             _ => None,
         })
         .collect();
@@ -117,20 +129,19 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
         pins::AGY_DARWIN_ARM64,
         pins::GROK_DARWIN_ARM64,
     ] {
-        assert!(!fetched.contains(&darwin.url));
         assert!(
-            !steps
+            !inputs
                 .iter()
-                .any(|step| matches!(step, Step::Fetch { sha256, .. } if sha256 == darwin.sha256))
+                .any(|&(url, sha)| url == darwin.url || sha == darwin.sha256)
         );
     }
-    let php = pins::php(pins::PHP_DEFAULT).unwrap();
     assert_eq!(
-        fetched,
+        inputs.iter().map(|&(url, _)| url).collect::<Vec<_>>(),
         [
             pins::COMPOSER.url,
             pins::NODE.url,
             pins::VP_CLI.url,
+            pins::NODE.url, // Vite+ also consumes the Node archive.
             PHPACTOR.url,
             pins::CLAUDE_CODE.url,
             pins::CODEX.url,
@@ -186,7 +197,7 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
         let unpack = position(&|st| {
             matches!(st, Step::RuntimeAgentCli { cli: c, root, version: v, archive, .. }
                 if *c == cli && root == "/opt/orbit-runtime" && v == version
-                    && archive.starts_with("/var/cache/orbit/runtime-parts/"))
+                    && archive.dest.starts_with("/var/cache/orbit/runtime-parts/"))
         });
         let current = format!("/opt/orbit-runtime/{}/current", cli.folder());
         let link = position(&|st| matches!(st, Step::Link { path, .. } if *path == current));
@@ -286,7 +297,6 @@ fn a_node_without_instances_installs_the_default_php_minor_alone() {
         steps.last(),
         Some(&Step::RuntimePrune {
             root: r.into(),
-            cache_dir: "/var/cache/orbit/runtime-parts".into(),
             keep: Box::new(Layout::of(&NodeRuntimes::default())),
         })
     );
@@ -307,7 +317,7 @@ fn each_served_minor_is_unpacked_and_checked_before_its_link_flips() {
         at(&|st| {
             matches!(st, Step::RuntimeRelease { language: l, root, minor: _, version: v, archive }
                 if *l == language && root == "/opt/orbit-runtime" && v == version
-                    && archive.ends_with(if language == Language::Php { php.artifact.sha256 } else { bun.artifact.sha256 }))
+                    && archive.dest.ends_with(if language == Language::Php { php.artifact.sha256 } else { bun.artifact.sha256 }))
         })
     };
     let unpack = release(Language::Php, php.version);
@@ -332,8 +342,7 @@ fn each_served_minor_is_unpacked_and_checked_before_its_link_flips() {
         panic!("{steps:?}")
     };
     assert_eq!(keep.bun[bun.minor], bun.version);
-    assert!(keep.cache_files.contains(bun.artifact.sha256));
-    assert!(keep.cache_files.contains(php.artifact.sha256));
+    assert_eq!(keep.php[php.minor], php.version);
     // A minor without a pin plans nothing: the converge that sent it was refused.
     let unknown = with_runtimes("orbit", &[php.minor, "7.0"], &[]);
     assert!(!format!("{:?}", install(&unknown)).contains("php/7.0"));
@@ -533,6 +542,14 @@ esac
     archive
 }
 
+pub(super) fn fixture_download(path: &Path) -> Download {
+    Download {
+        url: "file:///offline".into(),
+        sha256: orbit_agent_tools::agent_install::runtime::sha256_file(path).unwrap_or_default(),
+        dest: path.display().to_string(),
+    }
+}
+
 /// The four shared-tool steps of a plan for these pins, then a step that stands in for the link flips after them.
 fn tool_steps(
     root: &Path,
@@ -548,23 +565,23 @@ fn tool_steps(
         Step::RuntimeTool(Tool::Composer {
             root: r.clone(),
             version: composer.0.into(),
-            phar: path(composer.1),
+            phar: fixture_download(composer.1),
         }),
         Step::RuntimeTool(Tool::Node {
             root: r.clone(),
             version: node.0.into(),
-            archive: path(node.1),
+            archive: fixture_download(node.1),
         }),
         Step::RuntimeTool(Tool::Vp {
             root: r.clone(),
             version: vp.0.into(),
-            archive: path(vp.1),
+            archive: fixture_download(vp.1),
         }),
         Step::RuntimeTool(Tool::ViteHome {
             root: r,
             id: home_id.into(),
             node_version: node.0.into(),
-            node_archive: path(node.1),
+            node_archive: fixture_download(node.1),
             vp_version: vp.0.into(),
         }),
         Step::Remove { path: path(later) },
@@ -696,7 +713,10 @@ fn shared_tools_build_once_keep_one_node_and_leave_the_live_tools_on_failure() {
     }
     symlink("vite-plus/aaaaaaaaaaaa", root.join("vite-plus-home")).unwrap();
 
-    // A repeat changes nothing and runs no setup.
+    // A full repeat and marker-only repair must work with every input reclaimed.
+    for path in [&composer, &node, &vp] {
+        fs::rename(path, path.with_extension("saved")).unwrap();
+    }
     fs::write(&later, "").unwrap();
     let report = super::super::runner::run(&steps).unwrap();
     assert_eq!(changed_steps(&report), [false, false, false, false, true]);
@@ -712,6 +732,10 @@ fn shared_tools_build_once_keep_one_node_and_leave_the_live_tools_on_failure() {
     assert_eq!(tree(&home), before);
     assert!(!record.exists(), "no setup ran");
     fs::remove_file(&fail).unwrap();
+
+    for path in [&composer, &node, &vp] {
+        fs::rename(path.with_extension("saved"), path).unwrap();
+    }
 
     // Refusals stop the run before the links flip, publish nothing, leave no staging folder and keep the live tools.
     let wrong_node = node_archive(dir, "wrong.tar.xz", "24.25.0", "v24.24.9", &none);
@@ -741,7 +765,7 @@ fn shared_tools_build_once_keep_one_node_and_leave_the_live_tools_on_failure() {
                 "aaaaaaaaaaaa",
                 &later,
             ),
-            "is no file",
+            "invalid download URL",
             "composer/2.11.5",
         ),
         (
@@ -838,6 +862,17 @@ fn shared_tools_build_once_keep_one_node_and_leave_the_live_tools_on_failure() {
         "bbbbbbbbbbbb",
         &later,
     );
+    // Node is already installed. A fresh Vite+ home still requires the verified archive.
+    let original = fs::read(&node).unwrap();
+    fs::write(&node, "corrupt").unwrap();
+    let error = super::super::runner::run(&next).unwrap_err();
+    assert!(
+        error.contains("runtime vite-plus home") && error.contains("invalid download URL"),
+        "{error}"
+    );
+    assert!(!root.join("vite-plus/bbbbbbbbbbbb").exists());
+    live_home("bad Node archive");
+    fs::write(&node, original).unwrap();
     for (knob, content, why) in [
         (
             &fail,
@@ -921,10 +956,11 @@ fn layout(php: &[(&str, &str)], bun: &[(&str, &str)]) -> Layout {
         conn_server: None,
         nats_server: Some("2.15.2".into()),
         actionlint: Some("1.7.12".into()),
+        mold: Some("3.0.0".into()),
+        cargo_nextest: Some("0.9.154".into()),
         chrome_headless_shell: Some("157.0.8103.78".into()),
         vp_home_id: "11111111111a".into(),
         view: "aaaaaaaaaaa1".into(),
-        cache_files: BTreeSet::new(),
     }
 }
 
@@ -977,6 +1013,12 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
             "nats-server/2.14.0",
             "actionlint/1.7.12",
             "actionlint/1.7.11",
+            "mold/3.0.0",
+            "mold/2.0.0",
+            "mold/2.1.0",
+            "cargo-nextest/0.9.154",
+            "cargo-nextest/0.9.153",
+            "cargo-nextest/0.9.152",
             "chrome-headless-shell/157.0.8103.78",
             "chrome-headless-shell/156.0.7999.10",
             "vite-plus/11111111111a",
@@ -1006,6 +1048,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         ("grok/current", "2.0.21"),
         ("nats-server/current", "2.15.2"),
         ("actionlint/current", "1.7.12"),
+        ("mold/current", "3.0.0"),
+        ("cargo-nextest/current", "0.9.154"),
         ("chrome-headless-shell/current", "157.0.8103.78"),
         ("vite-plus-home", "vite-plus/11111111111a"),
         ("current", "aaaaaaaaaaa1"),
@@ -1042,6 +1086,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
     refs.record_path(&root, &at("grok/2.0.20/grok"));
     // A live NATS test still runs the `nats-server` it started with.
     refs.record_path(&root, &at("nats-server/2.15.1/nats-server"));
+    refs.record_path(&root, &at("mold/2.1.0/bin/mold"));
+    refs.record_path(&root, &at("cargo-nextest/0.9.152/cargo-nextest"));
 
     let keep = layout(&[("8.5", "8.5.13")], &[("1.4", "1.4.5")]);
     assert!(prune_runtime_tree(&root, &keep, &refs));
@@ -1084,6 +1130,12 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "nats-server/2.15.1",
         "actionlint/1.7.12",
         "actionlint/current",
+        "mold/3.0.0",
+        "mold/current",
+        "mold/2.1.0",
+        "cargo-nextest/0.9.154",
+        "cargo-nextest/current",
+        "cargo-nextest/0.9.152",
         "chrome-headless-shell/157.0.8103.78",
         "chrome-headless-shell/current",
         "vite-plus/11111111111a",
@@ -1115,6 +1167,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "grok/2.0.19",
         "nats-server/2.14.0",
         "actionlint/1.7.11",
+        "mold/2.0.0",
+        "cargo-nextest/0.9.153",
         "chrome-headless-shell/156.0.7999.10",
         "vite-plus/33333333333c",
         "ccccccccccc3",
@@ -1153,14 +1207,7 @@ fn provider_cli_install_runtime_prune_fails_closed_when_proc_or_incus_inspection
     let absent_socket = dir.path().join("no-incus.sock");
     let no_incus = dir.path().join("no-incus");
     assert_eq!(
-        prune_with(
-            &root,
-            &cache_dir,
-            &keep,
-            &missing_proc,
-            &absent_socket,
-            &no_incus
-        ),
+        prune_with(&root, &keep, &missing_proc, &absent_socket, &no_incus),
         Ok(false)
     );
     untouched("must not prune when /proc fails");
@@ -1170,14 +1217,7 @@ fn provider_cli_install_runtime_prune_fails_closed_when_proc_or_incus_inspection
     fs::create_dir_all(proc_dir.join("41")).unwrap();
     fs::write(proc_dir.join("41/exe"), b"not a link").unwrap();
     assert_eq!(
-        prune_with(
-            &root,
-            &cache_dir,
-            &keep,
-            &proc_dir,
-            &absent_socket,
-            &no_incus
-        ),
+        prune_with(&root, &keep, &proc_dir, &absent_socket, &no_incus),
         Ok(false)
     );
     untouched("must not prune when a process cannot be read");
@@ -1189,14 +1229,7 @@ fn provider_cli_install_runtime_prune_fails_closed_when_proc_or_incus_inspection
     let incus_dir = dir.path().join("var-lib-incus");
     fs::create_dir_all(&incus_dir).unwrap();
     assert_eq!(
-        prune_with(
-            &root,
-            &cache_dir,
-            &keep,
-            &proc_dir,
-            &absent_socket,
-            &incus_dir
-        ),
+        prune_with(&root, &keep, &proc_dir, &absent_socket, &incus_dir),
         Ok(false)
     );
     untouched("must not prune when the incus socket is missing");
@@ -1205,14 +1238,7 @@ fn provider_cli_install_runtime_prune_fails_closed_when_proc_or_incus_inspection
     let fake = orbit_incus::fake::Fake::new();
     let socket = fake.socket();
     assert_eq!(
-        prune_with(
-            &root,
-            &cache_dir,
-            &keep,
-            &proc_dir,
-            Path::new(&socket),
-            &no_incus
-        ),
+        prune_with(&root, &keep, &proc_dir, Path::new(&socket), &no_incus),
         Ok(false)
     );
     untouched("must not prune when the incus query fails");
@@ -1223,14 +1249,7 @@ fn provider_cli_install_runtime_prune_fails_closed_when_proc_or_incus_inspection
         serde_json::json!({"not": "an array"}),
     );
     assert_eq!(
-        prune_with(
-            &root,
-            &cache_dir,
-            &keep,
-            &proc_dir,
-            Path::new(&socket),
-            &no_incus
-        ),
+        prune_with(&root, &keep, &proc_dir, Path::new(&socket), &no_incus),
         Ok(false)
     );
     untouched("must not prune on a malformed incus answer");
@@ -1241,19 +1260,15 @@ fn provider_cli_install_runtime_prune_fails_closed_when_proc_or_incus_inspection
         serde_json::json!([{"config": {"user.orbit.runtime.php": "8.4"}}]),
     );
     assert_eq!(
-        prune_with(
-            &root,
-            &cache_dir,
-            &keep,
-            &proc_dir,
-            Path::new(&socket),
-            &no_incus
-        ),
+        prune_with(&root, &keep, &proc_dir, Path::new(&socket), &no_incus),
         Ok(true)
     );
     assert!(root.join("php/8.4").is_symlink() && root.join("php/8.4.10").is_dir());
     assert!(!root.join("ccccccccccc3").exists());
-    assert!(!cache_dir.join("stale").exists());
+    assert!(
+        cache_dir.join("stale").is_file(),
+        "tree pruning never touches inputs"
+    );
 
     // 7. Once nothing names PHP 8.4, it goes.
     fake.insert(
@@ -1261,14 +1276,7 @@ fn provider_cli_install_runtime_prune_fails_closed_when_proc_or_incus_inspection
         serde_json::json!([]),
     );
     assert_eq!(
-        prune_with(
-            &root,
-            &cache_dir,
-            &keep,
-            &proc_dir,
-            Path::new(&socket),
-            &no_incus
-        ),
+        prune_with(&root, &keep, &proc_dir, Path::new(&socket), &no_incus),
         Ok(true)
     );
     assert!(!root.join("php/8.4").exists() && !root.join("php/8.4.10").exists());
@@ -1276,19 +1284,37 @@ fn provider_cli_install_runtime_prune_fails_closed_when_proc_or_incus_inspection
 }
 
 #[test]
-fn prune_cache_dir_removes_stale_files_and_keeps_directory_and_pins() {
+fn reclaim_only_regular_parts_and_abandoned_downloads() {
     let dir = tempfile::tempdir().unwrap();
-    let cache_dir = dir.path().join("runtime-parts");
-    fs::create_dir_all(&cache_dir).unwrap();
-    fs::write(cache_dir.join("keep-sha"), b"ok").unwrap();
-    fs::write(cache_dir.join("stale-sha"), b"old").unwrap();
+    let cache = dir.path().join("runtime-parts");
+    fs::create_dir(&cache).unwrap();
+    let digest = cache.join("a".repeat(64));
+    let interrupted = cache.join(format!(".download-{}", uuid::Uuid::new_v4()));
+    let outside = dir.path().join("outside");
+    let link = cache.join("b".repeat(64));
+    let subdir = cache.join("c".repeat(64));
+    fs::create_dir(&subdir).unwrap();
+    symlink(&outside, &link).unwrap();
+    for file in [&digest, &interrupted, &outside] {
+        fs::write(file, "part").unwrap();
+    }
+    for name in ["notes", ".download-unknown", &"z".repeat(64)] {
+        fs::write(cache.join(name), "other").unwrap();
+    }
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o775)).unwrap();
+    reclaim_parts(dir.path(), &cache, &[]);
+    assert!(interrupted.exists() && digest.exists());
 
-    let keep = BTreeSet::from(["keep-sha".to_owned()]);
-    assert!(prune_cache_dir(&cache_dir, &keep));
-    assert!(cache_dir.is_dir());
-    assert!(cache_dir.join("keep-sha").is_file());
-    assert!(!cache_dir.join("stale-sha").exists());
-    assert!(!prune_cache_dir(&cache_dir, &keep));
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+    let alias = dir.path().join("alias");
+    symlink(&cache, &alias).unwrap();
+    reclaim_parts(dir.path(), &alias, &[]);
+    assert!(interrupted.exists() && digest.exists());
+    reclaim_parts(dir.path(), &cache, &[]);
+    assert!(!interrupted.exists() && !digest.exists());
+    assert!(outside.is_file() && link.is_symlink() && subdir.is_dir());
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 5);
+    assert!(disposable_parts(dir.path(), &cache, &[]).next().is_none());
 }
 
 /// A `vp dev` server runs the shared Node (its executable lies under `node/`), yet loads its Vite+ home: its command
@@ -1298,7 +1324,6 @@ fn a_process_loading_an_older_vite_plus_home_keeps_it() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("opt/orbit-runtime");
     let proc_dir = tmp.path().join("proc");
-    let cache_dir = tmp.path().join("runtime-parts");
     let homes = [
         "22222222222b",
         "33333333333c",
@@ -1349,14 +1374,14 @@ fn a_process_loading_an_older_vite_plus_home_keeps_it() {
     let keep = layout(&[], &[]);
     let no_incus = tmp.path().join("no-incus");
     let socket = tmp.path().join("no-incus.sock");
-    prune_with(&root, &cache_dir, &keep, &proc_dir, &socket, &no_incus).unwrap();
+    prune_with(&root, &keep, &proc_dir, &socket, &no_incus).unwrap();
     for id in homes {
         assert!(root.join("vite-plus").join(id).is_dir(), "{id} must stay");
     }
     // Once the process is gone, the homes nothing uses go.
     fs::remove_dir_all(&pid).unwrap();
     assert_eq!(
-        prune_with(&root, &cache_dir, &keep, &proc_dir, &socket, &no_incus),
+        prune_with(&root, &keep, &proc_dir, &socket, &no_incus),
         Ok(true)
     );
     for id in homes {
@@ -1523,8 +1548,7 @@ fn agent_cli_step(cli: AgentCli, root: &Path, version: &str, archive: &Path) -> 
         cli,
         root: root.to_str().unwrap().to_owned(),
         version: version.to_owned(),
-        archive: archive.to_str().unwrap().to_owned(),
-        sha256: sha256(archive),
+        archive: fixture_download(archive),
     }
 }
 
@@ -2640,7 +2664,6 @@ fn a_busy_unpacked_program_is_started_again_once_it_is_free() {
 fn runtime_prune_preserves_conn_server_current_and_proc_refs_even_on_app_prod_colocation() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("opt/orbit-runtime");
-    let cache_dir = tmp.path().join("cache");
     let proc_dir = tmp.path().join("proc");
     let no_incus = tmp.path().join("no-incus");
     let socket = no_incus.join("unix.socket");
@@ -2661,7 +2684,6 @@ fn runtime_prune_preserves_conn_server_current_and_proc_refs_even_on_app_prod_co
         ],
     );
     symlink(&current_sha, root.join("conn-server/current")).unwrap();
-    fs::create_dir_all(&cache_dir).unwrap();
 
     // Simulate a running container process whose /proc/<pid>/exe and /proc/<pid>/maps reference
     // `active_old_sha` (mid-turn Station process still on the previous commit).
@@ -2684,14 +2706,7 @@ fn runtime_prune_preserves_conn_server_current_and_proc_refs_even_on_app_prod_co
     assert_eq!(app_prod_keep.conn_server, None);
 
     assert_eq!(
-        prune_with(
-            &root,
-            &cache_dir,
-            &app_prod_keep,
-            &proc_dir,
-            &socket,
-            &no_incus
-        ),
+        prune_with(&root, &app_prod_keep, &proc_dir, &socket, &no_incus),
         Ok(true)
     );
 
@@ -2708,14 +2723,7 @@ fn runtime_prune_preserves_conn_server_current_and_proc_refs_even_on_app_prod_co
     // Once the mid-turn process exits, the next prune reclaims `active_old_sha`.
     fs::remove_dir_all(&pid_dir).unwrap();
     assert_eq!(
-        prune_with(
-            &root,
-            &cache_dir,
-            &app_prod_keep,
-            &proc_dir,
-            &socket,
-            &no_incus
-        ),
+        prune_with(&root, &app_prod_keep, &proc_dir, &socket, &no_incus),
         Ok(true)
     );
     assert!(root.join(format!("conn-server/{current_sha}")).is_dir());
@@ -2749,15 +2757,12 @@ fn complete_station(root: &Path, id: &str) {
 fn station_prune_preserves_last_usable_installation() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("opt/orbit-runtime");
-    let cache_dir = tmp.path().join("cache");
     let proc_dir = tmp.path().join("proc");
     let no_incus = tmp.path().join("no-incus");
     let socket = no_incus.join("unix.socket");
-    fs::create_dir_all(&cache_dir).unwrap();
     fs::create_dir_all(&proc_dir).unwrap();
     let stations = root.join(station::DIR_NAME);
-    let prune =
-        |keep: &Layout| prune_with(&root, &cache_dir, keep, &proc_dir, &socket, &no_incus).unwrap();
+    let prune = |keep: &Layout| prune_with(&root, keep, &proc_dir, &socket, &no_incus).unwrap();
 
     let legacy = "0.7.5";
     let digest = "e".repeat(64);
@@ -2818,22 +2823,21 @@ fn only_app_dev_installs_the_pinned_nats_server_for_live_tests() {
     let archive = format!("/var/cache/orbit/runtime-parts/{}", nats.sha256);
     let steps = install_dev(&s);
     let at = |wanted: &dyn Fn(&Step) -> bool| steps.iter().position(wanted);
-    let fetch = at(&|st| {
-        matches!(st, Step::Fetch { url, sha256, dest }
-            if *url == nats.url && *sha256 == nats.sha256 && *dest == archive)
-    })
-    .expect("app-dev fetches the pinned nats-server");
     let unpack = at(&|st| {
         *st == Step::RuntimeTool(Tool::NatsServer {
             root: "/opt/orbit-runtime".into(),
             version: NATS_SERVER_VERSION.into(),
-            archive: archive.clone(),
+            archive: Download {
+                url: nats.url.to_owned(),
+                sha256: nats.sha256.to_owned(),
+                dest: archive.clone(),
+            },
         })
     })
     .expect("app-dev unpacks the pinned nats-server");
     let current = at(&|st| matches!(st, Step::Link { path, .. } if path == "/opt/orbit-runtime/nats-server/current"))
         .unwrap();
-    assert!(fetch < unpack && unpack < current);
+    assert!(unpack < current);
     let links = links(&steps);
     assert_eq!(
         links["/opt/orbit-runtime/nats-server/current"],
@@ -2843,12 +2847,11 @@ fn only_app_dev_installs_the_pinned_nats_server_for_live_tests() {
         links["/opt/orbit-runtime/bin/nats-server"],
         "../nats-server/current/nats-server"
     );
-    // The prune keeps the release and its download.
+    // Tree pruning keeps the release.
     let Some(Step::RuntimePrune { keep, .. }) = steps.last() else {
         panic!("the plan ends with the prune");
     };
     assert_eq!(keep.nats_server.as_deref(), Some(NATS_SERVER_VERSION));
-    assert!(keep.cache_files.contains(&nats.sha256));
 
     let prod = install(&s);
     assert!(!prod.iter().any(
@@ -2889,7 +2892,7 @@ fn nats_server_unpacks_once_and_refuses_another_version() {
     let tool = |version: &str, archive: &Path| Tool::NatsServer {
         root: root.to_str().unwrap().to_owned(),
         version: version.to_owned(),
-        archive: archive.to_str().unwrap().to_owned(),
+        archive: fixture_download(archive),
     };
     let release = |version: &str| root.join("nats-server").join(version);
 
@@ -2932,22 +2935,21 @@ fn only_app_dev_installs_the_pinned_actionlint_for_task_checks() {
     let archive = format!("/var/cache/orbit/runtime-parts/{}", ACTIONLINT.sha256);
     let steps = install_dev(&s);
     let at = |wanted: &dyn Fn(&Step) -> bool| steps.iter().position(wanted);
-    let fetch = at(&|st| {
-        matches!(st, Step::Fetch { url, sha256, dest }
-            if url == ACTIONLINT.url && sha256 == ACTIONLINT.sha256 && *dest == archive)
-    })
-    .expect("app-dev fetches the pinned actionlint");
     let unpack = at(&|st| {
         *st == Step::RuntimeTool(Tool::Actionlint {
             root: "/opt/orbit-runtime".into(),
             version: ACTIONLINT_VERSION.into(),
-            archive: archive.clone(),
+            archive: Download {
+                url: ACTIONLINT.url.to_owned(),
+                sha256: ACTIONLINT.sha256.to_owned(),
+                dest: archive.clone(),
+            },
         })
     })
     .expect("app-dev unpacks the pinned actionlint");
     let current = at(&|st| matches!(st, Step::Link { path, .. } if path == "/opt/orbit-runtime/actionlint/current"))
         .unwrap();
-    assert!(fetch < unpack && unpack < current);
+    assert!(unpack < current);
     let links = links(&steps);
     assert_eq!(
         links["/opt/orbit-runtime/actionlint/current"],
@@ -2961,7 +2963,6 @@ fn only_app_dev_installs_the_pinned_actionlint_for_task_checks() {
         panic!("the plan ends with the prune");
     };
     assert_eq!(keep.actionlint.as_deref(), Some(ACTIONLINT_VERSION));
-    assert!(keep.cache_files.contains(ACTIONLINT.sha256));
 
     let prod = install(&s);
     assert!(!prod.iter().any(
@@ -3030,7 +3031,7 @@ fn actionlint_unpacks_once_and_refuses_another_version() {
     let tool = |version: &str, archive: &Path| Tool::Actionlint {
         root: root.to_str().unwrap().to_owned(),
         version: version.to_owned(),
-        archive: archive.to_str().unwrap().to_owned(),
+        archive: fixture_download(archive),
     };
     let release = |version: &str| root.join("actionlint").join(version);
 
@@ -3054,6 +3055,156 @@ fn actionlint_unpacks_once_and_refuses_another_version() {
     }
 }
 
+fn rust_task_tool(name: &str, version: &str, root: String, archive: Download) -> Tool {
+    let version = version.to_owned();
+    if name == "mold" {
+        Tool::Mold {
+            root,
+            version,
+            archive,
+        }
+    } else {
+        Tool::CargoNextest {
+            root,
+            version,
+            archive,
+        }
+    }
+}
+
+#[test]
+fn rust_task_tools_are_pinned_and_linked_only_on_app_dev() {
+    let s = settings("orbit");
+    let dev = install_dev(&s);
+    let prod = install(&s);
+    let Some(Step::RuntimePrune { keep, .. }) = dev.last() else {
+        panic!("the plan ends with the prune");
+    };
+    let production = Layout::of(&NodeRuntimes::default());
+    assert_eq!(production.mold, None);
+    assert_eq!(production.cargo_nextest, None);
+    assert_eq!(keep.mold.as_deref(), Some(MOLD_VERSION));
+    assert_eq!(keep.cargo_nextest.as_deref(), Some(CARGO_NEXTEST_VERSION));
+    assert_eq!(
+        MOLD.url,
+        format!(
+            "https://github.com/rui314/mold/releases/download/v{MOLD_VERSION}/mold-{MOLD_VERSION}-x86_64-linux.tar.gz"
+        )
+    );
+    assert_eq!(
+        CARGO_NEXTEST.url,
+        format!(
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-{CARGO_NEXTEST_VERSION}/cargo-nextest-{CARGO_NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+        )
+    );
+    let links = links(&dev);
+    for (name, version, pin) in [
+        ("mold", MOLD_VERSION, MOLD),
+        ("cargo-nextest", CARGO_NEXTEST_VERSION, CARGO_NEXTEST),
+    ] {
+        let root = "/opt/orbit-runtime".to_owned();
+        let archive = Download::pinned("/var/cache/orbit/runtime-parts", &pin);
+        let unpack = Step::RuntimeTool(rust_task_tool(name, version, root, archive));
+        assert!(dev.contains(&unpack));
+        assert!(!prod.contains(&unpack));
+        assert!(
+            !prod
+                .iter()
+                .any(|st| matches!(st, Step::Link { path, .. } if path.contains(name)))
+        );
+    }
+    assert_eq!(links["/opt/orbit-runtime/mold/current"], MOLD_VERSION);
+    assert_eq!(
+        links["/opt/orbit-runtime/cargo-nextest/current"],
+        CARGO_NEXTEST_VERSION
+    );
+    assert_eq!(
+        links["/opt/orbit-runtime/bin/mold"],
+        "../mold/current/bin/mold"
+    );
+    assert_eq!(
+        links["/opt/orbit-runtime/bin/ld.mold"],
+        "../mold/current/bin/ld.mold"
+    );
+    assert_eq!(
+        links["/opt/orbit-runtime/bin/cargo-nextest"],
+        "../cargo-nextest/current/cargo-nextest"
+    );
+}
+
+#[test]
+fn rust_task_archives_verify_versions_before_publishing_once() {
+    let _serial = stub_runs();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("runtime");
+    for (name, version) in [
+        ("mold", MOLD_VERSION),
+        ("cargo-nextest", CARGO_NEXTEST_VERSION),
+    ] {
+        let release = root.join(name).join(version);
+        for reported in ["0.0.0", version] {
+            let src = dir.path().join(format!("{name}-{reported}"));
+            let (entry, binary) = if name == "mold" {
+                let top = format!("mold-{version}-x86_64-linux");
+                let folder = src.join(&top);
+                dirs(&folder, &["bin", "lib/mold", "libexec/mold"]);
+                symlink("mold", folder.join("bin/ld.mold")).unwrap();
+                symlink("../../bin/mold", folder.join("libexec/mold/ld")).unwrap();
+                fs::write(folder.join("lib/mold/mold-wrapper.so"), "wrapper").unwrap();
+                (top, folder.join("bin/mold"))
+            } else {
+                (name.to_owned(), src.join(name))
+            };
+            write_exec(
+                &binary,
+                &format!(
+                    "#!/bin/sh\n[ \"$1\" = --version ] || exit 6\necho '{name} {reported} (fixture)'\n"
+                ),
+            );
+            let archive = src.with_extension("tar.gz");
+            assert!(
+                Command::new("tar")
+                    .arg("-czf")
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(&src)
+                    .arg(entry)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let root = root.display().to_string();
+            let tool = rust_task_tool(name, version, root, fixture_download(&archive));
+            if reported == "0.0.0" {
+                assert!(
+                    install_tool(&tool)
+                        .unwrap_err()
+                        .contains("does not report version")
+                );
+                assert!(!release.exists());
+            } else {
+                assert_eq!(install_tool(&tool), Ok(true));
+                assert_eq!(install_tool(&tool), Ok(false));
+            }
+        }
+    }
+    let mold = root.join("mold").join(MOLD_VERSION);
+    let binary = mold.join("bin/mold");
+    assert_eq!(mode(&binary), 0o755);
+    for link in ["bin/ld.mold", "libexec/mold/ld"] {
+        assert_eq!(mold.join(link).canonicalize().unwrap(), binary);
+    }
+    assert_eq!(
+        mode(
+            &root
+                .join("cargo-nextest")
+                .join(CARGO_NEXTEST_VERSION)
+                .join("cargo-nextest")
+        ),
+        0o755
+    );
+}
+
 /// `app-dev` fetches the pinned `chrome-headless-shell` ([`CHROME_HEADLESS_SHELL`]) into the parts cache, unpacks it,
 /// then links `chrome-headless-shell/current`, which `CONN_OVERLAY_TEST_CHROME` names; nothing in `bin` links to it,
 /// since it runs from its own folder. `app-prod` installs none of it.
@@ -3066,22 +3217,21 @@ fn only_app_dev_installs_the_pinned_chrome_headless_shell_for_overlay_tests() {
     );
     let steps = install_dev(&s);
     let at = |wanted: &dyn Fn(&Step) -> bool| steps.iter().position(wanted);
-    let fetch = at(&|st| {
-        matches!(st, Step::Fetch { url, sha256, dest }
-            if url == CHROME_HEADLESS_SHELL.url && sha256 == CHROME_HEADLESS_SHELL.sha256 && *dest == archive)
-    })
-    .expect("app-dev fetches the pinned chrome-headless-shell");
     let unpack = at(&|st| {
         *st == Step::RuntimeTool(Tool::ChromeHeadlessShell {
             root: "/opt/orbit-runtime".into(),
             version: CHROME_HEADLESS_SHELL_VERSION.into(),
-            archive: archive.clone(),
+            archive: Download {
+                url: CHROME_HEADLESS_SHELL.url.to_owned(),
+                sha256: CHROME_HEADLESS_SHELL.sha256.to_owned(),
+                dest: archive.clone(),
+            },
         })
     })
     .expect("app-dev unpacks the pinned chrome-headless-shell");
     let current = at(&|st| matches!(st, Step::Link { path, .. } if path == "/opt/orbit-runtime/chrome-headless-shell/current"))
         .unwrap();
-    assert!(fetch < unpack && unpack < current);
+    assert!(unpack < current);
     let links = links(&steps);
     assert_eq!(
         links["/opt/orbit-runtime/chrome-headless-shell/current"],
@@ -3103,7 +3253,6 @@ fn only_app_dev_installs_the_pinned_chrome_headless_shell_for_overlay_tests() {
         keep.chrome_headless_shell.as_deref(),
         Some(CHROME_HEADLESS_SHELL_VERSION)
     );
-    assert!(keep.cache_files.contains(CHROME_HEADLESS_SHELL.sha256));
 
     let prod = install(&s);
     assert!(!prod.iter().any(
@@ -3166,7 +3315,7 @@ fn chrome_headless_shell_unpacks_once_and_refuses_a_binary_that_is_no_elf() {
     let tool = |version: &str, archive: String| Tool::ChromeHeadlessShell {
         root: root.to_string_lossy().into_owned(),
         version: version.into(),
-        archive,
+        archive: fixture_download(Path::new(&archive)),
     };
     let good = archive("good.zip", &elf);
     assert_eq!(install_tool(&tool("157.0.8103.78", good.clone())), Ok(true));

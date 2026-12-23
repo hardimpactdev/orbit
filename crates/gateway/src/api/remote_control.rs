@@ -1,3 +1,4 @@
+//! Host tokens use `Scope::Node` admission and the target Mac’s explicit opt-in.
 //! `POST /api/v1/instances/{instance}/remote-control/token` (`remote-control:token`): a short-lived Remote Control
 //! connect token for a macOS `VMPal` Instance ([`orbit_gateway_core::remote_control`]).
 //!
@@ -10,7 +11,7 @@
 use axum::{Extension, extract::Path, http::StatusCode, response::Response};
 use laravel::container::Inject;
 use orbit_hub_operations::{
-    RemoteControlToken,
+    RemoteControlToken, node_remote_control_token as node_op,
     remote_control_token::{
         self as token_op, LIFECYCLE_CONFLICT, UNAVAILABLE, UNSUPPORTED_PLATFORM,
     },
@@ -27,6 +28,8 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.defined(&token_op::OPERATION, issue);
     // The answer carries a connect token no transcript may hold.
     route.http_only(token_op::OPERATION.name);
+    route.defined(&node_op::OPERATION, issue_node);
+    route.http_only(node_op::OPERATION.name);
 }
 
 async fn issue(
@@ -59,7 +62,58 @@ async fn issue(
             "The Instance is not active and awake.",
         ));
     }
-    let wireguard_ip = db::get_node(&caller.node)
+    let ip = viewer_ip(&caller.node).await?;
+    answer(
+        &token_op::OPERATION,
+        url,
+        state.nats_keys.mint_remote_control_token(
+            instance.id,
+            &caller.node,
+            &ip,
+            chrono::Utc::now().timestamp(),
+        ),
+    )
+}
+
+async fn issue_node(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(name): Path<String>,
+) -> ApiResult<Response> {
+    let target = db::get_node(&name)
+        .await?
+        .ok_or_else(|| ApiError::not_found("No node matches this name."))?;
+    if target.platform != "macos" {
+        return Err(ApiError::conflict(
+            UNSUPPORTED_PLATFORM.code,
+            "Host Remote Control requires macOS.",
+        ));
+    }
+    let ip = target
+        .wireguard_ip
+        .filter(|_| target.settings.remote_control == Some(true))
+        .ok_or_else(|| {
+            ApiError::conflict(
+                UNAVAILABLE.code,
+                "The Mac needs Remote Control enabled and a WireGuard address.",
+            )
+        })?;
+    let viewer = viewer_ip(&caller.node).await?;
+    let url = format!("http://{ip}:{}", orbit_proto::remote_control::HOST_PORT);
+    answer(
+        &node_op::OPERATION,
+        url,
+        state.nats_keys.mint_node_remote_control_token(
+            &target.name,
+            &caller.node,
+            &viewer,
+            chrono::Utc::now().timestamp(),
+        ),
+    )
+}
+
+async fn viewer_ip(name: &str) -> ApiResult<String> {
+    db::get_node(name)
         .await?
         .and_then(|node| node.wireguard_ip)
         .ok_or_else(|| {
@@ -68,27 +122,22 @@ async fn issue(
                 "peer.identity_unknown",
                 "Calling node is not registered.",
             )
-        })?;
-    let minted = state
-        .nats_keys
-        .mint_remote_control_token(
-            instance.id,
-            &caller.node,
-            &wireguard_ip,
-            chrono::Utc::now().timestamp(),
-        )
-        .map_err(|e| {
-            tracing::error!(error = %e, "draw a Remote Control nonce");
-            ApiError::from_status(StatusCode::INTERNAL_SERVER_ERROR)
-        })?;
+        })
+}
+
+fn answer(
+    operation: &orbit_gateway_operations::Operation,
+    url: String,
+    result: std::io::Result<orbit_gateway_core::remote_control::Token>,
+) -> ApiResult<Response> {
+    let minted = result.map_err(|e| {
+        tracing::error!(error = %e, "draw a Remote Control nonce");
+        ApiError::from_status(StatusCode::INTERNAL_SERVER_ERROR)
+    })?;
     let answer = RemoteControlToken {
         token: minted.token,
         expires_at: minted.expires_at,
         url,
     };
-    Ok(defined_answer(
-        &token_op::OPERATION,
-        200,
-        token_op::to_body(&answer),
-    ))
+    Ok(defined_answer(operation, 200, token_op::to_body(&answer)))
 }

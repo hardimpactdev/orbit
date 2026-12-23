@@ -36,6 +36,18 @@ pub const NO_STORE: Header = Header {
     description: "Always `no-store`: the answer carries a connect token.",
 };
 
+/// The HTTP-only success response for both token targets.
+pub(super) const SUCCESS: Response = Response {
+    status: 200,
+    body: Body::Json {
+        description: "The connect token, its expiry and where to connect (`Cache-Control: no-store`).",
+        schema: Schema::Data("RemoteControlToken"),
+        examples: &[],
+    },
+    codes: &[],
+    headers: &[NO_STORE],
+};
+
 /// The operation.
 pub const OPERATION: Operation = Operation {
     name: "remote-control:token",
@@ -55,16 +67,7 @@ pub const OPERATION: Operation = Operation {
         component: "InstanceId",
     }],
     responses: &[
-        Response {
-            status: 200,
-            body: Body::Json {
-                description: "The connect token, its expiry and where to connect (`Cache-Control: no-store`).",
-                schema: Schema::Data("RemoteControlToken"),
-                examples: &[],
-            },
-            codes: &[],
-            headers: &[NO_STORE],
-        },
+        SUCCESS,
         FORBIDDEN,
         NOT_FOUND_RESPONSE,
         Response {

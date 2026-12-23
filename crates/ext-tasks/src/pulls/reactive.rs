@@ -493,8 +493,8 @@ async fn candidate(
             crate::workflow::dispatch_with_host(host, task).await?;
         }
     }
-    let ci = Ci::read(repository, head.clone()).await?;
-    if !ci.settled(&repository.name) {
+    let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
+    if !ci.settled() {
         return Ok(None);
     }
     // Red CI must clear the infrastructure and shared-base holds before
@@ -507,7 +507,7 @@ async fn candidate(
             .map(|repo| repo.id)
             .ok_or_else(outside_task)?;
         Some(
-            host.github_review_evidence(project, id, head.clone(), Ci::action_checks(&ci.runs)?)
+            host.github_review_evidence(project, id, head.clone(), ci.action_checks()?)
                 .await?,
         )
     } else {
@@ -553,8 +553,7 @@ async fn candidate(
             repository,
             repository_id: pull.base.repo.as_ref().map(|r| r.id),
             checked: Checked::Head,
-            runs: &ci.runs,
-            statuses: &ci.statuses,
+            ci: &ci,
         })
         .await?;
         return Ok(None);
@@ -681,7 +680,7 @@ async fn reconcile_task(
     let ci = if pull.draft {
         None
     } else {
-        let ci = Ci::read(repository, head.clone()).await?;
+        let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
         if let Some(failed) = ci.failure() {
             state::record_failure(project, number, &head, &failed).await?;
             state::record_first_ci(task, project, number, &head, FirstCi::Failed(&failed)).await?;
@@ -691,7 +690,7 @@ async fn reconcile_task(
         Some(ci)
     };
 
-    // Red CI on the published head starts a fix-up round once every check on it settled, whichever check ended last;
+    // Red CI on the published head starts a fix-up round once every selected check settled, whichever check ended last;
     // so does red CI on the merge group GitHub evicted the green head from.
     let mut acted = false;
     if let Some(ci) = &ci {
@@ -743,7 +742,9 @@ async fn red_ci(
     // Only a settled green head: a rerun still running may yet fail on the head itself.
     let evicted = ci.green && recorded.evicted_for_ci(&ci.head);
     let group = match recorded.evicted_group(&ci.head) {
-        Some(group) if evicted => Some(Ci::read(repository, commit(group)?).await?),
+        Some(group) if evicted => {
+            Some(Ci::read(repository, &pull.base.name, commit(group)?).await?)
+        }
         _ => None,
     };
     let (checked, read) = match (&group, evicted) {
@@ -776,8 +777,7 @@ async fn red_ci(
         repository,
         repository_id: pull.base.repo.as_ref().map(|repo| repo.id),
         checked,
-        runs: &read.runs,
-        statuses: &read.statuses,
+        ci: read,
     })
     .await
 }
@@ -1007,7 +1007,7 @@ async fn reconcile_standalone(
     let head = commit(&pull.head.sha)?;
     state::observe(project, number, &head).await?;
     record_named(project, number, &head, named).await?;
-    let ci = Ci::read(repository, head.clone()).await?;
+    let ci = Ci::read(repository, &pull.base.name, head.clone()).await?;
     if let Some(failed) = ci.failure() {
         state::record_failure(project, number, &head, &failed).await?;
     }

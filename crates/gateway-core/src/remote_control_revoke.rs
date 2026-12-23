@@ -103,12 +103,14 @@ struct Drop {
     hosts: Vec<String>,
 }
 
-/// Every node that runs an agent on macOS: the hosts of Remote Control routes.
+/// Mac Technicians serve VM routes. Include every opted-in Mac even when it has no VM routes.
 async fn mac_hosts() -> db::Result<Vec<String>> {
-    let rows =
-        db::sql("SELECT name FROM nodes WHERE agent = 1 AND platform = 'macos' ORDER BY name")?
-            .select()
-            .await?;
+    let rows = db::sql(
+        "SELECT name FROM nodes WHERE platform = 'macos'
+            AND (agent = 1 OR json_extract(settings, '$.remote_control') = 1) ORDER BY name",
+    )?
+    .select()
+    .await?;
     rows.iter().map(|row| row.try_get(0)).collect()
 }
 
@@ -281,6 +283,27 @@ mod tests {
             .iter()
             .map(|host| ((*host).to_owned(), json!({"peer_ip": peer_ip})))
             .collect()
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn remote_control_revoke_opted_in_host_without_vms(app: Application) {
+        fleet().await;
+        node("mini", "10.44.0.11", "macos", false).await;
+        db::node_settings::set_settings(
+            "mini",
+            &orbit_proto::RoleSettings {
+                remote_control: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let recorder = Recorder::default();
+        let state = hooked(&app, &recorder).await;
+        access::revoke_identity(&state, "phone", Revocation::Grant { serving: "mini" })
+            .await
+            .unwrap();
+        assert_eq!(recorder.sent(), drops(&["mini"], "10.44.0.30"));
     }
 
     #[laravel::test(app = crate::testing::testing)]

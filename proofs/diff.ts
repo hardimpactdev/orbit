@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { bin, verifiedBuild } from "./lib/candidates";
 import { diagnostic, serialize } from "./lib/diagnostics";
-import { receiptPath, type Outcome } from "./lib/evidence";
+import { isChart, receiptPath, type Outcome } from "./lib/evidence";
 import { command, readWorld, type World } from "./lib/incus";
 import { spec } from "./lib/topology";
 import { attest, identityDigest } from "./lib/world";
@@ -28,10 +28,15 @@ export function bind(
   w: World,
   build: ReturnType<typeof verifiedBuild>,
   live: ReturnType<typeof attest>,
+  expectedChart: string,
 ) {
   if (receipt.passed !== true) throw Error("proof did not pass");
-  if (receipt.world !== w.id || receipt.topology !== w.topology || receipt.chart !== spec(w).chart)
-    throw Error("receipt belongs to another world or chart");
+  if (receipt.world !== w.id || receipt.topology !== w.topology)
+    throw Error("receipt belongs to another world");
+  if (!isChart(expectedChart) || receipt.chart !== expectedChart)
+    throw Error("receipt belongs to another chart");
+  if (!/^[0-9a-f]{64}$/.test(w.image_fingerprint) || receipt.image_fingerprint !== w.image_fingerprint)
+    throw Error("wrong guest image");
   for (const source of [receipt, w]) {
     if (
       source.build_sha !== build.build_sha ||
@@ -57,14 +62,17 @@ export function bind(
 }
 
 if (import.meta.main) {
+  const [flag, chart, ...extra] = Bun.argv.slice(2);
+  if (flag !== "--chart" || !isChart(chart) || extra.length)
+    throw Error("usage: bun proofs/diff.ts --chart <family>/<command>");
   const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
   try {
     const w = readWorld();
     const build = verifiedBuild(bin, spec(w).managed);
     const live = attest(w);
-    bind(receipt, w, build, live);
-    const chart = JSON.parse(command(["python3", "docs/flows/check.py", "--outcomes", spec(w).chart]));
-    receipt.coverage = coverage(receipt.outcomes, chart);
+    bind(receipt, w, build, live, chart);
+    const outcomes = JSON.parse(command(["python3", "docs/flows/check.py", "--outcomes", chart]));
+    receipt.coverage = coverage(receipt.outcomes, outcomes);
     receipt.live = live;
     console.log(serialize(receipt.coverage));
   } catch (error) {

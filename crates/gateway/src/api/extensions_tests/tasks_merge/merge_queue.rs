@@ -382,10 +382,8 @@ async fn orbit_waits_for_its_actions_aggregate_on_both_merge_paths() {
             {
                 let mut gh = github.lock().unwrap();
                 gh.status_page = None;
-                gh.actions = vec![PASS, ("test", "in_progress", None)];
+                gh.actions = vec![PASS, ("proofs-spike", "in_progress", None), ("traffic", "completed", Some("failure"))];
             }
-            denied(&app, &github, task, CI).await;
-            github.lock().unwrap().actions = vec![PASS];
             let reads = github.lock().unwrap().ci_reads;
             assert_eq!(tick_operation(&app, task).await.status, db::Status::Succeeded);
             // The admission read reused exactly this pass's runs and statuses.
@@ -648,18 +646,24 @@ async fn hosted_evidence_requires_the_current_attempt_job_and_head() {
             Ok("GITHUB_TOKEN=ghs_syntheticprivatevalue\nverification passed".into()),
         );
         let host = app.resolve::<dyn Host>().await;
-        let read = |head: &str, job| {
+        let evidence = |head: &str, job, run, required| {
             host.github_review_evidence(
                 project,
                 1,
                 Commit::parse(head).unwrap(),
                 vec![orbit_extension::ActionCheck {
-                    run: 7,
+                    run,
+                    required,
                     job,
                     conclusion: "success".into(),
                 }],
             )
         };
+        let read = |head: &str, job| evidence(head, job, 7, false);
+        assert!(evidence(MOVED, JOB, 8, false).await.is_err());
+        assert!(evidence(MOVED, JOB + 1, 8, true).await.is_err());
+        let selected = evidence(MOVED, JOB, 8, true).await.unwrap();
+        assert!(selected.contains("verify") && !selected.contains("optional"));
         assert!(read(HEAD, JOB).await.is_err());
         assert!(read(MOVED, JOB + 1).await.is_err());
         let report = read(MOVED, JOB).await.unwrap();

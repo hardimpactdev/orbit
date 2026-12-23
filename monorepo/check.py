@@ -41,8 +41,10 @@ import sys
 import tempfile
 import textwrap
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 
 if __name__ == "__main__":
     def _uncaught(kind, value, traceback):
@@ -92,10 +94,12 @@ class Step:
     strict_argv: list[str] = field(default_factory=list)
     # Why the step is not run here although it applies (--task-check): reported as skipped, never as passed.
     deferred: str = ""
+    expected_tests: tuple[str, ...] = ()
 
 
 def git(*args: str) -> str:
-    return subprocess.run(["git", "-C", str(ROOT), *args], check=True, capture_output=True, text=True).stdout
+    # Decode bytes without universal newline translation so carriage returns in names survive.
+    return subprocess.run(["git", "-C", str(ROOT), *args], check=True, capture_output=True).stdout.decode()
 
 
 # ---------------------------------------------------------------- changed paths
@@ -104,16 +108,17 @@ def git(*args: str) -> str:
 def changed_paths(args: argparse.Namespace) -> list[str]:
     if args.paths:
         return sorted(set(args.paths))
-    paths: set[str] = set()
+
+    def names(*argv: str) -> set[str]:
+        return set(git(*argv).split("\0")) - {""}
+
+    diff = ("diff", "--name-only", "--no-renames", "-z")
     if args.diff:
         base, _, head = args.diff.partition("..")
         head = head or "HEAD"
-        paths.update(git("diff", "--name-only", "--no-renames", base, head).split())
-        return sorted(paths)
+        return sorted(names(*diff, base, head, "--"))
     base = git("merge-base", "HEAD", "main").strip() if not args.worktree else "HEAD"
-    paths.update(git("diff", "--name-only", "--no-renames", base).split())
-    paths.update(git("ls-files", "--others", "--exclude-standard").split())
-    return sorted(paths)
+    return sorted(names(*diff, base, "--") | names("ls-files", "--others", "--exclude-standard", "-z"))
 
 
 # ---------------------------------------------------------------- selection
@@ -203,21 +208,66 @@ def _root_workspace():
 
 def selection(paths: list[str], *, graphs=None, workspace=None):
     sel = surfaces.select(set(paths), ROOT, graphs if graphs is not None else _root_graphs)
+    if not sel.orbit_paths and not sel.full:
+        return ci_plan.Plan([], [], [], False, False), sel
     orbit = ci_plan.plan(workspace if workspace is not None else _root_workspace(),
                          None, sel.orbit_paths, bool(sel.full))
     return orbit, sel
 
 
-def cargo_group(group: str, cwd: str, packages: list[str] | None, linux: bool, cargo=("cargo",), lint=("--all-targets",)) -> list[Step]:
-    """fmt, clippy and test for a workspace; None selects the whole workspace, [] its default members."""
+def conn_cargo_env() -> dict[str, str]:
     env = {"CARGO_INCREMENTAL": "0"}
+    if IS_LINUX:
+        mold, ld = shutil.which("mold"), shutil.which("ld.mold")
+        if mold and ld:
+            flags = [os.environ.get("RUSTFLAGS", ""), "-C link-arg=-fuse-ld=mold"]
+            if Path(mold).parent == Path(ld).parent:
+                flags.append(f"-C link-arg=-B{Path(mold).parent}")
+            env["RUSTFLAGS"] = " ".join(filter(None, flags))
+    return env
+
+
+def package_args(packages: list[str]) -> list[str]:
+    return [arg for name in packages for arg in ("-p", name)]
+
+
+def orbit_tests(packages: list[str], doctests: list[str], workspace=None) -> list[Step]:
+    """Ordinary Linux tests, with the same package and doctest selection as CI."""
+    cargo = orbit_cargo()
+    selected = package_args(packages)
+    env = {"CARGO_INCREMENTAL": "0"}
+    if shutil.which("cargo-nextest"):
+        # Cargo's build job limit doesn't bound nextest's child processes in an 8 GiB Instance.
+        argv = [*cargo, "nextest", "run", "--locked", "--profile", "ci", "--test-threads", "4", "--no-tests=pass", *selected]
+        if ci_plan.PROOF in packages:
+            argv.append("--ignore-default-filter")  # The ci profile normally excludes the proof crate.
+    else:
+        # --lib errors on binary-only selections such as orbit-gateway.
+        ws = workspace if workspace is not None else _root_workspace()
+        has_lib = any("lib" in target["kind"] for pk, (name, _) in ws.members.items() if name in packages
+                      for target in ws.packages[pk]["targets"])
+        argv = [*cargo, "test", "--locked", *selected, *(["--lib"] if has_lib else []), "--bins", "--tests"]
+    steps = [Step("orbit", "test", ".", argv, env, kind="platform")]
+    if doctests:
+        steps.append(Step("orbit", "doctests", ".", [*cargo, "test", "--locked", "--doc", *package_args(doctests)], env))
+    return steps
+
+
+def cargo_group(group: str, cwd: str, packages: list[str] | None, linux: bool, cargo=("cargo",), lint=("--all-targets",),
+                *, doctests=None, workspace=None) -> list[Step]:
+    """fmt, clippy and test for a workspace; None selects the whole workspace, [] its default members."""
+    env = conn_cargo_env() if group.startswith("conn-") else {"CARGO_INCREMENTAL": "0"}
     needs = "" if linux or IS_MAC else "macos"
-    sel = ["--workspace"] if packages is None else [a for n in packages for a in ("-p", n)]
-    return [
+    sel = ["--workspace"] if packages is None else package_args(packages)
+    steps = [
         Step(group, "fmt", cwd, ["cargo", "fmt", "--all", "--", "--check"], env),
         Step(group, "clippy", cwd, [*cargo, "clippy", "--locked", *sel, *lint, "--", "-D", "warnings"], env, needs, "platform"),
-        Step(group, "test", cwd, [*cargo, "test", "--locked", *sel], env, needs, "platform"),
     ]
+    if IS_LINUX and doctests is not None:
+        steps += orbit_tests(packages, doctests, workspace)
+    else:
+        steps.append(Step(group, "test", cwd, [*cargo, "test", "--locked", *sel], env, needs, "platform"))
+    return steps
 
 
 def release_tools_step() -> Step:
@@ -231,7 +281,8 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
     orbit, sel = selection(paths, graphs=graphs, workspace=workspace)
     steps: list[Step] = []
     if orbit.packages:
-        steps += cargo_group("orbit", ".", orbit.packages, True, orbit_cargo(), ("--tests",))
+        steps += cargo_group("orbit", ".", orbit.packages, True, orbit_cargo(), ("--tests",),
+                             doctests=orbit.doctests, workspace=workspace)
         nats = orbit.outputs()["nats_packages"].split()
         if nats:
             # Keep Cargo's feature unification across both runs so the live filter reuses test binaries.
@@ -291,7 +342,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         # The groups CI runs (conn-server-checks.yml): fmt, clippy, tests, decode-check,
         # gateway-api --check, cargo-deny, the sealed runner; then the release-build flows.
         for group in ("rust", "flows"):
-            env = {"CARGO_INCREMENTAL": "0"}
+            env = conn_cargo_env()
             if group == "rust":
                 env["CONN_SERVER_PACKAGES"] = sel.conn_jobs()["conn_server_packages"]
             steps.append(Step("conn-server", f"tools/check.sh --group {group}", "conn/apps/server",
@@ -335,7 +386,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += typescript_steps()
     if sel.decode_check:
         steps.append(Step("conn-decode-check", "decode-check", "conn/apps/server",
-                          ["cargo", "test", "--locked", "--manifest-path", "fixtures/decode-check/Cargo.toml"], {"CARGO_INCREMENTAL": "0"}))
+                          ["cargo", "test", "--locked", "--manifest-path", "fixtures/decode-check/Cargo.toml"], conn_cargo_env()))
     if sel.panels:
         steps += panel_steps(sorted(sel.panels))
     if sel.panel_starter:
@@ -363,7 +414,7 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += [
             Step("conn-ios", "iOS script tests", "conn", [sys.executable, "-I", "-m", "unittest", "discover", "-s", "apps/ios/scripts", "-p", "test_*.py"]),
             Step("conn-ios", "project references", "conn", [sys.executable, "-I", "apps/ios/scripts/check_project.py"]),
-            Step("conn-ios", "UniFFI bindings current", "conn", ["apps/ios/scripts/ios-bindings.sh", "--check"], {"CARGO_INCREMENTAL": "0"}),
+            Step("conn-ios", "UniFFI bindings current", "conn", ["apps/ios/scripts/ios-bindings.sh", "--check"], conn_cargo_env()),
             Step("conn-ios", "ConnCore.xcframework", "conn", ["apps/ios/scripts/build-core.sh"], needs=mac, kind="platform"),
         ]
     if sel.gateway_inventory:
@@ -440,6 +491,7 @@ EXIT_PASSED, EXIT_CHECK, EXIT_SETUP = 0, 1, 2
 STATUS = {EXIT_PASSED: "passed", EXIT_CHECK: "check_failure", EXIT_SETUP: "setup_failure"}
 # The agent keeps the first 64 summaries (crates/proto/src/instance_check.rs).
 REPORT_STEPS = 64
+REPORT_BYTES = 256 * 1024
 
 
 # Signals something outside the step sends (a closed terminal, Ctrl-C, the OOM killer, a timeout or a stopped
@@ -526,6 +578,17 @@ def run_swift_tests(s: Step, argv: list[str], replay: list[str]) -> int:
 
 def run_program(s: Step, argv: list[str], timings: bool) -> tuple[int, list[dict]]:
     env = {**os.environ, **s.env}
+    if s.expected_tests:
+        # A stale --exact filter succeeds with zero tests. Require each fully qualified pass line.
+        result = subprocess.run(argv, cwd=ROOT / s.cwd, env=env, stdout=subprocess.PIPE, text=True)
+        print(result.stdout, end="", flush=True)
+        if result.returncode:
+            return result.returncode, []
+        lines = set(result.stdout.splitlines())
+        missing = [name for name in s.expected_tests if f"test {name} ... ok" not in lines]
+        if missing:
+            print(f"FAIL  did not run and pass: {', '.join(missing)}")
+        return int(bool(missing)), []
     if timings and s.group == "conn-server" and argv == ["tools/check.sh", "--group", "rust"]:
         try:
             directory = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -576,14 +639,33 @@ def write_report(report: str | None, results: list[dict], task_check: bool = Fal
         "steps": steps[:REPORT_STEPS] if task_check else steps,
     }
     try:
-        Path(report).write_text(json.dumps(document, indent=2) + "\n")
+        payload = json.dumps(document, indent=2) + "\n"
+        # json.dumps escapes non-ASCII, so the character count is also the byte count.
+        while task_check and len(payload) > REPORT_BYTES and document["steps"]:
+            document["steps"].pop()
+            payload = json.dumps(document, indent=2) + "\n"
+        Path(report).write_text(payload)
     except OSError as error:
         print(f"FAIL  cannot write the report {report}: {error.strerror or error}")
         return code if code == EXIT_CHECK else EXIT_SETUP
     return code
 
 
-def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_check: bool = False) -> int:
+def static_step(s: Step) -> bool:
+    if s.deferred:
+        return False
+    if s.argv[:2] == ["cargo", "fmt"]:
+        return "--check" in s.argv
+    return (s.group, s.label) in {
+        ("api-contract", "operations against docs/openapi.json"),
+        ("orbit-docs", "flows check"), ("orbit-swamp", "proof coverage"),
+        ("gateway-inventory", "callers"), ("gateway-inventory", "inventory (no catalogue)"),
+        ("gateway-inventory", "gate test names"), ("tooling", "actionlint"),
+    }
+
+
+def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_check: bool = False,
+              plan_seconds: float | None = None) -> int:
     """`strict` (task checks): a missing tool fails its step, a platform or live step is reported as
     inapplicable (never as passed), and a run with no step or no executed step fails. `task_check` (the
     --task-check profile) also fails a run with no executed step, strict or not, except on a Mac when every step that
@@ -597,32 +679,27 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         return write_report(report, results)
     lock_before = {p: digest(p) for p in LOCKFILES}
     swift_replay = []
-    for s in steps:
-        # All failure paths record a result. Stop before the next step, keeping the lockfile guard and report.
-        if task_check and IS_LINUX and results and results[-1]["result"] == "failed":
-            break
+
+    def run_step(s: Step) -> dict:
         name = f"[{s.group}] {s.label}"
         base = {"group": s.group, "step": s.label}
         if s.deferred:
             print(f"SKIP  {name}: {s.deferred}", flush=True)
-            results.append({**base, "result": "skipped", "failure": None, "reason": s.deferred})
-            continue
+            return {**base, "result": "skipped", "failure": None, "reason": s.deferred}
         if s.needs:
             if not strict:
                 print(f"SKIP  {name}: needs {s.needs}", flush=True)
-                results.append({**base, "result": "skipped", "failure": None, "needs": s.needs})
+                return {**base, "result": "skipped", "failure": None, "needs": s.needs}
             elif s.kind in ("platform", "live"):
                 print(f"INAPPLICABLE ({s.kind})  {name}: needs {s.needs}", flush=True)
-                results.append({**base, "result": "inapplicable", "failure": None, "kind": s.kind, "needs": s.needs})
+                return {**base, "result": "inapplicable", "failure": None, "kind": s.kind, "needs": s.needs}
             else:
                 print(f"FAIL  {name}: missing {s.needs}", flush=True)
-                results.append(setup_failure(s.group, s.label, missing=s.needs))
-            continue
+                return setup_failure(s.group, s.label, missing=s.needs)
         argv = s.strict_argv if strict and s.strict_argv else s.argv
         if strict and (program := missing_tool(s, argv)):
             print(f"FAIL  {name}: missing {program}", flush=True)
-            results.append(setup_failure(s.group, s.label, missing=program))
-            continue
+            return setup_failure(s.group, s.label, missing=program)
         print(f"RUN   {name}: (cd {s.cwd} && {' '.join(argv)})", flush=True)
         start = time.monotonic()
         try:
@@ -634,9 +711,8 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
             # The program never started (not found, not executable, no such folder): nothing was checked.
             secs = round(time.monotonic() - start, 1)
             print(f"FAIL  {name}: cannot start {argv[0]}: {error.strerror or error}", flush=True)
-            results.append(setup_failure(s.group, s.label, seconds=secs, exit_code=None,
-                                         message=f"cannot start {argv[0]}: {error.strerror or error}"))
-            continue
+            return setup_failure(s.group, s.label, seconds=secs, exit_code=None,
+                                 message=f"cannot start {argv[0]}: {error.strerror or error}")
         secs = round(time.monotonic() - start, 1)
         if rc == 0:
             failure = None
@@ -647,10 +723,35 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
             failure = step_failure_class(argv, rc, s.cwd)
         verdict = {None: "PASS", "check": "FAIL", "setup": "FAIL (setup)"}[failure]
         print(f"{verdict}  {name} in {secs}s (exit {rc})", flush=True)
-        results.append({**base, "result": "passed" if rc == 0 else "failed", "failure": failure,
-                        "seconds": secs, "exit_code": rc})
+        result = {**base, "result": "passed" if rc == 0 else "failed", "failure": failure,
+                  "seconds": secs, "exit_code": rc}
         if substeps:
-            results[-1]["substeps"] = substeps
+            result["substeps"] = substeps
+        return result
+
+    if task_check and IS_LINUX:
+        # Only independent, read-only checks overlap. pool.map yields results in plan order.
+        stop = Event()
+
+        def validate(step):
+            if stop.is_set():
+                return None
+            result = run_step(step)
+            if result["result"] == "failed":
+                stop.set()
+            return result
+
+        static = [s for s in steps if static_step(s)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results.extend(r for r in pool.map(validate, static) if r is not None)
+        if not stop.is_set():
+            for s in steps:
+                if not static_step(s):
+                    results.append(run_step(s))
+                    if results[-1]["result"] == "failed":
+                        break
+    else:
+        results.extend(run_step(s) for s in steps)
     changed = [p for p in LOCKFILES if digest(p) != lock_before[p]]
     if changed:
         print(f"FAIL  lockfiles changed during the run: {', '.join(changed)}")
@@ -682,6 +783,10 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_
         print(f"\n{len(results) - len(failed)} of {len(results)} steps passed or skipped; {len(failed)} failed")
     for line in swift_replay:
         print(line)
+    # Planning is timing evidence only. It must never satisfy the executed-check guard.
+    if plan_seconds is not None:
+        results.insert(0, {"group": "task-check", "step": "plan", "result": "passed", "failure": None,
+                           "seconds": plan_seconds})
     code = write_report(report, results, task_check)
     if code:
         print(f"exit {code}: {STATUS[code].replace('_', ' ')}")
@@ -751,43 +856,135 @@ def direct_orbit_packages(workspace: ci_plan.Workspace, paths: set[str], package
         sources.add(ci_plan.PROOF)
     else:
         sources.discard(ci_plan.PROOF)
-    return sorted(sources.intersection(packages)) or packages
+    return sorted(sources.intersection(packages))
 
 
-def narrow_orbit_tests(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> list[Step]:
-    """Keep clippy on the full closure. Hosted CI tests the reverse dependents in parallel."""
-    packages = info.get("orbit_packages", [])
-    if len(packages) < 2:
-        return steps
-    sel = surfaces.select(set(paths), ROOT, graphs if graphs is not None else _root_graphs)
-    direct = direct_orbit_packages(workspace if workspace is not None else _root_workspace(), sel.orbit_paths, packages)
+OPENAPI_TESTS = (
+    "api::gateway::tests::served_openapi_is_the_checked_in_document",
+    "api::gateway::tests::served_openapi_matches_the_digest_and_registered_routes",
+    "api::tests::route_inventory_tests::registered_routes_export_with_admission_and_idempotency",
+    "api::conn_client_tests::openapi_describes_the_held_session_contract",
+    "api::conn_client_tests::openapi_examples_are_the_shared_session_contract",
+)
+
+
+def narrow_orbit(paths: set[str], steps: list[Step], info: dict, workspace: ci_plan.Workspace,
+                 *, allow_shortcut: bool) -> None:
+    packages = info["orbit_packages"]
+    direct = direct_orbit_packages(workspace, paths, packages) or packages
     omitted = sorted(set(packages) - set(direct))
-    if not omitted:
-        return steps
+    gateway = "orbit-gateway"
+    document = surfaces.GATEWAY_API_DOCUMENT
+    shortcut = (allow_shortcut and document in paths and gateway in direct
+                and gateway not in direct_orbit_packages(workspace, paths - {document}, packages))
+    if not omitted and not shortcut:
+        return
+
+    def command(tool, crates):
+        return [*orbit_cargo(), tool, "--locked", *(a for n in crates for a in ("-p", n))]
+
+    def defer(label, argv):
+        steps.append(Step("orbit", label, ".", argv, {"CARGO_INCREMENTAL": "0"}, deferred=DEFERRED_REASON))
 
     info["orbit_test_packages"] = direct
-    argv = [*orbit_cargo(), "test", "--locked", *(a for n in direct for a in ("-p", n))]
+    full = [n for n in direct if not shortcut or n != gateway]
+    narrowed = []
     for step in steps:
         if step.group != "orbit" or step.deferred:
+            narrowed.append(step)
             continue
-        if step.label == "test":
-            step.argv = argv
+        if step.label == "clippy":
+            step.argv = [*command("clippy", direct), "--tests", "--", "-D", "warnings"]
+        elif step.label == "test":
+            if full:
+                narrowed.extend(orbit_tests(full, sorted(workspace.doctests.intersection(full)), workspace))
+                continue
+            else:
+                step.deferred = DEFERRED_REASON
+        elif step.label == "doctests":
+            continue  # Replaced together with the ordinary tests.
         elif step.label == "live NATS tests":
-            if ci_plan.NATS_PACKAGES.isdisjoint(direct):
+            if ci_plan.NATS_PACKAGES.isdisjoint(full):
                 step.deferred = DEFERRED_REASON
             else:
-                # Use the same feature unification as the ordinary tests.
-                step.argv = [*argv, *LIVE_NATS_ARGS]
-    steps.append(Step("orbit", "reverse-dependent tests", ".",
-                      [*orbit_cargo(), "test", "--locked", *(a for n in omitted for a in ("-p", n))],
-                      {"CARGO_INCREMENTAL": "0"}, deferred=DEFERRED_REASON))
+                step.argv = [*command("test", full), *LIVE_NATS_ARGS]
+        narrowed.append(step)
+    steps[:] = narrowed
+    if shortcut:
+        if full:
+            defer("full gateway tests", command("test", [gateway]))
+        steps.append(Step("orbit", "OpenAPI and routes", ".",
+                          [*command("test", [gateway]), "--bins", "--", "--exact", *OPENAPI_TESTS],
+                          {"CARGO_INCREMENTAL": "0"}, expected_tests=OPENAPI_TESTS))
+    if omitted:
+        defer("reverse-dependent clippy", [*command("clippy", omitted), "--tests", "--", "-D", "warnings"])
+        defer("reverse-dependent tests", command("test", omitted))
+
+
+GENERATED_API = {f"{surfaces.GATEWAY_API}/{name}" for name in
+                 ("src/types.rs", "src/ops.rs", "tests/pin.rs", "operations.txt")}
+
+
+def scope_linux_steps(paths: list[str], steps: list[Step], info: dict, *, graphs, workspace,
+                      trusted=frozenset()) -> list[Step]:
+    graphs = graphs if graphs is not None else _root_graphs
+    sel = surfaces.select(set(paths), ROOT, graphs)
+    if info.get("orbit_packages"):
+        narrow_orbit(sel.orbit_paths, steps, info, workspace if workspace is not None else _root_workspace(),
+                     allow_shortcut=not trusted)
+
+    # Don't remove a downstream check independently selected by another input (including shared contracts).
+    conn = {p for p in paths if p.startswith("conn/")}
+    if conn and conn <= GENERATED_API:
+        other = surfaces.select(set(paths) - conn, ROOT, graphs)
+        if not (other.core or other.server or other.ios or other.server_release):
+            for step in steps:
+                if step.group in ("conn-core", "conn-server", "conn-ios") and not step.needs:
+                    step.deferred = DEFERRED_REASON
+        manifest = ["--manifest-path", "crates/conn-gateway-api/Cargo.toml"]
+        steps += [
+            Step("conn-gateway-api", "generated client current", "conn/apps/server",
+                 ["cargo", "run", "--locked", "-q", *manifest, "--features", "gen", "--", "--check"],
+                 conn_cargo_env()),
+            Step("conn-gateway-api", "test", "conn/apps/server",
+                 ["cargo", "test", "--locked", *manifest, "-p", "conn-gateway-api"],
+                 conn_cargo_env()),
+        ]
+
+    # The hosted bindings job omits UniFFI for Swift-only changes.
+    if not sel.ios_rust:
+        steps = [s for s in steps if s.deferred or (s.group, s.label) != ("conn-ios", "UniFFI bindings current")]
+    tools = {
+        ("gateway-inventory", "unit tests"): "tools/ci-plan/gate_names.py" in trusted or any(
+            surfaces.match(p, pattern) for p in paths for pattern in surfaces.GATEWAY_INVENTORY_TOOLS),
+        ("orbit-docs", "flows unit tests"): any(p.startswith("docs/flows/") and p.endswith(".py") for p in paths),
+        ("orbit-docs", "flow renderer test"): any(
+            p.startswith("tools/sequence-diagram/") or p in surfaces.CONN_RENDERER_FILES
+            or p in ("docs/flow.js", "docs/sequence-diagram.js", "docs/flows/render_test.mjs") for p in paths),
+        ("orbit-swamp", "runner unit tests"): any(p.startswith("swamp/proof/runner/") for p in paths),
+        ("conn-ios", "iOS script tests"): any(p.startswith("conn/apps/ios/scripts/") for p in paths),
+    }
+    for step in list(steps):
+        if step.deferred:
+            continue
+        if not tools.get((step.group, step.label), True):
+            step.deferred = DEFERRED_REASON
+        if step.group == "conn-server" and step.argv == ["tools/check.sh", "--group", "rust"]:
+            step.env["CONN_SERVER_TASK_CHECK"] = "1"
+            steps.append(Step("conn-server", "all-features clippy", step.cwd,
+                              ["tools/check.sh", "--group", "lint"], deferred=DEFERRED_REASON))
+            if not sel.release_tools and not any(p.startswith(surfaces.RELEASE_TOOL_WORKFLOWS) for p in trusted):
+                step.env["CONN_SERVER_DEFER_RELEASE_TOOLS"] = "1"
+                release = release_tools_step()
+                release.deferred = DEFERRED_REASON
+                steps.append(release)
     return steps
 
 
 def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, graphs=None, workspace=None) -> list[Step]:
-    """Scope trusted selector edits before narrowing Orbit tests to directly affected crates."""
+    """Scope trusted selector edits before narrowing the directly selected checks."""
     if not info.get("full"):
-        return narrow_orbit_tests(paths, steps, info, graphs=graphs, workspace=workspace)
+        return scope_linux_steps(paths, steps, info, graphs=graphs, workspace=workspace)
     if len(paths) > surfaces.LARGE_DIFF:
         return steps
     trusted = {p for p in paths if full_trusted(p)}
@@ -816,7 +1013,7 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
             and ("conn-server-release-tools", "release tools") not in scoped):
         kept.append(release_tools_step())
     groups = {"tooling"}
-    if any(surfaces.gateway_inventory_input(p, ROOT) for p in paths):
+    if any(surfaces.gateway_inventory_input(p, ROOT) or p == "tools/ci-plan/gate_names.py" for p in paths):
         groups.add("gateway-inventory")
     # List the local checks first so the receipt cap doesn't hide them behind deferred steps.
     deferred = []
@@ -828,7 +1025,7 @@ def linux_task_check_steps(paths: list[str], steps: list[Step], info: dict, *, g
         else:
             s.deferred = DEFERRED_REASON
             deferred.append(s)
-    return narrow_orbit_tests(direct_paths, kept + deferred, info, graphs=graphs, workspace=workspace)
+    return scope_linux_steps(direct_paths, kept, info, graphs=graphs, workspace=workspace, trusted=trusted) + deferred
 
 
 def task_check_profile(steps: list[Step]) -> list[Step]:
@@ -1088,6 +1285,15 @@ def cmd_bun_version(pin: str) -> int:
     return 0
 
 
+def ensure_metadata_cargo() -> None:
+    """Standalone plans and their tests can run outside task-check.sh without rustup on PATH."""
+    if shutil.which("cargo"):
+        return
+    cargo_bin = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo") / "bin"
+    if cargo_bin.is_absolute() and shutil.which("cargo", path=str(cargo_bin)):
+        os.environ["PATH"] = os.pathsep.join([*os.get_exec_path(), str(cargo_bin)])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1118,6 +1324,8 @@ def main() -> int:
     pn = sub.add_parser("panels", help="run the steps for these panel folders (relative to conn/); CI's panel job")
     pn.add_argument("folders", nargs="*")
     args = ap.parse_args()
+    if args.cmd == "plan":
+        ensure_metadata_cargo()
     if args.cmd == "workspaces":
         return cmd_workspaces()
     if args.cmd == "verify-import":
@@ -1152,10 +1360,12 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
     try:
         paths = changed_paths(args)
     except subprocess.CalledProcessError as error:
-        return early_failure(report, "range", f"cannot read the changed paths: {(error.stderr or '').strip() or error}")
+        detail = os.fsdecode(error.stderr or "")
+        return early_failure(report, "range", f"cannot read the changed paths: {detail.strip() or error}")
     if getattr(args, "strict", False) and not paths:
         return early_failure(report, "range", "the range changes no path: nothing to check")
     task_check = getattr(args, "task_check", False)
+    start = time.monotonic()
     try:
         steps, info = plan(paths)
         if task_check:
@@ -1168,12 +1378,14 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
     except subprocess.CalledProcessError as error:
         return early_failure(report, "plan",
                              f"cannot plan the checks: {' '.join(map(str, error.cmd))} exited {error.returncode}")
+    plan_seconds = round(time.monotonic() - start, 3)
     if args.cmd == "plan":
-        print_plan(steps, info)
+        print_plan(steps, {**info, "plan_seconds": plan_seconds})
         return 0
     if args.group:
         steps = [s for s in steps if s.group in args.group]
-    return run_steps(steps, report, args.strict, task_check)
+    print(f"PLAN  selected checks in {plan_seconds}s", flush=True)
+    return run_steps(steps, report, args.strict, task_check, plan_seconds if task_check and IS_LINUX else None)
 
 if __name__ == "__main__":
     sys.exit(main())

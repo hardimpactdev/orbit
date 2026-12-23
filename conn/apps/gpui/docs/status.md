@@ -4,13 +4,15 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
-## Devices and Remote Control, 22 December 2026
+## Devices and Remote Control, 23 December 2026
+
+Devices lists a host Mac when the Hub reports it online, opted in and ready. The host can appear even with no VMs or held Conn connection. Commander gets a fresh node token on each connection, verifies the node name in the version 1 descriptor and pins the socket to that peer. The viewer shares the VM controls, UDP video and carrier statistics.
+
+Headless tests cover discovery and selection. Loopback tests cover descriptor checks, token renewal and UDP video. Nick confirmed that mini appeared once via Hub and that UDP video, mouse and keyboard control worked.
 
 Commander lists running Mac VMs whose Hub inventory reports Remote Control ready. Fleet events and manual refresh replace the list. Every VM screen connection gets a fresh Hub token and verifies the VM descriptor before upgrading to `/screen/ws`. An access denial, a mismatched instance or another viewer taking over stops automatic reconnects. The headless Devices test uses a fake Hub and a loopback Remote Control server.
 
 The Instance viewer supports optional UDP video with retransmission and WebSocket fallback. VM screens use the WebSocket until the Technician relays UDP. The `vm_stream_stats` line reports the carrier, received retransmissions and frames that required a keyframe after the repair window. Loopback tests cover loss, reordering and fallback.
-
-Virtual Machines also lists connected Orbit Nodes whose Conn Server reports screen sharing available and enabled. Commander checks the server environment before using the held connection’s bearer for status and `/api/screen/ws`. Losing or replacing that connection removes the host row and closes its viewer. Host discovery works with an empty VM inventory and during Hub outages.
 
 ## Full-duplex panel-service link, poisoned cut frames and `panel-service.log` (Panel Service 1a), 22 December 2026
 

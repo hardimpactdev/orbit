@@ -2,8 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   LaunchAgent template for the Remote Control helper. `orbit-remote-control install` replaces APP_PATH
-  (Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app), SOCKET_PATH (usually
-  ~/.conn/run/screen.sock, expanded) and LOG_PATH (~/Library/Logs/remote-control-helper.log),
+  (Orbit Remote Control.app/Contents/Helpers/Orbit Remote Control Helper.app), SOCKET_PATH (expanded) and LOG_PATH (~/Library/Logs/remote-control-helper.log),
   creates the socket's folder with mode 0700, and loads it with `launchctl bootstrap gui/<uid>`.
   launchd passes the helper the listening socket. There is no KeepAlive: after the helper exits,
   the next connection starts it again.
@@ -15,6 +14,7 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>__APP_PATH__/Contents/MacOS/orbit-remote-control-helper</string>
+		<!-- HOST_ARGUMENT -->
 	</array>
 	<key>AssociatedBundleIdentifiers</key>
 	<array>
@@ -28,6 +28,7 @@
 	<string>__LOG_PATH__</string>
 	<key>Sockets</key>
 	<dict>
+		<!-- HOST_STATUS -->
 		<key>Listeners</key>
 		<dict>
 			<key>SockPathName</key>

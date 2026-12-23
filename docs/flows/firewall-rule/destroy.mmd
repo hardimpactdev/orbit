@@ -13,6 +13,14 @@ sequenceDiagram
   %%> Input:
   %%> - the node and the rule's id from `firewall-rule:list`
   Note over GW: Validate, mark removing
+  %% outcome: unknown-peer | GW | 403 | peer.identity_unknown | The Gateway cannot identify the WireGuard peer.
+  %% outcome: forbidden-origin | GW | 403 | peer.origin_forbidden | The browser request comes from a forbidden origin.
+  %% outcome: missing-access | GW | 403 | node_access.required | The peer lacks access to the Node.
+  %% outcome: unknown-node | GW | 404 | not_found | No Node has this name.
+  %% outcome: missing-rule | GW | 404 | firewall_rule.not_found | The Node has no rule with this ID.
+  %% outcome: target-busy | GW | 409 | operation.target_busy | Another firewall Operation runs on this Node.
+  %% outcome: unsupported-platform | GW | 422 | firewall_rule.platform_unsupported | The Node does not run Linux.
+  %% outcome: internal | GW | 500 | internal | A database error prevents admission.
   %%> Requirements:
   %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
   %%> - the node has a rule with this id (`404 firewall_rule.not_found`); no order is sent otherwise
@@ -29,11 +37,20 @@ sequenceDiagram
   %%> - renders the whole table again, so a line deleted on the node by hand is put right too; with no rule left, the table goes
   Note over N: Replace and check<br/>one netlink batch · read back
   alt removed or already gone
+    %% outcome: removed | N | succeeded | removed | The Node removed the rule.
+    %% outcome: rule-absent | N | succeeded | rule_absent | The Node already had no stored rule with this identity.
     N-->>GW: Receipt: removed<br/>or rule_absent
     Note over GW: Delete the record<br/>drift of the rest recorded
     %%> Result:
     %%> - the record is deleted and the Operation succeeds with `outcome: removed`, or `rule_absent` when the table had lost it
   else refused or node offline
+    %% outcome: offline | GW | failed | node.offline | The Node is offline, so the Gateway sends no order.
+    %% outcome: agent-failed | N | failed | firewall_rule.agent_failed | The agent gives no reply or no error code.
+    %% outcome: invalid-input | N | failed | firewall_rule.input_invalid | The Node rejects the removal input.
+    %% outcome: read-failed | N | failed | firewall_rule.read_failed | The Node cannot read its firewall state.
+    %% outcome: apply-failed | N | failed | firewall_rule.apply_failed | The kernel refuses the table replacement.
+    %% outcome: verify-failed | N | failed | firewall_rule.verify_failed | The replacement table differs from the plan.
+    %% outcome: store-failed | N | failed | firewall_rule.store_failed | The Node cannot load or save the rules file.
     N--xGW: Receipt: failed
     Note over GW: Rule failed<br/>error_code
     %%> Result:

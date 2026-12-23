@@ -487,8 +487,16 @@ impl OrbitTaskBriefProposal {
 
     /// Keep the order and command directories of older proposals. IDs in different lists
     /// can repeat, so grouped criteria receive a unique position-based ID.
+    /// An incomplete group makes the entire checklist unavailable for submission.
     #[must_use]
     pub fn submission_objectives(&self) -> Vec<ProposalObjective> {
+        if self
+            .subtasks
+            .iter()
+            .any(|area| area.deliverables.is_empty())
+        {
+            return Vec::new();
+        }
         if !self.objectives.is_empty() {
             let mut list = self.objectives.clone();
             list.sort_by_key(|item| item.position);
@@ -563,9 +571,7 @@ impl OrbitTaskBriefProposal {
                 message,
             });
         };
-        if !ProposalObjective::valid_list(&self.submission_objectives())
-            || self.subtasks.iter().any(|s| s.deliverables.is_empty())
-        {
+        if !ProposalObjective::valid_list(&self.submission_objectives()) {
             issue(
                 "validation_failed",
                 "Provide a verifiable objective for each proposed area.".to_owned(),
@@ -1099,6 +1105,11 @@ mod tests {
     #[test]
     fn brief_proposal_represents_incomplete_proposals_honestly() {
         let mut value = ready();
+        value["subtasks"][1]["deliverables"] = json!([]);
+        value["proof"] = json!(["Check the Station tool"]);
+        let incomplete = OrbitTaskBriefProposal::parse(&value).expect("preview");
+        assert_eq!(codes(&incomplete.readiness), ["validation_failed"]);
+        assert!(incomplete.submission_objectives().is_empty());
         value["subtasks"] = json!([]);
         let draft = OrbitTaskBriefProposal::parse(&value).expect("draft");
         assert_eq!(codes(&draft.readiness), ["validation_failed"]);

@@ -31,21 +31,54 @@ function element(tag) {
   return node;
 }
 
+function page(window, placements) {
+  const document = {
+    documentElement: element('html'),
+    createElement: element,
+    addEventListener: () => {},
+    querySelectorAll: () => placements.filter((at) => !at.dataset.done),
+  };
+  class MutationObserver {
+    observe() {}
+  }
+  return vm.createContext({ window, globalThis: window, document, MutationObserver, TextEncoder });
+}
+
+test('area scripts mount only available charts once in any load order', () => {
+  const task = readFileSync(new URL('../flows-data/task.js', import.meta.url), 'utf8');
+  const instance = readFileSync(new URL('../flows-data/instance.js', import.meta.url), 'utf8');
+  for (const scripts of [
+    [BUNDLE, ADAPTER, task, instance],
+    [instance, ADAPTER, task, BUNDLE],
+    [ADAPTER, instance, BUNDLE, task],
+    [task, instance, BUNDLE, ADAPTER],
+  ]) {
+    const placements = ['task/start', 'instance/create'].map((name) => {
+      const at = element('div');
+      at.dataset.chart = name;
+      return at;
+    });
+    const window = {};
+    const context = page(window, placements);
+    const loaded = new Set();
+    for (const script of [...scripts, task]) {
+      vm.runInContext(script, context);
+      loaded.add(script);
+      const ready = loaded.has(BUNDLE) && loaded.has(ADAPTER);
+      assert.equal(placements[0].children.length, Number(ready && loaded.has(task)));
+      assert.equal(placements[1].children.length, Number(ready && loaded.has(instance)));
+    }
+    assert.ok(window.orbitFlows.charts['task/start']);
+    assert.ok(window.orbitFlows.charts['instance/create']);
+  }
+});
+
 // Mount a chart with the two scripts in either load order.
 function render(src, scripts = [BUNDLE, ADAPTER]) {
   const at = element('div');
   at.dataset.chart = 'test/chart';
   const window = { orbitFlows: { charts: { 'test/chart': { kind: 'test.chart', src } } } };
-  const document = {
-    documentElement: element('html'),
-    createElement: element,
-    addEventListener: () => {},
-    querySelectorAll: () => (at.dataset.done ? [] : [at]),
-  };
-  class MutationObserver {
-    observe() {}
-  }
-  const context = vm.createContext({ window, globalThis: window, document, MutationObserver, TextEncoder });
+  const context = page(window, [at]);
   for (const script of scripts) vm.runInContext(script, context);
   assert.equal(at.children.length, 1);
   window.orbitMountFlows();

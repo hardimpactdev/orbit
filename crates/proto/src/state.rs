@@ -13,9 +13,9 @@ pub use orbit_hub_operations::{
     BrokerConnectionState, BrokerHealth, BrokerObservation, DnsObservation, DnsProbeHealth,
     DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth, DnsResolutionObservation,
     DnsResolverSource, HealthReason, HealthStatus, KernelObservation, MAX_HEALTHY_OFFSET_MICROS,
-    ObservedUdpEndpoint, PrivateRouteHealth, TimeObservation, TimeSourceKind, WireGuardHealth,
-    WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation,
-    WireGuardPeerPath,
+    NodeRemoteControlStatus, ObservedUdpEndpoint, PrivateRouteHealth, TimeObservation,
+    TimeSourceKind, WireGuardHealth, WireGuardInterfaceState, WireGuardObservation,
+    WireGuardPeerHealth, WireGuardPeerObservation, WireGuardPeerPath,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -143,6 +143,9 @@ pub struct NodeState {
     /// Power of the routed development Instances and any other Instances the node keeps asleep.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_power: BTreeMap<u64, crate::PowerState>,
+    /// The host app's last status, independent of the VM observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_control: Option<NodeRemoteControlStatus>,
     /// What a macOS node learned over each clone's state link ([`crate::vm_link`]), by Instance ID: whether the VM
     /// runs, its address and its Remote Control status. An Instance whose link never opened since the agent started has
     /// none. Linux nodes and older macOS agents report none.
@@ -419,6 +422,7 @@ mod tests {
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),
+            remote_control: None,
             vm_observations: Default::default(),
             vm_templates: Vec::new(),
             lan_addresses: Vec::new(),

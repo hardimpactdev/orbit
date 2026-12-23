@@ -26,8 +26,9 @@ use crate::{
 pub struct Snapshot {
     pub hub_key: Result<[u8; 32], String>,
     pub instance: Result<u64, String>,
+    pub node: Option<Result<orbit_proto::host_link::Node, String>>,
     pub screen: Result<ScreenConfig, String>,
-    default_socket: PathBuf,
+    paths: Arc<Paths>,
 }
 
 impl Snapshot {
@@ -36,10 +37,33 @@ impl Snapshot {
     pub fn load(paths: &Paths) -> Self {
         Self {
             hub_key: config::load_hub_key(&paths.hub_key),
-            instance: config::load_instance(&paths.instance),
+            instance: if paths.node.is_some() {
+                Err("host mode".into())
+            } else {
+                config::load_instance(&paths.instance)
+            },
+            node: paths.node.as_deref().map(config::load_node),
             screen: config::load_screen(&paths.screen),
-            default_socket: paths.default_socket.clone(),
+            paths: Arc::new(paths.clone()),
         }
+    }
+
+    /// FSEvents can still be queued when a new viewer arrives. Recheck the
+    /// host files before consuming a token, off the video and runtime threads.
+    pub(crate) async fn current_for_admission(self) -> Option<Self> {
+        if self.node.is_none() {
+            return Some(self);
+        }
+        tokio::task::spawn_blocking(move || Self::load(&self.paths))
+            .await
+            .ok()
+    }
+
+    pub fn identity(&self) -> Option<orbit_proto::host_link::Identity> {
+        Some(orbit_proto::host_link::Identity {
+            hub_key: *self.hub_key.as_ref().ok()?,
+            target: self.node.as_ref()?.as_ref().ok()?.clone(),
+        })
     }
 
     /// The key and Instance tokens are checked against, while both files are valid.
@@ -60,11 +84,14 @@ impl Snapshot {
     /// The helper's socket.
     #[must_use]
     pub fn socket(&self) -> PathBuf {
+        if self.node.is_some() {
+            return self.paths.default_socket.clone();
+        }
         self.screen
             .as_ref()
             .ok()
             .and_then(|s| s.socket_path.clone())
-            .unwrap_or_else(|| self.default_socket.clone())
+            .unwrap_or_else(|| self.paths.default_socket.clone())
     }
 
     /// One line for the log: what is usable and what is not, never the key itself.
@@ -75,11 +102,17 @@ impl Snapshot {
             Err(e) => format!("invalid ({e})"),
         };
         format!(
-            "hub key {}, instance {}, screen view {}",
+            "hub key {}, identity {}, screen view {}",
             state(self.hub_key.as_ref().map(|_| ())),
-            match &self.instance {
-                Ok(id) => id.to_string(),
-                Err(e) => format!("invalid ({e})"),
+            if let Some(node) = &self.node {
+                node.as_ref()
+                    .map(|n| n.node.clone())
+                    .unwrap_or_else(|_| "invalid node".into())
+            } else {
+                match &self.instance {
+                    Ok(id) => id.to_string(),
+                    Err(e) => format!("invalid ({e})"),
+                }
             },
             match &self.screen {
                 Ok(s) if s.enabled => "on".to_owned(),
@@ -121,7 +154,7 @@ pub fn spawn(paths: Paths) -> std::io::Result<(watch::Receiver<Snapshot>, WatchG
     let wake = Arc::new(Notify::new());
     let files: Vec<PathBuf> = vec![
         paths.hub_key.clone(),
-        paths.instance.clone(),
+        paths.node.clone().unwrap_or_else(|| paths.instance.clone()),
         paths.screen.clone(),
     ];
     let relevant = {

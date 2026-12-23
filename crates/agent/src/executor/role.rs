@@ -196,6 +196,7 @@ where
         nested_fleet_source: None,
         nested_memory_cap_gib: None,
         max_concurrent_vms: None,
+        remote_control: None,
         task_priority: None,
         task_instances: None,
         task_slots: None,
@@ -293,6 +294,9 @@ fn add_with(
         s.save_station(&pin.identity)?;
     }
     sync_firewall(&s, ports)?;
+    if matches!(role, "app-dev" | "app-prod") {
+        super::providers::Host::live(&s).reclaim_parts(&plan_settings, &s.reload_station());
+    }
     Ok(report(role, "installed", steps))
 }
 

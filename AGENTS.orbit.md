@@ -93,7 +93,7 @@ python3 -m unittest discover -s docs/flows && node --test docs/flows/render_test
 (cd docs && npx mint validate && npx mint broken-links)
 ```
 
-`docs/flows/check.py` fails when `docs/flows-data.js` is out of date, when a chart has a line `docs/flow.js` does not draw, or when a proof spec names a chart that does not exist.
+`docs/flows/check.py` fails when the generated scripts in `docs/flows-data/` are out of date, when a chart has a line `docs/flow.js` does not draw, or when a proof spec names a chart that does not exist.
 
 ### Gateway API pins
 

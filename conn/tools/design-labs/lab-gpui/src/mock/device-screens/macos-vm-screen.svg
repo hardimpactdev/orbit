@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" width="1440" height="900" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1440" y2="900" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#172337"/>
+      <stop offset="55%" stop-color="#1c273b"/>
+      <stop offset="100%" stop-color="#111722"/>
+    </linearGradient>
+  </defs>
+  <rect width="1440" height="900" fill="url(#bg)"/>
+  <!-- macOS menu bar -->
+  <rect width="1440" height="28" fill="#0d1117" fill-opacity="0.72"/>
+  <text x="18" y="19" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="700">Xcode</text>
+  <text x="74" y="19" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13">File</text>
+  <text x="114" y="19" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13">Edit</text>
+  <text x="156" y="19" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13">View</text>
+  <text x="204" y="19" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13">Product</text>
+  <text x="270" y="19" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13">Debug</text>
+  <text x="1310" y="19" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13">Wed 09:41</text>
+
+  <!-- Main Xcode / Editor window -->
+  <rect x="88" y="64" width="900" height="620" rx="12" fill="#171b22" stroke="#2d3646" stroke-width="1.5"/>
+  <rect x="88" y="64" width="900" height="38" rx="12" fill="#1e242e"/>
+  <rect x="88" y="90" width="900" height="12" fill="#1e242e"/>
+  <circle cx="110" cy="83" r="6" fill="#ff5f57"/>
+  <circle cx="130" cy="83" r="6" fill="#febc2e"/>
+  <circle cx="150" cy="83" r="6" fill="#28c840"/>
+  <text x="415" y="87" fill="#cbd5e1" font-family="-apple-system, sans-serif" font-size="13" font-weight="500">Conn.xcodeproj — iPhone 16 Pro (27.0)</text>
+  <!-- Sidebar -->
+  <rect x="88" y="102" width="210" height="582" fill="#141820"/>
+  <line x1="298" y1="102" x2="298" y2="684" stroke="#283140"/>
+  <text x="108" y="132" fill="#94a3b8" font-family="-apple-system, sans-serif" font-size="12" font-weight="600">PROJECT NAVIGATOR</text>
+  <text x="112" y="162" fill="#e2e8f0" font-family="-apple-system, sans-serif" font-size="13">ConnApp.swift</text>
+  <rect x="98" y="174" width="190" height="28" rx="6" fill="#25354f"/>
+  <text x="112" y="192" fill="#f8fafc" font-family="-apple-system, sans-serif" font-size="13" font-weight="500">ThreadListView.swift</text>
+  <text x="112" y="220" fill="#94a3b8" font-family="-apple-system, sans-serif" font-size="13">DeviceBridge.swift</text>
+  <text x="112" y="246" fill="#94a3b8" font-family="-apple-system, sans-serif" font-size="13">OfflineStore.swift</text>
+  <!-- Code area -->
+  <text x="326" y="142" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">struct ThreadListView: View {</text>
+  <text x="344" y="168" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">@State private var store: ThreadStore</text>
+  <text x="344" y="194" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">@Environment(\.scenePhase) private var scenePhase</text>
+  <text x="344" y="232" fill="#a5b4fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">var body: some View {</text>
+  <text x="362" y="258" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">NavigationSplitView {</text>
+  <text x="380" y="284" fill="#86efac" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">List(store.threads, selection: $store.selectedID) { thread in</text>
+  <text x="398" y="310" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">ThreadRow(thread: thread)</text>
+  <text x="380" y="336" fill="#86efac" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">}</text>
+  <text x="362" y="362" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">} detail: {</text>
+  <text x="380" y="388" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">ThreadDetailContainer(store: store)</text>
+  <text x="362" y="414" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">}</text>
+  <text x="344" y="440" fill="#a5b4fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">}</text>
+  <text x="326" y="466" fill="#7dd3fc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">}</text>
+
+  <!-- Terminal window on right -->
+  <rect x="860" y="390" width="510" height="350" rx="12" fill="#11141a" stroke="#2d3646" stroke-width="1.5"/>
+  <rect x="860" y="390" width="510" height="34" rx="12" fill="#1a1f28"/>
+  <rect x="860" y="412" width="510" height="12" fill="#1a1f28"/>
+  <circle cx="880" cy="407" r="5.5" fill="#ff5f57"/>
+  <circle cx="898" cy="407" r="5.5" fill="#febc2e"/>
+  <circle cx="916" cy="407" r="5.5" fill="#28c840"/>
+  <text x="1038" y="411" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">agent@mac-builder-1 — zsh</text>
+  <text x="880" y="454" fill="#86efac" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">$ xcrun simctl list devices booted</text>
+  <text x="880" y="480" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">== Devices ==</text>
+  <text x="880" y="504" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">-- iOS 27 --</text>
+  <text x="880" y="528" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">    iPhone 16 Pro (4E2A9B10-...) (Booted)</text>
+  <text x="880" y="562" fill="#86efac" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">$ swift test --filter OfflineStoreTests</text>
+  <text x="880" y="588" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">Test Suite 'OfflineStoreTests' passed at 09:41:02.</text>
+  <text x="880" y="612" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">Executed 14 tests, with 0 failures in 0.412 seconds.</text>
+
+  <!-- macOS Dock -->
+  <rect x="460" y="828" width="520" height="58" rx="18" fill="#10151f" fill-opacity="0.78" stroke="#334155"/>
+  <rect x="480" y="838" width="38" height="38" rx="9" fill="#3b82f6"/>
+  <rect x="532" y="838" width="38" height="38" rx="9" fill="#6366f1"/>
+  <rect x="584" y="838" width="38" height="38" rx="9" fill="#0ea5e9"/>
+  <rect x="636" y="838" width="38" height="38" rx="9" fill="#27272a" stroke="#52525b"/>
+  <rect x="688" y="838" width="38" height="38" rx="9" fill="#10b981"/>
+  <rect x="740" y="838" width="38" height="38" rx="9" fill="#f59e0b"/>
+  <rect x="792" y="838" width="38" height="38" rx="9" fill="#ec4899"/>
+  <rect x="844" y="838" width="38" height="38" rx="9" fill="#475569"/>
+  <rect x="922" y="838" width="38" height="38" rx="9" fill="#334155"/>
+</svg>

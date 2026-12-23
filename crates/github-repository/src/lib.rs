@@ -299,6 +299,79 @@ impl RepositoryClient {
         Ok(bot)
     }
 
+    /// Reads active status check rulesets applicable to the base branch, including inherited rules.
+    ///
+    /// # Errors
+    /// Returns an error if GitHub cannot supply the complete rules.
+    pub async fn ruleset_checks(&self, branch: &str) -> Result<Vec<RequiredCheck>> {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Rule {
+            RequiredStatusChecks {
+                parameters: Parameters,
+            },
+            #[serde(other)]
+            Other,
+        }
+        #[derive(Deserialize)]
+        struct Parameters {
+            required_status_checks: Vec<RequiredCheck>,
+        }
+
+        let url = path(&self.repository, &["rules", "branches", branch])?;
+        let rules = self
+            .pages(url, |rules: Vec<Rule>| Ok((rules, None)))
+            .await?;
+        let mut checks = Vec::new();
+        for rule in rules {
+            if let Rule::RequiredStatusChecks { parameters } = rule {
+                checks.extend(parameters.required_status_checks);
+            }
+        }
+        Ok(checks)
+    }
+
+    /// Reads classic branch protection with Contents access, without an Administration grant.
+    ///
+    /// # Errors
+    /// Returns an error if the branch cannot be read.
+    pub async fn protection_checks(&self, branch: &str) -> Result<Vec<RequiredCheck>> {
+        #[derive(Deserialize)]
+        struct Branch {
+            protection: Protection,
+        }
+        #[derive(Deserialize)]
+        struct Protection {
+            required_status_checks: Option<Checks>,
+        }
+        #[derive(Deserialize)]
+        struct Checks {
+            #[serde(default)]
+            checks: Vec<RequiredCheck>,
+            #[serde(default)]
+            contexts: Vec<String>,
+        }
+
+        let url = path(&self.repository, &["branches", branch])?;
+        let (_, branch): (_, Branch) = self.read(self.request(Method::GET, url)).await?;
+        let Some(Checks {
+            mut checks,
+            contexts,
+        }) = branch.protection.required_status_checks
+        else {
+            return Ok(Vec::new());
+        };
+        for context in contexts {
+            if !checks.iter().any(|check| check.context == context) {
+                checks.push(RequiredCheck {
+                    context,
+                    app_id: None,
+                });
+            }
+        }
+        Ok(checks)
+    }
+
     /// Reads the latest check runs for a full head SHA. Requires Checks read.
     ///
     /// # Errors
@@ -704,6 +777,27 @@ pub struct Actor {
     /// GitHub's account type, such as `Bot` or `User`.
     #[serde(rename = "type")]
     pub kind: String,
+}
+
+/// A required context, optionally restricted to its reporting GitHub App.
+#[derive(Debug, Deserialize)]
+pub struct RequiredCheck {
+    /// Check run name or commit status context.
+    pub context: String,
+    /// Rulesets call this `integration_id`. Classic protection uses `app_id` and -1 for any source.
+    #[serde(alias = "integration_id")]
+    pub app_id: Option<i64>,
+}
+
+impl RequiredCheck {
+    /// A commit status carries no App identity, so it only matches an unrestricted check.
+    pub fn matches(&self, context: &str, app: Option<u64>) -> bool {
+        self.context == context
+            && match self.app_id {
+                None | Some(-1) => true,
+                Some(id) => app.is_some_and(|app| u64::try_from(id) == Ok(app)),
+            }
+    }
 }
 
 /// A check run as reported by the Checks API.

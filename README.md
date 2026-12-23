@@ -43,7 +43,7 @@ Every Orbit feature and behavior change goes through four stages, in this order:
 4. **Prove via a reproducible Swamp workflow.** Add or update the proof cases in `swamp/proof/<family>/<command>.cases.yaml` and run them with the `proof-verify` Swamp workflow on a fan-out clone.
 
 ```sh
-python3 docs/flows/build.py     # stage 2: write docs/flows-data.js from the charts placed on docs pages
+python3 docs/flows/build.py     # stage 2: write docs/flows-data/<area>.js from the charts placed on docs pages
 python3 docs/flows/check.py     # stage 2: the data is current, the renderer draws every line, proofs name real charts
 swamp workflow run proof-verify --repo-dir swamp \
   --input host=beast --input clone=<clone> --input command=<family>:<command>     # stage 4

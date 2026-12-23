@@ -15,7 +15,7 @@
 //!   ../Resources/<name>` symlinks only when explicitly opted in on a nested bundle helper.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -36,15 +36,16 @@ use super::policy_config::{
     SigningHelperPolicy,
 };
 use super::{
-    ARCHIVE_TOOL_TIMEOUT, CHMOD_PATH, CODESIGN_PATH, DITTO_PATH, EntryKind, HostState, MKDIR_PATH,
-    ObjectChannel, PLUTIL_PATH, QUICK_TOOL_TIMEOUT, RunControls, SECURITY_PATH, SIGN_TOOL_TIMEOUT,
-    SigningIdentity, SigningScratch, SymlinkPolicy, TAR_PATH, ToolContext, TreeEntry, XCRUN_PATH,
-    ZipCaptureTarget, bounded_label, check_not_fenced, chromium, hex_digest,
-    inspect_and_baseline_tar_gz, inspect_and_baseline_zip_with_symlinks,
-    is_disallowed_nested_bundle_dir, parse_top_level_plist_values, path_str, read_xml_text_until,
-    scan_user_extracted_binary, scan_user_extracted_bundle_with_symlinks, unescape_xml,
-    verify_designated_requirement, verify_no_entitlements, verify_signature_details,
-    verify_signed_executables, verify_signed_target,
+    ARCHIVE_TOOL_TIMEOUT, CHMOD_PATH, CODESIGN_PATH, DITTO_PATH, EntryKind, ExpectedMachoFileType,
+    HostState, MKDIR_PATH, ObjectChannel, PLUTIL_PATH, QUICK_TOOL_TIMEOUT, RunControls,
+    SECURITY_PATH, SIGN_TOOL_TIMEOUT, SigningIdentity, SigningScratch, SymlinkPolicy, TAR_PATH,
+    ToolContext, TreeEntry, XCRUN_PATH, ZipCaptureTarget, bounded_label, check_not_fenced,
+    chromium, hex_digest, inspect_and_baseline_tar_gz, inspect_and_baseline_zip_with_symlinks,
+    is_arm64_macho_filetype, is_disallowed_nested_bundle_dir, parse_top_level_plist_values,
+    path_str, read_xml_text_until, scan_user_extracted_binary,
+    scan_user_extracted_bundle_with_symlinks, unescape_xml, verify_designated_requirement,
+    verify_no_entitlements, verify_signature_details, verify_signed_executables,
+    verify_signed_executables_typed, verify_signed_target,
 };
 
 /// Maximum LaunchAgent template plist size in bytes.
@@ -1625,6 +1626,46 @@ fn load_and_validate_policy_helper_plists(
     Ok(())
 }
 
+fn expected_macho_filetype_for_helper(kind: HelperKind) -> ExpectedMachoFileType {
+    match kind {
+        HelperKind::Dylib => ExpectedMachoFileType::Dylib,
+        HelperKind::NestedApp | HelperKind::Appex | HelperKind::Macho => {
+            ExpectedMachoFileType::Execute
+        }
+    }
+}
+
+/// Verifies each captured Mach-O header under `in/` matches its expected thin arm64 filetype
+/// (`MH_EXECUTE` vs `MH_DYLIB`) fail-closed before signing begins.
+fn verify_captured_macho_headers(
+    scratch: &SigningScratch,
+    targets: &[(String, ExpectedMachoFileType)],
+    in_names: &[String],
+    err_code: &'static str,
+) -> Result<(), ActionError> {
+    for ((rel, expected_type), in_name) in targets.iter().zip(in_names) {
+        let (mut file, _) = scratch.open_in_file(in_name).map_err(|_| {
+            ActionError::coded(
+                err_code,
+                format!("{rel}: failed to read captured Mach-O header"),
+            )
+        })?;
+        let mut header = [0u8; 32];
+        if file.read_exact(&mut header).is_err()
+            || !is_arm64_macho_filetype(&header, *expected_type)
+        {
+            return Err(ActionError::coded(
+                err_code,
+                format!(
+                    "{rel}: approved binary is not a thin arm64 {} Mach-O",
+                    expected_type.label()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Executes a policy-driven `.app` signing order defined in `apple-signing.toml`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_policy_app_sign_body(
@@ -1750,14 +1791,15 @@ pub(super) fn run_policy_app_sign_body(
 
     let bundle_name = resolve_policy_input_bundle_root(scratch, "input.zip", bundle_identity)?;
     let main_exec_rel = bundle_identity.main_executable_path();
-    let allowed_executables: Vec<String> = std::iter::once(main_exec_rel.as_str())
-        .chain(
-            ordered_helpers
-                .iter()
-                .map(|h| h.executable_rel_path.as_str()),
-        )
-        .map(str::to_owned)
-        .collect();
+    let allowed_executables: Vec<(String, ExpectedMachoFileType)> =
+        std::iter::once((main_exec_rel, ExpectedMachoFileType::Execute))
+            .chain(ordered_helpers.iter().map(|h| {
+                (
+                    h.executable_rel_path.clone(),
+                    expected_macho_filetype_for_helper(h.kind),
+                )
+            }))
+            .collect();
     let baseline_exe_names: Vec<String> = (0..allowed_executables.len())
         .map(|idx| format!("baseline-exe-{idx}"))
         .collect();
@@ -1795,7 +1837,7 @@ pub(super) fn run_policy_app_sign_body(
         bundle_rel: "Contents/Info.plist",
         in_file_name: "baseline-Info.plist",
     });
-    for (rel, in_name) in allowed_executables.iter().zip(&baseline_exe_names) {
+    for ((rel, _), in_name) in allowed_executables.iter().zip(&baseline_exe_names) {
         baseline_captures.push(ZipCaptureTarget {
             bundle_rel: rel.as_str(),
             in_file_name: in_name.as_str(),
@@ -1877,6 +1919,12 @@ pub(super) fn run_policy_app_sign_body(
         &helper_plist_targets,
         &bundle_identity.bundle_id,
         &order.release_version,
+        error_code::POLICY_VIOLATION,
+    )?;
+    verify_captured_macho_headers(
+        scratch,
+        &allowed_executables,
+        &baseline_exe_names,
         error_code::POLICY_VIOLATION,
     )?;
 
@@ -2074,7 +2122,7 @@ pub(super) fn run_policy_app_sign_body(
         bundle_rel: "Contents/Info.plist",
         in_file_name: "signed-Info.plist",
     });
-    for (rel, in_name) in allowed_executables.iter().zip(&signed_exe_names) {
+    for ((rel, _), in_name) in allowed_executables.iter().zip(&signed_exe_names) {
         signed_captures.push(ZipCaptureTarget {
             bundle_rel: rel.as_str(),
             in_file_name: in_name.as_str(),
@@ -2131,7 +2179,7 @@ pub(super) fn run_policy_app_sign_body(
         &ordered_helpers,
         &installed_profiles,
     )?;
-    verify_signed_executables(
+    verify_signed_executables_typed(
         tools,
         scratch,
         &baseline,

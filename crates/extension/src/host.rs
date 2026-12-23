@@ -607,6 +607,8 @@ pub enum ConnEnvironmentAccess {
 /// A completed GitHub Actions check to match against the current workflow attempt.
 #[derive(Debug)]
 pub struct ActionCheck {
+    /// The branch requires this job specifically, so sibling jobs can still be running.
+    pub required: bool,
     /// Workflow run ID.
     pub run: u64,
     /// Job ID from the check run.

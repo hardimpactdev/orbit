@@ -625,7 +625,7 @@ pub enum Step {
         root: String,
         minor: String,
         version: String,
-        archive: String,
+        archive: runtime::Download,
     },
     /// Composer, Node.js, `vp` or the Vite+ home built from its pinned download in the runtime folder and checked
     /// before it is published ([`runtime::install_tool`]).
@@ -634,17 +634,14 @@ pub enum Step {
     /// before it is published ([`runtime::install_agent_cli`]).
     RuntimeAgentCli {
         cli: runtime::AgentCli,
-        sha256: String,
         root: String,
         version: String,
-        archive: String,
+        archive: runtime::Download,
     },
     /// Best-effort cleanup of what the runtime folder no longer serves once every live link has flipped: unserved
-    /// minors, superseded patches and tool versions, the earlier layout's versions, unreferenced Vite+ homes and stale
-    /// downloads ([`runtime::prune`]).
+    /// minors, superseded patches and tool versions, the earlier layout's versions and unreferenced Vite+ homes ([`runtime::prune`]).
     RuntimePrune {
         root: String,
-        cache_dir: String,
         keep: Box<runtime::Layout>,
     },
     /// Caddy's binary taken out of its pinned Debian package `deb`, without installing the package, at `binary`
@@ -1122,15 +1119,13 @@ pub(crate) mod tests {
     fn names(step: &Step, s: &Settings) -> Vec<String> {
         match step {
             Step::OsRelease { .. } | Step::Packages(_) | Step::WaitHttp { .. } => vec![],
-            Step::RuntimePrune {
-                root, cache_dir, ..
-            } => vec![root.clone(), cache_dir.clone()],
-            Step::RuntimeAgentCli { root, .. }
+            Step::RuntimePrune { root, .. }
+            | Step::RuntimeAgentCli { root, .. }
             | Step::RuntimeRelease { root, .. }
             | Step::RuntimeStation { root, .. } => {
                 vec![root.clone()]
             }
-            Step::RuntimeTool(tool) => vec![tool.paths()[0].to_owned()],
+            Step::RuntimeTool(tool) => vec![tool.input().0.to_owned()],
             Step::CaddyBinary { binary, .. } => vec![binary.clone()],
             Step::CaddyPrune {
                 versions_dir,

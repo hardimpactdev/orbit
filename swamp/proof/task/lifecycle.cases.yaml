@@ -1,6 +1,11 @@
 # Tasks extension lifecycle: create, list, show, update, agent listing, start/complete/cancel
 # state machine guards, and destroy via /api/v1/tasks.
 #
+# The proof fleet has no GitHub branch rules. For task/publish-and-merge, the in-process GitHub fixtures in
+# crates/gateway/src/api/extensions_tests/tasks_merge/merge_queue.rs cover queue and direct admission while
+# optional jobs run or fail, and hosted evidence from the required job of an active run. The ext-tasks test
+# only_required_checks_decide_admission_draft_readiness_and_repairs also covers the all-checks fallback.
+#
 # A merged pull request ends its task (`task/publish-and-merge`, `task/complete`) only after a real GitHub merge and its
 # signed `pull_request` `closed` delivery, which a clean proof fleet cannot produce. The Gateway tests in
 # crates/gateway/src/api/tasks_merged_tests.rs prove it over the signed webhook with a fake node: the end whoever merged
