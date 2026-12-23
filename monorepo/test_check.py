@@ -53,6 +53,25 @@ def tracked():
                               capture_output=True, text=True).stdout.split("\0")) - {""}
 
 
+class CargoPath(unittest.TestCase):
+    def test_plan_finds_rustup_without_overriding_the_launchers_cargo(self):
+        with tempfile.TemporaryDirectory() as home:
+            runtime = Path(home) / "runtime"
+            runtime.mkdir()
+            cargo = Path(home) / ".cargo/bin/cargo"
+            cargo.parent.mkdir(parents=True)
+            cargo.symlink_to(sys.executable)
+            with patch.dict(os.environ, {"HOME": home, "PATH": str(runtime)}, clear=True), \
+                    patch.object(sys, "argv", ["check.py", "plan", "--paths", "Cargo.lock"]), \
+                    patch.object(check, "plan", return_value=([], {})), patch.object(check, "print_plan"):
+                self.assertEqual(check.main(), 0)
+                self.assertEqual(check.shutil.which("cargo"), str(cargo))
+                os.environ["PATH"] = str(runtime)
+                (runtime / "cargo").symlink_to(sys.executable)
+                self.assertEqual(check.main(), 0)
+                self.assertEqual(os.environ["PATH"], str(runtime))
+
+
 class StrictRun(unittest.TestCase):
     """`run --strict`, the task check's mode: no silent pass."""
 
@@ -323,11 +342,9 @@ class StrictRun(unittest.TestCase):
                 self.assertEqual(kind, expected, needs)
 
     def test_a_missing_cargo_fails_planning_clearly(self):
-        run = subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), "run", "--strict", "--paths",
-                              "README.md"],
-                             capture_output=True, text=True, env={"HOME": os.environ.get("HOME", "/"), "PATH": "/usr/bin:/bin"})
-        if any((Path(d) / "cargo").exists() for d in ("/usr/bin", "/bin")):
-            self.skipTest("cargo is a system binary here")
+        with tempfile.TemporaryDirectory() as home:
+            run = subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), "run", "--strict", "--paths",
+                                  "README.md"], capture_output=True, text=True, env={"HOME": home, "PATH": home})
         self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
         self.assertIn("cannot plan the checks: missing cargo", run.stdout)
         self.assertNotIn("Traceback", run.stderr)

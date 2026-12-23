@@ -64,6 +64,17 @@ def orbit_cargo() -> tuple[str, ...]:
     return ("dev/cargo.sh",) if IS_LINUX else ("cargo",)
 
 
+def ensure_cargo_path() -> None:
+    """Direct task commands get the runtime PATH without task-check.sh's rustup proxies."""
+    if shutil.which("cargo"):
+        return
+    cargo_home = os.environ.get("CARGO_HOME") or Path.home() / ".cargo"
+    bin_dir = Path(cargo_home) / "bin"
+    if bin_dir.is_absolute() and shutil.which("cargo", path=str(bin_dir)):
+        path = os.environ.get("PATH", os.defpath)
+        os.environ["PATH"] = f"{path}{os.pathsep}{bin_dir}" if path else str(bin_dir)
+
+
 sys.path.insert(0, str(ROOT / "tools/ci-plan"))
 import plan as ci_plan  # noqa: E402
 import surfaces  # noqa: E402
@@ -1118,6 +1129,8 @@ def main() -> int:
     pn = sub.add_parser("panels", help="run the steps for these panel folders (relative to conn/); CI's panel job")
     pn.add_argument("folders", nargs="*")
     args = ap.parse_args()
+    if args.cmd in ("plan", "run", "workspaces"):
+        ensure_cargo_path()
     if args.cmd == "workspaces":
         return cmd_workspaces()
     if args.cmd == "verify-import":
