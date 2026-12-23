@@ -1315,8 +1315,13 @@ mod tests {
         assert!(!woken.has_changed().unwrap());
     }
 
+    // Tracing caches interest per callsite across threads. Keep another test without a
+    // subscriber from registering the retry warning while we capture it on this thread.
+    static GUARD_RETRY_TRACE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test(start_paused = true)]
     async fn guard_retry_recovers_after_transient_error_while_clone_exists() {
+        let _guard = GUARD_RETRY_TRACE.lock().await;
         let clones = Clones::new();
         clones.register(7, None);
         let (_connection, connected) = watch::channel((1, true));
@@ -1338,6 +1343,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn guard_retry_stays_idle_without_clones() {
+        let _guard = GUARD_RETRY_TRACE.lock().await;
         let clones = Clones::new();
         let (connection, connected) = watch::channel((1, true));
         let attempts = std::cell::Cell::new(0);
@@ -1376,6 +1382,7 @@ mod tests {
             }
         }
 
+        let _guard = GUARD_RETRY_TRACE.lock().await;
         let (tx, mut warnings) = tokio::sync::mpsc::unbounded_channel();
         let _subscriber =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(Warnings(tx)));
