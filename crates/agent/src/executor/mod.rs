@@ -310,6 +310,10 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             orbit_proto::polar_release::error_code::HOST_REFUSED,
             "macos.polar_release runs on physical macOS host nick only",
         )),
+        action::MACOS_IOS_DELIVERY => Err(ActionError::coded(
+            orbit_proto::ios_delivery::error_code::HOST_REFUSED,
+            "macos.ios_delivery runs on physical macOS delivery hosts only",
+        )),
         other => {
             Err(ActionError::from(format!("unknown action kind: {other}"))
                 .with_code("action.unknown"))
@@ -947,6 +951,18 @@ pub(crate) mod tests {
         assert_eq!(
             res.error_code.as_deref(),
             Some(orbit_proto::polar_release::error_code::HOST_REFUSED)
+        );
+    }
+
+    #[test]
+    fn linux_executor_refuses_macos_ios_delivery_with_host_refused() {
+        let ctx = ctx();
+        let r = req(action::MACOS_IOS_DELIVERY);
+        let res = dispatch(&ctx, &r);
+        assert!(!res.ok);
+        assert_eq!(
+            res.error_code.as_deref(),
+            Some(orbit_proto::ios_delivery::error_code::HOST_REFUSED)
         );
     }
 }

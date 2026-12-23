@@ -2629,6 +2629,7 @@ mod tests {
             policy_config::IosDeliveryDevice {
                 name: TEST_DEVICE_NAME.to_owned(),
                 udid: None,
+                coredevice_id: None,
             },
         );
         policy_config::IosDeliveryPolicy {
@@ -2639,6 +2640,7 @@ mod tests {
                 config_dir: "ios-signing".to_owned(),
             },
             devices,
+            apps: Vec::new(),
         }
     }
 
