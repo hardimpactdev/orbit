@@ -831,6 +831,11 @@ async fn reconcile_configured_ios_pipelines(
         groups.entry(key).or_default().push(pipeline);
     }
 
+    if groups.is_empty() {
+        return ios_auto::IosDeliveryReconcileOutcome::idle();
+    }
+    let force = ios_auto::take_force_reconcile();
+
     let mut overall = ios_auto::IosDeliveryReconcileOutcome::idle();
     for ((_repo_lower, branch, workflow_path), pipelines) in groups {
         let Some(first) = pipelines.first() else {
@@ -868,9 +873,7 @@ async fn reconcile_configured_ios_pipelines(
             .iter()
             .map(CiPipelineContract::from_release_pipeline)
             .collect();
-        let pipeline_ids: Vec<String> =
-            pipelines.iter().map(|p| p.id.as_str().to_owned()).collect();
-        let watermarks = ios_auto::settled_watermarks_for_ids(&pipeline_ids)
+        let watermarks = ios_auto::settled_watermarks_for_pipelines(&pipelines, force)
             .await
             .unwrap_or_default();
 
@@ -915,7 +918,10 @@ async fn reconcile_configured_ios_pipelines(
             target_agent_sha,
             &pipeline_refs,
             &inspection,
-            &ios_auto::IosDeliveryReconcileOptions::default(),
+            &ios_auto::IosDeliveryReconcileOptions {
+                force,
+                ..Default::default()
+            },
             || async {
                 let current = release
                     .settings

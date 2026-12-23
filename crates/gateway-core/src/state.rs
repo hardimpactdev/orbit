@@ -426,6 +426,9 @@ pub struct AppState {
     /// Optional wake hook invoked when declarative `manager = "orbit"` macOS apps are enrolled or
     /// manually updated (`force = true` bypasses the 15-minute coalescing cooldown).
     pub orbit_app_delivery_wake: Option<Arc<dyn Fn(AppState, bool) + Send + Sync>>,
+    /// Optional wake hook invoked when declarative `manager = "orbit"` iOS/iPadOS apps are
+    /// enrolled, unpinned, or manually updated (`force = true` bypasses cooldown & burst debounce).
+    pub orbit_ios_delivery_wake: Option<Arc<dyn Fn(AppState, bool) + Send + Sync>>,
 }
 
 impl AppState {
@@ -438,6 +441,13 @@ impl AppState {
     /// Wakes background macOS app delivery reconciliation when wired by the Gateway binary.
     pub fn wake_orbit_app_delivery(&self, force: bool) {
         if let Some(wake) = &self.orbit_app_delivery_wake {
+            wake(self.clone(), force);
+        }
+    }
+
+    /// Wakes background iOS/iPadOS app delivery reconciliation when wired by the Gateway binary.
+    pub fn wake_orbit_ios_delivery(&self, force: bool) {
+        if let Some(wake) = &self.orbit_ios_delivery_wake {
             wake(self.clone(), force);
         }
     }
@@ -528,6 +538,7 @@ impl AppState {
                 &config.db_path,
             )),
             orbit_app_delivery_wake: None,
+            orbit_ios_delivery_wake: None,
         })
     }
 }
@@ -596,6 +607,7 @@ impl AppState {
                 ),
             )),
             orbit_app_delivery_wake: None,
+            orbit_ios_delivery_wake: None,
         }
     }
 }

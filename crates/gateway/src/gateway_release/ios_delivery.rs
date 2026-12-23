@@ -28,7 +28,10 @@ use std::fs::File;
 use std::future::Future;
 use std::io::Read as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -130,6 +133,10 @@ const MAX_IOS_INNER_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 /// Bounded timeout for deleting staged iOS input objects from `<prefix>-in-<node>`.
 const OBJECT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum consecutive failed delivery attempts recorded on a `manager = "orbit"` Tool row for
+/// the same commit before automatic retries stop until a newer commit arrives or `force = true`.
+pub(crate) const MAX_TOOL_DELIVERY_ATTEMPTS: u32 = 3;
+
 /// Process-local wake signal so open iOS delivery jobs in backoff recheck immediately when
 /// automation sees a newer commit or resumes.
 static IOS_DELIVERY_WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
@@ -138,12 +145,58 @@ pub(crate) fn ios_delivery_wake() -> &'static Arc<Notify> {
     IOS_DELIVERY_WAKE.get_or_init(|| Arc::new(Notify::new()))
 }
 
-/// Process-local per-pipeline burst-debounce tracker shared by background [`reconcile_pipelines`]
-/// calls.
-static IOS_DELIVERY_DEBOUNCE: OnceLock<Mutex<BTreeMap<String, DebounceState>>> = OnceLock::new();
+/// Process-local force-reconcile flag set when an operator enrolls or manually force-updates an
+/// `ios`/`ipados` `manager = "orbit"` Tool row, consumed on the next iOS reconciliation pass.
+static IOS_FORCE_RECONCILE: AtomicBool = AtomicBool::new(false);
 
-fn global_debounce_states() -> &'static Mutex<BTreeMap<String, DebounceState>> {
+/// Wakes iOS/iPadOS delivery reconciliation immediately, optionally setting `force = true` so the
+/// next pass bypasses post-delivery cooldown and burst debounce.
+pub(crate) fn wake_reconcile(force: bool) {
+    if force {
+        IOS_FORCE_RECONCILE.store(true, Ordering::Release);
+    }
+    ios_delivery_wake().notify_one();
+    laravel::task::spawn(async {
+        super::automation::wake().await;
+    });
+}
+
+/// Consumes any pending explicit force-reconcile request for the pass about to run.
+pub(crate) fn take_force_reconcile() -> bool {
+    IOS_FORCE_RECONCILE.swap(false, Ordering::AcqRel)
+}
+
+/// Per-`(pipeline_id, device_alias)` burst-debounce key so multiple enrolled devices never clobber
+/// each other's debounce windows.
+pub(crate) type DebounceKey = (String, String);
+
+/// Process-local per-`(pipeline_id, device_alias)` burst-debounce tracker shared by background
+/// [`reconcile_pipelines`] calls.
+static IOS_DELIVERY_DEBOUNCE: OnceLock<Mutex<BTreeMap<DebounceKey, DebounceState>>> =
+    OnceLock::new();
+
+fn global_debounce_states() -> &'static Mutex<BTreeMap<DebounceKey, DebounceState>> {
     IOS_DELIVERY_DEBOUNCE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn clear_pipeline_debounce(map: &Mutex<BTreeMap<DebounceKey, DebounceState>>, pipeline_id: &str) {
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    for ((pipe, _), state) in guard.iter_mut() {
+        if pipe == pipeline_id {
+            state.clear();
+        }
+    }
+}
+
+fn clear_device_debounce(
+    map: &Mutex<BTreeMap<DebounceKey, DebounceState>>,
+    pipeline_id: &str,
+    device_alias: &str,
+) {
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = guard.get_mut(&(pipeline_id.to_owned(), device_alias.to_owned())) {
+        state.clear();
+    }
 }
 
 /// Coalescing timing controls for automated iOS device delivery admission.
@@ -243,9 +296,9 @@ pub(crate) struct IosDeliveryReconcileOptions<'a> {
     /// Fixed monotonic instant for deterministic tests; `None` samples
     /// `tokio::time::Instant::now()`.
     pub now_instant: Option<tokio::time::Instant>,
-    /// Optional isolated per-pipeline burst-debounce map for deterministic tests; `None` uses the
-    /// process-wide [`IOS_DELIVERY_DEBOUNCE`] tracker.
-    pub debounce_states: Option<&'a Mutex<BTreeMap<String, DebounceState>>>,
+    /// Optional isolated per-`(pipeline_id, device_alias)` burst-debounce map for deterministic
+    /// tests; `None` uses the process-wide [`IOS_DELIVERY_DEBOUNCE`] tracker.
+    pub debounce_states: Option<&'a Mutex<BTreeMap<DebounceKey, DebounceState>>>,
 }
 
 impl IosDeliveryReconcileOptions<'_> {
@@ -283,10 +336,22 @@ pub(crate) fn delivery_node_lock_key(node: &str) -> Key {
     Key::new(ResourceKind::Node, node)
 }
 
-/// Canonical durable idempotency key for one logical iOS delivery (`auto:ios:<pipeline_id>:<commit>`).
+/// Canonical durable idempotency key for one legacy single-alias iOS delivery
+/// (`auto:ios:<pipeline_id>:<commit>`).
 #[must_use]
 pub(crate) fn idempotency_key(pipeline_id: &str, source_commit: &str) -> String {
     format!("auto:ios:{pipeline_id}:{source_commit}")
+}
+
+/// Canonical durable idempotency key for one tools-enrolled per-device iOS delivery
+/// (`auto:ios:<pipeline_id>:<device_alias>:<commit>`).
+#[must_use]
+pub(crate) fn device_idempotency_key(
+    pipeline_id: &str,
+    device_alias: &str,
+    source_commit: &str,
+) -> String {
+    format!("auto:ios:{pipeline_id}:{device_alias}:{source_commit}")
 }
 
 /// Bounded backoff and retry limits for offline/transient iOS delivery waits.
@@ -344,6 +409,20 @@ pub(crate) struct IosOperationInput {
     pub target_agent_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_node: Option<String>,
+    /// Enrolled `ios`/`ipados` node name (`tools.node`) when driven by a `manager = "orbit"` Tool
+    /// row. Omitted in legacy single-alias mode for backwards compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_node: Option<String>,
+    /// Canonical `tools.package` slug when driven by a `manager = "orbit"` Tool row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Enrolled `tools.id` primary key when driven by a `manager = "orbit"` Tool row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_id: Option<i64>,
+    /// Whether this operation was admitted via an explicit force-reconcile (allows re-delivering
+    /// the current commit even if previously succeeded on this device).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
 }
 
 impl IosOperationInput {
@@ -352,6 +431,58 @@ impl IosOperationInput {
         ios_cfg: &PipelineIosDelivery,
         candidate: &VerifiedCiSigningInput,
         target_agent_sha: Option<String>,
+    ) -> Result<Self, String> {
+        Self::build(
+            pipeline,
+            ios_cfg,
+            candidate,
+            ios_cfg.device_alias.clone(),
+            idempotency_key(pipeline.id.as_str(), &candidate.source_commit),
+            target_agent_sha,
+            None,
+            None,
+            None,
+            false,
+        )
+    }
+
+    pub(crate) fn from_enrolled_tool(
+        pipeline: &ReleasePipeline,
+        ios_cfg: &PipelineIosDelivery,
+        candidate: &VerifiedCiSigningInput,
+        tool: &tools::Tool,
+        target_agent_sha: Option<String>,
+        force: bool,
+    ) -> Result<Self, String> {
+        Self::build(
+            pipeline,
+            ios_cfg,
+            candidate,
+            tool.node.clone(),
+            device_idempotency_key(pipeline.id.as_str(), &tool.node, &candidate.source_commit),
+            target_agent_sha,
+            Some(tool.node.clone()),
+            Some(tool.package.clone()),
+            Some(tool.id),
+            force,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared validated builder for legacy and tools-enrolled iOS delivery inputs"
+    )]
+    fn build(
+        pipeline: &ReleasePipeline,
+        ios_cfg: &PipelineIosDelivery,
+        candidate: &VerifiedCiSigningInput,
+        device_alias: String,
+        idempotency_key: String,
+        target_agent_sha: Option<String>,
+        device_node: Option<String>,
+        package: Option<String>,
+        tool_id: Option<i64>,
+        force: bool,
     ) -> Result<Self, String> {
         if pipeline.kind != PipelineKind::IosDevice {
             return Err(format!(
@@ -390,16 +521,20 @@ impl IosOperationInput {
         let input = Self {
             pipeline_id: pipeline.id.as_str().to_owned(),
             target_id: ios_cfg.target_id.clone(),
-            device_alias: ios_cfg.device_alias.clone(),
+            device_alias,
             repository: pipeline.source.repository.clone(),
             release_id,
             source_commit: candidate.source_commit.clone(),
             ci_run_id,
             ci_run_attempt: candidate.run_attempt,
             ci_artifact_id,
-            idempotency_key: idempotency_key(pipeline.id.as_str(), &candidate.source_commit),
+            idempotency_key,
             target_agent_sha,
             target_node: None,
+            device_node,
+            package,
+            tool_id,
+            force,
         };
         input.validate()?;
         Ok(input)
@@ -429,7 +564,23 @@ impl IosOperationInput {
         if self.ci_run_id == 0 || self.ci_run_attempt == 0 || self.ci_artifact_id == 0 {
             return Err("ci_run_id, ci_run_attempt, and ci_artifact_id must be positive".into());
         }
-        let expected_key = idempotency_key(&self.pipeline_id, &self.source_commit);
+        let expected_key = if let Some(device_node) = self.device_node.as_deref() {
+            if device_node != self.device_alias {
+                return Err(format!(
+                    "device_node {:?} must match device_alias {:?}",
+                    device_node, self.device_alias
+                ));
+            }
+            if self.package.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                return Err("package is required when device_node is set".into());
+            }
+            device_idempotency_key(&self.pipeline_id, &self.device_alias, &self.source_commit)
+        } else {
+            if self.package.is_some() || self.tool_id.is_some() {
+                return Err("package and tool_id require device_node".into());
+            }
+            idempotency_key(&self.pipeline_id, &self.source_commit)
+        };
         if self.idempotency_key != expected_key {
             return Err(format!(
                 "idempotency_key {:?} must match {expected_key:?}",
@@ -624,15 +775,68 @@ pub(crate) async fn settled_watermark(pipeline_id: &str) -> db::Result<Option<Si
     }))
 }
 
-/// Queries SQLite for each iOS pipeline ID's newest settled watermark.
-pub(crate) async fn settled_watermarks_for_ids(
-    pipeline_ids: &[String],
+/// Lists enrolled `ios`/`ipados` `manager = "orbit"` Tool rows matching `pipeline`, deduplicated
+/// deterministically by node name (preferring exact `effective_package()` matches first).
+async fn enrolled_ios_tools_for_pipeline(
+    pipeline: &ReleasePipeline,
+    ios_cfg: &PipelineIosDelivery,
+) -> db::Result<Vec<tools::Tool>> {
+    let canonical = pipeline.effective_package();
+    let candidates = [canonical, pipeline.id.as_str(), ios_cfg.target_id.as_str()];
+    let rows = tools::list_orbit_ios_apps_for_packages(&candidates).await?;
+    let mut by_node: BTreeMap<String, tools::Tool> = BTreeMap::new();
+    for tool in rows {
+        let replace = match by_node.get(&tool.node) {
+            None => true,
+            Some(existing) => existing.package != canonical && tool.package == canonical,
+        };
+        if replace {
+            by_node.insert(tool.node.clone(), tool);
+        }
+    }
+    Ok(by_node.into_values().collect())
+}
+
+/// Queries SQLite for each iOS pipeline's newest settled watermark, omitting the watermark
+/// whenever `force == true` or any non-pinned enrolled `ios`/`ipados` device has not yet
+/// converged onto that commit so newly enrolled or lagging devices still discover the latest build.
+pub(crate) async fn settled_watermarks_for_pipelines(
+    pipelines: &[ReleasePipeline],
+    force: bool,
 ) -> db::Result<SigningSettledWatermarks> {
     let mut watermarks = SigningSettledWatermarks::new();
-    for id in pipeline_ids {
-        if let Some(wm) = settled_watermark(id).await? {
-            watermarks.insert(id.clone(), wm);
+    if force {
+        return Ok(watermarks);
+    }
+    for pipeline in pipelines {
+        let Some(wm) = settled_watermark(pipeline.id.as_str()).await? else {
+            continue;
+        };
+        if let Some(ios_cfg) = pipeline.ios_delivery.as_ref() {
+            let enrolled = enrolled_ios_tools_for_pipeline(pipeline, ios_cfg).await?;
+            if !enrolled.is_empty() {
+                let needs_wm_or_older = enrolled.iter().any(|t| {
+                    if t.pinned && t.installed_version.is_some() {
+                        return false;
+                    }
+                    if t.status == "installed"
+                        && t.installed_version.as_deref() == Some(wm.source_commit.as_str())
+                    {
+                        return false;
+                    }
+                    if t.status == "failed"
+                        && t.desired_version.as_deref() == Some(wm.source_commit.as_str())
+                    {
+                        return false;
+                    }
+                    true
+                });
+                if needs_wm_or_older {
+                    continue;
+                }
+            }
         }
+        watermarks.insert(pipeline.id.as_str().to_owned(), wm);
     }
     Ok(watermarks)
 }
@@ -735,30 +939,23 @@ where
     };
     let pipeline_id = pipeline.id.as_str();
     let target_id = ios_cfg.target_id.as_str();
-    let device_alias = ios_cfg.device_alias.as_str();
 
-    let debounce_map: &Mutex<BTreeMap<String, DebounceState>> = match options.debounce_states {
+    let debounce_map: &Mutex<BTreeMap<DebounceKey, DebounceState>> = match options.debounce_states {
         Some(states) => states,
         None => global_debounce_states(),
-    };
-    let clear_debounce = || {
-        let mut map = debounce_map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(state) = map.get_mut(pipeline_id) {
-            state.clear();
-        }
     };
 
     let candidate = match inspection.get(pipeline_id) {
         ProductDiscovery::None => {
-            clear_debounce();
+            clear_pipeline_debounce(debounce_map, pipeline_id);
             return Ok(IosDeliveryReconcileOutcome::idle());
         }
         ProductDiscovery::Rejected(err) => {
-            clear_debounce();
+            clear_pipeline_debounce(debounce_map, pipeline_id);
             let target_node = ios_delivery_node_hint_for(
                 gateway,
                 target_id,
-                device_alias,
+                &ios_cfg.device_alias,
                 &ios_cfg.node_selector,
             );
             record_rejection_if_new(pipeline, ios_cfg, target_node.as_deref(), err).await?;
@@ -766,6 +963,453 @@ where
         }
         ProductDiscovery::Candidate(candidate) => candidate,
     };
+
+    let enrolled_tools = enrolled_ios_tools_for_pipeline(pipeline, ios_cfg).await?;
+    if enrolled_tools.is_empty() {
+        return Box::pin(reconcile_legacy_pipeline(
+            gateway,
+            target_agent_sha,
+            pipeline,
+            ios_cfg,
+            candidate,
+            inspection,
+            options,
+            debounce_map,
+            gate_open,
+        ))
+        .await;
+    }
+
+    let hub = match hub_caller(gateway).await {
+        Ok(caller) => caller,
+        Err(err) => {
+            record_audit_if_new(
+                pipeline,
+                ios_cfg,
+                &ios_cfg.device_alias,
+                None,
+                candidate,
+                &idempotency_key(pipeline_id, &candidate.source_commit),
+                "failed",
+                "failed",
+                Some(err.code()),
+                Some(&err.to_string()),
+                None,
+            )
+            .await?;
+            return Ok(IosDeliveryReconcileOutcome::idle());
+        }
+    };
+
+    let mut overall = IosDeliveryReconcileOutcome::idle();
+    for tool in enrolled_tools {
+        let part = Box::pin(reconcile_enrolled_device(
+            gateway,
+            target_agent_sha,
+            pipeline,
+            ios_cfg,
+            candidate,
+            inspection,
+            &hub.idempotency_scope,
+            &tool,
+            options,
+            debounce_map,
+            gate_open,
+        ))
+        .await?;
+        overall.merge(part);
+    }
+    Ok(overall)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "per-device tools-enrolled iOS delivery reconciliation threads pipeline, candidate, tool, clock, and debounce state"
+)]
+async fn reconcile_enrolled_device<G, GF>(
+    gateway: &AppState,
+    target_agent_sha: Option<&str>,
+    pipeline: &ReleasePipeline,
+    ios_cfg: &PipelineIosDelivery,
+    candidate: &VerifiedCiSigningInput,
+    inspection: &SigningInspection,
+    idempotency_scope: &str,
+    tool: &tools::Tool,
+    options: &IosDeliveryReconcileOptions<'_>,
+    debounce_map: &Mutex<BTreeMap<DebounceKey, DebounceState>>,
+    gate_open: &mut G,
+) -> db::Result<IosDeliveryReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+{
+    if !gate_open().await? {
+        return Ok(IosDeliveryReconcileOutcome::idle());
+    }
+
+    let pipeline_id = pipeline.id.as_str();
+    let target_id = ios_cfg.target_id.as_str();
+    let device_alias = tool.node.as_str();
+    let commit = candidate.source_commit.as_str();
+    let key = device_idempotency_key(pipeline_id, device_alias, commit);
+    let now_utc = options.current_utc();
+    let now_instant = options.current_instant();
+
+    // 1. Check whether an operation for `(pipeline_id, device_alias)` is already in flight, or
+    //    whether the tool row is stale (`installing`/`updating` with no open operation).
+    if open_ios_delivery_operation_for_device(pipeline_id, device_alias)
+        .await?
+        .is_some()
+    {
+        ios_delivery_wake().notify_one();
+        return Ok(IosDeliveryReconcileOutcome::idle());
+    }
+    let allow_reclaim_stale = matches!(tool.status.as_str(), "installing" | "updating");
+
+    // 2. Skip cleanly when already installed at `commit` (unless `force = true`).
+    if !options.force && tool.installed_version.as_deref() == Some(commit) {
+        clear_device_debounce(debounce_map, pipeline_id, device_alias);
+        return Ok(IosDeliveryReconcileOutcome::idle());
+    }
+
+    // 3. Pinned apps hold their installed version unless forced (`force = true`), while surfacing
+    //    the newer verified commit in `available_version`.
+    if !options.force && tool.pinned && tool.installed_version.is_some() {
+        clear_device_debounce(debounce_map, pipeline_id, device_alias);
+        let _ = tools::mark_orbit_app_available(tool.id, commit, now_utc).await?;
+        return Ok(IosDeliveryReconcileOutcome::idle());
+    }
+
+    // 4. Inspect deterministic per-device idempotency record `auto:ios:<pipeline>:<device>:<commit>`.
+    if let Some(existing) = idb::find(idempotency_scope, action::MACOS_IOS_DELIVERY, &key).await?
+        && let Some(op) = db::get_operation(existing.operation_id).await?
+    {
+        if op.status.is_open() {
+            clear_device_debounce(debounce_map, pipeline_id, device_alias);
+            ios_delivery_wake().notify_one();
+            return Ok(IosDeliveryReconcileOutcome::idle());
+        }
+        if !options.force {
+            clear_device_debounce(debounce_map, pipeline_id, device_alias);
+            if op.status == db::Status::Succeeded
+                && (tool.installed_version.as_deref() != Some(commit) || tool.status != "installed")
+            {
+                let _ =
+                    tools::mark_orbit_app_installed(tool.id, commit, None, false, now_utc).await?;
+            }
+            return Ok(IosDeliveryReconcileOutcome::idle());
+        }
+    }
+
+    // 5. Respect `tool.delivery_attempts` cap on the same commit until a newer commit arrives or
+    //    an explicit `force = true` bypasses backoff.
+    if !options.force
+        && tool.status == "failed"
+        && tool.desired_version.as_deref() == Some(commit)
+        && tool.delivery_attempts >= i64::from(MAX_TOOL_DELIVERY_ATTEMPTS)
+    {
+        clear_device_debounce(debounce_map, pipeline_id, device_alias);
+        return Ok(IosDeliveryReconcileOutcome::idle());
+    }
+
+    // 6. Prevent older commits from superseding a newer delivered build on this device.
+    if let Some(newer) = newer_or_equal_delivered_on_branch_for_device(
+        pipeline_id,
+        Some(device_alias),
+        inspection,
+        commit,
+        options.force,
+    )
+    .await?
+    {
+        clear_device_debounce(debounce_map, pipeline_id, device_alias);
+        if newer == commit
+            && (tool.installed_version.as_deref() != Some(commit) || tool.status != "installed")
+        {
+            let _ = tools::mark_orbit_app_installed(tool.id, commit, None, false, now_utc).await?;
+            return Ok(IosDeliveryReconcileOutcome::idle());
+        }
+        let target_node_hint =
+            ios_delivery_node_hint_for(gateway, target_id, device_alias, &ios_cfg.node_selector);
+        record_audit_if_new(
+            pipeline,
+            ios_cfg,
+            device_alias,
+            target_node_hint.as_deref(),
+            candidate,
+            &key,
+            "superseded",
+            "succeeded",
+            Some(ERROR_SUPERSEDED),
+            Some(&format!(
+                "skipping older iOS commit {commit} for pipeline {pipeline_id} device {device_alias} because {newer} was already delivered"
+            )),
+            None,
+        )
+        .await?;
+        return Ok(IosDeliveryReconcileOutcome::idle());
+    }
+
+    // 7. Resolve the relay Mac advertising `(target_id, device_alias == node.name)`.
+    //    If unavailable, skip/defer cleanly without marking the tool permanently failed or
+    //    blocking other enrolled devices.
+    let target_node_hint =
+        ios_delivery_node_hint_for(gateway, target_id, device_alias, &ios_cfg.node_selector);
+    let delivery_node = match resolve_ios_delivery_node_for(
+        gateway,
+        target_id,
+        device_alias,
+        &ios_cfg.node_selector,
+    )
+    .await?
+    {
+        IosDeliveryNodeResolution::Resolved(node_name) => node_name,
+        IosDeliveryNodeResolution::NotAvailable(msg) => {
+            tracing::debug!(
+                pipeline = pipeline_id,
+                target_id,
+                device_alias,
+                reason = %msg,
+                "deferring enrolled iOS device while no matching managed macOS relay node advertises target"
+            );
+            if tool.installed_version.is_some() && tool.installed_version.as_deref() != Some(commit)
+            {
+                let _ = tools::mark_orbit_app_available(tool.id, commit, now_utc).await?;
+            }
+            return Ok(IosDeliveryReconcileOutcome::idle());
+        }
+        IosDeliveryNodeResolution::Ambiguous(msg) => {
+            record_audit_if_new(
+                pipeline,
+                ios_cfg,
+                device_alias,
+                target_node_hint.as_deref(),
+                candidate,
+                &key,
+                "failed",
+                "failed",
+                Some(error_code::HOST_REFUSED),
+                Some(&msg),
+                None,
+            )
+            .await?;
+            return Ok(IosDeliveryReconcileOutcome::idle());
+        }
+    };
+
+    let Some(relay_node) = db::get_node(&delivery_node).await? else {
+        return Ok(IosDeliveryReconcileOutcome::idle());
+    };
+    if relay_node.platform != "macos" || !relay_node.agent {
+        record_audit_if_new(
+            pipeline,
+            ios_cfg,
+            device_alias,
+            Some(delivery_node.as_str()),
+            candidate,
+            &key,
+            "failed",
+            "failed",
+            Some(error_code::HOST_REFUSED),
+            Some(&format!(
+                "iOS delivery host {delivery_node} is not a managed macOS agent node"
+            )),
+            None,
+        )
+        .await?;
+        return Ok(IosDeliveryReconcileOutcome::idle());
+    }
+
+    let mut input = match IosOperationInput::from_enrolled_tool(
+        pipeline,
+        ios_cfg,
+        candidate,
+        tool,
+        target_agent_sha.map(str::to_owned),
+        options.force,
+    ) {
+        Ok(input) => input,
+        Err(msg) => {
+            record_audit_if_new(
+                pipeline,
+                ios_cfg,
+                device_alias,
+                Some(delivery_node.as_str()),
+                candidate,
+                &key,
+                "failed",
+                "failed",
+                Some(error_code::VALIDATION_FAILED),
+                Some(&msg),
+                None,
+            )
+            .await?;
+            return Ok(IosDeliveryReconcileOutcome::idle());
+        }
+    };
+    input.target_node = Some(delivery_node.clone());
+
+    // 8. Coalescing cooldown & per-`(pipeline_id, device_alias)` burst debounce:
+    //    bypassed on first-ever install (`tool.installed_version.is_none()`) or `force = true`.
+    let timing = options.timing_for(ios_cfg);
+    let first_install = tool.installed_version.is_none();
+    if !options.force && !first_install {
+        let last_delivered_at = match tool.installed_at {
+            Some(ts) => Some(ts),
+            None => last_successful_delivery_at_for_device(pipeline_id, device_alias).await?,
+        };
+        let cooldown_wait =
+            cooldown_deadline_from(last_delivered_at, now_utc, now_instant, timing.cooldown);
+        let debounce_wait = {
+            let mut map = debounce_map.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry((pipeline_id.to_owned(), device_alias.to_owned()))
+                .or_default()
+                .observe(commit, now_instant, timing)
+        };
+        let wait_until = match (cooldown_wait, debounce_wait) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(deadline) = wait_until {
+            let _ = tools::mark_orbit_app_available(tool.id, commit, now_utc).await?;
+            tracing::debug!(
+                pipeline = pipeline_id,
+                device = device_alias,
+                commit,
+                cooldown_active = cooldown_wait.is_some(),
+                debounce_active = debounce_wait.is_some(),
+                wait_secs = deadline.saturating_duration_since(now_instant).as_secs(),
+                "deferring enrolled iOS delivery inside per-device coalescing cooldown/debounce window"
+            );
+            return Ok(IosDeliveryReconcileOutcome::retry_after(deadline));
+        }
+    }
+
+    if !gate_open().await? {
+        return Ok(IosDeliveryReconcileOutcome::idle());
+    }
+
+    let input_json = serde_json::to_value(&input)
+        .map_err(|err| laravel::Error::msg(format!("serialize IosOperationInput: {err}")))?;
+    let fingerprint = format!("ios:{pipeline_id}:{device_alias}:{commit}");
+    let admit_now = options.current_utc();
+    let force = options.force;
+    let tool_id = tool.id;
+
+    let admitted = Box::pin(db::transaction(async |_| {
+        if let Some(existing) =
+            idb::find(idempotency_scope, action::MACOS_IOS_DELIVERY, &key).await?
+            && let Some(op) = db::get_operation(existing.operation_id).await?
+        {
+            if op.status.is_open() {
+                return Ok(AdmissionOutcome::OtherOpen);
+            }
+            if !force {
+                return Ok(AdmissionOutcome::AlreadyExists);
+            }
+        }
+        if newer_or_equal_delivered_on_branch_for_device(
+            pipeline_id,
+            Some(device_alias),
+            inspection,
+            commit,
+            force,
+        )
+        .await?
+        .is_some()
+        {
+            return Ok(AdmissionOutcome::AlreadyExists);
+        }
+        if open_ios_delivery_operation_for_device(pipeline_id, device_alias)
+            .await?
+            .is_some()
+        {
+            return Ok(AdmissionOutcome::OtherOpen);
+        }
+        let Some(current_tool) = tools::get(tool_id).await? else {
+            return Ok(AdmissionOutcome::AlreadyExists);
+        };
+        if !force && current_tool.installed_version.as_deref() == Some(commit) {
+            return Ok(AdmissionOutcome::AlreadyExists);
+        }
+        if !force && current_tool.pinned && current_tool.installed_version.is_some() {
+            return Ok(AdmissionOutcome::AlreadyExists);
+        }
+        let claimed =
+            tools::claim_orbit_app_delivery(tool_id, commit, allow_reclaim_stale, admit_now)
+                .await?;
+        if !claimed {
+            return Ok(AdmissionOutcome::OtherOpen);
+        }
+
+        let op = operations::record(&delivery_node, kinds::MACOS_IOS_DELIVERY, input_json).await?;
+        idb::store(
+            &NewRecord {
+                caller: idempotency_scope,
+                scope: action::MACOS_IOS_DELIVERY,
+                key: &key,
+                fingerprint: &fingerprint,
+                secret_verifier: None,
+                operation_id: op.id,
+            },
+            admit_now,
+        )
+        .await?;
+        Ok(AdmissionOutcome::Admitted(Box::new(op)))
+    }))
+    .await?;
+
+    match admitted {
+        AdmissionOutcome::AlreadyExists => {
+            clear_device_debounce(debounce_map, pipeline_id, device_alias);
+            Ok(IosDeliveryReconcileOutcome::idle())
+        }
+        AdmissionOutcome::OtherOpen => {
+            ios_delivery_wake().notify_one();
+            Ok(IosDeliveryReconcileOutcome::idle())
+        }
+        AdmissionOutcome::Admitted(op) => {
+            clear_device_debounce(debounce_map, pipeline_id, device_alias);
+            let op = *op;
+            let op_id = op.id;
+            operations::run(gateway, op, move |state| {
+                run_ios_delivery_operation_live(state, op_id, input)
+            });
+            Ok(IosDeliveryReconcileOutcome {
+                started: vec![op_id],
+                retry_after: None,
+            })
+        }
+    }
+}
+
+/// Backward-compatible legacy single-alias delivery path used when zero `ios`/`ipados`
+/// `manager = "orbit"` Tool rows are enrolled for `pipeline`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "legacy single-alias iOS delivery reconciliation threads pipeline, candidate, clock, and debounce state"
+)]
+async fn reconcile_legacy_pipeline<G, GF>(
+    gateway: &AppState,
+    target_agent_sha: Option<&str>,
+    pipeline: &ReleasePipeline,
+    ios_cfg: &PipelineIosDelivery,
+    candidate: &VerifiedCiSigningInput,
+    inspection: &SigningInspection,
+    options: &IosDeliveryReconcileOptions<'_>,
+    debounce_map: &Mutex<BTreeMap<DebounceKey, DebounceState>>,
+    gate_open: &mut G,
+) -> db::Result<IosDeliveryReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+{
+    let pipeline_id = pipeline.id.as_str();
+    let target_id = ios_cfg.target_id.as_str();
+    let device_alias = ios_cfg.device_alias.as_str();
+    let clear_debounce = || clear_device_debounce(debounce_map, pipeline_id, device_alias);
 
     let target_node_hint =
         ios_delivery_node_hint_for(gateway, target_id, device_alias, &ios_cfg.node_selector);
@@ -775,6 +1419,7 @@ where
             record_audit_if_new(
                 pipeline,
                 ios_cfg,
+                device_alias,
                 target_node_hint.as_deref(),
                 candidate,
                 &idempotency_key(pipeline_id, &candidate.source_commit),
@@ -810,6 +1455,7 @@ where
         record_audit_if_new(
             pipeline,
             ios_cfg,
+            device_alias,
             target_node_hint.as_deref(),
             candidate,
             &key,
@@ -849,6 +1495,7 @@ where
             record_audit_if_new(
                 pipeline,
                 ios_cfg,
+                device_alias,
                 target_node_hint.as_deref(),
                 candidate,
                 &key,
@@ -870,6 +1517,7 @@ where
         record_audit_if_new(
             pipeline,
             ios_cfg,
+            device_alias,
             Some(delivery_node.as_str()),
             candidate,
             &key,
@@ -896,6 +1544,7 @@ where
             record_audit_if_new(
                 pipeline,
                 ios_cfg,
+                device_alias,
                 Some(delivery_node.as_str()),
                 candidate,
                 &key,
@@ -929,11 +1578,9 @@ where
             cooldown_deadline(pipeline_id, now_utc, now_instant, timing.cooldown).await?;
         let debounce_wait = {
             let mut map = debounce_map.lock().unwrap_or_else(|e| e.into_inner());
-            map.entry(pipeline_id.to_owned()).or_default().observe(
-                &candidate.source_commit,
-                now_instant,
-                timing,
-            )
+            map.entry((pipeline_id.to_owned(), device_alias.to_owned()))
+                .or_default()
+                .observe(&candidate.source_commit, now_instant, timing)
         };
         let wait_until = match (cooldown_wait, debounce_wait) {
             (Some(a), Some(b)) => Some(a.max(b)),
@@ -1098,17 +1745,27 @@ async fn run_ios_delivery_operation_live(
     operation_id: Uuid,
     input: IosOperationInput,
 ) -> JobResult {
-    let service = super::service().await.map_err(|err| {
-        JobError::coded(
-            error_code::UNAVAILABLE,
-            format!("gateway release service unavailable: {err}"),
-        )
-    })?;
-    let record = get_release_pipeline(&input.pipeline_id)
-        .await
-        .map_err(|err| JobError::coded("ios_delivery.db_error", err.to_string()))?;
+    let service = match super::service().await {
+        Ok(service) => service,
+        Err(err) => {
+            let err = JobError::coded(
+                error_code::UNAVAILABLE,
+                format!("gateway release service unavailable: {err}"),
+            );
+            sync_tool_on_error(&input, &err, Utc::now()).await;
+            return Err(err);
+        }
+    };
+    let record = match get_release_pipeline(&input.pipeline_id).await {
+        Ok(record) => record,
+        Err(err) => {
+            let err = JobError::coded("ios_delivery.db_error", err.to_string());
+            sync_tool_on_error(&input, &err, Utc::now()).await;
+            return Err(err);
+        }
+    };
     let Some(record) = record else {
-        return Err(fail_and_audit(
+        let err = fail_and_audit(
             operation_id,
             &input,
             error_code::POLICY_VIOLATION,
@@ -1117,11 +1774,13 @@ async fn run_ios_delivery_operation_live(
                 input.pipeline_id
             ),
         )
-        .await);
+        .await;
+        sync_tool_on_error(&input, &err, Utc::now()).await;
+        return Err(err);
     };
     let pipeline = record.pipeline;
     let Some(ios_cfg) = pipeline.ios_delivery.as_ref() else {
-        return Err(fail_and_audit(
+        let err = fail_and_audit(
             operation_id,
             &input,
             error_code::POLICY_VIOLATION,
@@ -1130,17 +1789,27 @@ async fn run_ios_delivery_operation_live(
                 input.pipeline_id
             ),
         )
-        .await);
+        .await;
+        sync_tool_on_error(&input, &err, Utc::now()).await;
+        return Err(err);
+    };
+    let device_matches = if let Some(pkg) = input.package.as_deref() {
+        input.device_node.as_deref() == Some(input.device_alias.as_str())
+            && (pipeline.effective_package() == pkg
+                || pipeline.id.as_str() == pkg
+                || ios_cfg.target_id.as_str() == pkg)
+    } else {
+        ios_cfg.device_alias == input.device_alias
     };
     if pipeline.kind != PipelineKind::IosDevice
         || ios_cfg.target_id != input.target_id
-        || ios_cfg.device_alias != input.device_alias
+        || !device_matches
         || !pipeline
             .source
             .repository
             .eq_ignore_ascii_case(&input.repository)
     {
-        return Err(fail_and_audit(
+        let err = fail_and_audit(
             operation_id,
             &input,
             error_code::POLICY_VIOLATION,
@@ -1149,19 +1818,26 @@ async fn run_ios_delivery_operation_live(
                 input.pipeline_id
             ),
         )
-        .await);
+        .await;
+        sync_tool_on_error(&input, &err, Utc::now()).await;
+        return Err(err);
     }
 
     let check_name = check_name_for_pipeline(&pipeline);
-    let source = ReleaseSettings::new(&pipeline.source.repository, check_name).map_err(|err| {
-        JobError::coded(
-            error_code::POLICY_VIOLATION,
-            format!(
-                "invalid repository settings for pipeline {}: {err}",
-                pipeline.id
-            ),
-        )
-    })?;
+    let source = match ReleaseSettings::new(&pipeline.source.repository, check_name) {
+        Ok(source) => source,
+        Err(err) => {
+            let err = JobError::coded(
+                error_code::POLICY_VIOLATION,
+                format!(
+                    "invalid repository settings for pipeline {}: {err}",
+                    pipeline.id
+                ),
+            );
+            sync_tool_on_error(&input, &err, Utc::now()).await;
+            return Err(err);
+        }
+    };
     let contract = CiPipelineContract::from_release_pipeline(&pipeline);
     let max_inner_bytes = contract.max_inner_payload_bytes;
 
@@ -1349,6 +2025,54 @@ async fn resolve_operation_delivery_node(
     reason = "injectable wake, gate, revalidation, and artifact download closures for deterministic tests"
 )]
 async fn run_ios_delivery_operation_with_limits<G, GF, R, RF, D, DF>(
+    gateway: AppState,
+    operation_id: Uuid,
+    input: IosOperationInput,
+    max_inner_bytes: u64,
+    backoff: IosDeliveryBackoff,
+    wake: &Notify,
+    gate_open: G,
+    revalidate: R,
+    download_artifact: D,
+) -> JobResult
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    R: FnMut(String, u64, u32, u64) -> RF + Send,
+    RF: Future<Output = crate::github::Result<PipelineRevalidation>> + Send,
+    D: FnMut(&VerifiedCiSigningInput) -> DF + Send,
+    DF: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
+{
+    let input_for_sync = input.clone();
+    match Box::pin(run_ios_delivery_operation_inner(
+        gateway,
+        operation_id,
+        input,
+        max_inner_bytes,
+        backoff,
+        wake,
+        gate_open,
+        revalidate,
+        download_artifact,
+    ))
+    .await
+    {
+        Ok(value) => {
+            sync_tool_installed(&input_for_sync, Utc::now()).await;
+            Ok(value)
+        }
+        Err(err) => {
+            sync_tool_on_error(&input_for_sync, &err, Utc::now()).await;
+            Err(err)
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injectable wake, gate, revalidation, and artifact download closures for deterministic tests"
+)]
+async fn run_ios_delivery_operation_inner<G, GF, R, RF, D, DF>(
     gateway: AppState,
     operation_id: Uuid,
     mut input: IosOperationInput,
@@ -2606,10 +3330,13 @@ where
             inspection,
             candidate,
         }) => {
-            if let Some(newer) = newer_or_equal_delivered_on_branch(
+            let scoped_device = input.device_node.as_deref();
+            if let Some(newer) = newer_or_equal_delivered_on_branch_for_device(
                 &input.pipeline_id,
+                scoped_device,
                 &inspection,
                 &input.source_commit,
+                input.force,
             )
             .await
             .map_err(|err| JobError::coded("ios_delivery.db_error", operations::db_err(err)))?
@@ -2988,6 +3715,26 @@ async fn open_ios_delivery_operation(pipeline_id: &str) -> db::Result<Option<Uui
     Ok(id.and_then(|s| s.parse().ok()))
 }
 
+async fn open_ios_delivery_operation_for_device(
+    pipeline_id: &str,
+    device_alias: &str,
+) -> db::Result<Option<Uuid>> {
+    let id: Option<String> = db::sql(
+        "SELECT id FROM operations
+         WHERE kind = ?1
+           AND status IN ('queued', 'running')
+           AND json_extract(params, '$.pipeline_id') = ?2
+           AND json_extract(params, '$.device_alias') = ?3
+         ORDER BY rowid DESC LIMIT 1",
+    )?
+    .bind(kinds::MACOS_IOS_DELIVERY)
+    .bind(pipeline_id)
+    .bind(device_alias)
+    .scalar()
+    .await?;
+    Ok(id.and_then(|s| s.parse().ok()))
+}
+
 /// Returns the settlement timestamp of the most recent succeeded `macos.ios_delivery` operation for
 /// `pipeline_id`, or `None` when this pipeline has never been delivered yet.
 async fn last_successful_delivery_at(pipeline_id: &str) -> db::Result<Option<DateTime<Utc>>> {
@@ -3010,6 +3757,55 @@ async fn last_successful_delivery_at(pipeline_id: &str) -> db::Result<Option<Dat
     }
 }
 
+async fn last_successful_delivery_at_for_device(
+    pipeline_id: &str,
+    device_alias: &str,
+) -> db::Result<Option<DateTime<Utc>>> {
+    let row = db::sql(
+        "SELECT COALESCE(finished_at, created_at)
+         FROM operations
+         WHERE kind = ?1
+           AND status = 'succeeded'
+           AND json_extract(params, '$.pipeline_id') = ?2
+           AND json_extract(params, '$.device_alias') = ?3
+         ORDER BY COALESCE(finished_at, created_at) DESC, rowid DESC
+         LIMIT 1",
+    )?
+    .bind(kinds::MACOS_IOS_DELIVERY)
+    .bind(pipeline_id)
+    .bind(device_alias)
+    .select_one()
+    .await?;
+    match row {
+        Some(row) => db::opt_time(&row, 0),
+        None => Ok(None),
+    }
+}
+
+fn cooldown_deadline_from(
+    delivered_at: Option<DateTime<Utc>>,
+    now_utc: DateTime<Utc>,
+    now_instant: tokio::time::Instant,
+    cooldown: Duration,
+) -> Option<tokio::time::Instant> {
+    if cooldown.is_zero() {
+        return None;
+    }
+    let delivered_at = delivered_at?;
+    if now_utc < delivered_at {
+        return None;
+    }
+    let cooldown_delta = TimeDelta::from_std(cooldown).ok()?;
+    let elapsed = now_utc - delivered_at;
+    if elapsed >= cooldown_delta {
+        return None;
+    }
+    let remaining = (cooldown_delta - elapsed).to_std().ok()?;
+    (!remaining.is_zero())
+        .then(|| now_instant.checked_add(remaining))
+        .flatten()
+}
+
 /// Computes the monotonic deadline until the per-pipeline post-delivery cooldown expires, or
 /// `None` when no prior delivery exists, the stored `delivered_at` is skewed into the future
 /// (`now_utc < delivered_at`), or the cooldown has already elapsed.
@@ -3022,25 +3818,13 @@ async fn cooldown_deadline(
     if cooldown.is_zero() {
         return Ok(None);
     }
-    let Some(delivered_at) = last_successful_delivery_at(pipeline_id).await? else {
-        return Ok(None);
-    };
-    if now_utc < delivered_at {
-        return Ok(None);
-    }
-    let Some(cooldown_delta) = TimeDelta::from_std(cooldown).ok() else {
-        return Ok(None);
-    };
-    let elapsed = now_utc - delivered_at;
-    if elapsed >= cooldown_delta {
-        return Ok(None);
-    }
-    let Some(remaining) = (cooldown_delta - elapsed).to_std().ok() else {
-        return Ok(None);
-    };
-    Ok((!remaining.is_zero())
-        .then(|| now_instant.checked_add(remaining))
-        .flatten())
+    let delivered_at = last_successful_delivery_at(pipeline_id).await?;
+    Ok(cooldown_deadline_from(
+        delivered_at,
+        now_utc,
+        now_instant,
+        cooldown,
+    ))
 }
 
 /// Returns a previously succeeded commit for `pipeline_id` if it equals or descends from
@@ -3051,22 +3835,59 @@ async fn newer_or_equal_delivered_on_branch(
     inspection: &SigningInspection,
     candidate_commit: &str,
 ) -> db::Result<Option<String>> {
-    let rows = db::sql(
-        "SELECT json_extract(params, '$.source_commit')
-         FROM operations
-         WHERE kind = ?1
-           AND status = 'succeeded'
-           AND json_extract(params, '$.pipeline_id') = ?2
-         ORDER BY rowid DESC LIMIT 64",
-    )?
-    .bind(kinds::MACOS_IOS_DELIVERY)
-    .bind(pipeline_id)
-    .select()
-    .await?;
+    newer_or_equal_delivered_on_branch_for_device(
+        pipeline_id,
+        None,
+        inspection,
+        candidate_commit,
+        false,
+    )
+    .await
+}
+
+async fn newer_or_equal_delivered_on_branch_for_device(
+    pipeline_id: &str,
+    device_alias: Option<&str>,
+    inspection: &SigningInspection,
+    candidate_commit: &str,
+    allow_equal: bool,
+) -> db::Result<Option<String>> {
+    let rows = if let Some(alias) = device_alias {
+        db::sql(
+            "SELECT json_extract(params, '$.source_commit')
+             FROM operations
+             WHERE kind = ?1
+               AND status = 'succeeded'
+               AND json_extract(params, '$.pipeline_id') = ?2
+               AND json_extract(params, '$.device_alias') = ?3
+             ORDER BY rowid DESC LIMIT 64",
+        )?
+        .bind(kinds::MACOS_IOS_DELIVERY)
+        .bind(pipeline_id)
+        .bind(alias)
+        .select()
+        .await?
+    } else {
+        db::sql(
+            "SELECT json_extract(params, '$.source_commit')
+             FROM operations
+             WHERE kind = ?1
+               AND status = 'succeeded'
+               AND json_extract(params, '$.pipeline_id') = ?2
+             ORDER BY rowid DESC LIMIT 64",
+        )?
+        .bind(kinds::MACOS_IOS_DELIVERY)
+        .bind(pipeline_id)
+        .select()
+        .await?
+    };
     for row in rows {
         let Some(delivered): Option<String> = row.try_get(0)? else {
             continue;
         };
+        if allow_equal && delivered == candidate_commit {
+            continue;
+        }
         if delivered == candidate_commit
             || inspection.is_same_or_descendant_on_main(&delivered, candidate_commit)
         {
@@ -3074,6 +3895,94 @@ async fn newer_or_equal_delivered_on_branch(
         }
     }
     Ok(None)
+}
+
+async fn resolve_tool_for_input(input: &IosOperationInput) -> db::Result<Option<tools::Tool>> {
+    if let Some(tool_id) = input.tool_id
+        && let Some(tool) = tools::get(tool_id).await?
+    {
+        return Ok(Some(tool));
+    }
+    if let (Some(device_node), Some(package)) =
+        (input.device_node.as_deref(), input.package.as_deref())
+    {
+        return tools::find_orbit_app(device_node, package).await;
+    }
+    Ok(None)
+}
+
+async fn sync_tool_installed(input: &IosOperationInput, now: DateTime<Utc>) {
+    match resolve_tool_for_input(input).await {
+        Ok(Some(tool)) => {
+            if let Err(err) =
+                tools::mark_orbit_app_installed(tool.id, &input.source_commit, None, false, now)
+                    .await
+            {
+                tracing::warn!(
+                    tool_id = tool.id,
+                    node = %tool.node,
+                    package = %tool.package,
+                    %err,
+                    "failed to write back installed status for iOS Orbit app tool"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                pipeline = %input.pipeline_id,
+                device = %input.device_alias,
+                %err,
+                "failed to resolve iOS Orbit app tool on delivery success"
+            );
+        }
+    }
+}
+
+async fn sync_tool_on_error(input: &IosOperationInput, err: &JobError, now: DateTime<Utc>) {
+    let tool = match resolve_tool_for_input(input).await {
+        Ok(Some(tool)) => tool,
+        Ok(None) => return,
+        Err(db_err) => {
+            tracing::warn!(
+                pipeline = %input.pipeline_id,
+                device = %input.device_alias,
+                err = %db_err,
+                "failed to resolve iOS Orbit app tool on delivery error"
+            );
+            return;
+        }
+    };
+    if err.code() == ERROR_SUPERSEDED || err.code() == orbit_proto::rpc::CANCELLED {
+        if let Err(db_err) =
+            tools::release_interrupted_orbit_app(&tool.node, &tool.package, now).await
+        {
+            tracing::warn!(
+                tool_id = tool.id,
+                node = %tool.node,
+                package = %tool.package,
+                err = %db_err,
+                "failed to release superseded/cancelled iOS Orbit app tool"
+            );
+        }
+        return;
+    }
+    let verb = if tool.installed_version.is_some() {
+        "update"
+    } else {
+        "install"
+    };
+    if let Err(db_err) =
+        tools::mark_orbit_app_failed(tool.id, &input.source_commit, verb, err.code(), now).await
+    {
+        tracing::warn!(
+            tool_id = tool.id,
+            node = %tool.node,
+            package = %tool.package,
+            err = %db_err,
+            "failed to write back failed status for iOS Orbit app tool"
+        );
+    }
 }
 
 async fn fail_and_audit(
@@ -3327,6 +4236,7 @@ async fn record_rejection_if_new(
 async fn record_audit_if_new(
     pipeline: &ReleasePipeline,
     ios_cfg: &PipelineIosDelivery,
+    device_alias: &str,
     target_node: Option<&str>,
     candidate: &VerifiedCiSigningInput,
     key: &str,
@@ -3347,6 +4257,7 @@ async fn record_audit_if_new(
            AND json_extract(properties, '$.ci_run_id') = ?5
            AND json_extract(properties, '$.ci_run_attempt') = ?6
            AND json_extract(properties, '$.outcome') = ?7
+           AND coalesce(json_extract(properties, '$.device_alias'), '') = ?8
          LIMIT 1",
     )?
     .bind(AUDIT_COMMAND)
@@ -3356,6 +4267,7 @@ async fn record_audit_if_new(
     .bind(candidate.run_id)
     .bind(i64::from(candidate.run_attempt))
     .bind(outcome)
+    .bind(device_alias)
     .scalar()
     .await?;
     if existing.is_some() {
@@ -3381,7 +4293,7 @@ async fn record_audit_if_new(
         properties: json!({
             "pipeline_id": pipeline.id.as_str(),
             "target_id": ios_cfg.target_id.as_str(),
-            "device_alias": ios_cfg.device_alias,
+            "device_alias": device_alias,
             "repository": candidate.repository,
             "repository_id": candidate.repository_id,
             "source_commit": candidate.source_commit,

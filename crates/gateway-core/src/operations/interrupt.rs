@@ -290,6 +290,11 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 db::tools::release_interrupted_orbit_app(&op.node, package, now).await?;
             }
         }
+        kinds::MACOS_IOS_DELIVERY => {
+            if let (Some(device_node), Some(package)) = (text("device_node"), text("package")) {
+                db::tools::release_interrupted_orbit_app(device_node, package, now).await?;
+            }
+        }
         kinds::CI_SCALESET_PROOF => {
             if let Some(record) = db::scaleset::get(op.id).await?
                 && record.phase != db::scaleset::Phase::Cleaned
@@ -557,6 +562,83 @@ mod tests {
         assert_eq!(
             cdb::held_ports(inst.id).await.unwrap(),
             vec![("src".to_owned(), 3800)]
+        );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn release_clears_interrupted_macos_ios_delivery_orbit_tool() {
+        let now = Utc::now();
+        let c1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let c2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        db::access::insert_operator_node("phone-1", "10.44.0.31", "ios", now)
+            .await
+            .unwrap();
+        db::access::insert_operator_node("tablet-1", "10.44.0.32", "ipados", now)
+            .await
+            .unwrap();
+
+        let phone_tool =
+            tdb::ensure_orbit_app_enrolled("phone-1", "acme-ios", Some("Acme iOS"), now)
+                .await
+                .unwrap();
+        assert!(
+            tdb::claim_orbit_app_delivery(phone_tool.id, c1, false, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            tdb::get(phone_tool.id).await.unwrap().unwrap().status,
+            "installing"
+        );
+
+        let tablet_tool =
+            tdb::ensure_orbit_app_enrolled("tablet-1", "acme-ios", Some("Acme iOS"), now)
+                .await
+                .unwrap();
+        tdb::mark_orbit_app_installed(tablet_tool.id, c1, None, false, now)
+            .await
+            .unwrap();
+        assert!(
+            tdb::claim_orbit_app_delivery(tablet_tool.id, c2, false, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            tdb::get(tablet_tool.id).await.unwrap().unwrap().status,
+            "updating"
+        );
+
+        let phone_op = interrupted(
+            kinds::MACOS_IOS_DELIVERY,
+            json!({
+                "pipeline_id": "acme-ios",
+                "device_alias": "phone-1",
+                "device_node": "phone-1",
+                "package": "acme-ios",
+                "tool_id": phone_tool.id,
+            }),
+        );
+        release(&phone_op).await.unwrap();
+        assert_eq!(
+            tdb::get(phone_tool.id).await.unwrap().unwrap().status,
+            "pending"
+        );
+
+        let tablet_op = interrupted(
+            kinds::MACOS_IOS_DELIVERY,
+            json!({
+                "pipeline_id": "acme-ios",
+                "device_alias": "tablet-1",
+                "device_node": "tablet-1",
+                "package": "acme-ios",
+                "tool_id": tablet_tool.id,
+            }),
+        );
+        release(&tablet_op).await.unwrap();
+        assert_eq!(
+            tdb::get(tablet_tool.id).await.unwrap().unwrap().status,
+            "installed"
         );
     }
 }
