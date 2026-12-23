@@ -160,6 +160,25 @@ impl VirtualItem {
         }
     }
 
+    /// Stable identity of the underlying row/control, independent of streaming content length,
+    /// active/settled state, or neighboring spacing (`next_lead`). Used to preserve measured
+    /// `size_hint`s via `ListState::remeasure_items` when an adjacent item is inserted or removed.
+    pub(super) fn identity_key(&self, rows: &[CachedRow]) -> String {
+        match self {
+            Self::LoadEarlier { .. } => "load-earlier".to_owned(),
+            Self::User { row_idx, .. } => format!("u:{}", rows[*row_idx].entry.id()),
+            Self::Assistant { row_idx, .. } => format!("a:{}", rows[*row_idx].entry.id()),
+            Self::WorkGroup { id, .. } => format!("w:{id}"),
+            Self::Approval { row_idx } => format!("ap:{}", rows[*row_idx].entry.id()),
+            Self::Card { row_idx } => format!("c:{}", rows[*row_idx].entry.id()),
+            Self::Notice { row_idx } => format!("n:{}", rows[*row_idx].entry.id()),
+            Self::BriefProposal { row_idx, .. } => format!("bp:{}", rows[*row_idx].entry.id()),
+            Self::ChangedFiles { run_id, .. } => format!("cf:{run_id}"),
+            Self::WorktreeSetup { .. } => "worktree-setup".to_owned(),
+            Self::Working => "working".to_owned(),
+        }
+    }
+
     /// Stable identity key used to detect prefix preservation for `ListState::splice`.
     pub(super) fn stable_key(&self, rows: &[CachedRow]) -> String {
         match self {
@@ -319,6 +338,13 @@ pub(super) struct SyncStats {
     pub(super) splice_old_end: usize,
     /// Exclusive end index in the new virtual list where changes end.
     pub(super) splice_new_end: usize,
+    /// Leading items inside `splice_start..splice_old_end` whose underlying identity matches
+    /// `splice_start..splice_new_end`, so they can be updated with `remeasure_items` (keeping
+    /// their measured `size_hint`) instead of being reset to 0px by `splice`.
+    pub(super) remeasure_prefix: usize,
+    /// Trailing items inside `splice_start..splice_old_end` whose underlying identity matches
+    /// the tail of `splice_start..splice_new_end`, so they can also keep their `size_hint`.
+    pub(super) remeasure_suffix: usize,
     /// Signed shift in virtual-item count above the unchanged tail when items are prepended
     /// (used to keep the user's viewport anchored when older history pages arrive).
     pub(super) prepended_delta: isize,
@@ -439,6 +465,7 @@ pub(super) struct RowCache {
     rows: Vec<CachedRow>,
     items: Vec<VirtualItem>,
     item_keys: Vec<String>,
+    item_identities: Vec<String>,
     toc: Vec<TocEntry>,
     /// The worktree setup card's fingerprint while the card shows.
     worktree_setup: Option<u64>,
@@ -582,6 +609,7 @@ impl RowCache {
         self.items.clear();
         self.prompt_positions.clear();
         self.item_keys.clear();
+        self.item_identities.clear();
         self.toc.clear();
     }
 
@@ -603,6 +631,7 @@ impl RowCache {
             .map(|row| (row.entry.id().to_owned(), row))
             .collect();
         let old_keys = std::mem::take(&mut self.item_keys);
+        let old_identities = std::mem::take(&mut self.item_identities);
 
         let mut reused = 0usize;
         let mut invalidated = 0usize;
@@ -653,7 +682,13 @@ impl RowCache {
             loading_earlier,
         );
 
-        self.splice_stats(&old_keys, entries.len(), reused, invalidated)
+        self.splice_stats(
+            &old_keys,
+            &old_identities,
+            entries.len(),
+            reused,
+            invalidated,
+        )
     }
 
     /// Re-derives the list items from the cached rows, when only what surrounds the rows changed
@@ -667,6 +702,7 @@ impl RowCache {
         loading_earlier: bool,
     ) -> SyncStats {
         let old_keys = std::mem::take(&mut self.item_keys);
+        let old_identities = std::mem::take(&mut self.item_identities);
         self.rebuild_virtual_items(
             entry_timings,
             turn_checkpoints,
@@ -675,7 +711,7 @@ impl RowCache {
             loading_earlier,
         );
         let total = self.rows.len();
-        self.splice_stats(&old_keys, total, total, 0)
+        self.splice_stats(&old_keys, &old_identities, total, total, 0)
     }
 
     /// Sets which tool rows show a brief proposal card, by entry id, with each card's fingerprint.
@@ -697,6 +733,7 @@ impl RowCache {
     fn splice_stats(
         &self,
         old_keys: &[String],
+        old_identities: &[String],
         total: usize,
         reused: usize,
         invalidated: usize,
@@ -716,6 +753,30 @@ impl RowCache {
             .count();
         let splice_old_end = old_item_count - common_suffix;
         let splice_new_end = new_item_count - common_suffix;
+        let old_span = splice_old_end - splice_start;
+        let new_span = splice_new_end - splice_start;
+        let (remeasure_prefix, remeasure_suffix) = if old_span == new_span {
+            (old_span, 0)
+        } else {
+            let max_prefix = old_span.min(new_span);
+            let prefix = old_identities[splice_start..splice_start + max_prefix]
+                .iter()
+                .zip(self.item_identities[splice_start..splice_start + max_prefix].iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let max_suffix = (old_span - prefix).min(new_span - prefix);
+            let suffix = old_identities[splice_old_end - max_suffix..splice_old_end]
+                .iter()
+                .rev()
+                .zip(
+                    self.item_identities[splice_new_end - max_suffix..splice_new_end]
+                        .iter()
+                        .rev(),
+                )
+                .take_while(|(a, b)| a == b)
+                .count();
+            (prefix, suffix)
+        };
         let at_head = splice_start == 0
             || (splice_start == 1
                 && matches!(self.items.first(), Some(VirtualItem::LoadEarlier { .. })));
@@ -733,6 +794,8 @@ impl RowCache {
             splice_start,
             splice_old_end,
             splice_new_end,
+            remeasure_prefix,
+            remeasure_suffix,
             prepended_delta,
             old_item_count,
             new_item_count,
@@ -1084,6 +1147,7 @@ impl RowCache {
                 format!("{}:{next:?}", item.stable_key(rows))
             })
             .collect();
+        let item_identities = items.iter().map(|item| item.identity_key(rows)).collect();
         self.prompt_positions.clear();
         self.prompt_positions.extend(
             items.iter().enumerate().filter_map(|(index, item)| {
@@ -1092,6 +1156,7 @@ impl RowCache {
         );
         self.items = items;
         self.item_keys = item_keys;
+        self.item_identities = item_identities;
         self.toc = toc;
     }
 }
@@ -2074,5 +2139,111 @@ mod tests {
                 },
             ]
         ));
+    }
+
+    #[test]
+    fn splice_stats_preserves_identity_prefix_and_suffix_across_tail_changes() {
+        let mut cache = RowCache::default();
+        let u1 = TimelineEntry::User {
+            id: "u1".into(),
+            text: "Run checks".into(),
+            created_by_agent: false,
+            sender: None,
+            created_at: None,
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: Some("run-1".into()),
+        };
+        let a1 = TimelineEntry::Assistant {
+            id: "a1".into(),
+            markdown: "Checking now.".into(),
+            streaming: true,
+            created_at: None,
+            run_id: Some("run-1".into()),
+            status: ItemStatus::Running,
+        };
+        let t1_live = TimelineEntry::Tool {
+            id: "t1".into(),
+            kind: "command".into(),
+            title: "cargo test".into(),
+            detail: None,
+            status: ItemStatus::Running,
+            output_omitted: false,
+        };
+        let t1_done = TimelineEntry::Tool {
+            id: "t1".into(),
+            kind: "command".into(),
+            title: "cargo test".into(),
+            detail: None,
+            status: ItemStatus::Completed,
+            output_omitted: false,
+        };
+
+        // 1. [User, Assistant] -> [User, Assistant, Working, WorkGroup]:
+        //    Assistant's `next_lead` changes, so it lands at `splice_start`, but its identity
+        //    matches -> `remeasure_prefix == 1` preserves its measured `size_hint`.
+        cache.sync(
+            &[u1.clone(), a1.clone()],
+            &empty_timings(),
+            &empty_checkpoints(),
+            true,
+            false,
+            false,
+        );
+        let append_stats = cache.sync(
+            &[u1.clone(), a1, t1_live],
+            &empty_timings(),
+            &empty_checkpoints(),
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            append_stats.splice_start, 1,
+            "Assistant starts the changed range"
+        );
+        assert_eq!(
+            append_stats.remeasure_prefix, 1,
+            "Assistant keeps its measured height via remeasure_prefix"
+        );
+        assert_eq!(
+            append_stats.remeasure_suffix, 0,
+            "no trailing identity match when appending new items"
+        );
+
+        // 2. [User, Assistant(streaming), Working, WorkGroup(active)] ->
+        //    [User, Assistant(done), WorkGroup(settled)]:
+        //    Assistant's streaming flag changes AND Working disappears between Assistant and
+        //    WorkGroup; both Assistant (prefix) and WorkGroup (suffix) match identities so only
+        //    Working is spliced out.
+        let a1_done = TimelineEntry::Assistant {
+            id: "a1".into(),
+            markdown: "Checking now.".into(),
+            streaming: false,
+            created_at: None,
+            run_id: Some("run-1".into()),
+            status: ItemStatus::Completed,
+        };
+        let collapse_stats = cache.sync(
+            &[u1, a1_done, t1_done],
+            &empty_timings(),
+            &empty_checkpoints(),
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            collapse_stats.splice_start, 1,
+            "Assistant starts the changed range when its streaming flag settles"
+        );
+        assert_eq!(
+            collapse_stats.remeasure_prefix, 1,
+            "Assistant keeps its measured height via remeasure_prefix"
+        );
+        assert_eq!(
+            collapse_stats.remeasure_suffix, 1,
+            "WorkGroup keeps its measured height via remeasure_suffix"
+        );
     }
 }

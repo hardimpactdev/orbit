@@ -425,6 +425,37 @@ impl ChatView {
         )
     }
 
+    /// Applies `stats` to `list_state`, preserving measured `size_hint`s on unchanged-identity
+    /// prefix/suffix rows so `ListState::scroll` never clamps against a zeroed `scroll_max`
+    /// between a streaming update and the next prepaint.
+    pub(super) fn apply_list_splice(&self, stats: &super::cache::SyncStats) {
+        let old_span = stats.splice_old_end - stats.splice_start;
+        let new_span = stats.splice_new_end - stats.splice_start;
+        if old_span == new_span {
+            // In-place streaming edits preserve `size_hint` and `scroll_anchor` via
+            // `remeasure_items` instead of resetting measured heights to 0px via `splice`.
+            self.list_state
+                .remeasure_items(stats.splice_start..stats.splice_old_end);
+            return;
+        }
+        if stats.remeasure_prefix > 0 {
+            self.list_state
+                .remeasure_items(stats.splice_start..stats.splice_start + stats.remeasure_prefix);
+        }
+        if stats.remeasure_suffix > 0 {
+            self.list_state.remeasure_items(
+                stats.splice_old_end - stats.remeasure_suffix..stats.splice_old_end,
+            );
+        }
+        let inner_start = stats.splice_start + stats.remeasure_prefix;
+        let inner_old_end = stats.splice_old_end - stats.remeasure_suffix;
+        let inner_new_len = (stats.splice_new_end - stats.remeasure_suffix) - inner_start;
+        if inner_start < inner_old_end || inner_new_len > 0 {
+            self.list_state
+                .splice(inner_start..inner_old_end, inner_new_len);
+        }
+    }
+
     fn apply_list_sync(
         &mut self,
         switched_thread: bool,
@@ -441,17 +472,7 @@ impl ChatView {
         } else if stats.splice_start < stats.splice_old_end
             || stats.splice_start < stats.splice_new_end
         {
-            let old_span = stats.splice_old_end - stats.splice_start;
-            let new_span = stats.splice_new_end - stats.splice_start;
-            if old_span == new_span {
-                // In-place streaming edits preserve `size_hint` and `scroll_anchor` via
-                // `remeasure_items` instead of resetting measured heights to 0px via `splice`.
-                self.list_state
-                    .remeasure_items(stats.splice_start..stats.splice_old_end);
-            } else {
-                self.list_state
-                    .splice(stats.splice_start..stats.splice_old_end, new_span);
-            }
+            self.apply_list_splice(stats);
             if scroll_to_end {
                 self.scroll_pinned_away = false;
                 self.list_state.set_follow_mode(FollowMode::Tail);

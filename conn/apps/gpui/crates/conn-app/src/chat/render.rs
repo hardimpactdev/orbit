@@ -906,16 +906,19 @@ impl Render for ChatView {
         let composer_height = self.composer_height.get();
         if (composer_height - self.composer_height_applied).abs() > 0.5 {
             self.composer_height_applied = composer_height;
-            let count = self.cache.items().len();
-            if count > 0 {
-                self.list_state.remeasure_items(count - 1..count);
+            if let Some(last_ix) = self.last_visible_item_index() {
+                self.list_state.remeasure_items(last_ix..last_ix + 1);
             }
         }
-        let pending_tail_pad = self
-            .turn_tail
-            .borrow_mut()
-            .as_mut()
-            .and_then(|tail| tail.pending_extra_pad_px.take());
+        let mut retire_turn_tail = false;
+        let pending_tail_pad = self.turn_tail.borrow_mut().as_mut().and_then(|tail| {
+            if tail.pending_retire {
+                retire_turn_tail = true;
+                Some(0.0)
+            } else {
+                tail.pending_extra_pad_px.take()
+            }
+        });
         if let Some(next_pad) = pending_tail_pad {
             let changed = self.turn_tail.borrow_mut().as_mut().is_some_and(|tail| {
                 if (next_pad - tail.applied_extra_pad_px).abs() > 0.25 {
@@ -925,6 +928,9 @@ impl Render for ChatView {
                     false
                 }
             });
+            if retire_turn_tail {
+                *self.turn_tail.borrow_mut() = None;
+            }
             if changed && let Some(last_ix) = self.last_visible_item_index() {
                 self.list_state.remeasure_items(last_ix..last_ix + 1);
             }
@@ -1109,27 +1115,35 @@ impl Render for ChatView {
                 container = container.child(
                     gpui_kit::canvas(
                         move |_, window, _| {
+                            // Once the active turn's user bubble has scrolled above the viewport,
+                            // the turn already overflows the screen: retire the reserve instead of
+                            // measuring from `viewport_top` (which depends on scroll position and
+                            // `applied_extra_pad`, creating a runaway padding feedback loop).
+                            if u_ix < tail_list_state.logical_scroll_top().item_ix {
+                                if let Ok(mut guard) = turn_tail.try_borrow_mut()
+                                    && let Some(tail) = guard.as_mut()
+                                {
+                                    if tail.applied_extra_pad_px > 0.25 {
+                                        tail.pending_retire = true;
+                                        tail.pending_extra_pad_px = Some(0.0);
+                                        window.refresh();
+                                    } else {
+                                        *guard = None;
+                                    }
+                                }
+                                return;
+                            }
                             let actual_tail_px: Option<f32> = if u_ix >= last_ix {
                                 Some(timeline_spacing::END_GAP_PX)
-                            } else if let Some(last_bounds) =
-                                tail_list_state.bounds_for_item(last_ix)
-                            {
-                                if let Some(user_bounds) = tail_list_state.bounds_for_item(u_ix) {
-                                    let span =
-                                        f32::from(last_bounds.bottom() - user_bounds.bottom());
-                                    Some(
-                                        (span + user_space_below - last_pb_without_end_gap)
-                                            .max(timeline_spacing::END_GAP_PX),
-                                    )
-                                } else if u_ix < tail_list_state.logical_scroll_top().item_ix {
-                                    let viewport_top = tail_list_state.viewport_bounds().top();
-                                    let visible_tail =
-                                        f32::from(last_bounds.bottom() - viewport_top)
-                                            - last_pb_without_end_gap;
-                                    Some(visible_tail.max(timeline_spacing::END_GAP_PX))
-                                } else {
-                                    None
-                                }
+                            } else if let (Some(last_bounds), Some(user_bounds)) = (
+                                tail_list_state.bounds_for_item(last_ix),
+                                tail_list_state.bounds_for_item(u_ix),
+                            ) {
+                                let span = f32::from(last_bounds.bottom() - user_bounds.bottom());
+                                Some(
+                                    (span + user_space_below - last_pb_without_end_gap)
+                                        .max(timeline_spacing::END_GAP_PX),
+                                )
                             } else {
                                 None
                             };
