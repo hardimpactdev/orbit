@@ -1710,16 +1710,40 @@ pub fn key_input(event: &KeyEvent) -> InputEvent {
         KeyEventKind::KeyUp => KeyPhase::Up,
         KeyEventKind::Char => KeyPhase::Char,
     };
-    let text = (event.character != 0 && event.kind != KeyEventKind::KeyUp)
-        .then(|| String::from_utf16(&[event.character]).ok())
-        .flatten()
-        .filter(|text| !text.chars().any(char::is_control));
+    // Raw CEF events may carry Cocoa key identifiers (including private-use arrow
+    // codes). Only Char represents text, and Enter's carriage return is intentional.
+    let text = if phase == KeyPhase::Char {
+        char::from_u32(u32::from(event.character))
+            .filter(|ch| *ch == '\r' || !ch.is_control())
+            .map(|ch| ch.to_string())
+    } else {
+        None
+    };
     InputEvent::Key {
         phase,
         key_code: u32::try_from(event.windows_key_code).unwrap_or(0),
         text,
         modifiers: proto_modifiers(event.modifiers),
     }
+}
+
+/// A press and its optional layout-translated text on the sequenced input stream.
+/// Keep the entire string together until Chromium needs native UTF-16 units.
+pub fn key_down_inputs(
+    down: &KeyEvent,
+    text: Option<&str>,
+) -> impl Iterator<Item = InputEvent> + use<> {
+    let character = text.map(|text| InputEvent::Key {
+        phase: KeyPhase::Char,
+        key_code: u32::try_from(down.windows_key_code).unwrap_or(0),
+        text: Some(text.to_owned()),
+        modifiers: proto_modifiers(down.modifiers),
+    });
+    let press = key_input(&KeyEvent {
+        kind: KeyEventKind::RawKeyDown,
+        ..*down
+    });
+    std::iter::once(press).chain(character)
 }
 
 fn scale_milli(scale: f32) -> u32 {
@@ -2228,7 +2252,8 @@ impl HostView {
         self.sink.hidden.load(Ordering::Acquire)
     }
 
-    fn input(&self, event: InputEvent) {
+    /// Sends one event on the page's sequenced input stream.
+    pub fn input(&self, event: InputEvent) {
         if let Err(err) = self.sink.client.input(event) {
             tracing::debug!("input for a CEF host page failed: {err}");
         }

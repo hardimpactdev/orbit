@@ -1,18 +1,12 @@
 //! Shared GPUI → Chromium (CEF / CDP) keyboard event mapping.
 //!
-//! Used by both [`crate::browser`] and [`crate::isolated_surface`] so embedded
-//! Chromium views on macOS receive real DOM `key`/`code`, Carbon `nativeVirtualKeyCode` values,
-//! layout-translated text, and Blink macOS editing commands (`DeleteBackward`,
-//! `DeleteWordBackward`, `DeleteToBeginningOfLine`, arrow movement/selection, etc.).
-//!
-//! On macOS, offscreen CEF's `SendKeyEvent` bypasses Cocoa's `NSTextInputClient` /
-//! `doCommandBySelector:` pipeline, so Blink receives no editing commands from a raw `VK_BACK`
-//! alone. Dispatching through CDP's `Input.dispatchKeyEvent` synchronously on CEF's UI thread
-//! delivers both the exact DOM `KeyboardEvent` and the matching Blink editing `commands` in a
-//! single ordered stream, while respecting page `keydown` `preventDefault()`.
+//! Browser, isolated surfaces, DevTools and handover replay share the same sequenced
+//! input. A physical press carries no text. Its optional Char carries the entire
+//! layout-translated string, including any supplementary Unicode characters.
 
-use conn_web::host_runtime::HostView as BrowserView;
+use conn_web::host_runtime::{HostView as BrowserView, key_down_inputs};
 use conn_web::{EditCommand, KeyEvent as WebKeyEvent, KeyEventKind, Modifiers as WebModifiers};
+use conn_web_proto::InputEvent;
 use gpui_kit::{Keystroke, Modifiers as GpuiModifiers};
 use serde_json::{Map, Value};
 
@@ -36,28 +30,26 @@ pub(crate) fn standard_edit_command(ks: &Keystroke) -> Option<EditCommand> {
 
 /// Dispatches a GPUI `KeyDownEvent` keystroke into a host page ([`BrowserView`]).
 pub(crate) fn dispatch_key_down(view: &BrowserView, ks: &Keystroke, is_held: bool) {
-    if crate::handover_queue::capturing() {
-        // A handed-over page is frozen: its keys wait in the handover's shared queue.
-        let page = view.page_id();
-        let mut taken = false;
-        for event in fallback_key_down_events(ks, is_held) {
-            taken |= crate::handover_queue::capture(
-                page,
-                crate::handover_queue::QueuedInput::Event {
-                    event: conn_web::host_runtime::key_input(&event),
-                },
-            );
-        }
-        if taken {
-            return;
-        }
-    }
-    let params = cdp_key_down_params(ks, is_held);
-    if view.send_cdp_fire_and_forget("Input.dispatchKeyEvent", params) {
+    if crate::handover_queue::capturing()
+        && crate::handover_queue::capture_key_down(view.page_id(), ks, is_held)
+    {
         return;
     }
-    for event in fallback_key_down_events(ks, is_held) {
-        view.send_key_event(event);
+    if !view.send_cdp_fire_and_forget("Input.dispatchKeyEvent", cdp_key_down_params(ks, is_held)) {
+        for event in key_down_events(ks, is_held) {
+            view.input(event);
+        }
+        return;
+    }
+    if let Some(text) = printable_text(ks) {
+        let params = serde_json::json!({
+            "type": "char",
+            "text": text,
+            "unmodifiedText": unmodified_text_for(ks, text),
+            "modifiers": cdp_modifiers(ks.modifiers),
+            "autoRepeat": is_held,
+        });
+        let _ = view.send_cdp_fire_and_forget("Input.dispatchKeyEvent", params);
     }
 }
 
@@ -99,18 +91,9 @@ pub(crate) fn cdp_key_down_params(ks: &Keystroke, is_held: bool) -> Value {
     let code = gpui_key_to_dom_code(&ks.key);
     let windows_vk = gpui_key_to_windows_vk(&ks.key);
     let native_vk = gpui_key_to_macos_vk(&ks.key);
-    let text = printable_text(ks);
-    let unmodified_text = text.as_deref().map(|t| unmodified_text_for(ks, t));
     let commands = macos_editing_commands(ks);
-
-    let event_type = if text.is_some() {
-        "keyDown"
-    } else {
-        "rawKeyDown"
-    };
-
     let mut params = Map::new();
-    params.insert("type".to_owned(), Value::from(event_type));
+    params.insert("type".to_owned(), Value::from("rawKeyDown"));
     params.insert("modifiers".to_owned(), Value::from(modifiers));
     params.insert("key".to_owned(), Value::from(key));
     params.insert("windowsVirtualKeyCode".to_owned(), Value::from(windows_vk));
@@ -121,12 +104,6 @@ pub(crate) fn cdp_key_down_params(ks: &Keystroke, is_held: bool) -> Value {
     }
     if let Some(native_vk) = native_vk {
         params.insert("nativeVirtualKeyCode".to_owned(), Value::from(native_vk));
-    }
-    if let Some(text) = text {
-        params.insert("text".to_owned(), Value::from(text));
-    }
-    if let Some(unmodified_text) = unmodified_text {
-        params.insert("unmodifiedText".to_owned(), Value::from(unmodified_text));
     }
     if !commands.is_empty() {
         params.insert(
@@ -163,55 +140,21 @@ pub(crate) fn cdp_key_up_params(ks: &Keystroke) -> Value {
     Value::Object(params)
 }
 
-/// Fallback CEF `KeyEvent` sequence used only when the CDP channel is unavailable.
-#[must_use]
-pub(crate) fn fallback_key_down_events(ks: &Keystroke, is_held: bool) -> Vec<WebKeyEvent> {
-    let mods = key_modifiers(ks.modifiers, is_held);
-    let windows_key_code = gpui_key_to_windows_vk(&ks.key);
-    let native_key_code = gpui_key_to_macos_vk(&ks.key).unwrap_or(0xFF);
-    let character = cef_character(ks);
-    let unmodified_character = cef_unmodified_character(ks);
-    let is_system_key = cfg!(target_os = "windows") && ks.modifiers.alt;
+/// The same press sequence for live views, DevTools and handover replay.
+pub(crate) fn key_down_events(ks: &Keystroke, is_held: bool) -> impl Iterator<Item = InputEvent> {
+    key_down_inputs(&raw_key_down(ks, is_held), printable_text(ks))
+}
 
-    let mut events = vec![WebKeyEvent {
+fn raw_key_down(ks: &Keystroke, is_held: bool) -> WebKeyEvent {
+    WebKeyEvent {
         kind: KeyEventKind::RawKeyDown,
-        windows_key_code,
-        native_key_code,
-        character,
-        unmodified_character,
-        modifiers: mods,
-        is_system_key,
-    }];
-
-    if let Some(text) = printable_text(ks) {
-        if text == "\r" {
-            events.push(WebKeyEvent {
-                kind: KeyEventKind::Char,
-                windows_key_code: 0x0D,
-                native_key_code,
-                character: u16::from(b'\r'),
-                unmodified_character: u16::from(b'\r'),
-                modifiers: mods,
-                is_system_key: false,
-            });
-        } else {
-            for unit in text.encode_utf16() {
-                if unit >= 0x20 {
-                    events.push(WebKeyEvent {
-                        kind: KeyEventKind::Char,
-                        windows_key_code: i32::from(unit),
-                        native_key_code,
-                        character: unit,
-                        unmodified_character: unmodified_character.max(unit),
-                        modifiers: mods,
-                        is_system_key: false,
-                    });
-                }
-            }
-        }
+        windows_key_code: gpui_key_to_windows_vk(&ks.key),
+        native_key_code: gpui_key_to_macos_vk(&ks.key).unwrap_or(0xFF),
+        character: cef_character(ks),
+        unmodified_character: cef_unmodified_character(ks),
+        modifiers: key_modifiers(ks.modifiers, is_held),
+        is_system_key: cfg!(target_os = "windows") && ks.modifiers.alt,
     }
-
-    events
 }
 
 /// Fallback CEF `KeyUp` event used only when the CDP channel is unavailable.
@@ -219,12 +162,7 @@ pub(crate) fn fallback_key_down_events(ks: &Keystroke, is_held: bool) -> Vec<Web
 pub(crate) fn fallback_key_up_event(ks: &Keystroke) -> WebKeyEvent {
     WebKeyEvent {
         kind: KeyEventKind::KeyUp,
-        windows_key_code: gpui_key_to_windows_vk(&ks.key),
-        native_key_code: gpui_key_to_macos_vk(&ks.key).unwrap_or(0xFF),
-        character: cef_character(ks),
-        unmodified_character: cef_unmodified_character(ks),
-        modifiers: key_modifiers(ks.modifiers, false),
-        is_system_key: cfg!(target_os = "windows") && ks.modifiers.alt,
+        ..raw_key_down(ks, false)
     }
 }
 
@@ -626,20 +564,19 @@ pub(crate) fn macos_editing_commands(ks: &Keystroke) -> &'static [&'static str] 
     }
 }
 
-fn printable_text(ks: &Keystroke) -> Option<String> {
+fn printable_text(ks: &Keystroke) -> Option<&str> {
     if ks.modifiers.platform || ks.modifiers.control {
         return None;
     }
     match ks.key.as_str() {
-        "enter" => Some("\r".to_owned()),
-        "space" | " " => Some(" ".to_owned()),
-        // Tab drives focus traversal in Chromium rather than inserting `\t` text.
-        "tab" => None,
+        "enter" => Some("\r"),
+        "space" | " " => Some(" "),
+        // macOS may report private-use characters for navigation keys.
+        key if named_key_cocoa_char(key).is_some() => None,
         _ => ks
             .key_char
             .as_deref()
-            .filter(|s| !s.is_empty() && !s.chars().all(char::is_control))
-            .map(str::to_owned),
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control)),
     }
 }
 
@@ -695,7 +632,7 @@ fn cef_character(ks: &Keystroke) -> u16 {
     }
     ks.key_char
         .as_deref()
-        .and_then(|s| s.encode_utf16().next())
+        .and_then(single_char_utf16)
         .or_else(|| single_char_utf16(&ks.key))
         .unwrap_or(0)
 }
@@ -708,14 +645,9 @@ fn cef_unmodified_character(ks: &Keystroke) -> u16 {
 }
 
 fn single_char_utf16(text: &str) -> Option<u16> {
-    let mut chars = text.chars();
-    match (chars.next(), chars.next()) {
-        (Some(ch), None) => {
-            let mut buf = [0u16; 2];
-            ch.encode_utf16(&mut buf).first().copied()
-        }
-        _ => None,
-    }
+    let mut units = text.encode_utf16();
+    let unit = units.next()?;
+    units.next().is_none().then_some(unit)
 }
 
 const fn key_modifiers(modifiers: GpuiModifiers, is_repeat: bool) -> WebModifiers {
@@ -734,12 +666,122 @@ const fn key_modifiers(modifiers: GpuiModifiers, is_repeat: bool) -> WebModifier
 #[cfg(test)]
 mod tests {
     use super::*;
+    use conn_web_proto::KeyPhase;
 
     fn keystroke(key: &str, key_char: Option<&str>, modifiers: GpuiModifiers) -> Keystroke {
         Keystroke {
             modifiers,
             key: key.to_owned(),
             key_char: key_char.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn key_contract_printable_repeat_shift_option_emoji_and_enter() {
+        let plain = GpuiModifiers::default();
+        for (key, translated, mods, held, expected) in [
+            ("a", "a", plain, false, "a"),
+            ("a", "a", plain, true, "a"),
+            (
+                "1",
+                "!",
+                GpuiModifiers {
+                    shift: true,
+                    ..plain
+                },
+                false,
+                "!",
+            ),
+            ("2", "€", GpuiModifiers { alt: true, ..plain }, false, "€"),
+            ("e", "😀", plain, false, "😀"),
+            ("space", " ", plain, false, " "),
+            ("enter", "\n", plain, false, "\r"),
+        ] {
+            let ks = keystroke(key, Some(translated), mods);
+            let events: Vec<_> = key_down_events(&ks, held).collect();
+            assert!(
+                matches!(events.as_slice(), [
+                InputEvent::Key { phase: KeyPhase::Down, text: None, modifiers: down, .. },
+                InputEvent::Key { phase: KeyPhase::Char, text: Some(text), modifiers, .. },
+            ] if text == expected && down == modifiers && modifiers.shift == mods.shift && modifiers.alt == mods.alt),
+                "key={key}, held={held}, events={events:?}"
+            );
+            assert_eq!(raw_key_down(&ks, held).modifiers.is_repeat, held);
+            assert_eq!(cdp_key_down_params(&ks, held)["autoRepeat"], held);
+        }
+    }
+
+    #[test]
+    fn key_contract_navigation_and_edit_shortcuts_never_type_text() {
+        let plain = GpuiModifiers::default();
+        for key in [
+            "backspace",
+            "delete",
+            "left",
+            "right",
+            "up",
+            "down",
+            "escape",
+            "tab",
+        ] {
+            let cocoa = char::from_u32(u32::from(named_key_cocoa_char(key).expect("named key")))
+                .expect("Cocoa character");
+            let ks = keystroke(key, Some(&cocoa.to_string()), plain);
+            let events: Vec<_> = key_down_events(&ks, false).collect();
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [InputEvent::Key {
+                        phase: KeyPhase::Down,
+                        text: None,
+                        ..
+                    }]
+                ),
+                "{key}: {events:?}"
+            );
+        }
+        for (key, shift, command) in [
+            ("c", false, EditCommand::Copy),
+            ("v", false, EditCommand::Paste),
+            ("x", false, EditCommand::Cut),
+            ("a", false, EditCommand::SelectAll),
+            ("z", false, EditCommand::Undo),
+            ("z", true, EditCommand::Redo),
+        ] {
+            let ks = keystroke(
+                key,
+                Some(key),
+                GpuiModifiers {
+                    platform: true,
+                    shift,
+                    ..plain
+                },
+            );
+            assert_eq!(standard_edit_command(&ks), Some(command));
+            assert_eq!(printable_text(&ks), None);
+        }
+    }
+
+    #[test]
+    fn key_contract_each_surface_registers_one_forwarder() {
+        for (name, source) in [
+            ("browser", include_str!("browser.rs")),
+            ("isolated", include_str!("isolated_surface.rs")),
+        ] {
+            for call in [
+                ".on_key_down(",
+                ".on_key_up(",
+                ".handle_key_down(",
+                ".handle_key_up(",
+                "web_keyboard::dispatch_key_down(",
+                "web_keyboard::dispatch_key_up(",
+            ] {
+                assert_eq!(source.matches(call).count(), 1, "{name} {call}");
+            }
+            assert!(
+                !source.contains(".handle_input("),
+                "{name} has a second text input path"
+            );
         }
     }
 
@@ -756,13 +798,13 @@ mod tests {
         assert_eq!(params["commands"], serde_json::json!(["DeleteBackward"]));
         assert!(params.get("text").is_none());
 
-        let fallback = fallback_key_down_events(&ks, false);
-        assert_eq!(fallback.len(), 1);
-        assert_eq!(fallback[0].windows_key_code, 0x08);
-        assert_eq!(fallback[0].native_key_code, 0x33);
-        assert_eq!(fallback[0].character, 0x08);
+        let fallback = raw_key_down(&ks, false);
+        assert_eq!(key_down_events(&ks, false).count(), 1);
+        assert_eq!(fallback.windows_key_code, 0x08);
+        assert_eq!(fallback.native_key_code, 0x33);
+        assert_eq!(fallback.character, 0x08);
         assert_eq!(
-            fallback[0].unmodified_character, 0x08,
+            fallback.unmodified_character, 0x08,
             "must never leak `'b'` from \"backspace\""
         );
     }
@@ -895,11 +937,11 @@ mod tests {
     fn printable_enter_and_tab_map_cleanly() {
         let d = keystroke("d", Some("d"), GpuiModifiers::default());
         let d_params = cdp_key_down_params(&d, false);
-        assert_eq!(d_params["type"], "keyDown");
+        assert_eq!(d_params["type"], "rawKeyDown");
         assert_eq!(d_params["key"], "d");
         assert_eq!(d_params["code"], "KeyD");
-        assert_eq!(d_params["text"], "d");
-        assert_eq!(d_params["unmodifiedText"], "d");
+        assert!(d_params.get("text").is_none());
+        assert!(d_params.get("unmodifiedText").is_none());
         assert_eq!(d_params["windowsVirtualKeyCode"], i32::from(b'D'));
         assert_eq!(d_params["nativeVirtualKeyCode"], 0x02);
         assert!(d_params.get("commands").is_none());
@@ -914,19 +956,19 @@ mod tests {
             },
         );
         let euro_params = cdp_key_down_params(&euro, false);
-        assert_eq!(euro_params["type"], "keyDown");
+        assert_eq!(euro_params["type"], "rawKeyDown");
         assert_eq!(euro_params["key"], "€");
         assert_eq!(euro_params["code"], "Digit2");
-        assert_eq!(euro_params["text"], "€");
+        assert!(euro_params.get("text").is_none());
         assert_eq!(euro_params["modifiers"], 1);
 
         // Plain Enter inserts `\r`; Cmd+Enter stays `rawKeyDown` with no text.
         let enter = keystroke("enter", Some("\n"), GpuiModifiers::default());
         let enter_params = cdp_key_down_params(&enter, false);
-        assert_eq!(enter_params["type"], "keyDown");
+        assert_eq!(enter_params["type"], "rawKeyDown");
         assert_eq!(enter_params["key"], "Enter");
         assert_eq!(enter_params["code"], "Enter");
-        assert_eq!(enter_params["text"], "\r");
+        assert!(enter_params.get("text").is_none());
         assert_eq!(enter_params["nativeVirtualKeyCode"], 0x24);
 
         let cmd_enter = keystroke(
