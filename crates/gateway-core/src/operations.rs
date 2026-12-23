@@ -1214,6 +1214,7 @@ pub async fn resume(
         }
     }
     db::processes::fail_unfinished(Utc::now()).await?;
+    db::tools::release_interrupted_orbit_apps(Utc::now()).await?;
     Ok(())
 }
 

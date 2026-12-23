@@ -722,13 +722,206 @@ fn check_new(node: &db::Node, manager: &str, package: &str) -> ApiResult<()> {
             "manager 'agent' is a deprecated alias for 'orbit' and only supports 'orbit-agent'",
         ));
     }
-    if manager == tdb::ORBIT_MANAGER && package != tdb::AGENT_PACKAGE {
+    if manager == tdb::ORBIT_MANAGER && package != tdb::AGENT_PACKAGE && node.platform != "macos" {
         return Err(invalid(
             "tool.package_invalid",
-            "orbit manager currently supports only 'orbit-agent' via POST /tools",
+            "orbit manager supports non-core app packages on macOS nodes only",
         ));
     }
     Ok(())
+}
+
+struct ResolvedOrbitMacosApp {
+    package: String,
+    display_name: Option<String>,
+}
+
+fn builtin_orbit_macos_app_display_name(slug: &str) -> Option<&'static str> {
+    match slug {
+        "commander" => Some("Commander"),
+        "station" => Some("Agent Station"),
+        "orbit" => Some("Orbit"),
+        "remote-control" => Some("Orbit Remote Control"),
+        _ => None,
+    }
+}
+
+async fn resolve_orbit_macos_app(package: &str) -> ApiResult<ResolvedOrbitMacosApp> {
+    let pipelines = orbit_gateway_core::release_pipelines::list_enabled_release_pipelines()
+        .await
+        .map_err(|err| ApiError::from(laravel::Error::msg(err.to_string())))?;
+    for record in pipelines {
+        let pipeline = record.pipeline;
+        if pipeline.kind != orbit_gateway_core::release_pipelines::PipelineKind::MacosApp {
+            continue;
+        }
+        let matches = pipeline.effective_package() == package || pipeline.id.as_str() == package;
+        if !matches {
+            continue;
+        }
+        if pipeline.delivery.as_ref().is_some_and(|d| !d.enabled) {
+            return Err(invalid(
+                "tool.package_invalid",
+                format!("macOS app delivery is disabled for Orbit package {package:?}"),
+            ));
+        }
+        let canonical = pipeline.effective_package().to_owned();
+        let display_name = pipeline
+            .display_name
+            .or_else(|| builtin_orbit_macos_app_display_name(&canonical).map(str::to_owned));
+        return Ok(ResolvedOrbitMacosApp {
+            package: canonical,
+            display_name,
+        });
+    }
+    if let Some(display_name) = builtin_orbit_macos_app_display_name(package) {
+        return Ok(ResolvedOrbitMacosApp {
+            package: package.to_owned(),
+            display_name: Some(display_name.to_owned()),
+        });
+    }
+    Err(invalid(
+        "tool.package_invalid",
+        format!(
+            "unknown Orbit macOS app package {package:?}; expected a built-in app (commander, station, orbit, remote-control) or an enabled macos_app release pipeline"
+        ),
+    ))
+}
+
+async fn install_orbit_macos_app(
+    state: &AppState,
+    node: &db::Node,
+    b: &InstallBody,
+) -> ApiResult<Response> {
+    if b.desired_version.is_some() {
+        return Err(invalid(
+            "tool.package_invalid",
+            "Orbit macOS apps track the latest published release and do not accept desired_version",
+        ));
+    }
+    if b.release.is_some() {
+        return Err(invalid(
+            "tool.package_invalid",
+            "Orbit macOS apps do not accept a manual release pin",
+        ));
+    }
+    if b.version_constraint.is_some() {
+        return Err(invalid(
+            "tool.constraint_invalid",
+            "only an apt Tool takes a version_constraint",
+        ));
+    }
+    if b.repository.is_some() {
+        return Err(invalid(
+            "tool.repository_invalid",
+            "only apt Tools come from an apt repository",
+        ));
+    }
+    let resolved = resolve_orbit_macos_app(&b.package).await?;
+    let now = Utc::now();
+    let (status_code, tool) = super::transaction(async || {
+        if let Some(existing) = tdb::find_orbit_app(&node.name, &resolved.package).await? {
+            if let Some(pinned) = b.pinned
+                && existing.pinned != pinned
+            {
+                tdb::set_pinned(existing.id, pinned).await?;
+            }
+            if existing.display_name.is_none()
+                && let Some(name) = resolved.display_name.as_deref()
+            {
+                tdb::set_display_name(existing.id, Some(name)).await?;
+            }
+            if existing.status == "failed" {
+                tdb::reset_orbit_app_for_force_update(existing.id, now).await?;
+            }
+            let fresh = tdb::get(existing.id)
+                .await?
+                .ok_or_else(|| ApiError::not_found(format!("tool {} not found", existing.id)))?;
+            return Ok((StatusCode::OK, fresh));
+        }
+        let enrolled = tdb::ensure_orbit_app_enrolled(
+            &node.name,
+            &resolved.package,
+            resolved.display_name.as_deref(),
+            now,
+        )
+        .await?;
+        if let Some(pinned) = b.pinned
+            && pinned
+        {
+            tdb::set_pinned(enrolled.id, true).await?;
+        }
+        let fresh = tdb::get(enrolled.id)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("tool {} not found", enrolled.id)))?;
+        Ok((StatusCode::CREATED, fresh))
+    })
+    .await?;
+    state.wake_orbit_app_delivery(true);
+    Ok((status_code, data(view(&tool))).into_response())
+}
+
+async fn update_orbit_macos_app(
+    state: &AppState,
+    raw: &str,
+    tool: &Tool,
+    b: &UpdateBody,
+) -> ApiResult<Response> {
+    if b.desired_version.as_ref().is_some_and(Option::is_some) {
+        return Err(invalid(
+            "tool.package_invalid",
+            "Orbit macOS apps track the latest published release and do not accept desired_version",
+        ));
+    }
+    if b.release.is_some() {
+        return Err(invalid(
+            "tool.package_invalid",
+            "Orbit macOS apps do not accept a manual release pin",
+        ));
+    }
+    if b.repository.as_ref().is_some_and(Option::is_some) {
+        return Err(invalid(
+            "tool.repository_invalid",
+            "only apt Tools come from an apt repository",
+        ));
+    }
+    if matches!(tool.status.as_str(), "installing" | "updating" | "removing") {
+        return Err(refuse(
+            "tool.state_invalid",
+            format!(
+                "tool {} is {} and cannot update in this state",
+                tool.id, tool.status
+            ),
+        ));
+    }
+    let now = Utc::now();
+    let updated = super::transaction(async || {
+        let current = find_tool(raw).await?;
+        if matches!(
+            current.status.as_str(),
+            "installing" | "updating" | "removing"
+        ) {
+            return Err(refuse(
+                "tool.state_invalid",
+                format!(
+                    "tool {} is {} and cannot update in this state",
+                    current.id, current.status
+                ),
+            ));
+        }
+        if let Some(pinned) = b.pinned
+            && current.pinned != pinned
+        {
+            tdb::set_pinned(current.id, pinned).await?;
+        }
+        tdb::reset_orbit_app_for_force_update(current.id, now).await?;
+        tdb::get(current.id)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("tool {} not found", current.id)))
+    })
+    .await?;
+    state.wake_orbit_app_delivery(true);
+    Ok(data(view(&updated)).into_response())
 }
 
 fn check_enabled(manager: &str, package: &str, enabled: Option<bool>) -> ApiResult<()> {
@@ -755,6 +948,10 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     let manager = normalize_manager(&b.manager, &b.package);
     check_new(&node, &manager, &b.package)?;
     check_enabled(&manager, &b.package, b.enabled)?;
+    if manager == tdb::ORBIT_MANAGER && b.package != tdb::AGENT_PACKAGE && node.platform == "macos"
+    {
+        return install_orbit_macos_app(&state, &node, &b).await;
+    }
     check_pin(
         &manager,
         &b.package,
@@ -945,6 +1142,9 @@ async fn update(
     check_enabled(&tool.manager, &tool.package, b.enabled)?;
     let node = require_node(&tool.node).await?;
     check_manager(&node, &tool.manager)?;
+    if tool.is_orbit_app() && node.platform == "macos" {
+        return update_orbit_macos_app(&state, &raw, &tool, &b).await;
+    }
     ensure_tool_node_available(&state, &tool.node).await?;
     let tool = find_tool(&raw).await?;
     check_retryable(&tool, "update")?;
@@ -1034,6 +1234,23 @@ async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<R
     }
     let node = require_node(&tool.node).await?;
     check_manager(&node, &tool.manager)?;
+    if tool.is_orbit_app() && node.platform == "macos" {
+        let id = tool.id;
+        super::transaction(async || {
+            let current = find_tool(&raw).await?;
+            let processes = tdb::dependents(current.id).await?;
+            if !processes.is_empty() {
+                return Err(refuse(
+                    "tool.in_use",
+                    format!("Processes {processes:?} run this Tool; remove them first"),
+                ));
+            }
+            tdb::delete(current.id).await?;
+            Ok(())
+        })
+        .await?;
+        return Ok(data(json!({"id": id, "deleted": true})).into_response());
+    }
     check_removal_settled(&state, &tool).await?;
     ensure_tool_node_available(&state, &tool.node).await?;
     let tool = find_tool(&raw).await?;

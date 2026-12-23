@@ -9,6 +9,7 @@ use orbit_gateway_core::{
     db::{
         self, Status, idempotency as idb,
         macos_app_deliveries::{self, DeliveryStatus},
+        tools,
     },
     locks::{Key, ResourceKind},
     operations,
@@ -20,10 +21,11 @@ use orbit_proto::{
         AppInstallOrder, AppInstallOutcome, AppInstallReceipt, ApprovedMacApp, MacAppInstallScope,
     },
     macos_signing::{
-        CEF_PLATFORM, CEF_VERSION, MACOS_APP_SIGN_CAPABILITY, MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex,
-        SignedCefRuntimeBinding,
+        CEF_PLATFORM, CEF_VERSION, MACOS_APP_INSTALL_CAPABILITY,
+        MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY, MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY,
+        MACOS_APP_SIGN_CAPABILITY, MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex, SignedCefRuntimeBinding,
     },
-    state::KnownRoles,
+    state::{KnownRoles, NodeState},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -251,7 +253,7 @@ async fn noop_when_s3_release_storage_is_unconfigured(app: Application) {
     assert!(report.errors.is_empty());
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
     assert!(
-        macos_app_deliveries::get(DELIVERY_HOST, "commander")
+        tools::find_orbit_app(DELIVERY_HOST, "commander")
             .await
             .unwrap()
             .is_none()
@@ -346,25 +348,19 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
         assert!(ord.expected_cef_runtime.is_some());
     }
 
-    let ledger_v1 = macos_app_deliveries::get(DELIVERY_HOST, "commander")
+    let ledger_v1 = tools::find_orbit_app(DELIVERY_HOST, "commander")
         .await
         .unwrap()
-        .expect("ledger row");
-    assert_eq!(ledger_v1.status, DeliveryStatus::Installed);
-    assert_eq!(ledger_v1.desired_revision, COMMIT_V1);
-    assert_eq!(ledger_v1.installed_revision.as_deref(), Some(COMMIT_V1));
-    assert!(ledger_v1.previous_revision.is_none());
-    assert!(ledger_v1.last_error.is_none());
-    assert_eq!(ledger_v1.attempts, 0);
+        .expect("tool row");
+    assert_eq!(ledger_v1.status, "installed");
+    assert_eq!(ledger_v1.desired_version.as_deref(), Some(COMMIT_V1));
+    assert_eq!(ledger_v1.installed_version.as_deref(), Some(COMMIT_V1));
+    assert!(ledger_v1.previous_version.is_none());
+    assert!(ledger_v1.error_code.is_none());
+    assert_eq!(ledger_v1.delivery_attempts, 0);
     assert!(ledger_v1.installed_at.is_some());
 
     // Verify operation params NEVER store presigned URL or credentials and deterministic idempotency key exists.
-    let op_id = Uuid::parse_str(ledger_v1.last_operation_id.as_deref().unwrap()).unwrap();
-    let op = db::get_operation(op_id).await.unwrap().unwrap();
-    let params_str = op.input.to_string();
-    assert!(!params_str.contains("X-Amz-Signature"));
-    assert!(!params_str.contains("download_url"));
-    assert!(!params_str.contains(S3_SECRET_KEY));
     let idemp = idb::find(
         IDEMPOTENCY_CALLER,
         action::MACOS_APP_INSTALL,
@@ -373,7 +369,14 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
     .await
     .unwrap()
     .expect("idempotency key recorded");
-    assert_eq!(idemp.operation_id, op_id);
+    let op = db::get_operation(idemp.operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let params_str = op.input.to_string();
+    assert!(!params_str.contains("X-Amz-Signature"));
+    assert!(!params_str.contains("download_url"));
+    assert!(!params_str.contains(S3_SECRET_KEY));
 
     // Pass 2: Already-converged node is skipped cleanly with zero extra dispatches.
     let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(1))).await;
@@ -402,19 +405,19 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
     assert!(r3.next_cooldown_wake.is_none());
     assert_eq!(seen_orders.lock().expect("lock").len(), 2);
 
-    let ledger_v2 = macos_app_deliveries::get(DELIVERY_HOST, "commander")
+    let ledger_v2 = tools::find_orbit_app(DELIVERY_HOST, "commander")
         .await
         .unwrap()
-        .expect("ledger row");
-    assert_eq!(ledger_v2.status, DeliveryStatus::Installed);
-    assert_eq!(ledger_v2.desired_revision, COMMIT_V2);
-    assert_eq!(ledger_v2.installed_revision.as_deref(), Some(COMMIT_V2));
+        .expect("tool row");
+    assert_eq!(ledger_v2.status, "installed");
+    assert_eq!(ledger_v2.desired_version.as_deref(), Some(COMMIT_V2));
+    assert_eq!(ledger_v2.installed_version.as_deref(), Some(COMMIT_V2));
     assert_eq!(
-        ledger_v2.previous_revision.as_deref(),
+        ledger_v2.previous_version.as_deref(),
         Some(COMMIT_V1),
-        "upgrade must shift prior installed_revision into previous_revision"
+        "upgrade must shift prior installed_version into previous_version"
     );
-    assert_eq!(ledger_v2.attempts, 0);
+    assert_eq!(ledger_v2.delivery_attempts, 0);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -471,12 +474,16 @@ async fn defers_busy_nodes_without_burning_attempts_and_recovers_when_idle(app: 
     let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(30))).await;
     assert_eq!(r2.deferred_busy, vec![DELIVERY_HOST, SIGNING_HOST]);
     for node in [DELIVERY_HOST, SIGNING_HOST] {
-        let row = macos_app_deliveries::get(node, "commander")
+        let row = tools::find_orbit_app(node, "commander")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(row.status, DeliveryStatus::DeferredBusy);
-        assert_eq!(row.attempts, 0, "busy deferrals must never burn attempts");
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.available_version.as_deref(), Some(COMMIT_V1));
+        assert_eq!(
+            row.delivery_attempts, 0,
+            "busy deferrals must never burn attempts"
+        );
     }
 
     // Release locks -> both nodes immediately converge!
@@ -532,32 +539,34 @@ async fn backs_off_after_three_failures_redacts_presigned_url_and_resets_on_new_
         let r = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(i64::from(i))))
             .await;
         assert_eq!(r.failed.len(), 1);
-        let row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
+        let row = tools::find_orbit_app(DELIVERY_HOST, "commander")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(row.status, DeliveryStatus::Failed);
-        assert_eq!(row.attempts, i);
-        let err = row.last_error.as_deref().unwrap();
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.delivery_attempts, i64::from(i));
+        assert_eq!(row.failed_operation.as_deref(), Some("install"));
+        assert!(row.error_code.is_some());
+        let err = &r.failed[0].1;
         assert!(
             !err.contains("X-Amz-Signature"),
-            "presigned signature leaked into last_error: {err}"
+            "presigned signature leaked into error: {err}"
         );
         assert!(
             !err.contains("X-Amz-Credential"),
-            "presigned credential leaked into last_error: {err}"
+            "presigned credential leaked into error: {err}"
         );
         assert!(
             !err.contains(S3_ACCESS_KEY),
-            "access key leaked into last_error: {err}"
+            "access key leaked into error: {err}"
         );
         assert!(
             !err.contains("supersecret_token_value"),
-            "bearer token leaked into last_error: {err}"
+            "bearer token leaked into error: {err}"
         );
         assert!(
             err.contains("?<redacted>"),
-            "expected redacted URL placeholder in last_error: {err}"
+            "expected redacted URL placeholder in error: {err}"
         );
     }
 
@@ -573,14 +582,14 @@ async fn backs_off_after_three_failures_redacts_presigned_url_and_resets_on_new_
     assert_eq!(r_v2.installed, vec![DELIVERY_HOST]);
     assert_eq!(attempts.load(Ordering::SeqCst), 4);
 
-    let row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
+    let row = tools::find_orbit_app(DELIVERY_HOST, "commander")
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.status, DeliveryStatus::Installed);
-    assert_eq!(row.installed_revision.as_deref(), Some(COMMIT_V2));
-    assert_eq!(row.attempts, 0);
-    assert!(row.last_error.is_none());
+    assert_eq!(row.status, "installed");
+    assert_eq!(row.installed_version.as_deref(), Some(COMMIT_V2));
+    assert_eq!(row.delivery_attempts, 0);
+    assert!(row.error_code.is_none());
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -698,6 +707,14 @@ async fn interrupt_release_unblocks_running_delivery_after_restart(app: Applicat
     )
     .await
     .expect("record op");
+    let tool = tools::ensure_orbit_app_enrolled(DELIVERY_HOST, "commander", Some("Commander"), t0)
+        .await
+        .unwrap();
+    assert!(
+        tools::claim_orbit_app_delivery(tool.id, COMMIT_V1, false, t0)
+            .await
+            .unwrap()
+    );
     assert!(
         macos_app_deliveries::claim_running(
             DELIVERY_HOST,
@@ -720,6 +737,13 @@ async fn interrupt_release_unblocks_running_delivery_after_restart(app: Applicat
         .unwrap();
     assert_eq!(row.status, DeliveryStatus::Pending);
     assert_eq!(row.attempts, 0);
+
+    let tool_after = tools::find_orbit_app(DELIVERY_HOST, "commander")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tool_after.status, "pending");
+    assert_eq!(tool_after.delivery_attempts, 0);
 }
 
 #[test]
@@ -914,20 +938,13 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
     }
 
     for node in [DELIVERY_HOST, SIGNING_HOST] {
-        let row = macos_app_deliveries::get(node, "station")
+        let row = tools::find_orbit_app(node, "station")
             .await
             .unwrap()
-            .expect("station ledger row");
-        assert_eq!(row.status, DeliveryStatus::Installed);
-        assert_eq!(row.installed_revision.as_deref(), Some(COMMIT_V1));
-        assert!(row.previous_revision.is_none());
-
-        let op_id = Uuid::parse_str(row.last_operation_id.as_deref().unwrap()).unwrap();
-        let op = db::get_operation(op_id).await.unwrap().unwrap();
-        let params_str = op.input.to_string();
-        assert!(!params_str.contains("X-Amz-Signature"));
-        assert!(!params_str.contains("download_url"));
-        assert!(!params_str.contains(S3_SECRET_KEY));
+            .expect("station tool row");
+        assert_eq!(row.status, "installed");
+        assert_eq!(row.installed_version.as_deref(), Some(COMMIT_V1));
+        assert!(row.previous_version.is_none());
 
         let idemp = idb::find(
             IDEMPOTENCY_CALLER,
@@ -941,7 +958,14 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
             idemp.key,
             format!("auto:app-install:station:{node}:{COMMIT_V1}")
         );
-        assert_eq!(idemp.operation_id, op_id);
+        let op = db::get_operation(idemp.operation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let params_str = op.input.to_string();
+        assert!(!params_str.contains("X-Amz-Signature"));
+        assert!(!params_str.contains("download_url"));
+        assert!(!params_str.contains(S3_SECRET_KEY));
     }
 
     // Pass 2: Converged nodes skip cleanly.
@@ -981,12 +1005,12 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
         vec![DELIVERY_HOST, SIGNING_HOST]
     );
     for node in [DELIVERY_HOST, SIGNING_HOST] {
-        let row = macos_app_deliveries::get(node, "station")
+        let row = tools::find_orbit_app(node, "station")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(row.installed_revision.as_deref(), Some(COMMIT_V2));
-        assert_eq!(row.previous_revision.as_deref(), Some(COMMIT_V1));
+        assert_eq!(row.installed_version.as_deref(), Some(COMMIT_V2));
+        assert_eq!(row.previous_version.as_deref(), Some(COMMIT_V1));
     }
 }
 
@@ -1046,12 +1070,12 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
         "a pre-Station agent rejection retries; it never pauses rollout"
     );
 
-    let cmd_row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
+    let cmd_row = tools::find_orbit_app(DELIVERY_HOST, "commander")
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(cmd_row.status, DeliveryStatus::Installed);
-    assert_eq!(cmd_row.installed_revision.as_deref(), Some(COMMIT_V1));
+    assert_eq!(cmd_row.status, "installed");
+    assert_eq!(cmd_row.installed_version.as_deref(), Some(COMMIT_V1));
 
     // Passes 2 & 3: Station hits 3 attempts and enters 15-minute backoff (no endless fail-loop).
     for i in 1..=2 {
@@ -1080,13 +1104,13 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
         vec![DELIVERY_HOST]
     );
     assert_eq!(station_attempts.load(Ordering::SeqCst), 4);
-    let sta_row = macos_app_deliveries::get(DELIVERY_HOST, "station")
+    let sta_row = tools::find_orbit_app(DELIVERY_HOST, "station")
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(sta_row.status, DeliveryStatus::Installed);
-    assert_eq!(sta_row.installed_revision.as_deref(), Some(COMMIT_V2));
-    assert_eq!(sta_row.attempts, 0);
+    assert_eq!(sta_row.status, "installed");
+    assert_eq!(sta_row.installed_version.as_deref(), Some(COMMIT_V2));
+    assert_eq!(sta_row.delivery_attempts, 0);
 }
 
 /// The automatic rollout pause's `(reason, node, error_code)`, if any.
@@ -1385,15 +1409,16 @@ async fn cooldown_coalesces_intermediate_commits_and_jumps_straight_to_latest_af
     assert_eq!(r_v4.cooldown_deferred, vec![DELIVERY_HOST]);
     assert_eq!(r_v4.next_cooldown_wake, Some(Duration::from_secs(3 * 60)));
 
-    // Verify ledger was NOT mutated into failure/busy and zero attempts were burned.
-    let mid_row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
+    // Verify tool row was NOT mutated into failure/busy, records available_version, and burns zero attempts.
+    let mid_row = tools::find_orbit_app(DELIVERY_HOST, "commander")
         .await
         .unwrap()
-        .expect("ledger row");
-    assert_eq!(mid_row.status, DeliveryStatus::Installed);
-    assert_eq!(mid_row.installed_revision.as_deref(), Some(COMMIT_V1));
-    assert_eq!(mid_row.attempts, 0);
-    assert!(mid_row.last_error.is_none());
+        .expect("tool row");
+    assert_eq!(mid_row.status, "installed");
+    assert_eq!(mid_row.installed_version.as_deref(), Some(COMMIT_V1));
+    assert_eq!(mid_row.available_version.as_deref(), Some(COMMIT_V4));
+    assert_eq!(mid_row.delivery_attempts, 0);
+    assert!(mid_row.error_code.is_none());
 
     // Exactly at +15m, cooldown expires and jumps straight from V1 -> V4 (skipping V2 & V3)!
     let t_ready = t0 + TimeDelta::minutes(15);
@@ -1407,14 +1432,15 @@ async fn cooldown_coalesces_intermediate_commits_and_jumps_straight_to_latest_af
         vec![COMMIT_V1.to_owned(), COMMIT_V4.to_owned()],
         "must skip intermediate V2 and V3 and jump straight to latest V4"
     );
-    let final_row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
+    let final_row = tools::find_orbit_app(DELIVERY_HOST, "commander")
         .await
         .unwrap()
-        .expect("ledger row");
-    assert_eq!(final_row.status, DeliveryStatus::Installed);
-    assert_eq!(final_row.installed_revision.as_deref(), Some(COMMIT_V4));
-    assert_eq!(final_row.previous_revision.as_deref(), Some(COMMIT_V1));
-    assert_eq!(final_row.attempts, 0);
+        .expect("tool row");
+    assert_eq!(final_row.status, "installed");
+    assert_eq!(final_row.installed_version.as_deref(), Some(COMMIT_V4));
+    assert_eq!(final_row.previous_version.as_deref(), Some(COMMIT_V1));
+    assert!(final_row.available_version.is_none());
+    assert_eq!(final_row.delivery_attempts, 0);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1580,12 +1606,12 @@ async fn force_override_bypasses_app_delivery_cooldown_immediately(app: Applicat
     assert!(r_forced.cooldown_deferred.is_empty());
     assert!(r_forced.next_cooldown_wake.is_none());
 
-    let row = macos_app_deliveries::get(DELIVERY_HOST, "commander")
+    let row = tools::find_orbit_app(DELIVERY_HOST, "commander")
         .await
         .unwrap()
         .expect("row");
-    assert_eq!(row.installed_revision.as_deref(), Some(COMMIT_V2));
-    assert_eq!(row.previous_revision.as_deref(), Some(COMMIT_V1));
+    assert_eq!(row.installed_version.as_deref(), Some(COMMIT_V2));
+    assert_eq!(row.previous_version.as_deref(), Some(COMMIT_V1));
 }
 
 #[tokio::test]
@@ -2282,7 +2308,7 @@ async fn skips_pass_without_marking_failed_when_signing_team_id_unavailable(app:
     );
     assert_eq!(dispatches.load(Ordering::SeqCst), 0);
     assert!(
-        macos_app_deliveries::get(DELIVERY_HOST, "commander")
+        tools::find_orbit_app(DELIVERY_HOST, "commander")
             .await
             .unwrap()
             .is_none(),
@@ -2509,19 +2535,19 @@ async fn delivers_configured_external_app_strictly_to_advertising_matching_macs_
     let acme_report = report.pipelines.get("acme-app").expect("acme-app report");
     assert_eq!(acme_report.installed, vec!["workstation-mac"]);
     assert!(
-        macos_app_deliveries::get("workstation-mac", "acme-app")
+        tools::find_orbit_app("workstation-mac", "acme-app")
             .await
             .unwrap()
             .is_some()
     );
     assert!(
-        macos_app_deliveries::get("other-mac", "acme-app")
+        tools::find_orbit_app("other-mac", "acme-app")
             .await
             .unwrap()
             .is_none()
     );
     assert!(
-        macos_app_deliveries::get("untagged-mac", "acme-app")
+        tools::find_orbit_app("untagged-mac", "acme-app")
             .await
             .unwrap()
             .is_none()
@@ -2752,4 +2778,250 @@ async fn resolves_distinct_team_ids_per_pipeline_across_multiple_signing_nodes(a
             ("beta-app".to_owned(), TEAM_B.to_owned()),
         ]
     );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn enrolls_external_app_via_tools_with_team_anchor_and_honors_pin_and_drift_scan(
+    app: Application,
+) {
+    use orbit_gateway_core::release_pipelines::{
+        NodeSelector, PipelineKind, PipelineSigning, PipelineSource, PipelineStorage,
+        ReleasePipeline, upsert_release_pipeline,
+    };
+    use orbit_proto::macos_signing::TargetId;
+
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let dispatches_c = Arc::clone(&dispatches);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        dispatches_c.fetch_add(1, Ordering::SeqCst);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    register_offline_signing_identity(&gateway, &agent).await;
+
+    // External pipeline with NO `delivery.node_selector` — only explicitly enrolled `tools` rows
+    // should receive it, and Team-ID trust-anchor nodes do NOT need per-app `app_install_targets`.
+    let pipeline = ReleasePipeline {
+        id: TargetId::parse("sample-app").expect("id"),
+        kind: PipelineKind::MacosApp,
+        enabled: true,
+        package: Some("sample-app".into()),
+        display_name: Some("Sample App".into()),
+        source: PipelineSource {
+            repository: "example/sample-app".into(),
+            branch: "main".into(),
+            workflow_path: ".github/workflows/release.yml".into(),
+            gate_jobs: vec![],
+            build_job: "build".into(),
+            attest_job: "attest".into(),
+            verify_job: "verify".into(),
+            verify_steps: vec!["verify".into()],
+            verified_artifact_prefix: "sample-".into(),
+            stage_artifact_prefix: None,
+            unpinned_bootstrap_step: None,
+            build_job_implies_signing_intent: true,
+            build_after_checks_verdict: true,
+            allowed_build_runner_labels: vec![],
+            max_inner_payload_bytes: None,
+        },
+        signing: Some(PipelineSigning {
+            target_id: TargetId::parse("sample-app").expect("signing target"),
+            node_selector: NodeSelector::default(),
+            commit_plist_key: None,
+            helpers: vec![],
+            identifier: None,
+        }),
+        storage: Some(PipelineStorage {
+            artifact_key: "macos/sample-app".into(),
+            archive_filename: "sample-app-macos-arm64.zip".into(),
+            max_releases: Some(3),
+        }),
+        delivery: None,
+        ios_delivery: None,
+    };
+    upsert_release_pipeline(&pipeline)
+        .await
+        .expect("upsert sample-app pipeline");
+
+    let publish_sample = |commit: &'static str,
+                          sha: &'static str,
+                          ver: &'static str,
+                          at: DateTime<Utc>| async move {
+        let sign_op = operations::record(
+            SIGNING_HOST,
+            action::MACOS_APP_SIGN,
+            json!({
+                "bundle": "sample-app",
+                "bundle_id": "com.example.sample",
+                "release_version": ver,
+                "source_commit": commit,
+            }),
+        )
+        .await
+        .expect("record sample sign op");
+        let mut finished = sign_op.clone();
+        finished.status = Status::Succeeded;
+        finished.finished_at = Some(at);
+        db::finish_operation(&finished)
+            .await
+            .expect("finish sample sign op");
+        let key = ArtifactKey::macos("sample-app").expect("key");
+        let paths = key
+            .object_paths(commit, "sample-app-macos-arm64.zip")
+            .expect("paths");
+        let op_id = sign_op.id.to_string();
+        storage_config::record_publication(&NewPublication {
+            artifact_key: &key.as_str(),
+            revision: commit,
+            s3_prefix: &paths.prefix,
+            archive_filename: "sample-app-macos-arm64.zip",
+            archive_sha256: sha,
+            archive_bytes: 8_000_000,
+            signing_operation_id: Some(&op_id),
+            published_at: at,
+        })
+        .await
+        .expect("record sample pub");
+    };
+    publish_sample(COMMIT_V1, ARCHIVE_SHA_V1, "1.0.0", t0).await;
+
+    // Node advertises `macos.app_install` + `macos.app_install.team_anchor` (NO `sample-app` in `app_install_targets`).
+    setup_macos_node(
+        &gateway,
+        &agent,
+        DELIVERY_HOST,
+        "10.44.0.51",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    gateway.node_states.record_known_roles(
+        DELIVERY_HOST,
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec![
+                MACOS_APP_INSTALL_CAPABILITY.into(),
+                MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY.into(),
+            ],
+            apple_signing_team_id: None,
+            apple_signing_targets: vec![],
+            app_install_targets: vec!["commander".into()],
+            ios_delivery_targets: Default::default(),
+        },
+    );
+
+    // Without an explicit `tools` row, `sample-app` is NOT delivered.
+    let r0 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert!(r0.pipelines["sample-app"].installed.is_empty());
+    assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+
+    // Explicitly enroll `sample-app` in `tools` -> Team-ID trust-anchor node receives V1!
+    let enrolled =
+        tools::ensure_orbit_app_enrolled(DELIVERY_HOST, "sample-app", Some("Sample App"), t0)
+            .await
+            .unwrap();
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert_eq!(r1.pipelines["sample-app"].installed, vec![DELIVERY_HOST]);
+    assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+
+    // Older agent without `macos.app_install.drift_scan` reporting only `orbit-agent` in
+    // `NodeState.tools["orbit"]` MUST NOT trigger false on-disk drift reinstall!
+    let old_state: NodeState = serde_json::from_value(json!({
+        "node": DELIVERY_HOST,
+        "observed_at": t0 + TimeDelta::seconds(30),
+        "roles": {},
+        "tools": {"orbit": {"orbit-agent": AGENT_COMMIT}},
+        "settings": "",
+    }))
+    .unwrap();
+    gateway
+        .node_states
+        .record(old_state, t0 + TimeDelta::seconds(30));
+    let r_no_drift = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(1))).await;
+    assert_eq!(
+        r_no_drift.pipelines["sample-app"].skipped_up_to_date,
+        vec![DELIVERY_HOST]
+    );
+    assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+
+    // Upgraded agent WITH `macos.app_install.drift_scan` omitting `sample-app` proves deletion on
+    // disk -> triggers immediate reinstall (bypassing 15m cooldown)!
+    gateway.node_states.record_known_roles(
+        DELIVERY_HOST,
+        KnownRoles {
+            known_roles: None,
+            capabilities: vec![
+                MACOS_APP_INSTALL_CAPABILITY.into(),
+                MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY.into(),
+                MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY.into(),
+            ],
+            apple_signing_team_id: None,
+            apple_signing_targets: vec![],
+            app_install_targets: vec!["commander".into()],
+            ios_delivery_targets: Default::default(),
+        },
+    );
+    let drifted_state: NodeState = serde_json::from_value(json!({
+        "node": DELIVERY_HOST,
+        "observed_at": t0 + TimeDelta::minutes(2),
+        "roles": {},
+        "tools": {"orbit": {"orbit-agent": AGENT_COMMIT}},
+        "settings": "",
+    }))
+    .unwrap();
+    gateway
+        .node_states
+        .record(drifted_state, t0 + TimeDelta::minutes(2));
+    let r_drift = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(2))).await;
+    assert_eq!(
+        r_drift.pipelines["sample-app"].installed,
+        vec![DELIVERY_HOST]
+    );
+    assert_eq!(dispatches.load(Ordering::SeqCst), 2);
+
+    // Report `sample-app` back on disk, pin it, and publish V2 -> pinned holds V1 and records
+    // `available_version = COMMIT_V2`!
+    let present_state: NodeState = serde_json::from_value(json!({
+        "node": DELIVERY_HOST,
+        "observed_at": t0 + TimeDelta::minutes(3),
+        "roles": {},
+        "tools": {"orbit": {"orbit-agent": AGENT_COMMIT, "sample-app": COMMIT_V1}},
+        "settings": "",
+    }))
+    .unwrap();
+    gateway
+        .node_states
+        .record(present_state, t0 + TimeDelta::minutes(3));
+    tools::set_pinned(enrolled.id, true).await.unwrap();
+    let t_v2 = t0 + TimeDelta::minutes(20);
+    publish_sample(COMMIT_V2, ARCHIVE_SHA_V2, "1.1.0", t_v2).await;
+
+    let r_pinned = reconcile_with_options(&gateway, &test_opts(t_v2)).await;
+    assert_eq!(
+        r_pinned.pipelines["sample-app"].skipped_pinned,
+        vec![DELIVERY_HOST]
+    );
+    assert_eq!(dispatches.load(Ordering::SeqCst), 2);
+    let pinned_row = tools::get(enrolled.id).await.unwrap().unwrap();
+    assert_eq!(pinned_row.installed_version.as_deref(), Some(COMMIT_V1));
+    assert_eq!(pinned_row.available_version.as_deref(), Some(COMMIT_V2));
+
+    // Explicit `force = true` upgrades even a pinned app and clears `available_version`.
+    let mut forced_opts = test_opts(t_v2 + TimeDelta::minutes(1));
+    forced_opts.force = true;
+    let r_forced = reconcile_with_options(&gateway, &forced_opts).await;
+    assert_eq!(
+        r_forced.pipelines["sample-app"].installed,
+        vec![DELIVERY_HOST]
+    );
+    assert_eq!(dispatches.load(Ordering::SeqCst), 3);
+    let upgraded = tools::get(enrolled.id).await.unwrap().unwrap();
+    assert_eq!(upgraded.installed_version.as_deref(), Some(COMMIT_V2));
+    assert_eq!(upgraded.previous_version.as_deref(), Some(COMMIT_V1));
+    assert!(upgraded.available_version.is_none());
 }

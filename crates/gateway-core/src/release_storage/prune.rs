@@ -650,14 +650,16 @@ pub(crate) async fn collect_protected_pins(
         Err(err) => errors.push(format!("prepare nodes prune query: {err}")),
     }
 
-    // 3. Tool records (`tools.desired_version`, `installed_version`, `release`, `confirmed_intent`).
+    // 3. Tool records (`tools.desired_version`, `installed_version`, `release`, `confirmed_intent`),
+    //    excluding non-core Orbit apps which are scoped per artifact key in step 6b below.
     match db::sql(
         "SELECT desired_version, installed_version, release, confirmed_intent
          FROM tools
-         WHERE desired_version IS NOT NULL
-            OR installed_version IS NOT NULL
-            OR release IS NOT NULL
-            OR confirmed_intent IS NOT NULL",
+         WHERE NOT (manager = 'orbit' AND package != 'orbit-agent')
+           AND (desired_version IS NOT NULL
+             OR installed_version IS NOT NULL
+             OR release IS NOT NULL
+             OR confirmed_intent IS NOT NULL)",
     ) {
         Ok(q) => match q.select().await {
             Ok(rows) => {
@@ -718,21 +720,29 @@ pub(crate) async fn collect_protected_pins(
 
     // 6. macOS app deliveries (`desired_revision`, `installed_revision`, `previous_revision`).
     // Protect every revision currently installed, in-flight, or rollback-eligible on any Mac node.
-    // Collect ALL configured `storage.artifact_key` values per `delivery.target_id` (plus any
-    // built-in fallback key) so multiple pipelines sharing a `delivery.target_id` never overwrite
-    // each other's protection pins.
+    // Collect ALL configured `storage.artifact_key` values per `delivery.target_id`, pipeline `id`,
+    // and `effective_package()` (plus any built-in fallback key) so multiple pipelines sharing a
+    // target/package never overwrite each other's protection pins.
     let pipeline_delivery_keys: BTreeMap<String, BTreeSet<ArtifactKey>> =
         match crate::release_pipelines::list_release_pipelines().await {
             Ok(records) => {
                 let mut map: BTreeMap<String, BTreeSet<ArtifactKey>> = BTreeMap::new();
                 for record in records {
-                    if let (Some(delivery), Some(storage)) =
-                        (record.pipeline.delivery, record.pipeline.storage)
+                    let effective_pkg = record.pipeline.effective_package().to_owned();
+                    let pipeline_id = record.pipeline.id.as_str().to_owned();
+                    let delivery_target = record
+                        .pipeline
+                        .delivery
+                        .as_ref()
+                        .map(|d| d.target_id.as_str().to_owned());
+                    if let Some(storage) = record.pipeline.storage
                         && let Ok(key) = storage.parsed_artifact_key()
                     {
-                        map.entry(delivery.target_id.as_str().to_owned())
-                            .or_default()
-                            .insert(key);
+                        if let Some(target_id) = delivery_target {
+                            map.entry(target_id).or_default().insert(key.clone());
+                        }
+                        map.entry(effective_pkg).or_default().insert(key.clone());
+                        map.entry(pipeline_id).or_default().insert(key);
                     }
                 }
                 map
@@ -787,6 +797,53 @@ pub(crate) async fn collect_protected_pins(
             Err(err) => errors.push(format!("read macos_app_deliveries for prune pins: {err}")),
         },
         Err(err) => errors.push(format!("prepare macos_app_deliveries prune query: {err}")),
+    }
+
+    // 6b. Unified Orbit-delivered app Tool records (`manager = 'orbit' AND package != 'orbit-agent'`).
+    // Dual-read alongside `macos_app_deliveries` during transition so `desired_version`,
+    // `installed_version`, and rollback-eligible `previous_version` are protected per artifact key.
+    match db::sql(
+        "SELECT package, desired_version, installed_version, previous_version
+         FROM tools
+         WHERE manager = 'orbit' AND package != 'orbit-agent'",
+    ) {
+        Ok(q) => match q.select().await {
+            Ok(rows) => {
+                for row in rows {
+                    let package = match row.try_get::<String>(0) {
+                        Ok(pkg) => pkg,
+                        Err(err) => {
+                            errors.push(format!("read tools.package for prune pins: {err}"));
+                            continue;
+                        }
+                    };
+                    let scoped_keys: Vec<String> =
+                        delivery_app_id_artifact_keys(&package, &pipeline_delivery_keys)
+                            .into_iter()
+                            .map(|k| k.as_str())
+                            .collect();
+                    for col in 1..=3 {
+                        match row.try_get::<Option<String>>(col) {
+                            Ok(Some(rev)) if is_valid_source_commit(&rev) => {
+                                if scoped_keys.is_empty() {
+                                    pins.global_revisions.insert(rev);
+                                } else {
+                                    for artifact_key in &scoped_keys {
+                                        pins.insert_scoped(artifact_key, rev.clone());
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => errors.push(format!(
+                                "read orbit app tools column {col} for prune pins: {err}"
+                            )),
+                        }
+                    }
+                }
+            }
+            Err(err) => errors.push(format!("read orbit app tools for prune pins: {err}")),
+        },
+        Err(err) => errors.push(format!("prepare orbit app tools prune query: {err}")),
     }
 
     // 7. Currently active verified Linux Station publication (`linux/station`).

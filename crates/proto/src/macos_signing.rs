@@ -44,6 +44,11 @@ pub const MACOS_APP_INSTALL_CAPABILITY: &str = "macos.app_install";
 /// Team-ID trust-anchor installs (`allow_team_signed_apps = true`).
 pub const MACOS_APP_INSTALL_TEAM_ANCHOR_CAPABILITY: &str = "macos.app_install.team_anchor";
 
+/// Node capability advertised by a macOS agent whose `NodeState.tools["orbit"]` includes a live
+/// on-disk `/Applications` scan of Orbit-managed `.app` bundles, allowing the Hub to detect
+/// on-disk deletion drift without false positives from older agents.
+pub const MACOS_APP_INSTALL_DRIFT_SCAN_CAPABILITY: &str = "macos.app_install.drift_scan";
+
 /// Validates an Apple Developer TeamIdentifier (strictly 10 ASCII uppercase alphanumeric
 /// characters, `[A-Z0-9]{10}`).
 #[must_use]

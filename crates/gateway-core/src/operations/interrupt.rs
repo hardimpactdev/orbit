@@ -286,6 +286,8 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                     now,
                 )
                 .await?;
+                let package = text("package").unwrap_or(app_id);
+                db::tools::release_interrupted_orbit_app(&op.node, package, now).await?;
             }
         }
         kinds::CI_SCALESET_PROOF => {

@@ -13154,7 +13154,7 @@
         "tags": [
           "Tools"
         ],
-        "description": "Stores a new intent for a Tool Orbit owns and starts a `tool.update` Operation. For the agent Tool, the Gateway confirms a version swap through the node's heartbeat.",
+        "description": "Stores a new intent for a Tool Orbit owns and starts a `tool.update` Operation. For the agent Tool, the Gateway confirms a version swap through the node's heartbeat. For non-core `orbit` macOS apps, resets delivery cooldown/backoff and wakes background macOS app delivery immediately, returning `200` with the updated Tool.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ToolId"
@@ -13210,6 +13210,24 @@
           }
         },
         "responses": {
+          "200": {
+            "description": "Updated. For non-core `orbit` macOS apps, returns the Tool after resetting delivery backoff/cooldown and waking background delivery.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Tool"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "202": {
             "description": "Accepted. Returns the running `tool.update` Operation.",
             "content": {
@@ -13381,7 +13399,7 @@
         "tags": [
           "Tools"
         ],
-        "description": "Starts a `tool.install` Operation for an apt package or a pinned release. For `orbit-agent`, sets the pin on the node's core Tool and confirms any version swap through the node's heartbeat.",
+        "description": "Starts a `tool.install` Operation for an apt package or a pinned release. For `orbit-agent`, sets the pin on the node's core Tool and confirms any version swap through the node's heartbeat. For non-core `orbit` macOS apps, declaratively enrolls the app on the macOS node, wakes background macOS app delivery immediately, and returns `201` (or `200` if already enrolled) with the Tool.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -13478,6 +13496,42 @@
           }
         },
         "responses": {
+          "200": {
+            "description": "Already enrolled. Returns the existing declarative `orbit` macOS app Tool after waking delivery.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Tool"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Enrolled. Returns the newly created declarative `orbit` macOS app Tool after waking delivery.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Tool"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "202": {
             "description": "Accepted. Returns the running `tool.install` Operation.",
             "content": {
@@ -13936,7 +13990,7 @@
         "tags": [
           "Tools"
         ],
-        "description": "Starts a `tool.remove` Operation and deletes the record on success. Removing the core agent Tool returns `409 tool.core`.",
+        "description": "Starts a `tool.remove` Operation and deletes the record on success. For non-core `orbit` macOS apps, declaratively un-enrolls the Tool record immediately and returns `200`. Removing the core agent Tool returns `409 tool.core`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ToolId"
@@ -13946,6 +14000,36 @@
           }
         ],
         "responses": {
+          "200": {
+            "description": "Deleted. For non-core `orbit` macOS apps, confirms declarative un-enrollment.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "deleted"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "integer"
+                        },
+                        "deleted": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
           "202": {
             "description": "Accepted. Returns the running `tool.remove` Operation.",
             "content": {
@@ -35909,6 +35993,7 @@
           "status": {
             "type": "string",
             "enum": [
+              "pending",
               "installing",
               "installed",
               "updating",
