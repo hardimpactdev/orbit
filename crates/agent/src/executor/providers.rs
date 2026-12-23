@@ -179,6 +179,7 @@ impl Manager for Systemd {
 pub(crate) struct Host<'a> {
     root: String,
     cache: String,
+    station: Option<orbit_proto::station::StationIdentity>,
     systemd: PathBuf,
     pending: PathBuf,
     host: &'a dyn HostSystem,
@@ -191,7 +192,11 @@ impl Host<'_> {
     pub fn live(s: &roles::Settings) -> Host<'static> {
         Host {
             root: runtime::root(s),
+            #[cfg(not(test))]
             cache: runtime::cache(s),
+            #[cfg(test)]
+            cache: format!("{}/runtime-parts", s.state),
+            station: s.station.clone(),
             systemd: "/etc/systemd".into(),
             pending: Path::new(&s.state).join("provider-refresh.pending"),
             #[cfg(not(test))]
@@ -309,8 +314,26 @@ impl Host<'_> {
         match discover(self.host) {
             Ok(None) => false,
             Err(_) => true,
-            Ok(Some(service)) => !self.installed() || self.drift(&service).unwrap_or(true),
+            Ok(Some(service)) => {
+                !self.installed()
+                    || self.drift(&service).unwrap_or(true)
+                    || runtime::disposable_parts(
+                        Path::new(&self.root),
+                        Path::new(&self.cache),
+                        &[self.station.as_ref()],
+                    )
+                    .next()
+                    .is_some()
+            }
         }
+    }
+
+    pub(super) fn reclaim_parts(&self, planned: &roles::Settings, persisted: &roles::Settings) {
+        runtime::reclaim_parts(
+            Path::new(&self.root),
+            Path::new(&self.cache),
+            &[planned.station.as_ref(), persisted.station.as_ref()],
+        );
     }
 
     pub fn reconcile(

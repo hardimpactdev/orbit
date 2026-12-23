@@ -338,6 +338,13 @@ pub(super) fn converge_with_hooks(
         }
     }
     configure_firewall(&after, p.transport_ports)?;
+    if problem.is_none()
+        && !outcomes
+            .values()
+            .any(|outcome| outcome["status"] == "failed")
+    {
+        host.reclaim_parts(&plan_settings, &after);
+    }
     let state = crate::observer::state::with_instance_stations(
         observe_state(&after, &ctx.node, &ctx.session_key),
         &ctx.deferred_stations,
@@ -673,6 +680,72 @@ mod tests {
     }
 
     #[test]
+    fn runtime_parts_survive_all_roles_and_failed_orders_then_clear_on_success_or_skip() {
+        use std::fs;
+        let mut ctx = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        ctx.roles.state = dir.path().display().to_string();
+        let cache = dir.path().join("runtime-parts");
+        fs::create_dir(&cache).unwrap();
+        let part = cache.join(roles::pins::NODE.sha256);
+        let seed = orbit_proto::station::StationIdentity {
+            commit: "a".repeat(40),
+            sha256: "b".repeat(64),
+            bytes: 42,
+        };
+        ctx.roles.save_station(&seed).unwrap();
+        fs::write(cache.join(&seed.sha256), [1; 42]).unwrap();
+        let run = |full: bool, fail: bool| {
+            converge_with_hooks(
+                &super::super::providers::Host::live(&ctx.roles),
+                &ctx,
+                &json!({"roles":["app-prod", "app-dev"], "full":full}),
+                || Ok(()),
+                |_, _| unreachable!(),
+                |_, _| {
+                    assert!(part.is_file(), "cleanup must wait for the full order");
+                    Ok(())
+                },
+                |_, name, _, _| {
+                    assert!(full && part.is_file());
+                    if fail && name == "app-dev" {
+                        return Err("interrupted install".to_string().into());
+                    }
+                    Ok(vec![])
+                },
+                |s, node, key| {
+                    let mut state = observe(s, node, key);
+                    for name in ["app-dev", "app-prod"] {
+                        state.roles.insert(
+                            name.to_owned(),
+                            orbit_proto::state::RoleState {
+                                planned: "same".into(),
+                                applied: Some("same".into()),
+                                drift: vec![],
+                            },
+                        );
+                    }
+                    state
+                },
+                |_, _, _, _| {
+                    assert!(part.is_file());
+                    Ok(Default::default())
+                },
+            )
+            .unwrap()
+        };
+        fs::write(&part, "node").unwrap();
+        assert_eq!(run(true, true)["roles"]["app-dev"]["status"], "failed");
+        assert!(part.is_file());
+        assert_eq!(run(true, false)["roles"]["app-dev"]["status"], "converged");
+        assert!(!part.exists());
+        fs::write(&part, "warm").unwrap();
+        assert_eq!(run(false, false)["roles"]["app-dev"]["status"], "unchanged");
+        assert!(!part.exists());
+        assert!(cache.join(&seed.sha256).is_file());
+    }
+
+    #[test]
     fn post_runtime_hook_triggers_only_after_app_dev_and_detects_agent_cli_changes() {
         let s = crate::executor::roles::tests::settings("orbit");
         assert!(roles::runtime::agent_cli_step_changed(
@@ -845,7 +918,7 @@ mod tests {
         assert_eq!(ctx.roles.read_persisted_station(), Some(pin_a.clone()));
 
         // (ii) Upgrading Station A -> B with params.runtimes = None and params.station = Some(pin_B)
-        // must reload `after.station == Some(pin_B)` for observe, reconcile, and Layout cache retention.
+        // must reload `after.station == Some(pin_B)` for observe, reconcile, and the installed layout.
         let observed_after = std::cell::RefCell::new(None);
         let reconciled_after = std::cell::RefCell::new(None);
         converge_with_hooks(
@@ -895,8 +968,7 @@ mod tests {
             &ctx.roles.effective().runtimes(),
             reconciled_after.borrow().as_ref(),
         );
-        assert!(layout_after.cache_files.contains(&pin_b.sha256));
-        assert!(!layout_after.cache_files.contains(&pin_a.sha256));
+        assert_eq!(layout_after.conn_server.as_ref(), Some(&pin_b.sha256));
 
         // (iii) `in_sync` fast-path heals missing or stale `<state>/station.json`.
         std::fs::remove_file(ctx.roles.station_path()).unwrap();
