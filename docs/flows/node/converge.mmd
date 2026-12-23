@@ -27,6 +27,7 @@ sequenceDiagram
   C->>GW: node:converge<br/>POST /api/v1/nodes/{node}/converge
   %%> Request:
   %%> - one node: optional `roles` (assigned roles only, no Tools) and `full`
+  %%> - a single managed Mac with an explicit Remote Control setting accepts an unscoped request. Hub sends only settings in node.converge, skipping a matching digest unless full is true. Both enabling and disabling reach the Technician.
   %%> - several nodes: `POST /api/v1/nodes/converge` with optional `nodes` (every managed Linux node when absent; a name listed twice is refused) and `full`; the Operation's node is `*`
   %%> - optional `Idempotency-Key` header (replays `202` on matching retry, `409 operation.idempotency_conflict` on mismatch, `422 validation.failed` if invalid)
   Note over GW: Validate, hold the nodes<br/>WireGuard peer · scope · all or none
@@ -44,7 +45,7 @@ sequenceDiagram
     GW--xC: Refused<br/>422 validation.failed · operation.kind_unavailable
     %%> Result:
     %%> - invalid JSON body or unknown field, invalid `Idempotency-Key`, unknown or unassigned role (single-node), or no node to converge (multi-node); message `The request data is invalid.` with per-field `details`
-    %%> - a named node that is not a managed Linux node, such as an operator device, answers `422 operation.kind_unavailable`
+    %%> - a named node outside the managed Linux and single managed Mac cases, such as an operator device, answers `422 operation.kind_unavailable`
   else singleton role held by another node
     %% path: singleton-conflict
     GW--xC: Refused<br/>422 node.role_conflict

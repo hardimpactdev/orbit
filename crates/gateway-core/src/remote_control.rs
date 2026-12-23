@@ -7,7 +7,10 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::Signer as _;
-use orbit_proto::remote_control::{Claims, CreateParam, LIFETIME_SECS, Scope, VERSION, encode};
+use orbit_proto::remote_control::{
+    Claims, CreateParam, LIFETIME_SECS, NODE_VERSION, NodeClaims, Scope, VERSION, encode,
+    encode_node,
+};
 
 use crate::db::conn::Environment;
 use crate::nats_auth::Keys;
@@ -16,7 +19,7 @@ use crate::nats_auth::Keys;
 pub const KEY_LABEL: &str = "orbit-remote-control:grant:v1";
 
 /// A minted token and its expiry, Unix seconds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Token {
     pub token: String,
     pub expires_at: i64,
@@ -63,6 +66,31 @@ impl Keys {
             jti: jti()?,
         };
         let token = encode(&claims, |body| self.remote_control.sign(body).to_bytes());
+        Ok(Token {
+            token,
+            expires_at: claims.exp,
+        })
+    }
+
+    /// Mints a single-use control token for a macOS host with the guest token's lifetime and signing key.
+    pub fn mint_node_remote_control_token(
+        &self,
+        target_node: &str,
+        node: &str,
+        wireguard_ip: &str,
+        now: i64,
+    ) -> std::io::Result<Token> {
+        let claims = NodeClaims {
+            v: NODE_VERSION,
+            target_node: target_node.to_owned(),
+            node: node.to_owned(),
+            wireguard_ip: wireguard_ip.to_owned(),
+            scope: Scope::Control,
+            iat: now,
+            exp: now + LIFETIME_SECS,
+            jti: jti()?,
+        };
+        let token = encode_node(&claims, |body| self.remote_control.sign(body).to_bytes());
         Ok(Token {
             token,
             expires_at: claims.exp,
@@ -153,6 +181,28 @@ mod tests {
         assert_eq!(claims.scope, Scope::Control);
         assert_eq!((claims.iat, claims.exp), (NOW, NOW + 60));
         assert_eq!(URL_SAFE_NO_PAD.decode(&claims.jti).unwrap().len(), 16);
+    }
+
+    #[test]
+    fn node_tokens_have_a_fresh_nonce_and_the_same_lifetime() {
+        let keys = keys();
+        let issue = || {
+            let minted = keys
+                .mint_node_remote_control_token("mini", "viewer", "10.44.0.2", NOW)
+                .unwrap();
+            let claims = orbit_proto::remote_control::verify_node(
+                &minted.token,
+                &keys.remote_control_public_key(),
+                "mini",
+                NOW,
+            )
+            .unwrap();
+            assert_eq!(claims.exp, minted.expires_at);
+            assert_eq!(claims.exp - claims.iat, 60);
+            assert_eq!(URL_SAFE_NO_PAD.decode(&claims.jti).unwrap().len(), 16);
+            claims.jti
+        };
+        assert_ne!(issue(), issue());
     }
 
     #[test]

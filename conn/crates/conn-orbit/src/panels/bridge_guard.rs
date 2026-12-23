@@ -137,7 +137,12 @@ pub const HUB_CREDENTIAL_ENDPOINTS: &[HubCredentialEndpoint] = &[
         method: "GET",
         path: &["routes", ANY, "cache", "token"],
     },
-    // `crates/gateway/src/api/remote_control.rs`: a macOS VM's Remote Control connect token.
+    // Remote Control grants are for the native viewer only.
+    HubCredentialEndpoint {
+        operation: "remote-control-node-token",
+        method: "POST",
+        path: &["nodes", ANY, "remote-control", "token"],
+    },
     HubCredentialEndpoint {
         operation: "remote-control-token",
         method: "POST",

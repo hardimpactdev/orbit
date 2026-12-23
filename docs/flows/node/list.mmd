@@ -31,6 +31,7 @@ sequenceDiagram
     Note over GW: Read registered nodes<br/>ordered by name · limit + 1
     %%> What it does:
     %%> - reads registered nodes and their role assignments from SQLite, ordered by `name`, taking one extra row to detect another page
+    %%> - A Mac shows `settings.remote_control` (off by default) and, once reported, `remote_control` (ready, needs_permissions or not_running). Check online before relying on the last report.
     %%> - starts no Operation and makes no node contact
     %%> - returns `500` (`internal`) on a database error
     alt no nodes

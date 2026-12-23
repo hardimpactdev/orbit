@@ -1,0 +1,39 @@
+sequenceDiagram
+  %% command: remote-control:node-token
+  %% kind: remote_control.node_token
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as HTTP<br/>API
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: Request one host connection<br/>POST /api/v1/nodes/{node}/remote-control/token
+  %%> Request:
+  %%> - HTTP only, with no body. No MCP tool receives a token.
+  Note over G: Authenticate the WireGuard peer and check node access
+  alt unknown peer, forbidden origin or missing grant
+    G--xC: 403 peer.identity_unknown · peer.origin_forbidden · node_access.required
+  else grant to the node or Gateway authority
+    G->>D: Read the target node and viewer address
+    D-->>G: Node records
+    alt unknown target with Gateway authority
+      G--xC: 404 not_found
+    else target runs another platform
+      G--xC: 409 node.unsupported_platform
+    else Remote Control off or no target WireGuard address
+      G--xC: 409 remote_control.unavailable
+    else viewer has no registered WireGuard address
+      G--xC: 403 peer.identity_unknown
+    else database or randomness failure
+      G--xC: 500 internal
+    else macOS node with Remote Control on
+      Note over G: Sign v2 claims with the Remote Control Ed25519 key
+      %%> What it does:
+      %%> - Signs target_node, viewer node and wireguard_ip, control scope, iat, exp and a fresh single-use jti. The token lasts 60 seconds.
+      %%> - No Operation or node contact. The last readiness report does not determine access.
+      G-->>C: 200 no-store<br/>data.token · data.expires_at · data.url
+      %%> Result:
+      %%> - Connect to port 3780 on the target node's WireGuard address.
+    end
+  end

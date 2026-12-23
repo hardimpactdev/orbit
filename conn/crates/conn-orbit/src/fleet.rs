@@ -226,8 +226,22 @@ pub struct OrbitFleetNode {
     /// Operating system reported by the Gateway (`"macos"`, `"linux"`, `"ipados"`).
     #[serde(default)]
     pub platform: Option<String>,
+    /// Effective host opt-in. Absent settings mean off.
+    #[serde(
+        default,
+        rename = "settings",
+        deserialize_with = "remote_control_enabled"
+    )]
+    pub remote_control_enabled: bool,
+    /// Last host report. Check `online` before using it.
+    #[serde(default)]
+    pub remote_control: Option<String>,
     #[serde(default)]
     roles: Vec<NodeRole>,
+}
+
+fn remote_control_enabled<'de, D: serde::Deserializer<'de>>(settings: D) -> Result<bool, D::Error> {
+    Ok(Value::deserialize(settings)?["remote_control"] == true)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -788,6 +802,37 @@ impl OrbitFleetClient {
         use conn_gateway_api::{GatewayOperation, ops::RemoteControlToken};
         let request =
             GatewayRequest::post(format!("/instances/{instance}/remote-control/token")).at_root();
+        self.request_remote_control(request, |status, body| {
+            RemoteControlToken::decode_success(status, body)
+                .ok()
+                .map(|reply| reply.data)
+        })
+        .await
+    }
+
+    /// Requests one connection to the Mac itself. Never store this grant in a session.
+    pub async fn node_remote_control_token(
+        &self,
+        node: &str,
+    ) -> Result<RemoteControlGrant, RemoteControlError> {
+        use conn_gateway_api::{GatewayOperation, ops::RemoteControlNodeToken};
+        if !super::gateway::is_node_name(node) {
+            return Err(RemoteControlError::Unavailable);
+        }
+        let request = GatewayRequest::post(format!("/nodes/{node}/remote-control/token")).at_root();
+        self.request_remote_control(request, |status, body| {
+            RemoteControlNodeToken::decode_success(status, body)
+                .ok()
+                .map(|reply| reply.data)
+        })
+        .await
+    }
+
+    async fn request_remote_control(
+        &self,
+        request: GatewayRequest,
+        decode: impl FnOnce(u16, &[u8]) -> Option<conn_gateway_api::types::RemoteControlToken>,
+    ) -> Result<RemoteControlGrant, RemoteControlError> {
         let reply = self
             .transport
             .send(request)
@@ -804,9 +849,8 @@ impl OrbitFleetClient {
             200 => {}
             _ => return Err(RemoteControlError::Retry),
         }
-        let grant = RemoteControlToken::decode_success(reply.status, reply.body.as_bytes())
-            .map_err(|_| RemoteControlError::InvalidGrant)?
-            .data;
+        let grant =
+            decode(reply.status, reply.body.as_bytes()).ok_or(RemoteControlError::InvalidGrant)?;
         let url = server_url(&grant.url)
             .filter(|url| url.path() == "/" && !grant.token.trim().is_empty())
             .ok_or(RemoteControlError::InvalidGrant)?;
@@ -1790,6 +1834,40 @@ mod tests {
         );
         let updated = client.list_fleet(None).await.unwrap();
         assert!(updated.screen_discovery_instances().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn node_remote_control_reads_reports_and_requests_a_host_grant() {
+        let client = OrbitFleetClient::new(MockGateway::new(|request| {
+            match request.path.as_str() {
+                "/nodes" => rows(serde_json::json!([
+                    {"name":"old","host":"old"},
+                    {"name":"mini","host":"mini","settings":{"remote_control":true},"remote_control":"needs_permissions"}
+                ])),
+                _ => {
+                    assert_eq!(
+                        request,
+                        GatewayRequest::post("/nodes/mini/remote-control/token").at_root()
+                    );
+                    answer(
+                        200,
+                        serde_json::json!({"data":{"token":"synthetic","expires_at":1766000060,"url":"http://10.44.0.9:3780"}}),
+                    )
+                }
+            }
+        }));
+        let nodes = client.list_nodes(None).await.unwrap().registry_nodes;
+        assert!(!nodes[0].remote_control_enabled);
+        assert!(nodes[0].remote_control.is_none());
+        assert!(nodes[1].remote_control_enabled);
+        assert_eq!(
+            nodes[1].remote_control.as_deref(),
+            Some("needs_permissions")
+        );
+        let grant = client.node_remote_control_token("mini").await.unwrap();
+        assert_eq!(grant.url.as_str(), "http://10.44.0.9:3780/");
+        assert!(grant.token == "synthetic");
+        assert!(!format!("{grant:?}").contains(&grant.token));
     }
 
     #[tokio::test]

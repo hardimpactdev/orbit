@@ -124,6 +124,12 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
             "is_primary_agent": c.is_primary_agent,
         })),
     });
+    if n.platform == "macos" {
+        out["settings"]["remote_control"] = json!(n.settings.remote_control.unwrap_or(false));
+        if let Some(status) = reported.and_then(|report| report.remote_control) {
+            out["remote_control"] = json!(status);
+        }
+    }
     if ctx.detail {
         out["drift"] = json!({
             "reported_at": newest.as_ref().map(|(_, at)| at),
@@ -382,6 +388,12 @@ async fn add(
                 "Enter a host address inside ORBIT_WIREGUARD_CIDR.",
             )
         })?;
+    if body.settings.remote_control.is_some() {
+        return Err(ApiError::validation(
+            "remote_control",
+            "Set remote_control on a registered macOS node.",
+        ));
+    }
     if !body.agent {
         return add_without_agent(&state, body, wireguard_ip, lan_ip).await;
     }

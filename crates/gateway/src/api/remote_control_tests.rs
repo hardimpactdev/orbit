@@ -8,11 +8,12 @@ use laravel::Application;
 use orbit_gateway_operations::{
     ErrorCode, NODE_ACCESS_REQUIRED, NOT_FOUND, PEER_IDENTITY_UNKNOWN, Reply,
 };
+use orbit_hub_operations::node_remote_control_token as node_op;
 use orbit_hub_operations::remote_control_token::{
     self as token_op, LIFECYCLE_CONFLICT, UNAVAILABLE, UNSUPPORTED_PLATFORM,
 };
 use orbit_proto::remote_control::{Rejection, Scope, verify};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::tests::{GatewayRequests, SERVING_NODE, instance_on, operation_count, state};
 use crate::db::{self, instances as idb};
@@ -105,10 +106,14 @@ struct Http {
 }
 
 async fn issue(app: &Application, instance: impl std::fmt::Display, ip: [u8; 4]) -> Http {
+    request_token(app, &format!("instances/{instance}"), ip).await
+}
+
+async fn request_token(app: &Application, target: &str, ip: [u8; 4]) -> Http {
     let response = app
         .request(
             Method::POST,
-            format!("/api/v1/instances/{instance}/remote-control/token"),
+            format!("/api/v1/{target}/remote-control/token"),
         )
         .with_ip(ip)
         .await;
@@ -123,26 +128,23 @@ async fn issue(app: &Application, instance: impl std::fmt::Display, ip: [u8; 4])
 
 /// The answer is the documented refusal `expected`, read with the shared decoder.
 fn refused(answer: &Http, expected: &ErrorCode) {
-    assert_eq!(answer.status.as_u16(), expected.status, "{}", answer.json);
+    assert_eq!(answer.status.as_u16(), expected.status);
     match token_op::decode(answer.status.as_u16(), &answer.bytes) {
         Ok(Reply::Refusal(code, body)) => {
             assert_eq!(code, expected);
             assert_eq!(body.error.code, expected.code);
         }
-        other => panic!(
-            "expected {} {}, got {other:?}",
-            expected.status, expected.code
-        ),
+        _ => panic!("expected {} {}", expected.status, expected.code),
     }
-    assert!(answer.json["data"].is_null(), "{}", answer.json);
+    assert!(answer.json["data"].is_null());
 }
 
 /// A `200` token, read with the shared decoder and verified offline as the guest would.
 async fn granted(app: &Application, answer: &Http, instance: i64, node: &str, ip: &str) {
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.json);
+    assert_eq!(answer.status, StatusCode::OK);
     assert_eq!(answer.cache_control.as_deref(), Some("no-store"));
     let Ok(Reply::Answer(token)) = token_op::decode(200, &answer.bytes) else {
-        panic!("a 200 token decodes: {}", answer.json);
+        panic!("a 200 token decodes");
     };
     let public = state(app).await.nats_keys.remote_control_public_key();
     let now = Utc::now().timestamp();
@@ -206,7 +208,7 @@ async fn remote_control_token_issued_for_a_grant_and_for_gateway_authority(app: 
     granted(&app, &viewer, f.vm, VIEWER, "10.44.0.42").await;
     let admin = issue(&app, f.vm, ADMIN_IP).await;
     granted(&app, &admin, f.vm, ADMIN, "10.44.0.41").await;
-    assert_ne!(viewer.json["data"]["token"], admin.json["data"]["token"]);
+    assert!(viewer.json["data"]["token"] != admin.json["data"]["token"]);
     assert_eq!(operation_count().await, before, "no Operation is recorded");
 }
 
@@ -269,4 +271,159 @@ async fn remote_control_token_refused_for_an_unknown_instance(app: Application) 
         &issue(&app, 999_999, VIEWER_IP).await,
         &NODE_ACCESS_REQUIRED,
     );
+}
+
+#[test]
+fn node_remote_control_reserves_the_host_listener_even_in_custom_vm_ranges() {
+    assert_eq!(
+        db::conn::next_port((3779, 3781), &[3779], Some(3779)),
+        Some(3781)
+    );
+    assert_eq!(db::conn::next_port((3780, 3780), &[], None), None);
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn node_remote_control_waits_for_a_pre_upgrade_vm_to_release_3780(app: Application) {
+    super::tests::record_serving().await;
+    peer(ADMIN, "10.44.0.41", &[SERVING_NODE]).await;
+    peer("mini", "10.44.0.9", &[]).await;
+    peer("studio", "10.44.0.10", &[]).await;
+    let vm = instance_on("mini", "guest", "laravel-app", idb::status::ACTIVE).await;
+    idb::set_vm_template(vm, "mac-base").await.unwrap();
+    let env = db::conn::reserve(vm, "mini", "10.44.0.9", (3779, 3781), Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(env.port, 3779);
+    // The old allocator persisted the very next port for the VM's Remote Control route.
+    db::sql("UPDATE conn_environments SET remote_control_port = 3780 WHERE instance_id = ?1")
+        .unwrap()
+        .bind(vm)
+        .update()
+        .await
+        .unwrap();
+
+    let enable = async |node: &str| {
+        app.request(Method::PATCH, format!("/api/v1/nodes/{node}/settings"))
+            .with_ip(ADMIN_IP)
+            .json(json!({"remote_control": true}))
+            .await
+    };
+    assert_eq!(enable("studio").await.status(), StatusCode::OK);
+    let denied = enable("mini").await;
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    assert_eq!(denied.json()["error"]["code"], "remote_control.port_in_use");
+    let nested = app
+        .request(Method::PATCH, "/api/v1/nodes/mini")
+        .with_ip(ADMIN_IP)
+        .json(json!({"settings":{"remote_control":true,"max_concurrent_vms":1}}))
+        .await;
+    assert_eq!(nested.status(), StatusCode::CONFLICT);
+    let settings = db::get_node("mini").await.unwrap().unwrap().settings;
+    assert_eq!(settings.remote_control, None);
+    assert_eq!(settings.max_concurrent_vms, None);
+    node_refused(
+        &request_token(&app, "nodes/mini", ADMIN_IP).await,
+        &UNAVAILABLE,
+    );
+    let guest = issue(&app, vm, ADMIN_IP).await;
+    assert_eq!(guest.status, StatusCode::OK);
+    assert_eq!(guest.json["data"]["url"], "http://10.44.0.9:3780");
+
+    idb::delete(vm).await.unwrap();
+    assert_eq!(enable("mini").await.status(), StatusCode::OK);
+    let host = request_token(&app, "nodes/mini", ADMIN_IP).await;
+    assert_eq!(host.status, StatusCode::OK);
+    assert_eq!(host.json["data"]["url"], "http://10.44.0.9:3780");
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn node_remote_control_is_http_only_and_scoped_to_the_node(_app: Application) {
+    let catalogue = crate::api::catalogue();
+    let route = catalogue
+        .iter()
+        .find(|r| r.name == node_op::OPERATION.name)
+        .unwrap();
+    assert_eq!(
+        (route.method.as_str(), route.path.as_str()),
+        ("POST", "/api/v1/nodes/{node}/remote-control/token")
+    );
+    assert!(!route.tool);
+    const { assert!(node_op::OPERATION.auth.http_only) };
+    assert_eq!(
+        crate::access::scope(
+            &Method::POST,
+            &route.path,
+            &[("node".into(), "mini".into())]
+        ),
+        crate::access::Scope::Node("mini".into())
+    );
+}
+
+fn node_refused(response: &Http, expected: &ErrorCode) {
+    assert_eq!(response.status.as_u16(), expected.status);
+    assert!(response.json.get("data").is_none());
+    assert!(response.json.get("token").is_none());
+    let Ok(Reply::Refusal(code, _)) = node_op::decode(expected.status, &response.bytes) else {
+        panic!("expected documented node refusal");
+    };
+    assert_eq!(code, expected);
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn node_remote_control_checks_access_platform_and_opt_in_before_minting(app: Application) {
+    super::tests::record_serving().await;
+    peer(ADMIN, "10.44.0.41", &[SERVING_NODE]).await;
+    peer("mini", "10.44.0.9", &[]).await;
+    peer(VIEWER, "10.44.0.42", &["mini"]).await;
+    peer("outsider", "10.44.0.43", &[]).await;
+    db::insert_node("linux", "host", &[], Utc::now())
+        .await
+        .unwrap();
+    let issue = async |name: &str, ip| request_token(&app, &format!("nodes/{name}"), ip).await;
+    node_refused(&issue("missing", ADMIN_IP).await, &NOT_FOUND);
+    node_refused(&issue("missing", VIEWER_IP).await, &NODE_ACCESS_REQUIRED);
+    node_refused(&issue("linux", ADMIN_IP).await, &UNSUPPORTED_PLATFORM);
+    node_refused(&issue("mini", VIEWER_IP).await, &UNAVAILABLE);
+    db::node_settings::set_settings(
+        "mini",
+        &orbit_proto::RoleSettings {
+            remote_control: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    node_refused(&issue("mini", OUTSIDER_IP).await, &NODE_ACCESS_REQUIRED);
+    node_refused(&issue("mini", STRANGER_IP).await, &PEER_IDENTITY_UNKNOWN);
+    let public = state(&app).await.nats_keys.remote_control_public_key();
+    for (ip, name, address) in [
+        (VIEWER_IP, VIEWER, "10.44.0.42"),
+        (ADMIN_IP, ADMIN, "10.44.0.41"),
+    ] {
+        let reply = issue("mini", ip).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.cache_control.as_deref(), Some("no-store"));
+        let Ok(Reply::Answer(answer)) = node_op::decode(200, &reply.bytes) else {
+            panic!("expected a host grant")
+        };
+        assert_eq!(answer.url, "http://10.44.0.9:3780");
+        let claims = orbit_proto::remote_control::verify_node(
+            &answer.token,
+            &public,
+            "mini",
+            Utc::now().timestamp(),
+        )
+        .unwrap();
+        assert_eq!(claims.v, 2);
+        assert_eq!(claims.node, name);
+        assert_eq!(claims.wireguard_ip, address);
+        assert_eq!(claims.scope, Scope::Control);
+        assert_eq!(claims.exp, answer.expires_at);
+        assert_eq!(claims.exp - claims.iat, 60);
+    }
+    db::access::set_address(VIEWER, None).await.unwrap();
+    node_refused(&issue("mini", VIEWER_IP).await, &PEER_IDENTITY_UNKNOWN);
+    db::access::set_address("mini", None).await.unwrap();
+    node_refused(&issue("mini", ADMIN_IP).await, &UNAVAILABLE);
 }
