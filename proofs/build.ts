@@ -11,15 +11,17 @@ import {
 } from "./lib/candidates";
 import { command } from "./lib/incus";
 
-const build_sha = sha();
-if (process.env.ORBIT_GATEWAY_BUILD_COMMIT && process.env.ORBIT_GATEWAY_BUILD_COMMIT !== build_sha)
-  throw Error("checkout does not match requested commit");
-command(["git", "diff", "--quiet", "HEAD", "--"]);
-const dir = target + "/debug";
-const path = dir + "/" + manifest;
-rmSync(path, { force: true });
+const RELEASE_PACKAGES = {
+  "orbit-gateway": "orbit-gateway",
+  "orbit-agent": "orbit-agent",
+};
+type Binary = keyof typeof RELEASE_PACKAGES;
 
-function build(commit: string, names: string[]) {
+export function cargoArgs(binaries: Binary[], packages = RELEASE_PACKAGES) {
+  return binaries.flatMap((binary) => ["-p", packages[binary], "--bin", binary]);
+}
+
+function build(commit: string, binaries: Binary[]) {
   const result = Bun.spawnSync(
     [
       "timeout",
@@ -32,7 +34,7 @@ function build(commit: string, names: string[]) {
       "--message-format=json-render-diagnostics",
       "--target-dir",
       target,
-      ...names.flatMap((name) => ["-p", name, "--bin", name]),
+      ...cargoArgs(binaries),
     ],
     {
       env: { ...process.env, CARGO_INCREMENTAL: "0", ORBIT_GATEWAY_BUILD_COMMIT: commit },
@@ -45,23 +47,33 @@ function build(commit: string, names: string[]) {
   return result.stdout.toString();
 }
 
-const candidates = builtCandidates(dir, build(build_sha, ["orbit-gateway", "orbit-agent"]));
-// Cargo uses the same output name for both builds. Keep A and Agent at the
-// paths used by the firewall proof. Only B has a synthetic version stamp.
-const gateway = dir + "/orbit-gateway";
-const commit = testStamp(build_sha);
-renameSync(gateway, gateway + "-a");
-let release;
-try {
-  const sha256 = builtGateway(dir, build(commit, ["orbit-gateway"]));
-  renameSync(gateway, gateway + "-b");
-  release = { commit, sha256 };
-} finally {
-  renameSync(gateway + "-a", gateway);
+if (import.meta.main) {
+  const build_sha = sha();
+  if (process.env.ORBIT_GATEWAY_BUILD_COMMIT && process.env.ORBIT_GATEWAY_BUILD_COMMIT !== build_sha)
+    throw Error("checkout does not match requested commit");
+  command(["git", "diff", "--quiet", "HEAD", "--"]);
+  const dir = target + "/debug";
+  const path = dir + "/" + manifest;
+  rmSync(path, { force: true });
+
+  const candidates = builtCandidates(dir, build(build_sha, ["orbit-gateway", "orbit-agent"]));
+  // Cargo uses the same output name for both builds. Keep A and Agent at the
+  // paths used by the firewall proof. Only B has a synthetic version stamp.
+  const gateway = dir + "/orbit-gateway";
+  const commit = testStamp(build_sha);
+  renameSync(gateway, gateway + "-a");
+  let release;
+  try {
+    const sha256 = builtGateway(dir, build(commit, ["orbit-gateway"]));
+    renameSync(gateway, gateway + "-b");
+    release = { commit, sha256 };
+  } finally {
+    renameSync(gateway + "-a", gateway);
+  }
+  checkRelease(dir, { build_sha, candidates, release });
+  if (sha() !== build_sha) throw Error("checkout changed during build");
+  command(["git", "diff", "--quiet", "HEAD", "--"]);
+  const temp = path + "." + process.pid;
+  writeFileSync(temp, JSON.stringify({ build_sha, candidates, release }), { flag: "wx" });
+  renameSync(temp, path);
 }
-checkRelease(dir, { build_sha, candidates, release });
-if (sha() !== build_sha) throw Error("checkout changed during build");
-command(["git", "diff", "--quiet", "HEAD", "--"]);
-const temp = path + "." + process.pid;
-writeFileSync(temp, JSON.stringify({ build_sha, candidates, release }), { flag: "wx" });
-renameSync(temp, path);

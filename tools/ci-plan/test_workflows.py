@@ -24,6 +24,7 @@ import yaml
 
 import gate
 import github
+import plan as planner
 import surfaces
 from test_publishing import load_workflow
 
@@ -354,10 +355,12 @@ class WorkflowTests(unittest.TestCase):
         self.ci = load("ci.yml")
         self.jobs = self.ci["jobs"]
 
-    def run_linux_release_build(self, releases, *, embed=True):
+    def run_linux_release_build(self, releases, *, packages=None, embed=True):
         """The real `release-binaries` build step, with a `cargo` stub that writes each requested binary as a script
         answering `--version` with the commit CI embedded (ORBIT_*_BUILD_COMMIT) or else the package version."""
         step = next(s for s in self.jobs["release-binaries"]["steps"] if s.get("id") == "build")
+        self.assertEqual(step["env"]["RELEASES"], "${{ needs.plan.outputs.releases }}")
+        self.assertEqual(step["env"]["RELEASE_PACKAGES"], "${{ needs.plan.outputs.release_packages }}")
         sha = "c" * 40
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
@@ -370,10 +373,16 @@ class WorkflowTests(unittest.TestCase):
             "    printf '#!/bin/bash\\necho \"%s %s\"\\n' \"$1\" \"$commit\" > \"$CARGO_TARGET_DIR/release/$1\"\n"
             "    chmod +x \"$CARGO_TARGET_DIR/release/$1\"\n  fi\n  shift\ndone\n")
         (bin_dir / "jq").write_text(
-            "#!/bin/bash\nexec python3 -c 'import json,sys; [print(x) for x in json.load(sys.stdin)]'\n")
+            "#!/usr/bin/env python3\nimport json, sys\ndata = json.load(sys.stdin)\n"
+            "if sys.argv[1:] == ['-r', '.[]']:\n"
+            "    for binary in data: print(binary)\n"
+            "else:\n"
+            "    assert sys.argv[1:4] == ['-er', '--arg', 'binary']\n"
+            "    print(data[sys.argv[4]])\n")
         for tool in ("cargo", "jq"):
             (bin_dir / tool).chmod(0o755)
         env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "RELEASES": json.dumps(releases), "GITHUB_SHA": sha,
+               "RELEASE_PACKAGES": json.dumps(planner.RELEASE_PACKAGES if packages is None else packages),
                "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(tmp / "output"), "CARGO_TARGET_DIR": str(target),
                "CARGO_LOG": str(tmp / "cargo.log")}
         if embed:
@@ -403,9 +412,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(subprocess.run(["sha256sum", "--check", "--strict", f"{asset}.sha256"],
                                         cwd=tmp / "assets", capture_output=True).returncode, 0)
         # The Gateway and orbit-dns in one build: one asset and checksum each.
-        run, tmp, sha = self.run_linux_release_build(["orbit-gateway", "orbit-dns"])
+        packages = planner.RELEASE_PACKAGES | {"orbit-gateway": "orbit-hub"}
+        run, tmp, sha = self.run_linux_release_build(["orbit-gateway", "orbit-dns"], packages=packages)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((tmp / "cargo.log").read_text(),
+                         "build --locked --release -p orbit-hub --bin orbit-gateway -p orbit-dns --bin orbit-dns\n")
         self.assertEqual(len(list((tmp / "assets").iterdir())), 4)
+        self.assertTrue((tmp / "assets" / f"orbit-gateway-{sha}-linux-x86_64").is_file())
         # A binary without the commit embedded fails the smoke check.
         run, _, _ = self.run_linux_release_build(["orbit-dns"], embed=False)
         self.assertNotEqual(run.returncode, 0)
@@ -5274,8 +5287,10 @@ class PromotedBaselineWorkflowTests(unittest.TestCase):
         self.assertIn("tools/ci-plan/github.py release-base \"$GITHUB_SHA\"", base["run"])
         self.assertEqual(github.PROMOTED_VARIABLE, "ORBIT_PROMOTED_RELEASE_SHA256")
         outputs = self.jobs["plan"]["outputs"]
-        for key in ("releases", "gateway_changed", "agent_changed", "dns_changed"):
+        for key in ("releases", "release_packages", "gateway_changed", "agent_changed", "dns_changed"):
             self.assertEqual(outputs[key], f"${{{{ steps.release_plan.outputs.{key} }}}}", key)
+            self.assertEqual(self.plan_steps["release_plan"]["env"]["PLAN_" + key.upper()],
+                             f"${{{{ steps.plan.outputs.{key} }}}}", key)
         for key in ("release_base", "release_base_kind", "promoted_sha256"):
             self.assertEqual(outputs[key], f"${{{{ steps.release_base.outputs.{key} }}}}", key)
         apple = self.plan_steps["apple_signing_plan"]
@@ -5289,14 +5304,26 @@ class PromotedBaselineWorkflowTests(unittest.TestCase):
     def test_release_plan_copies_the_push_plan_without_a_promotion(self):
         script = self.plan_steps["release_plan"]["run"]
         env = {"RELEASE_BASE_KIND": "push", "RELEASE_BASE": "b" * 40, "PUSH_BEFORE": "b" * 40,
-               "PLAN_RELEASES": '["orbit-agent"]', "PLAN_GATEWAY_CHANGED": "false",
+               "PLAN_RELEASES": '["orbit-agent"]', "PLAN_RELEASE_PACKAGES": '{"orbit-agent":"orbit-agent"}',
+               "PLAN_GATEWAY_CHANGED": "false",
                "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false", "RUNNER_TEMP": "/nonexistent"}
         for kind in ("push", "none", "all"):
             with self.subTest(kind=kind):
                 status, outputs, _, log = run_step(script, env | {"RELEASE_BASE_KIND": kind})
                 self.assertEqual(status, 0, log)
-                self.assertEqual(outputs, 'releases=["orbit-agent"]\ngateway_changed=false\n'
+                self.assertEqual(outputs, 'releases=["orbit-agent"]\nrelease_packages={"orbit-agent":"orbit-agent"}\n'
+                                          'gateway_changed=false\n'
                                           'agent_changed=true\ndns_changed=false\n')
+
+    def test_promoted_release_plan_forwards_the_package_map(self):
+        script = self.plan_steps["release_plan"]["run"]
+        env = {"RELEASE_BASE_KIND": "promoted", "RELEASE_BASE": "a" * 40, "PUSH_BEFORE": "b" * 40,
+               "RUNNER_TEMP": ".", "PLAN_RELEASE_PACKAGES": "{}"}
+        plan = 'releases=["orbit-gateway"]\nrelease_packages={"orbit-gateway":"orbit-hub"}\n'
+        stubs = 'git() { return 0; }\npython3() { printf "%s" "$PROMOTED_PLAN"; }\n'
+        status, outputs, _, log = run_step(stubs + script, env | {"PROMOTED_PLAN": plan + "rust=true\n"})
+        self.assertEqual(status, 0, log)
+        self.assertEqual(outputs, plan)
 
     def test_producer_gates_read_the_promoted_release_outputs(self):
         # The Linux assets/checksums, the Darwin Technician and the Apple signing inputs all gate on the

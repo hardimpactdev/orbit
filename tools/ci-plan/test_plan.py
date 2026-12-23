@@ -1,5 +1,6 @@
 from contextlib import redirect_stdout
 import io
+import json
 from pathlib import Path
 import tarfile
 import tempfile
@@ -92,6 +93,8 @@ class PlannerTests(unittest.TestCase):
                     self.assertIn("orbit-hub", result.packages)
                     self.assertNotIn("orbit-gateway", result.packages)
                     self.assertEqual(result.releases, expected)
+                    out = outputs(result, surfaces.Selection())
+                    self.assertEqual(json.loads(out["release_packages"]), planner.RELEASE_PACKAGES)
                     self.assertEqual(plan(current, base, {path}, releases_only=True), expected)
 
             current.packages["orbit-hub"]["version"] = "0.2.0"

@@ -2,6 +2,7 @@ import { test, expect } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { cargoArgs } from "../build";
 import { chart, compareRelease } from "../diff";
 import {
   agentFact,
@@ -296,6 +297,15 @@ test("only a PONG and terminal MSG carry realtime evidence, without raw sensitiv
   expect(
     JSON.stringify([events.updates.get(id), agentFact(raw), ruleFact(raw), releaseFact(raw, raw)]),
   ).not.toContain(secret);
+});
+
+test("proof builds select Cargo packages independently of emitted binaries", () => {
+  const packages = { "orbit-gateway": "orbit-hub", "orbit-agent": "orbit-agent" };
+  expect(cargoArgs(["orbit-gateway", "orbit-agent"], packages)).toEqual([
+    "-p", "orbit-hub", "--bin", "orbit-gateway",
+    "-p", "orbit-agent", "--bin", "orbit-agent",
+  ]);
+  expect(cargoArgs(["orbit-gateway"])).toEqual(["-p", "orbit-gateway", "--bin", "orbit-gateway"]);
 });
 
 test("managed staging keeps A selected and B raw with a bare digest and distinct verified stamp", () => {
