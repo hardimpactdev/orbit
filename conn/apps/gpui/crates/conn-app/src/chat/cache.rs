@@ -140,7 +140,13 @@ pub(super) enum VirtualItem {
     WorktreeSetup {
         fingerprint: u64,
     },
-    Working,
+    /// Active turn status header (`"Working for …"`), paired either with a trailing live
+    /// [`Self::WorkGroup`], a still-running tool from earlier in the active turn (e.g. a
+    /// background `schedule` timer that outlived an interim assistant reply), or shimmering
+    /// `"Thinking"` before any work row arrives.
+    Working {
+        active_tool_row: Option<usize>,
+    },
 }
 
 impl VirtualItem {
@@ -175,7 +181,7 @@ impl VirtualItem {
             Self::BriefProposal { row_idx, .. } => format!("bp:{}", rows[*row_idx].entry.id()),
             Self::ChangedFiles { run_id, .. } => format!("cf:{run_id}"),
             Self::WorktreeSetup { .. } => "worktree-setup".to_owned(),
-            Self::Working => "working".to_owned(),
+            Self::Working { .. } => "working".to_owned(),
         }
     }
 
@@ -246,7 +252,21 @@ impl VirtualItem {
                 summary.files.len()
             ),
             Self::WorktreeSetup { fingerprint } => format!("worktree-setup:{fingerprint:016x}"),
-            Self::Working => "working".to_owned(),
+            Self::Working { active_tool_row } => match active_tool_row {
+                Some(row_idx) => {
+                    let row = &rows[*row_idx];
+                    let title = match &row.entry {
+                        TimelineEntry::Tool { title, .. } => title.as_str(),
+                        _ => "",
+                    };
+                    format!(
+                        "working:{}:{:016x}",
+                        row.entry.id(),
+                        fnv1a64(title.as_bytes())
+                    )
+                }
+                None => "working".to_owned(),
+            },
         }
     }
 
@@ -282,7 +302,7 @@ impl VirtualItem {
             Self::ChangedFiles { run_id, .. } => {
                 target_id.strip_prefix("changed-files:") == Some(run_id.as_str())
             }
-            Self::LoadEarlier { .. } | Self::WorktreeSetup { .. } | Self::Working => false,
+            Self::LoadEarlier { .. } | Self::WorktreeSetup { .. } | Self::Working { .. } => false,
         }
     }
 }
@@ -577,7 +597,7 @@ impl RowCache {
             | VirtualItem::Notice { .. }
             | VirtualItem::ChangedFiles { .. }
             | VirtualItem::WorktreeSetup { .. }
-            | VirtualItem::Working => 48.0,
+            | VirtualItem::Working { .. } => 48.0,
         }
     }
 
@@ -963,28 +983,15 @@ impl RowCache {
             entry_timings.get(id).and_then(|t| t.run_id.as_deref())
         };
 
-        // Only the newest work group can be live, and only with no user message after it (T3's
-        // live activity row follows the active turn's last user message). A steer or a new
-        // message settles an earlier group even while the server still streams its reasoning,
-        // so the thread never shows two "Thinking" rows.
-        let last_user = base_items
-            .iter()
-            .rposition(|item| matches!(item, VirtualItem::User { .. }));
-        let last_group = base_items
-            .iter()
-            .rposition(|item| matches!(item, VirtualItem::WorkGroup { .. }));
+        // Only a trailing WorkGroup in an actively working turn can be live (rendering the
+        // thought/activity rows directly beneath `"Working for …"`). Any earlier WorkGroup —
+        // including one followed by an Assistant reply, User message, or another item — settles
+        // into `"Worked for …"` so live work never sits stranded above a reply.
+        let last_base_idx = base_items.len().checked_sub(1);
         for (i, item) in base_items.iter_mut().enumerate() {
-            if let VirtualItem::WorkGroup { has_active, .. } = item
-                && (Some(i) != last_group || last_user.is_some_and(|user| user > i))
-            {
-                *has_active = false;
+            if let VirtualItem::WorkGroup { has_active, .. } = item {
+                *has_active = working && Some(i) == last_base_idx;
             }
-        }
-
-        // When the turn is actively working, the trailing WorkGroup belongs to the live
-        // turn even between consecutive tool calls (preventing a settled "Worked" flash).
-        if working && let Some(VirtualItem::WorkGroup { has_active, .. }) = base_items.last_mut() {
-            *has_active = true;
         }
 
         let working_before_idx = if working {
@@ -992,6 +999,26 @@ impl RowCache {
                 .last()
                 .filter(|item| matches!(item, VirtualItem::WorkGroup { .. }))
                 .map(|_| base_items.len() - 1)
+        } else {
+            None
+        };
+
+        // If an earlier tool in the active turn is still `Running` after an assistant reply or
+        // card (e.g. a background `schedule` timer), surface it under the trailing `"Working for …"`
+        // indicator below the last message.
+        let active_turn_running_tool: Option<usize> = if working && working_before_idx.is_none() {
+            let start = live_turn_start.min(rows.len());
+            rows[start..]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(offset, row)| match &row.entry {
+                    TimelineEntry::Tool {
+                        status: ItemStatus::Running,
+                        ..
+                    } => Some(start + offset),
+                    _ => None,
+                })
         } else {
             None
         };
@@ -1009,7 +1036,9 @@ impl RowCache {
         let mut worktree_placed = false;
         for (base_idx, item) in base_items.iter().enumerate() {
             if working_before_idx == Some(base_idx) {
-                items.push(VirtualItem::Working);
+                items.push(VirtualItem::Working {
+                    active_tool_row: None,
+                });
             }
 
             let out_idx = items.len();
@@ -1123,12 +1152,19 @@ impl RowCache {
             }
         }
 
-        // Hide the duplicate trailing `Working` indicator once prose is streaming at the tail;
-        // if a multi-step turn starts another `WorkGroup` after an interim `Assistant`,
+        // Hide the duplicate trailing `Working` indicator once prose is streaming at the tail,
+        // unless an earlier tool in the active turn is still `Running` (e.g. a waiting `schedule`
+        // timer), in which case surface that tool under `"Working for …"` below the message.
+        // If a multi-step turn starts another `WorkGroup` after an interim `Assistant`,
         // `working_before_idx` places `Working` above that live `WorkGroup` as usual.
         let trailing_assistant = matches!(base_items.last(), Some(VirtualItem::Assistant { .. }));
-        if working && working_before_idx.is_none() && !trailing_assistant {
-            items.push(VirtualItem::Working);
+        if working
+            && working_before_idx.is_none()
+            && (!trailing_assistant || active_turn_running_tool.is_some())
+        {
+            items.push(VirtualItem::Working {
+                active_tool_row: active_turn_running_tool,
+            });
         }
         if let Some(fingerprint) = self.worktree_setup
             && !worktree_placed
@@ -1534,13 +1570,15 @@ mod tests {
             } if id == "work-group-th1"
         ));
         assert!(matches!(items[3], VirtualItem::Approval { row_idx: 4 }));
+        // Non-trailing WorkGroup before a completed Assistant settles even if a tool entry
+        // inside it still carries `ItemStatus::Running`.
         assert!(matches!(
             &items[4],
             VirtualItem::WorkGroup {
                 id,
                 row_start: 5,
                 row_end: 6,
-                has_active: true,
+                has_active: false,
                 continues_steer: false,
             } if id == "work-group-t2"
         ));
@@ -1757,7 +1795,7 @@ mod tests {
             "expected User, then Working, and no row for the queued message"
         );
         assert!(
-            matches!(cache.items()[1], VirtualItem::Working),
+            matches!(cache.items()[1], VirtualItem::Working { .. }),
             "the timeline ends at the Working row"
         );
         assert_eq!(
@@ -2053,7 +2091,7 @@ mod tests {
             !cache
                 .items()
                 .iter()
-                .any(|item| matches!(item, VirtualItem::Working)),
+                .any(|item| matches!(item, VirtualItem::Working { .. })),
             "trailing Working must stay hidden when Assistant is last while working"
         );
         assert!(matches!(
@@ -2093,7 +2131,9 @@ mod tests {
                     reserve_meta: false,
                     ..
                 },
-                VirtualItem::Working,
+                VirtualItem::Working {
+                    active_tool_row: None,
+                },
                 VirtualItem::WorkGroup {
                     has_active: true,
                     ..
@@ -2244,6 +2284,135 @@ mod tests {
         assert_eq!(
             collapse_stats.remeasure_suffix, 1,
             "WorkGroup keeps its measured height via remeasure_suffix"
+        );
+    }
+
+    #[test]
+    fn non_trailing_work_group_settles_and_active_tool_surfaces_below_reply() {
+        let mut cache = RowCache::default();
+        let u1 = TimelineEntry::User {
+            id: "u1".into(),
+            text: "Monitor the PRs".into(),
+            created_by_agent: false,
+            sender: None,
+            created_at: None,
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: Some("run-1".into()),
+        };
+        let th1 = TimelineEntry::Thinking {
+            id: "th1".into(),
+            text: "Checking lingering task instance.".into(),
+            streaming: false,
+        };
+        let sched = TimelineEntry::Tool {
+            id: "t-sched".into(),
+            kind: "command".into(),
+            title: "schedule".into(),
+            detail: None,
+            status: ItemStatus::Running,
+            output_omitted: false,
+        };
+        let pulse = TimelineEntry::Assistant {
+            id: "a-pulse".into(),
+            markdown: "Option 1 pulse: next sweep in 4m.".into(),
+            streaming: false,
+            created_at: None,
+            run_id: Some("run-1".into()),
+            status: ItemStatus::Completed,
+        };
+
+        // 1. Active turn with a still-running tool followed by an assistant message:
+        //    the WorkGroup before the reply settles (`has_active: false`) and the running tool
+        //    surfaces under `Working` below the reply.
+        cache.sync(
+            &[u1.clone(), th1.clone(), sched.clone(), pulse.clone()],
+            &empty_timings(),
+            &empty_checkpoints(),
+            true,
+            false,
+            false,
+        );
+        assert!(
+            matches!(
+                cache.items(),
+                [
+                    VirtualItem::User { .. },
+                    VirtualItem::WorkGroup {
+                        has_active: false,
+                        ..
+                    },
+                    VirtualItem::Assistant { .. },
+                    VirtualItem::Working {
+                        active_tool_row: Some(2),
+                    },
+                ]
+            ),
+            "expected settled WorkGroup above reply and Working(active_tool_row) below, got {:?}",
+            cache.items()
+        );
+
+        // 2. Idle thread: no Working row and no live WorkGroup.
+        cache.sync(
+            &[u1.clone(), th1.clone(), sched.clone(), pulse.clone()],
+            &empty_timings(),
+            &empty_checkpoints(),
+            false,
+            false,
+            false,
+        );
+        assert!(
+            matches!(
+                cache.items(),
+                [
+                    VirtualItem::User { .. },
+                    VirtualItem::WorkGroup {
+                        has_active: false,
+                        ..
+                    },
+                    VirtualItem::Assistant { .. },
+                ]
+            ),
+            "idle thread must not show Working or live WorkGroup, got {:?}",
+            cache.items()
+        );
+
+        // 3. A stale `Running` tool from a previous turn must never leak into a newer turn's
+        //    trailing assistant reply.
+        let u2 = TimelineEntry::User {
+            id: "u2".into(),
+            text: "Next question".into(),
+            created_by_agent: false,
+            sender: None,
+            created_at: None,
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: Some("run-2".into()),
+        };
+        let a2 = TimelineEntry::Assistant {
+            id: "a2".into(),
+            markdown: "Streaming new reply".into(),
+            streaming: true,
+            created_at: None,
+            run_id: Some("run-2".into()),
+            status: ItemStatus::Running,
+        };
+        cache.sync(
+            &[u1, th1, sched, pulse, u2, a2],
+            &empty_timings(),
+            &empty_checkpoints(),
+            true,
+            false,
+            false,
+        );
+        assert!(
+            !cache
+                .items()
+                .iter()
+                .any(|item| matches!(item, VirtualItem::Working { .. })),
+            "running tool from an earlier turn must not surface Working below the new turn's reply"
         );
     }
 }

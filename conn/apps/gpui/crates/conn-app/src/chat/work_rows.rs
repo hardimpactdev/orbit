@@ -728,9 +728,10 @@ impl ChatView {
 
     /// Renders Conn's `WorkingTimelineRow`: `border-b border-(--shell-divider)! pb-2 pt-1`,
     /// `h-6 px-1 text-sm leading-relaxed text-muted-foreground tabular-nums` — plain `"Working for 44s"`
-    /// text with no spinner, plus Conn's `ThinkingTimelineRow` (brain icon + shimmering `"Thinking"`)
-    /// when no active work group has arrived yet.
-    pub(super) fn render_working_row(&self) -> AnyElement {
+    /// text with no spinner, plus either a still-running tool from earlier in the active turn
+    /// (e.g. a waiting `schedule` timer after an assistant message) or Conn's `ThinkingTimelineRow`
+    /// (brain icon + shimmering `"Thinking"`) when no live work group follows immediately below.
+    pub(super) fn render_working_row(&self, active_tool_row: Option<usize>) -> AnyElement {
         let label = self
             .working_started_at_ms
             .map(|start| {
@@ -761,39 +762,87 @@ impl ChatView {
         );
 
         if !has_live_work_group {
-            let thinking = div()
-                .id("timeline-thinking")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(WORK_ICON_GAP_PX))
-                .w_full()
-                .min_w_0()
-                .min_h(px(WORK_ROW_MIN_HEIGHT_PX))
-                // Match the paragraph gap under the "Working for" label.
-                .pt(px(
-                    timeline_spacing::DIVIDER_GAP_PX
-                        - timeline_spacing::BODY_INK_BOTTOM_PX
-                        - timeline_spacing::WORK_ROW_INK_TOP_PX
-                ))
-                .pb(px(THINKING_ROW_PAD_PX))
-                .px(px(TIMELINE_INSET_PX))
-                .child(work_icon_box(
-                    SharedString::from("working-thinking-icon"),
-                    icons::icon(icons::BRAIN, 16.0, icon_muted),
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(BODY_FONT_PX))
-                        .line_height(px(BODY_LINE_HEIGHT_PX))
-                        .text_color(muted)
-                        .child(shimmer_text("Thinking", muted, bright_fg)),
-                );
+            // Match the paragraph gap under the "Working for" label.
+            let sub_row_pt = timeline_spacing::DIVIDER_GAP_PX
+                - timeline_spacing::BODY_INK_BOTTOM_PX
+                - timeline_spacing::WORK_ROW_INK_TOP_PX;
+            let active_tool = active_tool_row
+                .and_then(|idx| self.cache.rows().get(idx))
+                .and_then(|row| match &row.entry {
+                    TimelineEntry::Tool {
+                        id,
+                        kind,
+                        title,
+                        status,
+                        ..
+                    } => Some((id.as_str(), kind.as_str(), title.as_str(), *status)),
+                    _ => None,
+                });
+            let sub_row = if let Some((id, kind, title, status)) = active_tool {
+                let rel_title = self.relative_title(title);
+                let shown_title = icons::tool_display_title(kind, &rel_title).into_owned();
+                let ax_label = tool_ax_label(kind, &shown_title, status);
+                let icon_path = icons::tool_icon_path(kind, &rel_title);
+                div()
+                    .id(SharedString::from(format!("timeline-working-tool-{id}")))
+                    .a11y_group(format!("timeline.working.tool.{id}"), ax_label)
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(WORK_ICON_GAP_PX))
+                    .w_full()
+                    .min_w_0()
+                    .min_h(px(WORK_ROW_MIN_HEIGHT_PX))
+                    .pt(px(sub_row_pt))
+                    .pb(px(THINKING_ROW_PAD_PX))
+                    .px(px(TIMELINE_INSET_PX))
+                    .child(work_icon_box(
+                        SharedString::from(format!("working-tool-icon-{id}")),
+                        icons::icon(icon_path, 16.0, icon_muted),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .mt(px((24.0 - BODY_LINE_HEIGHT_PX) / 2.0))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(BODY_FONT_PX))
+                            .line_height(px(BODY_LINE_HEIGHT_PX))
+                            .text_color(muted)
+                            .child(shimmer_text(&shown_title, muted, bright_fg)),
+                    )
+            } else {
+                div()
+                    .id("timeline-thinking")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(WORK_ICON_GAP_PX))
+                    .w_full()
+                    .min_w_0()
+                    .min_h(px(WORK_ROW_MIN_HEIGHT_PX))
+                    .pt(px(sub_row_pt))
+                    .pb(px(THINKING_ROW_PAD_PX))
+                    .px(px(TIMELINE_INSET_PX))
+                    .child(work_icon_box(
+                        SharedString::from("working-thinking-icon"),
+                        icons::icon(icons::BRAIN, 16.0, icon_muted),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(BODY_FONT_PX))
+                            .line_height(px(BODY_LINE_HEIGHT_PX))
+                            .text_color(muted)
+                            .child(shimmer_text("Thinking", muted, bright_fg)),
+                    )
+            };
             #[cfg(test)]
-            let thinking = gpui_kit::TestSupportExt::test_support(thinking);
-            col = col.child(thinking);
+            let sub_row = gpui_kit::TestSupportExt::test_support(sub_row);
+            col = col.child(sub_row);
         }
 
         col.into_any_element()
