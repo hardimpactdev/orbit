@@ -14,12 +14,13 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::macos_signing::{
     ApprovedBundle, ApprovedHelper, SignedCefRuntimeBinding, designated_requirement_for,
-    is_valid_apple_team_id, is_valid_source_commit,
+    is_valid_apple_team_id, is_valid_bundle_identifier, is_valid_source_commit,
 };
+pub use crate::macos_signing::{TargetId, is_valid_target_id};
 
 /// Maximum compressed `.app` ZIP archive size accepted by `macos.app_install` (1 GiB).
 pub const MAX_APP_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -114,6 +115,20 @@ pub enum ApprovedMacApp {
 }
 
 impl ApprovedMacApp {
+    /// All legacy built-in installable macOS apps.
+    pub const ALL: &'static [Self] = &[Self::Commander, Self::Station, Self::Orbit];
+
+    /// Parses a legacy built-in app from its wire slug.
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "commander" => Some(Self::Commander),
+            "station" => Some(Self::Station),
+            "orbit" => Some(Self::Orbit),
+            _ => None,
+        }
+    }
+
     /// Stable lowercase identifier used for ledger rows, local state, and rollback paths.
     #[must_use]
     pub const fn slug(self) -> &'static str {
@@ -289,6 +304,99 @@ impl ApprovedMacApp {
 impl fmt::Display for ApprovedMacApp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.slug())
+    }
+}
+
+/// Target macOS `.app` identifier for [`AppInstallOrder`] and [`AppInstallReceipt`].
+///
+/// Serializes identically to legacy [`ApprovedMacApp`] wire strings (`"commander"`, `"station"`,
+/// `"orbit"`) and also accepts arbitrary validated [`TargetId`] strings configured in root-owned
+/// `app-install.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AppInstallTarget {
+    /// Legacy built-in Orbit macOS app.
+    Builtin(ApprovedMacApp),
+    /// Generic config-driven app target declared in local `app-install.toml`.
+    Custom(TargetId),
+}
+
+impl AppInstallTarget {
+    /// Parses a wire app target string into either a built-in app or a validated custom [`TargetId`].
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let tid = TargetId::parse(text)?;
+        match ApprovedMacApp::from_slug(tid.as_str()) {
+            Some(builtin) => Some(Self::Builtin(builtin)),
+            None => Some(Self::Custom(tid)),
+        }
+    }
+
+    /// Returns the canonical wire target string / state slug.
+    #[must_use]
+    pub fn slug(&self) -> &str {
+        match self {
+            Self::Builtin(app) => app.slug(),
+            Self::Custom(id) => id.as_str(),
+        }
+    }
+
+    /// Returns the canonical wire target string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.slug()
+    }
+
+    /// Returns the underlying legacy [`ApprovedMacApp`] if this is a built-in app.
+    #[must_use]
+    pub const fn as_builtin(&self) -> Option<ApprovedMacApp> {
+        match self {
+            Self::Builtin(app) => Some(*app),
+            Self::Custom(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for AppInstallTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.slug())
+    }
+}
+
+impl From<ApprovedMacApp> for AppInstallTarget {
+    fn from(app: ApprovedMacApp) -> Self {
+        Self::Builtin(app)
+    }
+}
+
+impl From<TargetId> for AppInstallTarget {
+    fn from(id: TargetId) -> Self {
+        match ApprovedMacApp::from_slug(id.as_str()) {
+            Some(builtin) => Self::Builtin(builtin),
+            None => Self::Custom(id),
+        }
+    }
+}
+
+impl PartialEq<ApprovedMacApp> for AppInstallTarget {
+    fn eq(&self, other: &ApprovedMacApp) -> bool {
+        matches!(self, Self::Builtin(app) if app == other)
+    }
+}
+
+impl Serialize for AppInstallTarget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.slug())
+    }
+}
+
+impl<'de> Deserialize<'de> for AppInstallTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| {
+            de::Error::custom(
+                "expected an approved app name or valid target_id matching ^[a-z0-9][a-z0-9._-]{0,63}$",
+            )
+        })
     }
 }
 
@@ -521,14 +629,17 @@ pub fn redact_download_url(raw: &str) -> String {
 
 /// Server-approved sealed order payload for [`crate::action::MACOS_APP_INSTALL`].
 ///
-/// Rejects unknown fields so callers cannot inject arbitrary paths, shell commands, or flags.
+/// Rejects unknown fields so callers cannot inject arbitrary paths, launchd labels, helper
+/// allowlists, shell commands, or flags — all local install policy lives exclusively in
+/// root-owned `app-install.toml` on the target Mac.
 /// Implements a custom [`fmt::Debug`] that always redacts `download_url` query parameters and
 /// credentials.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppInstallOrder {
-    /// Closed approved macOS `.app` target.
-    pub app: ApprovedMacApp,
+    /// Target macOS `.app` identifier (built-in or configured in `app-install.toml`).
+    #[serde(alias = "target_id")]
+    pub app: AppInstallTarget,
     /// Immutable 40-character lowercase Git commit SHA of the signed release.
     pub source_commit: String,
     /// Strict safe release version string matching `CFBundleShortVersionString`.
@@ -541,7 +652,7 @@ pub struct AppInstallOrder {
     pub expected_archive_sha256: String,
     /// Exact byte length of the signed `.app` ZIP archive (`1..=MAX_APP_ARCHIVE_BYTES`).
     pub expected_archive_bytes: u64,
-    /// Expected `CFBundleIdentifier` and signed CodeDirectory identifier (must match one approved app identity).
+    /// Expected `CFBundleIdentifier` and signed CodeDirectory identifier.
     pub expected_bundle_id: String,
     /// Expected Apple Developer TeamIdentifier (`[A-Z0-9]{10}`).
     pub expected_team_id: String,
@@ -550,8 +661,8 @@ pub struct AppInstallOrder {
     pub expected_cef_runtime: Option<SignedCefRuntimeBinding>,
     /// Target Applications folder (`/Applications` or `~/Applications`).
     pub install_scope: MacAppInstallScope,
-    /// Whether to restart a managed service if currently running (permitted only for `Station`;
-    /// must be `false` for `Commander` and `Orbit`).
+    /// Whether to restart a managed service if currently running (gated strictly by local
+    /// `app-install.toml` policy or legacy built-in app rules).
     #[serde(default)]
     pub restart_if_running: bool,
 }
@@ -611,36 +722,44 @@ impl AppInstallOrder {
                 self.expected_archive_bytes
             ));
         }
-        if !self
-            .app
-            .bundle()
-            .accepts_bundle_id(&self.expected_bundle_id)
-        {
-            return Err(format!(
-                "expected_bundle_id does not match approved app {:?}",
-                self.app
-            ));
+        match &self.app {
+            AppInstallTarget::Builtin(app) => {
+                if !app.bundle().accepts_bundle_id(&self.expected_bundle_id) {
+                    return Err(format!(
+                        "expected_bundle_id does not match approved app {app:?}"
+                    ));
+                }
+                if self.restart_if_running && !app.allows_restart_if_running() {
+                    return Err(format!(
+                        "restart_if_running must be false for approved app {app:?}"
+                    ));
+                }
+                if let Some(cef) = &self.expected_cef_runtime {
+                    if !app.allows_cef_runtime() {
+                        return Err(format!(
+                            "expected_cef_runtime is not permitted for approved app {app:?}"
+                        ));
+                    }
+                    cef.validate()?;
+                }
+            }
+            AppInstallTarget::Custom(_) => {
+                if !is_valid_bundle_identifier(&self.expected_bundle_id) {
+                    return Err(format!(
+                        "expected_bundle_id {:?} is not a valid reverse-DNS bundle identifier",
+                        self.expected_bundle_id
+                    ));
+                }
+                if let Some(cef) = &self.expected_cef_runtime {
+                    cef.validate()?;
+                }
+            }
         }
         if !is_valid_apple_team_id(&self.expected_team_id) {
             return Err(format!(
                 "expected_team_id {:?} must be a 10-character uppercase alphanumeric Apple Team ID",
                 self.expected_team_id
             ));
-        }
-        if self.restart_if_running && !self.app.allows_restart_if_running() {
-            return Err(format!(
-                "restart_if_running must be false for approved app {:?}",
-                self.app
-            ));
-        }
-        if let Some(cef) = &self.expected_cef_runtime {
-            if !self.app.allows_cef_runtime() {
-                return Err(format!(
-                    "expected_cef_runtime is not permitted for approved app {:?}",
-                    self.app
-                ));
-            }
-            cef.validate()?;
         }
         if self.allowed_download_hosts.is_empty()
             || self.allowed_download_hosts.len() > MAX_ALLOWED_DOWNLOAD_HOSTS
@@ -675,8 +794,8 @@ impl AppInstallOrder {
 /// Never carries download URLs, presigned tokens, credentials, or raw tool output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppInstallReceipt {
-    /// Approved macOS app that was installed or verified unchanged.
-    pub app: ApprovedMacApp,
+    /// Target macOS app that was installed or verified unchanged.
+    pub app: AppInstallTarget,
     /// Closed install outcome (`"installed"` or `"unchanged"`).
     pub outcome: AppInstallOutcome,
     /// Verified 40-character lowercase Git commit SHA installed on disk.
@@ -722,25 +841,52 @@ impl AppInstallReceipt {
         {
             return Err("receipt previous_commit must be a 40-char lowercase Git SHA".into());
         }
-        let mut accepted_names = order
-            .app
-            .bundle()
-            .identities()
-            .iter()
-            .filter(|identity| identity.bundle_id() == order.expected_bundle_id)
-            .flat_map(|identity| identity.names().iter().copied());
-        let path_ok = |name: &str| {
-            let expected_suffix = format!("/Applications/{name}");
-            match order.install_scope {
-                MacAppInstallScope::Applications => self.install_path == expected_suffix,
-                MacAppInstallScope::UserApplications => {
-                    self.install_path.starts_with('/')
-                        && self.install_path.ends_with(&expected_suffix)
-                        && !self.install_path.contains("..")
+        let path_valid = match &order.app {
+            AppInstallTarget::Builtin(app) => {
+                let mut accepted_names = app
+                    .bundle()
+                    .identities()
+                    .iter()
+                    .filter(|identity| identity.bundle_id() == order.expected_bundle_id)
+                    .flat_map(|identity| identity.names().iter().copied());
+                let path_ok = |name: &str| {
+                    let expected_suffix = format!("/Applications/{name}");
+                    match order.install_scope {
+                        MacAppInstallScope::Applications => self.install_path == expected_suffix,
+                        MacAppInstallScope::UserApplications => {
+                            self.install_path.starts_with('/')
+                                && self.install_path.ends_with(&expected_suffix)
+                                && !self.install_path.contains("..")
+                        }
+                    }
+                };
+                accepted_names.any(path_ok)
+            }
+            AppInstallTarget::Custom(_) => {
+                let valid_app_dir = |name: &str| {
+                    !name.is_empty()
+                        && name.ends_with(".app")
+                        && !name.contains('/')
+                        && !name.contains('\\')
+                        && !name.contains("..")
+                        && !name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+                };
+                match order.install_scope {
+                    MacAppInstallScope::Applications => self
+                        .install_path
+                        .strip_prefix("/Applications/")
+                        .is_some_and(valid_app_dir),
+                    MacAppInstallScope::UserApplications => {
+                        self.install_path.starts_with('/')
+                            && !self.install_path.contains("..")
+                            && self.install_path.rsplit_once("/Applications/").is_some_and(
+                                |(prefix, name)| !prefix.is_empty() && valid_app_dir(name),
+                            )
+                    }
                 }
             }
         };
-        if !accepted_names.any(path_ok) {
+        if !path_valid {
             return Err(format!(
                 "receipt install_path is invalid for {:?} scope and the ordered identity",
                 order.install_scope
@@ -767,7 +913,7 @@ mod tests {
 
     fn sample_order() -> AppInstallOrder {
         AppInstallOrder {
-            app: ApprovedMacApp::Commander,
+            app: ApprovedMacApp::Commander.into(),
             source_commit: SAMPLE_COMMIT.into(),
             release_version: "0.4.2-main.12".into(),
             download_url: format!(
@@ -848,10 +994,15 @@ mod tests {
             );
         }
 
-        // Unknown app variant rejected.
-        let mut bad_app = base_wire.clone();
-        bad_app["app"] = json!("arbitrary_app");
-        assert!(serde_json::from_value::<AppInstallOrder>(bad_app).is_err());
+        // Invalid target_id values rejected at deserialization.
+        for bad_target in ["", "../evil", "UPPER", "a..b", "-bad", "has space"] {
+            let mut bad_app = base_wire.clone();
+            bad_app["app"] = json!(bad_target);
+            assert!(
+                serde_json::from_value::<AppInstallOrder>(bad_app).is_err(),
+                "invalid target_id {bad_target:?} must be rejected"
+            );
+        }
 
         // Uppercase or short commit rejected.
         let mut bad_commit = sample_order();
@@ -950,7 +1101,7 @@ mod tests {
     fn receipt_round_trips_validates_and_carries_no_urls_or_secrets() {
         let order = sample_order();
         let receipt = AppInstallReceipt {
-            app: ApprovedMacApp::Commander,
+            app: ApprovedMacApp::Commander.into(),
             outcome: AppInstallOutcome::Installed,
             source_commit: SAMPLE_COMMIT.into(),
             release_version: "0.4.2-main.12".into(),
@@ -1151,7 +1302,7 @@ mod tests {
         assert!(!app.allows_restart_if_running());
 
         let orbit_order = AppInstallOrder {
-            app: ApprovedMacApp::Orbit,
+            app: ApprovedMacApp::Orbit.into(),
             source_commit: SAMPLE_COMMIT.into(),
             release_version: "0.1.0".into(),
             download_url: format!(
@@ -1184,7 +1335,7 @@ mod tests {
     #[test]
     fn valid_station_order_and_receipt_round_trip_and_allow_restart_while_rejecting_cef() {
         let station_order = AppInstallOrder {
-            app: ApprovedMacApp::Station,
+            app: ApprovedMacApp::Station.into(),
             source_commit: SAMPLE_COMMIT.into(),
             release_version: "0.8.1".into(),
             download_url: format!(
@@ -1237,7 +1388,7 @@ mod tests {
 
         // Valid Station receipt matches /Applications/Conn Server.app and rejects Commander path.
         let receipt = AppInstallReceipt {
-            app: ApprovedMacApp::Station,
+            app: ApprovedMacApp::Station.into(),
             outcome: AppInstallOutcome::Installed,
             source_commit: SAMPLE_COMMIT.into(),
             release_version: "0.8.1".into(),
@@ -1263,5 +1414,56 @@ mod tests {
         user_receipt
             .validate_against(&user_scope_order)
             .expect("valid user_applications station receipt");
+    }
+
+    #[test]
+    fn custom_target_id_app_install_order_and_receipt_round_trip() {
+        let custom_id = TargetId::parse("acme-app").expect("valid target_id");
+        let order = AppInstallOrder {
+            app: AppInstallTarget::Custom(custom_id),
+            source_commit: SAMPLE_COMMIT.into(),
+            release_version: "1.2.0".into(),
+            download_url: "https://releases.example.com/macos/acme-app/acme.zip?sig=secret".into(),
+            allowed_download_hosts: vec!["releases.example.com".into()],
+            expected_archive_sha256: SAMPLE_SHA.into(),
+            expected_archive_bytes: 12_345_678,
+            expected_bundle_id: "com.example.acme".into(),
+            expected_team_id: "TEAM123456".into(),
+            expected_cef_runtime: None,
+            install_scope: MacAppInstallScope::Applications,
+            restart_if_running: true,
+        };
+        order.validate().expect("custom target order valid");
+
+        let wire = serde_json::to_value(&order).expect("serialize");
+        assert_eq!(wire["app"], json!("acme-app"));
+        let decoded: AppInstallOrder = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(decoded, order);
+
+        // target_id alias also accepted on wire.
+        let mut aliased = serde_json::to_value(&order).expect("serialize");
+        let app_val = aliased.as_object_mut().expect("obj").remove("app").unwrap();
+        aliased["target_id"] = app_val;
+        let decoded_alias: AppInstallOrder =
+            serde_json::from_value(aliased).expect("deserialize alias");
+        assert_eq!(decoded_alias, order);
+
+        let receipt = AppInstallReceipt {
+            app: order.app.clone(),
+            outcome: AppInstallOutcome::Installed,
+            source_commit: SAMPLE_COMMIT.into(),
+            release_version: "1.2.0".into(),
+            archive_sha256: SAMPLE_SHA.into(),
+            install_path: "/Applications/Acme.app".into(),
+            previous_commit: None,
+            running_relaunch_needed: false,
+        };
+        receipt
+            .validate_against(&order)
+            .expect("custom app receipt valid");
+
+        let mut bad_path = receipt;
+        bad_path.install_path = "/tmp/Acme.app".into();
+        assert!(bad_path.validate_against(&order).is_err());
     }
 }

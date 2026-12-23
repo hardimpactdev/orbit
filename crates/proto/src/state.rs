@@ -176,6 +176,14 @@ pub struct NodeState {
     /// when `macos.app_sign` is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apple_signing_team_id: Option<String>,
+    /// Opaque target IDs supported for macOS release signing on this node (never paths, Team IDs,
+    /// entitlements, UDIDs, or profiles).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apple_signing_targets: Vec<String>,
+    /// Opaque target IDs supported for macOS app installation on this node (never paths, Team IDs,
+    /// launchd labels, or helper allowlists).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_install_targets: Vec<String>,
 }
 
 /// Facts about the running agent itself, matching [`crate::Heartbeat`] so Hub can read them from
@@ -247,6 +255,12 @@ pub struct KnownRoles {
     /// Apple Developer TeamIdentifier advertised by a macOS node with `macos.app_sign` enabled.
     #[serde(default)]
     pub apple_signing_team_id: Option<String>,
+    /// Opaque target IDs advertised by a macOS node with `macos.app_sign` enabled.
+    #[serde(default)]
+    pub apple_signing_targets: Vec<String>,
+    /// Opaque target IDs advertised by a macOS node with `macos.app_install` enabled.
+    #[serde(default)]
+    pub app_install_targets: Vec<String>,
 }
 
 impl KnownRoles {
@@ -404,6 +418,8 @@ mod tests {
             seq: 0,
             extra_capabilities: Vec::new(),
             apple_signing_team_id: None,
+            apple_signing_targets: Vec::new(),
+            app_install_targets: Vec::new(),
         }
     }
 
@@ -938,5 +954,38 @@ mod tests {
             serde_json::json!(["192.168.6.50", "10.0.0.5"])
         );
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
+    }
+
+    #[test]
+    fn apple_signing_and_app_install_targets_are_optional_and_round_trip() {
+        let older = serde_json::to_value(state()).unwrap();
+        assert!(older.get("apple_signing_targets").is_none());
+        assert!(older.get("app_install_targets").is_none());
+        let decoded: NodeState = serde_json::from_value(older.clone()).unwrap();
+        assert!(decoded.apple_signing_targets.is_empty());
+        assert!(decoded.app_install_targets.is_empty());
+        let known_old: KnownRoles = serde_json::from_value(older).unwrap();
+        assert!(known_old.apple_signing_targets.is_empty());
+        assert!(known_old.app_install_targets.is_empty());
+
+        let mut s = state();
+        s.apple_signing_targets = vec!["acme-app".into(), "acme-cli".into()];
+        s.app_install_targets = vec!["acme-app".into()];
+        let report = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            report["apple_signing_targets"],
+            serde_json::json!(["acme-app", "acme-cli"])
+        );
+        assert_eq!(
+            report["app_install_targets"],
+            serde_json::json!(["acme-app"])
+        );
+        assert_eq!(
+            serde_json::from_value::<NodeState>(report.clone()).unwrap(),
+            s
+        );
+        let known: KnownRoles = serde_json::from_value(report).unwrap();
+        assert_eq!(known.apple_signing_targets, vec!["acme-app", "acme-cli"]);
+        assert_eq!(known.app_install_targets, vec!["acme-app"]);
     }
 }

@@ -1784,20 +1784,20 @@ impl ApprovedArtifact {
         }
     }
 
-    const fn retained_target(&self) -> RetainedTarget {
+    fn retained_target(&self) -> RetainedTarget {
         match self {
             Self::App(release) => match release.target() {
-                ReleaseTarget::AgentStation => RetainedTarget::AgentStation,
-                ReleaseTarget::RemoteControl => RetainedTarget::RemoteControl,
-                ReleaseTarget::Commander => RetainedTarget::Commander,
-                ReleaseTarget::OrbitApp => RetainedTarget::OrbitApp,
-                ReleaseTarget::OrbitAgent => RetainedTarget::DarwinTechnician,
+                ReleaseTarget::AgentStation => RetainedTarget::agent_station(),
+                ReleaseTarget::RemoteControl => RetainedTarget::remote_control(),
+                ReleaseTarget::Commander => RetainedTarget::commander(),
+                ReleaseTarget::OrbitApp => RetainedTarget::orbit_app(),
+                ReleaseTarget::OrbitAgent => RetainedTarget::darwin_technician(),
             },
             Self::Binary(release) => match release.target() {
-                BinaryTarget::DarwinTechnician => RetainedTarget::DarwinTechnician,
+                BinaryTarget::DarwinTechnician => RetainedTarget::darwin_technician(),
             },
             Self::Chromium(release) => match release.target() {
-                ChromiumTarget::CefFrameworkArm64 => RetainedTarget::ChromiumCefArm64,
+                ChromiumTarget::CefFrameworkArm64 => RetainedTarget::chromium_cef_arm64(),
             },
         }
     }
@@ -4276,8 +4276,8 @@ fn build_sign_order(
         ApprovedArtifact::App(release) => {
             let policy = release.policy();
             SignOrder::App(AppSignOrder {
-                bundle: policy.bundle,
-                helpers: release.helpers().to_vec(),
+                bundle: policy.bundle.into(),
+                helpers: release.helpers().iter().copied().map(Into::into).collect(),
                 expected_bundle_id: release.bundle_id().to_owned(),
                 release_version: release.release_version().to_owned(),
                 source_commit: release.source_commit().to_owned(),
@@ -4289,7 +4289,7 @@ fn build_sign_order(
         ApprovedArtifact::Binary(release) => {
             let policy = release.policy();
             SignOrder::Binary(BinarySignOrder {
-                binary: policy.binary,
+                binary: policy.binary.into(),
                 expected_identifier: release.identifier.to_owned(),
                 source_commit: release.source_commit().to_owned(),
                 input,
@@ -5719,8 +5719,8 @@ fn validate_receipt_fields(
                 .map_err(|err| bad(format!("invalid signing receipt: {err}")))?;
 
             let synthetic_order = AppSignOrder {
-                bundle: policy.bundle,
-                helpers: release.helpers().to_vec(),
+                bundle: policy.bundle.into(),
+                helpers: release.helpers().iter().copied().map(Into::into).collect(),
                 expected_bundle_id: release.bundle_id().to_owned(),
                 release_version: release.release_version().to_owned(),
                 source_commit: release.source_commit().to_owned(),
@@ -5743,7 +5743,7 @@ fn validate_receipt_fields(
                 .map_err(|err| bad(format!("invalid binary signing receipt: {err}")))?;
 
             let synthetic_order = BinarySignOrder {
-                binary: policy.binary,
+                binary: policy.binary.into(),
                 expected_identifier: release.identifier.to_owned(),
                 source_commit: release.source_commit().to_owned(),
                 input: InputArchive {

@@ -26,9 +26,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use data_encoding::HEXLOWER;
 use orbit_proto::macos_signing::{
-    APP_RECEIPT_FIELDS, ApprovedBundle, BINARY_RECEIPT_FIELDS, CHROMIUM_RECEIPT_FIELDS,
+    APP_RECEIPT_FIELDS, BINARY_RECEIPT_FIELDS, CHROMIUM_RECEIPT_FIELDS,
     COMMANDER_APP_RECEIPT_FIELDS, SIGNED_CEF_RUNTIME_BINDING_FIELDS, Sha256Hex, SignReceipt,
-    SignedCefRuntimeBinding,
+    SignedCefRuntimeBinding, is_valid_target_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,16 +50,67 @@ const MAX_BINDING_BYTES: u64 = 64 * 1024;
 /// Upper bound on `<artifact>.sha256` sidecar size when reading back from disk (512 bytes).
 const MAX_CHECKSUM_BYTES: u64 = 512;
 
-/// Closed target identifier stored inside [`RetainedBinding`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(super) enum RetainedTarget {
-    AgentStation,
-    Commander,
-    OrbitApp,
-    RemoteControl,
-    DarwinTechnician,
-    ChromiumCefArm64,
+/// Validated target identifier stored inside [`RetainedBinding`].
+///
+/// Accepts any valid [`is_valid_target_id`] string (`^[a-z0-9][a-z0-9._-]{0,63}$`, disallowing
+/// `..`), preserving byte-identical serialization for legacy kebab-case targets while supporting
+/// arbitrary config-driven pipeline targets.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub(super) struct RetainedTarget(String);
+
+impl RetainedTarget {
+    pub(super) fn parse(raw: impl Into<String>) -> Result<Self, String> {
+        let s = raw.into();
+        if !is_valid_target_id(&s) {
+            return Err(format!(
+                "invalid retained signing target {s:?} (must match ^[a-z0-9][a-z0-9._-]{{0,63}}$ without '..')"
+            ));
+        }
+        Ok(Self(s))
+    }
+
+    #[must_use]
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub(super) fn agent_station() -> Self {
+        Self("agent-station".to_owned())
+    }
+
+    #[must_use]
+    pub(super) fn commander() -> Self {
+        Self("commander".to_owned())
+    }
+
+    #[must_use]
+    pub(super) fn orbit_app() -> Self {
+        Self("orbit-app".to_owned())
+    }
+
+    #[must_use]
+    pub(super) fn remote_control() -> Self {
+        Self("remote-control".to_owned())
+    }
+
+    #[must_use]
+    pub(super) fn darwin_technician() -> Self {
+        Self("darwin-technician".to_owned())
+    }
+
+    #[must_use]
+    pub(super) fn chromium_cef_arm64() -> Self {
+        Self("chromium-cef-arm64".to_owned())
+    }
+}
+
+impl<'de> Deserialize<'de> for RetainedTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(raw).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Paths to the immutable owner-only files persisted in the Hub private storage root for one
@@ -599,14 +650,20 @@ fn validate_binding_receipt_keys(
             "retained binding.json receipt must be a JSON object".into(),
         ));
     };
+    let requires_cef = match expected_receipt {
+        SignReceipt::App(receipt) => {
+            receipt.bundle.requires_signed_cef_runtime() || receipt.signed_cef_runtime.is_some()
+        }
+        _ => false,
+    };
     let allowed = match expected_receipt {
-        SignReceipt::App(receipt) => match receipt.bundle {
-            ApprovedBundle::RemoteControl
-            | ApprovedBundle::Station
-            | ApprovedBundle::OrbitAgent
-            | ApprovedBundle::Orbit => APP_RECEIPT_FIELDS,
-            ApprovedBundle::ConnGpui => COMMANDER_APP_RECEIPT_FIELDS,
-        },
+        SignReceipt::App(_) => {
+            if requires_cef {
+                COMMANDER_APP_RECEIPT_FIELDS
+            } else {
+                APP_RECEIPT_FIELDS
+            }
+        }
         SignReceipt::Binary(_) => BINARY_RECEIPT_FIELDS,
         SignReceipt::Chromium(_) => CHROMIUM_RECEIPT_FIELDS,
     };
@@ -617,8 +674,8 @@ fn validate_binding_receipt_keys(
             )));
         }
     }
-    if let SignReceipt::App(receipt) = expected_receipt {
-        if receipt.bundle.requires_signed_cef_runtime() {
+    if let SignReceipt::App(_) = expected_receipt {
+        if requires_cef {
             let Some(cef_map) = receipt_map
                 .get("signed_cef_runtime")
                 .and_then(Value::as_object)
@@ -1136,28 +1193,26 @@ struct LocalCandidate {
 }
 
 impl RetainedBinding {
-    fn artifact_key(&self) -> &'static str {
-        match self.target {
-            RetainedTarget::Commander => "macos/commander",
-            RetainedTarget::AgentStation => "macos/station",
-            RetainedTarget::RemoteControl => "macos/remote-control",
-            RetainedTarget::OrbitApp => "macos/orbit",
-            RetainedTarget::DarwinTechnician => "macos/technician",
-            RetainedTarget::ChromiumCefArm64 => "macos/chromium",
+    fn artifact_key(&self) -> String {
+        match self.target.as_str() {
+            "commander" => "macos/commander".to_owned(),
+            "agent-station" => "macos/station".to_owned(),
+            "remote-control" => "macos/remote-control".to_owned(),
+            "orbit-app" => "macos/orbit".to_owned(),
+            "darwin-technician" => "macos/technician".to_owned(),
+            "chromium-cef-arm64" => "macos/chromium".to_owned(),
+            other => format!("macos/{other}"),
         }
     }
 
     fn retention_revision(&self) -> String {
-        match self.target {
-            RetainedTarget::ChromiumCefArm64 => match (&self.cef_version, &self.platform) {
+        if self.target.as_str() == "chromium-cef-arm64" {
+            match (&self.cef_version, &self.platform) {
                 (Some(ver), Some(plat)) => format!("{ver}/{plat}"),
                 _ => self.source_commit.clone(),
-            },
-            RetainedTarget::Commander
-            | RetainedTarget::AgentStation
-            | RetainedTarget::RemoteControl
-            | RetainedTarget::OrbitApp
-            | RetainedTarget::DarwinTechnician => self.source_commit.clone(),
+            }
+        } else {
+            self.source_commit.clone()
         }
     }
 }
@@ -1260,7 +1315,7 @@ pub fn prune_retained(
             .or_else(|_| fstat_fd(op_fd.as_fd()).map(|st| stat_mtime(&st)))
             .unwrap_or(policy.now);
 
-        let artifact_key = binding.artifact_key().to_owned();
+        let artifact_key = binding.artifact_key();
         if let Some(allowed) = &policy.allowed_artifact_keys
             && !allowed.contains(&artifact_key)
         {

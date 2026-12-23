@@ -189,13 +189,14 @@ pub async fn run_prune_with_config(
     };
 
     // Fail CLOSED if resolving target artifact keys from SQLite fails.
-    let artifact_keys = match resolve_artifact_keys(options).await {
-        Ok(keys) => keys,
-        Err(err) => {
-            report.errors.push(err);
-            return report;
-        }
-    };
+    let artifact_keys =
+        match resolve_artifact_keys(options, storage_config, http, &mut report.errors).await {
+            Ok(keys) => keys,
+            Err(err) => {
+                report.errors.push(err);
+                return report;
+            }
+        };
 
     // Map of `artifact_key -> Keep Set K` built from `P ∪ Top-N(release_publications)`.
     let mut keep_sets_by_artifact: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -220,7 +221,7 @@ pub async fn run_prune_with_config(
         // referenced by a node/tool enters P.
         for row in &active_rows {
             if pins.archive_sha256s.contains(&row.archive_sha256)
-                || (*key == ArtifactKey::LinuxStation
+                || (key.is_linux_station()
                     && (pins.station_releases.contains(&row.archive_sha256)
                         || row
                             .station_identity()
@@ -247,7 +248,7 @@ pub async fn run_prune_with_config(
         };
 
         if let (Some(cfg), Some(client)) = (storage_config, http) {
-            if *key == ArtifactKey::LinuxStation && options.node_states.is_none() {
+            if key.is_linux_station() && options.node_states.is_none() {
                 tracing::warn!(
                     artifact_key = %key_str,
                     "skipping S3 deletion for linux/station because live node_states were not supplied (fail-closed pin protection)"
@@ -478,20 +479,28 @@ fn delete_order_rank(key: &str) -> u8 {
     }
 }
 
-async fn resolve_artifact_keys(options: &PruneOptions<'_>) -> Result<Vec<ArtifactKey>, String> {
+async fn resolve_artifact_keys(
+    options: &PruneOptions<'_>,
+    storage_config: Option<&ReleaseStorageConfig>,
+    http: Option<&reqwest::Client>,
+    errors: &mut Vec<String>,
+) -> Result<Vec<ArtifactKey>, String> {
     if let Some(explicit) = &options.artifact_keys {
         return Ok(explicit.clone());
     }
-    let mut keys: Vec<ArtifactKey> = vec![
-        ArtifactKey::MacosCommander,
-        ArtifactKey::MacosStation,
-        ArtifactKey::MacosOrbit,
-        ArtifactKey::MacosRemoteControl,
-        ArtifactKey::MacosTechnician,
-        ArtifactKey::MacosChromium,
-        ArtifactKey::LinuxStation,
-    ];
-    let mut seen: BTreeSet<String> = keys.iter().map(ArtifactKey::as_str).collect();
+    let mut keys: Vec<ArtifactKey> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    let db_keys = config::list_active_artifact_keys()
+        .await
+        .map_err(|err| format!("list active artifact keys (aborting prune fail-closed): {err}"))?;
+    for key_str in db_keys {
+        if let Ok(parsed) = ArtifactKey::parse(&key_str)
+            && seen.insert(parsed.as_str())
+        {
+            keys.push(parsed);
+        }
+    }
 
     if let Some((key, _)) = &options.newly_published {
         let s = key.as_str();
@@ -506,14 +515,31 @@ async fn resolve_artifact_keys(options: &PruneOptions<'_>) -> Result<Vec<Artifac
             keys.push(parsed);
         }
     }
-    let db_keys = config::list_active_artifact_keys()
-        .await
-        .map_err(|err| format!("list active artifact keys (aborting prune fail-closed): {err}"))?;
-    for key_str in db_keys {
-        if let Ok(parsed) = ArtifactKey::parse(&key_str)
-            && seen.insert(parsed.as_str())
-        {
-            keys.push(parsed);
+
+    // Also discover any orphaned S3 release prefixes strictly inside the release namespaces
+    // (`macos/`, `linux/`, `static/`) — never listing the bucket root and never touching
+    // `hub-backups/`.
+    if let (Some(cfg), Some(client)) = (storage_config, http) {
+        let s3 = cfg.s3(client);
+        for namespace in ["macos/", "linux/", "static/"] {
+            match s3.list_objects_v2(namespace).await {
+                Ok(objects) => {
+                    for obj in objects {
+                        let mut parts = obj.key.split('/');
+                        if let (Some(ns), Some(slug)) = (parts.next(), parts.next()) {
+                            let candidate = format!("{ns}/{slug}");
+                            if let Ok(parsed) = ArtifactKey::parse(&candidate)
+                                && seen.insert(parsed.as_str())
+                            {
+                                keys.push(parsed);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    errors.push(format!("list S3 namespace {namespace}: {err}"));
+                }
+            }
         }
     }
 
@@ -533,7 +559,7 @@ pub(crate) async fn collect_protected_pins(
     // Always pin the compiled-in Chromium CEF runtime revision so active Commander signing never
     // loses its runtime dependency.
     pins.insert_scoped(
-        &ArtifactKey::MacosChromium.as_str(),
+        &ArtifactKey::macos_chromium().as_str(),
         format!("{CEF_VERSION}/{CEF_PLATFORM}"),
     );
 
@@ -708,7 +734,7 @@ pub(crate) async fn collect_protected_pins(
     }
 
     // 7. Currently active verified Linux Station publication (`linux/station`).
-    let linux_station_key = ArtifactKey::LinuxStation.as_str();
+    let linux_station_key = ArtifactKey::linux_station().as_str();
     match config::latest_active_publication(&linux_station_key).await {
         Ok(Some(active)) => {
             pins.insert_scoped(&linux_station_key, active.revision);
@@ -772,12 +798,12 @@ async fn promoted_manifests() -> Result<Vec<promotion::StoredManifest>, promotio
 /// The release storage key of a promoted manifest's artifact, where the Hub keeps its distributable.
 fn manifest_artifact_key(artifact: &str) -> Result<Option<ArtifactKey>, &'static str> {
     Ok(match promotion::logical_artifact(artifact) {
-        "commander-darwin-arm64" => Some(ArtifactKey::MacosCommander),
-        "station-darwin-arm64" => Some(ArtifactKey::MacosStation),
-        "orbit-darwin-arm64" => Some(ArtifactKey::MacosOrbit),
-        "remote-control-darwin-arm64" => Some(ArtifactKey::MacosRemoteControl),
-        "technician-darwin-arm64" => Some(ArtifactKey::MacosTechnician),
-        "station-linux-x86_64" => Some(ArtifactKey::LinuxStation),
+        "commander-darwin-arm64" => Some(ArtifactKey::macos_commander()),
+        "station-darwin-arm64" => Some(ArtifactKey::macos_station()),
+        "orbit-darwin-arm64" => Some(ArtifactKey::macos_orbit()),
+        "remote-control-darwin-arm64" => Some(ArtifactKey::macos_remote_control()),
+        "technician-darwin-arm64" => Some(ArtifactKey::macos_technician()),
+        "station-linux-x86_64" => Some(ArtifactKey::linux_station()),
         // Only these builds have no release bucket family and need digest protection alone.
         "hub-linux-x86_64"
         | "dns-linux-x86_64"
@@ -819,12 +845,12 @@ fn protect_manifest_artifacts(
 
 fn delivery_app_id_artifact_key(app_id: &str) -> Option<ArtifactKey> {
     match app_id {
-        "commander" | "conn" => Some(ArtifactKey::MacosCommander),
-        "station" | "conn-server" => Some(ArtifactKey::MacosStation),
-        "orbit" => Some(ArtifactKey::MacosOrbit),
-        "remote-control" => Some(ArtifactKey::MacosRemoteControl),
-        "technician" | "agent" => Some(ArtifactKey::MacosTechnician),
-        _ => None,
+        "commander" | "conn" => Some(ArtifactKey::macos_commander()),
+        "station" | "conn-server" => Some(ArtifactKey::macos_station()),
+        "orbit" => Some(ArtifactKey::macos_orbit()),
+        "remote-control" => Some(ArtifactKey::macos_remote_control()),
+        "technician" | "agent" => Some(ArtifactKey::macos_technician()),
+        other => ArtifactKey::macos(other).ok(),
     }
 }
 
@@ -855,7 +881,7 @@ fn extract_pins_from_json(value: &Value, pins: &mut ProtectedPins) {
                 && !plat.is_empty()
             {
                 pins.insert_scoped(
-                    &ArtifactKey::MacosChromium.as_str(),
+                    &ArtifactKey::macos_chromium().as_str(),
                     format!("{cef}/{plat}"),
                 );
             }

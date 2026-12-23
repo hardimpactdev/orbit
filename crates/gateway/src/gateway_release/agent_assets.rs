@@ -1175,9 +1175,15 @@ mod tests {
                 order.output_object.as_str(),
                 signed_tar.clone(),
             );
+            let binary_name = order
+                .binary
+                .as_builtin()
+                .expect("builtin binary")
+                .binary_name()
+                .to_owned();
             let receipt = BinarySignReceipt {
                 binary: order.binary,
-                binary_name: order.binary.binary_name().into(),
+                binary_name,
                 identifier: order.expected_identifier,
                 team_id: TRUSTED_TEAM_ID.into(),
                 source_commit: order.source_commit,
@@ -1223,6 +1229,8 @@ mod tests {
                 known_roles: None,
                 capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
                 apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+                apple_signing_targets: Vec::new(),
+                app_install_targets: Vec::new(),
             },
         );
         let service = crate::gateway_release::service().await.unwrap();
@@ -2251,9 +2259,15 @@ mod tests {
                         bin_order.output_object.as_str(),
                         signed_tar_cb.clone(),
                     );
+                    let binary_name = bin_order
+                        .binary
+                        .as_builtin()
+                        .expect("builtin binary")
+                        .binary_name()
+                        .to_owned();
                     let receipt = BinarySignReceipt {
                         binary: bin_order.binary,
-                        binary_name: bin_order.binary.binary_name().into(),
+                        binary_name,
                         identifier: bin_order.expected_identifier,
                         team_id: TRUSTED_TEAM_ID.into(),
                         source_commit: bin_order.source_commit,
@@ -2301,6 +2315,8 @@ mod tests {
                 known_roles: None,
                 capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
                 apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+                apple_signing_targets: Vec::new(),
+                app_install_targets: Vec::new(),
             },
         );
         let service = super::super::service().await.unwrap();

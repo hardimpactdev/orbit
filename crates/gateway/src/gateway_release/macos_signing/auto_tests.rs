@@ -433,15 +433,22 @@ fn make_recording_signing_agent(
                     commander_helpers
                         .lock()
                         .expect("commander helpers lock")
-                        .push(app_order.helpers.clone());
+                        .push(
+                            app_order
+                                .helpers
+                                .iter()
+                                .map(|h| h.as_builtin().expect("builtin helper"))
+                                .collect(),
+                        );
                 }
-                let signed_bytes: &[u8] = match app_order.bundle {
-                    ApprovedBundle::Station => SIGNED_STATION_ZIP,
-                    ApprovedBundle::ConnGpui => SIGNED_COMMANDER_ZIP,
-                    ApprovedBundle::OrbitAgent => &signed_tarball,
-                    ApprovedBundle::Orbit => SIGNED_ORBIT_ZIP,
-                    ApprovedBundle::RemoteControl => SIGNED_REMOTE_CONTROL_ZIP,
-                };
+                let signed_bytes: &[u8] =
+                    match app_order.bundle.as_builtin().expect("builtin bundle") {
+                        ApprovedBundle::Station => SIGNED_STATION_ZIP,
+                        ApprovedBundle::ConnGpui => SIGNED_COMMANDER_ZIP,
+                        ApprovedBundle::OrbitAgent => &signed_tarball,
+                        ApprovedBundle::Orbit => SIGNED_ORBIT_ZIP,
+                        ApprovedBundle::RemoteControl => SIGNED_REMOTE_CONTROL_ZIP,
+                    };
                 agent.put_object(
                     &out_bucket,
                     app_order.output_object.as_str(),
@@ -468,9 +475,15 @@ fn make_recording_signing_agent(
                     bin_order.output_object.as_str(),
                     (*signed_tarball).clone(),
                 );
+                let binary_name = bin_order
+                    .binary
+                    .as_builtin()
+                    .expect("builtin binary")
+                    .binary_name()
+                    .to_owned();
                 let receipt = BinarySignReceipt {
                     binary: bin_order.binary,
-                    binary_name: bin_order.binary.binary_name().into(),
+                    binary_name,
                     identifier: bin_order.expected_identifier,
                     team_id: TRUSTED_TEAM_ID.into(),
                     source_commit: bin_order.source_commit,
@@ -526,6 +539,8 @@ async fn register_mini(
             known_roles: None,
             capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
             apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+            apple_signing_targets: Vec::new(),
+            app_install_targets: Vec::new(),
         },
     );
     if online {
@@ -778,7 +793,7 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
                     COMMIT_1
                 ),
                 Some((
-                    orbit_gateway_core::release_storage::ArtifactKey::MacosTechnician,
+                    orbit_gateway_core::release_storage::ArtifactKey::macos_technician(),
                     format!("orbit-agent-{COMMIT_1}-darwin-arm64.zip"),
                 ))
             );
@@ -4065,7 +4080,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
                 "primary_user console logged out on mini",
             ));
         }
-        let signed_bytes = match app_order.bundle {
+        let signed_bytes = match app_order.bundle.as_builtin().expect("builtin bundle") {
             ApprovedBundle::Station => SIGNED_STATION_ZIP,
             ApprovedBundle::ConnGpui => SIGNED_COMMANDER_ZIP,
             ApprovedBundle::OrbitAgent => {

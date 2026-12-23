@@ -50,6 +50,121 @@ pub fn is_valid_apple_team_id(team_id: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
+/// Validates a generic macOS signing/install target identifier:
+/// `^[a-z0-9][a-z0-9._-]{0,63}$`, disallowing `..`.
+#[must_use]
+pub fn is_valid_target_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+        && !id.contains("..")
+}
+
+/// Validates a macOS reverse-DNS bundle or code-signing identifier (e.g. `com.example.acme`).
+#[must_use]
+pub fn is_valid_bundle_identifier(id: &str) -> bool {
+    (1..=255).contains(&id.len())
+        && id.contains('.')
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.contains("..")
+        && id.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg.as_bytes()[0].is_ascii_alphanumeric()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
+/// Validates a standalone binary filename inside a `tar.gz` archive (single safe filename).
+#[must_use]
+pub fn is_valid_binary_filename(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// A validated generic target identifier (`^[a-z0-9][a-z0-9._-]{0,63}$`, no `..`) used to
+/// reference signing bundles, helpers, standalone binaries, and installable macOS apps defined
+/// in root-owned local policy files.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct TargetId(String);
+
+impl TargetId {
+    /// Parses and validates a target identifier.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        is_valid_target_id(text).then(|| Self(text.to_owned()))
+    }
+
+    /// Validates this target identifier against the `TargetId` grammar.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic if the identifier violates the grammar.
+    pub fn validate(&self) -> Result<(), String> {
+        if is_valid_target_id(&self.0) {
+            Ok(())
+        } else {
+            Err(format!(
+                "invalid target_id {:?} (expected ^[a-z0-9][a-z0-9._-]{{0,63}}$ without '..')",
+                self.0
+            ))
+        }
+    }
+
+    /// Returns the validated target identifier string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TargetId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for TargetId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for TargetId {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for TargetId {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl<'de> Deserialize<'de> for TargetId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| {
+            de::Error::custom(
+                "expected a valid target_id matching ^[a-z0-9][a-z0-9._-]{0,63}$ without '..'",
+            )
+        })
+    }
+}
+
 /// Apple Developer ID Certification Authority intermediate OID.
 pub const DEVELOPER_ID_CA_OID: &str = "1.2.840.113635.100.6.2.6";
 
@@ -604,6 +719,41 @@ pub enum ApprovedHelper {
 }
 
 impl ApprovedHelper {
+    /// Wire snake_case identifier for this legacy built-in helper.
+    #[must_use]
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::ConnBrowserPanel => "conn_browser_panel",
+            Self::ConnDatabaseHelper => "conn_database_helper",
+            Self::ConnCefHelper => "conn_cef_helper",
+            Self::ConnCefRenderer => "conn_cef_renderer",
+            Self::ConnPanelService => "conn_panel_service",
+            Self::ConnCefHostHelper => "conn_cef_host_helper",
+            Self::ConnCefHostRenderer => "conn_cef_host_renderer",
+            Self::ConnCefHost => "conn_cef_host",
+            Self::FactoryPortal => "factory_portal",
+            Self::RemoteControlHelper => "remote_control_helper",
+        }
+    }
+
+    /// Parses a legacy built-in helper from its wire snake_case name.
+    #[must_use]
+    pub fn from_wire_name(name: &str) -> Option<Self> {
+        match name {
+            "conn_browser_panel" => Some(Self::ConnBrowserPanel),
+            "conn_database_helper" => Some(Self::ConnDatabaseHelper),
+            "conn_cef_helper" => Some(Self::ConnCefHelper),
+            "conn_cef_renderer" => Some(Self::ConnCefRenderer),
+            "conn_panel_service" => Some(Self::ConnPanelService),
+            "conn_cef_host_helper" => Some(Self::ConnCefHostHelper),
+            "conn_cef_host_renderer" => Some(Self::ConnCefHostRenderer),
+            "conn_cef_host" => Some(Self::ConnCefHost),
+            "factory_portal" => Some(Self::FactoryPortal),
+            "remote_control_helper" => Some(Self::RemoteControlHelper),
+            _ => None,
+        }
+    }
+
     /// Bundle-relative path of the helper executable inside the outer `.app` directory.
     #[must_use]
     pub const fn relative_path(self) -> &'static str {
@@ -784,6 +934,56 @@ impl RemoteControlLaunchAgent {
     }
 }
 
+/// Validates a LaunchAgent XML plist template against a policy's expected `label`, `placeholder`,
+/// `suffix`, and `trailing_args`.
+///
+/// Enforces `RemoteControlLaunchAgent::MAX_BYTES` (`4096`), strict `Program == None` and
+/// `BundleProgram == None`, and raw-string + `/probe` double-parse validation so XML entities
+/// cannot smuggle placeholders.
+#[cfg(feature = "macos-signing-plist")]
+#[must_use]
+pub fn validate_launch_agent_template_xml(
+    xml: &[u8],
+    label: &str,
+    placeholder: &str,
+    suffix: &str,
+    trailing_args: &[String],
+) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Template {
+        label: String,
+        associated_bundle_identifiers: Vec<String>,
+        program_arguments: Vec<String>,
+        #[serde(default)]
+        program: Option<String>,
+        #[serde(default)]
+        bundle_program: Option<String>,
+    }
+    if xml.len() as u64 > RemoteControlLaunchAgent::MAX_BYTES {
+        return false;
+    }
+    let Ok(xml) = std::str::from_utf8(xml) else {
+        return false;
+    };
+    let matches = |source: &str, path: &str| {
+        let Ok(template) = plist::from_reader_xml::<_, Template>(source.as_bytes()) else {
+            return false;
+        };
+        template.label == label
+            && template.associated_bundle_identifiers == [label]
+            && template.program.is_none()
+            && template.bundle_program.is_none()
+            && template
+                .program_arguments
+                .split_first()
+                .is_some_and(|(exe, args)| {
+                    exe.strip_prefix(path) == Some(suffix) && args == trailing_args
+                })
+    };
+    matches(xml, placeholder) && matches(&xml.replace(placeholder, "/probe"), "/probe")
+}
+
 /// One approved combination of archive root, plist identity and helper policy.
 /// The wire bundle and helper roles stay stable across renames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -909,6 +1109,40 @@ impl BundleIdentity {
 const CONN_IDENTIFIER: &str = "dev.hardimpact.conn";
 
 impl ApprovedBundle {
+    /// All legacy built-in bundles.
+    pub const ALL: &'static [Self] = &[
+        Self::Station,
+        Self::RemoteControl,
+        Self::ConnGpui,
+        Self::OrbitAgent,
+        Self::Orbit,
+    ];
+
+    /// Wire snake_case identifier for this legacy built-in bundle.
+    #[must_use]
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Station => "station",
+            Self::RemoteControl => "remote_control",
+            Self::ConnGpui => "conn_gpui",
+            Self::OrbitAgent => "orbit_agent",
+            Self::Orbit => "orbit",
+        }
+    }
+
+    /// Parses a legacy built-in bundle from its wire snake_case name.
+    #[must_use]
+    pub fn from_wire_name(name: &str) -> Option<Self> {
+        match name {
+            "station" => Some(Self::Station),
+            "remote_control" => Some(Self::RemoteControl),
+            "conn_gpui" => Some(Self::ConnGpui),
+            "orbit_agent" => Some(Self::OrbitAgent),
+            "orbit" => Some(Self::Orbit),
+            _ => None,
+        }
+    }
+
     /// Complete approved identities. The first is the default for new signing orders.
     #[must_use]
     pub const fn identities(self) -> &'static [BundleIdentity] {
@@ -1263,6 +1497,26 @@ pub enum ApprovedBinary {
 }
 
 impl ApprovedBinary {
+    /// All legacy built-in standalone binaries.
+    pub const ALL: &'static [Self] = &[Self::DarwinTechnician];
+
+    /// Wire snake_case identifier for this legacy built-in standalone binary.
+    #[must_use]
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::DarwinTechnician => "darwin_technician",
+        }
+    }
+
+    /// Parses a legacy built-in standalone binary from its wire snake_case name.
+    #[must_use]
+    pub fn from_wire_name(name: &str) -> Option<Self> {
+        match name {
+            "darwin_technician" => Some(Self::DarwinTechnician),
+            _ => None,
+        }
+    }
+
     /// Exact archive entry filename inside the input and output `tar.gz` archives.
     #[must_use]
     pub const fn binary_name(self) -> &'static str {
@@ -1551,25 +1805,319 @@ pub struct InputArchive {
     pub bytes: u64,
 }
 
+/// Target `.app` bundle identifier for [`AppSignOrder`] and [`AppSignReceipt`].
+///
+/// Serializes identically to legacy [`ApprovedBundle`] wire strings (`"station"`, `"conn_gpui"`,
+/// `"orbit"`, `"orbit_agent"`, `"remote_control"`) and also accepts arbitrary validated
+/// [`TargetId`] strings configured in root-owned `apple-signing.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignBundleTarget {
+    /// Legacy built-in Orbit bundle target.
+    Builtin(ApprovedBundle),
+    /// Generic config-driven target declared in local `apple-signing.toml`.
+    Custom(TargetId),
+}
+
+impl SignBundleTarget {
+    /// Parses a wire target string into either a built-in bundle or a validated custom [`TargetId`].
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let tid = TargetId::parse(text)?;
+        match ApprovedBundle::from_wire_name(tid.as_str()) {
+            Some(builtin) => Some(Self::Builtin(builtin)),
+            None => Some(Self::Custom(tid)),
+        }
+    }
+
+    /// Returns the canonical wire target string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Builtin(b) => b.wire_name(),
+            Self::Custom(id) => id.as_str(),
+        }
+    }
+
+    /// Returns the underlying legacy [`ApprovedBundle`] if this is a built-in target.
+    #[must_use]
+    pub const fn as_builtin(&self) -> Option<ApprovedBundle> {
+        match self {
+            Self::Builtin(b) => Some(*b),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// Whether release signing execution is enabled at the protocol layer (custom targets are
+    /// gated fail-closed by the signing node's root-owned `apple-signing.toml`).
+    #[must_use]
+    pub const fn is_release_signing_enabled(&self) -> bool {
+        match self {
+            Self::Builtin(b) => b.is_release_signing_enabled(),
+            Self::Custom(_) => true,
+        }
+    }
+
+    /// Whether this target requires a Hub-verified [`SignedCefRuntimeBinding`] at the protocol layer.
+    #[must_use]
+    pub const fn requires_signed_cef_runtime(&self) -> bool {
+        match self {
+            Self::Builtin(b) => b.requires_signed_cef_runtime(),
+            Self::Custom(_) => false,
+        }
+    }
+}
+
+impl fmt::Display for SignBundleTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<ApprovedBundle> for SignBundleTarget {
+    fn from(bundle: ApprovedBundle) -> Self {
+        Self::Builtin(bundle)
+    }
+}
+
+impl From<TargetId> for SignBundleTarget {
+    fn from(id: TargetId) -> Self {
+        match ApprovedBundle::from_wire_name(id.as_str()) {
+            Some(builtin) => Self::Builtin(builtin),
+            None => Self::Custom(id),
+        }
+    }
+}
+
+impl PartialEq<ApprovedBundle> for SignBundleTarget {
+    fn eq(&self, other: &ApprovedBundle) -> bool {
+        matches!(self, Self::Builtin(b) if b == other)
+    }
+}
+
+impl Serialize for SignBundleTarget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SignBundleTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| {
+            de::Error::custom(
+                "expected an approved bundle name or valid target_id matching ^[a-z0-9][a-z0-9._-]{0,63}$",
+            )
+        })
+    }
+}
+
+/// Target nested helper identifier for [`AppSignOrder`] and [`AppSignReceipt`].
+///
+/// Serializes identically to legacy [`ApprovedHelper`] wire strings and also accepts arbitrary
+/// validated [`TargetId`] strings configured in root-owned `apple-signing.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignHelperTarget {
+    /// Legacy built-in Orbit helper target.
+    Builtin(ApprovedHelper),
+    /// Generic config-driven helper ID declared in local `apple-signing.toml`.
+    Custom(TargetId),
+}
+
+impl SignHelperTarget {
+    /// Parses a wire helper string into either a built-in helper or a validated custom [`TargetId`].
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let tid = TargetId::parse(text)?;
+        match ApprovedHelper::from_wire_name(tid.as_str()) {
+            Some(builtin) => Some(Self::Builtin(builtin)),
+            None => Some(Self::Custom(tid)),
+        }
+    }
+
+    /// Returns the canonical wire helper string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Builtin(h) => h.wire_name(),
+            Self::Custom(id) => id.as_str(),
+        }
+    }
+
+    /// Returns the underlying legacy [`ApprovedHelper`] if this is a built-in helper.
+    #[must_use]
+    pub const fn as_builtin(&self) -> Option<ApprovedHelper> {
+        match self {
+            Self::Builtin(h) => Some(*h),
+            Self::Custom(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for SignHelperTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<ApprovedHelper> for SignHelperTarget {
+    fn from(helper: ApprovedHelper) -> Self {
+        Self::Builtin(helper)
+    }
+}
+
+impl From<TargetId> for SignHelperTarget {
+    fn from(id: TargetId) -> Self {
+        match ApprovedHelper::from_wire_name(id.as_str()) {
+            Some(builtin) => Self::Builtin(builtin),
+            None => Self::Custom(id),
+        }
+    }
+}
+
+impl PartialEq<ApprovedHelper> for SignHelperTarget {
+    fn eq(&self, other: &ApprovedHelper) -> bool {
+        matches!(self, Self::Builtin(h) if h == other)
+    }
+}
+
+impl Serialize for SignHelperTarget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SignHelperTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| {
+            de::Error::custom(
+                "expected an approved helper name or valid target_id matching ^[a-z0-9][a-z0-9._-]{0,63}$",
+            )
+        })
+    }
+}
+
+/// Target standalone macOS arm64 binary identifier for [`BinarySignOrder`] and
+/// [`BinarySignReceipt`].
+///
+/// Serializes identically to legacy [`ApprovedBinary`] wire strings (`"darwin_technician"`) and
+/// also accepts arbitrary validated [`TargetId`] strings configured in root-owned
+/// `apple-signing.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignBinaryTarget {
+    /// Legacy built-in Orbit binary target.
+    Builtin(ApprovedBinary),
+    /// Generic config-driven binary target declared in local `apple-signing.toml`.
+    Custom(TargetId),
+}
+
+impl SignBinaryTarget {
+    /// Parses a wire binary target string into either a built-in binary or a validated custom
+    /// [`TargetId`].
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let tid = TargetId::parse(text)?;
+        match ApprovedBinary::from_wire_name(tid.as_str()) {
+            Some(builtin) => Some(Self::Builtin(builtin)),
+            None => Some(Self::Custom(tid)),
+        }
+    }
+
+    /// Returns the canonical wire target string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Builtin(b) => b.wire_name(),
+            Self::Custom(id) => id.as_str(),
+        }
+    }
+
+    /// Returns the underlying legacy [`ApprovedBinary`] if this is a built-in target.
+    #[must_use]
+    pub const fn as_builtin(&self) -> Option<ApprovedBinary> {
+        match self {
+            Self::Builtin(b) => Some(*b),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// Whether release signing execution is enabled at the protocol layer (custom targets are
+    /// gated fail-closed by the signing node's root-owned `apple-signing.toml`).
+    #[must_use]
+    pub const fn is_release_signing_enabled(&self) -> bool {
+        match self {
+            Self::Builtin(b) => b.is_release_signing_enabled(),
+            Self::Custom(_) => true,
+        }
+    }
+}
+
+impl fmt::Display for SignBinaryTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<ApprovedBinary> for SignBinaryTarget {
+    fn from(binary: ApprovedBinary) -> Self {
+        Self::Builtin(binary)
+    }
+}
+
+impl From<TargetId> for SignBinaryTarget {
+    fn from(id: TargetId) -> Self {
+        match ApprovedBinary::from_wire_name(id.as_str()) {
+            Some(builtin) => Self::Builtin(builtin),
+            None => Self::Custom(id),
+        }
+    }
+}
+
+impl PartialEq<ApprovedBinary> for SignBinaryTarget {
+    fn eq(&self, other: &ApprovedBinary) -> bool {
+        matches!(self, Self::Builtin(b) if b == other)
+    }
+}
+
+impl Serialize for SignBinaryTarget {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SignBinaryTarget {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| {
+            de::Error::custom(
+                "expected an approved binary name or valid target_id matching ^[a-z0-9][a-z0-9._-]{0,63}$",
+            )
+        })
+    }
+}
+
 /// Server-approved order payload for [`crate::action::MACOS_APP_SIGN`] targeting a macOS `.app`.
 ///
-/// Rejects unknown fields so callers cannot inject paths, credentials, or signing flags.
+/// Rejects unknown fields so callers cannot inject paths, credentials, entitlements, Team IDs,
+/// provisioning profiles, or signing flags — all security policy lives exclusively in root-owned
+/// local `apple-signing.toml` on the signing Mac.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppSignOrder {
-    /// Approved macOS app bundle to sign (one app per order).
-    pub bundle: ApprovedBundle,
-    /// Exact approved nested helpers expected in the bundle and signed inside-out before the bundle.
+    /// Target macOS app bundle ID to sign (one app per order).
+    #[serde(alias = "target_id")]
+    pub bundle: SignBundleTarget,
+    /// Exact nested helper IDs expected in the bundle and signed inside-out before the bundle.
     #[serde(default)]
-    pub helpers: Vec<ApprovedHelper>,
+    pub helpers: Vec<SignHelperTarget>,
     /// Exact approved `CFBundleIdentifier` selected for this order.
     pub expected_bundle_id: String,
     /// Immutable release semantic version; must match `CFBundleShortVersionString` in `Info.plist`.
     pub release_version: String,
     /// Immutable 40-character lowercase Git commit SHA; must match `bundle.source_commit_plist_key()`.
     pub source_commit: String,
-    /// Hub-verified signed standalone CEF runtime binding. Required for
-    /// [`ApprovedBundle::ConnGpui`]; must be omitted (`None`) for [`ApprovedBundle::Station`].
+    /// Hub-verified signed standalone CEF runtime binding. Required when the target requires CEF;
+    /// must be omitted (`None`) otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_cef_runtime: Option<SignedCefRuntimeBinding>,
     /// Immutable unsigned input ZIP reference in the node's in-bucket.
@@ -1582,16 +2130,10 @@ impl AppSignOrder {
     /// Validates static policy invariants before downloading or executing any tool.
     ///
     /// # Errors
-    /// Returns a human-readable diagnostic when the order violates the closed app/helper policy,
+    /// Returns a human-readable diagnostic when the order violates static app/helper policy,
     /// release metadata invariants, signed CEF runtime binding requirements, or archive size
     /// bounds.
     pub fn validate(&self) -> Result<(), String> {
-        if !self.bundle.accepts_bundle_id(&self.expected_bundle_id) {
-            return Err(format!(
-                "expected_bundle_id does not match approved bundle {:?}",
-                self.bundle
-            ));
-        }
         if !is_valid_release_version(&self.release_version) {
             return Err("release_version must be a valid semantic version".into());
         }
@@ -1606,24 +2148,62 @@ impl AppSignOrder {
                 self.input.bytes
             ));
         }
-        self.bundle.helper_layout(&self.helpers)?;
-        match (
-            self.bundle.requires_signed_cef_runtime(),
-            &self.signed_cef_runtime,
-        ) {
-            (true, Some(cef)) => cef.validate()?,
-            (true, None) => {
-                return Err(format!(
-                    "signed_cef_runtime is required for bundle {:?}",
-                    self.bundle
-                ));
+        match &self.bundle {
+            SignBundleTarget::Builtin(bundle) => {
+                if !bundle.accepts_bundle_id(&self.expected_bundle_id) {
+                    return Err(format!(
+                        "expected_bundle_id does not match approved bundle {bundle:?}"
+                    ));
+                }
+                let mut builtin_helpers = Vec::with_capacity(self.helpers.len());
+                for helper in &self.helpers {
+                    let Some(h) = helper.as_builtin() else {
+                        return Err(format!(
+                            "helper {:?} is not permitted for built-in bundle {bundle:?}",
+                            helper.as_str()
+                        ));
+                    };
+                    builtin_helpers.push(h);
+                }
+                bundle.helper_layout(&builtin_helpers)?;
+                match (
+                    bundle.requires_signed_cef_runtime(),
+                    &self.signed_cef_runtime,
+                ) {
+                    (true, Some(cef)) => cef.validate()?,
+                    (true, None) => {
+                        return Err(format!(
+                            "signed_cef_runtime is required for bundle {bundle:?}"
+                        ));
+                    }
+                    (false, None) => {}
+                    (false, Some(_)) => {
+                        return Err(format!(
+                            "signed_cef_runtime is not permitted for bundle {bundle:?}"
+                        ));
+                    }
+                }
             }
-            (false, None) => {}
-            (false, Some(_)) => {
-                return Err(format!(
-                    "signed_cef_runtime is not permitted for bundle {:?}",
-                    self.bundle
-                ));
+            SignBundleTarget::Custom(_) => {
+                if !is_valid_bundle_identifier(&self.expected_bundle_id) {
+                    return Err(format!(
+                        "expected_bundle_id {:?} is not a valid reverse-DNS bundle identifier",
+                        self.expected_bundle_id
+                    ));
+                }
+                let mut seen = BTreeSet::new();
+                for helper in &self.helpers {
+                    if !seen.insert(helper.as_str()) {
+                        return Err(format!(
+                            "duplicate helper {:?} for bundle {:?}",
+                            helper.as_str(),
+                            self.bundle.as_str()
+                        ));
+                    }
+                }
+                if let Some(cef) = &self.signed_cef_runtime {
+                    cef.validate()?;
+                }
             }
         }
         Ok(())
@@ -1643,16 +2223,15 @@ pub struct OutputObjectRef {
 /// of a signed macOS `.app` ZIP.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSignReceipt {
-    /// Approved app bundle that was signed.
-    pub bundle: ApprovedBundle,
+    /// Target app bundle ID that was signed.
+    pub bundle: SignBundleTarget,
     /// Verified `CFBundleIdentifier` and signed CodeDirectory identifier.
     pub bundle_id: String,
     /// Verified Apple Developer ID TeamIdentifier (`[A-Z0-9]{10}`).
     pub team_id: String,
-    /// Nested helpers signed and verified, in deterministic signing order.
-    pub signed_helpers: Vec<ApprovedHelper>,
-    /// Verified signed standalone CEF runtime binding matched against `Info.plist`. Required for
-    /// [`ApprovedBundle::ConnGpui`]; must be omitted (`None`) for [`ApprovedBundle::Station`].
+    /// Nested helper IDs signed and verified, in deterministic signing order.
+    pub signed_helpers: Vec<SignHelperTarget>,
+    /// Verified signed standalone CEF runtime binding matched against `Info.plist`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_cef_runtime: Option<SignedCefRuntimeBinding>,
     /// Final signed ZIP SHA-256 digest (lowercase hex).
@@ -1665,8 +2244,8 @@ pub struct AppSignReceipt {
 
 impl AppSignReceipt {
     /// Verifies this receipt matches the Hub-approved [`AppSignOrder`], static target policy,
-    /// trusted team ID, exact helper set, signed CEF runtime binding (for Commander only), bounds,
-    /// and expected out-bucket.
+    /// trusted team ID, exact helper set, signed CEF runtime binding, bounds, and expected
+    /// out-bucket.
     ///
     /// # Errors
     /// Returns a human-readable diagnostic when any receipt field violates the sent order or
@@ -1683,9 +2262,7 @@ impl AppSignReceipt {
                 self.bundle, order.bundle
             ));
         }
-        if self.bundle_id != order.expected_bundle_id
-            || !order.bundle.accepts_bundle_id(&self.bundle_id)
-        {
+        if self.bundle_id != order.expected_bundle_id {
             return Err("receipt bundle_id does not match the ordered app identity".into());
         }
         if !is_valid_apple_team_id(&self.team_id) {
@@ -1702,47 +2279,93 @@ impl AppSignReceipt {
                 self.team_id
             ));
         }
-        let requested = order.bundle.helper_layout(&order.helpers)?;
-        if order.bundle.helper_layout(&self.signed_helpers)? != requested {
-            return Err("receipt signed_helpers do not match approved helpers".into());
-        }
-        match (
-            order.bundle.requires_signed_cef_runtime(),
-            &order.signed_cef_runtime,
-            &self.signed_cef_runtime,
-        ) {
-            (true, Some(expected_cef), Some(got_cef)) => {
-                got_cef.validate()?;
-                if got_cef != expected_cef {
+        match &order.bundle {
+            SignBundleTarget::Builtin(bundle) => {
+                if !bundle.accepts_bundle_id(&self.bundle_id) {
+                    return Err("receipt bundle_id does not match the ordered app identity".into());
+                }
+                let order_helpers: Vec<ApprovedHelper> = order
+                    .helpers
+                    .iter()
+                    .map(|h| {
+                        h.as_builtin()
+                            .ok_or_else(|| "order contains non-builtin helper".to_owned())
+                    })
+                    .collect::<Result<_, _>>()?;
+                let receipt_helpers: Vec<ApprovedHelper> = self
+                    .signed_helpers
+                    .iter()
+                    .map(|h| {
+                        h.as_builtin()
+                            .ok_or_else(|| "receipt contains non-builtin helper".to_owned())
+                    })
+                    .collect::<Result<_, _>>()?;
+                let requested = bundle.helper_layout(&order_helpers)?;
+                if bundle.helper_layout(&receipt_helpers)? != requested {
+                    return Err("receipt signed_helpers do not match approved helpers".into());
+                }
+                match (
+                    bundle.requires_signed_cef_runtime(),
+                    &order.signed_cef_runtime,
+                    &self.signed_cef_runtime,
+                ) {
+                    (true, Some(expected_cef), Some(got_cef)) => {
+                        got_cef.validate()?;
+                        if got_cef != expected_cef {
+                            return Err(
+                                "receipt signed_cef_runtime does not match Hub-approved binding"
+                                    .into(),
+                            );
+                        }
+                    }
+                    (true, None, _) => {
+                        return Err(format!(
+                            "order missing required signed_cef_runtime for bundle {bundle:?}"
+                        ));
+                    }
+                    (true, Some(_), None) => {
+                        return Err(format!(
+                            "receipt missing required signed_cef_runtime for bundle {bundle:?}"
+                        ));
+                    }
+                    (false, None, None) => {}
+                    (false, Some(_), _) => {
+                        return Err(format!(
+                            "order carries disallowed signed_cef_runtime for bundle {bundle:?}"
+                        ));
+                    }
+                    (false, None, Some(_)) => {
+                        return Err(format!(
+                            "receipt carries disallowed signed_cef_runtime for bundle {bundle:?}"
+                        ));
+                    }
+                }
+            }
+            SignBundleTarget::Custom(_) => {
+                if !is_valid_bundle_identifier(&self.bundle_id) {
+                    return Err("receipt bundle_id is not a valid bundle identifier".into());
+                }
+                let mut order_set = BTreeSet::new();
+                for h in &order.helpers {
+                    order_set.insert(h.as_str());
+                }
+                let mut receipt_set = BTreeSet::new();
+                for h in &self.signed_helpers {
+                    if !receipt_set.insert(h.as_str()) {
+                        return Err("receipt signed_helpers contains duplicate helper IDs".into());
+                    }
+                }
+                if receipt_set != order_set {
+                    return Err("receipt signed_helpers do not match ordered helpers".into());
+                }
+                if self.signed_cef_runtime != order.signed_cef_runtime {
                     return Err(
                         "receipt signed_cef_runtime does not match Hub-approved binding".into(),
                     );
                 }
-            }
-            (true, None, _) => {
-                return Err(format!(
-                    "order missing required signed_cef_runtime for bundle {:?}",
-                    order.bundle
-                ));
-            }
-            (true, Some(_), None) => {
-                return Err(format!(
-                    "receipt missing required signed_cef_runtime for bundle {:?}",
-                    order.bundle
-                ));
-            }
-            (false, None, None) => {}
-            (false, Some(_), _) => {
-                return Err(format!(
-                    "order carries disallowed signed_cef_runtime for bundle {:?}",
-                    order.bundle
-                ));
-            }
-            (false, None, Some(_)) => {
-                return Err(format!(
-                    "receipt carries disallowed signed_cef_runtime for bundle {:?}",
-                    order.bundle
-                ));
+                if let Some(cef) = &self.signed_cef_runtime {
+                    cef.validate()?;
+                }
             }
         }
         if self.bytes == 0 || self.bytes > MAX_ARCHIVE_BYTES {
@@ -1776,8 +2399,9 @@ impl AppSignReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BinarySignOrder {
-    /// Approved standalone macOS arm64 binary to sign (one binary per order).
-    pub binary: ApprovedBinary,
+    /// Target standalone macOS arm64 binary ID to sign (one binary per order).
+    #[serde(alias = "target_id")]
+    pub binary: SignBinaryTarget,
     /// Exact approved CodeDirectory identifier selected for this order.
     pub expected_identifier: String,
     /// Immutable 40-character lowercase Git commit SHA identifying the build being signed.
@@ -1792,18 +2416,28 @@ impl BinarySignOrder {
     /// Validates static policy invariants before downloading or executing any tool.
     ///
     /// # Errors
-    /// Returns a human-readable diagnostic when the order violates the closed binary policy,
+    /// Returns a human-readable diagnostic when the order violates static binary policy,
     /// source commit format, or archive size bounds.
     pub fn validate(&self) -> Result<(), String> {
-        if !self
-            .binary
-            .identifiers()
-            .contains(&self.expected_identifier.as_str())
-        {
-            return Err(format!(
-                "expected_identifier does not match approved binary {:?}",
-                self.binary
-            ));
+        match &self.binary {
+            SignBinaryTarget::Builtin(binary) => {
+                if !binary
+                    .identifiers()
+                    .contains(&self.expected_identifier.as_str())
+                {
+                    return Err(format!(
+                        "expected_identifier does not match approved binary {binary:?}"
+                    ));
+                }
+            }
+            SignBinaryTarget::Custom(_) => {
+                if !is_valid_bundle_identifier(&self.expected_identifier) {
+                    return Err(format!(
+                        "expected_identifier {:?} is not a valid reverse-DNS signing identifier",
+                        self.expected_identifier
+                    ));
+                }
+            }
         }
         if !is_valid_source_commit(&self.source_commit) {
             return Err(
@@ -1824,11 +2458,11 @@ impl BinarySignOrder {
 /// a signed standalone arm64 executable `tar.gz`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BinarySignReceipt {
-    /// Approved standalone binary target that was signed.
-    pub binary: ApprovedBinary,
-    /// Verified executable filename inside the signed `tar.gz` (`"orbit-agent"`).
+    /// Target standalone binary ID that was signed.
+    pub binary: SignBinaryTarget,
+    /// Verified executable filename inside the signed `tar.gz`.
     pub binary_name: String,
-    /// Verified signed CodeDirectory identifier (`"dev.hardimpact.orbit-agent"`).
+    /// Verified signed CodeDirectory identifier.
     pub identifier: String,
     /// Verified Apple Developer ID TeamIdentifier (`[A-Z0-9]{10}`).
     pub team_id: String,
@@ -1865,20 +2499,35 @@ impl BinarySignReceipt {
                 self.binary, order.binary
             ));
         }
-        if self.binary_name != order.binary.binary_name() {
-            return Err(format!(
-                "receipt binary_name {:?} does not match expected {:?}",
-                self.binary_name,
-                order.binary.binary_name()
-            ));
-        }
-        if self.identifier != order.expected_identifier
-            || !order
-                .binary
-                .identifiers()
-                .contains(&self.identifier.as_str())
-        {
+        if self.identifier != order.expected_identifier {
             return Err("receipt identifier does not match the ordered binary identity".into());
+        }
+        match &order.binary {
+            SignBinaryTarget::Builtin(binary) => {
+                if self.binary_name != binary.binary_name() {
+                    return Err(format!(
+                        "receipt binary_name {:?} does not match expected {:?}",
+                        self.binary_name,
+                        binary.binary_name()
+                    ));
+                }
+                if !binary.identifiers().contains(&self.identifier.as_str()) {
+                    return Err(
+                        "receipt identifier does not match the ordered binary identity".into(),
+                    );
+                }
+            }
+            SignBinaryTarget::Custom(_) => {
+                if !is_valid_binary_filename(&self.binary_name) {
+                    return Err(format!(
+                        "receipt binary_name {:?} is not a valid binary filename",
+                        self.binary_name
+                    ));
+                }
+                if !is_valid_bundle_identifier(&self.identifier) {
+                    return Err("receipt identifier is not a valid signing identifier".into());
+                }
+            }
         }
         if !is_valid_apple_team_id(&self.team_id) {
             return Err(format!(
@@ -2331,8 +2980,8 @@ mod tests {
 
     fn station_order() -> AppSignOrder {
         AppSignOrder {
-            bundle: ApprovedBundle::Station,
-            helpers: vec![ApprovedHelper::FactoryPortal],
+            bundle: ApprovedBundle::Station.into(),
+            helpers: vec![ApprovedHelper::FactoryPortal.into()],
             expected_bundle_id: "com.nckrtl.conn-server".into(),
             release_version: "1.2.3".into(),
             source_commit: SAMPLE_COMMIT.into(),
@@ -2348,13 +2997,17 @@ mod tests {
 
     fn commander_order() -> AppSignOrder {
         AppSignOrder {
-            bundle: ApprovedBundle::ConnGpui,
-            helpers: commander_helpers(),
+            bundle: ApprovedBundle::ConnGpui.into(),
+            helpers: commander_helpers().into_iter().map(Into::into).collect(),
             expected_bundle_id: "com.nckrtl.conn".into(),
             release_version: "0.2.0-rc.1".into(),
             signed_cef_runtime: Some(sample_signed_cef_binding()),
             ..station_order()
         }
+    }
+
+    fn wrap_helpers(helpers: &[ApprovedHelper]) -> Vec<SignHelperTarget> {
+        helpers.iter().copied().map(Into::into).collect()
     }
 
     fn commander_helpers() -> Vec<ApprovedHelper> {
@@ -2507,14 +3160,16 @@ mod tests {
             for helpers in [vec![ApprovedHelper::FactoryPortal], vec![]] {
                 let order = AppSignOrder {
                     expected_bundle_id: id.into(),
-                    helpers,
+                    helpers: wrap_helpers(&helpers),
                     ..station_order()
                 };
                 order.validate().unwrap();
                 assert!(
                     order
                         .bundle
-                        .identity("Conn Server.app", id, "conn-server", &order.helpers)
+                        .as_builtin()
+                        .unwrap()
+                        .identity("Conn Server.app", id, "conn-server", &helpers)
                         .is_some()
                 );
             }
@@ -2537,25 +3192,28 @@ mod tests {
     #[test]
     fn remote_control_requires_its_own_sealed_helper() {
         let mut order = station_order();
-        order.bundle = ApprovedBundle::RemoteControl;
-        order.expected_bundle_id = order.bundle.bundle_id().into();
+        order.bundle = ApprovedBundle::RemoteControl.into();
+        order.expected_bundle_id = ApprovedBundle::RemoteControl.bundle_id().into();
         assert!(order.validate().is_err());
         order.helpers.clear();
         assert!(order.validate().is_err());
-        order.helpers.push(ApprovedHelper::RemoteControlHelper);
+        order
+            .helpers
+            .push(ApprovedHelper::RemoteControlHelper.into());
         order.validate().unwrap();
         assert_eq!(
-            order.bundle.main_executable_path(),
+            ApprovedBundle::RemoteControl.main_executable_path(),
             "Contents/MacOS/orbit-remote-control"
         );
+        let helper = order.helpers[0].as_builtin().unwrap();
         assert_eq!(
-            order.helpers[0].identifier(),
+            helper.identifier(),
             "dev.hardimpact.orbit.remote-control.helper"
         );
-        assert!(order.helpers[0].is_launchd_helper_bundle());
-        assert!(order.helpers[0].allowed_entitlements().is_empty());
-        order.bundle = ApprovedBundle::Station;
-        order.expected_bundle_id = order.bundle.bundle_id().into();
+        assert!(helper.is_launchd_helper_bundle());
+        assert!(helper.allowed_entitlements().is_empty());
+        order.bundle = ApprovedBundle::Station.into();
+        order.expected_bundle_id = ApprovedBundle::Station.bundle_id().into();
         assert!(order.validate().is_err());
         station_order().validate().unwrap();
     }
@@ -2661,7 +3319,7 @@ mod tests {
         );
 
         let orbit_order = AppSignOrder {
-            bundle: ApprovedBundle::Orbit,
+            bundle: ApprovedBundle::Orbit.into(),
             helpers: Vec::new(),
             expected_bundle_id: "dev.hardimpact.orbit".into(),
             release_version: "0.1.0".into(),
@@ -2671,7 +3329,7 @@ mod tests {
         orbit_order.validate().expect("valid orbit signing order");
 
         let mut orbit_with_helper = orbit_order.clone();
-        orbit_with_helper.helpers = vec![ApprovedHelper::ConnBrowserPanel];
+        orbit_with_helper.helpers = vec![ApprovedHelper::ConnBrowserPanel.into()];
         assert!(orbit_with_helper.validate().is_err());
 
         let mut orbit_with_cef = orbit_order.clone();
@@ -2679,7 +3337,7 @@ mod tests {
         assert!(orbit_with_cef.validate().is_err());
 
         let orbit_receipt = AppSignReceipt {
-            bundle: ApprovedBundle::Orbit,
+            bundle: ApprovedBundle::Orbit.into(),
             bundle_id: "dev.hardimpact.orbit".into(),
             team_id: TEST_TEAM_ID.into(),
             signed_helpers: Vec::new(),
@@ -2945,7 +3603,7 @@ mod tests {
         conn.validate()
             .expect("conn_gpui order valid with exact 4 helpers and signed CEF binding");
         let nested = AppSignOrder {
-            helpers: COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
+            helpers: wrap_helpers(COMMANDER_NESTED_CEF_HOST_HELPERS),
             ..commander_order()
         };
         nested
@@ -2989,7 +3647,7 @@ mod tests {
             ),
         ] {
             let order = AppSignOrder {
-                helpers: layout.to_vec(),
+                helpers: wrap_helpers(layout),
                 ..commander_order()
             };
             order
@@ -2999,8 +3657,13 @@ mod tests {
             assert_eq!(wire["helpers"], wire_helpers);
             let back: AppSignOrder = serde_json::from_value(wire).expect("deserialize");
             assert_eq!(back, order);
+            let builtin_helpers: Vec<ApprovedHelper> = order
+                .helpers
+                .iter()
+                .filter_map(SignHelperTarget::as_builtin)
+                .collect();
             assert_eq!(
-                ApprovedBundle::ConnGpui.helper_layout(&order.helpers),
+                ApprovedBundle::ConnGpui.helper_layout(&builtin_helpers),
                 Ok(layout)
             );
         }
@@ -3117,7 +3780,7 @@ mod tests {
         }
 
         let mut bad_helper = station_order();
-        bad_helper.helpers = vec![ApprovedHelper::ConnBrowserPanel];
+        bad_helper.helpers = vec![ApprovedHelper::ConnBrowserPanel.into()];
         assert!(bad_helper.validate().is_err());
 
         // Commander MUST carry exactly one approved layout; missing, extra, or mixed helpers are
@@ -3219,7 +3882,7 @@ mod tests {
             ],
         ] {
             let order = AppSignOrder {
-                helpers: incomplete.clone(),
+                helpers: wrap_helpers(&incomplete),
                 ..commander_order()
             };
             assert!(
@@ -3229,35 +3892,35 @@ mod tests {
         }
 
         let dup_helper = AppSignOrder {
-            bundle: ApprovedBundle::ConnGpui,
-            helpers: vec![
+            bundle: ApprovedBundle::ConnGpui.into(),
+            helpers: wrap_helpers(&[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
                 ApprovedHelper::ConnCefHelper,
                 ApprovedHelper::ConnCefRenderer,
                 ApprovedHelper::ConnCefRenderer,
-            ],
+            ]),
             expected_bundle_id: "com.nckrtl.conn".into(),
             ..station_order()
         };
         assert!(dup_helper.validate().is_err());
         let dup_panel_service = AppSignOrder {
-            helpers: vec![
+            helpers: wrap_helpers(&[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
                 ApprovedHelper::ConnCefHelper,
                 ApprovedHelper::ConnCefRenderer,
                 ApprovedHelper::ConnPanelService,
                 ApprovedHelper::ConnPanelService,
-            ],
+            ]),
             ..commander_order()
         };
         assert!(dup_panel_service.validate().is_err());
         let station_panel_service = AppSignOrder {
-            helpers: vec![
+            helpers: wrap_helpers(&[
                 ApprovedHelper::FactoryPortal,
                 ApprovedHelper::ConnPanelService,
-            ],
+            ]),
             ..station_order()
         };
         assert!(station_panel_service.validate().is_err());
@@ -3272,11 +3935,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_out_of_scope_bundles_unknown_fields_bad_digests_and_bad_object_keys() {
-        for out_of_scope in ["conn", "polar"] {
+    fn rejects_invalid_target_ids_unknown_fields_bad_digests_and_bad_object_keys() {
+        for invalid_target in ["", "../escape", "UPPER", "a..b", "-dash", "bad space"] {
             let wire = json!({
-                "bundle": out_of_scope,
-                "expected_bundle_id": "com.nckrtl.conn",
+                "bundle": invalid_target,
+                "expected_bundle_id": "com.example.acme",
                 "release_version": "1.0.0",
                 "source_commit": SAMPLE_COMMIT,
                 "input": {
@@ -3288,7 +3951,7 @@ mod tests {
             });
             assert!(
                 serde_json::from_value::<AppSignOrder>(wire).is_err(),
-                "bundle {out_of_scope} must be rejected"
+                "bundle {invalid_target:?} must be rejected"
             );
         }
 
@@ -3338,10 +4001,10 @@ mod tests {
     fn receipt_round_trips() {
         let order = station_order();
         let receipt = AppSignReceipt {
-            bundle: ApprovedBundle::Station,
+            bundle: ApprovedBundle::Station.into(),
             bundle_id: "com.nckrtl.conn-server".into(),
             team_id: TEST_TEAM_ID.into(),
-            signed_helpers: vec![ApprovedHelper::FactoryPortal],
+            signed_helpers: vec![ApprovedHelper::FactoryPortal.into()],
             signed_cef_runtime: None,
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
             bytes: 123_456,
@@ -3383,10 +4046,10 @@ mod tests {
         // Commander receipt requires matching signed_cef_runtime.
         let cmd_order = commander_order();
         let cmd_receipt = AppSignReceipt {
-            bundle: ApprovedBundle::ConnGpui,
+            bundle: ApprovedBundle::ConnGpui.into(),
             bundle_id: "com.nckrtl.conn".into(),
             team_id: TEST_TEAM_ID.into(),
-            signed_helpers: commander_helpers(),
+            signed_helpers: wrap_helpers(&commander_helpers()),
             signed_cef_runtime: Some(sample_signed_cef_binding()),
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
             bytes: 234_567,
@@ -3418,11 +4081,11 @@ mod tests {
 
         // Nested CEF host receipts validate only against a nested order, never across layouts.
         let nested_order = AppSignOrder {
-            helpers: COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
+            helpers: wrap_helpers(COMMANDER_NESTED_CEF_HOST_HELPERS),
             ..cmd_order.clone()
         };
         let nested_receipt = AppSignReceipt {
-            signed_helpers: COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
+            signed_helpers: wrap_helpers(COMMANDER_NESTED_CEF_HOST_HELPERS),
             ..cmd_receipt.clone()
         };
         nested_receipt
@@ -3443,12 +4106,12 @@ mod tests {
         let layouts = ApprovedBundle::ConnGpui.helper_layouts();
         for &order_layout in layouts {
             let order = AppSignOrder {
-                helpers: order_layout.to_vec(),
+                helpers: wrap_helpers(order_layout),
                 ..cmd_order.clone()
             };
             for &receipt_layout in layouts {
                 let receipt = AppSignReceipt {
-                    signed_helpers: receipt_layout.to_vec(),
+                    signed_helpers: wrap_helpers(receipt_layout),
                     ..cmd_receipt.clone()
                 };
                 assert_eq!(
@@ -3461,7 +4124,9 @@ mod tests {
             }
         }
         let mixed_order = AppSignOrder {
-            helpers: [COMMANDER_FLAT_CEF_HELPERS, &[ApprovedHelper::ConnCefHost]].concat(),
+            helpers: wrap_helpers(
+                &[COMMANDER_FLAT_CEF_HELPERS, &[ApprovedHelper::ConnCefHost]].concat(),
+            ),
             ..cmd_order.clone()
         };
         assert!(mixed_order.validate().is_err());
@@ -3494,7 +4159,7 @@ mod tests {
 
     fn darwin_technician_order() -> BinarySignOrder {
         BinarySignOrder {
-            binary: ApprovedBinary::DarwinTechnician,
+            binary: ApprovedBinary::DarwinTechnician.into(),
             expected_identifier: ORBIT_AGENT_IDENTIFIER.into(),
             source_commit: SAMPLE_COMMIT.into(),
             input: InputArchive {
@@ -3699,9 +4364,9 @@ mod tests {
         bad_len.input.bytes = CEF_UPSTREAM_BYTES - 1;
         assert!(bad_len.validate().is_err());
 
-        for out_of_scope in ["orbit_app", "station", "orbit-agent", "commander"] {
+        for invalid_binary in ["", "../escape", "UPPER", "a..b"] {
             let wire = json!({
-                "binary": out_of_scope,
+                "binary": invalid_binary,
                 "expected_identifier": ORBIT_AGENT_IDENTIFIER,
                 "source_commit": SAMPLE_COMMIT,
                 "input": {
@@ -3713,7 +4378,7 @@ mod tests {
             });
             assert!(
                 serde_json::from_value::<SignOrder>(wire).is_err(),
-                "binary {out_of_scope} must be rejected"
+                "binary {invalid_binary:?} must be rejected"
             );
         }
 
@@ -3782,7 +4447,7 @@ mod tests {
         let order = darwin_technician_order();
         let bin_sha = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
         let receipt = BinarySignReceipt {
-            binary: ApprovedBinary::DarwinTechnician,
+            binary: ApprovedBinary::DarwinTechnician.into(),
             binary_name: ORBIT_AGENT_BINARY_NAME.into(),
             identifier: ORBIT_AGENT_IDENTIFIER.into(),
             team_id: TEST_TEAM_ID.into(),
@@ -3961,7 +4626,7 @@ mod tests {
 
     fn orbit_agent_order() -> AppSignOrder {
         AppSignOrder {
-            bundle: ApprovedBundle::OrbitAgent,
+            bundle: ApprovedBundle::OrbitAgent.into(),
             helpers: Vec::new(),
             expected_bundle_id: ORBIT_AGENT_IDENTIFIER.into(),
             release_version: "1.2.3".into(),
@@ -4022,7 +4687,7 @@ mod tests {
         assert!(wrong_id.validate().is_err());
 
         let mut with_helper = order.clone();
-        with_helper.helpers = vec![ApprovedHelper::ConnBrowserPanel];
+        with_helper.helpers = vec![ApprovedHelper::ConnBrowserPanel.into()];
         assert!(with_helper.validate().is_err());
 
         let mut with_cef = order.clone();
@@ -4030,7 +4695,7 @@ mod tests {
         assert!(with_cef.validate().is_err());
 
         let receipt = AppSignReceipt {
-            bundle: ApprovedBundle::OrbitAgent,
+            bundle: ApprovedBundle::OrbitAgent.into(),
             bundle_id: ORBIT_AGENT_IDENTIFIER.into(),
             team_id: TEST_TEAM_ID.into(),
             signed_helpers: Vec::new(),
@@ -4088,5 +4753,125 @@ mod tests {
                 .validate_against(&order, "orbit-out-signer-mac", Some(TEST_TEAM_ID))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn target_id_and_custom_sign_orders_round_trip_and_validate() {
+        for valid in ["a", "acme-app", "acme_cli.v2", "0app-1.2_3"] {
+            let tid = TargetId::parse(valid).expect("valid target_id");
+            assert_eq!(tid.as_str(), valid);
+            tid.validate().expect("validate ok");
+            let wire = serde_json::to_value(&tid).expect("serialize");
+            assert_eq!(wire, json!(valid));
+            let back: TargetId = serde_json::from_value(wire).expect("deserialize");
+            assert_eq!(back, tid);
+        }
+        let max_len = "a".repeat(64);
+        assert!(TargetId::parse(&max_len).is_some());
+        let too_long = "a".repeat(65);
+        for invalid in [
+            "",
+            "-lead-dash",
+            ".lead-dot",
+            "_lead-under",
+            "UpperCase",
+            "a..b",
+            "../escape",
+            "has/slash",
+            "has space",
+            too_long.as_str(),
+        ] {
+            assert!(
+                TargetId::parse(invalid).is_none(),
+                "invalid target_id {invalid:?} must be rejected"
+            );
+            assert!(serde_json::from_value::<TargetId>(json!(invalid)).is_err());
+        }
+
+        // Custom .app bundle order + receipt.
+        let order = AppSignOrder {
+            bundle: SignBundleTarget::parse("acme-app").expect("custom bundle"),
+            helpers: vec![
+                SignHelperTarget::parse("acme-helper").expect("custom helper"),
+                SignHelperTarget::parse("acme-ext").expect("custom ext"),
+            ],
+            expected_bundle_id: "com.example.acme".into(),
+            release_version: "2.1.0".into(),
+            source_commit: SAMPLE_COMMIT.into(),
+            signed_cef_runtime: None,
+            input: InputArchive {
+                object: ObjectKey::parse("sign-in-00000010").expect("key"),
+                sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
+                bytes: 4096,
+            },
+            output_object: ObjectKey::parse("sign-out-0000010").expect("key"),
+        };
+        order.validate().expect("custom app order valid");
+        let wire = serde_json::to_value(&order).expect("serialize");
+        assert_eq!(wire["bundle"], json!("acme-app"));
+        assert_eq!(wire["helpers"], json!(["acme-helper", "acme-ext"]));
+        let decoded: SignOrder = serde_json::from_value(wire).expect("deserialize SignOrder");
+        assert_eq!(decoded, SignOrder::App(order.clone()));
+
+        let receipt = AppSignReceipt {
+            bundle: order.bundle.clone(),
+            bundle_id: "com.example.acme".into(),
+            team_id: "TEAM123456".into(),
+            signed_helpers: order.helpers.clone(),
+            signed_cef_runtime: None,
+            sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
+            bytes: 8192,
+            output: OutputObjectRef {
+                bucket: "orbit-out-signing-mac".into(),
+                object: order.output_object.clone(),
+            },
+        };
+        receipt
+            .validate_against(&order, "orbit-out-signing-mac", Some("TEAM123456"))
+            .expect("custom app receipt valid");
+
+        // Duplicate helper rejected.
+        let mut dup_order = order.clone();
+        dup_order
+            .helpers
+            .push(SignHelperTarget::parse("acme-helper").unwrap());
+        assert!(dup_order.validate().is_err());
+
+        // Custom standalone binary order + receipt.
+        let bin_order = BinarySignOrder {
+            binary: SignBinaryTarget::parse("acme-cli").expect("custom binary"),
+            expected_identifier: "com.example.acme-cli".into(),
+            source_commit: SAMPLE_COMMIT.into(),
+            input: InputArchive {
+                object: ObjectKey::parse("sign-in-00000011").expect("key"),
+                sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
+                bytes: 2048,
+            },
+            output_object: ObjectKey::parse("sign-out-0000011").expect("key"),
+        };
+        bin_order.validate().expect("custom binary order valid");
+        let bin_wire = serde_json::to_value(&bin_order).expect("serialize");
+        assert_eq!(bin_wire["binary"], json!("acme-cli"));
+        let decoded_bin: SignOrder = serde_json::from_value(bin_wire).expect("deserialize");
+        assert_eq!(decoded_bin, SignOrder::Binary(bin_order.clone()));
+
+        let bin_receipt = BinarySignReceipt {
+            binary: bin_order.binary.clone(),
+            binary_name: "acme-cli".into(),
+            identifier: "com.example.acme-cli".into(),
+            team_id: "TEAM123456".into(),
+            source_commit: SAMPLE_COMMIT.into(),
+            binary_sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
+            binary_bytes: 1024,
+            sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
+            bytes: 2048,
+            output: OutputObjectRef {
+                bucket: "orbit-out-signing-mac".into(),
+                object: bin_order.output_object.clone(),
+            },
+        };
+        bin_receipt
+            .validate_against(&bin_order, "orbit-out-signing-mac", Some("TEAM123456"))
+            .expect("custom binary receipt valid");
     }
 }

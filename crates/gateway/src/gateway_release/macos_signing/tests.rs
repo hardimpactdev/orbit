@@ -193,6 +193,8 @@ async fn seed_mini(gateway: &AppState, agent: &Agent) {
             known_roles: None,
             capabilities: vec![MACOS_APP_SIGN_CAPABILITY.into()],
             apple_signing_team_id: Some(TRUSTED_TEAM_ID.into()),
+            apple_signing_targets: Vec::new(),
+            app_install_targets: Vec::new(),
         },
     );
 }

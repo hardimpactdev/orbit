@@ -2187,6 +2187,8 @@ fn applied_report(
         seq: 0,
         extra_capabilities: Vec::new(),
         apple_signing_team_id: None,
+        apple_signing_targets: Vec::new(),
+        app_install_targets: Vec::new(),
         node: node.into(),
         observed_at: Utc::now(),
         tool_names: Default::default(),
