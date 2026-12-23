@@ -8,4 +8,4 @@ WebSocket and HTTP RPC transport talking to `conn-server` (`apps/server`).
 
 ## Screen sessions
 
-The Instance client verifies the Remote Control descriptor and uses the same address for the authenticated WebSocket and optional UDP video. The [transport contract](../../../contracts/screen-transport/src/lib.rs) defines negotiation, packet layout and feedback. Both carriers deliver ordered `ScreenClientEvent` values through the same bounded queue. The host screen client uses Conn Server’s WebSocket alone.
+For both VMs and host Macs, the client verifies the Remote Control descriptor and uses the same address for the authenticated WebSocket and optional UDP video. The [transport contract](../../../contracts/screen-transport/src/lib.rs) defines negotiation, packet layout and feedback. Both carriers deliver ordered `ScreenClientEvent` values through the same bounded queue.

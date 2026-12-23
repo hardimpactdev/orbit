@@ -663,9 +663,8 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
             root,
             cli,
             version,
-            sha256,
-            ..
-        } => orbit_agent::provider_cli::installed(Path::new(root), *cli, version, sha256),
+            archive,
+        } => orbit_agent::provider_cli::installed(Path::new(root), *cli, version, &archive.sha256),
         Step::RuntimeStation { root, id, .. } => {
             super::runtime::station_installed(Path::new(root), id)
         }

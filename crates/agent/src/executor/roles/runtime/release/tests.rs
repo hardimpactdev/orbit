@@ -3,6 +3,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::path::PathBuf;
 use std::process::Command;
 
+use super::super::tests::fixture_download;
 use super::*;
 use crate::executor::roles::runtime::{MBREGEX_PROBE, PHP_DEFINITION, PhpBuild};
 use crate::executor::roles::{Step, pins, runner};
@@ -144,7 +145,7 @@ fn php_is_checked_in_its_staging_folder_published_once_and_checked_again() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let root = dir.join("opt/orbit-runtime");
-    let archive = php_archive(dir, "php.tar.gz", None);
+    let archive = fixture_download(&php_archive(dir, "php.tar.gz", None));
     let php = FakePhp::new("8.5.13");
     // An interrupted run left a staging folder behind.
     write_exec(&root.join("php/.8.5.13.stage/bin/php"), "partial");
@@ -169,7 +170,8 @@ fn php_is_checked_in_its_staging_folder_published_once_and_checked_again() {
     assert_eq!(mode(&release.join("build.json")), 0o644);
     assert_sealed(&release);
 
-    // A repeat changes nothing and checks the published build again.
+    // A repeat checks the published build again without its archive.
+    fs::remove_file(&archive.dest).unwrap();
     assert_eq!(
         install(Language::Php, &root, MINOR, "8.5.13", &archive, &php),
         Ok(false)
@@ -192,7 +194,7 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
         &root,
         MINOR,
         "8.5.13",
-        &good,
+        &fixture_download(&good),
         &FakePhp::new("8.5.13"),
     )
     .unwrap();
@@ -231,7 +233,7 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             "8.5.14",
-            archive,
+            &fixture_download(archive),
             &FakePhp::new(reports),
         )
         .expect_err(why);
@@ -244,7 +246,7 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             "7.0",
             "7.0.1",
-            &good,
+            &fixture_download(&good),
             &FakePhp::new("7.0.1")
         )
         .is_err(),
@@ -256,7 +258,7 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             "../8.5.14",
-            &good,
+            &fixture_download(&good),
             &FakePhp::new("8.5.14")
         )
         .is_err()
@@ -267,7 +269,7 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             ".8.5.14",
-            &good,
+            &fixture_download(&good),
             &FakePhp::new("8.5.14")
         )
         .is_err()
@@ -279,7 +281,7 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             "8.5.15",
-            &good,
+            &fixture_download(&good),
             &FakePhp::new("8.5.15")
         )
         .is_err()
@@ -294,7 +296,7 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             "8.5.14",
-            &good,
+            &fixture_download(&good),
             &FakePhp::new("8.5.14")
         ),
         Ok(true)
@@ -316,7 +318,7 @@ fn php_refusals_leave_the_live_release_and_no_staging_folder() {
             &root,
             MINOR,
             "8.5.14",
-            &good,
+            &fixture_download(&good),
             &FakePhp::new("8.5.14")
         )
         .is_err()
@@ -393,7 +395,7 @@ fn bun_step(root: &Path, version: &str, archive: &Path) -> Step {
         root: root.to_str().unwrap().to_owned(),
         minor: "1.4".to_owned(),
         version: version.to_owned(),
-        archive: archive.to_str().unwrap().to_owned(),
+        archive: fixture_download(archive),
     }
 }
 
@@ -566,7 +568,7 @@ fn real_pinned_php_and_bun_install_as_root_through_the_runner() {
                 root: r.to_owned(),
                 minor: pin.minor.to_owned(),
                 version: pin.version.to_owned(),
-                archive: archive.to_str().unwrap().to_owned(),
+                archive: fixture_download(&archive),
             },
             Step::Link {
                 path: format!("{r}/{}/{}", language.folder(), pin.minor),

@@ -1,4 +1,4 @@
-//! Connected Conn Servers all advertise a usable screen. Only Node connections may be probed.
+//! Only the Hub supplies screen rows, even when connected Conn Servers offer usable screens.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,7 +10,8 @@ use conn_desktop::orbit::{
     gateway::BoxFuture,
 };
 use conn_state::RightPanelTab;
-use gpui_kit::{MouseButton, TestAppContext};
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{AnyWindowHandle, AppContext as _, MouseButton, TestAppContext};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -51,7 +52,6 @@ impl Server {
                     json!({"environmentId":env})
                 } else if head.starts_with("get /api/screen/") {
                     count.fetch_add(1, Ordering::SeqCst);
-                    assert!(head.contains("authorization: bearer test-token"));
                     json!({"available":true, "enabled":true})
                 } else {
                     json!({})
@@ -130,6 +130,21 @@ fn wait_until(cx: &mut TestAppContext, mut ready: impl FnMut(&mut TestAppContext
     }
 }
 
+fn mini_rows(cx: &mut TestAppContext, window: AnyWindowHandle) -> usize {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .elements()
+            .into_iter()
+            .filter(|row| {
+                row.label()
+                    .is_some_and(|label| label.starts_with("Open mini screen"))
+            })
+            .count()
+    })
+    .expect("Devices frame")
+}
+
 #[gpui_kit::test]
 fn hub_host_device_row_needs_no_connection_or_vm_and_coexists_with_both(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
@@ -149,7 +164,7 @@ fn hub_host_device_row_needs_no_connection_or_vm_and_coexists_with_both(cx: &mut
     });
     wait_until(cx, |cx| labelled(cx, window, "Open mini screen"));
     assert!(!labelled(cx, window, "Open opted-out screen"));
-    assert!(!labelled(cx, window, "Open mini screen via Conn Server"));
+    assert_eq!(mini_rows(cx, window), 1);
     assert!(!labelled(cx, window, "Open task-42 screen"));
 
     let mini = Server::new("mini-config");
@@ -163,23 +178,29 @@ fn hub_host_device_row_needs_no_connection_or_vm_and_coexists_with_both(cx: &mut
         })
     });
     wait_until(cx, |cx| {
-        labelled(cx, window, "Open mini screen via Conn Server")
+        cx.read(|cx| app.read(cx).linked_connected_for_test("mini"))
     });
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_tab(RightPanelTab::Device, cx)
+        })
+    });
+    wait_until(cx, |cx| labelled(cx, window, "Open task-42 screen"));
+    assert_eq!(mini_rows(cx, window), 1);
     assert!(labelled(cx, window, "Open mini screen"));
-    assert!(labelled(cx, window, "Open task-42 screen"));
     assert!(!labelled(cx, window, "Open opted-out screen"));
-    assert_eq!(mini.screens.load(Ordering::SeqCst), 1);
+    assert_eq!(mini.screens.load(Ordering::SeqCst), 0);
     click_row(cx, window, "Open mini screen", MouseButton::Left);
     wait_until(cx, |cx| labelled(cx, window, "access removed"));
     assert_eq!(
         mini.screens.load(Ordering::SeqCst),
-        1,
+        0,
         "no fallback on denial"
     );
 }
 
 #[gpui_kit::test]
-fn device_lists_a_connected_node_without_hub_inventory_and_beside_a_vm(cx: &mut TestAppContext) {
+fn device_ignores_connected_servers_until_hub_supplies_screens(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (window, app) = mount_app(cx);
     let mini = Server::new("mini-config");
@@ -214,10 +235,9 @@ fn device_lists_a_connected_node_without_hub_inventory_and_beside_a_vm(cx: &mut 
             app.select_right_panel_tab(RightPanelTab::Device, cx)
         })
     });
-    wait_until(cx, |cx| {
-        labelled(cx, window, "Open mini screen via Conn Server")
-    });
-    assert_eq!(mini.screens.load(Ordering::SeqCst), 1);
+    cx.run_until_parked();
+    assert_eq!(mini_rows(cx, window), 0);
+    assert_eq!(mini.screens.load(Ordering::SeqCst), 0);
     assert_eq!(factory.screens.load(Ordering::SeqCst), 0);
 
     let hub = OrbitFleetClient::new(Arc::new(Hub));
@@ -231,7 +251,7 @@ fn device_lists_a_connected_node_without_hub_inventory_and_beside_a_vm(cx: &mut 
         })
     });
     // The test app has inventory but no Hub client until we install it below.
-    assert!(labelled(cx, window, "Open mini screen via Conn Server"));
+    assert_eq!(mini_rows(cx, window), 0);
     assert!(!labelled(cx, window, "Open task-42 screen"));
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -241,7 +261,7 @@ fn device_lists_a_connected_node_without_hub_inventory_and_beside_a_vm(cx: &mut 
         })
     });
     wait_until(cx, |cx| labelled(cx, window, "Open task-42 screen"));
-    assert!(labelled(cx, window, "Open mini screen via Conn Server"));
+    assert_eq!(mini_rows(cx, window), 1);
     assert_eq!(factory.screens.load(Ordering::SeqCst), 0);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -252,9 +272,13 @@ fn device_lists_a_connected_node_without_hub_inventory_and_beside_a_vm(cx: &mut 
             );
         })
     });
-    wait_until(cx, |cx| {
-        !labelled(cx, window, "Open mini screen via Conn Server")
-    });
+    cx.run_until_parked();
+    assert_eq!(
+        mini_rows(cx, window),
+        1,
+        "Hub row survives a Conn reconnect"
+    );
+    assert_eq!(mini.screens.load(Ordering::SeqCst), 0);
     assert!(labelled(cx, window, "Open task-42 screen"));
     click_row(cx, window, "Open task-42 screen", MouseButton::Left);
     wait_until(cx, |cx| labelled(cx, window, "access removed"));
@@ -266,7 +290,7 @@ fn device_lists_a_connected_node_without_hub_inventory_and_beside_a_vm(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn device_only_probes_a_primary_server_identified_as_a_node(cx: &mut TestAppContext) {
+fn device_never_probes_the_primary_server_even_when_it_is_a_node(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (window, app) = mount_app(cx);
     let server = Server::new("configured");
@@ -290,13 +314,7 @@ fn device_only_probes_a_primary_server_identified_as_a_node(cx: &mut TestAppCont
             })
         });
         cx.run_until_parked();
+        assert_eq!(mini_rows(cx, window), 0);
+        assert_eq!(server.screens.load(Ordering::SeqCst), 0);
     }
-    wait_until(cx, |cx| {
-        labelled(cx, window, "Open mini screen via Conn Server")
-    });
-    assert_eq!(
-        server.screens.load(Ordering::SeqCst),
-        1,
-        "only the Node was probed"
-    );
 }

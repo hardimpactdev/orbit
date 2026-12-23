@@ -26,7 +26,7 @@
 //! view says so with a distributed notification, and taps the chord the Annotator hands back on
 //! the VM ([`super::vm_hotkey`]).
 //!
-//! The viewer closes when its target leaves the Hub’s ready list or its held connection changes.
+//! The viewer closes when its target leaves the Hub’s ready list.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -61,10 +61,9 @@ use super::ui::{
 };
 use super::vm_hotkey::{FORWARD_NOTIFICATION, FocusAnnouncer, FocusGate};
 use super::vm_stream::{
-    HeldKeys, HostScreenCandidate, KeyRoute, RESIZE_DEBOUNCE, ScreenTarget, VmConfig,
-    VmDisplayMode, VmEvent, VmFrame, VmHello, VmStatus, VmStreamHandle, clipboard_payload,
-    configure_message, dynamic_size, input_epoch, is_resize, is_stale_frame, mods_of,
-    probe_candidates, route_key_down, start_vm_stream,
+    HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenTarget, VmConfig, VmDisplayMode, VmEvent, VmFrame,
+    VmHello, VmStatus, VmStreamHandle, clipboard_payload, configure_message, dynamic_size,
+    input_epoch, is_resize, is_stale_frame, mods_of, route_key_down, start_vm_stream,
 };
 use super::vm_stream_stats::{FrameStamp, REPORT_INTERVAL, VmStreamStats};
 
@@ -77,9 +76,6 @@ const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The Virtual Machines list and the open VM screen, kept on [`DevicePanel`].
 pub(super) struct VmState {
-    /// Connected Nodes, including ones whose screen is off.
-    hosts: Vec<HostScreenCandidate>,
-    pub(super) probe_gen: u64,
     entries: Vec<ScreenTarget>,
     /// Set when the user clicked "Find VMs" or "Refresh", so an empty result ends in a visible
     /// "No Mac VMs found on your nodes" state instead of disappearing silently.
@@ -180,8 +176,6 @@ impl VmState {
             })
         });
         Self {
-            hosts: Vec::new(),
-            probe_gen: 0,
             entries: Vec::new(),
             searched: false,
             selected: None,
@@ -226,22 +220,6 @@ impl VmState {
     fn sort_entries(&mut self) {
         self.entries
             .sort_by_cached_key(|c| (!c.current(), c.label().to_ascii_lowercase()));
-    }
-
-    pub(super) fn apply_probe(&mut self, generation: u64, usable: &[String]) -> bool {
-        if self.probe_gen != generation {
-            return false;
-        }
-        self.entries.retain(|c| !matches!(c, ScreenTarget::Host(_)));
-        self.entries.extend(
-            self.hosts
-                .iter()
-                .filter(|host| usable.contains(&host.environment_id))
-                .cloned()
-                .map(ScreenTarget::Host),
-        );
-        self.sort_entries();
-        true
     }
 
     /// Forget local input when focus or the socket goes away. Dropping the timer also
@@ -299,13 +277,13 @@ const fn screen_button(button: MouseButton) -> Option<ScreenButton> {
 }
 
 impl DevicePanel {
-    /// Publish Hub rows immediately. Only Conn Server rows need a status probe.
+    /// Replace the list of ready Hub screens and close a viewer whose target disappeared.
     pub fn set_screen_candidates(
         &mut self,
         candidates: Vec<impl Into<ScreenTarget>>,
         cx: &mut Context<'_, Self>,
     ) {
-        let mut candidates: Vec<_> = candidates.into_iter().map(Into::into).collect();
+        let candidates: Vec<_> = candidates.into_iter().map(Into::into).collect();
         if let Some(selected) = &self.vm.selected {
             if let Some(updated) = candidates.iter().find(|c| c.same_target(selected)) {
                 self.vm.selected = Some(updated.clone());
@@ -313,47 +291,9 @@ impl DevicePanel {
                 self.vm_close(cx);
             }
         }
-        let mut hosts = Vec::new();
-        candidates.retain(|candidate| match candidate {
-            ScreenTarget::Instance(_) | ScreenTarget::Node { .. } => true,
-            ScreenTarget::Host(host) => {
-                hosts.push(host.clone());
-                self.vm.entries.iter().any(|old| old.same_target(candidate))
-            }
-        });
-        let changed = hosts.len() != self.vm.hosts.len()
-            || self
-                .vm
-                .hosts
-                .iter()
-                .any(|old| !hosts.iter().any(|new| new.same_target(old)));
         self.vm.entries = candidates;
         self.vm.sort_entries();
-        self.vm.hosts = hosts;
-        if changed {
-            self.vm_probe(cx);
-        }
         cx.notify();
-    }
-
-    /// Invalidate outstanding probes even while hidden. A late reply must never
-    /// bring back a disconnected Node or replace a more recent Hub snapshot.
-    fn vm_probe(&mut self, cx: &mut Context<'_, Self>) {
-        self.vm.probe_gen = self.vm.probe_gen.wrapping_add(1);
-        if !self.visible || self.vm.hosts.is_empty() {
-            return;
-        }
-        let generation = self.vm.probe_gen;
-        let hosts = self.vm.hosts.clone();
-        cx.spawn(async move |this, cx| {
-            let usable = probe_candidates(hosts).await;
-            let _ = this.update(cx, |panel, cx| {
-                if panel.vm.apply_probe(generation, &usable) {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     pub(crate) fn vm_find(&mut self, cx: &mut Context<'_, Self>) {
@@ -363,9 +303,6 @@ impl DevicePanel {
     }
 
     pub(super) fn vm_visibility_changed(&mut self, cx: &mut Context<'_, Self>) {
-        if self.visible && self.vm.selected.is_none() {
-            self.vm_probe(cx);
-        }
         if !self.visible {
             self.vm.searched = false;
         }
@@ -1109,12 +1046,8 @@ impl DevicePanel {
             let source = match candidate {
                 ScreenTarget::Instance(vm) => vm.host.as_deref().unwrap_or("Orbit"),
                 ScreenTarget::Node { .. } => "Hub",
-                ScreenTarget::Host(_) => "via Conn Server",
             };
-            let mut action = format!("Open {} screen", candidate.label());
-            if matches!(candidate, ScreenTarget::Host(_)) {
-                action.push_str(" via Conn Server");
-            }
+            let action = format!("Open {} screen", candidate.label());
             let mut subtitle = vec![source.to_owned()];
             if candidate.current() {
                 subtitle.push("this thread".to_owned());

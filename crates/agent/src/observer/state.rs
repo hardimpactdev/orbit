@@ -45,6 +45,7 @@ use orbit_agent_tools::agent_install::runtime;
 const STATE_INTERVAL: Duration = Duration::from_secs(STATE_INTERVAL_SECS);
 const HEARTBEAT: Duration = Duration::from_secs(HEARTBEAT_INTERVAL_SECS);
 const REBOOT_MARKER: &str = "/var/run/reboot-required";
+pub(crate) const RUNTIME_PARTS_DRIFT: &str = "reclaim runtime downloads";
 /// How long after a read whose state was published the same state is published again: the last heartbeat tick before
 /// [`STATE_INTERVAL`] passes.
 const KEEPALIVE: Duration = STATE_INTERVAL.saturating_sub(HEARTBEAT);
@@ -87,7 +88,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         packages.keys().cloned().collect(),
         &plans.iter().map(|(_, p)| p.as_slice()).collect::<Vec<_>>(),
     );
-    let roles = plans
+    let mut roles: BTreeMap<_, _> = plans
         .iter()
         .map(|(r, steps)| {
             let state = RoleState {
@@ -100,8 +101,21 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         .collect();
     let (station, mut station_observation) =
         observe_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref());
-    station_observation.provider_cli_pending =
-        crate::executor::providers::Host::live(s).needs_work();
+    let host = crate::executor::providers::Host::live(s);
+    station_observation.provider_cli_pending = host.needs_work();
+    // A run can stop after writing the role mark but before reclaiming downloads.
+    // Without a host Conn service only an app role can request that cleanup.
+    let apps = ["app-dev", "app-prod"];
+    if !station_observation.provider_cli_pending
+        && apps.iter().any(|name| roles.contains_key(*name))
+        && host.has_disposable_parts()
+    {
+        for name in apps {
+            if let Some(role) = roles.get_mut(name) {
+                role.drift.push(RUNTIME_PARTS_DRIFT.into());
+            }
+        }
+    }
     NodeState {
         apt_auto_upgrades_disabled: Some(crate::host_maintenance::apt_auto_upgrades_disabled()),
         fleet_root_ca_sha256: Some(fleet_root_ca::observed_sha256(&Files::system(), &s.prefix)),

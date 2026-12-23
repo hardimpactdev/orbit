@@ -68,7 +68,7 @@ pub(in crate::executor::roles) fn install(
     root: &Path,
     minor: &str,
     version: &str,
-    archive: &Path,
+    archive: &super::Download,
     system: &impl System,
 ) -> Result<bool, String> {
     let label = language.label();
@@ -93,6 +93,7 @@ pub(in crate::executor::roles) fn install(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(io("read", error)),
     }
+    let archive = archive.obtain()?;
     let stage = Staged::new(&dir).map_err(|e| io("stage", e))?;
     match language {
         Language::Php => {
