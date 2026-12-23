@@ -30,7 +30,7 @@ on:
       - docs/flows/instance/transfer.mmd
   push:
     branches: [main]
-    paths: &inputs
+    paths:
       - crates/**
       - Cargo.toml
       - Cargo.lock
