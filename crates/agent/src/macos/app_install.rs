@@ -1010,6 +1010,70 @@ impl SystemBundleVerifier {
     }
 }
 
+/// Maximum raw `Contents/Info.plist` size accepted before invoking `plutil` (1 MiB).
+const MAX_INFO_PLIST_BYTES: u64 = 1024 * 1024;
+
+/// Opens `Contents/Info.plist` safely (`O_NOFOLLOW | O_CLOEXEC`, bounded `<= 1 MiB`) and, when the
+/// raw file is not a binary plist (`b"bplist"`), validates its raw UTF-8 XML with
+/// [`parse_top_level_plist_values`] BEFORE `plutil` runs so `plutil` can never silently strip
+/// `<!ENTITY>` declarations or deduplicate duplicate `<key>` entries.
+fn validate_raw_info_plist_before_plutil(plist_path: &Path) -> Result<(), ActionError> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(plist_path)
+        .map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "failed to open Contents/Info.plist as a regular non-symlink file",
+            )
+        })?;
+    let meta = file.metadata().map_err(|_| {
+        ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "failed to inspect Contents/Info.plist metadata",
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "Contents/Info.plist must be a regular file",
+        ));
+    }
+    if meta.len() > MAX_INFO_PLIST_BYTES {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "Contents/Info.plist exceeds maximum allowed size (1 MiB)",
+        ));
+    }
+    let mut raw = Vec::new();
+    file.take(MAX_INFO_PLIST_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|_| {
+            ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "failed to read Contents/Info.plist",
+            )
+        })?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_INFO_PLIST_BYTES {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "Contents/Info.plist exceeds maximum allowed size (1 MiB)",
+        ));
+    }
+    if raw.starts_with(b"bplist") {
+        return Ok(());
+    }
+    let xml = String::from_utf8(raw).map_err(|_| {
+        ActionError::coded(
+            error_code::VERIFY_FAILED,
+            "Contents/Info.plist XML is not valid UTF-8",
+        )
+    })?;
+    parse_top_level_plist_values(&xml).map_err(remap_verify_error)?;
+    Ok(())
+}
+
 impl BundleVerifier for SystemBundleVerifier {
     fn read_info_plist_xml(
         &self,
@@ -1017,6 +1081,7 @@ impl BundleVerifier for SystemBundleVerifier {
         controls: &RunControls,
     ) -> Result<String, ActionError> {
         let plist_path = app_path.join("Contents").join("Info.plist");
+        validate_raw_info_plist_before_plutil(&plist_path)?;
         let plist_str = path_str(&plist_path, error_code::VERIFY_FAILED)?;
         let out = Self::run_fixed(
             PLUTIL_PATH,
@@ -1993,17 +2058,21 @@ fn is_nested_bundle_dir_name(name: &str) -> bool {
 
 /// Returns whether a symlink at `rel_segments` sits inside (or replaces) `Contents/MacOS`,
 /// `Contents/Helpers`, `Contents/PlugIns`, or `Contents/XPCServices` of the outer app or any
-/// nested bundle.
+/// nested bundle (compared ASCII case-insensitively for APFS).
 fn is_forbidden_team_anchor_symlink_location(rel_segments: &[String]) -> bool {
-    if rel_segments.first().map(String::as_str) == Some("Contents") && rel_segments.len() == 1 {
+    if rel_segments
+        .first()
+        .is_some_and(|seg| seg.eq_ignore_ascii_case("Contents"))
+        && rel_segments.len() == 1
+    {
         return true;
     }
     rel_segments.windows(2).any(|pair| {
-        pair[0] == "Contents"
-            && matches!(
-                pair[1].as_str(),
-                "MacOS" | "Helpers" | "PlugIns" | "XPCServices"
-            )
+        pair[0].eq_ignore_ascii_case("Contents")
+            && (pair[1].eq_ignore_ascii_case("MacOS")
+                || pair[1].eq_ignore_ascii_case("Helpers")
+                || pair[1].eq_ignore_ascii_case("PlugIns")
+                || pair[1].eq_ignore_ascii_case("XPCServices"))
     })
 }
 
@@ -10109,5 +10178,194 @@ executable = "acme-pinned"
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn pre_plutil_raw_info_plist_validation_rejects_entity_duplicates_non_utf8_symlinks_and_oversized()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Valid XML plist passes cleanly.
+        let valid_path = tmp.path().join("valid.plist");
+        fs::write(
+            &valid_path,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleExecutable</key><string>acme</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        validate_raw_info_plist_before_plutil(&valid_path).expect("valid XML plist must pass");
+
+        // 2. Binary plist (`bplist00...`) skips raw XML parsing cleanly so plutil can decode it.
+        let bplist_path = tmp.path().join("binary.plist");
+        fs::write(&bplist_path, b"bplist00\x00\x01\x02\x03").unwrap();
+        validate_raw_info_plist_before_plutil(&bplist_path).expect("bplist00 must pass");
+
+        // 3. Duplicate `<key>` (top-level and nested) fails closed BEFORE plutil.
+        for (label, xml) in [
+            (
+                "top-level duplicate key",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleIdentifier</key><string>com.example.evil</string>
+</dict></plist>"#,
+            ),
+            (
+                "nested duplicate key",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>Nested</key><dict>
+    <key>A</key><string>1</string>
+    <key>A</key><string>2</string>
+  </dict>
+</dict></plist>"#,
+            ),
+            (
+                "XML ENTITY declaration",
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist [<!ENTITY xxe "boom">]>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+</dict></plist>"#,
+            ),
+        ] {
+            let path = tmp.path().join("bad.plist");
+            fs::write(&path, xml).unwrap();
+            let err = validate_raw_info_plist_before_plutil(&path)
+                .expect_err(&format!("{label} must fail pre-plutil validation"));
+            assert_eq!(err.code(), error_code::VERIFY_FAILED, "{label}: {err}");
+        }
+
+        // 4. Non-UTF-8 non-bplist bytes fail closed.
+        let non_utf8_path = tmp.path().join("non_utf8.plist");
+        fs::write(&non_utf8_path, [0xff, 0xfe, 0xfd, 0x00, 0x01, 0x02]).unwrap();
+        let err = validate_raw_info_plist_before_plutil(&non_utf8_path)
+            .expect_err("non-UTF-8 non-bplist must fail closed");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+
+        // 5. Oversized file (> 1 MiB) fails closed.
+        let oversized_path = tmp.path().join("oversized.plist");
+        fs::write(
+            &oversized_path,
+            vec![b'a'; usize::try_from(MAX_INFO_PLIST_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        let err = validate_raw_info_plist_before_plutil(&oversized_path)
+            .expect_err("oversized Info.plist must fail closed");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+
+        // 6. Symlinked Info.plist fails closed via O_NOFOLLOW.
+        let link_path = tmp.path().join("symlink.plist");
+        symlink(&valid_path, &link_path).unwrap();
+        let err = validate_raw_info_plist_before_plutil(&link_path)
+            .expect_err("symlinked Info.plist must fail closed");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+    }
+
+    #[test]
+    fn team_anchor_symlink_location_check_is_case_insensitive_for_apfs_including_nested_frameworks()
+    {
+        let segs =
+            |parts: &[&str]| -> Vec<String> { parts.iter().map(|s| (*s).to_owned()).collect() };
+
+        // Mixed-case forbidden outer and nested locations (including nested inside a .framework).
+        for forbidden in [
+            &["contents"][..],
+            &["Contents", "macos", "link"][..],
+            &["contents", "helpers", "link"][..],
+            &["CONTENTS", "PLUGINS", "link"][..],
+            &["Contents", "xpcservices", "link"][..],
+            &[
+                "Contents",
+                "Frameworks",
+                "Foo.framework",
+                "Versions",
+                "A",
+                "Helpers",
+                "Inner.app",
+                "Contents",
+                "macos",
+                "link",
+            ][..],
+            &[
+                "Contents",
+                "Frameworks",
+                "Foo.framework",
+                "Versions",
+                "A",
+                "Inner.app",
+                "contents",
+                "helpers",
+                "link",
+            ][..],
+        ] {
+            assert!(
+                is_forbidden_team_anchor_symlink_location(&segs(forbidden)),
+                "expected forbidden symlink location {forbidden:?}"
+            );
+        }
+
+        // Standard framework symlink remains permitted.
+        assert!(!is_forbidden_team_anchor_symlink_location(&segs(&[
+            "Contents",
+            "Frameworks",
+            "AcmeKit.framework",
+            "Versions",
+            "Current",
+        ])));
+
+        // End-to-end on-disk recursive walk rejects mixed-case `Contents/macos/link` and nested
+        // `.framework/.../Contents/macos/link` symlinks.
+        let tmp = tempfile::tempdir().unwrap();
+        let verifier = FakeVerifier::new(tmp.path().join("Unused.app"));
+
+        let mixed_app = tmp.path().join("MixedCase.app");
+        fs::create_dir_all(mixed_app.join("Contents/macos")).unwrap();
+        fs::create_dir_all(mixed_app.join("Contents/Resources")).unwrap();
+        fs::write(mixed_app.join("Contents/Resources/data.txt"), b"ok").unwrap();
+        symlink(
+            "../Resources/data.txt",
+            mixed_app.join("Contents/macos/link"),
+        )
+        .unwrap();
+        let err = verify_team_anchor_bundle_tree(
+            &mixed_app,
+            TRUSTED_TEAM_ID,
+            &verifier,
+            &RunControls::default(),
+        )
+        .expect_err("mixed-case Contents/macos/link must fail recursive walk");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
+
+        let nested_fw_app = tmp.path().join("NestedFw.app");
+        let inner_macos = nested_fw_app
+            .join("Contents/Frameworks/Foo.framework/Versions/A/Helpers/Inner.app/Contents/macos");
+        let inner_res = nested_fw_app.join(
+            "Contents/Frameworks/Foo.framework/Versions/A/Helpers/Inner.app/Contents/Resources",
+        );
+        fs::create_dir_all(&inner_macos).unwrap();
+        fs::create_dir_all(&inner_res).unwrap();
+        fs::write(inner_res.join("data.txt"), b"ok").unwrap();
+        symlink("../Resources/data.txt", inner_macos.join("link")).unwrap();
+        let mut ids = verifier.custom_identifiers.lock().unwrap();
+        ids.insert(
+            "Foo.framework".to_owned(),
+            "com.example.acme.foo".to_owned(),
+        );
+        ids.insert("Inner.app".to_owned(), "com.example.acme.inner".to_owned());
+        drop(ids);
+        let err = verify_team_anchor_bundle_tree(
+            &nested_fw_app,
+            TRUSTED_TEAM_ID,
+            &verifier,
+            &RunControls::default(),
+        )
+        .expect_err("mixed-case nested framework Contents/macos/link must fail recursive walk");
+        assert_eq!(err.code(), error_code::VERIFY_FAILED);
     }
 }
