@@ -6820,12 +6820,22 @@ fn extract_generic_app_outer_zip_validates_plist_commit_and_rejects_tampering() 
                 .unwrap();
             writer.write_all(b"\xcf\xfa\xed\xfeacme-bin").unwrap();
             for (name, bytes, mode) in extra_entries {
-                let mut eopts = zip::write::SimpleFileOptions::default();
-                if let Some(m) = mode {
-                    eopts = eopts.unix_permissions(*m);
+                if *mode == Some(0o120_777) {
+                    writer
+                        .add_symlink(
+                            *name,
+                            std::str::from_utf8(bytes).unwrap(),
+                            zip::write::SimpleFileOptions::default(),
+                        )
+                        .unwrap();
+                } else {
+                    let mut eopts = zip::write::SimpleFileOptions::default();
+                    if let Some(m) = mode {
+                        eopts = eopts.unix_permissions(*m);
+                    }
+                    writer.start_file(*name, eopts).unwrap();
+                    writer.write_all(bytes).unwrap();
                 }
-                writer.start_file(*name, eopts).unwrap();
-                writer.write_all(bytes).unwrap();
             }
             writer.finish().unwrap();
         }
