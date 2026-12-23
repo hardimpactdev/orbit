@@ -112,14 +112,19 @@ fn engine_thread_qos_control_thread_is_not_user_interactive() {
 #[test]
 fn engine_thread_priority_kernel_distinguishes_interactive_and_background() {
     fn priority(class: qos_class_t) -> EnginePriority {
-        std::thread::spawn(move || {
+        // pthread_join can donate the caller's priority to the background thread.
+        // Under a utility clamp that raises it to the same 20 as the interactive
+        // thread. Collect the kernel reading before joining either thread.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
             // SAFETY: Each test thread sets its own QoS with a valid class and offset.
             let error = unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
             assert_eq!(error, 0, "could not set test thread QoS");
-            read_engine_priority().expect("kernel thread priority")
-        })
-        .join()
-        .unwrap()
+            tx.send(read_engine_priority()).unwrap();
+        });
+        let reading = rx.recv().expect("test thread sent its priority");
+        thread.join().unwrap();
+        reading.expect("kernel thread priority")
     }
 
     let interactive = priority(QOS_CLASS_USER_INTERACTIVE);
