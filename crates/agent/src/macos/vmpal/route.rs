@@ -464,7 +464,7 @@ impl Routes {
             let socket = udp::bind(at, key.instance)?;
             // A parallel test's fork can keep the held socket alive until exec.
             #[cfg(test)]
-            let socket = fake::after_release(|| std::net::UdpSocket::bind(at)).ok()?;
+            let socket = fake::bind_released_udp(at).ok()?;
             Some(config.relay(socket, key.instance, Arc::clone(&self.peers)))
         });
         let task = runtime.spawn(serve_route(listener, forward, stop.clone(), track, udp));
@@ -891,7 +891,7 @@ pub(crate) mod fake {
 
     use std::collections::HashSet;
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
@@ -1384,7 +1384,14 @@ pub(crate) mod fake {
         after_release(|| TcpListener::bind(at))
     }
 
-    pub(super) fn after_release<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    /// As for TCP, rebind the same address after the route has dropped its UDP
+    /// socket and any concurrent fork has released its duplicate.
+    pub(super) fn bind_released_udp(at: impl Into<SocketAddr>) -> std::io::Result<UdpSocket> {
+        let at = at.into();
+        after_release(|| UdpSocket::bind(at))
+    }
+
+    fn after_release<T>(bind: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
         let deadline = std::time::Instant::now() + SOCKET_RELEASE_WAIT;
         loop {
             match bind() {
@@ -1640,14 +1647,14 @@ mod tests {
         let viewer = datagrams();
         let old = test.request(&viewer, at, b"old");
         test.routes.open(key, at).unwrap();
-        let _released = UdpSocket::bind(old).expect("old upstream closed");
+        let _released = bind_released_udp(old).expect("old upstream closed");
         assert!(!test.routes.close_if_generation(key, generation));
         test.wait(7, |p| p.target.is_some() && p.packets == 0);
         let new = test.request(&viewer, at, b"new");
         test.routes.close(7);
         assert!(test.routes.peers.lock().live.is_empty());
-        UdpSocket::bind(new).expect("replacement upstream closed");
-        UdpSocket::bind(at).expect("private UDP endpoint released");
+        bind_released_udp(new).expect("replacement upstream closed");
+        bind_released_udp(at).expect("private UDP endpoint released");
     }
 
     #[test]
@@ -1678,7 +1685,7 @@ mod tests {
         let changed = test.wait(7, |p| p.checks == 3);
         assert_eq!(changed.flows, 0);
         assert!(changed.target.is_none());
-        UdpSocket::bind(upstream).expect("address change closes upstream");
+        bind_released_udp(upstream).expect("address change closes upstream");
         viewer.send_to(b"stale", at).unwrap();
         test.wait(7, |p| p.packets == 4 && p.flows == 0);
         test.routes.close(7);
@@ -1734,7 +1741,8 @@ mod tests {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         ));
         empty(&test.guest);
-        UdpSocket::bind(at).expect("failed relay released the listener");
+        assert!(test.routes.peers.lock().live.is_empty());
+        bind_released_udp(at).expect("failed relay released the listener");
         let mut stream = open_stream(at, TOKEN);
         assert_eq!(echo(&mut stream, b"still TCP"), b"still TCP");
         test.routes.close(7);
@@ -1805,7 +1813,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(peers.lock().live.is_empty());
-        UdpSocket::bind(from).expect("idle socket released");
+        bind_released_udp(from).expect("idle socket released");
     }
 
     #[test]
