@@ -142,7 +142,8 @@ pub(super) enum Red {
 /// trusted feedback does. A head that is still being checked, is green or already had its round starts nothing; one
 /// whose every concrete failing check is red on the base branch too waits for the shared repairs of that branch.
 pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
-    let Some(failing) = failing(&red.ci.runs, &red.ci.statuses, red.checked) else {
+    let runs = red.ci.runs.iter().chain(&red.ci.failed_siblings);
+    let Some(failing) = failing(runs, &red.ci.statuses, red.checked) else {
         return Ok(Red::Not);
     };
     let (host, reviews) = resolve_services().await?;
@@ -340,7 +341,7 @@ async fn published(
 /// The failing checks, once every check run and commit status settled and one failed. On an evicted merge
 /// group a check that never finished fails too.
 pub(super) fn failing<'a>(
-    runs: &'a [CheckRun],
+    runs: impl IntoIterator<Item = &'a CheckRun>,
     statuses: &'a [CommitStatus],
     checked: Checked<'a>,
 ) -> Option<Vec<Failing<'a>>> {
@@ -708,6 +709,43 @@ mod tests {
             red(&repair.runs, &repair.statuses).as_deref(),
             Some("- build (failure)\n- traffic (failure)\n")
         );
+    }
+
+    #[test]
+    fn red_ci_required_siblings_never_gate_or_supply_review_evidence() {
+        use crate::github::RequiredCheck;
+        use crate::pulls::{Ci, REQUIRED_CHECKS};
+
+        let job = |id, name, conclusion| {
+            let mut run = actions(name, conclusion);
+            run.id = Some(id);
+            run.details_url = Some(format!(
+                "https://github.com/acme/shop/actions/runs/10/job/{id}"
+            ));
+            run
+        };
+        for conclusion in ["success", "failure"] {
+            let ci = Ci::from_checks(
+                "acme/shop",
+                "main",
+                Commit::parse(&"a".repeat(40)).unwrap(),
+                vec![
+                    job(1, REQUIRED_CHECKS, conclusion),
+                    job(2, "server", "failure"),
+                ],
+                vec![],
+                &[RequiredCheck {
+                    context: REQUIRED_CHECKS.into(),
+                    app_id: Some(15368),
+                }],
+            );
+            assert_eq!(ci.green, conclusion == "success");
+            assert!(ci.settled());
+            let checks = ci.action_checks().unwrap();
+            assert_eq!(checks.len(), 1);
+            assert!(checks[0].required && checks[0].job == 1);
+            assert_eq!(ci.failed_siblings.is_empty(), ci.green);
+        }
     }
 
     #[test]

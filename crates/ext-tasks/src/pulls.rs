@@ -5,7 +5,10 @@
 //! Every reaction needs only the Tasks extension. Queue admission also needs the Factory's [`TaskMergePolicy`]: the
 //! Project's `auto_merge` and its declared dependency groups.
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+};
 
 use axum::http::StatusCode;
 use futures::future::BoxFuture;
@@ -621,6 +624,8 @@ struct Ci {
     green: bool,
     runs: Vec<CheckRun>,
     statuses: Vec<CommitStatus>,
+    /// Failed siblings explain a required failure, but never gate approval or supply review evidence.
+    failed_siblings: Vec<CheckRun>,
 }
 
 impl Ci {
@@ -697,6 +702,7 @@ impl Ci {
         mut statuses: Vec<CommitStatus>,
         required: &[RequiredCheck],
     ) -> Self {
+        let mut failed_siblings = Vec::new();
         let scope = match required {
             [] if repository.eq_ignore_ascii_case("hardimpactdev/orbit") => {
                 CiScope::AllWithAggregate
@@ -706,7 +712,24 @@ impl Ci {
                 let matches_run = |check: &RequiredCheck, run: &CheckRun| {
                     check.matches(&run.name, run.app.as_ref().map(|app| app.id))
                 };
-                runs.retain(|run| required.iter().any(|check| matches_run(check, run)));
+                let required_run =
+                    |run: &CheckRun| required.iter().any(|check| matches_run(check, run));
+                let failed_workflow = |run: &CheckRun| {
+                    if run.failed() && run.app.as_ref()?.id == GITHUB_ACTIONS_APP_ID {
+                        run.workflow_run()
+                    } else {
+                        None
+                    }
+                };
+                let workflows: BTreeSet<_> = runs
+                    .iter()
+                    .filter(|run| required_run(run))
+                    .filter_map(failed_workflow)
+                    .collect();
+                failed_siblings = runs
+                    .extract_if(.., |run| !required_run(run))
+                    .filter(|run| failed_workflow(run).is_some_and(|id| workflows.contains(&id)))
+                    .collect();
                 statuses.retain(|status| {
                     required
                         .iter()
@@ -721,6 +744,7 @@ impl Ci {
                 }) {
                     runs.clear();
                     statuses.clear();
+                    failed_siblings.clear();
                 }
                 CiScope::Required
             }
@@ -732,6 +756,7 @@ impl Ci {
             green: green_ci(scope, &runs, &statuses),
             runs,
             statuses,
+            failed_siblings,
         }
     }
 }

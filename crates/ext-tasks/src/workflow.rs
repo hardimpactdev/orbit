@@ -1452,7 +1452,7 @@ pub(crate) async fn begin_merge_round(
     let group = tasks::find(task).await?;
     let current = store::workflow(task)
         .await?
-        .ok_or_else(|| store::invalid_record("missing approved task workflow"))?;
+        .ok_or_else(|| store::invalid_record("missing published task workflow"))?;
     let mut next = queue_with(
         &group,
         Role::Implementer,
@@ -1471,6 +1471,13 @@ pub(crate) async fn begin_merge_round(
     }) = &mut next.step
     {
         *id = request_id;
+    }
+    // Retire an unfinished reviewer. The next step ignores observations from
+    // the superseded conversation and the repaired delivery starts a fresh one.
+    if current.review.draft.as_ref().is_some_and(|d| !d.reviewed)
+        && let Step::Agent(active) = &current.step
+    {
+        store::state(active.id, AgentState::Idle).await?;
     }
     next.merge_round = Some(round);
     next.conflict_implementer = Some(implementer);
@@ -1589,7 +1596,9 @@ pub(crate) async fn finish_merge_round(task: i64, published: &Commit) -> HostRes
 #[derive(Debug)]
 pub(crate) struct ConflictView {
     pub round: Option<MergeRound>,
-    /// The approved commit, when the step is `Approved`.
+    /// The checked publication still awaiting the review and CI join or the Ready mutation.
+    pub draft: Option<Commit>,
+    /// The checked publication candidate, including a failed push awaiting retry.
     pub approved: Option<Commit>,
     /// The client request ID of an implementer turn Conn never acknowledged.
     pub unacknowledged: Option<Uuid>,
@@ -1615,6 +1624,11 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
     };
     Ok(Some(ConflictView {
         approved: workflow.publication_candidate().cloned(),
+        draft: workflow
+            .review
+            .draft
+            .filter(|draft| !draft.ready)
+            .map(|draft| draft.head),
         unacknowledged,
         publishing: workflow.publish_operation.is_some(),
         round: workflow.merge_round,

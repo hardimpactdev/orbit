@@ -1,6 +1,6 @@
 # Resolve a confirmed merge conflict on a published task pull request (`task:resolve-conflicts`,
 # POST /api/v1/tasks/{task}/resolve-conflicts and MCP `task-resolve-conflicts`): refuses every task that is not a
-# top-level automated task waiting for review with its approved commit published, before it reads GitHub (including a
+# top-level task with a current checked automated draft or an approved publication, before it reads GitHub (including a
 # running task on its own task Instance and branch), every subtask and every caller without Gateway access. Refusals
 # start no Operation, read nothing from GitHub and change nothing on the task, its Instance, its branch or its agents.
 # Signed push delivery to a task Project (untrusted, duplicate, unrelated and ineligible) runs in
@@ -28,7 +28,7 @@ cases:
     batch: enrolled-nodes
     exclusive: true
     covers:
-      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a task that is not waiting for review with its approved commit published with 409 tasks.merge_round_unavailable, before it reads GitHub"
+      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a task without a current checked automated draft or an approved publication with 409 tasks.merge_round_unavailable, before it reads GitHub"
       - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a task ID that is not a whole number with 422 validation_failed"
       - "POST /api/v1/tasks/{task}/resolve-conflicts refuses an unknown task with 404 not_found"
       - "MCP task-resolve-conflicts returns isError with the same tasks.merge_round_unavailable and not_found refusals"

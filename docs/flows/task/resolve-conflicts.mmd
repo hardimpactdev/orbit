@@ -61,7 +61,7 @@ sequenceDiagram
       %%> - the dispatch record shows the saved turn refused, timed out or lost: the task is flagged `turn_failed` and the turn is still pending with its client request ID
       %%> - the task's own Instance is still active in the task's Project (`409 tasks.instance_unavailable`) and its node is online (`409 tasks.capacity_unavailable`); a sleeping task instance is woken before the turn is sent again
       %%> - no trusted feedback arrived since (`409 tasks.repair_held`)
-      %%> - the pull request is still the task's own, open and not a draft, on the task's branch (`409 tasks.not_published`)
+      %%> - the pull request is still the task's own and open, on the task's branch (`409 tasks.not_published`)
       %%> - its live head is still the round's pinned head and its base is still the expected target branch (`409 tasks.publication_moved`); a base branch that moved past the pinned base is not a refusal: a round whose pinned base was already fetched merges it, and a later event or request checks the new one after this round ends
       %%> - GitHub could not be read: `503 github.unavailable`, and nothing is sent
       alt a check fails
@@ -108,13 +108,13 @@ sequenceDiagram
   else no saved round for this conflict
     G->>D: Check the task<br/>status · approval · holds · Instance
     %%> Checks:
-    %%> - the task is `waiting_for_review` with an checked commit and a recorded publication whose commit is that checked commit, and is not an interactive task still edited before `task:finish` (`409 tasks.merge_round_unavailable`); after `task:finish` an interactive task takes rounds as an automated one
+    %%> - the task is reviewing its published, checked automated draft or is `waiting_for_review` with its approved commit published. An interactive task must have completed `task:finish` (`409 tasks.merge_round_unavailable`)
     %%> - no operator hold: no `needs_attention` flag, no trusted feedback waiting, no red CI, feedback or correction round running (`409 tasks.repair_held`)
     %%> - the task's own active Instance in the task's Project (`409 tasks.instance_unavailable`), on an online node (`409 tasks.capacity_unavailable`); a sleeping or busy task instance is accepted and woken once the round is recorded
     G->>GH: Read the pull request and its base branch<br/>state · draft · author · head · base · mergeable
     %%> Checks:
-    %%> - the pull request is the one the task published, open, not a draft, opened by the Orbit GitHub App on the task's branch (`409 tasks.not_published`)
-    %%> - its live head is the recorded, approved publication, and its base is the expected target branch, the Project's default branch (`409 tasks.publication_moved`)
+    %%> - the pull request is the one the task published, open, opened by the Orbit GitHub App on the task's branch (`409 tasks.not_published`)
+    %%> - a draft must be the current managed draft and must never have reached Ready. The live head must match the recorded publication and the base must be the Project's default branch (`409 tasks.publication_moved`)
     %%> - GitHub's recorded base commit often lags the live tip of that branch: a clean answer computed for an older base counts as unknown, while a conflict found against it still starts a round, pinned to the live tip
     %%> - GitHub could not be read: `503 github.unavailable`, and nothing changes
     alt mergeable unknown
@@ -127,7 +127,7 @@ sequenceDiagram
       G->>D: Record the conflict round<br/>key · pinned head · pinned base · Operation · source
       %%> What it does:
       %%> - only GitHub's explicit `mergeable: false` confirms a conflict
-      %%> - the published head's approval stops admitting a merge in the same transaction: the merge queue refuses the pull request while the round is pending, and the round never queues it (see `task/publish-and-merge`)
+      %%> - the round supersedes the draft and any approval in the same transaction, even if CI has yet to start. Late results for that head cannot mark the repair Ready. The merge queue refuses the pull request while the round is pending, and the round never queues it (see `task/publish-and-merge`)
       %%> - the task moves to `running`; the round is its own piece of work for the review round guard
       G-->>C: 202 Accepted<br/>tasks.resolve_conflicts · outcome started
       %%> Result:

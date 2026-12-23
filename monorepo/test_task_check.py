@@ -430,8 +430,9 @@ class TaskCheckTests(unittest.TestCase):
             vp.write_text("#!/bin/sh\nexit 0\n")
             vp.chmod(0o755)
         launchers = {
-            # Orbit's runtime profile ahead of the system, as the Linux launcher leaves PATH.
-            "linux": [str(self.runtime), "/opt/orbit-runtime/bin", *LINUX_SYSTEM_PATH.split(":")],
+            # The runtime profile precedes the launcher's tool folders and system PATH.
+            "linux": [str(self.runtime), "/opt/orbit-runtime/bin", str(self.home / ".cargo/bin"),
+                      str(self.home / ".bun/bin"), str(self.home / ".local/bin"), *LINUX_SYSTEM_PATH.split(":")],
             # The user's tool folders, then Homebrew ahead of the system, as the Mac's body sets PATH.
             "mac": [*user, "/opt/homebrew/bin", "/opt/homebrew/sbin", *MAC_SYSTEM_PATH.split(":")],
         }

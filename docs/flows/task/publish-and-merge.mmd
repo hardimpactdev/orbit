@@ -44,8 +44,8 @@ sequenceDiagram
       %%> Actions observation:
       %%> - after this record commits, Tasks hints the repository GitHub reported and the published head to Actions observation, which reads that head's jobs now; a rolled-back publication hints nothing, and the hint never delays, fails or retries the publication (see `ci/actions-observe`)
       G->>GH: Refresh live pull request after publication
-      %%> - Read active rulesets and branch protection for the base branch. Draft readiness, merge admission and repairs use only required contexts from their configured Apps. Missing results stay pending. A failed read retries on the next refresh.
-      %%> - With no required contexts, use all check runs and commit statuses.
+      %%> - Read active rulesets and branch protection for the base branch. Treat HTTP 403 or 404 from the rulesets endpoint as no rulesets. Always check branch protection. Only required contexts from their configured Apps decide readiness, admission and when CI has settled. Missing results stay pending. A failed read retries on the next refresh.
+      %%> - For a failed required run, include failing jobs from the same workflow run in diagnostics and repair holds. With no required contexts, use all check runs and commit statuses.
       opt automated task on its own open draft
         G->>I: Start fresh independent review alongside hosted checks
         %%> - If any objective requires_hosted_ci, verify the selected Actions jobs on this head against their latest attempts, including failures.
@@ -114,10 +114,11 @@ sequenceDiagram
     else confirmed merge conflict with the default branch
       Note over G,GH: Default branch push, pull request or check event,<br/>publication or ten-minute reconciliation
       G->>GH: Read the task's pull request<br/>state · head · base · mergeable
-      GH-->>G: mergeable false<br/>for the published, approved head
+      GH-->>G: mergeable false<br/>for the published head
       %%> Checks:
       %%> - only an explicit `mergeable: false` starts a conflict round; a red check alone never does
-      %%> - the repository, Project, pull request, branch, expected target branch, live head and current reviewed publication all match; a stale, duplicate, untrusted or unrelated event, a draft, closed or held pull request, a moved head or retargeted pull request, a missing Instance, an offline node or an operator hold starts nothing (see `task/resolve-conflicts`)
+      %%> - the repository, Project, pull request, branch, expected target branch, live head and current publication all match. A stale, duplicate, untrusted or unrelated event, a closed or held pull request, a moved head or retargeted pull request, a missing Instance, an offline node or an operator hold starts nothing (see `task/resolve-conflicts`)
+      %%> - A confirmed conflict on the current managed draft supersedes that head before waiting for CI or approval. The repaired commit needs its own check, review and green CI.
       %%> - An unknown answer waits for a later event, reconciliation or task:resolve-conflicts.
       %%> - one round per task, pull request, head and base: a racing event or a repeated request finds the saved round
       G->>D: Record a conflict round on the live base tip<br/>pin head and base · see task/resolve-conflicts

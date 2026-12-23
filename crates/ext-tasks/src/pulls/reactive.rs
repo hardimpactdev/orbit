@@ -485,6 +485,13 @@ async fn candidate(
         return Ok(None);
     }
     super::check_direct_merge_base(&**host, project, pull).await?;
+    // GitHub does not start pull_request workflows on a conflicted head.
+    // The conflict handler rechecks the publication and mergeability under the task lock.
+    match pull.mergeable {
+        Some(false) => return Ok(Some(pull.clone())),
+        None => return Ok(None),
+        Some(true) => {}
+    }
     if !draft.needs_evidence && !draft.reviewed && crate::workflow::dispatch_pending(task).await? {
         let _lock = host.lock(TASKS, &task.to_string()).await?;
         if crate::workflow::draft(task).await?.as_ref() == Some(draft)
@@ -537,6 +544,11 @@ async fn candidate(
     {
         return Ok(None);
     }
+    match live.mergeable {
+        Some(false) => return Ok(Some(live)),
+        None => return Ok(None),
+        Some(true) => {}
+    }
     if !ci.green {
         if let Some(failed) = ci.failure() {
             state::record_failure(project, pull.number, head, &failed).await?;
@@ -582,9 +594,6 @@ async fn candidate(
         || !reviews.approved(task, head).await?
     {
         return Ok(None);
-    }
-    if live.mergeable == Some(false) {
-        return Ok(Some(live));
     }
     if let Err(refusal) = super::eligible(reviews, task, repository, &live, Some(&ci)).await {
         if RECORDED.contains(&refusal.code) {

@@ -833,7 +833,7 @@ async fn task_review_boundary_recovery_fences_unrestricted_reviewer(_app: Applic
     );
 }
 
-async fn publish_checked(task: i64, n: u8) -> Commit {
+pub(super) async fn publish_checked(task: i64, n: u8) -> Commit {
     let head = sha(n);
     checked(task, &n.to_string(), &head).await;
     assert!(should_publish(task).await.unwrap());

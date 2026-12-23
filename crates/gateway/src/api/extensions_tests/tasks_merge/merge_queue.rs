@@ -589,7 +589,7 @@ async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_
         let s = state(&app).await;
         let task = webhook::red_ci_task(&s, &github).await;
         managed_draft(task, HEAD, DraftReview::Received).await;
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        mergeable_draft(github.lock().unwrap().pulls.get_mut(&61).unwrap());
         db::sql(
             "UPDATE task_handoffs
             SET receipt=json_remove(receipt,'$.objective_evidence')
@@ -615,6 +615,11 @@ async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_
         .statement()
         .await
         .unwrap();
+        // A complete approval and green CI still wait for GitHub to compute mergeability.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = Value::Null;
+        tick().await;
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
         github.lock().unwrap().push_after_checks = Some(MOVED);
         tick().await;
         assert_eq!(github.lock().unwrap().ready_calls, 0);
@@ -691,7 +696,7 @@ async fn in_flight_ci_joins_the_live_review_and_respects_a_later_human_draft_hol
         let s = state(&app).await;
         let task = webhook::red_ci_task(&s, &github).await;
         managed_draft(task, HEAD, DraftReview::Pending).await;
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        mergeable_draft(github.lock().unwrap().pulls.get_mut(&61).unwrap());
         let queue = app.resolve::<dyn TaskMergeQueue>().await;
         // Two callbacks start before review finishes. Only the first to return
         // may mark the PR Ready, even after a human converts it back to draft.

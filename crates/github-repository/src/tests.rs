@@ -61,6 +61,39 @@ struct Pagination {
 }
 
 #[tokio::test]
+async fn ruleset_checks_allow_unavailable_rulesets_only() {
+    for status in [
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::INTERNAL_SERVER_ERROR,
+    ] {
+        let mock = Server::start(
+            Router::new()
+                .route(
+                    "/repos/org/app/rules/branches/main",
+                    get(move || async move { status }),
+                )
+                .route(
+                    "/repos/org/app/branches/main",
+                    get(move || async move { status }),
+                ),
+        )
+        .await;
+        let client = mock.client("");
+        let rules = client.ruleset_checks("main").await;
+        if matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) {
+            assert!(rules.unwrap().is_empty());
+        } else {
+            assert!(matches!(rules, Err(Error::Http(code)) if code == status));
+        }
+        assert!(
+            matches!(client.protection_checks("main").await, Err(Error::Http(code)) if code == status)
+        );
+    }
+}
+
+#[tokio::test]
 async fn reads_the_pr_and_pages_checks_and_statuses_for_its_exact_head() {
     let mock = Server::start(
         Router::new()

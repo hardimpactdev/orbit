@@ -1,8 +1,8 @@
 //! Confirmed-conflict rounds on a published task pull request (`task/resolve-conflicts`): a signed GitHub event or
 //! `task:resolve-conflicts` (`POST /tasks/{task}/resolve-conflicts`, MCP `task-resolve-conflicts`) asks the task's own
 //! implementer to merge the exact target revision into the published head, in the task's original Instance and
-//! conversation. The Project check and a fresh independent reviewer follow, and the approved commit is pushed to the same
-//! pull request. Merging stays a separate decision.
+//! conversation. The Project check, publication to the same pull request and a fresh independent review follow.
+//! Merging stays a separate decision.
 //!
 //! Both triggers take the task lock and run the same checks, so a racing event and request act once. A round is keyed by
 //! task, pull request, pinned head and pinned base in `task_conflict_rounds`, with the Operation that started it and its
@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     SLUG, correction, database_error, feedback,
-    model::{AttentionReason, TaskStatus},
+    model::{AttentionReason, TaskMode, TaskStatus},
     publish,
     store::{self, Row},
     tasks, workflow,
@@ -240,14 +240,14 @@ fn refuse(code: &'static str, message: impl Into<String>) -> Refusal {
 fn unavailable() -> Refusal {
     refuse(
         "tasks.merge_round_unavailable",
-        "Resolve conflicts needs a top-level automated task that is waiting_for_review with its approved commit published.",
+        "Resolve conflicts needs a top-level automated task with its checked draft or approved commit published.",
     )
 }
 
 fn not_published() -> Refusal {
     refuse(
         "tasks.not_published",
-        "The task has no open, ready pull request that it published on its own branch.",
+        "The task has no eligible open pull request that it published on its own branch.",
     )
 }
 
@@ -255,7 +255,7 @@ fn moved(live: &LivePullRequest) -> Refusal {
     refuse(
         "tasks.publication_moved",
         format!(
-            "Pull request #{} has head {} on {} and targets {}: not the task's recorded, approved publication on the expected target branch. Nothing was changed.",
+            "Pull request #{} has head {} on {} and targets {}: not the task's recorded publication on the expected target branch. Nothing was changed.",
             live.number,
             live.head.as_str(),
             live.head_branch,
@@ -392,30 +392,34 @@ async fn admissible(
     number: Option<u64>,
 ) -> HostResult<Result<Plan, LivePullRequest>> {
     // An interactive task takes a round only once `task:finish` handed its candidate to delivery.
-    if tasks::status_of(task)? != TaskStatus::WaitingForReview
-        || workflow::interactive_editing(task).await?
+    if workflow::interactive_editing(task).await?
+        || task.ended_at.is_some()
+        || task.merged_at.is_some()
     {
         return Err(unavailable());
     }
     let view = workflow::conflict_view(task.id)
         .await?
         .ok_or_else(unavailable)?;
-    let approved = view.approved.clone().ok_or_else(unavailable)?;
     let publication = publish::pull_request(task.id)
         .await?
-        .filter(|pr| pr.commit == approved)
         .ok_or_else(unavailable)?;
     if number.is_some_and(|number| number != publication.number) {
         return Err(unavailable());
     }
-    // Only a verified approving receipt makes the published commit the current approval.
-    if !workflow::approved_review(task.id)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|review| review.commit == approved)
-    {
-        return Err(unavailable());
+    // A checked automated draft can need repair before either review or CI finishes.
+    // A ready publication still requires its verified approving receipt.
+    let managed_draft = view.draft.as_ref() == Some(&publication.commit);
+    let status = tasks::status_of(task)?;
+    match status {
+        TaskStatus::Reviewing if managed_draft && task.mode == TaskMode::Automated => {}
+        TaskStatus::WaitingForReview
+            if workflow::approved_review(task.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|review| review.commit == publication.commit) => {}
+        _ => return Err(unavailable()),
     }
     if task.attention.is_some() {
         return Err(held(
@@ -428,7 +432,7 @@ async fn admissible(
         ));
     }
     let branch = instance(host, task).await?;
-    let implementer = implementer(task.id, &approved).await?;
+    let implementer = implementer(task.id, &publication.commit).await?;
     let default_branch = host
         .project_by_id(task.project_id)
         .await?
@@ -442,14 +446,10 @@ async fn admissible(
 
     let live = read(task.project_id, publication.number).await?;
     identity(&branch, publication.number, &live)?;
-    if live.draft
-        && !workflow::draft(task.id)
-            .await?
-            .is_some_and(|d| d.head == live.head && d.reviewed && !d.ready)
-    {
+    if (live.draft && !managed_draft) || (!live.draft && status == TaskStatus::Reviewing) {
         return Err(not_published());
     }
-    if live.head != approved || live.base_branch != default_branch {
+    if live.head != publication.commit || live.base_branch != default_branch {
         return Err(moved(&live));
     }
     // GitHub's recorded base lags the target. A clean answer for an older base is no answer for the live target, but a
@@ -467,7 +467,7 @@ async fn admissible(
             project: task.project_id,
             number: publication.number,
             round: MergeRound {
-                head: approved,
+                head: publication.commit,
                 base: live.base_tip,
                 base_branch: live.base_branch,
             },

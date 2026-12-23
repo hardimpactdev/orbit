@@ -28,6 +28,8 @@ use uuid::Uuid;
 use super::*;
 use crate::lifecycle;
 
+mod draft_pulls;
+
 pub(crate) const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 pub(crate) const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
 pub(crate) const NAME: &str = "task-1-copy";
@@ -60,6 +62,7 @@ pub(super) struct CheckCall {
 /// A Host whose one task instance sleeps or is awake. Each step that needs the task instance refuses while it sleeps.
 #[derive(Default)]
 pub(crate) struct Fake {
+    github_api: Mutex<Option<String>>,
     pub(super) power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,
@@ -554,7 +557,20 @@ impl Host for Fake {
     }
 
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
-        unreachable!("github_queue_access")
+        let api = self
+            .github_api
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("mock GitHub API");
+        Box::pin(async move {
+            Ok(GitHubQueueAccess {
+                api,
+                repository: "acme/shop".into(),
+                app_slug: "orbit".into(),
+                token: Secret::new("ghs_fixture"),
+            })
+        })
     }
 
     fn github_contents_access(
@@ -583,10 +599,14 @@ impl Host for Fake {
         &self,
         _project: i64,
         _repository_id: u64,
-        _job: u64,
+        job: u64,
         _max_bytes: usize,
     ) -> BoxFuture<'_, HostResult<String>> {
-        unreachable!("github_job_log_tail")
+        Box::pin(async move {
+            Ok(format!(
+                "job {job} failed at checkout\nghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+            ))
+        })
     }
 
     fn commit_is_ancestor<'a>(

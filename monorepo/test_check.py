@@ -1911,6 +1911,11 @@ class LocalSteps(unittest.TestCase):
         steps, info = selected("conn/apps/server/Cargo.lock")
         self.assertIn(("conn-server", "tools/check.sh --group rust"), steps)
 
+    def test_conn_docs_check_flows_without_writing(self):
+        steps, _ = check.plan(["conn/docs/index.mdx"])
+        flows = [(s.cwd, s.argv) for s in steps if s.group == "conn-docs" and "flows" in s.label]
+        self.assertEqual(flows, [("conn", ["python3", "docs/flows/build.py", "--check"])])
+
     def test_docs_only_change_runs_no_cargo(self):
         steps, info = selected("conn/docs/index.mdx", "docs/index.mdx")
         self.assertEqual({g for g, _ in steps}, {"conn-docs", "orbit-docs"})
