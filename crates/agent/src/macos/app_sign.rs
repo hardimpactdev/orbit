@@ -11,7 +11,7 @@
 //! Closed release signing targets include:
 //! - **Remote Control** (`ApprovedBundle::RemoteControl`) signs its helper first and requires
 //!   Apple notarization of the verified ZIP using the login keychain profile `orbit-notary`.
-//! - **Agent Station** (`ApprovedBundle::Station`): `.app` bundle release signing target
+//! - **Conn Server** (`ApprovedBundle::Station`), with or without Factory Portal
 //!   (zero entitlements, library validation intact, no `signed_cef_runtime`).
 //! - **Orbit Agent** (`ApprovedBundle::OrbitAgent`): `Orbit Agent.app` Darwin Technician bundle
 //!   release signing target (zero helpers, zero entitlements, library validation intact,
@@ -23,8 +23,8 @@
 //!   `conn/apps/gpui/scripts/mini_sign_chromium_runtime.py` under root-owned
 //!   `/Library/Developer/CommandLineTools/usr/bin/python3 -I` (framework + 3 nested dylibs +
 //!   redistribution notices only, zero entitlements, library validation intact).
-//! - **Commander** (`ApprovedBundle::ConnGpui`): `.app` release signing target on physical `mini`
-//!   gated on a Hub-verified [`SignedCefRuntimeBinding`] matched exactly against `Info.plist`
+//! - **Commander / Conn** (`ApprovedBundle::ConnGpui`): `.app` release signing target on physical `mini`
+//!   gated on a Hub-verified [`SignedCefRuntimeBinding`](orbit_proto::macos_signing::SignedCefRuntimeBinding) matched exactly against `Info.plist`
 //!   (`OrbitCefVersion`, `OrbitCefArchiveSha256`, `OrbitCefArchiveBytes`) pre-sign and post-sign,
 //!   exactly one helper layout (legacy 4 flat helpers, or `conn-browser-panel`,
 //!   `conn-database-helper`, and the sealed nested `Contents/Helpers/Commander CEF Host.app`
@@ -69,10 +69,10 @@ use flate2::bufread::GzDecoder;
 use orbit_proto::ActionError;
 use orbit_proto::macos_signing::{
     ALLOW_JIT_ENTITLEMENT, AppSignOrder, AppSignReceipt, ApprovedBundle, ApprovedHelper,
-    BinarySignOrder, BinarySignReceipt, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
-    MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_EXTRACTED_BYTES, OutputObjectRef,
-    RemoteControlLaunchAgent, SIGNING_HOST, Sha256Hex, SignOrder, SignedCefRuntimeBinding,
-    TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, error_code,
+    BinarySignOrder, BinarySignReceipt, BundleIdentity, HelperIdentity, MAX_ARCHIVE_BYTES,
+    MAX_ARCHIVE_ENTRIES, MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_EXTRACTED_BYTES,
+    OutputObjectRef, RemoteControlLaunchAgent, SIGNING_HOST, Sha256Hex, SignOrder,
+    TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, designated_requirement_for, error_code,
 };
 use orbit_proto::object;
 use serde_json::Value;
@@ -2784,29 +2784,19 @@ pub(crate) fn is_macho_header(bytes: &[u8]) -> bool {
     }
 }
 
-/// Exact `CFBundleName` and `CFBundleDisplayName` required when `bundle` arrives under its
-/// primary [`ApprovedBundle::bundle_name`] directory, or `None` when the name is not pinned.
-const fn primary_bundle_display_name(bundle: ApprovedBundle) -> Option<&'static str> {
-    match bundle {
-        ApprovedBundle::ConnGpui => Some("Commander"),
-        ApprovedBundle::RemoteControl => Some("Orbit Remote Control"),
-        ApprovedBundle::Station | ApprovedBundle::OrbitAgent | ApprovedBundle::Orbit => None,
-    }
+/// Resolve capture paths from the immutable ZIP. The baseline and signed plists
+/// must both match this same identity before their executables can be accepted.
+struct SigningLayout {
+    root: &'static str,
+    app: BundleIdentity,
+    helpers: Vec<(ApprovedHelper, HelperIdentity)>,
 }
 
-/// Returns the approved top-level `.app` directory the immutable input ZIP is rooted at.
-///
-/// The Hub emits [`ApprovedBundle::bundle_name`]. During the one-release `Commander.app` →
-/// `Commander.app` rename transition, a payload from a not-yet-upgraded Hub still arrives under a
-/// name in [`ApprovedBundle::transition_legacy_bundle_names`]; it is signed under that same name.
-/// Only the first central-directory entry is peeked here: [`inspect_and_baseline_zip`] then holds
-/// every member to the returned root. Unknown roots fall back to the primary name so the full
-/// inspection reports the precise containment error.
-fn resolve_input_bundle_root(
+fn signing_layout(
     scratch: &SigningScratch,
     in_zip_name: &str,
-    bundle: ApprovedBundle,
-) -> Result<&'static str, ActionError> {
+    order: &AppSignOrder,
+) -> Result<SigningLayout, ActionError> {
     let (file, _st) = scratch.open_in_file(in_zip_name).map_err(|_| {
         ActionError::coded(error_code::ARCHIVE_INVALID, "failed to open zip archive")
     })?;
@@ -2823,46 +2813,55 @@ fn resolve_input_bundle_root(
         .map(std::borrow::Cow::into_owned)
         .unwrap_or_default();
     let first_root = first_name.split('/').next().unwrap_or_default();
-    Ok(bundle
-        .transition_legacy_bundle_names()
+    let bundle = order.bundle;
+    let root = bundle
+        .identities()
         .iter()
-        .copied()
-        .find(|legacy| *legacy == first_root)
-        .unwrap_or_else(|| bundle.bundle_name()))
+        .filter(|app| app.bundle_id() == order.expected_bundle_id)
+        .flat_map(|app| app.names().iter().copied())
+        .find(|name| *name == first_root)
+        .ok_or_else(|| {
+            ActionError::coded(
+                error_code::ARCHIVE_INVALID,
+                "unapproved archive root for ordered bundle",
+            )
+        })?;
+    // Orbit.app keeps its ID and root across the executable rename. Only
+    // approved paths are capture candidates. Any extra executable fails policy.
+    let incompatible =
+        || ActionError::coded(error_code::POLICY_VIOLATION, "incompatible bundle identity");
+    let mut candidates =
+        bundle.identities().iter().copied().filter(|app| {
+            app.names().contains(&root) && app.bundle_id() == order.expected_bundle_id
+        });
+    let first = candidates.next().ok_or_else(incompatible)?;
+    // Select capture paths only. Check archive containment before reporting
+    // missing or unexpected executables in the baseline inventory.
+    let app = candidates
+        .find(|app| {
+            let path = format!("{root}/{}", app.main_executable_path());
+            archive.file_names().flatten().any(|name| name == path)
+        })
+        .unwrap_or(first);
+    let roles = bundle
+        .helper_layout(&order.helpers)
+        .map_err(|_| incompatible())?;
+    let helpers = roles
+        .iter()
+        .map(|&role| Ok((role, app.helper(role).ok_or_else(incompatible)?)))
+        .collect::<Result<_, ActionError>>()?;
+    Ok(SigningLayout { root, app, helpers })
 }
 
-/// Validates extracted bundle contents against the approved bundle, helper, release version, and
-/// immutable source commit policy. `bundle_root` is the received top-level `.app` directory name:
-/// [`ApprovedBundle::bundle_name`] or, during the rename transition release only, a
-/// [`ApprovedBundle::transition_legacy_bundle_names`] entry.
-#[allow(clippy::too_many_arguments)]
 fn validate_bundle_policy(
     inventory: &BTreeMap<String, TreeEntry>,
-    bundle: ApprovedBundle,
-    helpers: &[ApprovedHelper],
-    release_version: &str,
-    source_commit: &str,
-    signed_cef_runtime: Option<&SignedCefRuntimeBinding>,
+    order: &AppSignOrder,
+    layout: &SigningLayout,
     info_plist_xml: &str,
-    bundle_root: &str,
     allow_code_signature: bool,
 ) -> Result<(), ActionError> {
-    if !bundle.accepts_bundle_name(bundle_root) {
-        return Err(ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            format!(
-                "{}: top-level bundle directory is not an approved name for this bundle",
-                bounded_label(bundle_root, 96)
-            ),
-        ));
-    }
-    bundle.helper_layout(helpers).map_err(|_| {
-        ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            "bundle helpers do not match exactly one approved helper layout",
-        )
-    })?;
-
+    let bundle = order.bundle;
+    let signed_cef_runtime = order.signed_cef_runtime.as_ref();
     let plist = parse_top_level_plist_values(info_plist_xml)?;
     let check_plist = |key: &str, want: &str| -> Result<(), ActionError> {
         match plist.strings.get(key).map(String::as_str) {
@@ -2877,21 +2876,23 @@ fn validate_bundle_policy(
             )),
         }
     };
-    check_plist("CFBundleIdentifier", bundle.bundle_id())?;
-    check_plist("CFBundleExecutable", bundle.executable_name())?;
+    check_plist("CFBundleIdentifier", layout.app.bundle_id())?;
+    check_plist("CFBundleExecutable", layout.app.executable_name())?;
     check_plist("CFBundlePackageType", "APPL")?;
-    check_plist("CFBundleShortVersionString", release_version)?;
+    check_plist("CFBundleShortVersionString", &order.release_version)?;
     // Remote Control is bound to the verified CI commit by the ordered archive digest.
     if bundle != ApprovedBundle::RemoteControl
         || plist.all_keys.contains(bundle.source_commit_plist_key())
     {
-        check_plist(bundle.source_commit_plist_key(), source_commit)?;
+        check_plist(bundle.source_commit_plist_key(), &order.source_commit)?;
     }
-    // A bundle under its primary (renamed) directory must carry the matching visible name. A
-    // legacy transition directory (`Commander.app`) predates the rename, so its CFBundleName is
-    // not pinned; it is otherwise held to the identical identity, helper and entitlement policy.
-    if bundle_root == bundle.bundle_name()
-        && let Some(display_name) = primary_bundle_display_name(bundle)
+    // The historical Conn GPUI alias predates the display-name pin.
+    if layout.root == layout.app.names()[0]
+        && matches!(
+            bundle,
+            ApprovedBundle::ConnGpui | ApprovedBundle::RemoteControl
+        )
+        && let Some(display_name) = layout.root.strip_suffix(".app")
     {
         check_plist("CFBundleName", display_name)?;
         check_plist("CFBundleDisplayName", display_name)?;
@@ -3015,11 +3016,11 @@ fn validate_bundle_policy(
     }
 
     let mut allowed_executables: BTreeSet<&str> = BTreeSet::new();
-    allowed_executables.insert(bundle.main_executable_path());
+    allowed_executables.insert(layout.app.main_executable_path());
     let mut allowed_nested_bundles: BTreeSet<&str> = BTreeSet::new();
-    for helper in helpers {
-        allowed_executables.insert(helper.relative_path());
-        if let Some(nested) = helper.nested_bundle_path() {
+    for (_, helper) in &layout.helpers {
+        allowed_executables.insert(helper.relative_path);
+        if let Some(nested) = helper.nested_bundle_path {
             allowed_nested_bundles.insert(nested);
         }
     }
@@ -3101,7 +3102,7 @@ fn validate_bundle_policy(
     // The headless Remote Control service ships its LaunchAgent instead of a dock icon.
     let launch_agent;
     let required_resource = if bundle == ApprovedBundle::RemoteControl {
-        launch_agent = format!("Contents/Resources/{}.plist", bundle.bundle_id());
+        launch_agent = format!("Contents/Resources/{}.plist", layout.app.bundle_id());
         launch_agent.as_str()
     } else {
         bundle.icon_relative_path()
@@ -3120,9 +3121,18 @@ fn validate_bundle_policy(
     }
 
     if !allow_code_signature {
-        for (first, second) in bundle.identical_presign_helper_pairs_in(helpers) {
-            let first_rel = first.relative_path();
-            let second_rel = second.relative_path();
+        for (first, second) in bundle.identical_presign_helper_pairs_in(&order.helpers) {
+            let path = |role| {
+                layout
+                    .app
+                    .helper(role)
+                    .map(|h| h.relative_path)
+                    .ok_or_else(|| {
+                        ActionError::coded(error_code::POLICY_VIOLATION, "unapproved helper pair")
+                    })
+            };
+            let first_rel = path(first)?;
+            let second_rel = path(second)?;
             match (inventory.get(first_rel), inventory.get(second_rel)) {
                 (
                     Some(TreeEntry {
@@ -3192,13 +3202,12 @@ fn is_disallowed_nested_bundle_dir(rel: &str) -> bool {
 fn verify_signed_tree_diff(
     baseline: &BTreeMap<String, TreeEntry>,
     signed: &BTreeMap<String, TreeEntry>,
-    bundle: ApprovedBundle,
-    helpers: &[ApprovedHelper],
+    layout: &SigningLayout,
 ) -> Result<(), ActionError> {
     let mut allowed_executables: BTreeSet<&str> = BTreeSet::new();
-    allowed_executables.insert(bundle.main_executable_path());
-    for helper in helpers {
-        allowed_executables.insert(helper.relative_path());
+    allowed_executables.insert(layout.app.main_executable_path());
+    for (_, helper) in &layout.helpers {
+        allowed_executables.insert(helper.relative_path);
     }
 
     for (rel, before) in baseline {
@@ -3253,8 +3262,8 @@ fn verify_signed_tree_diff(
     }
 
     let mut allowed_sig_dirs: Vec<String> = vec!["Contents/_CodeSignature".to_owned()];
-    for helper in helpers {
-        if let Some(nested) = helper.nested_bundle_path() {
+    for (_, helper) in &layout.helpers {
+        if let Some(nested) = helper.nested_bundle_path {
             allowed_sig_dirs.push(format!("{nested}/Contents/_CodeSignature"));
         }
     }
@@ -4700,16 +4709,16 @@ fn run_with_controls_inner(
 }
 
 fn nested_helper_plist_targets(
-    helpers: &[ApprovedHelper],
+    helpers: &[(ApprovedHelper, HelperIdentity)],
     prefix: &str,
-) -> Vec<(ApprovedHelper, String, String)> {
+) -> Vec<((ApprovedHelper, HelperIdentity), String, String)> {
     helpers
         .iter()
         .enumerate()
-        .filter_map(|(idx, &helper)| {
-            helper.nested_bundle_path().map(|nested| {
+        .filter_map(|(idx, &(role, helper))| {
+            helper.nested_bundle_path.map(|nested| {
                 (
-                    helper,
+                    (role, helper),
                     format!("{nested}/Contents/Info.plist"),
                     format!("{prefix}-helper-plist-{idx}"),
                 )
@@ -4722,12 +4731,12 @@ fn load_and_validate_nested_helper_plists(
     scratch: &SigningScratch,
     tools: &ToolContext<'_>,
     inventory: &BTreeMap<String, TreeEntry>,
-    targets: &[(ApprovedHelper, String, String)],
+    targets: &[((ApprovedHelper, HelperIdentity), String, String)],
     release_version: &str,
     err_code: &'static str,
 ) -> Result<(), ActionError> {
-    for (helper, plist_rel, in_name) in targets {
-        let Some(nested) = helper.nested_bundle_path() else {
+    for ((role, helper), plist_rel, in_name) in targets {
+        let Some(nested) = helper.nested_bundle_path else {
             continue;
         };
         if !matches!(
@@ -4753,17 +4762,13 @@ fn load_and_validate_nested_helper_plists(
         )?;
         let parsed =
             parse_top_level_plist_values(&out.stdout).map_err(|err| err.with_code(err_code))?;
-        let exec_name = helper
-            .relative_path()
-            .rsplit('/')
-            .next()
-            .unwrap_or_default();
+        let exec_name = helper.relative_path.rsplit('/').next().unwrap_or_default();
         let mut required = vec![
-            ("CFBundleIdentifier", helper.identifier()),
+            ("CFBundleIdentifier", helper.identifier),
             ("CFBundleExecutable", exec_name),
             ("CFBundlePackageType", "APPL"),
         ];
-        if helper.is_launchd_helper_bundle() {
+        if role.is_launchd_helper_bundle() {
             required.push(("CFBundleShortVersionString", release_version));
         }
         for (key, want) in required {
@@ -4774,10 +4779,10 @@ fn load_and_validate_nested_helper_plists(
                 ));
             }
         }
-        if !helper.is_launchd_helper_bundle() {
+        if !role.is_launchd_helper_bundle() {
             continue;
         }
-        let launchd_plist = format!("{nested}/Contents/Resources/{}.plist", helper.identifier());
+        let launchd_plist = format!("{nested}/Contents/Resources/{}.plist", helper.identifier);
         if !matches!(
             inventory.get(launchd_plist.as_str()),
             Some(TreeEntry {
@@ -4833,17 +4838,21 @@ fn run_app_sign_body(
     // 4. Inspect immutable `in/input.zip` and build the authoritative baseline inventory +
     // immutable `baseline-Info.plist` + immutable baseline executables directly from the verified
     // archive (never from a user-writable directory).
-    let bundle_name = resolve_input_bundle_root(scratch, "input.zip", order.bundle)?;
-    let mut sorted_helpers = order.helpers.clone();
-    sorted_helpers.sort();
-    let allowed_executables: Vec<String> = std::iter::once(order.bundle.main_executable_path())
-        .chain(sorted_helpers.iter().map(|helper| helper.relative_path()))
+    let layout = signing_layout(scratch, "input.zip", &order)?;
+    let bundle_name = layout.root;
+    let allowed_executables: Vec<String> = std::iter::once(layout.app.main_executable_path())
+        .chain(
+            layout
+                .helpers
+                .iter()
+                .map(|(_, helper)| helper.relative_path),
+        )
         .map(str::to_owned)
         .collect();
     let baseline_exe_names: Vec<String> = (0..allowed_executables.len())
         .map(|idx| format!("baseline-exe-{idx}"))
         .collect();
-    let nested_helper_plists = nested_helper_plist_targets(&sorted_helpers, "baseline");
+    let nested_helper_plists = nested_helper_plist_targets(&layout.helpers, "baseline");
     let mut baseline_captures: Vec<ZipCaptureTarget<'_>> =
         Vec::with_capacity(1 + allowed_executables.len() + nested_helper_plists.len());
     baseline_captures.push(ZipCaptureTarget {
@@ -4920,17 +4929,7 @@ fn run_app_sign_body(
         error_code::POLICY_VIOLATION,
         "plutil convert Info.plist",
     )?;
-    validate_bundle_policy(
-        &baseline,
-        order.bundle,
-        &sorted_helpers,
-        &order.release_version,
-        &order.source_commit,
-        order.signed_cef_runtime.as_ref(),
-        &plist_out.stdout,
-        bundle_name,
-        false,
-    )?;
+    validate_bundle_policy(&baseline, &order, &layout, &plist_out.stdout, false)?;
     load_and_validate_nested_helper_plists(
         scratch,
         &tools,
@@ -4980,16 +4979,15 @@ fn run_app_sign_body(
     // 6. Sign permitted nested helpers inside-out first, then sign the outer app bundle.
     check_not_fenced(controls)?;
     let app_dir = scratch.work_dir.join(bundle_name);
-    for (idx, &helper) in sorted_helpers.iter().enumerate() {
-        let helper_path = app_dir.join(
-            helper
-                .nested_bundle_path()
-                .unwrap_or_else(|| helper.relative_path()),
-        );
+    for (idx, (role, helper)) in layout.helpers.iter().enumerate() {
+        let helper_path = app_dir.join(helper.nested_bundle_path.unwrap_or(helper.relative_path));
         let helper_str = path_str(&helper_path, error_code::SIGN_FAILED)?;
-        let req_arg = format!("=designated => {}", helper.designated_requirement());
+        let req_arg = format!(
+            "=designated => {}",
+            designated_requirement_for(helper.identifier)
+        );
         let ent_path =
-            if let Some(plist_bytes) = build_entitlements_plist(helper.allowed_entitlements())? {
+            if let Some(plist_bytes) = build_entitlements_plist(role.allowed_entitlements())? {
                 let in_name = format!("entitlements-helper-{idx}.plist");
                 let mut file = scratch
                     .create_in_file(&in_name)
@@ -5015,7 +5013,7 @@ fn run_app_sign_body(
             "runtime",
             "--timestamp",
             "--identifier",
-            helper.identifier(),
+            helper.identifier,
             "--requirements",
             &req_arg,
         ];
@@ -5029,7 +5027,7 @@ fn run_app_sign_body(
             &sign_args,
             SIGN_TOOL_TIMEOUT,
             error_code::SIGN_FAILED,
-            &format!("codesign helper {}", helper.identifier()),
+            &format!("codesign helper {}", helper.identifier),
         )?;
     }
 
@@ -5040,7 +5038,7 @@ fn run_app_sign_body(
         ));
     }
     let app_str = path_str(&app_dir, error_code::SIGN_FAILED)?;
-    let bundle_req = order.bundle.designated_requirement();
+    let bundle_req = designated_requirement_for(layout.app.bundle_id());
     let bundle_req_arg = format!("=designated => {bundle_req}");
     tools.run(
         CODESIGN_PATH,
@@ -5052,14 +5050,14 @@ fn run_app_sign_body(
             "runtime",
             "--timestamp",
             "--identifier",
-            order.bundle.bundle_id(),
+            layout.app.bundle_id(),
             "--requirements",
             &bundle_req_arg,
             app_str,
         ],
         SIGN_TOOL_TIMEOUT,
         error_code::SIGN_FAILED,
-        &format!("codesign bundle {}", order.bundle.bundle_id()),
+        &format!("codesign bundle {}", layout.app.bundle_id()),
     )?;
 
     // 7. Package final signed bundle into user/out/signed.zip as primary_user, then safely capture
@@ -5093,7 +5091,7 @@ fn run_app_sign_body(
     let signed_exe_names: Vec<String> = (0..allowed_executables.len())
         .map(|idx| format!("signed-exe-{idx}"))
         .collect();
-    let signed_nested_helper_plists = nested_helper_plist_targets(&sorted_helpers, "signed");
+    let signed_nested_helper_plists = nested_helper_plist_targets(&layout.helpers, "signed");
     let mut signed_captures: Vec<ZipCaptureTarget<'_>> =
         Vec::with_capacity(1 + allowed_executables.len() + signed_nested_helper_plists.len());
     signed_captures.push(ZipCaptureTarget {
@@ -5137,13 +5135,9 @@ fn run_app_sign_body(
     )?;
     validate_bundle_policy(
         &verified_tree,
-        order.bundle,
-        &sorted_helpers,
-        &order.release_version,
-        &order.source_commit,
-        order.signed_cef_runtime.as_ref(),
+        &order,
+        &layout,
         &verify_plist_out.stdout,
-        bundle_name,
         true,
     )
     .map_err(|err| err.with_code(error_code::VERIFY_FAILED))?;
@@ -5155,7 +5149,7 @@ fn run_app_sign_body(
         &order.release_version,
         error_code::VERIFY_FAILED,
     )?;
-    verify_signed_tree_diff(&baseline, &verified_tree, order.bundle, &sorted_helpers)?;
+    verify_signed_tree_diff(&baseline, &verified_tree, &layout)?;
     verify_signed_executables(
         tools,
         scratch,
@@ -5182,25 +5176,22 @@ fn run_app_sign_body(
     )?;
 
     let verify_app = scratch.verify_dir.join(bundle_name);
-    for &helper in &sorted_helpers {
-        let verify_helper = verify_app.join(
-            helper
-                .nested_bundle_path()
-                .unwrap_or_else(|| helper.relative_path()),
-        );
+    for (role, helper) in &layout.helpers {
+        let verify_helper =
+            verify_app.join(helper.nested_bundle_path.unwrap_or(helper.relative_path));
         verify_signed_target(
             tools,
             &verify_helper,
-            helper.identifier(),
-            &helper.designated_requirement(),
-            helper.allowed_entitlements(),
-            helper.nested_bundle_path().is_some(),
+            helper.identifier,
+            &designated_requirement_for(helper.identifier),
+            role.allowed_entitlements(),
+            helper.nested_bundle_path.is_some(),
         )?;
     }
     verify_signed_target(
         tools,
         &verify_app,
-        order.bundle.bundle_id(),
+        layout.app.bundle_id(),
         &bundle_req,
         order.bundle.allowed_entitlements(),
         true,
@@ -5274,9 +5265,9 @@ fn run_app_sign_body(
     })?;
     let receipt = AppSignReceipt {
         bundle: order.bundle,
-        bundle_id: order.bundle.bundle_id().to_owned(),
+        bundle_id: layout.app.bundle_id().to_owned(),
         team_id: TRUSTED_TEAM_ID.to_owned(),
-        signed_helpers: sorted_helpers,
+        signed_helpers: layout.helpers.iter().map(|(role, _)| *role).collect(),
         signed_cef_runtime: order.signed_cef_runtime.clone(),
         sha256,
         bytes: uploaded_bytes,
@@ -5382,7 +5373,7 @@ fn run_binary_sign_body(
     check_not_fenced(controls)?;
     let work_bin = scratch.work_dir.join(binary_name);
     let work_bin_str = path_str(&work_bin, error_code::SIGN_FAILED)?;
-    let binary_req = order.binary.designated_requirement();
+    let binary_req = designated_requirement_for(&order.expected_identifier);
     let binary_req_arg = format!("=designated => {binary_req}");
     tools.run(
         CODESIGN_PATH,
@@ -5394,14 +5385,14 @@ fn run_binary_sign_body(
             "runtime",
             "--timestamp",
             "--identifier",
-            order.binary.identifier(),
+            order.expected_identifier.as_str(),
             "--requirements",
             &binary_req_arg,
             work_bin_str,
         ],
         SIGN_TOOL_TIMEOUT,
         error_code::SIGN_FAILED,
-        &format!("codesign binary {}", order.binary.identifier()),
+        &format!("codesign binary {}", order.expected_identifier.as_str()),
     )?;
     tools.run(
         CHMOD_PATH,
@@ -5516,7 +5507,7 @@ fn run_binary_sign_body(
     verify_signed_target(
         tools,
         &verify_bin,
-        order.binary.identifier(),
+        order.expected_identifier.as_str(),
         &binary_req,
         order.binary.allowed_entitlements(),
         false,
@@ -5561,7 +5552,7 @@ fn run_binary_sign_body(
     let receipt = BinarySignReceipt {
         binary: order.binary,
         binary_name: binary_name.to_owned(),
-        identifier: order.binary.identifier().to_owned(),
+        identifier: order.expected_identifier,
         team_id: TRUSTED_TEAM_ID.to_owned(),
         source_commit: order.source_commit,
         binary_sha256,
@@ -5664,7 +5655,7 @@ mod tests {
         COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
         COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, InputArchive,
         MAX_CEF_SIGNED_ZIP_BYTES, MIN_CEF_SIGNED_ZIP_BYTES, ORBIT_AGENT_BINARY_NAME,
-        ORBIT_AGENT_IDENTIFIER, ObjectKey,
+        ORBIT_AGENT_IDENTIFIER, ObjectKey, SignedCefRuntimeBinding,
     };
     use serde_json::json;
     use zip::ZipWriter;
@@ -6045,10 +6036,14 @@ mod tests {
     }
 
     fn station_zip_with_plist(plist: &str) -> Vec<u8> {
+        station_payload(plist, true)
+    }
+
+    fn station_payload(plist: &str, with_portal: bool) -> Vec<u8> {
         let exe = fake_macho(b"conn-server-bin");
         let portal_exe = fake_macho(b"factory-portal-bin");
         let portal_plist = factory_portal_plist(SAMPLE_VERSION);
-        build_zip(&[
+        let mut entries = vec![
             ZipFixtureEntry {
                 path: "Conn Server.app/",
                 unix_mode: 0o040_755,
@@ -6134,7 +6129,11 @@ mod tests {
                 unix_mode: 0o100_644,
                 data: b"<plist><dict/></plist>\n",
             },
-        ])
+        ];
+        if !with_portal {
+            entries.retain(|entry| !entry.path.contains("/Helpers/"));
+        }
+        build_zip(&entries)
     }
 
     fn station_zip() -> Vec<u8> {
@@ -7857,6 +7856,7 @@ mod tests {
 
     #[derive(Default)]
     struct NestedCefHostFixture {
+        harmonized: bool,
         /// Also ships the flat `Contents/MacOS/conn-cef-{helper,renderer}` (a mixed layout).
         mixed_flat_cef: bool,
         /// Omits `conn-cef-host` from the nested host bundle.
@@ -7873,9 +7873,17 @@ mod tests {
 
     /// Builds a Commander ZIP in the nested `Contents/Helpers/Commander CEF Host.app` layout.
     fn conn_gpui_nested_cef_host_zip(fixture: &NestedCefHostFixture) -> Vec<u8> {
-        let root = ApprovedBundle::ConnGpui.bundle_name();
-        let host = format!("{root}/Contents/Helpers/Commander CEF Host.app");
-        let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+        let (name, executable, id) = if fixture.harmonized {
+            ("Conn", "conn", "dev.hardimpact.conn")
+        } else {
+            ("Commander", "conn-app", "com.nckrtl.conn")
+        };
+        let root = format!("{name}.app");
+        let host = format!("{root}/Contents/Helpers/{name} CEF Host.app");
+        let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT))
+            .replace("Commander", name)
+            .replace("com.nckrtl.conn", id)
+            .replace("conn-app", executable);
         let host_plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -7888,9 +7896,7 @@ mod tests {
   <key>LSUIElement</key><true/>
 </dict>
 </plist>"#,
-            fixture
-                .host_identifier
-                .unwrap_or("com.nckrtl.conn.cef-host")
+            fixture.host_identifier.unwrap_or(&format!("{id}.cef-host"))
         );
         let app_exe = fake_macho(b"conn-app-bin");
         let browser_exe = fake_macho(b"conn-browser-panel-bin");
@@ -7918,7 +7924,7 @@ mod tests {
                 plist.as_bytes(),
             ),
             (
-                format!("{root}/Contents/MacOS/conn-app"),
+                format!("{root}/Contents/MacOS/{executable}"),
                 0o100_755,
                 &app_exe,
             ),
@@ -7995,6 +8001,64 @@ mod tests {
             })
             .collect();
         build_zip(&entries)
+    }
+
+    #[test]
+    fn signs_helper_free_servers_and_the_conn_nested_host_with_matching_ids() {
+        for id in ["com.nckrtl.conn-server", "dev.hardimpact.conn.server"] {
+            let zip = station_payload(&station_plist(id), false);
+            let mut params = order_json(ApprovedBundle::Station, vec![], &zip);
+            params["expected_bundle_id"] = id.into();
+            let runner = FakeRunner::new();
+            let receipt = run(
+                &mini_root_host(),
+                &FakeObjects::with_input("sign-in-00000001", zip),
+                &runner,
+                &params,
+            )
+            .unwrap();
+            assert_eq!(receipt["bundle_id"], id);
+            assert_eq!(
+                runner.signed_order.borrow().as_slice(),
+                &[signed("Conn Server.app", id)]
+            );
+        }
+        for host_identifier in [None, Some("com.nckrtl.conn.cef-host")] {
+            let zip = conn_gpui_nested_cef_host_zip(&NestedCefHostFixture {
+                harmonized: true,
+                host_identifier,
+                ..Default::default()
+            });
+            let mut params = order_json(
+                ApprovedBundle::ConnGpui,
+                COMMANDER_NESTED_CEF_HOST_HELPERS.to_vec(),
+                &zip,
+            );
+            params["expected_bundle_id"] = "dev.hardimpact.conn".into();
+            let runner = FakeRunner::new();
+            let result = run(
+                &mini_root_host(),
+                &FakeObjects::with_input("sign-in-00000001", zip),
+                &runner,
+                &params,
+            );
+            if host_identifier.is_some() {
+                assert!(result.is_err());
+                assert!(runner.signed_order.borrow().is_empty());
+            } else {
+                assert_eq!(result.unwrap()["bundle_id"], "dev.hardimpact.conn");
+                let signed_order = runner.signed_order.borrow();
+                assert!(
+                    signed_order
+                        .contains(&signed("Conn CEF Host.app", "dev.hardimpact.conn.cef-host"))
+                );
+                assert!(
+                    signed_order
+                        .iter()
+                        .all(|(_, id)| id.starts_with("dev.hardimpact.conn"))
+                );
+            }
+        }
     }
 
     #[test]
@@ -9819,6 +9883,39 @@ mod tests {
     }
 
     #[test]
+    fn signs_both_agent_forms_under_the_ordered_identity() {
+        let id = "dev.hardimpact.orbit.agent";
+        let tar = darwin_technician_tar_gz();
+        let mut binary = binary_order_json(&tar);
+        binary["expected_identifier"] = id.into();
+        let plist = orbit_agent_plist_with_extra("").replace(ORBIT_AGENT_IDENTIFIER, id);
+        let zip = orbit_agent_zip_with(&plist, Some(b"icns"));
+        let mut app = order_json(ApprovedBundle::OrbitAgent, vec![], &zip);
+        app["expected_bundle_id"] = id.into();
+        for (input, bytes, params, key) in [
+            ("sign-in-00000009", tar, binary, "identifier"),
+            ("sign-in-00000001", zip, app, "bundle_id"),
+        ] {
+            let runner = FakeRunner::new();
+            let receipt = run(
+                &mini_root_host(),
+                &FakeObjects::with_input(input, bytes),
+                &runner,
+                &params,
+            )
+            .unwrap();
+            assert_eq!(receipt[key], id);
+            assert_eq!(
+                runner.signed_meta.borrow().values().next().unwrap(),
+                &(
+                    id.to_owned(),
+                    orbit_proto::macos_signing::designated_requirement_for(id)
+                )
+            );
+        }
+    }
+
+    #[test]
     fn signs_darwin_technician_and_verifies_reextracted_tarball_and_receipt() {
         let unsigned_bin = build_arm64_macho(b"orbit-agent-code", b"linker-adhoc-sig", 0);
         let tar_gz = build_ustar_gz(ORBIT_AGENT_BINARY_NAME, &unsigned_bin, 0o755);
@@ -10712,7 +10809,11 @@ mod tests {
                 data: plist.as_bytes(),
             },
             ZipFixtureEntry {
-                path: "Orbit.app/Contents/MacOS/OrbitApp",
+                path: if plist.contains("<string>OrbitApp</string>") {
+                    "Orbit.app/Contents/MacOS/OrbitApp"
+                } else {
+                    "Orbit.app/Contents/MacOS/Orbit"
+                },
                 unix_mode: 0o100_755,
                 data: &exe,
             },
@@ -10742,6 +10843,18 @@ mod tests {
         assert!(receipt.signed_helpers.is_empty());
         assert!(receipt.signed_cef_runtime.is_none());
         assert!(objects.out_bucket.borrow().contains_key("sign-out-0000001"));
+
+        let renamed = orbit_zip_with_plist(
+            &valid_plist.replace("<string>OrbitApp</string>", "<string>Orbit</string>"),
+        );
+        let params = order_json(ApprovedBundle::Orbit, vec![], &renamed);
+        run(
+            &mini_root_host(),
+            &FakeObjects::with_input("sign-in-00000001", renamed),
+            &FakeRunner::new(),
+            &params,
+        )
+        .expect("Orbit executable with unchanged app ID");
 
         // 2. Extra unexpected Orbit* plist key on Orbit.app is still rejected fail-closed.
         let extra_orbit_plist = orbit_plist(
