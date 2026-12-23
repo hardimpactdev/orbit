@@ -102,3 +102,13 @@ fn validate(errors: &mut Errors, items: &mut [TaskObjective]) {
     }
     items.sort_unstable_by_key(|item| item.position);
 }
+
+/// Stored objectives are validated and sorted by position on read. Progress never exempts a command.
+pub(crate) fn commands(
+    items: Option<&[TaskObjective]>,
+) -> impl Iterator<Item = (&TaskObjective, &str)> {
+    items
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| Some((item, item.verify_command.as_deref()?)))
+}

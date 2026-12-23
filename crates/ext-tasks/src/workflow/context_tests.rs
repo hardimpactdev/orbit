@@ -476,6 +476,7 @@ fn a_passing_check_states_its_report_output_and_how_to_use_them() {
     let prompt = rendered(live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             project_exit_code: None,
             deliverables: Vec::new(),
             exit_code: 0,
@@ -516,6 +517,7 @@ fn a_command_without_a_report_and_a_commandless_check_say_so() {
     let missing = rendered(live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             project_exit_code: None,
             deliverables: Vec::new(),
             exit_code: 0,
@@ -532,6 +534,7 @@ fn a_command_without_a_report_and_a_commandless_check_say_so() {
     let commandless = rendered(live(
         task_checks::Kind::Verification,
         Checked {
+            objective_results: vec![],
             project_exit_code: None,
             deliverables: Vec::new(),
             exit_code: 0,
@@ -556,6 +559,7 @@ fn only_a_setup_report_classifies_a_setup_failure() {
     let exit_two = rendered(live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             project_exit_code: None,
             deliverables: Vec::new(),
             exit_code: 2,
@@ -572,6 +576,7 @@ fn only_a_setup_report_classifies_a_setup_failure() {
     let setup = rendered(live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             project_exit_code: None,
             deliverables: Vec::new(),
             exit_code: 2,
@@ -605,6 +610,7 @@ fn dispatch_policy_the_output_tail_is_bounded_and_redacted() {
     let check = live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             project_exit_code: None,
             deliverables: Vec::new(),
             exit_code: 0,
@@ -652,6 +658,7 @@ async fn kept_check(group: i64, work: i64, commit: &Commit, status: &str) -> i64
     .unwrap()
     .unwrap();
     let result = Ok(Checked {
+        objective_results: vec![],
         project_exit_code: None,
         deliverables: Vec::new(),
         exit_code: i64::from(status != "passed"),
@@ -749,6 +756,7 @@ async fn review_prompts_state_the_candidates_own_check(_app: Application) {
     let current = live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             project_exit_code: None,
             deliverables: Vec::new(),
             exit_code: 0,
@@ -906,6 +914,7 @@ async fn dispatch_policy_hash_excludes_evidence_and_untrusted_check_text(_app: A
     let mut observed = live(
         task_checks::Kind::Command,
         Checked {
+            objective_results: vec![],
             project_exit_code: None,
             deliverables: Vec::new(),
             exit_code: 0,

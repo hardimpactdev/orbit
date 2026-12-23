@@ -279,6 +279,7 @@ fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation
         check.commit.as_str()
     );
     match check.kind {
+        Kind::Command if !check.objective_results.is_empty() => out.push_str("  - Ran: objective commands and any configured Project check.\n"),
         Kind::Command => out.push_str("  - Ran: the Project's task_check command.\n"),
         Kind::Verification if !check.deliverables.is_empty() => out.push_str(
             "  - Verified the candidate and clean checkout. No Project check is configured.\n",
@@ -310,6 +311,19 @@ fn observations(out: &mut String, candidate: &Commit, check: Option<&Observation
 /// Reviewers and repair turns see the same bounded diagnostics, outside the policy.
 pub(super) fn evidence(out: &mut String, check: &Observation) {
     use orbit_proto::instance_check::CommandStatus;
+    for result in &check.objective_results {
+        let _ = writeln!(
+            out,
+            "  - Objective {}: {}, exit code {}, {:.3} seconds.",
+            result.id,
+            text(&result.status),
+            result.exit_code,
+            result.seconds
+        );
+        for line in Output::of(&result.output).lines {
+            let _ = writeln!(out, "    | {line}");
+        }
+    }
     if let Some(report) = &check.report {
         let _ = writeln!(
             out,
@@ -470,7 +484,7 @@ pub(super) fn objectives(
         "Deliver all objectives together. Report your progress and evidence for every ID in the delivery receipt."
     };
     format!(
-        "Objectives in position order:\n{}\n{role} Use objective_evidence as an array of objects with id and nonblank evidence, one per ID. Orbit does not execute objective commands. Never claim an unrun command passed.\n",
+        "Objectives in position order:\n{}\n{role} Use objective_evidence as an array of objects with id and nonblank evidence, one per ID. Orbit runs objective commands on each candidate check. Never claim an unrun command passed.\n",
         json!(items)
     )
 }
