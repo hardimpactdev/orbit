@@ -317,15 +317,19 @@ impl Host<'_> {
             Ok(Some(service)) => {
                 !self.installed()
                     || self.drift(&service).unwrap_or(true)
-                    || runtime::disposable_parts(
-                        Path::new(&self.root),
-                        Path::new(&self.cache),
-                        &[self.station.as_ref()],
-                    )
-                    .next()
-                    .is_some()
+                    || self.has_disposable_parts()
             }
         }
+    }
+
+    pub(crate) fn has_disposable_parts(&self) -> bool {
+        runtime::disposable_parts(
+            Path::new(&self.root),
+            Path::new(&self.cache),
+            &[self.station.as_ref()],
+        )
+        .next()
+        .is_some()
     }
 
     pub(super) fn reclaim_parts(&self, planned: &roles::Settings, persisted: &roles::Settings) {

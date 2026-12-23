@@ -79,7 +79,7 @@ sequenceDiagram
     %%> - every role is applied again when the node's role settings or certificates differ from what the node reports; only the app roles (`app-dev`, `app-prod`) are applied again when its PHP and Bun runtime set differs
     %%> - a role whose own inputs match gets no work, so a new promoted release, or a carried artifact the node already runs at an older revision, leaves in-sync roles untouched
     %%> - the host needs work when its firewall policy does not match the Gateway's transport ports or needs a reconcile, or when unattended apt upgrades are still on
-    %%> - A Linux Conn host reports pending provider work while it has disposable runtime downloads, even when its four CLIs are current.
+    %%> - A Linux Conn host reports pending provider work while it has disposable runtime downloads, even when its four CLIs are current. Without a host Conn service, the agent reports those downloads as drift on installed app roles. A Station seed awaiting installation does not trigger cleanup.
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
     %%> - a pinned agent Tool matches when the online node reports the desired runtime version and the confirmed binary digest
     %%> - compares the Fleet Root CA digest when the Gateway has a root and the online node's latest report includes the digest or `missing`
@@ -124,7 +124,7 @@ sequenceDiagram
       loop each role, in order
         Note over N: node.role_converge<br/>skip if in sync now
         %%> What it does:
-        %%> - reads the node again and skips a role that matches by now, unless `full`
+        %%> - reads the node again and skips a role that matches by now, unless `full`. If only disposable downloads remain, the agent skips installation and reclaims them after the order succeeds under the role lock.
         %%> - runs the role's install steps; each step checks before it acts
         %%> - Linux runtime installers request SHA-256 verified downloads only when installation or repair needs them. Node and Vite+ setup share the Node archive.
         %%> - records the steps' digest in the role mark only after success
