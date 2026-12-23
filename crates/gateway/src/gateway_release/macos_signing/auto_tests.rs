@@ -6841,6 +6841,10 @@ fn extract_generic_app_outer_zip_validates_plist_commit_and_rejects_tampering() 
     <string>com.example.acme</string>
     <key>CFBundleShortVersionString</key>
     <string>2.1.0</string>
+    <key>CFBundleExecutable</key>
+    <string>Acme</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
     <key>AcmeSourceCommit</key>
     <string>{commit}</string>
 </dict>
@@ -6940,7 +6944,7 @@ fn extract_generic_app_outer_zip_validates_plist_commit_and_rejects_tampering() 
         50 * 1024 * 1024,
     )
     .unwrap_err();
-    assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+    assert_eq!(err.code(), error_code::POLICY_VIOLATION);
 
     // 4. Symlink inside inner ZIP is rejected.
     let inner_symlink = make_inner(
