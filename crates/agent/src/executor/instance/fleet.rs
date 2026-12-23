@@ -1671,13 +1671,18 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                             command.split(" -p ").skip(1).map(str::to_owned).collect();
                         for p in &packages {
                             match p.as_str() {
-                                "orbit-gateway" => self.set_target(Binary::Gateway, BUILT_GW),
-                                _ => self.set_target(Binary::Agent, BUILT_AG),
+                                "orbit-gateway" | "orbit-hub" => {
+                                    self.set_target(Binary::Gateway, BUILT_GW)
+                                }
+                                "orbit-agent" => self.set_target(Binary::Agent, BUILT_AG),
+                                _ => panic!("unexpected fleet package {p}"),
                             }
                         }
                         self.built.push(packages.join(","));
                         self.clock += self.build_takes;
                         Ok(String::new())
+                    } else if command.contains("Cargo.toml") {
+                        Ok("gateway\n".into())
                     } else if command.contains("git rev-parse HEAD") {
                         if self.dirty || !command.contains(&self.head) {
                             Err("exited with 1".into())

@@ -477,13 +477,16 @@ pub(super) fn ensure(
         }
     }
     // The local build of whatever has no other source, before the published binaries go in beside it.
-    let builds: Vec<_> = Binary::ALL
+    let mut builds: Vec<_> = Binary::ALL
         .iter()
         .zip(needs_build)
         .filter(|(_, needed)| *needed)
         .map(|(b, _)| b.names())
         .collect();
     tool(sh, RUNTIME_REFRESH, "runtime")?;
+    if let Some(gateway) = builds.iter_mut().find(|b| b.role == Binary::Gateway) {
+        gateway.cargo_package = gateway_package(sh, budget)?;
+    }
     if !builds.is_empty() {
         let secs = budget.secs(sh, budget::BUILD, "build")?;
         let command = build_command(&builds);
@@ -509,6 +512,33 @@ pub(super) fn ensure(
         agent,
     };
     publish(sh, budget, pending_path, pending, notes, &origin.tools)
+}
+
+/// The checkout can be on either side of the crate move, independently of the running Agent.
+fn gateway_package(sh: &mut impl Inside, budget: &Budget) -> Result<&'static str, ActionError> {
+    let secs = budget.secs(sh, 30, "build")?;
+    let manifests = as_agent(
+        sh,
+        secs,
+        r#"for crate in gateway hub; do if test -f "crates/$crate/Cargo.toml"; then echo "$crate"; fi; done"#,
+    )
+    .map_err(|_| unhealthy("build", "could not check the Gateway and Hub manifests"))?;
+    match manifests.trim() {
+        "gateway" => Ok(Binary::Gateway.names().cargo_package),
+        "hub" => Ok("orbit-hub"),
+        "gateway\nhub" => Err(unhealthy(
+            "build",
+            "both crates/gateway/Cargo.toml and crates/hub/Cargo.toml exist",
+        )),
+        "" => Err(unhealthy(
+            "build",
+            "neither crates/gateway/Cargo.toml nor crates/hub/Cargo.toml exists",
+        )),
+        _ => Err(unhealthy(
+            "build",
+            "unexpected Gateway and Hub manifest probe output",
+        )),
+    }
 }
 
 fn build_command(builds: &[BinaryNames]) -> String {
@@ -1016,6 +1046,8 @@ systemctl() {{
 
     #[derive(Default)]
     struct Container {
+        /// No probe is expected unless the test supplies a checkout.
+        manifests: Option<&'static [&'static str]>,
         pushed: Vec<String>,
         pushed_tools: Vec<String>,
         checked: Vec<(String, String)>,
@@ -1077,6 +1109,22 @@ systemctl() {{
                     return Err(self.planner_error.into());
                 }
                 ["su", .., cmd] if cmd.contains("cargo build") => self.builds.push(cmd.to_string()),
+                ["su", "-", "agent", "-c", cmd] if cmd.contains("Cargo.toml") => {
+                    let workspace = tempfile::tempdir().unwrap();
+                    for name in self.manifests.expect("unexpected manifest probe") {
+                        let dir = workspace.path().join("crates").join(name);
+                        std::fs::create_dir_all(&dir).unwrap();
+                        std::fs::write(dir.join("Cargo.toml"), "").unwrap();
+                    }
+                    let probe = cmd.strip_prefix("cd /srv/workspace && ").unwrap();
+                    let output = std::process::Command::new("sh")
+                        .current_dir(workspace.path())
+                        .args(["-c", probe])
+                        .output()
+                        .unwrap();
+                    assert!(output.status.success());
+                    return Ok(String::from_utf8(output.stdout).unwrap());
+                }
                 [
                     "sh",
                     "-c",
@@ -1098,6 +1146,61 @@ systemctl() {{
                 _ => {}
             }
             Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn local_build_requires_exactly_one_gateway_or_hub_manifest() {
+        for (manifests, expected) in [
+            (&["gateway"] as &[_], Ok("orbit-gateway")),
+            (&["hub"], Ok("orbit-hub")),
+            (
+                &["gateway", "hub"],
+                Err("both crates/gateway/Cargo.toml and crates/hub/Cargo.toml exist"),
+            ),
+            (
+                &[],
+                Err("neither crates/gateway/Cargo.toml nor crates/hub/Cargo.toml exists"),
+            ),
+        ] {
+            let mut sh = Container {
+                manifests: Some(manifests),
+                ..Container::default()
+            };
+            let result = ensure(
+                &mut sh,
+                &Budget(Instant::now() + Duration::from_secs(600)),
+                COMMIT,
+                Found {
+                    version: None,
+                    identity: &Identity::default(),
+                    record: None,
+                    pending: None,
+                },
+                Origin::local(),
+                "/stage",
+                "/pending",
+            );
+            match expected {
+                Ok(package) => {
+                    result.unwrap();
+                    assert_eq!(
+                        sh.builds,
+                        [format!(
+                            "cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p {package} -p orbit-agent"
+                        )]
+                    );
+                }
+                Err(reason) => {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code(), super::super::UNHEALTHY);
+                    assert_eq!(
+                        err.message(),
+                        format!("instance.nested_fleet_unhealthy: build: {reason}")
+                    );
+                    assert!(sh.builds.is_empty(), "{manifests:?}");
+                }
+            }
         }
     }
 
@@ -1136,7 +1239,10 @@ systemctl() {{
                 fail_gateway,
                 batches: 0,
             };
-            let mut sh = Container::default();
+            let mut sh = Container {
+                manifests: fail_gateway.then_some(&["gateway"]),
+                ..Container::default()
+            };
             let runtime = ensure(
                 &mut sh,
                 &Budget(Instant::now() + Duration::from_secs(600)),
