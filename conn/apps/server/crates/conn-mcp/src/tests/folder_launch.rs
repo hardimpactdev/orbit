@@ -222,15 +222,20 @@ async fn project_count(f: &Fixture) -> usize {
     shell_list(f, "projects").await
 }
 
-/// The file's text once the provider has written it.
-async fn appears(path: &Path) -> String {
-    for _ in 0..500 {
-        if let Ok(body) = std::fs::read_to_string(path) {
-            return body;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("{} never appeared", path.display());
+/// The fake provider creates an empty file before writing the text. Wait for
+/// the run to complete so we read the finished write on the destination host.
+async fn written(f: &Fixture, launch: &Value, path: PathBuf) -> String {
+    let mut observer = Client::open(&f.service, client(true)).await;
+    let waited = observer
+        .ok(
+            "conn_thread_wait",
+            json!({"threadId": launch["threadId"], "runId": launch["runId"], "timeoutMs": 10_000}),
+        )
+        .await;
+    assert_eq!(waited["status"], "completed", "{waited}");
+    tokio::task::spawn_blocking(move || std::fs::read_to_string(path).unwrap())
+        .await
+        .unwrap()
 }
 
 /// The policies of the provider's sessions once at least `count` have opened.
@@ -285,7 +290,7 @@ async fn a_launch_binds_the_canonical_folder_and_runs_there() {
     assert!(thread["worktreePath"].is_null(), "{thread}");
     assert!(thread["branch"].is_null(), "{thread}");
     assert_eq!(thread["projectId"], project_id());
-    assert_eq!(appears(&x.join("launch.txt")).await, "first\n");
+    assert_eq!(written(f, &launched, x.join("launch.txt")).await, "first\n");
     let opened = policies(&r.provider, 1).await;
     assert_eq!(opened.len(), 1);
     assert_all_cwd(&opened, &xs);
@@ -306,9 +311,9 @@ async fn a_launch_binds_the_canonical_folder_and_runs_there() {
             launch_args(&text(&link), "linked", Some("write link.txt second")),
         )
         .await;
-    let via = via["threadId"].as_str().unwrap().to_owned();
-    assert_eq!(thread_of(f, &via).await["folderPath"], json!(xs));
-    assert_eq!(appears(&x.join("link.txt")).await, "second\n");
+    let id = via["threadId"].as_str().unwrap();
+    assert_eq!(thread_of(f, id).await["folderPath"], json!(xs));
+    assert_eq!(written(f, &via, x.join("link.txt")).await, "second\n");
     assert_all_cwd(&policies(&r.provider, 2).await, &xs);
     assert_eq!(thread_count(f).await, 2);
     assert_eq!(project_count(f).await, projects);
@@ -392,8 +397,8 @@ async fn batch_children_of_a_bound_parent_inherit_its_folder() {
         assert!(thread["worktreePath"].is_null(), "{thread}");
         assert!(thread["branch"].is_null(), "{thread}");
     }
-    assert_eq!(appears(&x.join("one.txt")).await, "a\n");
-    assert_eq!(appears(&x.join("two.txt")).await, "b\n");
+    assert_eq!(written(f, &children[0], x.join("one.txt")).await, "a\n");
+    assert_eq!(written(f, &children[1], x.join("two.txt")).await, "b\n");
     // The parent and both children opened a session, each in the folder.
     assert_all_cwd(&policies(&r.provider, 3).await, &xs);
     let retry = agent.ok("create_threads", input).await;
@@ -516,7 +521,7 @@ async fn root_and_worktree_launches_are_unchanged() {
         let thread = thread_of(f, legacy["threadId"].as_str().unwrap()).await;
         assert!(thread["folderPath"].is_null(), "{on}: {thread}");
         assert!(thread["worktreePath"].is_null(), "{on}: {thread}");
-        assert_eq!(appears(&root.join("legacy.txt")).await, "root\n");
+        assert_eq!(written(f, &legacy, root.join("legacy.txt")).await, "root\n");
 
         let bound = c
             .ok(
@@ -531,7 +536,7 @@ async fn root_and_worktree_launches_are_unchanged() {
         let thread = thread_of(f, bound["threadId"].as_str().unwrap()).await;
         assert!(thread["folderPath"].is_null(), "{on}: {thread}");
         assert_eq!(thread["worktreePath"], json!(rs), "{on}: {thread}");
-        assert_eq!(appears(&root.join("wt.txt")).await, "wt\n");
+        assert_eq!(written(f, &bound, root.join("wt.txt")).await, "wt\n");
         assert_all_cwd(&policies(&r.provider, 2).await, &rs);
         assert_eq!(thread_count(f).await, 2);
     }
@@ -910,7 +915,7 @@ async fn a_remote_folder_launch_binds_the_destinations_folder() {
         );
         assert!(thread["worktreePath"].is_null(), "{launch:?}: {thread}");
         assert_eq!(
-            appears(&hosts.there.join("launch.txt")).await,
+            written(&there.f, &launched, hosts.there.join("launch.txt")).await,
             "there\n",
             "{launch:?}"
         );
@@ -1142,7 +1147,10 @@ async fn a_retry_after_a_peer_downgrade_is_refused_before_it_is_sent() {
         bridge.tools_since(start),
         ["orchestrator_capabilities", "conn_thread_launch"]
     );
-    assert_eq!(appears(&hosts.there.join("retry.txt")).await, "there\n");
+    assert_eq!(
+        written(&there.f, &launched, hosts.there.join("retry.txt")).await,
+        "there\n"
+    );
     let id = launched["threadId"].as_str().unwrap().to_owned();
     assert_eq!(
         thread_of(&there.f, &id).await["folderPath"],
