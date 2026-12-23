@@ -113,8 +113,6 @@ impl CaLayers {
         root.setGeometryFlipped(!host.contentsAreFlipped());
         root.setZPosition(1000.0);
         host.addSublayer(&root);
-        // The Metal frame and the layer changes of the same frame commit together.
-        host.setPresentsWithTransaction(true);
         let layers = Self {
             host,
             root,
@@ -213,8 +211,19 @@ impl CaLayers {
             return Some(image.clone());
         }
         let bytes = cx.asset_source().load(path).ok().flatten()?;
+        let image = Self::rasterize_mask(&bytes, side, scale, cx)?;
+        self.masks.insert(key, image.clone());
+        Some(image)
+    }
+
+    fn rasterize_mask(
+        bytes: &[u8],
+        side: f32,
+        scale: f32,
+        cx: &App,
+    ) -> Option<CFRetained<CGImage>> {
         // Draw the drawing at the glyph's size, as GPUI's `paint_svg` does.
-        let text = String::from_utf8_lossy(&bytes).replacen(
+        let text = String::from_utf8_lossy(bytes).replacen(
             "<svg ",
             &format!("<svg width=\"{side}\" height=\"{side}\" "),
             1,
@@ -235,7 +244,7 @@ impl CaLayers {
             CGImageByteOrderInfo::Order32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0,
         );
         // SAFETY: the buffer holds `width * height` 4-byte pixels; `decode` may be null.
-        let image = unsafe {
+        unsafe {
             CGImage::new(
                 width,
                 height,
@@ -249,16 +258,15 @@ impl CaLayers {
                 true,
                 CGColorRenderingIntent::RenderingIntentDefault,
             )
-        }?;
-        self.masks.insert(key, image.clone());
-        Some(image)
+        }
     }
 }
 
 impl Layers for CaLayers {
     fn sync(&mut self, slots: &[Slot], scale: f32, reveal: bool, cx: &App) {
         let host_bounds = self.host.bounds();
-        if !rect_eq(host_bounds, self.root_frame) {
+        let mut changed = !rect_eq(host_bounds, self.root_frame);
+        if changed {
             self.root_frame = host_bounds;
             self.root.setFrame(host_bounds);
         }
@@ -281,6 +289,7 @@ impl Layers for CaLayers {
                 unsafe { glyph.mask.setContents(Some(contents)) };
                 glyph.mask.setContentsScale(CGFloat::from(scale));
                 glyph.mask_key = Some(key);
+                changed = true;
             }
             let glyph = &mut self.glyphs[index];
             if glyph.shown.as_ref() != Some(slot) {
@@ -305,14 +314,17 @@ impl Layers for CaLayers {
                 {
                     glyph.glyph.setFrame(frame);
                     glyph.mask.setFrame(CGRect::new(CGPoint::ZERO, frame.size));
+                    changed = true;
                 }
                 if before.as_ref().is_none_or(|b| b.color != slot.color) {
                     glyph.glyph.setBackgroundColor(Some(&srgb(slot.color)));
+                    changed = true;
                 }
             }
             if glyph.hidden && reveal {
                 glyph.hidden = false;
                 glyph.clip.setHidden(false);
+                changed = true;
             }
         }
         for glyph in self.glyphs.iter_mut().skip(slots.len()) {
@@ -320,14 +332,20 @@ impl Layers for CaLayers {
                 glyph.hidden = true;
                 glyph.clip.setHidden(true);
                 glyph.shown = None;
+                changed = true;
             }
         }
+        // Commit layer changes with this Metal frame. Write even on quiet frames because
+        // the renderer can restore a previous true value after live resize.
+        self.host.setPresentsWithTransaction(changed);
     }
 
     fn set_hidden(&mut self, hidden: bool) {
         if hidden != self.root_hidden {
             self.root_hidden = hidden;
             self.root.setHidden(hidden);
+            // TurningHost updates visibility after sync, in the same draw.
+            self.host.setPresentsWithTransaction(true);
         }
     }
 
@@ -396,7 +414,167 @@ fn srgb(color: Hsla) -> CFRetained<CGColor> {
 mod tests {
     use std::time::Duration;
 
+    use gpui_kit::{TestAppContext, point, px, size};
+
     use super::*;
+
+    fn slot() -> Slot {
+        Slot {
+            bounds: Bounds::new(point(px(4.), px(8.)), size(px(10.), px(10.))),
+            clip: Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))),
+            glyph: "superhero/thinking.svg".into(),
+            color: Hsla {
+                a: 1.,
+                ..Hsla::default()
+            },
+        }
+    }
+
+    #[gpui_kit::test]
+    fn transaction_is_on_for_a_frame_that_changes_a_glyph(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut layers = CaLayers::on_host(CAMetalLayer::new());
+            let mut slots = [slot()];
+            layers.sync(&slots, 2., false, cx);
+            assert!(
+                layers.host.presentsWithTransaction(),
+                "position while hidden"
+            );
+            layers.sync(&slots, 2., false, cx);
+            assert!(!layers.host.presentsWithTransaction(), "still hidden");
+            layers.sync(&slots, 2., true, cx);
+            assert!(layers.host.presentsWithTransaction(), "reveal in place");
+            slots[0].bounds.origin.y += px(10.);
+            layers.sync(&slots, 2., true, cx);
+            assert!(layers.host.presentsWithTransaction(), "move");
+            slots[0].bounds.size = size(px(12.), px(12.));
+            layers.sync(&slots, 2., true, cx);
+            assert!(layers.host.presentsWithTransaction(), "resize");
+            slots[0].clip.size.height -= px(1.);
+            layers.sync(&slots, 2., true, cx);
+            assert!(layers.host.presentsWithTransaction(), "clip");
+            slots[0].color.l = 0.5;
+            layers.sync(&slots, 2., true, cx);
+            assert!(layers.host.presentsWithTransaction(), "recolour");
+            layers.sync(&[], 2., true, cx);
+            assert!(layers.host.presentsWithTransaction(), "hide");
+            layers.sync(&[], 2., true, cx);
+            assert!(!layers.host.presentsWithTransaction(), "still empty");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn transaction_is_on_for_a_mask_change_alone(cx: &mut TestAppContext) {
+        use gpui_kit::AssetSource as _;
+
+        cx.update(|cx| {
+            let mut layers = CaLayers::on_host(CAMetalLayer::new());
+            let slots = [slot()];
+            // The test App has no asset source. Seed the cache with the real glyph at both scales.
+            let path = &slots[0].glyph;
+            let bytes = crate::superhero::AppAssets
+                .load(path)
+                .expect("load asset")
+                .expect("thinking glyph");
+            let side = f32::from(slots[0].bounds.size.width);
+            for scale in [1_f32, 2.] {
+                let image = CaLayers::rasterize_mask(&bytes, side, scale, cx).expect("glyph mask");
+                layers
+                    .masks
+                    .insert((path.clone(), side.to_bits(), scale.to_bits()), image);
+                layers.sync(&slots, scale, true, cx);
+                assert!(
+                    layers.host.presentsWithTransaction(),
+                    "new mask at {scale}x"
+                );
+                layers.sync(&slots, scale, true, cx);
+                assert!(
+                    !layers.host.presentsWithTransaction(),
+                    "same mask at {scale}x"
+                );
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn transaction_is_off_for_a_frame_that_changes_nothing(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut layers = CaLayers::on_host(CAMetalLayer::new());
+            layers.sync(&[slot()], 2., true, cx);
+            assert!(layers.host.presentsWithTransaction(), "first show");
+            layers.sync(&[slot()], 2., true, cx);
+            assert!(!layers.host.presentsWithTransaction(), "unchanged glyph");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn transaction_stays_off_while_still_glyphs_turn(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut layers = CaLayers::on_host(CAMetalLayer::new());
+            layers.sync(&[slot()], 2., true, cx);
+            layers.set_running(true);
+            layers.sync(&[slot()], 2., true, cx);
+            layers.set_running(true);
+            layers.set_hidden(false);
+            assert_eq!(layers.root.speed(), 1.);
+            assert!(
+                !layers.host.presentsWithTransaction(),
+                "only the angle changes"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn transaction_is_on_when_the_root_is_hidden_or_shown(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut layers = CaLayers::on_host(CAMetalLayer::new());
+            for hidden in [true, false] {
+                layers.sync(&[], 2., true, cx);
+                assert!(
+                    !layers.host.presentsWithTransaction(),
+                    "before visibility change"
+                );
+                layers.set_hidden(hidden);
+                assert!(layers.host.presentsWithTransaction(), "hidden={hidden}");
+                layers.sync(&[], 2., true, cx);
+                layers.set_hidden(hidden);
+                assert!(
+                    !layers.host.presentsWithTransaction(),
+                    "unchanged visibility"
+                );
+            }
+            layers
+                .host
+                .setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(100., 80.)));
+            layers.sync(&[], 2., true, cx);
+            assert!(layers.host.presentsWithTransaction(), "root resized");
+            layers.sync(&[], 2., true, cx);
+            assert!(
+                !layers.host.presentsWithTransaction(),
+                "unchanged root size"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn transaction_turns_off_after_a_live_resize_restores_it(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut layers = CaLayers::on_host(CAMetalLayer::new());
+            layers.sync(&[slot()], 2., true, cx);
+            let saved = layers.host.presentsWithTransaction();
+            assert!(saved, "resize starts on a change frame");
+            layers.host.setPresentsWithTransaction(true);
+            layers.sync(&[], 2., true, cx);
+            assert!(layers.host.presentsWithTransaction(), "glyph disappeared");
+            layers.sync(&[], 2., true, cx);
+            layers.host.setPresentsWithTransaction(saved);
+            layers.sync(&[], 2., true, cx);
+            assert!(
+                !layers.host.presentsWithTransaction(),
+                "restored true must not stick"
+            );
+        });
+    }
 
     /// The turn as the root layer's own clock shows it, against the phase the app keeps.
     fn shown(layers: &CaLayers) -> f64 {

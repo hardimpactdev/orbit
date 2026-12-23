@@ -16,6 +16,7 @@ mod ui;
 mod vm_hotkey;
 mod vm_screen;
 mod vm_stream;
+mod vm_stream_stats;
 mod workspace;
 
 pub use self::vm_stream::{HostScreenCandidate, ScreenCandidate, ScreenTarget};
