@@ -26,7 +26,7 @@ async fn project(id: i64) {
         .unwrap();
 }
 
-/// A ready, approved `backlog` task of Project `project`.
+/// A ready, unreviewed `backlog` task of Project `project`.
 async fn backlog(project_id: i64) -> i64 {
     project(project_id).await;
     let created = tasks::create(
@@ -35,9 +35,7 @@ async fn backlog(project_id: i64) -> i64 {
     )
     .await
     .unwrap();
-    let id = created["id"].as_i64().unwrap();
-    crate::brief_review::approve_for_test(id).await;
-    id
+    created["id"].as_i64().unwrap()
 }
 
 /// A `todo` task of Project 1 that waits for `blockers`, moved to `todo` as `task:update` moves it.
@@ -173,7 +171,8 @@ async fn a_blocked_todo_task_waits_with_no_instance_slot_or_queue_place(_app: Ap
     let id = todo(&[blocker]).await;
     settled(&fake).await;
     assert_eq!(fake.clone_calls(), 0);
-    let binding = store::task_instance(id).await.unwrap().unwrap();
+    assert!(store::task_instance(id).await.unwrap().is_none());
+    let binding = store::start_record(id).await.unwrap().unwrap();
     assert!(binding.requested);
     assert_eq!(binding.instance_id, None);
     assert_eq!(binding.host, None);
@@ -209,13 +208,21 @@ async fn a_blocked_todo_task_waits_with_no_instance_slot_or_queue_place(_app: Ap
 }
 
 #[laravel::test(app = app)]
-async fn only_blocked_by_changes_on_a_waiting_todo_task_and_the_brief_stays(_app: Application) {
+async fn queued_task_edit_reserved_blocker_wait_allows_only_blocked_by(_app: Application) {
     let fake = fake("awake").await;
     let first = backlog(2).await;
     let second = backlog(2).await;
     let id = todo(&[first]).await;
     settled(&fake).await;
     let version = crate::brief_review::state(id).await.unwrap();
+    tasks::transaction(async { Ok(store::reserve_queued(id).await?) })
+        .await
+        .unwrap();
+    let before = tasks::show(id).await.unwrap();
+    assert_eq!(
+        tasks::destroy(id).await.unwrap_err().code,
+        "tasks.provisioning"
+    );
     // Every other change stays refused while the start is reserved.
     for body in [
         json!({"title": "New"}),
@@ -225,6 +232,7 @@ async fn only_blocked_by_changes_on_a_waiting_todo_task_and_the_brief_stays(_app
         let refused = tasks::update(id, &body).await.unwrap_err();
         assert_eq!(code(&refused), "tasks.provisioning", "{body}");
     }
+    assert_eq!(tasks::show(id).await.unwrap(), before);
     let shown = tasks::update(id, &json!({"blocked_by": [second, first]}))
         .await
         .unwrap();
@@ -407,6 +415,71 @@ async fn the_starting_commit_must_hold_each_same_project_blocker_merge(_app: App
 }
 
 #[laravel::test(app = app)]
+async fn queued_task_edit_reserved_unverified_blocker_ends_resumed_and_manual_starts(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    for manual in [false, true] {
+        let blocker = backlog(1).await;
+        let id = todo(&[blocker]).await;
+        settled(&fake).await;
+        // A pre-upgrade blocked start already holds its name, but has no copy.
+        tasks::transaction(async { Ok(store::reserve_queued(id).await?) })
+            .await
+            .unwrap();
+        let before = store::task_instance(id).await.unwrap().unwrap();
+        assert!(before.requested);
+        assert_eq!(before.instance_id, None);
+        assert_eq!(before.waiting.unwrap().code, BLOCKED);
+        let count = fake.operation_inputs().len();
+        end(blocker, TaskStatus::Completed).await;
+        if manual {
+            lifecycle::start(host(&fake), id, lifecycle::Start::default())
+                .await
+                .unwrap();
+        } else {
+            crate::retries::record_start(id, "temporary failure", None, Some("{}"))
+                .await
+                .unwrap();
+            released(&host(&fake), blocker).await;
+        }
+        settled(&fake).await;
+        let operations = fake.operation_inputs();
+        assert_eq!(operations.len(), count + 1);
+        let (op, kind, _) = &operations[count];
+        assert_eq!(kind, "tasks.provision");
+        let failure = fake.settle(*op).await.unwrap();
+        assert_eq!(
+            failure.error_code.as_deref(),
+            Some("tasks.blocker_unverified")
+        );
+        let after = store::task_instance(id).await.unwrap().unwrap();
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.instance_id, None);
+        assert!(!after.requested);
+        assert!(after.waiting.is_none());
+        assert!(
+            crate::retries::get(id, crate::retries::RetryKind::Start)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let shown = tasks::show(id).await.unwrap();
+        assert_eq!(shown["status"], "todo");
+        if manual {
+            assert_eq!(shown["needs_attention"], false);
+        } else {
+            assert_eq!(shown["attention"]["reason"], "start_failed");
+            assert_eq!(shown["attention"]["message"], failure.error.unwrap());
+        }
+        lifecycle::resume_task(host(&fake), id, lifecycle::Claim::Wait).await;
+        settled(&fake).await;
+        assert_eq!(fake.operation_inputs().len(), count + 1);
+        assert_eq!(fake.clone_calls(), 0);
+    }
+}
+
+#[laravel::test(app = app)]
 async fn a_same_project_blocker_without_merge_evidence_flags_and_clones_nothing(_app: Application) {
     let fake = fake("awake").await;
     let blocker = backlog(1).await;
@@ -536,4 +609,160 @@ async fn a_blocker_deleted_with_its_project_stays_gone_when_a_new_task_takes_its
     tasks::update(id, &json!({"blocked_by": []})).await.unwrap();
     settled(&fake).await;
     assert_eq!(fake.clone_calls(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn queued_task_edit_deletion_keeps_edges_unresolved_after_id_reuse(_app: Application) {
+    let fake = fake("awake").await;
+    project(1).await;
+    let draft =
+        |title| json!({"project_id":1,"title":title,"brief":READY,"deliverables":command()});
+    let first = tasks::create(None, &draft("First")).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let last = tasks::create(None, &draft("Last")).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let mut body = draft("Middle");
+    body["status"] = json!("todo");
+    body["blocked_by"] = json!([first]);
+    let created = tasks::create(None, &body).await.unwrap();
+    let middle = created["id"].as_i64().unwrap();
+    tasks::update(last, &json!({"blocked_by":[middle],"status":"todo"}))
+        .await
+        .unwrap();
+    let edited = tasks::update(middle, &json!({"title":"Corrected"}))
+        .await
+        .unwrap();
+    for field in [
+        "id",
+        "ready_at",
+        "start_requested_at",
+        "blocked_by",
+        "start_waiting",
+        "deliverables",
+        "brief",
+    ] {
+        assert_eq!(edited[field], created[field], "{field}");
+    }
+    assert_eq!(waiting_for(last).await.unwrap(), [middle]);
+    assert_eq!(tasks::destroy(middle).await.unwrap(), edited);
+    let replacement = tasks::create(None, &draft("Unrelated")).await.unwrap();
+    assert_eq!(replacement["id"], middle);
+    end(middle, TaskStatus::Completed).await;
+    released(&host(&fake), middle).await;
+    settled(&fake).await;
+    let shown = tasks::show(last).await.unwrap();
+    assert_eq!(shown["attention"]["reason"], "blocker_ended");
+    assert_eq!(
+        shown["blocked_by"],
+        json!([{"id":middle,"project_id":null,"status":null}])
+    );
+    assert_eq!(
+        store::requested_starts(None).await.unwrap(),
+        Vec::<i64>::new()
+    );
+    assert_eq!(fake.clone_calls(), 0);
+    tasks::update(last, &json!({"blocked_by":[]}))
+        .await
+        .unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 1);
+}
+
+#[laravel::test(app = app)]
+async fn queued_task_edit_restart_promotes_only_requested_clean_drafts_once(_app: Application) {
+    let fake = fake("awake").await;
+    project(1).await;
+    let draft =
+        |title| json!({"project_id":1,"title":title,"brief":READY,"deliverables":command()});
+    let ordinary = tasks::create(None, &draft("Ordinary")).await.unwrap();
+    let mut requested = Vec::new();
+    for title in ["Pending", "Changes", "Invalid"] {
+        let mut body = draft(title);
+        body["blocked_by"] = json!([ordinary["id"]]);
+        if title == "Invalid" {
+            body["brief"] = json!("Draft");
+        }
+        let id = tasks::create(None, &body).await.unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        if title == "Changes" {
+            let submission = crate::brief_review::VerdictSubmission::parse(&json!({
+                "version": 1, "verdict": "changes_requested", "reviewer": "operator", "findings": "Check scope"
+            })).unwrap();
+            crate::brief_review::submit(id, submission).await.unwrap();
+        }
+        // A pre-upgrade Save and start recorded intent in task_instances.
+        store::reserve_instance(id, &format!("legacy-{id}"))
+            .await
+            .unwrap();
+        store::request_start(id, Utc::now()).await.unwrap();
+        requested.push(tasks::show(id).await.unwrap());
+    }
+    let reserved = todo(&[ordinary["id"].as_i64().unwrap()]).await;
+    store::reserve_queued(reserved).await.unwrap();
+    for statement in crate::start_queue_migration::BACKFILL {
+        sql(statement).unwrap().statement().await.unwrap();
+    }
+    assert!(store::task_instance(reserved).await.unwrap().is_some());
+    for row in &requested {
+        let id = row["id"].as_i64().unwrap();
+        let intent = store::start_record(id).await.unwrap().unwrap();
+        assert!(!intent.reserved);
+        assert_eq!(intent.name, format!("legacy-{id}"));
+    }
+    let mut times = Vec::new();
+    for pass in 0..2 {
+        tasks::recover_requested().await.unwrap();
+        recover(&host(&fake)).await.unwrap();
+        lifecycle::queue_unqueued(&*host(&fake)).await.unwrap();
+        for (index, before) in requested.iter().enumerate() {
+            let id = before["id"].as_i64().unwrap();
+            let after = tasks::show(id).await.unwrap();
+            if index == 2 {
+                assert_eq!(after, *before);
+                assert_eq!(after["todo_readiness"]["ready"], false);
+                continue;
+            }
+            assert_eq!(after["status"], "todo");
+            assert_eq!(after["start_waiting"]["code"], BLOCKED);
+            assert!(store::task_instance(id).await.unwrap().is_none());
+            for key in ["start_requested_at", "blocked_by", "brief_review"] {
+                assert_eq!(after[key], before[key]);
+            }
+            if pass == 0 {
+                times.push(after["ready_at"].clone());
+            } else {
+                assert_eq!(after["ready_at"], times[index]);
+            }
+        }
+    }
+    assert_eq!(
+        tasks::show(ordinary["id"].as_i64().unwrap()).await.unwrap(),
+        ordinary
+    );
+    assert_eq!(fake.clone_calls(), 0);
+}
+
+#[laravel::test(app = app)]
+async fn queued_task_edit_dependency_release_rechecks_saved_work(_app: Application) {
+    let fake = fake("awake").await;
+    let blocker = backlog(2).await;
+    let id = todo(&[blocker]).await;
+    sql("UPDATE tasks SET deliverables = '[]' WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    end(blocker, TaskStatus::Completed).await;
+    reevaluate(&host(&fake), id, Then::Resume).await.unwrap();
+    settled(&fake).await;
+    assert_eq!(fake.clone_calls(), 0);
+    assert!(store::task_instance(id).await.unwrap().is_none());
+    assert_eq!(
+        tasks::show(id).await.unwrap()["attention"]["reason"],
+        "start_failed"
+    );
 }

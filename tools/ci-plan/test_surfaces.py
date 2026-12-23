@@ -654,7 +654,7 @@ class SelectorTests(unittest.TestCase):
         self.assertFalse(result.conn_jobs()["conn_release_tools"])
 
     def test_remote_control_and_its_path_dependencies(self):
-        for path in ("src/main.rs", "README.md", "macos/Package.swift"):
+        for path in ("src/main.rs", "README.md", "macos-other/Package.swift"):
             with self.subTest(path):
                 result = self.select("apps/remote-control/" + path)
                 self.assertEqual(result.jobs(), {"remote-control"})
@@ -672,6 +672,39 @@ class SelectorTests(unittest.TestCase):
                 self.assertIn("remote-control", result.jobs())
                 self.assertFalse(result.unknown)
         self.assertNotIn("remote-control", self.select("Cargo.lock").jobs())
+
+    def test_screen_helpers_follow_the_package_roots_and_keep_existing_jobs(self):
+        primary, conn = "apps/remote-control/macos", "conn/apps/server/macos/ConnScreen"
+        (self.root / conn).mkdir(parents=True)
+        self.assertIn("screen-helpers", surfaces.CHECK_JOBS)
+        for package in (primary, conn):
+            for name in ("Sources/ConnScreen/Encoder.swift", "Tests/ConnScreenTests/FrameGuardTests.swift", "Package.swift"):
+                with self.subTest(package=package, name=name):
+                    result = self.select(f"{package}/{name}")
+                    self.assertFalse(result.full)
+                    self.assertEqual(result.conn_jobs()["screen_helpers"], package)
+                    self.assertTrue(result.conn_jobs()["compare_screen_helpers"])
+                    self.assertIn("screen-helpers", result.jobs())
+                    if package == primary:
+                        self.assertEqual(result.jobs(), {"remote-control", "screen-helpers"})
+                    else:
+                        self.assertTrue({"conn-server-checks", "conn-server-ci"} <= result.jobs())
+                        self.assertEqual(result.server_packages, {""})
+                        self.assertNotIn("remote-control", result.jobs())
+        for path in ("apps/remote-control/src/main.rs", "crates/proto/src/lib.rs", conn + "Other/file"):
+            result = self.select(path)
+            self.assertNotIn("screen-helpers", result.jobs())
+            self.assertFalse(result.compare_screen_helpers)
+        for result in (self.select(primary + "/a", conn + "/b", primary + "/c"),
+                       self.select("tools/ci-plan/surfaces.py"), everything(self.root, "all")):
+            self.assertEqual(result.conn_jobs()["screen_helpers"], f"{primary} {conn}")
+            self.assertTrue(result.compare_screen_helpers)
+
+        (self.root / conn).rmdir()
+        self.assertNotIn("screen-helpers", self.select(conn + "/b").jobs())
+        for result in (self.select(primary + "/a", conn + "/b"), everything(self.root, "all")):
+            self.assertEqual(result.screen_helpers, {primary})
+            self.assertFalse(result.compare_screen_helpers)
 
     def test_orbit_macos_app_and_static_php_select_their_checks(self):
         result = self.select("apps/macos/Sources/OrbitCore/Models.swift")

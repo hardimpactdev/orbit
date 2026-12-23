@@ -51,8 +51,6 @@ use orbit_proto::macos_app_install::{
     MAX_APP_ARCHIVE_ENTRIES, MAX_APP_EXTRACTED_BYTES, MacAppInstallScope, error_code,
     redact_download_url,
 };
-#[cfg(test)]
-use orbit_proto::macos_signing::ApprovedHelper;
 use orbit_proto::macos_signing::{
     COMMANDER_CEF_PLIST_KEYS, CefDistributionPlistKeys, SignedCefRuntimeBinding,
     is_valid_source_commit,
@@ -297,6 +295,8 @@ struct ResolvedInstallSpec {
     primary_app_name: String,
     legacy_app_names: Vec<String>,
     executable_name: String,
+    allowed_executable_names: Vec<String>,
+    running_executable_names: Vec<String>,
     icon_name: Option<String>,
     commit_plist_key: Option<String>,
     allow_restart_if_running: bool,
@@ -310,6 +310,13 @@ struct ResolvedInstallSpec {
 impl ResolvedInstallSpec {
     fn main_executable_path(&self) -> String {
         format!("Contents/MacOS/{}", self.executable_name)
+    }
+
+    fn allowed_main_executable_paths(&self) -> Vec<String> {
+        self.allowed_executable_names
+            .iter()
+            .map(|exe| format!("Contents/MacOS/{exe}"))
+            .collect()
     }
 
     fn icon_relative_path(&self) -> Option<String> {
@@ -439,6 +446,14 @@ fn resolve_install_spec(
             primary_app_name: identity.primary_app_name().to_owned(),
             legacy_app_names: identity.legacy_app_names().to_vec(),
             executable_name: identity.executable.clone(),
+            allowed_executable_names: vec![identity.executable.clone()],
+            running_executable_names: app_policy
+                .identities
+                .iter()
+                .map(|id| id.executable.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             icon_name: app_policy.icon_name.clone(),
             commit_plist_key: app_policy.commit_plist_key.clone(),
             allow_restart_if_running: app_policy.allow_restart_if_running,
@@ -502,18 +517,41 @@ fn resolve_install_spec(
         Vec::new()
     };
 
+    let names = install_names(builtin, &order.expected_bundle_id)?;
+    let primary_app_name = names[0].to_owned();
+    let legacy_app_names: Vec<String> = names[1..].iter().map(|s| (*s).to_owned()).collect();
+    let allowed_executable_names: Vec<String> = builtin
+        .bundle()
+        .identities()
+        .iter()
+        .filter(|id| id.bundle_id() == order.expected_bundle_id)
+        .map(|id| id.executable_name().to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let running_executable_names: Vec<String> = builtin
+        .bundle()
+        .identities()
+        .iter()
+        .map(|id| id.executable_name().to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let executable_name = allowed_executable_names
+        .first()
+        .cloned()
+        .unwrap_or_else(|| builtin.executable_name().to_owned());
+
     Ok(ResolvedInstallSpec {
-        primary_app_name: builtin.app_name().to_owned(),
-        legacy_app_names: builtin
-            .transition_legacy_app_names()
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
-        executable_name: builtin.executable_name().to_owned(),
+        primary_app_name,
+        guard_unrelated_destination: !legacy_app_names.is_empty(),
+        legacy_app_names,
+        executable_name,
+        allowed_executable_names,
+        running_executable_names,
         icon_name: Some(builtin.icon_name().to_owned()),
         commit_plist_key: Some(builtin.source_commit_plist_key().to_owned()),
         allow_restart_if_running: builtin.allows_restart_if_running(),
-        guard_unrelated_destination: !builtin.transition_legacy_app_names().is_empty(),
         requires_cef_runtime: builtin.allows_cef_runtime(),
         reload_launch_agents,
         helper_layouts: Vec::new(),
@@ -771,7 +809,7 @@ pub(crate) trait BundleVerifier: Send + Sync {
     ) -> Result<String, ActionError>;
 
     /// Non-destructively checks whether `executable_name` is currently running.
-    fn is_app_running(&self, executable_name: &str) -> bool;
+    fn is_app_running(&self, executable_names: &[String]) -> bool;
 
     /// Runs `launchctl print <target>` and returns `Some(stdout)` when loaded or `None` otherwise.
     fn launchctl_print(
@@ -903,14 +941,12 @@ impl BundleVerifier for SystemBundleVerifier {
         Ok(format!("{}\n{}", out.stdout, out.stderr))
     }
 
-    fn is_app_running(&self, executable_name: &str) -> bool {
+    fn is_app_running(&self, executable_names: &[String]) -> bool {
         let runner = SystemToolRunner { cancel: None };
-        let argv = vec![
-            PGREP_PATH.to_owned(),
-            "-x".to_owned(),
-            executable_name.to_owned(),
-        ];
-        matches!(runner.run(&argv, PGREP_TIMEOUT), Ok(out) if out.success)
+        executable_names.iter().any(|name| {
+            let argv = vec![PGREP_PATH.to_owned(), "-x".to_owned(), name.clone()];
+            matches!(runner.run(&argv, PGREP_TIMEOUT), Ok(out) if out.success)
+        })
     }
 
     fn launchctl_print(
@@ -1158,7 +1194,8 @@ async fn execute_install(
             )
             .is_ok()
         {
-            let running_relaunch_needed = pre_verifier.is_app_running(&pre_spec.executable_name);
+            let running_relaunch_needed =
+                pre_verifier.is_app_running(&pre_spec.running_executable_names);
             return Ok(PreDownloadDecision::Unchanged(AppInstallReceipt {
                 app: pre_order.app,
                 outcome: AppInstallOutcome::Unchanged,
@@ -1268,14 +1305,14 @@ async fn execute_install(
             .iter()
             .map(String::as_str)
             .collect();
-        let main_exec_rel = post_spec.main_executable_path();
+        let allowed_exec_paths = post_spec.allowed_main_executable_paths();
         let icon_rel = post_spec.icon_relative_path();
         let staged_app_path = extract_hardened_app_zip_spec(
             &archive_path,
             &extract_root,
             &post_spec.primary_app_name,
             &legacy_refs,
-            &main_exec_rel,
+            &allowed_exec_paths,
             icon_rel.as_deref(),
         )?;
         check_not_fenced(&post_controls)?;
@@ -1348,7 +1385,7 @@ async fn execute_install(
         })?;
 
         let running_relaunch_needed =
-            !restarted && verifier.is_app_running(&post_spec.executable_name);
+            !restarted && verifier.is_app_running(&post_spec.running_executable_names);
         Ok(AppInstallReceipt {
             app: post_order.app,
             outcome: AppInstallOutcome::Installed,
@@ -1477,7 +1514,59 @@ fn verify_bundle_against_order(
         }
     };
     expect_str("CFBundleIdentifier", &order.expected_bundle_id)?;
-    expect_str("CFBundleExecutable", &spec.executable_name)?;
+    let (resolved_executable, main_exec_rel, helpers) = if let Some(builtin) = spec.legacy_builtin {
+        let roles =
+            builtin.select_helper_layout(|rel| fs::symlink_metadata(app_path.join(rel)).is_ok());
+        let name = app_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let executable = plist
+            .strings
+            .get("CFBundleExecutable")
+            .map(String::as_str)
+            .unwrap_or_default();
+        let identity = builtin
+            .bundle()
+            .identity(name, &order.expected_bundle_id, executable, roles)
+            .ok_or_else(|| {
+                ActionError::coded(
+                    error_code::VERIFY_FAILED,
+                    "bundle name, CFBundleExecutable or helper layout does not match the ordered identity",
+                )
+            })?;
+        let resolved_helpers = roles
+            .iter()
+            .map(|&role| {
+                identity
+                    .helper(role)
+                    .map(|h| ResolvedInstallHelper {
+                        relative_path: h.relative_path.to_owned(),
+                        identifier: h.identifier.to_owned(),
+                        nested_bundle_path: h.nested_bundle_path.map(str::to_owned),
+                        containing_bundle_path: h.containing_bundle_path.map(str::to_owned),
+                    })
+                    .ok_or_else(|| {
+                        ActionError::coded(
+                            error_code::VERIFY_FAILED,
+                            "unapproved helper for this bundle",
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        (
+            identity.executable_name().to_owned(),
+            identity.main_executable_path().to_owned(),
+            resolved_helpers,
+        )
+    } else {
+        expect_str("CFBundleExecutable", &spec.executable_name)?;
+        (
+            spec.executable_name.clone(),
+            spec.main_executable_path(),
+            spec.select_helper_layout(app_path),
+        )
+    };
     expect_str("CFBundleShortVersionString", &order.release_version)?;
     if let Some(commit_key) = &spec.commit_plist_key {
         expect_str(commit_key, &order.source_commit)?;
@@ -1511,28 +1600,23 @@ fn verify_bundle_against_order(
     }
 
     // Main executable and optional app icon must exist as real regular files.
-    let main_exec = app_path.join(spec.main_executable_path());
+    let main_exec = app_path.join(&main_exec_rel);
     verify_regular_executable(&main_exec, "main bundle executable")?;
     if let Some(icon_rel) = spec.icon_relative_path() {
         let icon_path = app_path.join(&icon_rel);
         verify_regular_nonempty_file(&icon_path, &icon_rel)?;
     }
 
-    // 4. Select the helper layout the bundle ships, then verify `Contents/MacOS` (and each
-    // nested bundle that hosts flat helpers) contains strictly that layout's executables.
-    let helpers = spec.select_helper_layout(app_path);
-    verify_macos_dir_entries(app_path, &spec.executable_name, &helpers)?;
+    // 4. Verify `Contents/MacOS`, `Contents/Helpers`, and nested bundle executables match the
+    // resolved layout strictly.
+    verify_macos_dir_entries(app_path, &resolved_executable, &helpers)?;
 
     // 5. Bundled helper signature verification.
-    let allow_missing_nested = spec.legacy_builtin == Some(ApprovedMacApp::Station);
     for helper in &helpers {
         check_not_fenced(controls)?;
         if let Some(nested_rel) = helper.nested_bundle_path.as_deref() {
             let nested_dir = app_path.join(nested_rel);
             match fs::symlink_metadata(&nested_dir) {
-                Err(err) if allow_missing_nested && err.kind() == std::io::ErrorKind::NotFound => {
-                    continue;
-                }
                 Err(_) => {
                     return Err(ActionError::coded(
                         error_code::VERIFY_FAILED,
@@ -1617,6 +1701,27 @@ fn verify_macos_dir_entries(
         "Contents/MacOS",
     )?;
 
+    // A second host under another approved name must not ride alongside this layout.
+    // A helper-free bundle may omit `Contents/Helpers` altogether.
+    let nested_names: BTreeSet<&str> = helpers
+        .iter()
+        .filter_map(|helper| helper.nested_bundle_path.as_deref())
+        .filter_map(|path| path.strip_prefix("Contents/Helpers/"))
+        .collect();
+    let helpers_dir = app_path.join("Contents/Helpers");
+    match fs::symlink_metadata(&helpers_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && nested_names.is_empty() => {}
+        Ok(meta) if meta.is_dir() => {
+            verify_exact_dir_entries(&helpers_dir, &nested_names, "Contents/Helpers")?;
+        }
+        _ => {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "invalid Contents/Helpers directory",
+            ));
+        }
+    }
+
     // A nested helper bundle that also hosts flat helpers must contain exactly its main
     // executable plus those helpers.
     for bundle_helper in helpers {
@@ -1627,9 +1732,6 @@ fn verify_macos_dir_entries(
             .iter()
             .filter(|helper| helper.containing_bundle_path.as_deref() == Some(nested))
             .collect();
-        if hosted.is_empty() {
-            continue;
-        }
         let mut nested_expected: BTreeSet<&str> = BTreeSet::new();
         nested_expected.insert(exec_name(bundle_helper));
         for helper in hosted {
@@ -1786,6 +1888,16 @@ fn verify_regular_nonempty_file(path: &Path, label: &str) -> Result<(), ActionEr
     Ok(())
 }
 
+/// Only aliases belonging to the ordered ID can be normalized to its primary name.
+fn install_names(app: ApprovedMacApp, id: &str) -> Result<&'static [&'static str], ActionError> {
+    app.bundle()
+        .identities()
+        .iter()
+        .find(|identity| identity.bundle_id() == id)
+        .map(|identity| identity.names())
+        .ok_or_else(|| ActionError::coded(error_code::VALIDATION_FAILED, "unknown app identity"))
+}
+
 /// Returns the approved top-level directory the archive is rooted at: `primary_app_name`
 /// or a `legacy_app_names` entry.
 ///
@@ -1815,15 +1927,30 @@ fn resolve_payload_root<'a>(
 pub(crate) fn extract_hardened_app_zip(
     archive_path: &Path,
     extract_root: &Path,
-    app: ApprovedMacApp,
+    app: impl Into<AppInstallTarget>,
+    id: &str,
 ) -> Result<PathBuf, ActionError> {
+    let target: AppInstallTarget = app.into();
+    let builtin = target
+        .as_builtin()
+        .ok_or_else(|| ActionError::coded(error_code::VALIDATION_FAILED, "unknown app target"))?;
+    let names = install_names(builtin, id)?;
+    let exec_paths: Vec<String> = builtin
+        .bundle()
+        .identities()
+        .iter()
+        .filter(|identity| identity.bundle_id() == id)
+        .map(|identity| identity.main_executable_path().to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     extract_hardened_app_zip_spec(
         archive_path,
         extract_root,
-        app.app_name(),
-        app.transition_legacy_app_names(),
-        app.main_executable_path(),
-        Some(app.icon_relative_path()),
+        names[0],
+        &names[1..],
+        &exec_paths,
+        Some(builtin.icon_relative_path()),
     )
 }
 
@@ -1833,7 +1960,7 @@ fn extract_hardened_app_zip_spec(
     extract_root: &Path,
     primary_app_name: &str,
     legacy_app_names: &[&str],
-    main_executable_path: &str,
+    allowed_main_executable_paths: &[String],
     icon_relative_path: Option<&str>,
 ) -> Result<PathBuf, ActionError> {
     fs::DirBuilder::new()
@@ -2076,8 +2203,10 @@ fn extract_hardened_app_zip_spec(
             "extracted bundle is missing Contents/Info.plist",
         ));
     }
-    let main_exec = app_root.join(main_executable_path);
-    if !fs::symlink_metadata(&main_exec).is_ok_and(|m| m.file_type().is_file()) {
+    if !allowed_main_executable_paths
+        .iter()
+        .any(|rel| fs::symlink_metadata(app_root.join(rel)).is_ok_and(|m| m.file_type().is_file()))
+    {
         return Err(ActionError::coded(
             error_code::ARCHIVE_INVALID,
             "extracted bundle is missing main executable",
@@ -2696,8 +2825,19 @@ fn reload_launch_agents_if_running(
 
     let (max_checks, poll_interval) = RESTART_POLL;
     let mut restarted_required = false;
+    let has_legacy_portal_bundle = spec.legacy_builtin == Some(ApprovedMacApp::Station)
+        && ApprovedMacApp::Station
+            .select_helper_layout(|rel| live_app_path.join(rel).exists())
+            .iter()
+            .any(|role| role.is_launchd_helper_bundle());
 
     for (label, require_running) in &spec.reload_launch_agents {
+        if spec.legacy_builtin == Some(ApprovedMacApp::Station)
+            && label == PORTAL_LAUNCHD_LABEL
+            && !has_legacy_portal_bundle
+        {
+            continue;
+        }
         let require_running = *require_running;
         check_not_fenced(controls)?;
         let target = format!("gui/{uid}/{label}");
@@ -3027,9 +3167,10 @@ mod tests {
     use axum::response::IntoResponse as _;
     use axum::routing::get;
     use orbit_proto::macos_signing::{
-        CEF_PLATFORM, CEF_VERSION, COMMANDER_CEF_PLIST_KEYS, COMMANDER_FLAT_CEF_HELPERS,
-        COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS, COMMANDER_NESTED_CEF_HOST_HELPERS,
-        COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS, MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex,
+        ApprovedHelper, CEF_PLATFORM, CEF_VERSION, COMMANDER_CEF_PLIST_KEYS,
+        COMMANDER_FLAT_CEF_HELPERS, COMMANDER_FLAT_CEF_WITH_PANEL_SERVICE_HELPERS,
+        COMMANDER_NESTED_CEF_HOST_HELPERS, COMMANDER_NESTED_CEF_HOST_WITH_PANEL_SERVICE_HELPERS,
+        MIN_CEF_SIGNED_ZIP_BYTES, Sha256Hex,
     };
 
     const TRUSTED_TEAM_ID: &str = "TEAMID1234";
@@ -3178,20 +3319,35 @@ mod tests {
                 .unwrap();
             zip.start_file(format!("{root}/Contents/Info.plist"), file_opts)
                 .unwrap();
-            zip.write_all(build_info_plist("com.nckrtl.conn", version, commit, cef).as_bytes())
-                .unwrap();
+            let (id, exe) = if root == "Conn.app" {
+                ("dev.hardimpact.conn", "conn")
+            } else {
+                ("com.nckrtl.conn", "conn-app")
+            };
+            zip.write_all(
+                build_info_plist(id, version, commit, cef)
+                    .replace("conn-app", exe)
+                    .as_bytes(),
+            )
+            .unwrap();
             zip.start_file(format!("{root}/Contents/Resources/Conn.icns"), file_opts)
                 .unwrap();
             zip.write_all(b"icns-conn-fixture").unwrap();
 
-            zip.start_file(format!("{root}/Contents/MacOS/conn-app"), exec_opts)
+            zip.start_file(format!("{root}/Contents/MacOS/{exe}"), exec_opts)
                 .unwrap();
             zip.write_all(format!("#!/bin/sh\necho {commit}\n").as_bytes())
                 .unwrap();
 
             for helper in helpers {
-                zip.start_file(format!("{root}/{}", helper.relative_path()), exec_opts)
-                    .unwrap();
+                let path = if root == "Conn.app" {
+                    helper
+                        .relative_path()
+                        .replace("Commander CEF Host.app", "Conn CEF Host.app")
+                } else {
+                    helper.relative_path().to_owned()
+                };
+                zip.start_file(format!("{root}/{path}"), exec_opts).unwrap();
                 zip.write_all(format!("helper-{}-{commit}", helper.identifier()).as_bytes())
                     .unwrap();
             }
@@ -3408,6 +3564,19 @@ mod tests {
                 .unwrap_or_default();
             let override_id = self.bundle_id_override.lock().unwrap().clone();
             let custom_id = self.custom_identifiers.lock().unwrap().get(name).cloned();
+            if custom_id.is_none() && target.ancestors().any(|path| path.ends_with("Conn.app")) {
+                let id = match name {
+                    "Conn.app" => "dev.hardimpact.conn".into(),
+                    "Conn CEF Host.app" => {
+                        override_id.unwrap_or_else(|| "dev.hardimpact.conn.cef-host".into())
+                    }
+                    _ => format!(
+                        "dev.hardimpact.conn.{}",
+                        name.strip_prefix("conn-").unwrap()
+                    ),
+                };
+                return Ok(valid_codesign_details(&id));
+            }
             let id_owned: String = if let Some(id) = custom_id {
                 id
             } else {
@@ -3452,7 +3621,7 @@ mod tests {
             Ok(details)
         }
 
-        fn is_app_running(&self, _executable_name: &str) -> bool {
+        fn is_app_running(&self, _executable_names: &[String]) -> bool {
             self.running.load(Ordering::SeqCst)
         }
 
@@ -3844,6 +4013,7 @@ mod tests {
                 &zip_path,
                 &tmp.path().join("out"),
                 ApprovedMacApp::Commander,
+                ApprovedMacApp::Commander.bundle_id(),
             )
             .expect_err(&format!("case {label} must be rejected"));
             assert_eq!(err.code(), error_code::ARCHIVE_INVALID, "case {label}");
@@ -5101,6 +5271,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn verifies_helper_free_conn_server_and_rejects_mixed_conn_host_signatures() {
+        let controls = RunControls::default();
+        for id in ["com.nckrtl.conn-server", "dev.hardimpact.conn.server"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (zip, sha) = build_station_zip_with_portal(
+                id,
+                "1.0.0",
+                COMMIT_V1,
+                Some("AppIcon"),
+                Some(b"icns"),
+                None,
+                false,
+            );
+            let mut order =
+                make_station_order("1.0.0", COMMIT_V1, zip.len() as u64, &sha, "server.zip");
+            order.expected_bundle_id = id.into();
+            let archive = tmp.path().join("server.zip");
+            fs::write(&archive, zip).unwrap();
+            let path = extract_hardened_app_zip(
+                &archive,
+                &tmp.path().join("stage"),
+                order.app.clone(),
+                id,
+            )
+            .unwrap();
+            let verifier = FakeVerifier::new(path.clone());
+            *verifier.bundle_id_override.lock().unwrap() = Some(id.into());
+            let env = test_env(&tmp);
+            let spec = resolve_install_spec(&env, &order).unwrap();
+            verify_bundle_against_order(&path, &order, &spec, &verifier, &controls).unwrap();
+            assert_eq!(verifier.verify_calls.lock().unwrap().len(), 1);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (zip, sha) = build_commander_zip_rooted(
+            "Conn.app",
+            "1.0.0",
+            COMMIT_V1,
+            None,
+            false,
+            COMMANDER_NESTED_CEF_HOST_HELPERS,
+        );
+        let mut order = make_order("1.0.0", COMMIT_V1, zip.len() as u64, &sha, None, "conn.zip");
+        order.expected_bundle_id = "dev.hardimpact.conn".into();
+        let archive = tmp.path().join("conn.zip");
+        fs::write(&archive, zip).unwrap();
+        let path = extract_hardened_app_zip(
+            &archive,
+            &tmp.path().join("stage"),
+            order.app.clone(),
+            &order.expected_bundle_id,
+        )
+        .unwrap();
+        assert!(path.ends_with("Conn.app"));
+        let verifier = FakeVerifier::new(path.clone());
+        let env = test_env(&tmp);
+        let spec = resolve_install_spec(&env, &order).unwrap();
+        verify_bundle_against_order(&path, &order, &spec, &verifier, &controls).unwrap();
+        *verifier.bundle_id_override.lock().unwrap() = Some("com.nckrtl.conn.cef-host".into());
+        assert!(verify_bundle_against_order(&path, &order, &spec, &verifier, &controls).is_err());
+    }
+
     fn fake_launchctl_print(target: &str, state: &str, pid: Option<u32>, program: &Path) -> String {
         let pid_line = pid.map_or_else(String::new, |p| format!("\tpid = {p}\n"));
         format!(
@@ -6260,6 +6493,7 @@ mod tests {
             &archive,
             &scratch.path().join("x"),
             ApprovedMacApp::Commander,
+            ApprovedMacApp::Commander.bundle_id(),
         )
         .unwrap();
         fs::rename(staged, dest).unwrap();
@@ -6384,6 +6618,7 @@ mod tests {
                 &archive,
                 &scratch.path().join("x"),
                 ApprovedMacApp::Commander,
+                ApprovedMacApp::Commander.bundle_id(),
             )
             .expect_err(bad_root);
             assert_eq!(err.code(), error_code::ARCHIVE_INVALID, "{bad_root}");
@@ -6414,6 +6649,7 @@ mod tests {
             &archive,
             &scratch.path().join("x"),
             ApprovedMacApp::Commander,
+            ApprovedMacApp::Commander.bundle_id(),
         )
         .expect_err("mixed roots");
         assert_eq!(err.code(), error_code::ARCHIVE_INVALID);

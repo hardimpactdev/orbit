@@ -2140,7 +2140,7 @@ async fn start_with(s: &TestState, task: i64, body: Option<Value>) -> (StatusCod
 /// URL, no delivery before Finish, Finish holding the latest candidate without publication, and cancellation
 /// removing the copy, its Route and the preview.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
+async fn queued_task_edit_interactive_web_task_edits_a_private_linux_preview_until_finish() {
     let conn_state = Arc::new(ConnMcpState::default());
     let router = Router::new()
         .route("/mcp", post(conn_mcp_handler))
@@ -2187,6 +2187,9 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
             show(&s, &json!(task_id)).await["hub"]["available_actions"],
             json!(["start", "cancel"])
         );
+        let (edited, err) = tool(&s, "task-update", json!({"task":task_id,"title":"Corrected preview"})).await;
+        assert!(!err, "{edited}");
+        assert_eq!(edited["data"]["brief_review"]["state"], "pending");
         // A start names no node: core alone places every Linux task copy.
         let (status, refused) =
             start_with(&s, task_id, Some(json!({"destination": {"node": DEV}}))).await;
@@ -2207,6 +2210,8 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
         let result = db::get_operation(op.id).await.unwrap().unwrap().result.unwrap();
         assert_eq!(result["preview_url"], url, "{result}");
         let shown = show(&s, &json!(task_id)).await;
+        assert_eq!(shown["title"], "Corrected preview");
+        assert_eq!(shown["brief_review"]["state"], "pending");
         assert_eq!(shown["status"], "running");
         assert_eq!(shown["instance_id"], instance_id);
         assert_eq!(shown["interactive"]["preview"], json!({"url": url, "node": DEV}));

@@ -39,8 +39,6 @@ use orbit_agent::conn_guest::host::{HostSystem, LiveHost, StationCli};
 use orbit_agent::conn_guest::{GuestInstances, IssueParams};
 use orbit_agent::conn_relay::{Access, Relay, Session};
 
-const LAUNCHD_LABEL: &str = "dev.hardimpact.orbit-agent";
-
 pub struct MacContext {
     pub node: String,
     pub state_dir: String,
@@ -878,7 +876,7 @@ fn dispatch_order_with(
             run_id,
             json!({
                 "launchd": host::is_root(),
-                "label": LAUNCHD_LABEL,
+                "label": launchd::unit(),
                 "stopping": true,
             }),
         ),
@@ -1894,7 +1892,7 @@ fn cleanup_and_stop(state_dir: &str) {
     let _ = std::fs::remove_dir_all(journal_dir(state_dir));
     if host::is_root() {
         let _ = Command::new("launchctl")
-            .args(["bootout", &format!("system/{LAUNCHD_LABEL}")])
+            .args(["bootout", &format!("system/{}", launchd::unit())])
             .status();
     }
 }
@@ -1937,6 +1935,13 @@ mod tests {
 
     fn params(value: Value) -> ToolOrderParams {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn removal_reports_the_active_launchd_job() {
+        let context = ctx();
+        let reply = dispatch_order(&context, action::NODE_REMOVE, &json!({}));
+        assert_eq!(reply.output["label"], context.agent_node().unit);
     }
 
     #[test]

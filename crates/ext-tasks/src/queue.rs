@@ -1,8 +1,8 @@
 //! The shared FIFO queue of macOS task starts (`task/start`, `task/slot-release`).
 //!
 //! Apple's Virtualization.framework runs at most two macOS VMs per host, so the Gateway holds one slot per task
-//! Instance per host (`max_concurrent_vms`, default `2`) and queues a start that finds none free. Slots and queue
-//! entries are `task_instances` records ([`store::admit`]); this module only starts queued entries.
+//! Instance per host (`max_concurrent_vms`, default `2`) and queues a start that finds none free. Queue entries
+//! move to `task_instances` when they claim a slot. Existing copies retain their reservations.
 //!
 //! The Mac pool has one drain worker, parked on a [`Notify`]. Nothing polls and no timer runs: the worker
 //! wakes only on a typed [`wake`] that comes after a change commits (a VM removed, a start refused or failed at once, a
@@ -14,9 +14,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use orbit_extension::{Host, HostResult, LinuxTaskNode};
+use orbit_extension::{Host, HostResult, LinuxTaskNode, NodeFacts};
 use tokio::sync::{Notify, watch};
 
 use crate::{SLUG, lifecycle, store, tasks};
@@ -174,6 +174,32 @@ fn run(host: Arc<dyn Host>, queue: Arc<HostQueue>) -> BoxFuture<'static, ()> {
     })
 }
 
+/// Claim the oldest compatible start, skipping templates with no free host.
+pub(crate) async fn take_next(
+    nodes: &[NodeFacts],
+    tried: &[i64],
+    now: DateTime<Utc>,
+) -> HostResult<Option<i64>> {
+    for (task, _, runner) in store::mac_waiters().await? {
+        if tried.contains(&task) {
+            continue;
+        }
+        let row = tasks::find(task).await?;
+        if !lifecycle::ready_to_queue(&row).await? {
+            continue;
+        }
+        if let Some(runner) = runner {
+            let Some(host) = store::select_mac_task_placement(&runner, nodes, &[]).await? else {
+                continue;
+            };
+            store::reserve_queued(task).await?;
+            store::take_slot(task, host, now).await?;
+        }
+        return Ok(Some(task));
+    }
+    Ok(None)
+}
+
 /// Starts compatible queued tasks, oldest first, while a slot is free. Each start is tried once per drain: one the host
 /// refuses at once (`instance.vm_limit_reached`) goes back to its place and waits for the next wake.
 async fn drain(host: &Arc<dyn Host>) -> HostResult<()> {
@@ -184,7 +210,7 @@ async fn drain(host: &Arc<dyn Host>) -> HostResult<()> {
     let mut tried = Vec::new();
     loop {
         let next = tasks::transaction(async {
-            Ok(store::take_next(&host.mac_task_nodes().await?, &tried, Utc::now()).await?)
+            take_next(&host.mac_task_nodes().await?, &tried, Utc::now()).await
         })
         .await?;
         let Some(task) = next else {

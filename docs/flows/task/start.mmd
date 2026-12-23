@@ -34,7 +34,7 @@ sequenceDiagram
   %%> - a `reviewing` task flagged `review_blocked` (the reviewer could not verify the candidate for a missing capability) resumes with the held reviewer turn on the same candidate: no check, no implementer turn, and the round count unchanged; the optional body field `evidence` (nonblank, at most 16000 characters) is what the operator verified for that commit, and the released review's prompt carries it with the candidate's SHA. `evidence` on a task not flagged `review_blocked` is refused with `422 validation_failed`
   %%> - a `running` task flagged `check_failed` whose last failure was the unchanged candidate refusal resumes with one new implementer turn carrying the refusal and the last findings, not a second check of the same commit
   %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`)
-  %%> - a `todo` task's current brief version carries an approval as its latest verdict (`409 tasks.brief_review_required`, `details.version`; see `task/brief-review`); a `running`, `reviewing` or `waiting_for_review` task's recovery needs none. A queued start (a task entering `todo`, the Gateway's start, a VM or Linux queue slot, an automatic retry) runs the same check in its attempt's first transaction, and the Gateway's start leaves a `todo` task whose version is not approved unqueued
+  %%> - A todo task must pass the same shape, brief and proof checks as task:update (422). Every queued start and retry checks the saved task. Brief verdicts do not affect admission or recovery of running tasks.
   %%> - a macOS runner requires a `vm_template` and the Project's `default_branch` for the checkout. The optional `runner.node` hint must name a Mac when set (`422 validation.failed`). If no Mac qualifies, an offline hint outside the pool returns `503 node.unavailable`. A pooled start can wait for a matching Mac to come online
   %%> - an interactive task (`mode: interactive`) with a macOS runner (its own or its Project's) always starts on it and never falls back to a Linux Instance; without one, it starts on Linux only when its Project is web-serving (any type but `laravel-package` and `node-package`), else `422 tasks.macos_runner_required`
   alt refused
@@ -96,14 +96,14 @@ sequenceDiagram
       %%> What it does:
       %%> - while flagged, `task:show` offers `start` (retry the publication) and `cancel`; it offers `complete` only once the pull request has merged, and `task:complete` on an unmerged task is refused `409 tasks.not_merged` (see `task/complete`, which today still offers and accepts `complete` before the merge)
     else todo, or running or reviewing with its Instance
-      G->>D: Reserve the task's Instance name and record the request<br/>task_instances · start_requested_at
+      G->>D: Check the current task and blockers<br/>record start intent separately from the Instance reservation
       %%> What it does:
-      %%> - reserves one `task-{id}-{uuid}` name on the first start; every later start, resumed start and retry reuses it, so the task and all its subtasks share one copy
+      %%> - Provisioning reserves a unique name. From that transaction even a reservation without an Instance ID refuses edits and deletion (409 tasks.provisioning).
       %%> - records that a start was requested before it asks for the copy, so a signal that comes between the refusal and the recorded wait still finds the task
       %%> - every attempt (`task:start`, a resumed or queued start, an automatic retry) claims the reservation with a new unique `active_owner` token and the next `attempt_generation`; each write it makes (waits, queue and slot changes, the clone, releasing a refused reservation, the bind and first turn, flags, retries) checks both first in the same transaction, so an attempt a newer one or a restart took over ends `409 tasks.attempt_superseded` and changes nothing; a cancel or complete ends the running attempt's ownership before its teardown, and a reservation deleted and made again never matches an older attempt, whose token is not its owner
       %%> - before it admits a slot or asks core for a fresh copy, an unbound start probes its reserved name with the identity checks a task instance read uses (same Project, node and name, restricted, not production): a matching active Linux copy on its own branch and preview domain, which a restart or a superseded attempt left, gets the start's policy and is bound under the attempt's fence with no clone; a creating or failed copy, and any macOS VM, goes through the clone, which replays or redoes its existing `instance.create` with core's runner and template checks; a mismatched copy refuses `409 tasks.reserved_instance_mismatch`, a copy being destroyed or in another state `503 tasks.reserved_instance_unavailable`, and a failed lookup fails the attempt, never counting as an absent copy; none of them clones
-      %%> - a task that entered `todo` already reserved its name and recorded its start; `task:start` on it while it waits keeps its place and stores any new `allowed_models` / `max_requests`, and while its automatic start holds the task it answers `409 extension.busy`
-      %%> - blockers, before admission and under the task lock on every start path (`task:start`, entering `todo`, a resumed, queued or retried start, Gateway start): a `todo` task whose `blocked_by` names a task that is not `completed` does not ask for a slot or a copy; its start stays requested on its reservation with `waiting_code: tasks.blocked` and no host, slot or `queued_at`, the Operation succeeds with `result.waiting`, and nothing records `start_failed`. A blocker that ended `cancelled` or `failed`, or is gone with its Project, also flags `needs_attention` `blocker_ended`. The requested-start resume, the Gateway's unqueued `todo` queue and both FIFO queues never select a blocked start. A same-Project blocker without a recorded merge commit refuses `409 tasks.blocker_unverified` (a resumed start is flagged `start_failed`). The blocker's end (`task/complete`, `task/publish-and-merge`) starts the task once its final status committed
+      %%> - A requested start keeps its original time, policy and FIFO position while waiting for capacity. A concurrent start holding the task answers 409 extension.busy.
+      %%> - blockers, before admission and under the task lock on every start path (`task:start`, entering `todo`, a resumed, queued or retried start, Gateway start): a `todo` task whose `blocked_by` names a task that is not `completed` does not ask for a slot or a copy; its start stays requested with `waiting_code: tasks.blocked` and no host, slot or `queued_at`, the Operation succeeds with `result.waiting`, and nothing records `start_failed`. A blocker that ended `cancelled` or `failed`, or has been deleted, also flags `needs_attention` `blocker_ended`. The requested-start resume, the Gateway's unqueued `todo` queue and both FIFO queues never select a blocked start. A completed same-Project blocker without a recorded merge commit ends the request with `409 tasks.blocker_unverified` even if the task already holds a reservation. A resumed start also flags `start_failed`. The blocker's end (`task/complete`, `task/publish-and-merge`) starts the task once its final status committed
       %%> - a `running` or `reviewing` task whose task instance sleeps (it parked, an operator put it to sleep, or a wake for the step failed) gets a wake request instead of a resent turn: the start answers at once, and the wake's end starts the check or resends the turn; a wake that fails flags `needs_attention` `wake_failed` (see `task/park-and-wake`)
       alt macOS runner
         G->>D: Find a free Mac for the runner's vm_template<br/>shared Mac FIFO · fill higher task_priority first
@@ -115,8 +115,8 @@ sequenceDiagram
         alt no matching slot available to this start
           G->>D: Queue the start in FIFO order<br/>waiting code · message · since · start policy · queued_at
           %%> What it does:
-          %%> - stores the wait with code `instance.vm_limit_reached`, the requested `allowed_models`/`max_requests` and `queued_at` on the reservation; `task:show` and `task:list` show `start_waiting` with the queue position, and a `task.updated` live event goes out
-          %%> - the task stays `todo`; `task:update` refuses `409 tasks.provisioning` while the reservation exists
+          %%> - Store the request policy, queued_at and instance.vm_limit_reached. Show the queue position and emit task.updated.
+          %%> - Waiting alone leaves the task editable. Check the latest saved task on slot release.
           G-->>C: Operation succeeded<br/>result.waiting · code · message
           %%> Result:
           %%> - `tasks.provision` ends and the task lock goes; the queued start holds no host, slot or VM
@@ -173,7 +173,7 @@ sequenceDiagram
               G->>D: Apply the task model guard, mark running and save the first turn<br/>instance_id · running · started_at · pending turn · slot kept
               %%> What it does:
               %%> - one transaction binds the Instance and saves the implementer's pending first turn with its `request_id`; a restart after it commits resends that turn with the same `request_id` at Gateway start, and one before it leaves the start requested, so it runs again
-              %%> - the durable dispatch boundary: that transaction first checks again that the task is `todo` with an approval of its current brief version. A task or subtask edit that committed while the copy was made fails the start with `409 tasks.brief_review_required`: nothing is bound, no first turn is saved or sent, and an automatic start flags `needs_attention` `start_failed`. Once the new version is approved, `task:start` binds the same copy
+              %%> - The fenced transaction rechecks the complete todo contract and blockers before binding and saving the first turn. A refusal saves neither.
               %%> - at Gateway start, a `running` task that has its Instance but no saved workflow (one a restart cut off before both shared one transaction) needs attention with reason `turn_failed`; `task:start` saves and sends its first turn
               G->>S: Start the implementer agent<br/>launch the thread · queue the first prompt
               %%> What it does:
@@ -229,8 +229,8 @@ sequenceDiagram
           I--xG: 409 instance.default_seed_in_flight
           G->>D: Record the wait<br/>waiting code · message · since · start policy
           %%> What it does:
-          %%> - stores the refusal and the requested `allowed_models`/`max_requests` on the reservation; `task:show` and `task:list` show it as `start_waiting`, and a `task.updated` live event goes out
-          %%> - the task stays `todo`; `task:update` refuses `409 tasks.provisioning` while the reservation exists
+          %%> - stores the refusal and the requested `allowed_models`/`max_requests` with the request; `task:show` and `task:list` show it as `start_waiting`, and a `task.updated` live event goes out
+          %%> - Waiting for the default to refresh keeps the provisioning reservation. Even before a copy exists, edits and deletion return `409 tasks.provisioning`.
           G-->>C: Operation succeeded<br/>result.waiting · code · message
           %%> Result:
           %%> - `tasks.provision` ends and the task lock goes: nothing the task holds blocks the default's deploy, and the copy is never taken from a stale seed
@@ -244,7 +244,7 @@ sequenceDiagram
             G->>D: Waits for the task lock<br/>still todo · start still requested
             %%> What it does:
             %%> - one resume runs per task; a signal that comes while it runs makes it read the task again once the current attempt ends
-            %%> - a task cancelled meanwhile has no reservation any more, and a start that went through or failed for good has no request; both are skipped
+            %%> - a task cancelled meanwhile has no start request any more, and a start that went through or failed for good has no request; both are skipped
             G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy
             %%> What it does:
             %%> - a refusal of `instance.default_seed_in_flight` or `instance.task_capacity_reached` records the wait again; any other refusal or failure clears the request and flags `needs_attention` with reason `start_failed`
@@ -257,7 +257,7 @@ sequenceDiagram
           G->>D: Queue the start in Linux FIFO order<br/>waiting code · message · since · start policy · queued_at
           %%> What it does:
           %%> - stores `waiting_code: instance.task_capacity_reached` with `host = NULL` and preserves the original `queued_at` (`COALESCE(queued_at, now)`) across requeues, retries and restarts; `task:show` and `task:list` expose `start_waiting` with 1-based FIFO `position`, and a `task.updated` live event goes out
-          %%> - the task stays `todo`; `task:cancel` removes the waiting entry cleanly
+          %%> - A capacity wait alone leaves the task editable. A copy already created keeps its reservation. `task:cancel` removes the waiting entry.
           G-->>C: Operation succeeded<br/>result.waiting · instance.task_capacity_reached
           opt Linux task capacity or readiness changed
             I-)G: Linux task capacity changed<br/>post-commit · event-driven Notify · zero timers

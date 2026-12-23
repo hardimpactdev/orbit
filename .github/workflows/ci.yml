@@ -9,7 +9,7 @@ name: CI
 # the reviewed macOS self-hosted opt-ins on `orbit-nick` (`ci.yml`'s `release-agent-darwin`,
 # `conn-gpui-checks.yml`'s `macos`, `conn-ios-checks.yml`'s `apple`, and `apple-signing-inputs.yml`'s
 # `build-station` and `build-commander`), plus the reviewed Linux self-hosted opt-ins on `orbit-linux`.
-# Short macOS checks (`macos-agent` and `macos-ipc`) run on GitHub-hosted `xcode-27` so the 5
+# Short macOS checks (`macos-agent`, `macos-ipc` and `screen-helpers`) run on GitHub-hosted `xcode-27` so the 5
 # `orbit-nick` slots stay free for heavy Apple builds.
 # All require `ORBIT_NICK_CI_ENABLED` (or `ORBIT_LINUX_CI_ENABLED` + an OIDC lease on `orbit-linux`)
 # on hardimpactdev/orbit for trusted human same-repo PRs, same-repo PRs from `orbit-nckrtl[bot]`
@@ -60,6 +60,8 @@ jobs:
       id-token: write
     outputs:
       selected: ${{ steps.plan.outputs.selected }}
+      screen_helpers: ${{ steps.plan.outputs.screen_helpers }}
+      compare_screen_helpers: ${{ steps.plan.outputs.compare_screen_helpers }}
       clean: ${{ steps.plan.outputs.clean }}
       plan_digest: ${{ steps.plan.outputs.plan_digest }}
       conn_core: ${{ steps.plan.outputs.conn_core }}
@@ -405,6 +407,9 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo fmt --all -- --check
+      - name: Compare screen helper copies
+        if: needs.plan.outputs.compare_screen_helpers == 'true'
+        run: python3 monorepo/check_screen_helpers.py
       - run: python3 -m unittest discover -s tools/ci-plan
       - run: python3 -m unittest discover -s tools -p test_main_deploy_ready.py
 
@@ -1097,6 +1102,39 @@ jobs:
       - run: cargo clippy --locked --tests -- -D warnings
       - run: cargo test --locked
 
+  screen-helpers:
+    name: Remote Control Swift tests
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'screen-helpers') && needs.plan.outputs.proved != 'true'
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - name: macOS 27 with its SDK
+        # Before checkout: the repository root exists, a job's default folder does not yet.
+        working-directory: .
+        run: |
+          set -euo pipefail
+          os="$(sw_vers -productVersion)" sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS $os ($(sw_vers -buildVersion)), macOS SDK $sdk, $(xcodebuild -version | sed -n 1p)"
+          [[ "${os%%.*}" == 27 && "${sdk%%.*}" == 27 ]] || { echo "::error::screen-helpers requires macOS 27 with the macOS 27 SDK"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          persist-credentials: false
+      # Both packages need the same hardware HEVC encoder. Run each once in order.
+      - name: Test selected screen helpers
+        env:
+          SCREEN_HELPERS: ${{ needs.plan.outputs.screen_helpers }}
+        run: |
+          set -euo pipefail
+          read -r -a packages <<< "${SCREEN_HELPERS:?}"
+          status=0
+          for package in "${packages[@]}"; do
+            echo "Testing $package"
+            swift test --package-path "$package" || status=$?
+          done
+          exit "$status"
+
   docs:
     name: Docs
     needs: plan
@@ -1301,7 +1339,7 @@ jobs:
   verdict:
     name: Checks verdict
     if: always()
-    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux]
+    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     outputs:
@@ -1889,7 +1927,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
+    needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, remote-control, screen-helpers, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:

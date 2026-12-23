@@ -17,7 +17,7 @@ use orbit_proto::instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    SLUG, brief_review, check, dependencies,
+    SLUG, check, dependencies,
     model::{AttentionReason, TaskStatus},
     queue, runner,
     store::{self, Admission, Row},
@@ -280,13 +280,11 @@ async fn group(id: i64) -> HostResult<Row> {
     Ok(task)
 }
 
-/// Admits a start, or a retry of one, of `task`. A `todo` task's first turn runs only under an approval of its current
-/// brief version ([`brief_review::require`]), checked inside every attempt's transaction; a task already `running` or
-/// `reviewing` on its Instance keeps its recovery whatever its brief review says.
+/// Validate first starts against the current task. Recovery uses the existing Instance.
 pub(crate) async fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
     let status = tasks::status_of(task)?;
     if status == TaskStatus::Todo {
-        return brief_review::require(task.id).await;
+        return tasks::check_todo(task).await;
     }
     if (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
         // A step whose task instance could not be woken: the start wakes it again and resumes the step.
@@ -409,8 +407,6 @@ pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
         .map_err(crate::database_error)?
         .into();
     admit_start(&*host, task, StartAdmission::Todo).await?;
-    // Only an approved brief version enters the start queue; a later edit makes a version the start does not run.
-    brief_review::require(task.id).await?;
     record_start_request(task.id).await?;
     // A task with a blocker that has not completed waits for it; its blockers' end starts it.
     if let dependencies::Gate::Waiting { ids, ended } =
@@ -462,15 +458,33 @@ pub(crate) async fn admit_start(
     Ok(())
 }
 
-/// Reserves the task's Instance name, unless it has one, and records `start_requested_at`, keeping the first request's
-/// time, in the caller's transaction. It changes neither the task's status nor its `ready_at` and spawns nothing:
-/// [`enter_todo`] adds those, while a Backlog Save and start (`crate::brief::draft::start`) records the request alone,
-/// which no resume or queue selects until the task is in `todo`.
+/// Record intent once. Neither a draft nor a blocked task owns a provisioning reservation.
 pub(crate) async fn record_start_request(id: i64) -> HostResult<()> {
-    if store::task_instance(id).await?.is_none() {
-        store::reserve_instance(id, &instance_name(id)).await?;
+    match store::start_record(id).await? {
+        None => store::enqueue(id, &instance_name(id), Utc::now()).await?,
+        Some(binding) if !binding.requested => store::request_start(id, Utc::now()).await?,
+        Some(_) => {}
     }
-    Ok(store::request_start(id, Utc::now()).await?)
+    Ok(())
+}
+
+/// Keep a malformed saved task actionable without interrupting recovery of the rest of the queue.
+pub(crate) async fn ready_to_queue(task: &Row) -> HostResult<bool> {
+    match tasks::check_todo(task).await {
+        Ok(()) => Ok(true),
+        Err(error) if error.status == 422 => {
+            store::flag(
+                task.id,
+                AttentionReason::StartFailed,
+                Some(&error.message),
+                Utc::now(),
+            )
+            .await?;
+            tasks::publish(tasks::UPDATED, task.id).await?;
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn instance_name(id: i64) -> String {
@@ -506,8 +520,7 @@ pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
             let Some(row) = store::get(task).await? else {
                 continue;
             };
-            // A `todo` task whose current brief version is not approved waits for its review, unqueued and unflagged.
-            if !brief_review::state(task).await?.approved() {
+            if !ready_to_queue(&row).await? {
                 continue;
             }
             match admit_start(host, &row, StartAdmission::Recovery).await {
@@ -568,7 +581,7 @@ pub(crate) async fn start(
     {
         return Err(evidence_not_applicable());
     }
-    let binding = store::task_instance(id).await?;
+    let binding = store::start_record(id).await?;
     let instance = binding.as_ref().and_then(|i| i.instance_id);
     check_start(&task, instance).await?;
     // A requested policy must allow the role models the task runs now, before any Operation starts.
@@ -592,7 +605,17 @@ pub(crate) async fn start(
         crate::operation_input(id),
         lock,
         Box::pin(async move {
-            OperationOutput::new(attempt(&worker, id, Some(start), Trigger::Requested, None).await?)
+            OperationOutput::new(
+                attempt(
+                    &worker,
+                    id,
+                    task.created_at,
+                    Some(start),
+                    Trigger::Requested,
+                    None,
+                )
+                .await?,
+            )
         }),
     )
     .await
@@ -796,7 +819,7 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
     let Some(task) = store::get(id).await? else {
         return Ok(());
     };
-    let requested = store::task_instance(id)
+    let requested = store::start_record(id)
         .await?
         .is_some_and(|binding| binding.requested && binding.instance_id.is_none());
     if !requested || tasks::status_of(&task)? != TaskStatus::Todo {
@@ -821,13 +844,14 @@ async fn start_resumed(
     trigger: Trigger,
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<()> {
+    let created_at = group(id).await?.created_at;
     let worker = Arc::clone(host);
     host.start_operation_with_input(
         PROVISION,
         crate::operation_input(id),
         lock,
         Box::pin(async move {
-            OperationOutput::new(attempt(&worker, id, None, trigger, admitted).await?)
+            OperationOutput::new(attempt(&worker, id, created_at, None, trigger, admitted).await?)
         }),
     )
     .await?;
@@ -842,7 +866,7 @@ pub(crate) async fn start_queued(host: &Arc<dyn Host>, id: i64) -> HostResult<()
     if dependencies::held(host, id).await? {
         return Ok(());
     }
-    let binding = store::task_instance(id).await?;
+    let binding = store::start_record(id).await?;
     let todo = match store::get(id).await? {
         Some(task) => tasks::status_of(&task)? == TaskStatus::Todo,
         None => false,
@@ -876,7 +900,7 @@ pub(crate) async fn start_linux_queued(host: &Arc<dyn Host>, id: i64) -> HostRes
     if dependencies::held(host, id).await? {
         return Ok(());
     }
-    let binding = store::task_instance(id).await?;
+    let binding = store::start_record(id).await?;
     let todo = match store::get(id).await? {
         Some(task) => tasks::status_of(&task)? == TaskStatus::Todo,
         None => false,
@@ -924,37 +948,113 @@ impl Drop for AdmissionSignal {
 async fn attempt(
     host: &Arc<dyn Host>,
     id: i64,
+    created_at: chrono::DateTime<Utc>,
     start: Option<Start>,
     trigger: Trigger,
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
     let mut admitted = AdmissionSignal(admitted);
-    // The policy a resumed start runs with, kept for its automatic retry: a refused macOS copy's reservation goes with it.
-    let kept = match trigger {
-        Trigger::Requested => None,
-        Trigger::Resumed | Trigger::LinuxDrain => store::task_instance(id)
-            .await?
-            .and_then(|binding| binding.start_policy),
+    // Check identity before taking ownership (a deleted task's ID can be reused), then read
+    // again inside admission so an edit or a withdrawn request cannot launch stale work.
+    let current_start = async || {
+        let task = store::get(id).await?.ok_or_else(superseded)?;
+        if task.created_at != created_at || task.parent_id.is_some() {
+            return Err(superseded());
+        }
+        let binding = store::start_record(id).await?;
+        if trigger != Trigger::Requested && !binding.as_ref().is_some_and(|b| b.requested) {
+            return Err(superseded());
+        }
+        Ok((task, binding))
     };
+    // Commit ownership of an existing reservation before any fallible admission checks.
+    // Their rollback must leave end_wait a valid fence for the failure and any retry.
+    let (mut owner, kept) = tasks::transaction(async {
+        let (_, binding) = current_start().await?;
+        let owner = if binding.as_ref().is_some_and(|b| b.reserved) {
+            Owner::Claimed(store::claim_attempt(id).await?.ok_or_else(superseded)?)
+        } else {
+            Owner::Unclaimed
+        };
+        let kept = binding.and_then(|b| b.start_policy);
+        Ok((owner, kept))
+    })
+    .await?;
     let mut start = start;
     let evidence = start.as_mut().and_then(|start| start.evidence.take());
-    // Every start path claims the task's start for this attempt before it changes anything: a manual, resumed, queued
-    // or retried attempt that ran before stops matching, so its late completion has no effect. A task with no
-    // reservation yet is claimed when provisioning reserves its name.
-    let mut owner = match tasks::transaction(async { Ok(store::claim_attempt(id).await?) }).await? {
-        Some(attempt) => Owner::Claimed(attempt),
-        None => Owner::Unclaimed,
-    };
-    match Box::pin(provision(
-        host,
-        id,
-        start,
-        trigger,
-        &mut admitted,
-        &mut owner,
-    ))
-    .await
-    {
+    let result = async {
+        let policy = start.as_ref().and_then(Start::stored_text);
+        let (held, new_claim) = tasks::transaction(async {
+            let (task, binding) = current_start().await?;
+            if let Owner::Claimed(attempt) = &owner {
+                if !store::fence(id, attempt).await? {
+                    return Err(superseded());
+                }
+            } else if binding.as_ref().is_some_and(|b| b.reserved) {
+                return Err(superseded());
+            }
+            check_start(&task, binding.as_ref().and_then(|b| b.instance_id)).await?;
+            // Blocker changes and content edits can commit until this very transaction.
+            if tasks::status_of(&task)? == TaskStatus::Todo {
+                match dependencies::gate(id, task.project_id).await? {
+                    dependencies::Gate::Waiting { ids, ended } => {
+                        let wait =
+                            dependencies::hold(&task, &ids, ended.as_deref(), policy.as_deref())
+                                .await?;
+                        return Ok((Some(wait), None));
+                    }
+                    dependencies::Gate::Unverifiable(message) => {
+                        return Err(dependencies::unverified(message));
+                    }
+                    dependencies::Gate::Clear => {}
+                }
+                if binding
+                    .as_ref()
+                    .and_then(|b| b.waiting.as_ref())
+                    .is_some_and(|w| w.code == dependencies::BLOCKED)
+                {
+                    store::clear_wait(id).await?;
+                    tasks::publish(tasks::UPDATED, id).await?;
+                }
+                if binding.is_none() {
+                    store::reserve_instance(id, &instance_name(id)).await?;
+                } else if binding.is_some_and(|b| !b.reserved) {
+                    store::reserve_queued(id).await?;
+                }
+            }
+            // Only a new reservation needs a claim here. Keep the existing generation.
+            let new_claim = if matches!(owner, Owner::Unclaimed) {
+                Some(store::claim_attempt(id).await?.ok_or_else(superseded)?)
+            } else {
+                None
+            };
+            Ok((None, new_claim))
+        })
+        .await?;
+        if let Some((message, freed)) = held {
+            if freed.is_some() {
+                queue::wake(host).await;
+            }
+            return Ok(Provisioned::Waiting(WaitingView {
+                code: dependencies::BLOCKED,
+                message,
+            }));
+        }
+        if let Some(claim) = new_claim {
+            owner = Owner::Claimed(claim);
+        }
+        Box::pin(provision(
+            host,
+            id,
+            start,
+            trigger,
+            &mut admitted,
+            &mut owner,
+        ))
+        .await
+    }
+    .await;
+    match result {
         Ok(Provisioned::Instance(instance, attempt)) => {
             admitted.signal();
             if let Err(error) = workflow::start(host, id, evidence.as_deref(), &attempt).await {
@@ -996,7 +1096,7 @@ async fn attempt(
                     start_retry(&**host, id, &error, kept).await?
                 }
             };
-            end_wait(id, &owner, trigger, &error, retry).await?;
+            end_wait(id, created_at, &owner, trigger, &error, retry).await?;
             admitted.signal();
             Err(error)
         }
@@ -1096,6 +1196,8 @@ async fn start_retry(
 pub(crate) async fn retry_start(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
     let policy = crate::retries::start_policy(id).await?;
     tasks::transaction(async {
+        let task = group(id).await?;
+        check_start(&task, None).await?;
         record_start_request(id).await?;
         if let Some(policy) = &policy {
             store::restore_start_policy(id, policy).await?;
@@ -1135,10 +1237,10 @@ async fn turn_failed(
 }
 
 /// Ends the request after a failure that waiting cannot fix. A resumed start has no caller, so the task needs
-/// attention. Only the attempt that still owns the start ends it, flags the task or schedules its retry; `None` is an
-/// attempt that failed before any reservation existed to claim.
+/// attention. Only the attempt that still owns the start ends it, flags the task or schedules its retry.
 async fn end_wait(
     id: i64,
+    created_at: chrono::DateTime<Utc>,
     owner: &Owner,
     trigger: Trigger,
     error: &Refusal,
@@ -1180,16 +1282,19 @@ async fn end_wait(
     });
     match owner {
         Owner::Claimed(attempt) => fenced(id, attempt, work).await,
-        Owner::Released => {
+        Owner::Released | Owner::Unclaimed => {
             tasks::transaction(async {
-                if store::task_instance(id).await?.is_some() {
+                if store::get(id)
+                    .await?
+                    .is_none_or(|task| task.created_at != created_at)
+                    || store::task_instance(id).await?.is_some()
+                {
                     return Err(superseded());
                 }
                 work.await
             })
             .await
         }
-        Owner::Unclaimed => tasks::transaction(work).await,
     }
 }
 
@@ -1208,47 +1313,17 @@ async fn provision(
     owner: &mut Owner,
 ) -> HostResult<Provisioned> {
     let requested = start.is_some();
-    // Before admission: a `todo` start whose blockers have not all completed waits for them and asks core for nothing.
-    let policy_text = start.as_ref().and_then(Start::stored_text);
-    if let Some(waiting) = admit_blockers(host, id, policy_text.as_deref()).await? {
-        return Ok(Provisioned::Waiting(waiting));
-    }
-    let claimed = match owner {
-        Owner::Claimed(attempt) => Some(attempt.clone()),
-        Owner::Unclaimed | Owner::Released => None,
+    let Owner::Claimed(attempt) = owner else {
+        return Err(superseded());
     };
+    let attempt = attempt.clone();
     let (task, binding, target, attempt, freed) = tasks::transaction(async {
+        if !store::fence(id, &attempt).await? {
+            return Err(superseded());
+        }
         let task = group(id).await?;
-        let binding = store::task_instance(id).await?;
-        check_start(&task, binding.as_ref().and_then(|i| i.instance_id)).await?;
-        let (mut binding, attempt) = if let Some(binding) = binding {
-            // The attempt claimed the reservation before it began; a newer one may have taken it since.
-            let attempt = match claimed {
-                Some(attempt) if store::fence(id, &attempt).await? => attempt,
-                Some(_) => return Err(superseded()),
-                None => store::claim_attempt(id).await?.ok_or_else(superseded)?,
-            };
-            (binding, attempt)
-        } else {
-            if claimed.is_some() {
-                return Err(superseded());
-            }
-            let name = instance_name(id);
-            store::reserve_instance(id, &name).await?;
-            // A reservation made now is new: no earlier attempt's owner can match it.
-            let attempt = store::claim_attempt(id).await?.ok_or_else(superseded)?;
-            let binding = store::TaskInstance {
-                name,
-                instance_id: None,
-                requested: false,
-                requested_at: None,
-                waiting: None,
-                start_policy: None,
-                host: None,
-                slot_held: false,
-            };
-            (binding, attempt)
-        };
+        let mut binding = store::task_instance(id).await?.ok_or_else(superseded)?;
+        check_start(&task, binding.instance_id).await?;
         // A task that already has its Instance keeps it, whatever its runner configuration says now.
         let target = if binding.instance_id.is_none() {
             target(&**host, &task).await
@@ -1425,6 +1500,9 @@ async fn provision(
                 Utc::now(),
             )
             .await?;
+            if reserved == Reserved::Unmaterialized {
+                store::return_to_queue(id).await?;
+            }
             tasks::publish(tasks::UPDATED, id).await
         })
         .await?;
@@ -1499,6 +1577,9 @@ async fn provision(
                         Utc::now(),
                     )
                     .await?;
+                    if reserved == Reserved::Unmaterialized {
+                        store::return_to_queue(id).await?;
+                    }
                     tasks::publish(tasks::UPDATED, id).await
                 })
                 .await?;
@@ -1633,57 +1714,6 @@ async fn ready(
     }
     crate::relay::changed(&**host).await;
     Ok(Provisioned::Instance(copy.instance, attempt))
-}
-
-/// Holds a `todo` start whose blockers have not all completed before it is admitted, in one transaction: it keeps its
-/// request and reservation and waits with [`dependencies::BLOCKED`], with no host, slot or queue place. A released
-/// start loses its blocked wait here, so its `blocked_by` is fixed from now on. A same-Project blocker whose merge
-/// cannot be checked refuses the start ([`dependencies::UNVERIFIED`]); a resumed start is then flagged.
-async fn admit_blockers(
-    host: &Arc<dyn Host>,
-    id: i64,
-    policy: Option<&str>,
-) -> HostResult<Option<WaitingView>> {
-    let held = tasks::transaction(async {
-        let task = group(id).await?;
-        let binding = store::task_instance(id).await?;
-        if tasks::status_of(&task)? != TaskStatus::Todo
-            || binding.as_ref().is_some_and(|b| b.instance_id.is_some())
-        {
-            return Ok(None);
-        }
-        // An unapproved brief is refused as before, never held.
-        check_start(&task, None).await?;
-        match dependencies::gate(id, task.project_id).await? {
-            dependencies::Gate::Waiting { ids, ended } => {
-                let (message, freed) =
-                    dependencies::hold(&task, &ids, ended.as_deref(), policy).await?;
-                Ok(Some((message, freed)))
-            }
-            dependencies::Gate::Unverifiable(message) => Err(dependencies::unverified(message)),
-            dependencies::Gate::Clear => {
-                if binding
-                    .and_then(|b| b.waiting)
-                    .is_some_and(|w| w.code == dependencies::BLOCKED)
-                    && store::clear_wait(id).await?
-                {
-                    tasks::publish(tasks::UPDATED, id).await?;
-                }
-                Ok(None)
-            }
-        }
-    })
-    .await?;
-    let Some((message, freed)) = held else {
-        return Ok(None);
-    };
-    if freed.is_some() {
-        queue::wake(host).await;
-    }
-    Ok(Some(WaitingView {
-        code: dependencies::BLOCKED,
-        message,
-    }))
 }
 
 /// Right before binding the task's active copy: its blockers must still all be complete, and its starting commit
@@ -2089,8 +2119,7 @@ fn reserved_mismatch(name: &str) -> Refusal {
 /// first turn ([`recheck`]).
 ///
 /// This is the durable dispatch boundary: inside the same transaction it checks again that the task is still `todo`
-/// with an approval of its current brief version ([`check_start`]). An edit that committed while the copy was being
-/// made leaves the task unbound with no first turn saved, and the attempt fails with `tasks.brief_review_required`.
+/// and meets the complete todo contract ([`check_start`]).
 /// Only `attempt`, while it still owns the task's start, binds: a stale one fails with [`ATTEMPT_SUPERSEDED`] and
 /// binds, flags and queues nothing.
 pub(crate) async fn bind_base(
@@ -2271,6 +2300,9 @@ async fn admit_slot(
                     now,
                 )
                 .await?;
+                if reserved == Reserved::Unmaterialized {
+                    store::return_to_queue(id).await?;
+                }
                 tasks::publish(tasks::UPDATED, id).await?;
                 // Free compatible slots withheld for older waiters need a drain too.
                 let drain = freed
@@ -2327,6 +2359,15 @@ async fn clone_failed(
             now,
         )
         .await?;
+        let task = group(id).await?;
+        let binding = store::task_instance(id).await?.ok_or_else(superseded)?;
+        if host
+            .instance_named(task.project_id, &binding.name)
+            .await?
+            .is_none()
+        {
+            store::return_to_queue(id).await?;
+        }
         tasks::publish(tasks::UPDATED, id).await?;
         Ok(Spillover::Waiting(WaitingView {
             code: INSTANCE_VM_LIMIT_REACHED,

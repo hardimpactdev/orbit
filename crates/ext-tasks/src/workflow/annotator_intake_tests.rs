@@ -67,7 +67,7 @@ fn thread_batch(environment: &str) -> Value {
 }
 
 #[laravel::test(app = app)]
-async fn task_review_boundary_annotator_manual_approval_after_restart(_app: Application) {
+async fn queued_task_edit_annotator_promotes_once_without_verdict(_app: Application) {
     project().await;
     let fake = fake("awake").await;
     // A web-serving Project starts an interactive task on a Linux copy.
@@ -111,7 +111,7 @@ async fn task_review_boundary_annotator_manual_approval_after_restart(_app: Appl
     assert_eq!(
         answer,
         json!({"task_id": task, "route": "created", "stage": null, "replayed": false, "carried": [],
-            "held_batches": [], "status": "backlog"})
+            "held_batches": [], "status": "todo"})
     );
     let row = tasks::find(task).await.unwrap();
     assert_eq!(row.mode, crate::model::TaskMode::Interactive);
@@ -124,12 +124,12 @@ async fn task_review_boundary_annotator_manual_approval_after_restart(_app: Appl
         draft::view(task, draft::SourceLink::Hidden).await.unwrap()["source_link"],
         Value::Null
     );
-    assert!(
-        tasks_store::task_instance(task)
-            .await
-            .unwrap()
-            .is_some_and(|binding| binding.requested && binding.requested_at.is_some())
+    assert_eq!(
+        tasks::show(task).await.unwrap()["brief_review"]["state"],
+        "pending"
     );
+    crate::lifecycle::starts_settled().await;
+    assert_eq!(fake.clone_calls(), 1);
     assert_eq!(
         reservation::owner(1, reservation::Kind::Annotator)
             .await
@@ -138,26 +138,18 @@ async fn task_review_boundary_annotator_manual_approval_after_restart(_app: Appl
         Some(task)
     );
 
-    brief_review::recover_requested().await.unwrap();
-    assert_eq!(tasks::show(task).await.unwrap()["status"], "backlog");
-    let name = tasks_store::task_instance(task)
-        .await
-        .unwrap()
-        .unwrap()
-        .name;
+    tasks::recover_requested().await.unwrap();
+    assert_eq!(tasks::show(task).await.unwrap()["status"], "todo");
+    let name = tasks_store::start_record(task).await.unwrap().unwrap().name;
     verdict(task, "approved").await;
-    brief_review::recover_requested().await.unwrap();
+    tasks::recover_requested().await.unwrap();
     verdict(task, "approved").await;
     assert_eq!(
         tasks_store::requested_backlog().await.unwrap(),
         Vec::<i64>::new()
     );
     assert_eq!(
-        tasks_store::task_instance(task)
-            .await
-            .unwrap()
-            .unwrap()
-            .name,
+        tasks_store::start_record(task).await.unwrap().unwrap().name,
         name
     );
     let shown = tasks::show(task).await.unwrap();
@@ -220,7 +212,7 @@ async fn annotator_entry_two_reserves_the_project_caps_its_brief_and_replays(_ap
         })
     );
 
-    // The review asks about the scope: the task stays in backlog with its findings.
+    // The non-web Project still needs a runner. Record findings independently.
     verdict(task, "changes_requested").await;
     let shown = tasks::show(task).await.unwrap();
     assert_eq!(shown["status"], "backlog");
@@ -286,6 +278,7 @@ async fn annotator_late_batch_stays_held_while_pending_then_goes_once_as_a_turn(
     assert_eq!(turns(&fake), 0);
 
     // The task starts and its first turn ends: it now edits, and the held batch goes as one turn.
+    tasks_store::reserve_queued(task).await.unwrap();
     tasks_store::sql("UPDATE task_instances SET name = ?2 WHERE task_id = ?1")
         .unwrap()
         .bind(task)

@@ -383,9 +383,7 @@ async fn tasks_runner_start_refuses_an_unavailable_node_without_reserving(app: A
 }
 
 #[laravel::test(app = one_port_app)]
-async fn tasks_runner_port_exhaustion_waits_and_resumes_with_the_same_reservation(
-    app: Application,
-) {
+async fn tasks_runner_port_exhaustion_waits_and_resumes_with_the_same_name(app: Application) {
     let (s, project) = ready(&app).await;
     branch_from_main().await;
     node(&s, MAC, "macos", true).await;
@@ -408,7 +406,7 @@ async fn tasks_runner_port_exhaustion_waits_and_resumes_with_the_same_reservatio
         orbit_extension::OperationStatus::Succeeded,
         "{done:?}"
     );
-    let name = reserved(&task["id"]).await.unwrap();
+    let name = super::queued_name(&task["id"]).await;
     assert_eq!(provisions().await, 1);
     assert!(creates(&s).is_empty());
     let shown = show(&s, &task["id"]).await;
@@ -517,7 +515,7 @@ async fn blocked_mac_start(app: &Application) -> (TestState, Value) {
     crate::extensions::settle_background().await;
     task_settled(app, id).await;
     assert_eq!(show(&s, id).await["start_waiting"]["code"], "tasks.blocked");
-    assert!(reserved(id).await.is_some());
+    super::queued_name(id).await;
     assert_eq!(
         count("SELECT COUNT(*) FROM task_instances WHERE host IS NOT NULL").await,
         0
@@ -610,7 +608,7 @@ async fn tasks_runner_web_lab_releases_obsolete_mac_queue_reservations(app: Appl
             orbit_proto::instance::INSTANCE_VM_LIMIT_REACHED
         );
     }
-    let name = reserved(&inherited["id"]).await.unwrap();
+    let name = super::queued_name(&inherited["id"]).await;
     let (status, body) = placement(&s, json!({"task_execution":"web_lab"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // Only one slot opens. The conflicting override must return it and wake the next start.
@@ -715,9 +713,7 @@ async fn entering_todo_refuses_a_structural_runner_problem_and_flags_an_offline_
         "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY, "deliverables": command(),
     });
 
-    // No default_branch: refused on create and on the move from backlog, and nothing is created or reserved. A
-    // structural problem is refused before the brief review, so a create in todo answers it, not
-    // `tasks.brief_review_required`.
+    // A missing default branch refuses both direct creation in todo and promotion.
     let (status, body) = call(&s, Method::POST, T, Some(ready_body.clone())).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(code(&body), "validation.failed");

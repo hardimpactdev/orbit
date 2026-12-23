@@ -978,10 +978,15 @@ async fn a_merged_macos_task_frees_its_vm_slot_for_the_queued_start(app: Applica
     );
     assert!(creates(&s).is_empty());
 
+    // Keep the queued clone's rollback destroy out of the merged task's teardown count.
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let queued = host.lock("tasks", &second["id"].to_string()).await.unwrap();
     merged(&s, MERGED).await;
     completed(&s, id).await;
     assert!(instances::get(instance).await.unwrap().is_none());
     assert_eq!(node_runs(&s, action::INSTANCE_DESTROY), 1);
+    assert!(operations("instance.create").await.is_empty());
+    drop(queued);
     // The end released the slot and woke the host's queue: the queued start was admitted and asked for its VM. The
     // fixture's GitHub App has no token endpoint, so that clone itself fails.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

@@ -1,9 +1,9 @@
 //! Task dependencies (`blocked_by`): a top-level task waits for other top-level tasks, in any Project, before it starts.
 //!
 //! A blocker is done only once it is `completed`, which needs a confirmed merge. A `todo` task with a blocker that is
-//! not done does not start: its requested start waits on its reserved Instance record with [`BLOCKED`] and the IDs it
+//! not done does not start: its requested start waits with [`BLOCKED`] and the IDs it
 //! waits for, and holds no Instance, host, VM slot or place in a start queue. A blocker that ended `cancelled` or
-//! `failed`, or that is gone with its Project, keeps the task waiting and flags it `blocker_ended`: nothing ever
+//! `failed`, or that is deleted individually or with its Project, keeps the task waiting and flags it `blocker_ended`: nothing ever
 //! releases a waiting task but its blockers' completion or a change of its own `blocked_by`.
 //!
 //! Every start path asks [`gate`] before admission, under the task lock, and [`crate::lifecycle`] asks again in the
@@ -21,7 +21,6 @@ use orbit_extension::{Host, HostResult, Refusal};
 use serde_json::{Value, json};
 
 use crate::{
-    brief_review,
     deliverable::Errors,
     lifecycle,
     model::{AttentionReason, TaskStatus},
@@ -39,7 +38,7 @@ pub(crate) const UNVERIFIED: &str = "tasks.blocker_unverified";
 /// The most blockers one task waits for.
 pub(crate) const MAX_BLOCKERS: usize = 50;
 
-/// One blocker of a task, as stored now: `None` fields when it is gone with its Project.
+/// One blocker of a task, as stored now: `None` fields when it is deleted individually or with its Project.
 #[derive(Debug, Clone)]
 pub(crate) struct Blocker {
     pub id: i64,
@@ -57,7 +56,7 @@ impl Blocker {
     fn ended(&self) -> Option<String> {
         match self.status {
             None => Some(format!(
-                "Blocker task #{} no longer exists: it was deleted with its Project. The dependency is unresolved; remove it from blocked_by to let this task start.",
+                "Blocker task #{} no longer exists. The dependency is unresolved; remove it from blocked_by to let this task start.",
                 self.id
             )),
             Some(status @ (TaskStatus::Cancelled | TaskStatus::Failed)) => Some(format!(
@@ -93,7 +92,7 @@ pub(crate) async fn blockers(task: i64) -> store::Result<Vec<Blocker>> {
     .collect()
 }
 
-/// `blocked_by` as a task shows it: each blocker's ID, Project and current status; a blocker gone with its Project
+/// `blocked_by` as a task shows it: each blocker's ID, Project and current status; a blocker deleted individually or with its Project
 /// shows `null` for both.
 pub(crate) async fn view(task: i64) -> HostResult<Value> {
     Ok(Value::Array(
@@ -157,7 +156,7 @@ pub(crate) fn parse(e: &mut Errors, value: Option<&Value>) -> Option<Vec<i64>> {
 /// that names the task itself, a subtask, an unknown task, or a task that already waits for `task`, directly or
 /// through other tasks.
 pub(crate) async fn validate(task: Option<i64>, ids: &[i64]) -> HostResult<()> {
-    // A blocker the task already waits for that is gone with its Project may stay in the list, still gone.
+    // A blocker the task already waits for that is deleted individually or with its Project may stay in the list, still gone.
     let gone: Vec<i64> = match task {
         Some(task) => sql(
             "SELECT blocker_id FROM task_dependencies WHERE task_id = ?1 AND blocker_deleted_at IS NOT NULL",
@@ -207,7 +206,7 @@ async fn reaches(from: i64, to: i64) -> HostResult<bool> {
     let mut seen = HashSet::from([from]);
     let mut next = vec![from];
     while let Some(id) = next.pop() {
-        for blocker in sql("SELECT blocker_id FROM task_dependencies WHERE task_id = ?1")?
+        for blocker in sql("SELECT blocker_id FROM task_dependencies WHERE task_id = ?1 AND blocker_deleted_at IS NULL")?
             .bind(id)
             .select()
             .await
@@ -227,8 +226,8 @@ async fn reaches(from: i64, to: i64) -> HostResult<bool> {
     Ok(false)
 }
 
-/// Replaces `task`'s blockers with `ids`, in the caller's transaction. A blocker the list keeps that is gone with its
-/// Project stays gone, even when a later task took its ID: only removing it from the list resolves it.
+/// Replaces `task`'s blockers with `ids`, in the caller's transaction. A deleted blocker that stays
+/// in the list stays unresolved, even when a later task took its ID: only removing it from the list resolves it.
 pub(crate) async fn set(task: i64, ids: &[i64]) -> HostResult<()> {
     let gone: Vec<(i64, String)> = sql(
         "SELECT blocker_id, blocker_deleted_at FROM task_dependencies
@@ -347,7 +346,7 @@ pub(crate) async fn hold(
     ended: Option<&str>,
     policy: Option<&str>,
 ) -> HostResult<(String, Option<String>)> {
-    if store::task_instance(task.id).await?.is_none() {
+    if store::start_record(task.id).await?.is_none() {
         lifecycle::record_start_request(task.id).await?;
     }
     let message = Gate::message(ids);
@@ -386,7 +385,7 @@ pub(crate) async fn held(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
             return Ok((false, None));
         };
         if tasks::status_of(&task)? != TaskStatus::Todo
-            || store::task_instance(id)
+            || store::start_record(id)
                 .await?
                 .is_some_and(|b| b.instance_id.is_some())
         {
@@ -394,7 +393,7 @@ pub(crate) async fn held(host: &Arc<dyn Host>, id: i64) -> HostResult<bool> {
         }
         match gate(id, task.project_id).await? {
             Gate::Waiting { ids, ended } => {
-                let policy = store::task_instance(id).await?.and_then(|b| b.start_policy);
+                let policy = store::start_record(id).await?.and_then(|b| b.start_policy);
                 let (_, freed) = hold(&task, &ids, ended.as_deref(), policy.as_deref()).await?;
                 Ok((true, freed))
             }
@@ -431,7 +430,7 @@ pub(crate) async fn reevaluate(host: &Arc<dyn Host>, id: i64, then: Then) -> Hos
         if task.parent_id.is_some() || tasks::status_of(&task)? != TaskStatus::Todo {
             return Ok((false, None));
         }
-        let binding = store::task_instance(id).await?;
+        let binding = store::start_record(id).await?;
         if binding.as_ref().is_some_and(|b| b.instance_id.is_some()) {
             return Ok((false, None));
         }
@@ -440,8 +439,7 @@ pub(crate) async fn reevaluate(host: &Arc<dyn Host>, id: i64, then: Then) -> Hos
             .attention
             .as_ref()
             .is_some_and(|a| a.reason != AttentionReason::BlockerEnded);
-        // A start nobody requested is queued only as the Gateway queues a `todo` task: unflagged and approved.
-        if !requested && (flagged_otherwise || !brief_review::state(id).await?.approved()) {
+        if (!requested && flagged_otherwise) || !lifecycle::ready_to_queue(&task).await? {
             return Ok((false, None));
         }
         match gate(id, task.project_id).await? {
@@ -593,6 +591,17 @@ pub(crate) async fn project_deleting(project: i64) -> HostResult<()> {
     .iter()
     .map(|r| r.try_get(0).map_err(store::Error::from))
     .collect::<store::Result<Vec<i64>>>()?;
+    deleted_after_commit(ids).await
+}
+
+pub(crate) async fn task_deleting(task: i64) -> HostResult<()> {
+    let ids = dependants(task).await?;
+    sql("UPDATE task_dependencies SET blocker_deleted_at = ?2 WHERE blocker_id = ?1 AND blocker_deleted_at IS NULL")?
+        .bind(task).bind(store::ts(Utc::now())).statement().await.map_err(store::Error::from)?;
+    deleted_after_commit(ids).await
+}
+
+async fn deleted_after_commit(ids: Vec<i64>) -> HostResult<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -605,7 +614,7 @@ pub(crate) async fn project_deleting(project: i64) -> HostResult<()> {
                         tracing::warn!(
                             task = id,
                             code = error.code,
-                            "Could not re-evaluate a task whose blocker's Project was deleted"
+                            "Could not re-evaluate a task whose blocker was deleted"
                         );
                     }
                 }

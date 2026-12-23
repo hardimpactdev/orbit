@@ -47,7 +47,7 @@ async fn provider_template_start_races_admission_and_release_drains_fifo(_app: A
         return;
     }
     assert_eq!(
-        tasks::transaction(async { Ok(store::take_next(nodes, &[], Utc::now()).await?) })
+        tasks::transaction(async { queue::take_next(nodes, &[], Utc::now()).await })
             .await
             .unwrap(),
         None
@@ -58,7 +58,7 @@ async fn provider_template_start_races_admission_and_release_drains_fifo(_app: A
         .await
         .unwrap();
     assert_eq!(
-        tasks::transaction(async { Ok(store::take_next(nodes, &[], Utc::now()).await?) })
+        tasks::transaction(async { queue::take_next(nodes, &[], Utc::now()).await })
             .await
             .unwrap(),
         Some(task)
@@ -140,10 +140,13 @@ async fn provider_template_pending_hinted_and_queued_work_precedes_refresh(_app:
     tasks::transaction(async { Ok(store::admit(task, &runner, &[], Utc::now()).await?) })
         .await
         .unwrap();
+    // A capacity wait returns to the editable queue. It still prevents maintenance.
+    store::return_to_queue(task).await.unwrap();
+    assert!(store::task_instance(task).await.unwrap().is_none());
     let (held, start) = tokio::join!(
         reserve(&node, "refresh"),
         tasks::transaction(async {
-            Ok(store::take_next(std::slice::from_ref(&node), &[], Utc::now()).await?)
+            queue::take_next(std::slice::from_ref(&node), &[], Utc::now()).await
         })
     );
     assert!(!held);

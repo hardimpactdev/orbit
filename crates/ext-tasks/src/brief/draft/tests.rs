@@ -62,6 +62,7 @@ async fn count(table: &'static str) -> i64 {
         "tasks" => "SELECT COUNT(*) FROM tasks",
         "task_provenance" => "SELECT COUNT(*) FROM task_provenance",
         "task_submissions" => "SELECT COUNT(*) FROM task_submissions",
+        "task_start_queue" => "SELECT COUNT(*) FROM task_start_queue",
         "task_instances" => "SELECT COUNT(*) FROM task_instances",
         _ => unreachable!(),
     };
@@ -109,7 +110,7 @@ async fn an_incomplete_draft_is_saved_in_backlog_with_its_provenance(_app: Appli
         .collect();
     assert!(codes.contains(&"tasks.one_subtask"), "{codes:?}");
     // Nothing asked for a start.
-    assert!(store::task_instance(id).await.unwrap().is_none());
+    assert!(store::start_record(id).await.unwrap().is_none());
     assert_eq!(
         read("operator", id).await["provenance"],
         created["provenance"]
@@ -299,7 +300,7 @@ fn started() -> Value {
 }
 
 async fn start_requested_at(id: i64) -> Option<chrono::DateTime<Utc>> {
-    store::task_instance(id)
+    store::start_record(id)
         .await
         .unwrap()
         .and_then(|binding| binding.requested_at)
@@ -312,7 +313,7 @@ async fn save_and_start_records_the_start_and_keeps_the_draft_in_backlog(_app: A
     let id = created["id"].as_i64().unwrap();
     assert_eq!(created["status"], "backlog");
     assert_eq!(created["ready_at"], Value::Null);
-    let binding = store::task_instance(id).await.unwrap().unwrap();
+    let binding = store::start_record(id).await.unwrap().unwrap();
     assert!(binding.requested && binding.instance_id.is_none());
     assert_eq!(
         created["start_requested_at"],
@@ -335,7 +336,7 @@ async fn save_then_save_and_start_and_their_retries_are_one_task(_app: Applicati
     let saved = submit("operator", &draft()).await.unwrap();
     let id = saved["id"].as_i64().unwrap();
     assert_eq!(saved["start_requested_at"], Value::Null);
-    assert!(store::task_instance(id).await.unwrap().is_none());
+    assert!(store::start_record(id).await.unwrap().is_none());
 
     // Save and start of the same submission: the same task, now with its start recorded.
     let started_once = submit("operator", &started()).await.unwrap();
@@ -352,7 +353,8 @@ async fn save_then_save_and_start_and_their_retries_are_one_task(_app: Applicati
     assert_eq!(count("tasks").await, 2, "the task and its one subtask");
     assert_eq!(count("task_submissions").await, 1);
     assert_eq!(count("task_provenance").await, 1);
-    assert_eq!(count("task_instances").await, 1);
+    assert_eq!(count("task_instances").await, 0);
+    assert_eq!(count("task_start_queue").await, 1);
 
     // Save and start first, then Save: also one task, and the start stays requested.
     let mut other = started();
@@ -392,13 +394,13 @@ async fn save_and_start_records_no_start_on_a_task_that_left_backlog(_app: Appli
         .unwrap();
     let again = submit("operator", &started()).await.unwrap();
     assert_eq!(again["id"].as_i64(), Some(id));
-    assert!(store::task_instance(id).await.unwrap().is_none());
+    assert!(store::start_record(id).await.unwrap().is_none());
 }
 
 #[laravel::test(app = crate::workflow::wake_tests::app)]
 async fn a_failed_start_request_rolls_the_whole_save_and_start_back(_app: Application) {
     project().await;
-    sql("CREATE TRIGGER refuse_start BEFORE UPDATE OF start_requested_at ON task_instances BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    sql("CREATE TRIGGER refuse_start BEFORE INSERT ON task_start_queue BEGIN SELECT RAISE(ABORT, 'refused'); END")
         .unwrap()
         .statement()
         .await
