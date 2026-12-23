@@ -24,12 +24,14 @@ on:
       - contracts/rust-toolchain.toml
       - conn/Cargo.lock
       - conn/Cargo.toml
+      - conn/.cargo/config.toml
       - conn/rust-toolchain.toml
       - conn/apps/server/Cargo.lock
       - conn/apps/server/Cargo.toml
       - "conn/apps/server/crates/*/Cargo.toml"
       - conn/apps/server/crates/conn-gateway-api/Cargo.lock
       - conn/apps/server/rust-toolchain.toml
+      - conn/apps/server/tools/check.sh
       - .github/workflows/ci.yml
       - .github/workflows/conn-checks.yml
       - .github/workflows/conn-server-checks.yml
@@ -279,9 +281,11 @@ jobs:
           set -euo pipefail
           case "$GROUP" in
             lint)
-              cargo clippy --locked --workspace --all-targets -- -D warnings
+              export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0"
+              cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
               ;;
             test)
+              export LIBSQLITE3_FLAGS="${LIBSQLITE3_FLAGS:+$LIBSQLITE3_FLAGS }-DSQLITE_WITHOUT_ZONEMALLOC -DSQLITE_DEFAULT_MEMSTATUS=0"
               cargo test --locked --workspace --no-run
               ;;
             flows)
