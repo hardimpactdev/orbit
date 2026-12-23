@@ -779,8 +779,8 @@ async fn wake_and_resume(
             "The merge queue could not look at the woken task"
         );
     }
-    // A wake whose step turned out to have nothing left to do, or that the merge queue did not use, parks again.
-    if waiting && let Err(error) = crate::park::consider(host, task).await {
+    // Even a running task can be idle after a resume attempt.
+    if let Err(error) = crate::park::consider(host, task).await {
         tracing::warn!(
             task,
             code = error.code,

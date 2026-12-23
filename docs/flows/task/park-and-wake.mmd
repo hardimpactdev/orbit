@@ -128,7 +128,7 @@ sequenceDiagram
         %%> What it does:
         %%> - the resumed step of a conflict round fetches its pinned base first; after it lets go of the task lock, the wake asks the merge queue to look at a waiting task's pull request again
         %%> - the node's Conn relay follows the task instance again once it is recorded awake: a turn sent right after the wake is observed to its settle, because the relay's first read of the Conn Server replays the turn's end and then waits for its work to settle
-        %%> - once the step ends with the task only waiting again, the park above runs again
+        %%> - after each attempt to resume a step, Orbit checks the park rules above for every task status. A `running` task with a failed terminal turn and no work left can park again
         %%> - a wake for inspection alone resumes no step and does not look at parking (see `task/wake`)
       else another wake error or the task instance is not ready
         I--xG: 503 instance.wake_failed<br/>the wake's error

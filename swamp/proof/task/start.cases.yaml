@@ -18,8 +18,8 @@
 # crates/ext-tasks/src/workflow/blocked_review_tests.rs and the wake test
 # `a_reviewer_turn_held_by_a_blocked_review_wakes_nothing_until_task_start_releases_it`.
 #
-# Parking (`task/park-and-wake`) is proven here only where no agent loop is needed: a flagged `running` task never parks,
-# so its task instance is still awake when the operator puts it to sleep. Not proven here, for the same reason as the
+# The wake case below resumes a turn. A wake that finds only a terminal `turn_failed` turn can park a `running` task
+# and release its Mac slot, as `wake_repark_running_task_with_nothing_to_run_parks` verifies. Not proven here, as with the
 # review loop: a published task parking on its own, re-parking after a round, the freeze-only sleep refusing a container
 # whose memory does not fit in swap (`instance.sleep_would_stop`), and a lagging node agent refusing it
 # (`action.unknown`). Those are proven by crates/ext-tasks/src/workflow/park_tests.rs, the gateway-instances test
@@ -670,7 +670,7 @@ cases:
     timeout: 7200
     covers:
       - "once the first turn failed (the model upstream refuses) and the task is flagged, nothing automatic reaches the task instance, so the operator's sleep stays until task:start"
-      - "a flagged running task never parks: its task instance is still awake when the operator puts it to sleep"
+      - "the task instance is awake before the operator puts it to sleep"
       - "a running task whose task instance an operator put to sleep is accepted by task:start, which records a wake request and answers without waiting; the wake runs as its own Operation and resends the turn after it"
       - "the wake is an instance.wake Operation on the task instance, and the task instance is awake afterwards"
       - "the start's Operation succeeds and the task stays running: nothing failed against the sleeping task instance"
@@ -738,7 +738,6 @@ cases:
                 status: 200
                 json:
                   - {path: data.needs_attention, equals: true}
-          # Not parked: the task is flagged and not waiting for review, so Orbit left its task instance awake.
           - api:
               method: GET
               path: "instances/${copy}"
