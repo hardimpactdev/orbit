@@ -1278,20 +1278,21 @@ async fn resume_legacy_review(app: &Application, instance: u64) {
     crate::extensions::reconcile_runtime("tasks").await;
 }
 
-/// Waits for any background `park::schedule` attempt (and its refused `instance.sleep_frozen`
+/// Waits for any background `park::schedule` attempt (and its refused `instance.sleep`
 /// Operation, if started) to settle so subsequent pull-count assertions and synchronous steps
 /// observe an awake, unlocked Instance.
 async fn settle_refused_park(app: &Application, instance: i64) {
     crate::extensions::settle_background().await;
-    if let Ok(Some(op)) =
-        db::latest_instance_operation(instance, orbit_proto::action::INSTANCE_SLEEP_FROZEN).await
+    if let Some(op) = db::latest_instance_operation(instance, crate::operations::power::SLEEP)
+        .await
+        .unwrap()
         && matches!(op.status, db::Status::Queued | db::Status::Running)
     {
-        let _ = app
-            .resolve::<dyn orbit_extension::Host>()
+        app.resolve::<dyn orbit_extension::Host>()
             .await
             .wait_operation(op.id, std::time::Duration::from_secs(10))
-            .await;
+            .await
+            .unwrap();
     }
 }
 
@@ -2727,6 +2728,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 })
                 .to_string(),
             );
+            // Read the handoff checkpoint before the check can start publication.
+            agent.hold_kind(action::INSTANCE_CHECK);
             let before_finish = PULLS.load(Ordering::SeqCst);
             if ending == "cancel" {
                 // After `missing_receipt` the agent writes the receipt in a later run of the
@@ -2743,12 +2746,28 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 before_finish + if ending == "cancel" { 1 } else { 2 },
                 "turn_finished and the handoff at the settle bypass the freshness window"
             );
+            agent.wait_for_held_receipt().await;
+            let assert_checkpoint = async |sample: u64| {
+                let (status, listed) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
+                assert_eq!(status, StatusCode::OK, "{listed}");
+                assert_eq!(listed["data"][0]["usage"]["totals"]["turns"], sample);
+                assert_eq!(listed["data"][0]["line_diff"]["additions"], sample * 3);
+                assert_eq!(PULLS.load(Ordering::SeqCst), sample);
+            };
+            assert_checkpoint(finished_at).await;
+
+            // Failed export parks directly after dropping the task lock. It samples the
+            // implementer once before asking the node to freeze, even when sleep fails.
+            agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
+            let check = agent.runs().into_iter()
+                .rfind(|r| r.kind == action::INSTANCE_CHECK && r.params["instance_id"] == instance)
+                .unwrap();
+            assert!(s.bus.release_order(&check.order));
             assert_eq!(settle_check(&app, last_check().await).await.status, db::Status::Succeeded);
+            agent.wait_for_held_receipt().await;
+            s.bus.release_held();
             resume_legacy_review(&app, u64::try_from(instance).unwrap()).await;
-            let (status, listed) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
-            assert_eq!(status, StatusCode::OK, "{listed}");
-            assert_eq!(listed["data"][0]["usage"]["totals"]["turns"], finished_at);
-            assert_eq!(listed["data"][0]["line_diff"]["additions"], finished_at * 3);
+            assert_checkpoint(finished_at + 1).await;
             assert_eq!(show(&s, task).await["needs_attention"], false);
 
             let mut calls = agent.runs().into_iter().rev().filter(|r| {
