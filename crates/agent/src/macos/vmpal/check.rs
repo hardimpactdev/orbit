@@ -164,8 +164,8 @@ impl TaskClone<'_> {
         let output = self
             .guest
             .exec(argv.map(str::to_owned).into(), TIMEOUT)
-            .map_err(|_| {
-                tracing::warn!(%step, "vmpal exec did not run");
+            .map_err(|error| {
+                tracing::warn!(%step, error = %orbit_redact::redact_tail(&error, 3), "vmpal exec did not run");
                 exec_failed()
             })?;
         ran(step, &output)
@@ -751,6 +751,9 @@ printf '{"status":"passed","exit_code":0,%20000s"steps":[{"group":"rust","step":
         let stderr = "discarded\nTools connected\nghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ012345\nrefused\n";
         let host = Stopped::new(&guest, STATUS_BODY, &[Some(125); 60], stderr);
         let log = guest.home.join("events");
+        // With a single subscriber, tracing can cache a parallel test's lack of interest
+        // in this warning. Keep both dispatches registered so it checks each thread.
+        let _silent = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(std::fs::File::create(&log).expect("log"))
