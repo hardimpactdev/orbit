@@ -160,14 +160,14 @@ sequenceDiagram
         %%> The reviewer pages through changed files, patches and committed file contents with `orbit_review_read`. The task base, current round and last rejection define the available comparisons. Only `orbit_review_receipt` can submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. Unsupported review access flags `turn_failed`. A temporary Agent outage keeps the pending dispatch and its automatic retry.
         I-->>G: Review receipt<br/>verdict on the checked commit
         %%> - Approval requires independent evidence for every saved objective ID. A change request needs blocking findings.
-        opt automated task
-          G->>D: Join the verdict with settled CI on the same head
-          %%> - Either can finish first. A pending result, hold or moved head stops action.
-        end
-        alt blocking findings or actionable CI failure
-          G->>I: Send one combined repair per head · at most two automated repairs
+        alt blocking findings with CI pending or green
+          G->>I: Return findings immediately · keep the pull request in draft
+          %%> - Count this review round. Ignore later CI for the rejected head.
+        else CI already red or turns red after approval
+          G->>I: Send one repair with CI failures and any findings · at most two automated CI repairs
           %%> - On exhaustion keep the draft and findings with review_limit. No further automatic turn.
         else approved and checks passed
+          %%> - Approval waits for settled CI on the same draft head.
           G->>D: Record approval of this commit
         end
       end

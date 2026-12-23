@@ -49,12 +49,15 @@ sequenceDiagram
       opt automated task on its own open draft
         G->>I: Start fresh independent review alongside hosted checks
         %%> - If any objective requires_hosted_ci, verify the selected Actions jobs on this head against their latest attempts, including failures.
-        G->>D: Join both terminal results on this commit · ignore duplicates and stale heads
-        alt approved for every objective and green without holds
-          G->>GH: Read head · mark Ready · verify head again
+        alt changes requested with CI pending or green
+          G->>I: Return findings immediately · keep draft open
+          %%> - Ignore late checks for the rejected head. The third rejection holds the repair for task:start.
+        else CI already red or turns red after approval
+          G->>D: Keep draft open · one repair with failures and any findings unless held or exhausted
+        else approved for every objective
+          G->>D: Wait for green CI on the same head · ignore duplicates and stale heads
+          G->>GH: Read head · mark Ready if no holds · verify head again
           %%> - Ready also runs with auto_merge off.
-        else settled failures or blocking findings
-          G->>D: Keep draft open · one combined repair unless held or exhausted
         end
       end
       opt Project has auto_merge on

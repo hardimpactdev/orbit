@@ -160,7 +160,7 @@ sequenceDiagram
         G->>D: Flag publish_failed · keep candidate for publication retry
       else published
         G->>I: Fresh review with pinned commits · see task/publish-and-merge
-        G->>D: Join hosted CI and review on the published head
+        G->>D: Keep conflict pins through repairs · require approval and green CI on the same head
       end
     end
   end

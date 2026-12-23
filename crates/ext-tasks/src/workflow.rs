@@ -2661,15 +2661,21 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
             let run_id = &run_id;
             store::handoff(task, task, active.id, run_id, Receipt::Review(&receipt)).await?;
             finish_turn(task, active.id).await?;
-            if tasks::find(task).await?.merged_at.is_some() {
-                workflow.review.draft = None;
+            if let Some(draft) = &workflow.review.draft {
+                if receipt.commit() != &draft.head {
+                    return Err(stale_check());
+                }
+                // Only an already-red head has CI failures to include with the findings.
+                // Clear the join key before repair so late checks cannot start another turn.
+                let repair_now = matches!(receipt, Review::ChangesRequested { .. })
+                    && draft.ci != Some(CiOutcome::Red);
+                if repair_now || tasks::find(task).await?.merged_at.is_some() {
+                    workflow.review.draft = None;
+                }
             }
             if let Some(draft) = &mut workflow.review.draft {
                 if let Turn::Accepted { terminal, .. } = &mut active.turn {
                     *terminal = true;
-                }
-                if receipt.commit() != &draft.head {
-                    return Err(stale_check());
                 }
                 draft.reviewed = true;
             } else {
