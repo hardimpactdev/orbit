@@ -81,6 +81,7 @@ export interface VmCandidate {
   key: string;
   label: string;
   host: string;
+  os: "macos" | "linux";
   current: boolean;
 }
 
@@ -114,6 +115,7 @@ export interface DeviceAnnotationPin {
 export const DEVICES_STATES = [
   "list",
   "list-warnings",
+  "no-hub",
   "empty",
   "setup",
   "stream",
@@ -323,12 +325,21 @@ export const INITIAL_VMS: VmCandidate[] = [
     key: "vm-mac-builder-1",
     label: "mac-builder-1",
     host: "beast",
+    os: "macos",
     current: true,
   },
   {
     key: "vm-mac-mini-desktop",
     label: "mac-mini-desktop",
     host: "Orbit",
+    os: "macos",
+    current: false,
+  },
+  {
+    key: "vm-ubuntu-dev-1",
+    label: "ubuntu-dev-1",
+    host: "beast",
+    os: "linux",
     current: false,
   },
 ];
@@ -383,6 +394,14 @@ export function hostBadgeLabel(kind: HostKind): string | null {
     case "simlock":
       return "Simlock";
   }
+}
+
+export function devicePlatformIcon(platform: DevicePlatform): string {
+  return platform === "ios" ? "apple" : "android";
+}
+
+export function vmPlatformIcon(vm: VmCandidate): string {
+  return vm.os === "macos" ? "apple" : "desktop";
 }
 
 export function runsHostCommands(kind: HostKind | undefined): boolean {

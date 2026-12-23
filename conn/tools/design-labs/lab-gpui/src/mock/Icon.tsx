@@ -6,6 +6,8 @@ import openai from "../../../../../apps/gpui/crates/conn-assets/assets/icons/bra
 import antigravity from "../../../../../apps/gpui/crates/conn-assets/assets/icons/brand/antigravity.png";
 import grok from "../../../../../apps/gpui/crates/conn-assets/assets/icons/brand/grok.svg?raw";
 import claude from "../../../../../apps/gpui/crates/conn-assets/assets/icons/brand/claude.svg?raw";
+import apple from "./device-icons/apple.svg?raw";
+import android from "./device-icons/android.svg?raw";
 
 // Include only the native 16px glyphs drawn by the mock.
 const icons = import.meta.glob<string>(
@@ -21,6 +23,8 @@ const byName = Object.fromEntries(
     "conn-mark.svg": conn,
     "claude.svg": claude,
     "grok.svg": grok,
+    "apple.svg": apple,
+    "android.svg": android,
   }).map(([path, svg]) => [path.split("/").pop()!.slice(0, -4), svg]),
 );
 

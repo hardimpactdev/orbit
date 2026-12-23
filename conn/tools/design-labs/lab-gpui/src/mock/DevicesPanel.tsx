@@ -19,10 +19,12 @@ import {
   LOCATION_PRESETS,
   ORIENTATIONS,
   TEXT_SIZES,
+  devicePlatformIcon,
   groupDevicesByPlatform,
   hostBadgeLabel,
   isDevicesState,
   runsHostCommands,
+  vmPlatformIcon,
   type DeviceAnnotationPin,
   type DeviceColorFilter,
   type DeviceHost,
@@ -139,6 +141,7 @@ function HostAvailabilityRow({ platforms }: { platforms: PlatformAvailability[] 
 }
 
 function DeviceLoadingView({
+  icon = "phone",
   name,
   description,
   stage,
@@ -146,6 +149,7 @@ function DeviceLoadingView({
   isError,
   action,
 }: {
+  icon?: string | undefined;
   name: string;
   description?: string | undefined;
   stage: "opening" | "stream";
@@ -157,7 +161,7 @@ function DeviceLoadingView({
     <div className="dev-loading-view">
       <div className="dev-loading-inner">
         <div className="dev-loading-tile">
-          <Icon name="phone" />
+          <Icon name={icon} />
         </div>
         <div className="dev-loading-title-block">
           <div className="dev-loading-name">{name}</div>
@@ -363,7 +367,10 @@ export function DevicesPanel() {
                   <div className="dev-platform-card" data-ready="true">
                     <Icon name="check" />
                     <div className="dev-platform-card-copy">
-                      <div className="dev-platform-card-title">iOS</div>
+                      <div className="dev-platform-card-title">
+                        <Icon name="apple" />
+                        <span>iOS</span>
+                      </div>
                       <div className="dev-platform-card-msg">
                         Xcode and iOS Simulator are available.
                       </div>
@@ -372,7 +379,10 @@ export function DevicesPanel() {
                   <div className="dev-platform-card">
                     <Icon name="error-circle" />
                     <div className="dev-platform-card-copy">
-                      <div className="dev-platform-card-title">Android</div>
+                      <div className="dev-platform-card-title">
+                        <Icon name="android" />
+                        <span>Android</span>
+                      </div>
                       <div className="dev-platform-card-msg">
                         The Android SDK is installed, but no virtual device exists. Create one in
                         Android Studio → Device Manager.
@@ -915,6 +925,57 @@ export function DevicesPanel() {
     );
   }
 
+  // 2b. First-run No hub connected state (`no-hub`)
+  if (view === "no-hub") {
+    return (
+      <div className="devices-panel">
+        <div className="dev-no-hub">
+          <div className="dev-no-hub-inner">
+            <div className="dev-no-hub-tile" aria-hidden="true">
+              <Icon name="phone" />
+            </div>
+            <div className="dev-no-hub-copy">
+              <h2 className="dev-no-hub-title">No device hub connected</h2>
+              <p className="dev-no-hub-desc">
+                Preview and control iOS simulators, Android emulators, and remote devices right
+                beside your thread. Connect a device hub to get started.
+              </p>
+            </div>
+            <div className="dev-no-hub-actions">
+              <button
+                type="button"
+                className="dev-btn dev-btn-primary-sm"
+                onClick={() => {
+                  setSetupStep(0);
+                  setSetupHubEnabled(false);
+                  navigateDevicesState("setup");
+                }}
+              >
+                <Icon name="plug" />
+                Set up device hub
+              </button>
+              <button
+                type="button"
+                className="dev-btn dev-btn-outline-sm"
+                onClick={() => {
+                  setHostEditor("overview");
+                  navigateDevicesState("hosts");
+                }}
+              >
+                <Icon name="server" />
+                Add remote host
+              </button>
+            </div>
+            <p className="dev-no-hub-footnote">
+              Runs expo-device-hub on this machine, or connects over SSH, Expo Simulators, or
+              Simlock.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // 3. Mac VM desktop screen (`vm_screen.rs`)
   if (view === "vm-stream") {
     return (
@@ -923,6 +984,9 @@ export function DevicesPanel() {
           <div className="dev-vm-toolbar" role="toolbar" aria-label="VM screen toolbar">
             <div className="dev-toolbar-group" data-grow="true">
               <span className="dev-vm-dot" data-status="connected" title="Connected" />
+              <span className="dev-vm-platform-icon">
+                <Icon name={vmPlatformIcon(activeVm)} />
+              </span>
               <span className="dev-vm-name">{activeVm.label}</span>
             </div>
 
@@ -981,6 +1045,7 @@ export function DevicesPanel() {
               <div className="dev-screen-area">
                 <div className="dev-viewport">
                   <DeviceLoadingView
+                    icon={devicePlatformIcon(activeDevice.platform)}
                     name={activeDevice.name}
                     description={`${activeHost?.label ?? "Device host"} · ${activeDevice.version}`}
                     stage="stream"
@@ -1017,6 +1082,7 @@ export function DevicesPanel() {
     return (
       <div className="devices-panel">
         <DeviceLoadingView
+          icon={isStarting ? "apple" : "phone"}
           name={isStarting ? "iPhone 16" : "Devices"}
           description={isStarting ? "Mac mini · iOS 18.4" : undefined}
           stage="opening"
@@ -1077,6 +1143,7 @@ export function DevicesPanel() {
                 {isStreamError && (
                   <div className="dev-stream-overlay">
                     <DeviceLoadingView
+                      icon={devicePlatformIcon(activeDevice.platform)}
                       name={activeDevice.name}
                       description={`${activeHost?.label ?? "Device host"} · ${activeDevice.version}`}
                       stage="stream"
@@ -1149,7 +1216,10 @@ export function DevicesPanel() {
           {toolsOpen && (
             <aside className="dev-tools" aria-label="Device tools">
               <div className="dev-tools-header">
-                <span>Tools</span>
+                <span className="dev-tools-title">
+                  <Icon name={devicePlatformIcon(activeDevice.platform)} />
+                  <span>Tools</span>
+                </span>
                 <button
                   type="button"
                   className="dev-icon-pill"
@@ -1824,7 +1894,7 @@ export function DevicesPanel() {
                       onClick={() => openVm(vm)}
                     >
                       <span className="dev-row-icon">
-                        <Icon name="desktop" />
+                        <Icon name={vmPlatformIcon(vm)} />
                       </span>
                       <span className="dev-row-copy">
                         <span className="dev-row-name">{vm.label}</span>
@@ -1878,7 +1948,7 @@ export function DevicesPanel() {
           {grouped.map((group) => (
             <section key={group.platform} className="dev-group" aria-label={group.title}>
               <div className="dev-group-header">
-                <Icon name="phone" />
+                <Icon name={devicePlatformIcon(group.platform)} />
                 <span className="dev-group-title">{group.title}</span>
               </div>
               <div className="dev-card">
@@ -1891,7 +1961,7 @@ export function DevicesPanel() {
                   return (
                     <div key={device.id} className="dev-device-row">
                       <span className="dev-row-icon">
-                        <Icon name="phone" />
+                        <Icon name={devicePlatformIcon(device.platform)} />
                       </span>
                       <div className="dev-row-copy">
                         <div className="dev-row-name">{device.name}</div>
