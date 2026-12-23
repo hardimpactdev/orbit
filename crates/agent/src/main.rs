@@ -61,6 +61,9 @@ mod mac_app_sign;
 // The macOS Cluster LAN peer planner, PF_ROUTE codec, and controller loop are platform-neutral:
 // Linux builds them for tests only.
 #[cfg(all(test, not(target_os = "macos")))]
+#[path = "macos/ios_delivery.rs"]
+mod mac_ios_delivery;
+#[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/lan_peers.rs"]
 mod mac_lan_peers;
 #[cfg(all(test, not(target_os = "macos")))]

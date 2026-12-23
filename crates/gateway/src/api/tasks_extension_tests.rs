@@ -6253,6 +6253,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             apple_signing_team_id: None,
             apple_signing_targets: Vec::new(),
             app_install_targets: Vec::new(),
+            ios_delivery_targets: Default::default(),
             node: "dev".into(),
             observed_at: chrono::Utc::now(),
             tool_names: Default::default(),

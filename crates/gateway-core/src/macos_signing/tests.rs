@@ -107,6 +107,7 @@ async fn state_with_agent(app: &Application, agent: Arc<Agent>) -> (AppState, Ar
             apple_signing_team_id: Some(TRUSTED_TEAM_ID.to_owned()),
             apple_signing_targets: Vec::new(),
             app_install_targets: Vec::new(),
+            ios_delivery_targets: Default::default(),
         },
     );
     (s, agent)

@@ -912,6 +912,7 @@ async fn gateway_serving_host_and_local_wireguard_port_refuse_denies(app: Applic
         apple_signing_team_id: None,
         apple_signing_targets: Vec::new(),
         app_install_targets: Vec::new(),
+        ios_delivery_targets: Default::default(),
     };
     state.node_states.record(
         report_wg(crate::api::tests::SERVING_NODE, 34106),

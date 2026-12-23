@@ -61,6 +61,7 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             apple_signing_team_id: None,
             apple_signing_targets: Vec::new(),
             app_install_targets: Vec::new(),
+            ios_delivery_targets: Default::default(),
             node: name.into(),
             observed_at: now,
             roles: BTreeMap::new(),

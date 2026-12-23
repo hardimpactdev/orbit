@@ -2699,6 +2699,7 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 apple_signing_team_id: None,
                 apple_signing_targets: Vec::new(),
                 app_install_targets: Vec::new(),
+                ios_delivery_targets: Default::default(),
             };
             node_states.record(node_report.clone(), base_time + TimeDelta::minutes(10));
 
