@@ -3,6 +3,7 @@ import { randomBytes, createHash } from "node:crypto";
 import {
   command,
   exec,
+  guestStep,
   members,
   nested,
   incus,
@@ -23,10 +24,10 @@ import {
   stageStation,
   station,
 } from "./apps";
-import { api, get, observe, Events } from "./api";
+import { api, get, observe, Events, uuid } from "./api";
 
 import { origin } from "../instance/fixtures";
-import { appNodes, apps, spec, type App, type Topology } from "./topology";
+import { appNodes, apps, spec, type App, type Node, type Topology } from "./topology";
 
 const runtime = "/opt/orbit-runtime/current/bin";
 const agent = "/opt/orbit-agent/current/bin";
@@ -52,7 +53,9 @@ export function verifyProcess(expected: string, before: string, after: string, h
 
 export function identityDigest(w: World, processes: unknown) {
   return createHash("sha256")
-    .update(JSON.stringify([w.build_sha, processes, w.id, w.topology, w.commits, w.ips, w.release]))
+    .update(
+      JSON.stringify([w.build_sha, w.image_fingerprint, processes, w.id, w.topology, w.commits, w.ips, w.release]),
+    )
     .digest("hex");
 }
 
@@ -264,6 +267,61 @@ export function runnerForwarding(id: string, add: boolean, run = command) {
   }
 }
 
+// Never let up fail into teardown while another guest or Operation is busy.
+async function settle(work: Promise<void>[], errors: unknown[] = []) {
+  for (const result of await Promise.allSettled(work))
+    if (result.status === "rejected") errors.push(result.reason);
+  if (errors.length) throw new AggregateError(errors, "world setup failed");
+}
+
+function admitNode(w: World, name: Node): string {
+  const fingerprint = exec(w, name, ["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"]).split(
+    " ",
+  )[1];
+  const host = w.ips[name];
+  console.error("Enrolling", name);
+  const reply = api(w, "/nodes", "POST", {
+    name,
+    ...(nested(w) && { roles: [spec(w).roles[name]] }),
+    host,
+    wireguard_ip: host,
+    ssh_host_fingerprint: fingerprint,
+    ssh_user: "root",
+    ssh_key: "gateway",
+  });
+  if (reply.status !== 202) throw Error(`${name} enrollment: ${reply.status} ${reply.code}`);
+  return reply.data?.id;
+}
+
+async function waitForNode(w: World, id: string, remaining: number) {
+  const { op } = await observe(id, new Events(), () => get(w, "/operations/" + id), remaining);
+  return op;
+}
+
+export async function enroll(w: World, admit = admitNode, wait = waitForNode) {
+  const started = new Map<string, { name: Node; deadline: number }>();
+  const errors: unknown[] = [];
+  // api() blocks. Finish both admissions before polling either Operation.
+  for (const name of appNodes(w)) {
+    try {
+      const deadline = performance.now() + (nested(w) ? 1200000 : 660000);
+      const id = admit(w, name);
+      if (!uuid.test(id) || started.has(id)) throw Error(name + " invalid enrollment ID");
+      started.set(id, { name, deadline });
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  await settle(
+    Array.from(started, async ([id, { name, deadline }]) => {
+      const op = await wait(w, id, deadline - performance.now());
+      if (op.node !== name || op.kind !== "node.add" || op.status !== "succeeded")
+        throw Error(`${name} enrollment ${id} failed: ${op.error_code} ${op.error ?? ""}`);
+    }),
+    errors,
+  );
+}
+
 async function provision(w: World) {
   const tag = "user.proof=" + w.id;
   if (nested(w)) createPool(w);
@@ -274,24 +332,34 @@ async function provision(w: World) {
   if (w.runner_forwarding) runnerForwarding(w.id, true);
   const prefix = bridge.slice(0, -4);
   const limits = spec(w).memory;
-  for (const [i, g] of members(w).entries()) {
+  // At most four guests, one subprocess per guest. Pool and bridge creation
+  // precede the fan-out. NIC and volume mutations stay synchronous.
+  const guests = members(w).map(async (g, i) => {
     console.error("Creating", g);
     const name = w.id + "-" + g;
     w.ips[g] = prefix + (11 + i);
-    incus(
+    await guestStep(
+      g,
       "init",
-      "images:ubuntu/26.04",
-      name,
-      "--no-profiles",
-      "-s",
-      w.id,
-      "-c",
-      tag,
-      "-c",
-      "security.nesting=true",
-      "-c",
-      "limits.memory=" + limits[g] + "MiB",
+      [
+        "incus",
+        "init",
+        "local:proof-base",
+        name,
+        "--no-profiles",
+        "-s",
+        w.id,
+        "-c",
+        tag,
+        "-c",
+        "security.nesting=true",
+        "-c",
+        "limits.memory=" + limits[g] + "MiB",
+      ],
+      240,
     );
+    if (incus("config", "get", name, "volatile.base_image") !== w.image_fingerprint)
+      throw Error(g + " base image mismatch");
     incus(
       "config",
       "device",
@@ -304,9 +372,7 @@ async function provision(w: World) {
       "ipv4.address=" + w.ips[g],
     );
     if (nested(w) && appNodes(w).some((n) => n === g)) attachPool(w, g as App);
-    incus("start", name);
-  }
-  for (const g of members(w)) {
+    await guestStep(g, "start", ["incus", "start", name], 240);
     await until(
       g + " address",
       90,
@@ -336,9 +402,10 @@ async function provision(w: World) {
                 "socat",
                 ...(nested(w) ? ["curl", "ca-certificates", "git"] : []),
               ];
-      installPackages(w, g, packages);
+      await installPackages(w, g, packages);
     }
-  }
+  });
+  await settle(guests);
   if (nested(w)) {
     w.commits = origin(w);
     for (const node of apps.filter((n) => spec(w).roles[n] === "app-dev")) stageStation(w, node);
@@ -347,33 +414,7 @@ async function provision(w: World) {
   console.error("Configuring Gateway and NATS");
   configure(w, prefix + "0/24");
   await ready(w, false);
-  for (const name of appNodes(w)) {
-    const fingerprint = exec(w, name, ["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"]).split(
-      " ",
-    )[1];
-    const host = w.ips[name];
-    console.error("Enrolling", name);
-    const reply = api(w, "/nodes", "POST", {
-      name,
-      ...(nested(w) && { roles: [spec(w).roles[name]] }),
-      host,
-      wireguard_ip: host,
-      ssh_host_fingerprint: fingerprint,
-      ssh_user: "root",
-      ssh_key: "gateway",
-    });
-    if (reply.status !== 202) throw Error(`${name} enrollment: ${reply.status} ${reply.code}`);
-    const id = reply.data.id;
-    const { op } = await observe(
-      id,
-      new Events(),
-      () => get(w, "/operations/" + id),
-      nested(w) ? 1200000 : 660000,
-    );
-    if (op.status !== "succeeded") {
-      throw Error(`${name} enrollment ${id} failed: ${op.error_code} ${op.error ?? ""}`);
-    }
-  }
+  await enroll(w);
   if (nested(w)) {
     for (const node of apps.filter((n) => spec(w).roles[n] === "app-dev"))
       if (installedStation(w, node) !== station.sha256) throw Error("Station install mismatch");
@@ -457,11 +498,15 @@ export async function manage(action: string, path: string, topology?: Topology) 
   if (action === "up") {
     if (!topology) throw Error("missing topology");
     const build = verifiedBuild(bin, spec({ topology }).managed);
+    const image_fingerprint = process.env.WORLD_IMAGE_FINGERPRINT;
+    if (!image_fingerprint || !/^[0-9a-f]{64}$/.test(image_fingerprint))
+      throw Error("missing or invalid proof image fingerprint");
     writeFileSync(
       path,
       JSON.stringify({
         id: "op" + randomBytes(6).toString("hex"),
         ...build,
+        image_fingerprint,
         topology,
         ips: {},
         runner_forwarding: process.env.WORLD_RUNNER_FORWARDING === "1",

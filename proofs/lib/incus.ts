@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 
 import { spec, type Guest, type Topology } from "./topology";
@@ -8,6 +9,7 @@ export const members = (w: World) => Object.keys(spec(w).memory) as Guest[];
 export type World = {
   id: string;
   build_sha: string;
+  image_fingerprint: string;
   candidates: Record<string, string>;
   topology: Topology;
   commits?: Record<import("../instance/fixtures").Revision, string>;
@@ -27,6 +29,26 @@ export function readWorld(path = statePath): World {
 }
 
 type Step = { guest: Guest; phase: string };
+function failure(label: string, code: unknown, stderr: string) {
+  return Error(`${label} failed (${code}): ${scrub(stderr).trim().slice(-4096)}`);
+}
+
+// Independent guest work only. Never propagate execFile's error, which
+// includes the command line and unredacted stderr.
+export function guestStep(guest: Guest, phase: string, args: string[], seconds: number) {
+  return new Promise<void>((resolve, reject) => {
+    execFile(
+      "timeout",
+      ["-k", "5", String(seconds), ...args],
+      { maxBuffer: 8 * 1024 * 1024 },
+      (error, _, stderr) => {
+        if (error) reject(failure(guest + " " + phase, error.code, stderr));
+        else resolve();
+      },
+    ).stdin?.end();
+  });
+}
+
 export function command(args: string[], input = "", seconds = 30, step?: Step) {
   const p = Bun.spawnSync(["timeout", "-k", "5", String(seconds), ...args], {
     stdin: Buffer.from(input),
@@ -36,8 +58,7 @@ export function command(args: string[], input = "", seconds = 30, step?: Step) {
   });
   if (!p.success) {
     const label = step ? step.guest + " " + step.phase : args[0] === "incus" ? "incus " + args[1] : args[0];
-    const stderr = scrub(p.stderr.toString()).trim().slice(-4096);
-    throw Error(`${label} failed (${p.exitCode}): ${stderr}`);
+    throw failure(label, p.exitCode, p.stderr.toString());
   }
   return p.stdout.toString().trim();
 }
@@ -55,7 +76,7 @@ export function exec(w: World, guest: Guest, args: string[], input = "", seconds
         : "command";
   return command(guestCommand(w, guest, args), input, seconds, { guest, phase });
 }
-export function installPackages(w: World, guest: Guest, packages: string[]) {
+export async function installPackages(w: World, guest: Guest, packages: string[]) {
   const apt = [
     "env",
     "DEBIAN_FRONTEND=noninteractive",
@@ -70,8 +91,8 @@ export function installPackages(w: World, guest: Guest, packages: string[]) {
   ];
   const update = [...apt, "-o", "APT::Update::Error-Mode=any", "update"];
   const install = [...apt, "install", "-y", "--no-install-recommends", ...packages];
-  command(guestCommand(w, guest, update), "", 180, { guest, phase: "apt update" });
-  command(guestCommand(w, guest, install), "", 360, { guest, phase: "apt install" });
+  await guestStep(guest, "apt update", guestCommand(w, guest, update), 180);
+  await guestStep(guest, "apt install", guestCommand(w, guest, install), 360);
 }
 export function script(w: World, guest: Guest, source: string, seconds = 30) {
   return exec(w, guest, ["bash", "-eu", "-o", "pipefail", "-s"], source, seconds);

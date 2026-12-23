@@ -32,6 +32,8 @@ export function bind(
   if (receipt.passed !== true) throw Error("proof did not pass");
   if (receipt.world !== w.id || receipt.topology !== w.topology || receipt.chart !== spec(w).chart)
     throw Error("receipt belongs to another world or chart");
+  if (!/^[0-9a-f]{64}$/.test(w.image_fingerprint) || receipt.image_fingerprint !== w.image_fingerprint)
+    throw Error("wrong guest image");
   for (const source of [receipt, w]) {
     if (
       source.build_sha !== build.build_sha ||
