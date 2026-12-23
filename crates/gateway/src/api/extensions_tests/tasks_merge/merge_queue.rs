@@ -587,28 +587,52 @@ async fn managed_draft_requires_all_objectives_and_the_live_head_even_with_auto_
         webhook::red_ci_node_order,
         Some(webhook::TRUSTED),
     );
-    app.scope(async ||{
-        let s=state(&app).await;
-        let task=webhook::red_ci_task(&s,&github).await;
-        managed_draft(task,HEAD,true).await;
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"]=json!(true);
-        db::sql("UPDATE task_handoffs SET receipt=json_remove(receipt,'$.objective_evidence') WHERE task_id=?1 AND commit_sha=?2")
-            .unwrap().bind(task).bind(HEAD).statement().await.unwrap();
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = webhook::red_ci_task(&s, &github).await;
+        managed_draft(task, HEAD, true).await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        db::sql(
+            "UPDATE task_handoffs
+            SET receipt=json_remove(receipt,'$.objective_evidence')
+            WHERE task_id=?1 AND commit_sha=?2",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(HEAD)
+        .statement()
+        .await
+        .unwrap();
         tick().await;
-        assert_eq!(github.lock().unwrap().ready_calls,0);
-        db::sql("UPDATE task_handoffs SET receipt=json_set(receipt,'$.objective_evidence',json(?3)) WHERE task_id=?1 AND commit_sha=?2")
-            .unwrap().bind(task).bind(HEAD).bind(json!([{"id":"tests","evidence":"Verified checkout"}]).to_string()).statement().await.unwrap();
-        github.lock().unwrap().push_after_checks=Some(MOVED);
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        db::sql(
+            "UPDATE task_handoffs
+            SET receipt=json_set(receipt,'$.objective_evidence',json(?3))
+            WHERE task_id=?1 AND commit_sha=?2",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(HEAD)
+        .bind(json!([{"id":"tests","evidence":"Verified checkout"}]).to_string())
+        .statement()
+        .await
+        .unwrap();
+        github.lock().unwrap().push_after_checks = Some(MOVED);
         tick().await;
-        assert_eq!(github.lock().unwrap().ready_calls,0);
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"]=json!(HEAD);
+        assert_eq!(github.lock().unwrap().ready_calls, 0);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(HEAD);
         tick().await;
         tick().await;
-        let gh=github.lock().unwrap();
-        assert_eq!(gh.ready_calls,1);
-        assert_eq!(gh.pulls[&61]["draft"],false);
+        assert_eq!(github.lock().unwrap().pulls[&61]["draft"], false);
+        // Keep a human's explicit conversion back to draft.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+        tick().await;
+        let gh = github.lock().unwrap();
+        assert_eq!(gh.ready_calls, 1);
+        assert_eq!(gh.pulls[&61]["draft"], true);
         assert!(gh.enqueues.is_empty() && gh.merges.is_empty());
-    }).await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -636,9 +660,9 @@ async fn hosted_evidence_requires_the_current_attempt_job_and_head() {
                 }],
             )
         };
-        assert!(read(MOVED, JOB).await.is_err());
-        assert!(read(HEAD, JOB + 1).await.is_err());
-        let report = read(HEAD, JOB).await.unwrap();
+        assert!(read(HEAD, JOB).await.is_err());
+        assert!(read(MOVED, JOB + 1).await.is_err());
+        let report = read(MOVED, JOB).await.unwrap();
         assert!(report.contains("attempt 1") && report.contains("verification passed"));
         assert!(!report.contains("syntheticprivatevalue"));
     })

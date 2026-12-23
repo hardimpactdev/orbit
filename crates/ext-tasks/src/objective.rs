@@ -165,7 +165,8 @@ pub(crate) fn convert(list: &[Value]) -> Option<Vec<TaskObjective>> {
                 directory: Some(directory.into()),
                 area: None,
                 verify_note,
-                requires_hosted_ci: false, checked: false,
+                requires_hosted_ci: false,
+                checked: false,
             })
         })
         .collect::<Option<Vec<_>>>()?;

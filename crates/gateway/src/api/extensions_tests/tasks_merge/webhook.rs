@@ -611,6 +611,8 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
             patch_project(&s, json!({"auto_merge": "off"})).await.0,
             StatusCode::OK
         );
+        db::sql("UPDATE tasks SET objectives=json_set(objectives,'$[0].requires_hosted_ci',json('true')) WHERE id=?1")
+            .unwrap().bind(task).statement().await.unwrap();
         let instances_before = db::sql("SELECT COUNT(*) FROM instances")
             .unwrap()
             .scalar::<i64>()
@@ -688,6 +690,10 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["status"], "running");
 
+        s.bus
+            .agent()
+            .unwrap()
+            .hold_kind(action::INSTANCE_SLEEP_FROZEN);
         // The implementer merges the pinned base; the check runs on the merge, then a fresh reviewer reviews it.
         observe(&s, instance, "implementer", json!({
             "candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Merged main"
@@ -699,7 +705,40 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         );
         let checks = runs(&s, action::INSTANCE_CHECK);
         assert_eq!(checks.len(), 1);
+        // The publication fails before it reaches GitHub. Only Resolve conflicts retries it.
+        let failed = flagged(&app, &s, task).await;
+        assert_eq!(failed["attention"]["reason"], "publish_failed", "{failed}");
+        let message = failed["attention"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("task:resolve-conflicts") && !message.contains("task:complete"),
+            "{message}"
+        );
+        park_refused(&app, task, instance).await;
+        accepted(&s, "push", &push, "ignored").await;
+
+        // The checked commit landed on the same pull request before Orbit recorded it: record it, push nothing.
+        {
+            let mut github = github.lock().unwrap();
+            let pull = github.pulls.get_mut(&61).unwrap();
+            pull["head"]["sha"] = json!(MOVED);
+            pull["mergeable"] = Value::Null;
+            github.failing_ci=false;
+            github.actions=vec![("verify","completed",Some("success"))];
+            github.logs.insert("verify",Ok("GITHUB_TOKEN=ghs_syntheticprivatevalue\nverified checkout".into()));
+        }
+        let (status, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        let recovered = settled(&app, id, task).await;
+        assert_eq!(recovered.result.unwrap()["outcome"], "already_published");
+        assert_eq!(runs(&s,rpc::kind::TASK_TURN).len(),1);
+        github.lock().unwrap().moved_green=true;
+        let queue=app.resolve::<dyn TaskMergeQueue>().await;
+        queue.task_published(task).await.unwrap();
         let review = runs(&s, rpc::kind::TASK_TURN).pop().unwrap();
+        let prompt=review["prompt"].as_str().unwrap();
+        assert!(prompt.contains("verified checkout") && prompt.contains("attempt 1"));
+        assert!(!prompt.contains("syntheticprivatevalue"));
         assert!(
             review["prompt"]
                 .as_str()
@@ -716,10 +755,6 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
                 .unwrap()
                 .starts_with("Reviewer agent")
         );
-        s.bus
-            .agent()
-            .unwrap()
-            .hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(
             &s,
             instance,
@@ -731,29 +766,15 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         )
         .await;
 
-        // The publication fails before it reaches GitHub. Only Resolve conflicts retries it.
-        let failed = flagged(&app, &s, task).await;
-        assert_eq!(failed["attention"]["reason"], "publish_failed", "{failed}");
-        let message = failed["attention"]["message"].as_str().unwrap();
-        assert!(
-            message.contains("task:resolve-conflicts") && !message.contains("task:complete"),
-            "{message}"
-        );
-        park_refused(&app, task, instance).await;
-        accepted(&s, "push", &push, "ignored").await;
+        // Repair never queues, merges or adds a task instance, even after republication with green CI.
 
-        // The approved commit landed on the same pull request before Orbit recorded it: record it, push nothing.
-        {
-            let mut github = github.lock().unwrap();
-            let pull = github.pulls.get_mut(&61).unwrap();
-            pull["head"]["sha"] = json!(MOVED);
-            pull["mergeable"] = Value::Null;
-        }
-        let (status, body) = call(&s, Method::POST, &path, None).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
-        let recovered = settled(&app, id, task).await;
-        assert_eq!(recovered.result.unwrap()["outcome"], "already_published");
+        accepted(
+            &s,
+            "check_suite",
+            &completed_check("check_suite", 61, MOVED),
+            "ignored",
+        )
+        .await;
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         let shown = &shown["data"];
         assert_eq!(
@@ -772,16 +793,7 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
             "{shown}"
         );
 
-        // Repair never queues, merges or adds a task instance, even after republication with green CI.
-        github.lock().unwrap().failing_ci = false;
-        github.lock().unwrap().moved_green = true;
-        accepted(
-            &s,
-            "check_suite",
-            &completed_check("check_suite", 61, MOVED),
-            "ignored",
-        )
-        .await;
+        assert_eq!(github.lock().unwrap().ready_calls,1);
         assert!(github.lock().unwrap().queued.is_empty());
         assert!(operations("tasks.pr_merge").await.is_empty());
         assert_eq!(
@@ -1263,12 +1275,20 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
         let feedback = conversation(61, 91, &format!("/fix {REQUEST} Also log it."));
         accepted(&s, "issue_comment", &feedback, "scheduled").await;
         let receipt = json!({"candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Checked the fix"});
+        s.bus.agent().unwrap().hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "implementer", receipt).await;
         let check = operations("tasks.check").await.remove(0);
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
+        flagged_publication(&app,&s,task).await;
+        park_refused(&app,task,instance).await;
+        landed_draft(task,&github).await;
+        let queue=app.resolve::<dyn TaskMergeQueue>().await;
+        queue.task_published(task).await.unwrap();
         observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
+        github.lock().unwrap().moved_green=true;
+        queue.task_published(task).await.unwrap();
         let work = repairs(&s, task).await;
         assert_eq!(work[0]["completed"], true);
         assert_eq!(work[1]["current"], true);
@@ -1702,12 +1722,20 @@ async fn two_feedback_deliveries_during_a_wake_are_both_recorded_and_run_in_orde
 
         // The first round ends: its delivery passes the check and its reviewer approves; the second round goes out.
         let receipt = json!({"candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Fixed"});
+        s.bus.agent().unwrap().hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "implementer", receipt).await;
         let check = operations("tasks.check").await.remove(0);
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
+        flagged_publication(&app,&s,task).await;
+        park_refused(&app,task,instance).await;
+        landed_draft(task,&github).await;
+        let queue=app.resolve::<dyn TaskMergeQueue>().await;
+        queue.task_published(task).await.unwrap();
         observe(&s, instance, "mcp:review:reviewer", json!({
             "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
+        github.lock().unwrap().moved_green=true;
+        queue.task_published(task).await.unwrap();
         let work = repairs(&s, task).await;
         assert_eq!(work[0]["completed"], true);
         let sent = prompts();

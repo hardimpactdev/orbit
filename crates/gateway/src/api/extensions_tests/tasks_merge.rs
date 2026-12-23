@@ -163,12 +163,12 @@ fn merge_app_with(
             }),
         )
         .route("/repositories/1/actions/runs/7", get(||async {Json(json!({
-          "id":7,"run_attempt":1,"repository":{"id":1},"workflow_id":2,"head_sha":HEAD,
+          "id":7,"run_attempt":1,"repository":{"id":1},"workflow_id":2,"head_sha":MOVED,
           "event":"pull_request","status":"completed","conclusion":"success",
           "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:01:00Z"
         }))}))
         .route("/repositories/1/actions/runs/7/attempts/1/jobs", get(||async {Json(json!({
-          "total_count":1,"jobs":[{"id":JOB,"run_id":7,"run_attempt":1,"name":"verify","head_sha":HEAD,
+          "total_count":1,"jobs":[{"id":JOB,"run_id":7,"run_attempt":1,"name":"verify","head_sha":MOVED,
           "status":"completed","conclusion":"success","created_at":"2026-01-01T00:00:00Z"}]
         }))}))
         .route("/repositories/1/actions/jobs/{job}/logs", get(job_log))

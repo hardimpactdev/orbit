@@ -291,6 +291,9 @@ pub(crate) struct Draft {
     pub needs_evidence: bool,
     pub ci: Option<bool>,
     pub reviewed: bool,
+    /// Once Ready, a human converting the PR back to draft is an explicit hold.
+    #[serde(default)]
+    pub ready: bool,
 }
 
 impl ReviewRounds {
@@ -1210,6 +1213,18 @@ async fn prepare_start(task: i64) -> HostResult<bool> {
                 active.handoffs.clear();
                 active.queue_prompt(prompt(&group, &instruction, &facts));
                 store::state(active.id, AgentState::Working).await?;
+                if let Some(draft) = &mut workflow.review.draft {
+                    // A retry builds a new prompt. Re-read hosted evidence for this
+                    // head and attempt before dispatching it.
+                    if active.candidate.as_ref() != Some(&draft.head) || draft.reviewed {
+                        return Err(stale_check());
+                    }
+                    draft.needs_evidence = crate::objective::require(group.objectives.as_deref())?
+                        .iter()
+                        .any(|o| o.requires_hosted_ci);
+                    draft.ci = None;
+                    recompute_attention(task).await?;
+                }
                 store::save(task, &workflow).await?;
                 return Ok(true);
             }
@@ -1363,7 +1378,7 @@ pub(crate) async fn start(
         return Ok(());
     }
     let resumed = resume(host, task).await;
-    if retry {
+    if retry || draft(task).await?.is_some_and(|d| d.needs_evidence) {
         publish::follow_up(Arc::clone(host), task, &resumed);
     }
     resumed
@@ -2986,6 +3001,7 @@ pub(crate) async fn published(task: i64, head: &Commit) -> HostResult<()> {
             needs_evidence: items.iter().any(|o| o.requires_hosted_ci),
             ci: None,
             reviewed: false,
+            ready: false,
         });
         return store::save(task, &workflow).await;
     }
@@ -2994,6 +3010,23 @@ pub(crate) async fn published(task: i64, head: &Commit) -> HostResult<()> {
 
 pub(crate) async fn draft(task: i64) -> HostResult<Option<Draft>> {
     Ok(store::workflow(task).await?.and_then(|w| w.review.draft))
+}
+
+/// Record Ready only after GitHub confirms the exact approved head.
+pub(crate) async fn ready(task: i64, head: &Commit) -> HostResult<()> {
+    let Some(mut workflow) = store::workflow(task).await? else {
+        return Err(stale_check());
+    };
+    let Some(draft) = workflow
+        .review
+        .draft
+        .as_mut()
+        .filter(|d| d.head == *head && d.reviewed && d.ci == Some(true))
+    else {
+        return Err(stale_check());
+    };
+    draft.ready = true;
+    store::save(task, &workflow).await
 }
 
 /// Caller holds the task lock. Save the observation before sending the reviewer.
@@ -3093,7 +3126,10 @@ pub(crate) async fn join(task: i64, head: &Commit, red: Option<&str>) -> HostRes
         let mut brief = red.unwrap_or_default().to_owned();
         if !verdict.findings().is_empty() {
             brief.push('\n');
-            brief.push_str(&findings_prompt(head, verdict.findings()));
+            brief.push_str(&orbit_redact::redact_credentials(&findings_prompt(
+                head,
+                verdict.findings(),
+            )));
         }
         if feedback::red_rounds(task).await? >= POST_PUBLISH_LIMIT {
             tasks_store::flag(
@@ -3610,6 +3646,10 @@ pub(crate) async fn retry_stalled_turn(host: &Arc<dyn Host>, task: i64) -> HostR
         return Ok(());
     }
     if !wake::ready(&**host, task).await? {
+        return Ok(());
+    }
+    if draft(task).await?.is_some_and(|d| d.needs_evidence) {
+        publish::follow_up(Arc::clone(host), task, &Ok(()));
         return Ok(());
     }
     dispatch_with_host(host, task).await

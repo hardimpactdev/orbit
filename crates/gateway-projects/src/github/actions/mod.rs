@@ -804,6 +804,7 @@ pub async fn review_evidence(
     }
     let mut report = String::new();
     let mut tails = Vec::new();
+    let mut observed = Vec::new();
     for (id, checks) in runs {
         let run = client
             .run(i64::try_from(id).map_err(|_| ReadError::Unavailable)?)
@@ -815,14 +816,20 @@ pub async fn review_evidence(
             return Err(ReadError::Unavailable);
         }
         let jobs = client.jobs(run.id, run.attempt).await?;
-        if jobs.iter().any(|j| {
-            j.head_sha != head
-                || j.status != Status::Completed
-                || matches!(j.conclusion, None | Some(Conclusion::Unknown))
-        }) {
+        if jobs.len() != checks.len()
+            || jobs.iter().any(|j| {
+                j.head_sha != head
+                    || j.status != Status::Completed
+                    || matches!(j.conclusion, None | Some(Conclusion::Unknown))
+            })
+        {
             return Err(ReadError::Unavailable);
         }
+        let mut seen = HashSet::new();
         for check in checks {
+            if !seen.insert(check.job) {
+                return Err(ReadError::Unavailable);
+            }
             let job = jobs
                 .iter()
                 .find(|j| u64::try_from(j.id) == Ok(check.job))
@@ -845,17 +852,20 @@ pub async fn review_evidence(
                 tails.push((conclusion == Conclusion::Success, job.id));
             }
         }
-        if client.run(run.id).await? != run {
-            return Err(ReadError::Unavailable);
-        }
+        observed.push(run);
     }
     tails.sort_unstable();
     for (_, id) in tails.into_iter().take(3) {
-        if let Ok(tail) = client.job_log_tail(id, 3072).await {
-            let _ = writeln!(report, "| Job {id} log tail");
-            for line in tail.lines() {
-                let _ = writeln!(report, "| {line}");
-            }
+        let tail = client.job_log_tail(id, 3072).await?;
+        let _ = writeln!(report, "| Job {id} log tail");
+        for line in tail.lines() {
+            let _ = writeln!(report, "| {line}");
+        }
+    }
+    // A rerun during the jobs or log reads invalidates the entire report.
+    for run in observed {
+        if client.run(run.id).await? != run {
+            return Err(ReadError::Unavailable);
         }
     }
     Ok(report)

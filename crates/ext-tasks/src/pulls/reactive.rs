@@ -485,7 +485,7 @@ async fn candidate(
         return Ok(None);
     }
     super::check_direct_merge_base(&**host, project, pull).await?;
-    if !draft.needs_evidence && !draft.reviewed {
+    if !draft.needs_evidence && !draft.reviewed && crate::workflow::dispatch_pending(task).await? {
         let _lock = host.lock(TASKS, &task.to_string()).await?;
         if crate::workflow::draft(task).await?.as_ref() == Some(draft)
             && crate::tasks::find(task).await?.attention.is_none()
@@ -580,9 +580,9 @@ async fn candidate(
         }
         return Err(refusal);
     }
-    super::change_draft(repository, &live, false)
-        .await
-        .map(Some)
+    let ready = super::change_draft(repository, &live, false).await?;
+    crate::workflow::ready(task, head).await?;
+    Ok(Some(ready))
 }
 
 async fn reconcile_task(
@@ -635,7 +635,7 @@ async fn reconcile_task(
     }
 
     let pull = if let Some(draft) = crate::workflow::draft(task).await?
-        && (pull.draft || !draft.reviewed || crate::tasks::find(task).await?.status == "reviewing")
+        && !draft.ready
     {
         let Some(ready) = candidate(host, &**reviews, repository, task, &pull, &draft).await?
         else {
