@@ -349,7 +349,7 @@ async fn task_status_and_merge_behaviour_without_a_hook(_app: Application) {
     assert_eq!(outcome(&fake, group.id).await, published_outcome(group.id));
 }
 
-#[laravel::test(app=hooked)]
+#[laravel::test(app = hooked)]
 async fn local_check_exports_and_pushes_before_the_fresh_reviewer(_app: Application) {
     let group = task_with_instance().await;
     let task = group.id;
@@ -382,4 +382,53 @@ async fn local_check_exports_and_pushes_before_the_fresh_reviewer(_app: Applicat
     assert!(approved_review(task).await.unwrap().is_none());
     publish::release(&fake.host(), task).await.unwrap();
     assert_eq!(fake.calls().len(), 4);
+}
+
+#[laravel::test(app = hooked)]
+async fn failed_project_or_objective_check_never_exports_or_starts_review(_app: Application) {
+    let mut group = task_with_instance().await;
+    let task = group.id;
+    let objective = &mut group.objectives.as_mut().unwrap()[0];
+    objective.verify_command = Some("test -f cart".into());
+    objective.directory = Some(".".into());
+    tasks_store::save(&group, Utc::now()).await.unwrap();
+    let first = queue(&group, Role::Implementer, None, "Implement")
+        .await
+        .unwrap();
+    store::save(task, &first).await.unwrap();
+    let fake = fake("awake").await;
+    for (run, sha, project, objective, status) in [
+        ("project", HEAD, 1, 0, "passed"),
+        ("objective", NEWER, 0, 1, "failed"),
+    ] {
+        let head = commit(sha);
+        crate::workflow::review_guard_tests::deliver(task, run, &head).await;
+        let pending = pending_check(task).await.unwrap().unwrap();
+        let checked = serde_json::from_value(json!({
+            "exit_code":project, "project_exit_code":project, "output":"checked",
+            "objective_results":[{"id":"test","status":status,"exit_code":objective,"output":"checked","seconds":0.1}]
+        })).unwrap();
+        let (failure, _) = tasks::transaction(settle_and_record(
+            task,
+            pending.handoff_id,
+            head,
+            task_checks::Run {
+                kind: task_checks::Kind::Command,
+                refusal: None,
+            },
+            Ok(checked),
+        ))
+        .await
+        .unwrap();
+        assert!(failure.is_some());
+        assert!(!should_publish(task).await.unwrap());
+        publish::release(&fake.host(), task).await.unwrap();
+        assert!(fake.calls().is_empty());
+        assert!(publish::pull_request(task).await.unwrap().is_none());
+        assert!(
+            crate::workflow::review_guard_tests::implementer_prompt(task)
+                .await
+                .contains("Fix the failure")
+        );
+    }
 }

@@ -801,7 +801,7 @@ async fn checked(task: i64, n: &str, commit: &Commit) {
         "round {n}: the check passes"
     );
 }
-#[laravel::test(app=app)]
+#[laravel::test(app = app)]
 async fn task_review_boundary_recovery_fences_unrestricted_reviewer(_app: Application) {
     let task = group_task().await.id;
     checked(task, "1", &sha(1)).await;
@@ -925,7 +925,7 @@ async fn publication_tests_join_both_orders_once_and_stop_after_two_repairs(_app
     assert!(approved_review(task).await.unwrap().is_none());
 }
 
-#[laravel::test(app=app)]
+#[laravel::test(app = app)]
 async fn historical_blocked_receipt_is_visible_but_cannot_approve_or_be_written(_app: Application) {
     let task = group_task().await.id;
     let head = sha(1);
