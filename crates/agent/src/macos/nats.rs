@@ -2019,6 +2019,31 @@ mod tests {
     }
 
     #[test]
+    fn host_remote_control_drop_requires_durable_storage_only_for_unscoped_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = ctx();
+        ctx.remote_control = Arc::new(super::super::host_remote_control::Supervisor::new(
+            dir.path(),
+            "mac",
+            Arc::default(),
+        ));
+        let drop_order = |params| dispatch_order(&ctx, action::REMOTE_CONTROL_DROP_PEER, &params);
+        let peer = "10.44.0.10";
+        assert!(drop_order(json!({"peer_ip":peer})).ok);
+        // Keep the live supervisor and make atomic publication fail.
+        let file = dir.path().join("host-remote-control-refusals.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(file).unwrap();
+        assert!(drop_order(json!({"peer_ip":peer,"instance_id":7})).ok);
+        let failed = drop_order(json!({"peer_ip":peer}));
+        assert!(!failed.ok);
+        assert_eq!(
+            failed.error_code.as_deref(),
+            Some("remote_control.revocation_failed")
+        );
+    }
+
+    #[test]
     fn host_remote_control_status_refreshes_cached_node_state() {
         use orbit_proto::state::NodeRemoteControlStatus::{NeedsPermissions, NotRunning, Ready};
         let ctx = ctx();

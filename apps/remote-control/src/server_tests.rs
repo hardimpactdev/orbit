@@ -1391,7 +1391,7 @@ async fn udp_close_revoke_and_disable_cancel_video_and_resends() {
 use orbit_proto::host_link::{self, Command};
 use tokio::net::UnixStream;
 
-async fn technician(server: &Harness) -> (UnixStream, UnixListener) {
+fn technician_listener(server: &Harness) -> UnixListener {
     let path = server.socket_path().with_file_name("tech.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let service = server.service.clone();
@@ -1406,11 +1406,20 @@ async fn technician(server: &Harness) -> (UnixStream, UnixListener) {
             })
             .await;
     });
+    listener
+}
+
+async fn technician(server: &Harness) -> (UnixStream, UnixListener) {
+    let listener = technician_listener(server);
     (activate(server, &listener).await, listener)
 }
 
 async fn activate(server: &Harness, listener: &UnixListener) -> UnixStream {
-    let (mut technician, _) = listener.accept().await.unwrap();
+    let (technician, _) = listener.accept().await.unwrap();
+    send_activation(server, technician).await
+}
+
+async fn send_activation(server: &Harness, mut technician: UnixStream) -> UnixStream {
     let identity = server.service.snapshot.borrow().identity().unwrap();
     host_link::write(&mut technician, &Command::Activate { identity })
         .await
@@ -1451,6 +1460,29 @@ async fn host_and_vm_reject_each_others_tokens_and_host_checks_the_signed_source
     assert_eq!(refusal(host.open(Some(&host.token())).await).await.0, 401);
     assert_eq!(close_code(&mut replacement).await, CLOSE_REVOKED);
     assert_eq!(refusal(host.open(Some(&host.token())).await).await.0, 401);
+}
+
+#[tokio::test]
+async fn host_first_activation_honors_an_offline_revocation_before_an_unused_token() {
+    let host = start_in_mode(READY, true).await;
+    let _helper = FakeHelper::listen(&host.socket_path());
+    let unused = host.token();
+    let listener = technician_listener(&host);
+    let (mut link, _) = listener.accept().await.unwrap();
+    host_link::write(
+        &mut link,
+        &Command::DropPeer {
+            peer_ip: READY.peer.parse().unwrap(),
+            remaining_ms: 60_000,
+        },
+    )
+    .await
+    .unwrap();
+    let _link = send_activation(&host, link).await;
+    assert_eq!(
+        refusal(host.open(Some(&unused)).await).await,
+        (401, "wrong_peer".into())
+    );
 }
 
 #[tokio::test]

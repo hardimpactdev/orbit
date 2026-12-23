@@ -28,7 +28,7 @@ Both modes serve `GET /screen/ws` and `GET /.well-known/remote-control`. They sh
 
 ### Mac host
 
-Enable `remote_control` on a managed Mac and run `node:converge`. The Technician waits for the signed app and a logged-in console user. It writes `hub.pub` and `node.json` with mode 0600 under `~/.orbit/remote-control/`, then runs `install --host` in that user’s GUI session. An update reloads both LaunchAgents. Opting out and converging unloads the jobs and removes their plists and `node.json`. The bundle stays installed.
+Enable `remote_control` on a managed Mac and run `node:converge`. The Technician waits for the signed app and a logged-in console user. It writes `hub.pub` and `node.json` with mode 0600 under `~/.orbit/remote-control/`, then runs `install --host` in that user’s GUI session. An update reloads both LaunchAgents. Opting out and converging unloads the jobs and removes their plists and `node.json`. If the setup record is missing, cleanup waits for a console user. The Technician reports the off setting only after cleanup succeeds. The bundle stays installed.
 
 An example `node.json` for a host on the fleet network follows.
 
@@ -40,7 +40,7 @@ An example `node.json` for a host on the fleet network follows.
 - Only a v2 Hub token for this node works. The TCP peer must be in the configured WireGuard network and match the signed viewer `wireguard_ip`. Only this address can use the UDP offer. VM tokens work only in a VM.
 - The host switch is `~/.orbit/remote-control/screen.json`. First install creates it with `{"enabled":true}`. Reinstall preserves the switch. The helper uses `screen.sock` and answers permission probes on `status.sock` in the same folder. A host ignores socket overrides.
 - The service connects to the root Technician at `/var/run/orbit-remote-control.sock`. The Technician checks the console UID and validates the connecting process’s audit token against the delivered Developer ID team and bundle identifier. The [local link](../../crates/proto/src/host_link.rs) carries readiness and revocations. Video goes directly to the viewer.
-- Losing the link immediately ends the viewer and blocks new admissions. The service retries every 250 ms. After a disconnect, only tokens issued after reconnection work. An unscoped `remote_control.drop_peer` ends that viewer’s TCP and UDP session and blocks its address for 70 seconds. The Technician replays outstanding blocks before reconnecting. An order naming an Instance affects only that VM.
+- Losing the link immediately ends the viewer and blocks new admissions. The service retries every 250 ms. After a disconnect, only tokens issued after reconnection work. An unscoped `remote_control.drop_peer` ends that viewer’s TCP and UDP session and blocks its address for 70 seconds. The Technician saves the deadline before acknowledging the order, even while the app is offline. It replays the remaining time before each activation, including after a restart. An order naming an Instance affects only that VM.
 - The node reports `ready` when the service is listening, the switch is on, the helper answers and all three permissions are granted. A missing grant produces `needs_permissions`. An unavailable service or helper produces `not_running`.
 
 ### VM guest

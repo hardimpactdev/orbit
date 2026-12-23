@@ -13,6 +13,15 @@ fn enabled() -> Desired {
 
 #[test]
 fn host_remote_control_setup_update_restart_and_opt_out_preserve_factory() {
+    check_host_install_and_cleanup(false);
+}
+
+#[test]
+fn host_remote_control_losing_persisted_identity_deactivates_the_link() {
+    check_host_install_and_cleanup(true);
+}
+
+fn check_host_install_and_cleanup(lose_setup: bool) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("user");
     let agents = home.join("Library/LaunchAgents");
@@ -93,10 +102,23 @@ fn host_remote_control_setup_update_restart_and_opt_out_preserve_factory() {
         .unwrap();
     assert_eq!(restart.digest(), Some(enabled().digest));
     assert_eq!(restart.active.borrow().as_ref().unwrap().uid, 501);
+    if lose_setup {
+        restart.report(Some(Status::Ready));
+        fs::remove_file(&restart.path).unwrap();
+        restart
+            .apply(None, Some(501), |_| panic!("no setup"), execute)
+            .unwrap();
+        assert!(restart.active.borrow().is_none());
+        assert_eq!(restart.digest(), None);
+        assert_eq!(restart.status(), Some(Status::NotRunning));
+    }
     let off = Desired::parse("mini", &json!({"settings":{"remote_control":false}})).unwrap();
+    // With intact state the Technician can clean up even after logout.
+    let console = lose_setup.then_some(501);
     restart
-        .apply(Some(off), None, |_| panic!("off"), execute)
+        .apply(Some(off.clone()), console, |_| panic!("off"), execute)
         .unwrap();
+    assert_eq!(restart.digest(), Some(off.digest));
     assert!(restart.active.borrow().is_none());
     assert!(!node.exists());
     for label in labels {
@@ -110,25 +132,55 @@ fn host_remote_control_setup_update_restart_and_opt_out_preserve_factory() {
 }
 
 #[test]
-fn host_remote_control_losing_persisted_identity_deactivates_the_link() {
+fn host_remote_control_pending_opt_out_survives_logout_and_cleanup_failure() {
     let dir = tempfile::tempdir().unwrap();
-    let supervisor = Supervisor::new(dir.path(), "mini", Arc::default());
-    let apply = |order| {
-        supervisor.apply(
-            order,
-            Some(501),
-            |_| Some((dir.path().to_owned(), "v1".into())),
-            |_, _| Ok(()),
-        )
-    };
-    apply(Some(enabled())).unwrap();
-    assert!(supervisor.active.borrow().is_some());
-    supervisor.report(Some(Status::Ready));
-    fs::remove_file(&supervisor.path).unwrap();
-    apply(None).unwrap();
-    assert!(supervisor.active.borrow().is_none());
+    let create = || Supervisor::new(dir.path(), "mini", Arc::default());
+    let off = Desired::parse("mini", &json!({"settings":{"remote_control":false}})).unwrap();
+    let supervisor = create();
+    assert!(
+        supervisor
+            .apply(
+                Some(off.clone()),
+                None,
+                |_| panic!("off"),
+                |_, _| panic!("no user")
+            )
+            .is_err()
+    );
     assert_eq!(supervisor.digest(), None);
-    assert_eq!(supervisor.status(), Some(Status::NotRunning));
+    let restart = create();
+    assert!(
+        restart
+            .apply(
+                None,
+                Some(501),
+                |_| panic!("off"),
+                |uid, job| {
+                    assert_eq!(uid, 501);
+                    assert!(matches!(job, Job::Remove));
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(restart.digest(), None);
+    let retry = create();
+    let mut cleaned = false;
+    retry
+        .apply(
+            None,
+            None,
+            |_| panic!("off"),
+            |uid, job| {
+                assert_eq!(uid, 501);
+                assert!(matches!(job, Job::Remove));
+                cleaned = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(cleaned);
+    assert_eq!(retry.digest(), Some(off.digest));
 }
 
 #[test]
@@ -142,7 +194,8 @@ fn host_remote_control_requires_console_uid_and_remote_control_signature() {
 
 #[tokio::test(start_paused = true)]
 async fn host_remote_control_readiness_and_only_unscoped_revocations_cross_the_link() {
-    let supervisor = Supervisor::default();
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = Supervisor::new(dir.path(), "mini", Arc::default());
     let routes = vmpal::Routes::new(Box::new(|_| Err("no routes".into())));
     let peer = "10.44.0.10";
     let drop_order = |params| {
@@ -182,6 +235,77 @@ async fn host_remote_control_readiness_and_only_unscoped_revocations_cross_the_l
         } => {}
         _ = supervisor.session(server, active) => panic!("premature disconnect"),
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_remote_control_restart_replays_offline_drop_before_first_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let create = || Supervisor::new(dir.path(), "mini", Arc::default());
+    let routes = vmpal::Routes::new(Box::new(|_| Err("no routes".into())));
+    let peer = "10.44.0.10";
+    let supervisor = create();
+    vmpal::drop_peer_with_host(&routes, &json!({"peer_ip":peer}), |ip| {
+        supervisor.drop_peer(ip)
+    })
+    .unwrap();
+    let file = &supervisor.refusal_path;
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let saved: HashMap<Ipv4Addr, SystemTime> =
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    let until = saved[&peer.parse::<Ipv4Addr>().unwrap()];
+    drop(supervisor);
+
+    let restart = create();
+    let before = SystemTime::now();
+    restart
+        .apply(
+            Some(enabled()),
+            Some(501),
+            |_| Some((dir.path().to_owned(), "v1".into())),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+    let active = restart.active.borrow().clone().unwrap();
+    let after = SystemTime::now();
+    let (server, mut app) = UnixStream::pair().unwrap();
+    tokio::select! {
+        () = async {
+            let Command::DropPeer { peer_ip, remaining_ms } = host_link::read(&mut app).await.unwrap() else {
+                panic!("activated before replaying refusal");
+            };
+            assert_eq!(peer_ip.to_string(), peer);
+            let remaining = Duration::from_millis(remaining_ms);
+            assert!(remaining >= until.duration_since(after).unwrap());
+            assert!(remaining <= until.duration_since(before).unwrap() + Duration::from_millis(1));
+            assert!(matches!(host_link::read(&mut app).await.unwrap(), Command::Activate{..}));
+        } => {}
+        _ = restart.session(server, active) => panic!("premature disconnect"),
+    }
+}
+
+#[test]
+fn host_remote_control_restore_rejects_corruption_and_skips_expired_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let supervisor = Supervisor::new(dir.path(), "mini", Arc::default());
+    let path = &supervisor.refusal_path;
+    let apply = |order| {
+        supervisor.apply(
+            order,
+            Some(501),
+            |_| Some((dir.path().to_owned(), "v1".into())),
+            |_, _| Ok(()),
+        )
+    };
+    fs::write(path, b"{").unwrap();
+    assert!(apply(Some(enabled())).is_err());
+    assert!(supervisor.active.borrow().is_none());
+    assert!(supervisor.drop_peer("10.44.0.4".parse().unwrap()).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"{");
+    let expired = json!({"10.44.0.10": SystemTime::UNIX_EPOCH});
+    fs::write(path, serde_json::to_vec(&expired).unwrap()).unwrap();
+    apply(None).unwrap();
+    assert!(supervisor.active.borrow().is_some());
+    assert!(supervisor.refusals.borrow().is_empty());
 }
 
 #[cfg(target_os = "macos")]

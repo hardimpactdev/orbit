@@ -12,7 +12,7 @@ use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use orbit_proto::{
@@ -70,6 +70,10 @@ struct Saved {
     /// Keep the previous owner through logout and partial cleanup.
     owner: Option<u32>,
     installed: Option<String>,
+    /// An off order arrived without a setup record. Wait for a console user
+    /// before claiming cleanup, even across a Technician restart.
+    #[serde(default)]
+    recover_owner: bool,
 }
 
 #[derive(Clone)]
@@ -87,6 +91,8 @@ pub(crate) struct Supervisor {
     digest: watch::Sender<Option<String>>,
     status: watch::Sender<Option<Status>>,
     changed: Arc<Notify>,
+    refusal_path: PathBuf,
+    refusals_loaded: Mutex<bool>,
     refusals: watch::Sender<HashMap<Ipv4Addr, Instant>>,
 }
 
@@ -94,6 +100,7 @@ impl Supervisor {
     pub(super) fn new(dir: &Path, node: &str, changed: Arc<Notify>) -> Self {
         Self {
             path: dir.join("host-remote-control.json"),
+            refusal_path: dir.join("host-remote-control-refusals.json"),
             node: node.into(),
             changed,
             ..Self::default()
@@ -137,7 +144,10 @@ impl Supervisor {
             .map_err(|_| io::Error::other("setup interrupted"))?;
         let saved = fs::read(&self.path)
             .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).map_err(io::Error::other));
-        if order.is_some() || (saved.is_err() && self.active.borrow().is_some()) {
+        if order.is_some()
+            || (saved.is_err()
+                && (self.active.borrow().is_some() || self.digest.borrow().is_some()))
+        {
             self.active.send_replace(None);
             self.digest.send_replace(None);
             self.report(Some(Status::NotRunning));
@@ -145,15 +155,28 @@ impl Supervisor {
         let mut saved = match saved {
             Ok(saved) => saved,
             Err(e) if e.kind() == io::ErrorKind::NotFound && order.is_none() => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Saved::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Saved {
+                recover_owner: true,
+                ..Saved::default()
+            },
             Err(e) => return Err(e),
         };
         if let Some(desired) = order {
+            if desired.identity.is_some() {
+                saved.recover_owner = false;
+            }
             saved.desired = desired;
             saved.installed = None;
             self.save(&saved)?;
         }
         let console = console.filter(|uid| *uid != 0);
+        if saved.recover_owner {
+            saved.owner = Some(console.ok_or_else(|| {
+                io::Error::other("waiting for console user to recover Remote Control cleanup")
+            })?);
+            saved.recover_owner = false;
+            self.save(&saved)?;
+        }
         if let Some(owner) = saved.owner
             && (saved.desired.identity.is_none() || console.is_some_and(|uid| uid != owner))
         {
@@ -191,6 +214,7 @@ impl Supervisor {
             }
             if self.active.borrow().is_none() {
                 self.report(Some(Status::NotRunning));
+                self.sync_refusals(None)?;
                 self.active.send_replace(Some(Active {
                     uid,
                     identity: identity.clone(),
@@ -221,12 +245,52 @@ impl Supervisor {
         )
     }
 
-    pub(super) fn drop_peer(&self, peer: Ipv4Addr) {
+    pub(super) fn drop_peer(&self, peer: Ipv4Addr) -> io::Result<()> {
+        self.sync_refusals(Some(peer))
+    }
+
+    /// The first activation and any earlier orders share one restore. Serialize
+    /// writes separately from setup so revocation never waits for launchctl.
+    fn sync_refusals(&self, peer: Option<Ipv4Addr>) -> io::Result<()> {
+        let mut loaded = self
+            .refusals_loaded
+            .lock()
+            .map_err(|_| io::Error::other("interrupted Remote Control revocation"))?;
+        let lifetime = Duration::from_secs(DROP_REFUSAL_SECS as u64);
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        if !*loaded {
+            let saved: HashMap<Ipv4Addr, SystemTime> = match fs::read(&self.refusal_path) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => HashMap::new(),
+                Err(e) => return Err(e),
+            };
+            // Only the persisted deadlines need wall time. Use the monotonic
+            // clock for enforcement and replay for the rest of this process.
+            self.refusals.send_replace(
+                saved
+                    .into_iter()
+                    .filter_map(|(ip, until)| {
+                        let left = until.duration_since(wall).ok()?;
+                        (!left.is_zero()).then_some((ip, now + left.min(lifetime)))
+                    })
+                    .collect(),
+            );
+            *loaded = true;
+        }
+        let Some(peer) = peer else { return Ok(()) };
+        // End a live session immediately, even if persisting the order fails.
         self.refusals.send_modify(|peers| {
-            let now = Instant::now();
             peers.retain(|_, until| *until > now);
-            peers.insert(peer, now + Duration::from_secs(DROP_REFUSAL_SECS as u64));
+            peers.insert(peer, now + lifetime);
         });
+        let saved: HashMap<_, _> = self
+            .refusals
+            .borrow()
+            .iter()
+            .map(|(&ip, &until)| (ip, wall + until.duration_since(now)))
+            .collect();
+        orbit_atomic_file::publish_file(&self.refusal_path, &serde_json::to_vec(&saved)?, 0o600)
     }
 
     async fn session(&self, mut stream: UnixStream, active: Active) -> io::Result<()> {
