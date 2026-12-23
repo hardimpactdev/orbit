@@ -608,20 +608,16 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(settled(&app, unchanged.id, task).await.status, db::Status::Failed);
         assert!(webhook::runs(&s, action::INSTANCE_CHECK).is_empty());
 
+        // A passing check attempts publication. Hold the resulting park until it can be observed.
+        let agent = s.bus.agent().unwrap();
+        let sleeps = || webhook::runs(&s, action::INSTANCE_SLEEP_FROZEN).len();
+        assert_eq!(sleeps(), 0);
+        agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "implementer", json!({
             "candidate_commit": MOVED, "check_results": [], "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verification_summary": "Merged main"
         })).await;
         let check = operations("tasks.check").await.into_iter().find(|op| op.id != unchanged.id).unwrap();
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
-        // The approval publishes, and the failed publication parks the task under its task lock. The node holds that
-        // freeze-only sleep, so the park is known to have started before any retry.
-        let agent = s.bus.agent().unwrap();
-        let sleeps = || webhook::runs(&s, action::INSTANCE_SLEEP_FROZEN).len();
-        assert_eq!(sleeps(), 0);
-        agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
-        observe(&s, instance, "mcp:review:reviewer", json!({
-            "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Merge main", "body": "Reviewed"
-        })).await;
         flagged_publication(&app, &s, task).await;
         park_refused(&app, task, instance).await;
         let turns = webhook::runs(&s, rpc::kind::TASK_TURN).len();
@@ -662,8 +658,15 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let done = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
         assert_eq!(done.result.unwrap()["outcome"], "already_published");
+        assert_eq!(webhook::runs(&s,rpc::kind::TASK_TURN).len(),turns+1);
+        observe(&s, instance, "mcp:review:reviewer", json!({
+            "commit": MOVED, "objective_evidence":[{"id":"tests","evidence":"Checked changes"}],"verdict": "approved", "blocking_findings": [], "title": "Merge main", "body": "Reviewed"
+        })).await;
         // The round is complete: the next request asks GitHub about the new head.
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(true);
+        github.lock().unwrap().moved_green=true;
+        app.resolve::<dyn TaskMergeQueue>().await.task_published(task).await.unwrap();
+        assert_eq!(github.lock().unwrap().ready_calls,1);
         refused(&s, task, "tasks.no_conflict").await;
         let rounds: i64 = db::sql("SELECT COUNT(*) FROM task_conflict_rounds WHERE completed_at IS NOT NULL")
             .unwrap().scalar().await.unwrap().unwrap();

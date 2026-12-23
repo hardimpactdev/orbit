@@ -559,13 +559,7 @@ async fn eligible(
     cached: Option<&Ci>,
 ) -> HostResult<Commit> {
     let head = Commit::parse(&pull.head.sha).ok_or_else(|| github_error(Error::Response))?;
-    if reviews
-        .merge_target(task)
-        .await?
-        .and_then(|target| target.pull_request)
-        .is_some_and(|pr| pr.number != pull.number || pr.commit != head)
-        || !reviews.approved(task, &head).await?
-    {
+    if !reviews.approved(task, &head).await? {
         return Err(Refusal::conflict(
             "tasks.pr_merge.review_required",
             "The task has no approved review receipt for the pull request head.",
@@ -586,6 +580,19 @@ async fn eligible(
     };
     if !green {
         return Err(ci_not_green());
+    }
+    // A previous approval of a different revision must never admit a head
+    // that moved independently of this task's publication.
+    if reviews
+        .merge_target(task)
+        .await?
+        .and_then(|target| target.pull_request)
+        .is_some_and(|pr| pr.number != pull.number || pr.commit != head)
+    {
+        return Err(Refusal::conflict(
+            "tasks.pr_merge.review_required",
+            "The approved revision is not the task's current publication.",
+        ));
     }
     Ok(head)
 }
