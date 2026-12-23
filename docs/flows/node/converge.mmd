@@ -150,7 +150,7 @@ sequenceDiagram
         alt Busy or uncertain process, endpoint or turn activity
           %% path: host-station-deferred
           Note over N: Keep the running service and defer until a later pass
-          %%> - After admitting an order, Hub schedules a follow-up even in webhook mode. It retries with backoff until the service is current. Provider refresh uses the same service address and idle check before restarting. A new turn can start after this check.
+          %%> - After admitting an order, Hub schedules a follow-up even in webhook mode. If an online node first identifies its healthy host service or reports it again after an unreadable observation, Hub stores the report and wakes rollout. Retries respect backoff. Unchanged reports leave rollout idle. Provider refresh uses the same service address and idle check before restarting. A new turn can start after this check.
         else Idle and still the same process
           Note over N: Switch the host link and try-restart conn-server.service
           alt Restart, process identity or health check fails

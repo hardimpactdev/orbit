@@ -1020,7 +1020,20 @@ async fn record_state(
         && previous
             .as_ref()
             .is_none_or(|before| before.vm_templates != observed.vm_templates);
-    if state.node_states.record(observed, at) && queue_events {
+    let change = state.node_states.record_report(observed, at);
+    // The online wake may have run before the first usable host report, or
+    // rollout may have gone idle while the unit was unreadable. In webhook
+    // mode there is no periodic pass. Wake only after publishing the new state.
+    if queue_events
+        && change.host_became_available
+        && node.agent
+        && node.platform == "linux"
+        && state.presence.is_online(&node.name)
+        && let Some(wake) = state.hooks.wake_fleet_rollout
+    {
+        wake().await;
+    }
+    if change.changed && queue_events {
         if templates_changed
             && let Err(error) = crate::extensions::vm_capacity_raised(&node.name).await
         {
@@ -2153,6 +2166,86 @@ mod tests {
         let cfg = bucket_config("orbit_node_state");
         assert_eq!(cfg.max_age, Duration::ZERO);
         assert_eq!(cfg.max_messages_per_subject, 1);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn host_station_rollout_wakes_only_for_newly_available_live_linux_reports() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static WAKES: AtomicUsize = AtomicUsize::new(0);
+        let mut state = (*laravel::container::resolve::<AppState>().await.unwrap()).clone();
+        state.hooks.wake_fleet_rollout = Some(|| {
+            Box::pin(async {
+                let state = laravel::container::resolve::<AppState>().await.unwrap();
+                for report in [
+                    state.node_states.latest("solo"),
+                    state.node_states.reported("solo"),
+                ] {
+                    let host = report.unwrap().station_observation.unwrap().host.unwrap();
+                    assert!(host.healthy);
+                    assert_eq!(host.active.as_deref(), Some("old"));
+                }
+                WAKES.fetch_add(1, Ordering::Relaxed);
+            })
+        });
+        let now = Utc::now();
+        let boot = Some(Uuid::new_v4());
+        let report = |node: &str, seq, host: Value| {
+            let mut s = minimal_state(node, boot, seq, None);
+            s.observed_at = now + chrono::TimeDelta::seconds(seq as i64);
+            s.station_observation = Some(
+                serde_json::from_value(json!({
+                    "install":"missing", "host":host
+                }))
+                .unwrap(),
+            );
+            s
+        };
+        let ready = json!({"active":"old","healthy":true,"pending":"busy"});
+        for name in ["solo", "offline", "desktop", "seed"] {
+            db::insert_node(name, "192.0.2.1", &[], now).await.unwrap();
+            db::set_nats_key(name, &format!("key-{name}"))
+                .await
+                .unwrap();
+            if name != "offline" {
+                state.presence.test_put(test_beat(name), now);
+            }
+        }
+        db::sql("UPDATE nodes SET platform = 'macos' WHERE name = 'desktop'")
+            .unwrap()
+            .update()
+            .await
+            .unwrap();
+        test_reseed_node_states(&state, vec![report("seed", 1, ready.clone())], now)
+            .await
+            .unwrap();
+        for name in ["offline", "desktop"] {
+            assert!(test_node_state_put(&state, report(name, 1, ready.clone()), now, false).await);
+        }
+        let put = async |seq, host| {
+            test_node_state_put(&state, report("solo", seq, host), now, false).await
+        };
+        assert!(put(1, json!({"healthy":false,"pending":"probe_failed"})).await);
+        assert!(put(2, json!({"active":"old","healthy":false})).await);
+        assert!(!put(1, ready.clone()).await);
+        assert_eq!(WAKES.load(Ordering::Relaxed), 0);
+        assert!(put(3, ready.clone()).await);
+        assert!(put(4, ready.clone()).await);
+        assert_eq!(WAKES.load(Ordering::Relaxed), 1);
+
+        // A receipt can obscure a previously readable KV report, or restore
+        // the latest state before the next positive KV put is delivered.
+        state
+            .node_states
+            .record_receipt(report("solo", 5, Value::Null), now);
+        assert!(put(6, ready.clone()).await);
+        assert_eq!(WAKES.load(Ordering::Relaxed), 2);
+        assert!(put(7, Value::Null).await);
+        state
+            .node_states
+            .record_receipt(report("solo", 8, ready.clone()), now);
+        assert!(put(9, ready).await);
+        assert_eq!(WAKES.load(Ordering::Relaxed), 3);
     }
 
     #[laravel::test(app = crate::testing::testing)]

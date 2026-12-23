@@ -2487,24 +2487,36 @@ mod tests {
     }
 
     fn with_standalone_agent() -> Application {
+        standalone_agent(true)
+    }
+
+    fn with_busy_host() -> Application {
+        standalone_agent(false)
+    }
+
+    fn standalone_agent(fail_restart: bool) -> Application {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        crate::app::testing_with(|state| {
+        crate::app::testing_builder(move |state| {
+            // CONNECT also schedules a firewall order unrelated to Station.
+            state.hooks.sync_cluster_lan = None;
             let attempts = AtomicUsize::new(0);
             let agent = crate::bus::fake::Agent::new_with_node(move |node, kind, params| {
                 assert_eq!(kind, action::NODE_CONVERGE);
                 assert_eq!(node, "solo");
                 let mut receipt = json!({"roles":{}});
                 let mut service = json!({"active":"old","healthy":true});
-                match attempts.fetch_add(1, Ordering::Relaxed) {
-                    0 => {
+                match (attempts.fetch_add(1, Ordering::Relaxed), fail_restart) {
+                    (0, _) => {
                         service["pending"] = json!("busy");
                         receipt["host_station_problem"] = json!("conn.host_station_busy");
                     }
-                    1 => {
+                    (1, true) => {
                         service["pending"] = json!("failed");
                         receipt["host_station_error"] = json!("conn.host_station_restart_failed");
                     }
-                    2 => service["active"] = params["station"]["sha256"].clone(),
+                    (1, false) | (2, true) => {
+                        service["active"] = params["station"]["sha256"].clone()
+                    }
                     _ => panic!("unexpected standalone restart"),
                 }
                 receipt["state"] = json!({
@@ -2517,6 +2529,96 @@ mod tests {
                 crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
             );
         })
+        .create()
+    }
+
+    #[laravel::test(app = with_busy_host)]
+    async fn host_station_rollout_resumes_after_an_unreadable_report_without_a_webhook(
+        app: Application,
+    ) {
+        use crate::presence::{test_come_online, test_node_state_put};
+
+        let state = test_state(&app).await;
+        let release = super::super::service().await.unwrap();
+        let agent = state.bus.agent().unwrap();
+        let now = Utc::now();
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        let pin = seed_station_publication(STATION_FLOOR_COMMIT, 'a', 2048, now).await;
+        let target = pin.station_identity().unwrap().sha256;
+        insert_node_with_roles("solo", "linux", &[]).await;
+        db::set_nats_key("solo", "key-solo").await.unwrap();
+        db::record_seal_key("solo", &agent.seal_key("solo"))
+            .await
+            .unwrap();
+        let boot = Uuid::new_v4();
+        let put = async |seq: u64, host: Value| {
+            let report: NodeState = serde_json::from_value(json!({
+                "node":"solo","roles":{},"tools":{},"settings":"","observed_at":Utc::now(),
+                "boot_id":boot,"seq":seq,"station_observation":{"install":"missing","host":host}
+            }))
+            .unwrap();
+            assert!(test_node_state_put(&state, report, Utc::now(), false).await);
+        };
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let woke = async || futures::poll!(std::pin::pin!(release.wake.notified())).is_ready();
+        let on_wake = async |at| {
+            assert!(
+                woke().await,
+                "webhook mode requires an actual automation wake"
+            );
+            rollout_pass(&state, &backoff, at).await
+        };
+        let follow_up = async |previous: &ReconcileReport, at: DateTime<Utc>| {
+            let delay = previous
+                .retry_after
+                .expect("rollout must schedule its own pass");
+            let next = at + TimeDelta::from_std(delay).unwrap();
+            (rollout_pass(&state, &backoff, next).await, next)
+        };
+
+        // CONNECT can beat the first KV put. No other node needs work.
+        assert!(test_come_online(&state, "solo", now).await.unwrap());
+        assert_eq!(on_wake(now).await.outcome(), ReconcileOutcome::Idle);
+        assert!(agent.runs().is_empty());
+        put(1, json!({"active":"old","healthy":true})).await;
+        let first = on_wake(now).await;
+        assert_eq!(first.admitted_operations.len(), 1);
+        let busy = finished(&state, &first.admitted_operations[0].1.to_string()).await;
+        assert_eq!(
+            busy["result"]["nodes"]["solo"]["problems"],
+            json!(["conn.host_station_busy"])
+        );
+
+        put(2, Value::Null).await;
+        let (missing, at) = follow_up(&first, now).await;
+        assert_eq!(missing.outcome(), ReconcileOutcome::Idle);
+        assert!(missing.admitted_operations.is_empty());
+        assert!(!woke().await);
+        assert!(
+            state
+                .node_states
+                .reported_station_releases()
+                .contains("old")
+        );
+
+        // The old release is readable again. Honor the previous busy receipt
+        // before retrying, even though its worker already went idle.
+        put(3, json!({"active":"old","healthy":true,"pending":"busy"})).await;
+        let resumed = on_wake(at).await;
+        assert_eq!(resumed.skipped_backoff, ["solo"]);
+        assert_eq!(resumed.retry_after, Some(BACKOFF_INITIAL));
+        let (retry, at) = follow_up(&resumed, at).await;
+        assert_eq!(retry.admitted_operations.len(), 1);
+        let done = finished(&state, &retry.admitted_operations[0].1.to_string()).await;
+        assert_eq!(done["status"], "succeeded");
+        let current = json!({"active":target,"healthy":true});
+        put(4, current.clone()).await;
+        let (quiet, _) = follow_up(&retry, at).await;
+        assert_eq!(quiet.states["solo"], StationRollout::Current);
+        assert_eq!(quiet.outcome(), ReconcileOutcome::Idle);
+        put(5, current).await;
+        assert!(!woke().await);
+        assert_eq!(agent.runs().len(), 2);
     }
 
     #[laravel::test(app = with_standalone_agent)]

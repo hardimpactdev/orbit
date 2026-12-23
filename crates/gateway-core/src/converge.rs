@@ -44,7 +44,16 @@ struct Received {
     protected_host: Option<String>,
 }
 
+pub(crate) struct ReportChange {
+    pub changed: bool,
+    pub host_became_available: bool,
+}
+
 impl Received {
+    fn host_available(&self) -> bool {
+        standalone(Some(&self.state)).is_some_and(|host| host.active.is_some() && host.healthy)
+    }
+
     fn new(state: NodeState, at: DateTime<Utc>, previous: Option<&Self>) -> Self {
         let protected_host = match state.station_observation.as_ref() {
             Some(report) if report.host_absent && report.host.is_none() => None,
@@ -102,20 +111,35 @@ impl NodeStates {
     /// Sampling times, traffic counters, `boot_id`, and `seq` alone are no change, so unchanged
     /// keepalive puts return `false` and emit nothing.
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
+        self.record_report(state, received_at).changed
+    }
+
+    pub(crate) fn record_report(
+        &self,
+        state: NodeState,
+        received_at: DateTime<Utc>,
+    ) -> ReportChange {
         let mut reports = self
             .reports
             .write()
             .expect("node state write lock is not poisoned");
         let previous = reports.get(&state.node);
         let received = Received::new(state, received_at, previous);
-        let digest = received.digest;
-        self.reported
+        let previous_kv = self
+            .reported
             .write()
             .expect("node state write lock is not poisoned")
             .insert(received.state.node.clone(), received.clone());
-        reports
-            .insert(received.state.node.clone(), received)
-            .is_none_or(|previous| previous.digest != digest)
+        // A receipt can hide either edge: the worker reads the latest state,
+        // while only a KV report can wake it after the online transition.
+        let change = ReportChange {
+            changed: previous.is_none_or(|prior| prior.digest != received.digest),
+            host_became_available: received.host_available()
+                && (!previous.is_some_and(Received::host_available)
+                    || !previous_kv.as_ref().is_some_and(Received::host_available)),
+        };
+        reports.insert(received.state.node.clone(), received);
+        change
     }
 
     /// Checks and records `(boot_id, seq)` ordering for a `NodeState` KV put.
