@@ -1945,15 +1945,9 @@ fn converge_inactive_before_start(
     }
 }
 
-/// Waits until the Conn Server of a container that just woke answers: migrates a legacy unit or
-/// rolls back an incompatible `conn-server.socket` when inactive, starts `conn-server.service`
-/// when it is not running (a container that sleep stopped boots it, and its start waits until the
-/// server answers, see [`unit_for_mode`]'s `ExecStartPost`), then reads the server's environment
-/// where the node publishes it. `conn.unready` when it does not answer.
-pub(super) fn ensure_ready(s: &roles::Settings, project: &str, name: &str) -> Result<(), String> {
+fn converge_inactive_station(s: &roles::Settings, project: &str, name: &str) {
     if let Some((_, expected_path)) =
         roles::runtime::active_station(Path::new(&roles::runtime::root(s)))
-        && running_service_exe(project, name).ok().flatten().is_none()
     {
         let client = Local::default();
         let socket_supported = binary_supports_socket_activation(&expected_path);
@@ -1968,9 +1962,75 @@ pub(super) fn ensure_ready(s: &roles::Settings, project: &str, name: &str) -> Re
             |secs, argv| exec(project, name, secs, argv),
         );
     }
-    exec(project, name, 75, &["systemctl", "start", "--", UNIT])
-        .map_err(|error| format!("conn.unready: conn-server.service did not start: {error}"))?;
-    conn_guest::environment(published(project, name)?).map(|_| ())
+}
+
+/// Reconciles a resumed Conn Server or starts an inactive one, then checks the published
+/// environment. The wake order already holds the Instance lock.
+pub(super) fn ensure_ready(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    stations: &conn_guest::DeferredStationSet,
+) -> Result<(), String> {
+    ensure_ready_with(
+        stations,
+        (project, name),
+        running_service_exe(project, name),
+        || {
+            let outcome = reconcile_running_station(s, project, name, id, false);
+            (outcome, container_run(project, name))
+        },
+        || converge_inactive_station(s, project, name),
+        |argv| exec(project, name, 75, argv),
+        || conn_guest::environment(published(project, name)?).map(|_| ()),
+    )
+}
+
+fn ensure_ready_with(
+    stations: &conn_guest::DeferredStationSet,
+    (project, name): (&str, &str),
+    running: Result<Option<String>, String>,
+    reconcile: impl FnOnce() -> (Result<StationReconcileOutcome, String>, Option<String>),
+    converge_inactive: impl FnOnce(),
+    start: impl FnOnce(&[&str]) -> Result<String, String>,
+    environment: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let unready = |error: String| {
+        if error.starts_with("conn.unready:") {
+            error
+        } else {
+            format!("conn.unready: {error}")
+        }
+    };
+    let inactive = match running.map_err(unready)? {
+        None => true,
+        Some(_) => {
+            // A frozen process can outlive a change to the host's active Station.
+            let (outcome, run) = reconcile();
+            record_station_outcome(
+                stations,
+                project,
+                name,
+                outcome.as_ref().map_err(String::as_str),
+                run,
+            );
+            match outcome.map_err(unready)? {
+                // The service stopped between the wake and reconciliation probes.
+                StationReconcileOutcome::NotRunning => true,
+                StationReconcileOutcome::Restarted { .. }
+                | StationReconcileOutcome::UpToDate { .. }
+                | StationReconcileOutcome::Deferred { .. }
+                | StationReconcileOutcome::NoHostStation => false,
+            }
+        }
+    };
+    if inactive {
+        converge_inactive();
+        start(&["systemctl", "start", "--", UNIT])
+            .map_err(|error| format!("conn.unready: conn-server.service did not start: {error}"))?;
+    }
+    environment().map_err(unready)
 }
 
 /// Where the container's proxy device publishes the server on the node.
@@ -3300,6 +3360,218 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "bounded capability probe must abort hanging binary promptly"
         );
+    }
+
+    const OLD_EXE: &str = "/opt/orbit-runtime/conn-server/old/conn-server";
+    const ACTIVE_EXE: &str = "/opt/orbit-runtime/conn-server/active/conn-server";
+
+    #[derive(Default)]
+    struct StationWake {
+        stations: conn_guest::DeferredStationSet,
+        events: std::cell::RefCell<Vec<&'static str>>,
+        environment_error: Option<String>,
+    }
+
+    impl StationWake {
+        fn deferred() -> Self {
+            let wake = Self::default();
+            wake.stations.insert("p", "instance-1");
+            wake
+        }
+
+        fn run(
+            &self,
+            exe: Result<Option<&str>, String>,
+            reconcile: impl FnOnce() -> Result<StationReconcileOutcome, String>,
+        ) -> Result<(), String> {
+            ensure_ready_with(
+                &self.stations,
+                ("p", "instance-1"),
+                exe.map(|path| path.map(str::to_owned)),
+                || {
+                    self.events.borrow_mut().push("reconcile");
+                    (reconcile(), Some("run-1".into()))
+                },
+                || self.events.borrow_mut().push("converge"),
+                |argv| {
+                    assert_eq!(argv, ["systemctl", "start", "--", UNIT]);
+                    self.events.borrow_mut().push("start");
+                    Ok(String::new())
+                },
+                || {
+                    self.events.borrow_mut().push("environment");
+                    self.environment_error.clone().map_or(Ok(()), Err)
+                },
+            )
+        }
+
+        fn observation(&self) -> Option<InstanceStation> {
+            self.stations
+                .observations(|_, _| Ok(Some("run-1".into())))
+                .remove(&1)
+        }
+    }
+
+    #[test]
+    fn wake_station_reconcile_restarts_idle_stale_server() {
+        let wake = StationWake::deferred();
+        wake.run(Ok(Some(OLD_EXE)), || {
+            let (decision, _) =
+                decide_station_reconcile_with_socket(Some(OLD_EXE), ACTIVE_EXE, true, || {
+                    Ok(TurnActivity::Idle)
+                });
+            assert_eq!(decision, ReconcileDecision::RestartNow);
+            Ok(StationReconcileOutcome::Restarted {
+                target: "active".into(),
+            })
+        })
+        .unwrap();
+        assert_eq!(*wake.events.borrow(), ["reconcile", "environment"]);
+        assert!(wake.stations.is_empty());
+        assert_eq!(
+            wake.observation(),
+            Some(InstanceStation {
+                state: InstanceStationState::Current,
+                target: Some("active".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn wake_station_reconcile_keeps_current_server_without_probing_turns() {
+        let wake = StationWake::deferred();
+        wake.run(Ok(Some(ACTIVE_EXE)), || {
+            let (socket_converged, path_current, shell_current) = (true, true, true);
+            let (decision, _) = decide_station_reconcile_with_socket(
+                Some(ACTIVE_EXE),
+                ACTIVE_EXE,
+                socket_converged && path_current && shell_current,
+                || panic!("a current Station needs no turn probe"),
+            );
+            assert_eq!(decision, ReconcileDecision::UpToDate);
+            Ok(StationReconcileOutcome::UpToDate {
+                target: "active".into(),
+            })
+        })
+        .unwrap();
+        assert_eq!(*wake.events.borrow(), ["reconcile", "environment"]);
+        assert!(wake.stations.is_empty());
+        assert_eq!(
+            wake.observation().unwrap().state,
+            InstanceStationState::Current
+        );
+    }
+
+    #[test]
+    fn wake_station_reconcile_defers_busy_and_failed_turn_probes() {
+        for (reason, state) in [
+            (DeferReason::Busy, InstanceStationState::DeferredBusy),
+            (
+                DeferReason::ProbeFailed,
+                InstanceStationState::DeferredProbeFailed,
+            ),
+        ] {
+            let wake = StationWake::default();
+            wake.run(Ok(Some(OLD_EXE)), || {
+                Ok(StationReconcileOutcome::Deferred {
+                    target: "active".into(),
+                    reason,
+                })
+            })
+            .unwrap();
+            assert_eq!(*wake.events.borrow(), ["reconcile", "environment"]);
+            assert_eq!(
+                wake.stations.snapshot(),
+                [("p".into(), "instance-1".into())]
+            );
+            assert_eq!(wake.observation().unwrap().state, state);
+        }
+    }
+
+    #[test]
+    fn wake_station_reconcile_stopped_converges_before_start() {
+        let wake = StationWake::default();
+        wake.run(Ok(None), || {
+            panic!("stopped service must skip reconciliation")
+        })
+        .unwrap();
+        assert_eq!(*wake.events.borrow(), ["converge", "start", "environment"]);
+        assert_eq!(wake.observation(), None);
+    }
+
+    #[test]
+    fn wake_station_reconcile_stopped_during_reconciliation_starts_again() {
+        let wake = StationWake::deferred();
+        wake.run(Ok(Some(OLD_EXE)), || {
+            Ok(StationReconcileOutcome::NotRunning)
+        })
+        .unwrap();
+        assert_eq!(
+            *wake.events.borrow(),
+            ["reconcile", "converge", "start", "environment"]
+        );
+        assert!(wake.stations.is_empty());
+        assert_eq!(wake.observation(), None);
+    }
+
+    #[test]
+    fn wake_station_reconcile_no_host_station_checks_running_server() {
+        let wake = StationWake::deferred();
+        wake.run(Ok(Some(OLD_EXE)), || {
+            Ok(StationReconcileOutcome::NoHostStation)
+        })
+        .unwrap();
+        assert_eq!(*wake.events.borrow(), ["reconcile", "environment"]);
+        assert!(wake.stations.is_empty());
+        assert_eq!(wake.observation(), None);
+    }
+
+    #[test]
+    fn wake_station_reconcile_executable_probe_error_fails_closed() {
+        let wake = StationWake::default();
+        let error = wake
+            .run(Err("readlink failed".into()), || {
+                panic!("unknown service state")
+            })
+            .unwrap_err();
+        assert!(error.starts_with("conn.unready:"), "{error}");
+        assert!(wake.events.borrow().is_empty());
+        assert_eq!(wake.observation(), None);
+    }
+
+    #[test]
+    fn wake_station_reconcile_error_records_failure_and_preserves_sweep_membership() {
+        let wake = StationWake::deferred();
+        let error = wake
+            .run(Ok(Some(OLD_EXE)), || Err("restart failed".into()))
+            .unwrap_err();
+        assert!(error.starts_with("conn.unready:"), "{error}");
+        assert_eq!(*wake.events.borrow(), ["reconcile"]);
+        assert_eq!(
+            wake.stations.snapshot(),
+            [("p".into(), "instance-1".into())]
+        );
+        assert_eq!(wake.observation(), Some(failed_station_observation()));
+        assert!(
+            wake.stations
+                .observations(|_, _| Ok(Some("run-2".into())))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn wake_station_reconcile_environment_error_fails_closed() {
+        let wake = StationWake {
+            environment_error: Some("conn.unready: the server answered 503".into()),
+            ..StationWake::default()
+        };
+        let error = wake
+            .run(Ok(Some(OLD_EXE)), || {
+                Ok(StationReconcileOutcome::NoHostStation)
+            })
+            .unwrap_err();
+        assert_eq!(error, "conn.unready: the server answered 503");
+        assert_eq!(*wake.events.borrow(), ["reconcile", "environment"]);
     }
 
     #[test]
