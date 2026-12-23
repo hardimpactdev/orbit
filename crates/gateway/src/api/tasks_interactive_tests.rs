@@ -1895,12 +1895,10 @@ fn assert_checked(check: &db::Operation, shown: &Value) {
         1,
         "exactly one review and no new implementation turn"
     );
-    assert!(
-        turns[0]["prompt"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("Independently review checked commit {COMMIT_1}"))
-    );
+    let prompt = turns[0]["prompt"].as_str().unwrap();
+    assert!(prompt.contains(&format!("Independently review checked commit {COMMIT_1}")));
+    assert!(prompt.contains("Verified command deliverable tests: passed"));
+    assert!(prompt.contains("| verified tests"));
 }
 
 fn assert_refused(check: &db::Operation, shown: &Value) {
@@ -1945,6 +1943,7 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
             "instance_id": instance, "candidate_commit": commit,
             "application": application, "command": command,
             "branch": format!("task-{}-check", shown["id"]),
+            "deliverables": [{"id":"tests", "command":"cargo test", "directory":".", "covered":false}],
         })
     };
 
