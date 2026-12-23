@@ -1536,3 +1536,223 @@ async fn uncertain_timeout_replays_exact_same_wire_order_id_without_advancing_st
         .collect();
     assert_eq!(wire_ids, vec![expected_id.clone(), expected_id]);
 }
+
+fn make_zip_entries(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, mode, data) in entries {
+        if (*mode & 0o170_000) == 0o120_000 {
+            let target = std::str::from_utf8(data).expect("utf8 symlink target");
+            writer
+                .add_symlink(*name, target, zip::write::SimpleFileOptions::default())
+                .expect("add symlink");
+        } else {
+            let opts = zip::write::SimpleFileOptions::default().unix_permissions(*mode);
+            if name.ends_with('/') {
+                writer.add_directory(*name, opts).expect("add dir");
+            } else {
+                writer.start_file(*name, opts).expect("start file");
+                writer.write_all(data).expect("write data");
+            }
+        }
+    }
+    writer.finish().expect("finish zip").into_inner()
+}
+
+#[test]
+fn extract_ios_unsigned_zip_validates_inner_app_bundle_and_refuses_unsafe_archives() {
+    let write_outer = |inner_bytes: &[u8]| -> tempfile::NamedTempFile {
+        let outer = make_outer_ios_zip("acme-1.0.0-ios-arm64-unsigned.zip", inner_bytes);
+        let mut f = tempfile::NamedTempFile::new().expect("temp outer");
+        f.write_all(&outer).expect("write outer");
+        f.flush().expect("flush outer");
+        f
+    };
+
+    // 1. Valid iOS .app ZIP with Info.plist, executable, and extension succeeds.
+    let valid_inner = make_zip_entries(&[
+        ("Acme.app/", 0o040_755, b""),
+        ("Acme.app/Info.plist", 0o100_644, b"<plist/>"),
+        ("Acme.app/Acme", 0o100_755, b"macho"),
+        (
+            "Acme.app/PlugIns/Ext.appex/Info.plist",
+            0o100_644,
+            b"<plist/>",
+        ),
+        ("Acme.app/PlugIns/Ext.appex/Ext", 0o100_755, b"macho"),
+    ]);
+    let valid_outer = write_outer(&valid_inner);
+    let extracted = extract_ios_unsigned_zip(valid_outer.path(), MAX_UNSIGNED_ARCHIVE_BYTES)
+        .expect("valid iOS .app ZIP must pass");
+    assert_eq!(extracted.bytes, valid_inner.len() as u64);
+
+    // 2. Rejects symlinks, path traversal / empty segments, _CodeSignature (any case),
+    //    .mobileprovision / .provisionprofile, AppleDouble, implicit APFS ancestor case
+    //    collisions, multiple roots, and missing Info.plist.
+    type ZipEntry<'a> = (&'a str, u32, &'a [u8]);
+    let rejected_cases: &[(&str, Vec<ZipEntry<'_>>, &str)] = &[
+        (
+            "symlink entry",
+            vec![
+                ("Acme.app/Info.plist", 0o100_644, b"<plist/>"),
+                ("Acme.app/link", 0o120_755, b"/etc/passwd"),
+            ],
+            "symlink",
+        ),
+        (
+            "path traversal",
+            vec![
+                ("Acme.app/Info.plist", 0o100_644, b"<plist/>"),
+                ("Acme.app/../escape.txt", 0o100_644, b"x"),
+            ],
+            "unsafe path segment",
+        ),
+        (
+            "empty path segment",
+            vec![
+                ("Acme.app/Info.plist", 0o100_644, b"<plist/>"),
+                ("Acme.app//nested", 0o100_644, b"x"),
+            ],
+            "unsafe path segment",
+        ),
+        (
+            "CodeSignature uppercase",
+            vec![
+                ("Acme.app/Info.plist", 0o100_644, b"<plist/>"),
+                ("Acme.app/_CodeSignature/CodeResources", 0o100_644, b"sig"),
+            ],
+            "code signature",
+        ),
+        (
+            "CodeSignature lowercase",
+            vec![
+                ("Acme.app/Info.plist", 0o100_644, b"<plist/>"),
+                ("Acme.app/_codesignature/CodeResources", 0o100_644, b"sig"),
+            ],
+            "code signature",
+        ),
+        (
+            "embedded mobileprovision",
+            vec![
+                ("Acme.app/Info.plist", 0o100_644, b"<plist/>"),
+                ("Acme.app/embedded.mobileprovision", 0o100_644, b"prof"),
+            ],
+            "provisioning profile",
+        ),
+        (
+            "embedded provisionprofile uppercase",
+            vec![
+                ("Acme.app/Info.plist", 0o100_644, b"<plist/>"),
+                ("Acme.app/Embedded.PROVISIONPROFILE", 0o100_644, b"prof"),
+            ],
+            "provisioning profile",
+        ),
+        (
+            "AppleDouble metadata",
+            vec![
+                ("Acme.app/Info.plist", 0o100_644, b"<plist/>"),
+                ("Acme.app/._Info.plist", 0o100_644, b"appledouble"),
+            ],
+            "AppleDouble",
+        ),
+        (
+            "implicit APFS ancestor case collision",
+            vec![
+                ("Acme.app/Info.plist", 0o100_644, b"<plist/>"),
+                (
+                    "Acme.app/PlugIns/Ext.appex/Info.plist",
+                    0o100_644,
+                    b"<plist/>",
+                ),
+                ("Acme.app/plugins/Ext.appex/Ext", 0o100_755, b"macho"),
+            ],
+            "APFS case-colliding directory",
+        ),
+        (
+            "missing Info.plist",
+            vec![("Acme.app/Acme", 0o100_755, b"macho")],
+            "Info.plist",
+        ),
+        (
+            "multiple app roots",
+            vec![
+                ("Acme.app/Info.plist", 0o100_644, b"<plist/>"),
+                ("Other.app/Info.plist", 0o100_644, b"<plist/>"),
+            ],
+            "single .app root",
+        ),
+    ];
+
+    for (label, entries, expected_substr) in rejected_cases {
+        let inner = make_zip_entries(entries);
+        let outer = write_outer(&inner);
+        let Err(err) = extract_ios_unsigned_zip(outer.path(), MAX_UNSIGNED_ARCHIVE_BYTES) else {
+            panic!("{label} must be rejected");
+        };
+        assert!(
+            err.contains(expected_substr),
+            "{label}: expected error containing {expected_substr:?}, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn async_entry_point_futures_stay_compact_for_debug_stack_safety() {
+    let gateway = AppState::offline().await;
+    let pipeline = make_ios_pipeline(
+        "acme-ios",
+        "acme-ios",
+        "primary-phone",
+        NodeSelector::default(),
+        900,
+        120,
+        360,
+    );
+    let cand = verified_candidate("acme-ios", COMMIT_A, 1500, 1);
+    let insp = inspection_for(
+        &[COMMIT_A],
+        vec![("acme-ios", ProductDiscovery::Candidate(cand.clone()))],
+    );
+    let pipelines = [&pipeline];
+    let opts = IosDeliveryReconcileOptions::default();
+
+    let reconcile_fut = reconcile_pipelines(
+        &gateway,
+        Some(AGENT_FRESH),
+        &pipelines,
+        &insp,
+        &opts,
+        || async { Ok(true) },
+    );
+    let reconcile_size = std::mem::size_of_val(&reconcile_fut);
+    assert!(
+        reconcile_size < 2048,
+        "reconcile_pipelines future grew to {reconcile_size} bytes (must stay < 2048 to avoid debug-mode stack overflow)"
+    );
+
+    let input = IosOperationInput::from_candidate(
+        &pipeline,
+        pipeline.ios_delivery.as_ref().unwrap(),
+        &cand,
+        Some(AGENT_FRESH.into()),
+    )
+    .expect("input");
+    let insp_c = (*insp).clone();
+    let cand_c = cand.clone();
+    let run_fut = run_ios_delivery_operation(
+        gateway.clone(),
+        Uuid::new_v4(),
+        input,
+        fast_backoff(),
+        || async { Ok(true) },
+        move |_, _, _, _| {
+            let r = eligible_revalidation(&insp_c, &cand_c);
+            async move { Ok(r) }
+        },
+        |_| async { Ok(write_downloaded_outer_zip(&default_outer_ios_zip())) },
+    );
+    let run_size = std::mem::size_of_val(&run_fut);
+    assert!(
+        run_size < 2048,
+        "run_ios_delivery_operation future grew to {run_size} bytes (must stay < 2048 to avoid debug-mode stack overflow)"
+    );
+}

@@ -23,7 +23,7 @@
 //! - Never silently re-signs or retries permanent failures, and never blocks or pauses Gateway
 //!   or fleet release automation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::future::Future;
 use std::io::Read as _;
@@ -56,7 +56,7 @@ use orbit_proto::ios_delivery::{
     is_valid_release_id_for, is_valid_repository, release_id_for_target,
 };
 use orbit_proto::macos_signing::{
-    ObjectKey, Sha256Hex, TRANSFER_TIMEOUT, TargetId, is_valid_source_commit,
+    MAX_ARCHIVE_ENTRIES, ObjectKey, Sha256Hex, TRANSFER_TIMEOUT, TargetId, is_valid_source_commit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -122,6 +122,10 @@ const STEP_DELIVER_INTERRUPTED_RECOVERY: &str = "deliver-interrupted-recovery";
 
 /// Local ZIP file header magic (`PK\x03\x04`).
 const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
+
+/// Maximum total uncompressed bytes accepted across all entries in an inner unsigned iOS `.app`
+/// ZIP (512 MiB, matching the delivery agent's cap).
+const MAX_IOS_INNER_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Bounded timeout for deleting staged iOS input objects from `<prefix>-in-<node>`.
 const OBJECT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1224,7 +1228,17 @@ async fn run_ios_delivery_operation_live(
                         "iOS delivery staging root unavailable: {err}"
                     ))
                 })?;
-                macos_auto::ensure_protected_private_dir(&staging_root).map_err(|err| {
+                let staging_root_for_mkdir = staging_root.clone();
+                tokio::task::spawn_blocking(move || {
+                    macos_auto::ensure_protected_private_dir(&staging_root_for_mkdir)
+                })
+                .await
+                .map_err(|err| {
+                    ArtifactDownloadError::Unavailable(format!(
+                        "iOS delivery staging directory worker failed: {err}"
+                    ))
+                })?
+                .map_err(|err| {
                     ArtifactDownloadError::Unavailable(format!(
                         "iOS delivery staging directory unavailable: {err}"
                     ))
@@ -1605,6 +1619,7 @@ fn extract_ios_unsigned_zip(
             "extracted inner iOS unsigned ZIP {name:?} is missing PK local ZIP header"
         ));
     }
+    verify_ios_unsigned_inner_zip(&payload)?;
     let sha_hex = HEXLOWER.encode(&Sha256::digest(&payload));
     let sha256 = Sha256Hex::parse(&sha_hex)
         .ok_or_else(|| "computed inner iOS unsigned ZIP SHA-256 invalid".to_owned())?;
@@ -1614,6 +1629,170 @@ fn extract_ios_unsigned_zip(
         sha256,
         payload,
     })
+}
+
+/// Validates the inner unsigned iOS `.app` ZIP on the Hub before staging it to the delivery
+/// host's JetStream object store.
+///
+/// Enforces bounded entry count and uncompressed byte total, strict path containment, single
+/// top-level `<App>.app/` root with `<App>.app/Info.plist`, refusal of symlinks, non-regular
+/// modes, `_CodeSignature` metadata, embedded provisioning profiles, AppleDouble entries, and
+/// APFS exact + implicit ancestor-directory case collisions.
+fn verify_ios_unsigned_inner_zip(zip_bytes: &[u8]) -> Result<(), String> {
+    let mut inner = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .map_err(|err| format!("inner unsigned iOS archive is not a valid ZIP: {err}"))?;
+    if inner.is_empty() || inner.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "inner unsigned iOS ZIP entry count {} must be within 1..={MAX_ARCHIVE_ENTRIES}",
+            inner.len()
+        ));
+    }
+
+    let mut seen_folded = HashSet::with_capacity(inner.len());
+    let mut seen_dirs: HashMap<String, String> = HashMap::new();
+    let mut app_root: Option<String> = None;
+    let mut has_info_plist = false;
+    let mut total_uncompressed: u64 = 0;
+
+    for index in 0..inner.len() {
+        let entry = inner
+            .by_index(index)
+            .map_err(|err| format!("read inner iOS ZIP entry {index}: {err}"))?;
+        let name = entry
+            .name()
+            .map_err(|err| format!("invalid inner iOS ZIP entry name at {index}: {err}"))?
+            .into_owned();
+        let trimmed = name.trim_end_matches('/');
+        if name.is_empty()
+            || trimmed.is_empty()
+            || name.starts_with('/')
+            || name.contains('\\')
+            || name.as_bytes().contains(&0)
+        {
+            return Err(format!("unsafe path {name:?} in unsigned iOS .app ZIP"));
+        }
+        let segments: Vec<&str> = trimmed.split('/').collect();
+        if segments
+            .iter()
+            .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+        {
+            return Err(format!(
+                "unsafe path segment in {name:?} inside unsigned iOS .app ZIP"
+            ));
+        }
+        if segments
+            .iter()
+            .any(|seg| seg.starts_with("._") || *seg == "__MACOSX" || *seg == ".DS_Store")
+        {
+            return Err(format!(
+                "metadata or AppleDouble entry {name:?} refused in unsigned iOS .app ZIP"
+            ));
+        }
+
+        let root = segments[0];
+        if !root.ends_with(".app") || root == ".app" {
+            return Err(format!(
+                "entry {name:?} must reside under a single top-level <App>.app/ root"
+            ));
+        }
+        match app_root.as_deref() {
+            Some(existing) if existing != root => {
+                return Err(format!(
+                    "unsigned iOS .app ZIP must contain a single .app root (found {existing:?} and {root:?})"
+                ));
+            }
+            None => app_root = Some(root.to_owned()),
+            Some(_) => {}
+        }
+
+        if entry.is_symlink() {
+            return Err(format!(
+                "symlink entry {name:?} refused in unsigned iOS .app ZIP"
+            ));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170_000;
+            if kind == 0o120_000 {
+                return Err(format!(
+                    "symlink entry {name:?} refused in unsigned iOS .app ZIP"
+                ));
+            }
+            if kind != 0 && kind != 0o100_000 && kind != 0o040_000 {
+                return Err(format!(
+                    "non-regular entry {name:?} (mode {mode:#o}) refused in unsigned iOS .app ZIP"
+                ));
+            }
+        }
+        if segments
+            .iter()
+            .any(|seg| seg.eq_ignore_ascii_case("_CodeSignature"))
+        {
+            return Err(format!(
+                "unsigned iOS .app ZIP unexpectedly contains code signature metadata {name:?}"
+            ));
+        }
+        if let Some(leaf) = segments.last() {
+            let leaf_lower = leaf.to_ascii_lowercase();
+            if leaf_lower.ends_with(".mobileprovision") || leaf_lower.ends_with(".provisionprofile")
+            {
+                return Err(format!(
+                    "provisioning profile {name:?} refused in unsigned iOS .app ZIP"
+                ));
+            }
+        }
+
+        let folded = trimmed.to_ascii_lowercase();
+        if !seen_folded.insert(folded) {
+            return Err(format!(
+                "duplicate or case-colliding entry {name:?} in unsigned iOS .app ZIP"
+            ));
+        }
+        // Track canonical casing of every ancestor directory (and directory entry itself) so
+        // implicit APFS case collisions like `Acme.app/PlugIns/Ext.appex/Info.plist` +
+        // `Acme.app/plugins/Ext.appex/Ext` fail closed even without explicit directory entries.
+        let dir_depth = if entry.is_dir() {
+            segments.len()
+        } else {
+            segments.len().saturating_sub(1)
+        };
+        let mut prefix = String::new();
+        for seg in segments.iter().take(dir_depth) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            let folded_dir = prefix.to_ascii_lowercase();
+            match seen_dirs.get(&folded_dir) {
+                Some(existing) if existing != &prefix => {
+                    return Err(format!(
+                        "APFS case-colliding directory {prefix:?} conflicts with {existing:?} in unsigned iOS .app ZIP"
+                    ));
+                }
+                None => {
+                    seen_dirs.insert(folded_dir, prefix.clone());
+                }
+                Some(_) => {}
+            }
+        }
+
+        total_uncompressed = total_uncompressed
+            .checked_add(entry.size())
+            .ok_or_else(|| "unsigned iOS .app ZIP total uncompressed size overflow".to_owned())?;
+        if total_uncompressed > MAX_IOS_INNER_UNCOMPRESSED_BYTES {
+            return Err(format!(
+                "unsigned iOS .app ZIP uncompressed size {total_uncompressed} exceeds cap {MAX_IOS_INNER_UNCOMPRESSED_BYTES}"
+            ));
+        }
+
+        if !entry.is_dir() && segments.len() == 2 && segments[1] == "Info.plist" {
+            has_info_plist = true;
+        }
+    }
+
+    if app_root.is_none() || !has_info_plist {
+        return Err("unsigned iOS .app ZIP is missing top-level <App>.app/Info.plist".into());
+    }
+    Ok(())
 }
 
 async fn run_prepare_phase<G, GF, R, RF, D, DF>(
