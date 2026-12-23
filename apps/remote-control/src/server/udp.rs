@@ -29,12 +29,19 @@ pub(super) struct Endpoint {
 }
 
 impl Endpoint {
-    pub(super) async fn bind(&self, offer: &Offer) -> Option<SocketAddr> {
+    pub(super) async fn bind(
+        &self,
+        offer: &Offer,
+        viewer: Option<std::net::IpAddr>,
+    ) -> Option<SocketAddr> {
         let expected = offer.bind();
         let mut buf = [0; BIND_BYTES + 1];
         loop {
             let (len, peer) = self.socket.recv_from(&mut buf).await.ok()?;
-            if buf[..len] == expected && self.filter.allows(peer.ip()).await {
+            if buf[..len] == expected
+                && viewer.is_none_or(|ip| ip == peer.ip().to_canonical())
+                && self.filter.allows(peer.ip()).await
+            {
                 return Some(peer);
             }
         }
@@ -201,6 +208,7 @@ pub(super) async fn send(
     handle: &ViewerHandle,
     endpoint: Option<Arc<Endpoint>>,
     mut feedback: mpsc::Receiver<Feedback>,
+    viewer: Option<std::net::IpAddr>,
 ) -> Option<(u16, &'static str)> {
     let offer = endpoint.as_ref().and_then(|_| {
         let mut random = [0; 24];
@@ -210,7 +218,7 @@ pub(super) async fn send(
     let bind = async {
         let endpoint = endpoint?;
         let offer = offer.as_ref()?;
-        let peer = time::timeout(BIND_WINDOW, endpoint.bind(offer))
+        let peer = time::timeout(BIND_WINDOW, endpoint.bind(offer, viewer))
             .await
             .ok()??;
         Some(Sender::new(endpoint, peer, offer.session))
