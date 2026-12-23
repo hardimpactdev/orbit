@@ -1189,7 +1189,10 @@ pub async fn resume(
         // already have sent an order and never blindly replays.
         let resumable_queued_agent_update = op.kind == kinds::tools::UPDATE
             && op.status == Status::Queued
-            && op.input["manager"].as_str() == Some(db::tools::AGENT_MANAGER)
+            && op.input["manager"]
+                .as_str()
+                .zip(op.input["package"].as_str())
+                .is_some_and(|(m, p)| db::tools::is_core_tool(m, p))
             && op.input.get("deferred_update").is_some();
         let job = if DURABLE.contains(&op.kind.as_str()) || resumable_queued_agent_update {
             resumable(state, &op)

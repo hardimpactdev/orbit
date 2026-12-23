@@ -95,6 +95,9 @@ async fn an_operator_device_takes_a_platform_a_key_and_a_new_name(app: Applicati
     assert_eq!(res["meta"]["skipped"], "node.unchanged");
     let (_, res) = patch(&state, "nicks-ipad", json!({"platform": "macos"})).await;
     assert!(res.get("meta").is_none(), "{res}");
+    let (status, res) = patch(&state, "nicks-ipad", json!({"platform": "ios"})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["platform"], "ios");
 }
 
 #[laravel::test(app = crate::app::testing)]

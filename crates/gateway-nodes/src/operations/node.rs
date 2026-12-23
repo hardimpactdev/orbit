@@ -287,7 +287,7 @@ async fn bootstrap_node(
 }
 
 async fn register_agent_tool(node: &str, output: &Value) -> Result<(), JobError> {
-    use db::tools::{self, AGENT_MANAGER, AGENT_PACKAGE};
+    use db::tools::{self, AGENT_PACKAGE, ORBIT_MANAGER};
     let (Some(commit), Some(binary_sha256), Some(release)) = (
         output["agent_commit"].as_str(),
         output["binary_sha256"].as_str(),
@@ -299,7 +299,7 @@ async fn register_agent_tool(node: &str, output: &Value) -> Result<(), JobError>
         .map_err(|_| JobError::coded("node.bootstrap_failed", "invalid agent release pin"))?;
     db::transaction(async |_| {
         let now = Utc::now();
-        let tool = match tools::find(node, AGENT_MANAGER, AGENT_PACKAGE).await? {
+        let tool = match tools::find(node, ORBIT_MANAGER, AGENT_PACKAGE).await? {
             // Admission creates an unversioned record. Fill it once, preserving any existing pin.
             Some(tool) if tool.release.is_none() && tool.desired_version.is_none() => {
                 tools::set_intent(
@@ -318,7 +318,7 @@ async fn register_agent_tool(node: &str, output: &Value) -> Result<(), JobError>
                 tools::insert(
                     &tools::NewTool {
                         node,
-                        manager: AGENT_MANAGER,
+                        manager: ORBIT_MANAGER,
                         package: AGENT_PACKAGE,
                         desired_version: Some(commit),
                         version_constraint: None,

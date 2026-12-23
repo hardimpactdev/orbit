@@ -1829,7 +1829,7 @@ async fn node_is_busy_for_app_delivery(
         return Ok(true);
     }
     if let Some(agent_tool) =
-        tools::find(node_name, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+        tools::find(node_name, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE).await?
         && matches!(agent_tool.status.as_str(), "installing" | "updating")
     {
         return Ok(true);

@@ -207,7 +207,7 @@ async fn enrollment_adds_a_hub_peer_before_check_in_and_revokes_it_on_timeout(ap
     let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
     assert_eq!(outcome["status"], "succeeded", "{outcome}");
     assert_eq!(outcome["result"]["bootstrap"]["agent_commit"], AGENT_COMMIT);
-    let tool = db::tools::find("fresh", "agent", "orbit-agent")
+    let tool = db::tools::find("fresh", db::tools::ORBIT_MANAGER, db::tools::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
@@ -1109,10 +1109,14 @@ async fn serving_host_adoption_leaves_wireguard_alone_and_way_back_returns_to_ag
             .any(|r| r.role == "nats" && r.status == "active")
     );
     assert!(
-        db::tools::find(SERVING_NODE, "agent", "orbit-agent")
-            .await
-            .unwrap()
-            .is_some()
+        db::tools::find(
+            SERVING_NODE,
+            db::tools::ORBIT_MANAGER,
+            db::tools::AGENT_PACKAGE
+        )
+        .await
+        .unwrap()
+        .is_some()
     );
 
     // Second `node:add` on already-adopted serving host refuses with 409 node.exists.

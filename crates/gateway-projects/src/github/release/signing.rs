@@ -6198,6 +6198,8 @@ mod tests {
             id: TargetId::parse("acme-app").expect("id"),
             kind: PipelineKind::MacosApp,
             enabled: true,
+            package: None,
+            display_name: None,
             source: PipelineSource {
                 repository: ACME_REPO.into(),
                 branch: ACME_BRANCH.into(),

@@ -103,7 +103,10 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
                 .collect();
             json!({"roles": roles})
         }
-        action::TOOL_INSTALL | action::TOOL_UPDATE if params["manager"] == "agent" => {
+        action::TOOL_INSTALL | action::TOOL_UPDATE
+            if matches!(params["manager"].as_str(), Some("agent" | "orbit"))
+                && params["package"] == "orbit-agent" =>
+        {
             json!({"status": "swapping", "install_id": SWAP})
         }
         action::TOOL_INSTALL | action::TOOL_UPDATE => {

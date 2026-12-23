@@ -659,7 +659,7 @@ pub(crate) async fn check_chromium_mini_ready(
     }
 
     if let Some(tool) =
-        tools::find(&signing_node, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
+        tools::find(&signing_node, tools::ORBIT_MANAGER, tools::AGENT_PACKAGE).await?
     {
         if matches!(tool.status.as_str(), "updating" | "installing") {
             return Ok(SigningFleetReadiness::WaitForPresence {

@@ -1381,7 +1381,9 @@ async fn max5_pruner_preserves_pins_in_flight_grace_and_deletes_reverse_commit_o
         db::insert_node("nick", "10.0.0.2", &[], prune_now)
             .await
             .expect("node");
-        db::sql("UPDATE tools SET release = ?1 WHERE node = 'nick' AND manager = 'agent'")
+        db::sql(
+            "UPDATE tools SET release = ?1 WHERE node = 'nick' AND manager = 'orbit' AND package = 'orbit-agent'",
+        )
             .expect("sql")
             .bind(
                 json!({
@@ -3362,6 +3364,8 @@ async fn prune_respects_per_pipeline_max_releases_and_pins_external_delivery_rev
                 id: TargetId::parse("acme-app").expect("id"),
                 kind: PipelineKind::MacosApp,
                 enabled: true,
+                package: None,
+                display_name: None,
                 source: PipelineSource {
                     repository: "acme/desktop-app".into(),
                     branch: "main".into(),

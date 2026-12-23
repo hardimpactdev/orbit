@@ -1411,7 +1411,7 @@ mod tests {
             let agent_tools = async || -> Vec<String> {
                 crate::db::sql(
                     "SELECT node || ' ' || status || ' ' || owned FROM tools
-                     WHERE manager = 'agent' AND package = 'orbit-agent' ORDER BY node",
+                     WHERE manager IN ('agent', 'orbit') AND package = 'orbit-agent' ORDER BY node",
                 )
                 .unwrap()
                 .select()
@@ -1440,6 +1440,93 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(mac.is_core());
+        }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Existing `('agent', 'orbit-agent')` rows migrate cleanly in place to `('orbit', 'orbit-agent')`,
+    /// deduplicating idempotently if an `('orbit', 'orbit-agent')` row already exists.
+    #[test]
+    fn agent_tool_manager_migrates_to_orbit_idempotently() {
+        const MIGRATION: &str = "2026_12_23_120000_migrate_agent_tool_manager_to_orbit";
+        let (dir, app) = scratch("orbit-manager-migration");
+        laravel::testing::__run(app.scope(async || {
+            migrate().await.unwrap();
+            crate::db::insert_node("legacy-node", "10.0.0.10", &[], chrono::Utc::now())
+                .await
+                .unwrap();
+            crate::db::insert_node("both-node", "10.0.0.11", &[], chrono::Utc::now())
+                .await
+                .unwrap();
+            // Simulate legacy-node having only an old `agent` row and both-node having both rows.
+            crate::db::sql(
+                "UPDATE tools SET manager = 'agent', desired_version = 'v1'
+                 WHERE node = 'legacy-node' AND manager = 'orbit' AND package = 'orbit-agent'",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            let legacy_id: i64 = crate::db::sql(
+                "SELECT id FROM tools WHERE node = 'legacy-node' AND manager = 'agent' AND package = 'orbit-agent'",
+            )
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+            crate::db::sql(
+                "INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
+                 VALUES ('both-node', 'agent', 'orbit-agent', 'installed', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            )
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+            let both_orbit_id: i64 = crate::db::sql(
+                "SELECT id FROM tools WHERE node = 'both-node' AND manager = 'orbit' AND package = 'orbit-agent'",
+            )
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap();
+
+            for _ in 0..2 {
+                crate::db::sql("DELETE FROM migrations WHERE migration = ?1")
+                    .unwrap()
+                    .bind(MIGRATION)
+                    .statement()
+                    .await
+                    .unwrap();
+                migrate().await.unwrap();
+            }
+
+            let migrated = crate::db::tools::find("legacy-node", "orbit", "orbit-agent")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(migrated.id, legacy_id);
+            assert_eq!(migrated.desired_version.as_deref(), Some("v1"));
+            assert!(migrated.is_core());
+            assert!(
+                crate::db::tools::find("legacy-node", "agent", "orbit-agent")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            let kept = crate::db::tools::find("both-node", "orbit", "orbit-agent")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(kept.id, both_orbit_id);
+            assert!(
+                crate::db::tools::find("both-node", "agent", "orbit-agent")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

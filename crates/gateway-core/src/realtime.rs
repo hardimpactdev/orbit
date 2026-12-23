@@ -277,7 +277,7 @@ const TOOL_SNAPSHOT: &str = "SELECT json_object(
     'failed_operation', t.failed_operation, 'error_code', t.error_code,
     'repository', r.name, 'desired_version', t.desired_version,
     'version_constraint', t.version_constraint, 'owned', t.owned,
-    'core', CASE WHEN t.manager = 'agent' THEN 1 ELSE 0 END, 'pinned', t.pinned,
+    'core', CASE WHEN t.manager IN ('agent', 'orbit') AND t.package = 'orbit-agent' THEN 1 ELSE 0 END, 'pinned', t.pinned,
     'created_at', t.created_at, 'updated_at', t.updated_at)
     FROM tools t LEFT JOIN apt_repositories r ON r.id = t.apt_repository_id WHERE t.id = ?1";
 
@@ -1026,7 +1026,11 @@ fn managed_changed_node(event: &Pending) -> Option<String> {
     let value: Value = serde_json::from_str(snapshot).ok()?;
     match event.kind {
         "tool.created" | "tool.updated" | "tool.deleted" => {
-            if value["manager"].as_str() == Some(db::tools::AGENT_MANAGER) {
+            if value["manager"]
+                .as_str()
+                .zip(value["package"].as_str())
+                .is_some_and(|(manager, package)| db::tools::is_core_tool(manager, package))
+            {
                 return None;
             }
             value["node"]
@@ -1083,11 +1087,21 @@ mod tests {
             managed_changed_node(&core_event("tool.updated", tool, false)),
             None
         );
-        // Core agent Tool is excluded from managed inventory.
-        let core = json!({"id": 2, "node": "nick", "manager": "agent", "package": "orbit-agent"});
+        // Core agent Tool is excluded from managed inventory under both legacy "agent" and
+        // unified "orbit" managers, while non-core "orbit" tools notify managed inventory.
+        for manager in ["agent", "orbit"] {
+            let core =
+                json!({"id": 2, "node": "nick", "manager": manager, "package": "orbit-agent"});
+            assert_eq!(
+                managed_changed_node(&core_event("tool.updated", core, true)),
+                None
+            );
+        }
+        let orbit_app =
+            json!({"id": 5, "node": "nick", "manager": "orbit", "package": "example-app"});
         assert_eq!(
-            managed_changed_node(&core_event("tool.updated", core, true)),
-            None
+            managed_changed_node(&core_event("tool.updated", orbit_app, true)).as_deref(),
+            Some("nick")
         );
         // Node-scoped Processes notify; Instance-scoped Processes do not.
         let node_proc = json!({"id": 3, "node": "nick", "instance_id": null, "name": "caddy"});

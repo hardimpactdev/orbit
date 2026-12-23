@@ -295,7 +295,7 @@ async fn replica_source_blocks_manual_agent_update_and_defers_pin_until_replica_
         .await
         .unwrap();
     let inst_id = setup_default_instance("beast", "rep", "10.253.0.11").await;
-    let agent_tool = tdb::find("beast", tdb::AGENT_MANAGER, tdb::AGENT_PACKAGE)
+    let agent_tool = tdb::find("beast", tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
@@ -781,7 +781,7 @@ async fn cancel_queued_exclusive_and_tx_rollback_release_slot_without_mutating_p
     setup_node(&s, "shark", "10.44.0.11", &["app-dev"], None).await;
     let inst1 = setup_default_instance("beast", "c1", "10.253.0.40").await;
     let inst2 = setup_default_instance("beast", "c2", "10.253.0.41").await;
-    let agent_tool = tdb::find("beast", tdb::AGENT_MANAGER, tdb::AGENT_PACKAGE)
+    let agent_tool = tdb::find("beast", tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
@@ -903,7 +903,7 @@ async fn restart_recovery_preserves_rowid_fifo_order_and_deferred_fleet_pin(app:
     let agent = s.bus.agent().unwrap();
     setup_node(&s, "beast", "10.44.0.10", &["app-dev"], None).await;
     setup_node(&s, "shark", "10.44.0.11", &["app-dev"], None).await;
-    let agent_tool = tdb::find("beast", tdb::AGENT_MANAGER, tdb::AGENT_PACKAGE)
+    let agent_tool = tdb::find("beast", tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
@@ -1384,7 +1384,7 @@ async fn two_distinct_valid_writers_queue_fifo_behind_reader_and_block_later_rea
     setup_node(&s, "beast", "10.44.0.10", &["app-dev"], None).await;
     let inst1 = setup_default_instance("beast", "mw1", "10.253.0.80").await;
     let inst2 = setup_default_instance("beast", "mw2", "10.253.0.81").await;
-    let agent_tool = tdb::find("beast", tdb::AGENT_MANAGER, tdb::AGENT_PACKAGE)
+    let agent_tool = tdb::find("beast", tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
@@ -1540,11 +1540,11 @@ async fn queued_manual_agent_update_resumes_in_original_fifo_place_while_running
     let agent = s.bus.agent().unwrap();
     setup_node(&s, "beast", "10.44.0.10", &["app-dev"], None).await;
     setup_node(&s, "shark", "10.44.0.11", &["app-dev"], None).await;
-    let beast_tool = tdb::find("beast", tdb::AGENT_MANAGER, tdb::AGENT_PACKAGE)
+    let beast_tool = tdb::find("beast", tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();
-    let shark_tool = tdb::find("shark", tdb::AGENT_MANAGER, tdb::AGENT_PACKAGE)
+    let shark_tool = tdb::find("shark", tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap();

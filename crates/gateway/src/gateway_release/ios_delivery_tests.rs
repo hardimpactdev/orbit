@@ -110,6 +110,8 @@ fn make_ios_pipeline(
         id: TargetId::parse(id).expect("valid pipeline id"),
         kind: PipelineKind::IosDevice,
         enabled: true,
+        package: None,
+        display_name: None,
         source: PipelineSource {
             repository: ACME_REPO.into(),
             branch: "main".into(),
@@ -277,7 +279,7 @@ async fn setup_delivery_mac(
         .bind(installed)
         .bind(&release_json)
         .bind(node_name)
-        .bind(tools::AGENT_MANAGER)
+        .bind(tools::ORBIT_MANAGER)
         .bind(tools::AGENT_PACKAGE)
         .update()
         .await

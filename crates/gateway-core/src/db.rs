@@ -246,7 +246,7 @@ pub async fn insert_node_with_settings(
         }
         // Every node has the agent Tool.
         sql("INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
-             VALUES (?1, 'agent', 'orbit-agent', 'installed', 1, ?2, ?2)")?
+             VALUES (?1, 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)")?
         .bind(name)
         .bind(&now)
         .insert()
@@ -289,7 +289,7 @@ pub async fn reenroll_node_with_settings(
                 .await?;
         }
         sql("INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
-             VALUES (?1, 'agent', 'orbit-agent', 'installed', 1, ?2, ?2)
+             VALUES (?1, 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)
              ON CONFLICT (node, manager, package) DO NOTHING")?
         .bind(name)
         .bind(&now)
@@ -445,7 +445,7 @@ pub async fn enable_node_agent(name: &str, nats_key: &str) -> Result<bool> {
         }
         sql(
             "INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
-             VALUES (?1, 'agent', 'orbit-agent', 'installed', 1, ?2, ?2)
+             VALUES (?1, 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)
              ON CONFLICT (node, manager, package) DO NOTHING",
         )?
         .bind(name)
@@ -517,7 +517,7 @@ pub async fn activate_adopted_agent(name: &str) -> Result<bool> {
         }
         sql(
             "INSERT INTO tools (node, manager, package, status, owned, created_at, updated_at)
-             VALUES (?1, 'agent', 'orbit-agent', 'installed', 1, ?2, ?2)
+             VALUES (?1, 'orbit', 'orbit-agent', 'installed', 1, ?2, ?2)
              ON CONFLICT (node, manager, package) DO NOTHING",
         )?
         .bind(name)
@@ -1599,14 +1599,14 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            tools::find("mac", "agent", "orbit-agent")
+            tools::find("mac", tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(enable_node_agent("mac", "nkey").await.unwrap());
         assert!(enable_node_agent("mac", "nkey2").await.unwrap());
-        let agent = tools::find("mac", "agent", "orbit-agent")
+        let agent = tools::find("mac", tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
             .await
             .unwrap()
             .unwrap();
@@ -1616,14 +1616,14 @@ mod tests {
         admit_presence("mac", "k1", "v1", Some("0.9.0"))
             .await
             .unwrap();
-        let agent = tools::find("mac", "agent", "orbit-agent")
+        let agent = tools::find("mac", tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(agent.installed_version.as_deref(), Some("0.9.0"));
         assert!(!enable_node_agent("ghost", "nkey").await.unwrap());
         assert!(
-            tools::find("ghost", "agent", "orbit-agent")
+            tools::find("ghost", tools::ORBIT_MANAGER, tools::AGENT_PACKAGE)
                 .await
                 .unwrap()
                 .is_none()

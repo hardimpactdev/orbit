@@ -101,7 +101,7 @@ async fn post(state: &TestState, uri: &str, body: Value) -> (StatusCode, Value) 
 }
 
 async fn agent_tool(name: &str) -> tdb::Tool {
-    tdb::find(name, "agent", "orbit-agent")
+    tdb::find(name, tdb::ORBIT_MANAGER, tdb::AGENT_PACKAGE)
         .await
         .unwrap()
         .unwrap()
@@ -235,7 +235,7 @@ async fn install_confirms_the_agent_pin_and_tracks_runtime_drift_by_node(app: Ap
     let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
     assert_eq!(
         done["result"]["nodes"]["n1"]["unchanged"],
-        json!(["tool:agent/orbit-agent"])
+        json!(["tool:orbit/orbit-agent"])
     );
     assert_eq!(state.bus.agent().unwrap().runs().len(), 1);
 
@@ -249,7 +249,7 @@ async fn install_confirms_the_agent_pin_and_tracks_runtime_drift_by_node(app: Ap
             .unwrap()
             .iter()
             .any(|item| {
-                item["resource"] == "agent/orbit-agent"
+                item["resource"] == "orbit/orbit-agent"
                     && item["observed"] == "v1"
                     && item["drift"] == json!(["tool.agent_binary_mismatch"])
             })
@@ -330,7 +330,7 @@ async fn node_converge_compares_tools_and_skips_the_ones_that_match(app: Applica
     let items = show["data"]["drift"]["items"].as_array().unwrap();
     let agent_item = items
         .iter()
-        .find(|i| i["resource"] == "agent/orbit-agent")
+        .find(|i| i["resource"] == "orbit/orbit-agent")
         .unwrap();
     assert_eq!(
         (

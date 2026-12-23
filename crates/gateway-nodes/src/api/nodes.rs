@@ -744,7 +744,7 @@ async fn add_without_agent(
     if !super::node_settings::PLATFORMS.contains(&platform) {
         return Err(ApiError::validation(
             "platform",
-            "Choose linux, macos or ipados.",
+            "Choose linux, macos, ios or ipados.",
         ));
     }
     let ip = ip.to_string();
@@ -929,7 +929,7 @@ async fn check_self_enrollment(
 /// Self-enrolls the calling Linux or macOS WireGuard peer as a managed Orbit node, issuing a fresh
 /// per-node NATS nkey seed (returned once) and enabling Technician on the existing record in place.
 /// The optional body `{"reenroll": true}` asks for a new key on an enrolled node
-/// ([`check_self_enrollment`]). iPhone and iPad peers (`ipados`) stay operator devices.
+/// ([`check_self_enrollment`]). iPhone and iPad peers (`ios` or `ipados`) stay operator devices.
 async fn self_enroll(
     state: Inject<AppState>,
     caller: Option<Extension<access::Caller>>,
@@ -2028,9 +2028,13 @@ mod tests {
         assert_eq!(sessions[0].consumer, "tablet-1");
         assert_eq!(sessions[0].status, "held");
         assert_eq!(sessions[0].session_id.as_deref(), Some("sess-1"));
-        let tool = crate::db::tools::find("linux-worker", "agent", "orbit-agent")
-            .await
-            .unwrap();
+        let tool = crate::db::tools::find(
+            "linux-worker",
+            crate::db::tools::ORBIT_MANAGER,
+            crate::db::tools::AGENT_PACKAGE,
+        )
+        .await
+        .unwrap();
         assert!(tool.is_some());
         assert!(
             crate::db::list_operations(&crate::db::OperationFilter::default(), 10)
