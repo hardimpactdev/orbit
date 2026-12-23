@@ -23,7 +23,7 @@ cases:
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-      - api: {method: POST, path: extensions/factory/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
     act:
       - api:
           method: GET
@@ -105,7 +105,7 @@ cases:
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-      - api: {method: POST, path: extensions/factory/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
       - project_fixture: {as: proj, slug: proof-deps}
       - instance_fixture: {as: inst, project: "${proj.slug}", node: app-dev, name: deps-dev}
     act:

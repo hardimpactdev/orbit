@@ -21,7 +21,7 @@ cases:
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-      - api: {method: POST, path: extensions/factory/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
     stages:
       - act:
           - api:
@@ -75,7 +75,7 @@ cases:
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
-      - api: {method: POST, path: extensions/factory/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
     act:
       - api:
           method: PUT
@@ -94,3 +94,26 @@ cases:
             code: not_found
             request: none
     expect: []
+
+  - id: list-refused-while-disabled
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "GET /api/v1/ci/runners returns 409 extension.disabled while its owning extension is off"
+    summary: Disable CI runners, verify the refusal, then restore access.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
+    stages:
+      - act:
+          # Factory depends on Tasks until Tasks owns the routes and the factory switch returns 422.
+          - api: {method: POST, path: extensions/factory/disable, expect: {status: [200, 422]}}
+          - api: {method: POST, path: extensions/tasks/disable, expect: {status: 200}}
+        expect:
+          - api: {method: GET, path: ci/runners, expect: {status: 409, code: extension.disabled, request: none}}
+      - act:
+          - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+          - api: {method: POST, path: extensions/factory/enable, expect: {status: [200, 422]}}
+        expect:
+          - api: {method: GET, path: ci/runners, expect: {status: 200, request: none}}
