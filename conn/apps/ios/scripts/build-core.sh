@@ -66,18 +66,29 @@ for lib in "$DEVICE_LIB" "$SIM_LIB"; do
   fi
 done
 
-STAGE_HEADERS="$(mktemp -d "${TMPDIR:-/tmp}/conn-ffi-headers.XXXXXX")"
-trap 'rm -rf "$STAGE_HEADERS"' EXIT
+# Cargo releases its build lock before packaging. Each invocation needs its
+# own Xcode output, on the same filesystem as the published framework.
+BUILD_DIR="$(dirname "$OUT_XCFRAMEWORK")"
+mkdir -p "$BUILD_DIR"
+STAGE="$(mktemp -d "$BUILD_DIR/.conn-core.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+STAGE_HEADERS="$STAGE/Headers"
+mkdir "$STAGE_HEADERS"
 cp "$GENERATED_DIR/conn_ffiFFI.h" "$STAGE_HEADERS/"
 cp "$GENERATED_DIR/conn_ffiFFI.modulemap" "$STAGE_HEADERS/module.modulemap"
-
-mkdir -p "$(dirname "$OUT_XCFRAMEWORK")"
-rm -rf "$OUT_XCFRAMEWORK"
 
 echo "==> Packaging $OUT_XCFRAMEWORK"
 xcodebuild -create-xcframework \
   -library "$DEVICE_LIB" -headers "$STAGE_HEADERS" \
   -library "$SIM_LIB" -headers "$STAGE_HEADERS" \
-  -output "$OUT_XCFRAMEWORK"
+  -output "$STAGE/ConnCore.xcframework"
+
+# Only replace the previous build after Xcode succeeds. Keep the lock across
+# both operations so a concurrent mv cannot nest one framework inside another.
+(
+  lockf 9
+  rm -rf "$OUT_XCFRAMEWORK"
+  mv "$STAGE/ConnCore.xcframework" "$OUT_XCFRAMEWORK"
+) 9>"$BUILD_DIR/.conn-core.lock"
 
 echo "==> Built $OUT_XCFRAMEWORK"

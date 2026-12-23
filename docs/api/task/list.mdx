@@ -11,6 +11,8 @@ List tasks registered on the Gateway with optional Project and status filters.
 curl -s "$GATEWAY/api/v1/tasks"
 ```
 
+Rows with [objectives](/concepts/tasks#ordered-objectives) include the checklist in position order with each `checked` flag. Use [task:show](/api/task/show) for evidence by commit.
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).

@@ -1,4 +1,4 @@
-//! The service's HTTP side, on guest TCP port 3780.
+//! HTTP, WebSocket and optional UDP video on guest port 3780.
 //!
 //! - `GET /.well-known/remote-control`: `{"instance_id": n, "version": 1}`, `503` while
 //!   `instance.json` is missing or invalid.
@@ -21,10 +21,12 @@
 //! Connections from any address other than the VM's default gateway are closed before a byte is
 //! read ([`crate::gateway`]).
 
+mod udp;
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{
         State, WebSocketUpgrade,
         ws::{CloseFrame, Message, WebSocket, rejection::WebSocketUpgradeRejection},
@@ -34,11 +36,13 @@ use axum::{
     routing::get,
 };
 use futures_util::{SinkExt as _, StreamExt as _};
+use screen_transport::Feedback;
 use serde_json::json;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{mpsc, watch},
 };
+use udp::Endpoint;
 
 use crate::{
     auth::{self, Gate, Refusal},
@@ -48,7 +52,7 @@ use crate::{
     watch::Snapshot,
 };
 
-/// The guest TCP port.
+/// The shared TCP and UDP port.
 pub const PORT: u16 = 3780;
 /// The descriptor's `version`.
 pub const DESCRIPTOR_VERSION: u32 = 1;
@@ -87,17 +91,28 @@ pub async fn serve(
     filter: PeerFilter,
     service: Arc<Service>,
 ) -> std::io::Result<()> {
+    let filter = Arc::new(filter);
+    let mut app = router(service);
+    match tokio::net::UdpSocket::bind(listener.local_addr()?).await {
+        Ok(socket) => {
+            app = app.layer(Extension(Arc::new(Endpoint {
+                socket,
+                filter: filter.clone(),
+            })))
+        }
+        Err(error) => eprintln!("remote-control: UDP unavailable, using WebSocket: {error}"),
+    }
     let listener = Filtered {
         inner: listener,
         filter,
     };
-    axum::serve(listener, router(service)).await
+    axum::serve(listener, app).await
 }
 
 /// A listener that closes every connection `filter` does not allow before reading from it.
 struct Filtered {
     inner: TcpListener,
-    filter: PeerFilter,
+    filter: Arc<PeerFilter>,
 }
 
 impl axum::serve::Listener for Filtered {
@@ -165,6 +180,7 @@ async fn descriptor(State(service): State<Arc<Service>>) -> Response {
 /// `GET /screen/ws`.
 async fn screen_ws(
     State(service): State<Arc<Service>>,
+    endpoint: Option<Extension<Arc<Endpoint>>>,
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
@@ -214,7 +230,7 @@ async fn screen_ws(
                 }
                 (CLOSE_REVOKED, CLOSE_REVOKED_REASON)
             };
-            pump(socket, &handle, stop).await;
+            pump(socket, &handle, stop, endpoint.map(|e| e.0)).await;
             // Leaves the hub: after the last viewer, the helper link goes.
             drop(handle);
             eprintln!("remote-control: viewer from node {} left", claims.node);
@@ -226,29 +242,28 @@ async fn pump(
     socket: WebSocket,
     handle: &ViewerHandle,
     stop: impl Future<Output = (u16, &'static str)>,
+    endpoint: Option<Arc<Endpoint>>,
 ) {
     let (mut client_tx, mut client_rx) = socket.split();
     let close = {
-        let down = async {
-            loop {
-                let message = match handle.next().await {
-                    Ok(Outbound::Text(text)) => Message::Text(text),
-                    Ok(Outbound::Video { frame, .. }) => Message::Binary(frame),
-                    Err(close) => return Some(close),
-                };
-                if client_tx.send(message).await.is_err() {
-                    return None;
-                }
-            }
-        };
+        let (reports, feedback) = mpsc::channel(64);
+        let down = udp::send(&mut client_tx, handle, endpoint, feedback);
         let up = async {
             while let Some(Ok(message)) = client_rx.next().await {
                 match message {
-                    Message::Text(text) => match serde_json::from_str(text.as_str()) {
-                        Ok(message) => handle.on_client(message),
-                        Err(_) => handle
-                            .reply(error_text("invalid_message", "not a screen client message")),
-                    },
+                    Message::Text(text) => {
+                        if let Ok(message) = serde_json::from_str(text.as_str()) {
+                            handle.on_client(message);
+                        } else if let Ok(feedback) = serde_json::from_str::<Feedback>(text.as_str())
+                        {
+                            let _ = reports.try_send(feedback);
+                        } else {
+                            handle.reply(error_text(
+                                "invalid_message",
+                                "not a screen client message",
+                            ));
+                        }
+                    }
                     Message::Binary(_) => {
                         handle.reply(error_text(
                             "invalid_message",
@@ -261,9 +276,11 @@ async fn pump(
             }
         };
         tokio::select! {
-            close = down => close,
-            () = up => None,
+            biased;
             close = stop => Some(close),
+            close = handle.closed() => Some(close),
+            () = up => None,
+            close = down => close,
         }
     };
     if let Some((code, reason)) = close {

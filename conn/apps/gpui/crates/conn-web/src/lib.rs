@@ -803,6 +803,20 @@ impl WebRuntime {
         mac::host::pump();
     }
 
+    /// Offscreen browsers in this process awaiting CEF's `on_before_close`, including those
+    /// whose views have already been dropped. Check between pumps on the main thread.
+    #[must_use]
+    pub fn live_browser_count(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        {
+            mac::view::live_browser_count()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
     /// Shuts down CEF started with [`WebRuntime::start_pumped`]. Close every view and pump until
     /// they are gone first. CEF cannot start again in this process. Right after `cef::shutdown()`
     /// (and also when a start failed once it had taken the profile) this releases the browser

@@ -1,7 +1,7 @@
 //! Brief versions and brief-review verdicts.
 //!
 //! Every top-level task has immutable, numbered snapshots of its brief in `task_brief_versions`: its title, brief, own
-//! deliverables, and its subtasks' ids, titles, briefs and deliverables in position order. Creating a task records
+//! deliverables, ordered objectives and its subtasks' ids, titles, briefs and deliverables in position order. Creating a task records
 //! version 1, and every write that changes any of that records the next version in the same transaction ([`record`]).
 //! A write that changes nothing of it (a runner, a status move) records no version.
 //!
@@ -67,11 +67,12 @@ impl std::str::FromStr for BriefVerdict {
 /// Records the task's brief as its next version when it differs from the current one, and answers the current version
 /// number. The caller owns the transaction of the write that changed the brief.
 pub(crate) async fn record(task: i64, now: DateTime<Utc>) -> Result<i64, Refusal> {
-    // The snapshot expression matches the migration's backfill, so an unchanged brief compares equal.
+    // Preserve the backfilled snapshot byte for byte without objectives. Reporting progress
+    // changes checked, never the criteria the brief reviewer assessed.
     sql("INSERT INTO task_brief_versions (task_id, version, snapshot, created_at)
          SELECT t.id,
              coalesce((SELECT max(version) FROM task_brief_versions WHERE task_id = t.id), 0) + 1,
-             json_object(
+             json_patch(json_object(
                  'title', t.title,
                  'brief', t.brief,
                  'deliverables', json(t.deliverables),
@@ -79,7 +80,11 @@ pub(crate) async fn record(task: i64, now: DateTime<Utc>) -> Result<i64, Refusal
                      SELECT json_group_array(json_object(
                          'id', s.id, 'title', s.title, 'brief', s.brief, 'deliverables', json(s.deliverables)))
                      FROM (SELECT id, title, brief, deliverables FROM tasks
-                           WHERE parent_id = t.id ORDER BY position, id) s)) AS snapshot,
+                           WHERE parent_id = t.id ORDER BY position, id) s)),
+                 CASE WHEN t.objectives IS NULL THEN '{}' ELSE json_object('objectives', (
+                     SELECT json_group_array(json_remove(value, '$.checked'))
+                     FROM (SELECT value FROM json_each(t.objectives)
+                           ORDER BY json_extract(value, '$.position')))) END) AS snapshot,
              ?2
          FROM tasks t
          WHERE t.id = ?1 AND t.parent_id IS NULL
@@ -452,6 +457,44 @@ mod tests {
     }
 
     #[laravel::test(app = crate::workflow::wake_tests::app)]
+    async fn task_objective_brief_version_and_proof_lint(_app: Application) {
+        project().await;
+        let brief = "## Problem\n- Empty search\n## Expected outcome\n- No matches\n## Guardrails\n- Keep existing filters";
+        let task = create(json!({"project_id":1,"title":"Search","brief":brief})).await;
+        let existing = tasks::find(task).await.unwrap();
+        assert!(existing.objectives.is_none());
+        assert!(tasks::check_todo(&existing).await.is_err());
+        assert_eq!(record(task, Utc::now()).await.unwrap(), 1);
+        let a =
+            json!({"id":"empty","position":2,"title":"Empty input","verify_note":"Inspect query"});
+        let b =
+            json!({"id":"filter","position":1,"title":"Filters","verify_note":"Inspect filters"});
+        let updated = tasks::update(task, &json!({"objectives":[a,b]}))
+            .await
+            .unwrap();
+        assert_eq!(updated["todo_readiness"]["ready"], true);
+        tasks::check_todo(&tasks::find(task).await.unwrap())
+            .await
+            .unwrap();
+        approve_for_test(task).await;
+        tasks::update(task, &json!({"objectives":[b,a]}))
+            .await
+            .unwrap();
+        assert_eq!(current(task).await.unwrap(), Some(2));
+        assert_eq!(shown(task).await["state"], "approved");
+        tasks::update(task, &json!({"objectives":[b]}))
+            .await
+            .unwrap();
+        assert_eq!(shown(task).await["state"], "pending");
+        assert_eq!(current(task).await.unwrap(), Some(3));
+        let bad = tasks::update(task, &json!({"status":"todo","brief":"Draft"}))
+            .await
+            .unwrap_err();
+        assert_eq!(bad.code, "tasks.brief_invalid");
+        assert_eq!(current(task).await.unwrap(), Some(3));
+    }
+
+    #[laravel::test(app = crate::workflow::wake_tests::app)]
     async fn brief_review_version_increments_on_edit(_app: Application) {
         project().await;
         let task = create(
@@ -765,6 +808,7 @@ mod tests {
         let insert = async |status: &'static str, parent: Option<(i64, i64)>| {
             crate::store::insert(
                 &crate::store::New {
+                    objectives: None,
                     project_id: 1,
                     parent,
                     title: "t",

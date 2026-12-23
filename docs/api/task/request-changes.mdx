@@ -51,7 +51,7 @@ Then the Gateway reads the pull request from GitHub. It must still be open, read
 
 The request revokes the approval in the same step that records it. From then on [`task:complete`](/api/task/complete) refuses the task and nothing can publish the revoked candidate again. The task moves to `running`.
 
-Everything stays in place. The task keeps its Instance, branch, pull request, agents, receipts, completed subtasks and earlier rounds. Completed subtasks are not reopened or run again. The round is a new fixup subtask that carries the exact feedback, the round number and the prior candidate commit.
+Everything stays in place. The task keeps its Instance, branch, pull request, agents, receipts, completed subtasks and earlier rounds. Completed subtasks are not reopened or run again. Tasks with objectives and interactive tasks keep the round on the task itself. Other tasks get a fixup subtask that carries the exact feedback, the round number and the prior candidate commit.
 
 ## The fixup round
 

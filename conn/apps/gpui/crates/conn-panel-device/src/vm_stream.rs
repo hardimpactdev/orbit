@@ -404,6 +404,14 @@ impl std::fmt::Debug for VmStreamHandle {
 }
 
 impl VmStreamHandle {
+    pub(super) fn take_transport_stats(&self) -> conn_client::screen::ScreenTransportStats {
+        self.commands
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(ScreenCommandSender::take_transport_stats))
+            .unwrap_or_default()
+    }
+
     /// Sends `message` on the live socket. False while reconnecting or when the queue is full.
     pub(super) fn send(&self, message: ScreenClientMessage) -> bool {
         self.commands

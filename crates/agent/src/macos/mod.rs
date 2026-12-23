@@ -13,6 +13,7 @@ pub mod nats;
 pub(crate) mod polar_release;
 pub(crate) mod policy_config;
 mod providers;
+pub(crate) use providers::template::provider_guest;
 pub(super) mod proxy_job;
 // Native macOS CI Scale Set runner (disabled by default; explicit opt-in via host config/env).
 pub(crate) mod scaleset;

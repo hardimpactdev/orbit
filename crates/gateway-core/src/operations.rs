@@ -113,7 +113,6 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::METRICS_EXPORTER_CONVERGE
         | action::NODE_APT_UPGRADE
         | action::NODE_CONVERGE
-        | action::PROVIDER_TEMPLATE_REFRESH
         | action::TOOL_CONVERGE
         | action::TOOL_INSTALL
         | action::TOOL_UPDATE
@@ -122,6 +121,10 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::CLUSTER_ROUTER_PREPARE
         | action::VPN_CONVERGE
         | action::NODE_WIREGUARD_CONVERGE => ROLE_ACTION_TIMEOUT,
+        // Two sequential clone/boot cycles, Darwin artifact downloads and
+        // checks, then stopped promotion. Cleanup may need two VM stops.
+        action::PROVIDER_TEMPLATE_REFRESH => Duration::from_mins(120),
+        action::PROVIDER_TEMPLATE_RECONCILE => Duration::from_mins(15),
         action::INSTANCE_DEPLOY
         | action::INSTANCE_SPLIT_WORKER_PREPARE
         | action::INSTANCE_SPLIT_WEB_DEPLOY
@@ -1532,6 +1535,20 @@ mod tests {
                 orbit_proto::instance_check::TIMEOUT + Duration::from_secs(3600) + ACTION_TIMEOUT
             );
         }
+    }
+
+    #[test]
+    fn mac_provider_template_orders_cover_sequential_boot_and_cleanup() {
+        let budget = |kind| order_timeout(kind, &json!({}));
+        let two_boot_phases = Duration::from_mins(2 * (10 + 15));
+        let downloads_and_verification = Duration::from_mins(4 * (5 + 2 + 2));
+        let cleanup = budget(action::PROVIDER_TEMPLATE_RECONCILE);
+        assert!(cleanup >= Duration::from_mins(2 * (2 + 2)));
+        assert!(
+            budget(action::PROVIDER_TEMPLATE_REFRESH)
+                > two_boot_phases + downloads_and_verification + cleanup
+        );
+        assert_eq!(budget(action::PROVIDER_TEMPLATE_INSPECT), ACTION_TIMEOUT);
     }
 
     /// A nested create or deploy waits for the fleet phase on top of the plain budget, with a margin; plain orders and

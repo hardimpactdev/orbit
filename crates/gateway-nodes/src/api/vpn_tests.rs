@@ -682,6 +682,8 @@ fn upgraded(s: &crate::api::tests::TestState, node: &str) {
                 .map(|&c| c.to_owned())
                 .collect(),
             apple_signing_team_id: None,
+            apple_signing_targets: Vec::new(),
+            app_install_targets: Vec::new(),
         },
     );
 }

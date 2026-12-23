@@ -13,17 +13,21 @@
 //! Mac). Present but malformed, symlinked, hardlinked, non-root-owned, or insecurely permissioned
 //! files fail closed with an actionable error.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 
+use orbit_proto::macos_app_install::{ApprovedMacApp, MacAppInstallScope};
 use orbit_proto::macos_signing::{
-    MACOS_APP_INSTALL_CAPABILITY, MACOS_APP_SIGN_CAPABILITY, is_valid_apple_team_id,
+    ApprovedBinary, ApprovedBundle, MACOS_APP_INSTALL_CAPABILITY, MACOS_APP_SIGN_CAPABILITY,
+    is_valid_apple_team_id, is_valid_binary_filename, is_valid_bundle_identifier,
+    is_valid_target_id,
 };
 use orbit_proto::polar_release::MACOS_IOS_DELIVERY_CAPABILITY;
 use serde::Deserialize;
+use uuid::Uuid;
 
 /// Current policy file schema version.
 pub(crate) const POLICY_SCHEMA_VERSION: u32 = 1;
@@ -52,12 +56,264 @@ pub(crate) const DEVELOPER_ID_APPLICATION_CLASS: &str = "Developer ID Applicatio
 /// Required certificate class for `ios-delivery.toml`.
 pub(crate) const APPLE_DEVELOPMENT_CLASS: &str = "Apple Development";
 
+/// Maximum provisioning profile size read into memory (1 MiB).
+const MAX_PROVISION_PROFILE_BYTES: u64 = 1024 * 1024;
+
+/// Hard-coded fail-closed forbidden entitlements that may NEVER be granted by any
+/// `apple-signing.toml` policy (outer bundle or any helper).
+pub(crate) const FORBIDDEN_ENTITLEMENTS: &[&str] = &[
+    "com.apple.security.get-task-allow",
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.cs.disable-executable-page-protection",
+    "com.apple.security.cs.allow-dyld-environment-variables",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+];
+
+/// Typed entitlement value declared in local `apple-signing.toml` and synthesized strictly into
+/// an XML plist on the signing host.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum EntitlementValue {
+    Bool(bool),
+    String(String),
+    Array(Vec<String>),
+}
+
+/// Pinned local provisioning profile reference declared in `apple-signing.toml`.
+///
+/// The profile MUST live strictly under `<state_dir>/profiles/` and is installed strictly from
+/// root-owned local disk into `bundle_rel_dest` — never trusted from an unsigned input archive.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProvisionProfilePolicy {
+    pub(crate) path: String,
+    pub(crate) uuid: String,
+    #[serde(default = "default_provision_profile_dest")]
+    pub(crate) bundle_rel_dest: String,
+}
+
+fn default_provision_profile_dest() -> String {
+    "Contents/embedded.provisionprofile".to_owned()
+}
+
+/// One approved bundle identity (`.app` directory names, `CFBundleIdentifier`, main executable,
+/// and optional display name) for a [`SigningBundlePolicy`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BundleIdentityPolicy {
+    pub(crate) bundle_names: Vec<String>,
+    pub(crate) bundle_id: String,
+    pub(crate) executable: String,
+    #[serde(default)]
+    pub(crate) display_name: Option<String>,
+}
+
+impl BundleIdentityPolicy {
+    /// Returns the primary `.app` directory name.
+    #[must_use]
+    pub(crate) fn primary_bundle_name(&self) -> &str {
+        self.bundle_names.first().map_or("", String::as_str)
+    }
+
+    /// Returns `Contents/MacOS/<executable>`.
+    #[must_use]
+    pub(crate) fn main_executable_path(&self) -> String {
+        format!("Contents/MacOS/{}", self.executable)
+    }
+}
+
+/// Kind of nested helper declared in a [`SigningBundlePolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HelperKind {
+    NestedApp,
+    Appex,
+    Macho,
+    Dylib,
+}
+
+/// Strict LaunchAgent template validation rule (generalizing `RemoteControlLaunchAgent`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LaunchAgentTemplatePolicy {
+    pub(crate) resource_rel_path: String,
+    pub(crate) label: String,
+    pub(crate) placeholder: String,
+    #[serde(default)]
+    pub(crate) suffix: String,
+    #[serde(default)]
+    pub(crate) trailing_args: Vec<String>,
+}
+
+/// One approved nested helper inside a [`SigningBundlePolicy`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SigningHelperPolicy {
+    pub(crate) id: String,
+    pub(crate) kind: HelperKind,
+    #[serde(default)]
+    pub(crate) bundle_path: Option<String>,
+    pub(crate) executable_rel_path: String,
+    #[serde(default)]
+    pub(crate) containing_bundle_path: Option<String>,
+    #[serde(default)]
+    pub(crate) identifier: String,
+    #[serde(default)]
+    pub(crate) identifiers_by_bundle_id: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) entitlements: BTreeMap<String, EntitlementValue>,
+    #[serde(default)]
+    pub(crate) extension_point: Option<String>,
+    #[serde(default)]
+    pub(crate) provision_profile: Option<ProvisionProfilePolicy>,
+    #[serde(default)]
+    pub(crate) allow_relative_resource_symlinks: bool,
+    #[serde(default)]
+    pub(crate) launch_agent: Option<LaunchAgentTemplatePolicy>,
+}
+
+impl SigningHelperPolicy {
+    /// Resolves the code-signing identifier for this helper under outer `bundle_id`.
+    #[must_use]
+    pub(crate) fn identifier_for(&self, bundle_id: &str) -> Option<&str> {
+        if let Some(mapped) = self.identifiers_by_bundle_id.get(bundle_id) {
+            return Some(mapped.as_str());
+        }
+        (!self.identifier.is_empty()).then_some(self.identifier.as_str())
+    }
+
+    /// Returns the bundle-relative path passed to `codesign` (the nested bundle directory for
+    /// `NestedApp`/`Appex`, or the executable path for `Macho`/`Dylib`).
+    #[must_use]
+    pub(crate) fn sign_target_rel_path(&self) -> &str {
+        self.bundle_path
+            .as_deref()
+            .unwrap_or(self.executable_rel_path.as_str())
+    }
+}
+
+fn default_commit_plist_key() -> Option<String> {
+    Some("OrbitSourceCommit".to_owned())
+}
+
+/// Policy-driven `.app` release signing target declared in `apple-signing.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SigningBundlePolicy {
+    pub(crate) id: String,
+    pub(crate) identities: Vec<BundleIdentityPolicy>,
+    #[serde(default)]
+    pub(crate) icon_name: Option<String>,
+    #[serde(default = "default_commit_plist_key")]
+    pub(crate) commit_plist_key: Option<String>,
+    #[serde(default)]
+    pub(crate) commit_plist_optional: bool,
+    #[serde(default)]
+    pub(crate) extra_allowed_plist_keys: Vec<String>,
+    #[serde(default)]
+    pub(crate) requires_cef_runtime: bool,
+    #[serde(default)]
+    pub(crate) notarize: bool,
+    #[serde(default)]
+    pub(crate) entitlements: BTreeMap<String, EntitlementValue>,
+    #[serde(default)]
+    pub(crate) provision_profile: Option<ProvisionProfilePolicy>,
+    #[serde(default)]
+    pub(crate) allowed_resource_bundles: Vec<String>,
+    #[serde(default)]
+    pub(crate) allowed_safari_js: Vec<String>,
+    #[serde(default)]
+    pub(crate) helpers: Vec<SigningHelperPolicy>,
+    #[serde(default)]
+    pub(crate) helper_layouts: Vec<Vec<String>>,
+    #[serde(default)]
+    pub(crate) identical_presign_pairs: Vec<[String; 2]>,
+    #[serde(default)]
+    pub(crate) launch_agents: Vec<LaunchAgentTemplatePolicy>,
+}
+
+impl SigningBundlePolicy {
+    /// Looks up a declared helper by its `id`.
+    #[must_use]
+    pub(crate) fn helper(&self, id: &str) -> Option<&SigningHelperPolicy> {
+        self.helpers.iter().find(|h| h.id == id)
+    }
+
+    /// Finds the identity matching `expected_bundle_id`.
+    #[must_use]
+    pub(crate) fn identity_for_bundle_id(&self, bundle_id: &str) -> Option<&BundleIdentityPolicy> {
+        self.identities.iter().find(|id| id.bundle_id == bundle_id)
+    }
+
+    /// Matches an unordered set of requested helper IDs against `helper_layouts`, returning the
+    /// exact ordered helper definitions in inside-out signing order.
+    pub(crate) fn resolve_helper_layout(
+        &self,
+        requested_ids: &[&str],
+    ) -> Result<Vec<&SigningHelperPolicy>, String> {
+        let mut requested_set = BTreeSet::new();
+        for &id in requested_ids {
+            if self.helper(id).is_none() {
+                return Err(format!(
+                    "helper {id:?} is not permitted for signing bundle {:?}",
+                    self.id
+                ));
+            }
+            if !requested_set.insert(id) {
+                return Err(format!(
+                    "duplicate helper {id:?} for signing bundle {:?}",
+                    self.id
+                ));
+            }
+        }
+        if self.helpers.is_empty() && self.helper_layouts.is_empty() {
+            if requested_set.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Err(format!(
+                "helpers are not permitted for signing bundle {:?}",
+                self.id
+            ));
+        }
+        let Some(layout) = self.helper_layouts.iter().find(|layout| {
+            layout.len() == requested_set.len()
+                && layout.iter().all(|id| requested_set.contains(id.as_str()))
+        }) else {
+            return Err(format!(
+                "helpers do not match any approved helper layout for signing bundle {:?}",
+                self.id
+            ));
+        };
+        let mut resolved = Vec::with_capacity(layout.len());
+        for id in layout {
+            let helper = self
+                .helper(id)
+                .ok_or_else(|| format!("unknown helper {id:?} in layout"))?;
+            resolved.push(helper);
+        }
+        Ok(resolved)
+    }
+}
+
+/// Policy-driven standalone macOS arm64 binary target declared in `apple-signing.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SigningBinaryPolicy {
+    pub(crate) id: String,
+    pub(crate) binary_name: String,
+    pub(crate) identifiers: Vec<String>,
+}
+
 /// Root-owned `apple-signing.toml` (`schema = 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppleSigningPolicy {
     pub(crate) schema: u32,
     pub(crate) identity: AppleSigningIdentity,
+    #[serde(default)]
+    pub(crate) bundles: Vec<SigningBundlePolicy>,
+    #[serde(default)]
+    pub(crate) binaries: Vec<SigningBinaryPolicy>,
 }
 
 /// `[identity]` section of `apple-signing.toml`.
@@ -71,7 +327,7 @@ pub(crate) struct AppleSigningIdentity {
 }
 
 impl AppleSigningPolicy {
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self, state_dir: Option<&Path>) -> Result<(), String> {
         if self.schema != POLICY_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported apple-signing.toml schema {} (expected {POLICY_SCHEMA_VERSION})",
@@ -96,13 +352,75 @@ impl AppleSigningPolicy {
                 ));
             }
         }
+        let mut seen_bundle_ids = BTreeSet::new();
+        for bundle in &self.bundles {
+            if !is_valid_target_id(&bundle.id) {
+                return Err(format!(
+                    "apple-signing.toml bundles[].id {:?} is not a valid target_id",
+                    bundle.id
+                ));
+            }
+            if !seen_bundle_ids.insert(bundle.id.as_str()) {
+                return Err(format!(
+                    "apple-signing.toml declares duplicate bundle id {:?}",
+                    bundle.id
+                ));
+            }
+            validate_signing_bundle(bundle, &self.identity, state_dir)?;
+        }
+        let mut seen_binary_ids = BTreeSet::new();
+        for binary in &self.binaries {
+            if !is_valid_target_id(&binary.id) {
+                return Err(format!(
+                    "apple-signing.toml binaries[].id {:?} is not a valid target_id",
+                    binary.id
+                ));
+            }
+            if !seen_binary_ids.insert(binary.id.as_str()) {
+                return Err(format!(
+                    "apple-signing.toml declares duplicate binary id {:?}",
+                    binary.id
+                ));
+            }
+            if !is_valid_binary_filename(&binary.binary_name) {
+                return Err(format!(
+                    "apple-signing.toml binaries[{:?}].binary_name {:?} is invalid",
+                    binary.id, binary.binary_name
+                ));
+            }
+            if binary.identifiers.is_empty() {
+                return Err(format!(
+                    "apple-signing.toml binaries[{:?}].identifiers must be non-empty",
+                    binary.id
+                ));
+            }
+            for ident in &binary.identifiers {
+                if !is_valid_bundle_identifier(ident) {
+                    return Err(format!(
+                        "apple-signing.toml binaries[{:?}].identifiers contains invalid identifier {ident:?}",
+                        binary.id
+                    ));
+                }
+            }
+        }
         Ok(())
     }
-
     /// Returns the first configured notarization keychain profile, if any.
     #[must_use]
     pub(crate) fn primary_notary_profile(&self) -> Option<&str> {
         self.identity.notary_profiles.first().map(String::as_str)
+    }
+
+    /// Looks up a configured bundle signing policy by target ID.
+    #[must_use]
+    pub(crate) fn bundle(&self, id: &str) -> Option<&SigningBundlePolicy> {
+        self.bundles.iter().find(|b| b.id == id)
+    }
+
+    /// Looks up a configured standalone binary signing policy by target ID.
+    #[must_use]
+    pub(crate) fn binary(&self, id: &str) -> Option<&SigningBinaryPolicy> {
+        self.binaries.iter().find(|b| b.id == id)
     }
 }
 
@@ -215,12 +533,95 @@ impl IosDeliveryPolicy {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Approved identity for one opted-in app in `app-install.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InstallIdentityPolicy {
+    pub(crate) app_names: Vec<String>,
+    pub(crate) bundle_id: String,
+    pub(crate) executable: String,
+}
+
+impl InstallIdentityPolicy {
+    /// Returns the primary `.app` directory name.
+    #[must_use]
+    pub(crate) fn primary_app_name(&self) -> &str {
+        self.app_names.first().map_or("", String::as_str)
+    }
+
+    /// Returns transition legacy `.app` directory names (everything after index 0).
+    #[must_use]
+    pub(crate) fn legacy_app_names(&self) -> &[String] {
+        self.app_names.get(1..).unwrap_or(&[])
+    }
+}
+
+/// LaunchAgent reload rule declared in `app-install.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LaunchAgentReloadPolicy {
+    pub(crate) label: String,
+    #[serde(default)]
+    pub(crate) required: bool,
+}
+
+/// Signed helper verification entry declared inside `app-install.toml` `[[apps]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InstallHelperPolicy {
+    pub(crate) relative_path: String,
+    pub(crate) identifier: String,
+    #[serde(default)]
+    pub(crate) nested_bundle_path: Option<String>,
+    #[serde(default)]
+    pub(crate) containing_bundle_path: Option<String>,
+}
+
+/// Opted-in installable macOS app target declared in `app-install.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AppInstallTargetPolicy {
+    pub(crate) id: String,
+    pub(crate) identities: Vec<InstallIdentityPolicy>,
+    #[serde(default)]
+    pub(crate) icon_name: Option<String>,
+    #[serde(default)]
+    pub(crate) commit_plist_key: Option<String>,
+    #[serde(default)]
+    pub(crate) team_id: Option<String>,
+    pub(crate) allowed_scopes: Vec<MacAppInstallScope>,
+    #[serde(default)]
+    pub(crate) allow_restart_if_running: bool,
+    #[serde(default = "default_true")]
+    pub(crate) guard_unrelated_destination: bool,
+    #[serde(default)]
+    pub(crate) requires_cef_runtime: bool,
+    #[serde(default)]
+    pub(crate) reload_launch_agents: Vec<LaunchAgentReloadPolicy>,
+    #[serde(default)]
+    pub(crate) helper_layouts: Vec<Vec<InstallHelperPolicy>>,
+}
+
+impl AppInstallTargetPolicy {
+    /// Finds the identity matching `expected_bundle_id`.
+    #[must_use]
+    pub(crate) fn identity_for_bundle_id(&self, bundle_id: &str) -> Option<&InstallIdentityPolicy> {
+        self.identities.iter().find(|id| id.bundle_id == bundle_id)
+    }
+}
+
 /// Root-owned `app-install.toml` (`schema = 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppInstallPolicy {
     pub(crate) schema: u32,
     pub(crate) trusted_team_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) apps: Vec<AppInstallTargetPolicy>,
 }
 
 impl AppInstallPolicy {
@@ -241,7 +642,29 @@ impl AppInstallPolicy {
                 ));
             }
         }
+        let mut seen_app_ids = BTreeSet::new();
+        for app in &self.apps {
+            if !is_valid_target_id(&app.id) {
+                return Err(format!(
+                    "app-install.toml apps[].id {:?} is not a valid target_id",
+                    app.id
+                ));
+            }
+            if !seen_app_ids.insert(app.id.as_str()) {
+                return Err(format!(
+                    "app-install.toml declares duplicate app id {:?}",
+                    app.id
+                ));
+            }
+            validate_app_install_target(app)?;
+        }
         Ok(())
+    }
+
+    /// Looks up a configured installable app target by ID.
+    #[must_use]
+    pub(crate) fn app(&self, id: &str) -> Option<&AppInstallTargetPolicy> {
+        self.apps.iter().find(|a| a.id == id)
     }
 
     /// Returns whether `team_id` is explicitly trusted by this local install policy.
@@ -252,23 +675,71 @@ impl AppInstallPolicy {
     }
 }
 
-/// Local capabilities and signing identity advertised by this macOS node based on verified local
-/// root-owned policy files.
+/// Local capabilities, signing identity, and opaque target IDs advertised by this macOS node
+/// based on verified local root-owned policy files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LocalNodeCapabilities {
     pub(crate) capabilities: Vec<String>,
     pub(crate) apple_signing_team_id: Option<String>,
+    pub(crate) apple_signing_targets: Vec<String>,
+    pub(crate) app_install_targets: Vec<String>,
+}
+
+/// Returns the deduplicated sorted list of opaque signing target IDs advertised by a node with
+/// `apple-signing.toml` (union of configured bundle/binary IDs and legacy built-in targets).
+#[must_use]
+pub(crate) fn advertised_signing_targets(policy: &AppleSigningPolicy) -> Vec<String> {
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for b in ApprovedBundle::ALL {
+        ids.insert(b.wire_name().to_owned());
+    }
+    for b in ApprovedBinary::ALL {
+        ids.insert(b.wire_name().to_owned());
+    }
+    for b in &policy.bundles {
+        ids.insert(b.id.clone());
+    }
+    for b in &policy.binaries {
+        ids.insert(b.id.clone());
+    }
+    ids.into_iter().collect()
+}
+
+/// Returns the deduplicated sorted list of opaque install target IDs advertised by a node with
+/// `macos.app_install` enabled (union of configured `app-install.toml` app IDs and legacy
+/// built-in targets).
+#[must_use]
+pub(crate) fn advertised_install_targets(policy: Option<&AppInstallPolicy>) -> Vec<String> {
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for a in ApprovedMacApp::ALL {
+        ids.insert(a.slug().to_owned());
+    }
+    if let Some(policy) = policy {
+        for a in &policy.apps {
+            ids.insert(a.id.clone());
+        }
+    }
+    ids.into_iter().collect()
 }
 
 /// Inspects the agent state directory for valid root-owned local policy files and returns the
-/// capabilities (and optional signing Team ID) this macOS node should advertise in `NodeState`.
+/// capabilities (and optional signing Team ID + opaque target IDs) this macOS node should
+/// advertise in `NodeState`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn discover_local_capabilities(state_dir: &Path) -> LocalNodeCapabilities {
+    discover_local_capabilities_with_security(state_dir, enforce_root_in_production())
+}
+
+pub(crate) fn discover_local_capabilities_with_security(
+    state_dir: &Path,
+    enforce_root_ownership: bool,
+) -> LocalNodeCapabilities {
     let mut caps = LocalNodeCapabilities::default();
 
-    match load_apple_signing(state_dir) {
+    match load_apple_signing_with_security(state_dir, enforce_root_ownership) {
         Ok(Some(policy)) => {
             caps.capabilities.push(MACOS_APP_SIGN_CAPABILITY.to_owned());
+            caps.apple_signing_targets = advertised_signing_targets(&policy);
             caps.apple_signing_team_id = Some(policy.identity.team_id);
         }
         Ok(None) => {}
@@ -277,7 +748,7 @@ pub(crate) fn discover_local_capabilities(state_dir: &Path) -> LocalNodeCapabili
         }
     }
 
-    match load_ios_delivery(state_dir) {
+    match load_ios_delivery_with_security(state_dir, enforce_root_ownership) {
         Ok(Some(_)) => {
             caps.capabilities
                 .push(MACOS_IOS_DELIVERY_CAPABILITY.to_owned());
@@ -288,28 +759,32 @@ pub(crate) fn discover_local_capabilities(state_dir: &Path) -> LocalNodeCapabili
         }
     }
 
-    let app_install_enabled = match load_app_install(state_dir) {
-        Ok(Some(_)) => true,
+    let app_install_policy = match load_app_install_with_security(state_dir, enforce_root_ownership)
+    {
+        Ok(Some(policy)) => Some(Some(policy)),
         Ok(None) => {
             // Rolling-upgrade fallback: advertise macos.app_install when the running agent binary
             // carries a valid Developer ID TeamIdentifier (or ORBIT_APPLE_TEAM_ID is configured).
             #[cfg(target_os = "macos")]
             {
-                orbit_agent_tools::agent_install::macos_signature::resolve_trusted_team_id().is_ok()
+                orbit_agent_tools::agent_install::macos_signature::resolve_trusted_team_id()
+                    .is_ok()
+                    .then_some(None)
             }
             #[cfg(not(target_os = "macos"))]
             {
-                false
+                None
             }
         }
         Err(err) => {
             tracing::warn!(%err, "ignoring invalid app-install.toml; not advertising macos.app_install");
-            false
+            None
         }
     };
-    if app_install_enabled {
+    if let Some(maybe_policy) = app_install_policy {
         caps.capabilities
             .push(MACOS_APP_INSTALL_CAPABILITY.to_owned());
+        caps.app_install_targets = advertised_install_targets(maybe_policy.as_ref());
     }
 
     caps
@@ -347,7 +822,7 @@ pub(crate) fn load_apple_signing_with_security(
     };
     let parsed: AppleSigningPolicy = toml::from_str(&raw)
         .map_err(|err| format!("failed to parse {APPLE_SIGNING_POLICY_FILE}: {err}"))?;
-    parsed.validate()?;
+    parsed.validate(Some(state_dir))?;
     Ok(Some(parsed))
 }
 
@@ -631,6 +1106,693 @@ fn is_valid_ios_udid(udid: &str) -> bool {
     }
 }
 
+/// Validates a clean relative POSIX path inside a bundle or policy directory:
+/// no leading `/`, no trailing `/`, no `..` or `.` segments, no `\`, no NUL or control chars.
+#[must_use]
+pub(crate) fn is_valid_relative_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 512
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains('\\')
+        || path.bytes().any(|b| b <= 0x1f || b == 0x7f)
+    {
+        return false;
+    }
+    path.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn is_valid_app_dir_name(name: &str) -> bool {
+    name.len() > 4
+        && name.len() <= 128
+        && name.ends_with(".app")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.starts_with('.')
+        && name.trim() == name
+        && !name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+fn is_valid_plist_key(key: &str) -> bool {
+    (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+}
+
+fn is_valid_icon_stem(stem: &str) -> bool {
+    (1..=128).contains(&stem.len())
+        && !stem.contains('/')
+        && !stem.contains('\\')
+        && !stem.contains("..")
+        && !stem.starts_with('.')
+        && stem.trim() == stem
+        && !stem.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+fn is_valid_safari_js_filename(name: &str) -> bool {
+    name.len() > 3
+        && name.len() <= 128
+        && name.ends_with(".js")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.starts_with('.')
+        && !name.bytes().any(|b| b <= 0x1f || b == 0x7f)
+}
+
+/// Validates a policy entitlement map, unconditionally rejecting all hard-coded forbidden
+/// entitlements and malformed keys/values.
+pub(crate) fn validate_entitlements(
+    entitlements: &BTreeMap<String, EntitlementValue>,
+    context: &str,
+) -> Result<(), String> {
+    for (key, value) in entitlements {
+        if !is_valid_plist_key(key) {
+            return Err(format!("{context}: invalid entitlement key {key:?}"));
+        }
+        if FORBIDDEN_ENTITLEMENTS.contains(&key.as_str()) {
+            return Err(format!(
+                "{context}: entitlement {key:?} is unconditionally forbidden by hard-coded security policy"
+            ));
+        }
+        match value {
+            EntitlementValue::Bool(_) => {}
+            EntitlementValue::String(s) => {
+                if s.len() > 512 || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(format!(
+                        "{context}: entitlement {key:?} has invalid string value"
+                    ));
+                }
+            }
+            EntitlementValue::Array(items) => {
+                if items.len() > 64 {
+                    return Err(format!(
+                        "{context}: entitlement {key:?} array exceeds 64 entries"
+                    ));
+                }
+                for item in items {
+                    if item.len() > 512 || item.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        return Err(format!(
+                            "{context}: entitlement {key:?} contains invalid array item"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves and validates that `raw_path` sits strictly inside `<state_dir>/profiles/` with no
+/// traversal (`..`/`.`) or path escape.
+pub(crate) fn resolve_provision_profile_path(
+    state_dir: &Path,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    if raw_path.is_empty()
+        || raw_path.len() > 512
+        || raw_path.contains('\\')
+        || raw_path.bytes().any(|b| b <= 0x1f || b == 0x7f)
+    {
+        return Err(format!("invalid provision_profile.path {raw_path:?}"));
+    }
+    let profiles_root = state_dir.join("profiles");
+    let rel_under_profiles = if raw_path.starts_with('/') {
+        let profiles_prefix = format!("{}/", profiles_root.to_string_lossy());
+        let Some(rest) = raw_path.strip_prefix(&profiles_prefix) else {
+            return Err(format!(
+                "provision_profile.path {raw_path:?} must live strictly under {}",
+                profiles_root.display()
+            ));
+        };
+        rest
+    } else if let Some(rest) = raw_path.strip_prefix("profiles/") {
+        rest
+    } else {
+        return Err(format!(
+            "provision_profile.path {raw_path:?} must live strictly under profiles/"
+        ));
+    };
+
+    if !is_valid_relative_path(rel_under_profiles) {
+        return Err(format!(
+            "provision_profile.path {raw_path:?} contains invalid or traversing path segments"
+        ));
+    }
+    Ok(profiles_root.join(rel_under_profiles))
+}
+
+fn validate_provision_profile_policy(
+    profile: &ProvisionProfilePolicy,
+    state_dir: Option<&Path>,
+    required_dest_prefix: Option<&str>,
+    context: &str,
+) -> Result<(), String> {
+    if let Some(dir) = state_dir {
+        resolve_provision_profile_path(dir, &profile.path)
+            .map_err(|err| format!("{context}: {err}"))?;
+    } else if let Some(rest) = profile.path.strip_prefix("profiles/") {
+        if !is_valid_relative_path(rest) {
+            return Err(format!("{context}: invalid provision_profile.path"));
+        }
+    } else {
+        return Err(format!(
+            "{context}: provision_profile.path must live strictly under profiles/"
+        ));
+    }
+    if Uuid::parse_str(&profile.uuid).is_err() {
+        return Err(format!(
+            "{context}: provision_profile.uuid {:?} must be a valid UUID",
+            profile.uuid
+        ));
+    }
+    if !is_valid_relative_path(&profile.bundle_rel_dest) {
+        return Err(format!(
+            "{context}: invalid provision_profile.bundle_rel_dest {:?}",
+            profile.bundle_rel_dest
+        ));
+    }
+    if !profile
+        .bundle_rel_dest
+        .to_ascii_lowercase()
+        .ends_with(".provisionprofile")
+    {
+        return Err(format!(
+            "{context}: provision_profile.bundle_rel_dest {:?} must end with .provisionprofile",
+            profile.bundle_rel_dest
+        ));
+    }
+    if let Some(prefix) = required_dest_prefix
+        && !profile.bundle_rel_dest.starts_with(prefix)
+    {
+        return Err(format!(
+            "{context}: provision_profile.bundle_rel_dest {:?} must sit under {prefix:?}",
+            profile.bundle_rel_dest
+        ));
+    }
+    Ok(())
+}
+
+/// Opens and strictly verifies a pinned local provisioning profile file under
+/// `<state_dir>/profiles/`:
+/// - Path resolved strictly under `<state_dir>/profiles/` (rejecting `..` or outside paths).
+/// - Parent directories verified against symlinks and group/world write bits (plus root ownership
+///   when `enforce_root_ownership` is true).
+/// - Opened with `O_NOFOLLOW | O_CLOEXEC`.
+/// - Verified via `fstat` to be a regular single-link file (`nlink == 1`), `uid == 0` when
+///   `enforce_root_ownership` is true, and `(mode & 0o077) == 0` with no special mode bits.
+pub(crate) fn read_verified_provision_profile(
+    state_dir: &Path,
+    profile: &ProvisionProfilePolicy,
+    enforce_root_ownership: bool,
+) -> Result<Vec<u8>, String> {
+    let path = resolve_provision_profile_path(state_dir, &profile.path)?;
+    let Some(parent) = path.parent() else {
+        return Err("provision profile has no parent directory".into());
+    };
+    verify_parent_dirs(parent, enforce_root_ownership)?;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|err| {
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                format!(
+                    "refusing symlink provision profile {} (O_NOFOLLOW)",
+                    path.display()
+                )
+            } else {
+                format!("failed to open provision profile {}: {err}", path.display())
+            }
+        })?;
+
+    let meta = file.metadata().map_err(|err| {
+        format!(
+            "failed to fstat provision profile {}: {err}",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing non-regular provision profile {}",
+            path.display()
+        ));
+    }
+    if meta.nlink() != 1 {
+        return Err(format!(
+            "refusing hardlinked provision profile {} (nlink={}, expected 1)",
+            path.display(),
+            meta.nlink()
+        ));
+    }
+    if enforce_root_ownership && meta.uid() != 0 {
+        return Err(format!(
+            "refusing provision profile {} owned by uid {} (must be root uid 0)",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    let perm_mode = meta.permissions().mode() & 0o7777;
+    if !matches!(perm_mode, 0o400 | 0o600) {
+        return Err(format!(
+            "refusing provision profile {} with mode {:04o} (must be exact 0600 or 0400)",
+            path.display(),
+            perm_mode
+        ));
+    }
+    if meta.len() == 0 || meta.len() > MAX_PROVISION_PROFILE_BYTES {
+        return Err(format!(
+            "refusing provision profile {} with size {} outside 1..={MAX_PROVISION_PROFILE_BYTES}",
+            path.display(),
+            meta.len()
+        ));
+    }
+
+    let mut raw = Vec::new();
+    file.take(MAX_PROVISION_PROFILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|err| format!("failed to read provision profile {}: {err}", path.display()))?;
+    if raw.is_empty() || raw.len() as u64 > MAX_PROVISION_PROFILE_BYTES {
+        return Err(format!(
+            "refusing provision profile {} exceeding {MAX_PROVISION_PROFILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    Ok(raw)
+}
+
+fn validate_launch_agent_template(
+    template: &LaunchAgentTemplatePolicy,
+    context: &str,
+) -> Result<(), String> {
+    if !is_valid_relative_path(&template.resource_rel_path)
+        || !template.resource_rel_path.ends_with(".plist")
+    {
+        return Err(format!(
+            "{context}: launch_agent.resource_rel_path {:?} must be a clean relative .plist path",
+            template.resource_rel_path
+        ));
+    }
+    if !is_valid_bundle_identifier(&template.label) {
+        return Err(format!(
+            "{context}: launch_agent.label {:?} is invalid",
+            template.label
+        ));
+    }
+    if template.placeholder.is_empty()
+        || template.placeholder.len() > 64
+        || template
+            .placeholder
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'<' | b'>' | b'&' | b'"' | b'\''))
+    {
+        return Err(format!(
+            "{context}: launch_agent.placeholder {:?} is invalid",
+            template.placeholder
+        ));
+    }
+    if template.suffix.contains("..")
+        || template.suffix.contains('\\')
+        || template.suffix.bytes().any(|b| b <= 0x1f || b == 0x7f)
+    {
+        return Err(format!(
+            "{context}: launch_agent.suffix {:?} is invalid",
+            template.suffix
+        ));
+    }
+    for arg in &template.trailing_args {
+        if arg.len() > 128 || arg.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!(
+                "{context}: launch_agent.trailing_args contains invalid arg"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_signing_bundle(
+    bundle: &SigningBundlePolicy,
+    identity: &AppleSigningIdentity,
+    state_dir: Option<&Path>,
+) -> Result<(), String> {
+    let ctx = format!("apple-signing.toml bundles[{:?}]", bundle.id);
+    if bundle.identities.is_empty() {
+        return Err(format!("{ctx}: identities must be non-empty"));
+    }
+    for ident in &bundle.identities {
+        if ident.bundle_names.is_empty() {
+            return Err(format!("{ctx}: identity.bundle_names must be non-empty"));
+        }
+        for name in &ident.bundle_names {
+            if !is_valid_app_dir_name(name) {
+                return Err(format!("{ctx}: invalid bundle_name {name:?}"));
+            }
+        }
+        if !is_valid_bundle_identifier(&ident.bundle_id) {
+            return Err(format!("{ctx}: invalid bundle_id {:?}", ident.bundle_id));
+        }
+        if !is_valid_binary_filename(&ident.executable) {
+            return Err(format!("{ctx}: invalid executable {:?}", ident.executable));
+        }
+        if let Some(display) = &ident.display_name
+            && (display.is_empty()
+                || display.len() > 128
+                || display.trim() != display
+                || display.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            return Err(format!("{ctx}: invalid display_name {display:?}"));
+        }
+    }
+    if let Some(icon) = &bundle.icon_name
+        && !is_valid_icon_stem(icon)
+    {
+        return Err(format!("{ctx}: invalid icon_name {icon:?}"));
+    }
+    if let Some(commit_key) = &bundle.commit_plist_key
+        && !is_valid_plist_key(commit_key)
+    {
+        return Err(format!("{ctx}: invalid commit_plist_key {commit_key:?}"));
+    }
+    for extra in &bundle.extra_allowed_plist_keys {
+        if !is_valid_plist_key(extra) {
+            return Err(format!(
+                "{ctx}: invalid extra_allowed_plist_keys entry {extra:?}"
+            ));
+        }
+    }
+    if bundle.notarize && identity.notary_profiles.is_empty() {
+        return Err(format!(
+            "{ctx}: notarize = true requires non-empty identity.notary_profiles"
+        ));
+    }
+    validate_entitlements(&bundle.entitlements, &ctx)?;
+    if let Some(prof) = &bundle.provision_profile {
+        validate_provision_profile_policy(prof, state_dir, Some("Contents/"), &ctx)?;
+    }
+    for js in &bundle.allowed_safari_js {
+        if !is_valid_safari_js_filename(js) {
+            return Err(format!(
+                "{ctx}: allowed_safari_js entry {js:?} must be a single *.js filename"
+            ));
+        }
+    }
+    for la in &bundle.launch_agents {
+        validate_launch_agent_template(la, &ctx)?;
+    }
+
+    let mut helper_ids = BTreeSet::new();
+    let mut nested_bundle_paths = BTreeSet::new();
+    for helper in &bundle.helpers {
+        let hctx = format!("{ctx}.helpers[{:?}]", helper.id);
+        if !is_valid_target_id(&helper.id) {
+            return Err(format!("{hctx}: invalid helper id"));
+        }
+        if !helper_ids.insert(helper.id.as_str()) {
+            return Err(format!("{ctx}: duplicate helper id {:?}", helper.id));
+        }
+        if !is_valid_relative_path(&helper.executable_rel_path) {
+            return Err(format!(
+                "{hctx}: invalid executable_rel_path {:?}",
+                helper.executable_rel_path
+            ));
+        }
+        match helper.kind {
+            HelperKind::NestedApp => {
+                let Some(bp) = &helper.bundle_path else {
+                    return Err(format!("{hctx}: nested_app requires bundle_path"));
+                };
+                if !is_valid_relative_path(bp) || !bp.ends_with(".app") {
+                    return Err(format!(
+                        "{hctx}: nested_app bundle_path {bp:?} must be a clean relative .app path"
+                    ));
+                }
+                if helper.extension_point.is_some() {
+                    return Err(format!("{hctx}: nested_app must not set extension_point"));
+                }
+                let expected_prefix = format!("{bp}/Contents/MacOS/");
+                if !helper.executable_rel_path.starts_with(&expected_prefix) {
+                    return Err(format!(
+                        "{hctx}: executable_rel_path must start with {expected_prefix:?}"
+                    ));
+                }
+                nested_bundle_paths.insert(bp.as_str());
+            }
+            HelperKind::Appex => {
+                let Some(bp) = &helper.bundle_path else {
+                    return Err(format!("{hctx}: appex requires bundle_path"));
+                };
+                if !is_valid_relative_path(bp) || !bp.ends_with(".appex") {
+                    return Err(format!(
+                        "{hctx}: appex bundle_path {bp:?} must be a clean relative .appex path"
+                    ));
+                }
+                let Some(ep) = &helper.extension_point else {
+                    return Err(format!("{hctx}: appex requires extension_point"));
+                };
+                if !is_valid_bundle_identifier(ep) {
+                    return Err(format!("{hctx}: invalid extension_point {ep:?}"));
+                }
+                let expected_prefix = format!("{bp}/Contents/MacOS/");
+                if !helper.executable_rel_path.starts_with(&expected_prefix) {
+                    return Err(format!(
+                        "{hctx}: executable_rel_path must start with {expected_prefix:?}"
+                    ));
+                }
+                nested_bundle_paths.insert(bp.as_str());
+            }
+            HelperKind::Macho | HelperKind::Dylib => {
+                if helper.bundle_path.is_some() {
+                    return Err(format!(
+                        "{hctx}: {:?} helper must not set bundle_path",
+                        helper.kind
+                    ));
+                }
+                if helper.extension_point.is_some() {
+                    return Err(format!(
+                        "{hctx}: {:?} helper must not set extension_point",
+                        helper.kind
+                    ));
+                }
+                if helper.allow_relative_resource_symlinks {
+                    return Err(format!(
+                        "{hctx}: allow_relative_resource_symlinks is only valid on nested_app/appex"
+                    ));
+                }
+                if helper.provision_profile.is_some() {
+                    return Err(format!(
+                        "{hctx}: provision_profile is only valid on nested_app/appex"
+                    ));
+                }
+                if helper.launch_agent.is_some() {
+                    return Err(format!(
+                        "{hctx}: launch_agent is only valid on nested_app/appex"
+                    ));
+                }
+                if helper.kind == HelperKind::Dylib
+                    && !helper
+                        .executable_rel_path
+                        .to_ascii_lowercase()
+                        .ends_with(".dylib")
+                {
+                    return Err(format!(
+                        "{hctx}: dylib executable_rel_path must end with .dylib"
+                    ));
+                }
+            }
+        }
+        if let Some(containing) = &helper.containing_bundle_path {
+            if !is_valid_relative_path(containing) {
+                return Err(format!(
+                    "{hctx}: invalid containing_bundle_path {containing:?}"
+                ));
+            }
+            let prefix = format!("{containing}/");
+            if !helper.executable_rel_path.starts_with(&prefix) {
+                return Err(format!(
+                    "{hctx}: executable_rel_path must sit inside containing_bundle_path {containing:?}"
+                ));
+            }
+        }
+        if !helper.identifier.is_empty() && !is_valid_bundle_identifier(&helper.identifier) {
+            return Err(format!(
+                "{hctx}: invalid identifier {:?}",
+                helper.identifier
+            ));
+        }
+        for (bid, hid) in &helper.identifiers_by_bundle_id {
+            if !is_valid_bundle_identifier(bid) || !is_valid_bundle_identifier(hid) {
+                return Err(format!(
+                    "{hctx}: invalid identifiers_by_bundle_id entry ({bid:?} => {hid:?})"
+                ));
+            }
+        }
+        for ident in &bundle.identities {
+            if helper.identifier_for(&ident.bundle_id).is_none() {
+                return Err(format!(
+                    "{hctx}: missing signing identifier for bundle_id {:?}",
+                    ident.bundle_id
+                ));
+            }
+        }
+        validate_entitlements(&helper.entitlements, &hctx)?;
+        if let Some(prof) = &helper.provision_profile {
+            let bp = helper.bundle_path.as_deref().unwrap_or("");
+            let prefix = format!("{bp}/Contents/");
+            validate_provision_profile_policy(prof, state_dir, Some(&prefix), &hctx)?;
+        }
+        if let Some(la) = &helper.launch_agent {
+            validate_launch_agent_template(la, &hctx)?;
+        }
+    }
+
+    for rb in &bundle.allowed_resource_bundles {
+        if !is_valid_relative_path(rb) {
+            return Err(format!(
+                "{ctx}: allowed_resource_bundles entry {rb:?} is not a valid relative path"
+            ));
+        }
+        let under_outer_resources = rb.starts_with("Contents/Resources/");
+        let under_nested_resources = nested_bundle_paths
+            .iter()
+            .any(|bp| rb.starts_with(&format!("{bp}/Contents/Resources/")));
+        if !under_outer_resources && !under_nested_resources {
+            return Err(format!(
+                "{ctx}: allowed_resource_bundles entry {rb:?} must sit under Contents/Resources/"
+            ));
+        }
+    }
+
+    if bundle.helpers.is_empty() {
+        for layout in &bundle.helper_layouts {
+            if !layout.is_empty() {
+                return Err(format!(
+                    "{ctx}: helper_layouts references helpers when helpers list is empty"
+                ));
+            }
+        }
+    } else {
+        if bundle.helper_layouts.is_empty() {
+            return Err(format!(
+                "{ctx}: non-empty helpers requires at least one entry in helper_layouts"
+            ));
+        }
+        for layout in &bundle.helper_layouts {
+            let mut seen = BTreeSet::new();
+            for id in layout {
+                if !helper_ids.contains(id.as_str()) {
+                    return Err(format!(
+                        "{ctx}: helper_layouts references unknown helper id {id:?}"
+                    ));
+                }
+                if !seen.insert(id.as_str()) {
+                    return Err(format!(
+                        "{ctx}: helper_layouts contains duplicate helper id {id:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    for [first, second] in &bundle.identical_presign_pairs {
+        if first == second
+            || !helper_ids.contains(first.as_str())
+            || !helper_ids.contains(second.as_str())
+        {
+            return Err(format!(
+                "{ctx}: identical_presign_pairs entry [{first:?}, {second:?}] must name two distinct declared helpers"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_app_install_target(app: &AppInstallTargetPolicy) -> Result<(), String> {
+    let ctx = format!("app-install.toml apps[{:?}]", app.id);
+    if app.identities.is_empty() {
+        return Err(format!("{ctx}: identities must be non-empty"));
+    }
+    for ident in &app.identities {
+        if ident.app_names.is_empty() {
+            return Err(format!("{ctx}: identity.app_names must be non-empty"));
+        }
+        for name in &ident.app_names {
+            if !is_valid_app_dir_name(name) {
+                return Err(format!("{ctx}: invalid app_name {name:?}"));
+            }
+        }
+        if !is_valid_bundle_identifier(&ident.bundle_id) {
+            return Err(format!("{ctx}: invalid bundle_id {:?}", ident.bundle_id));
+        }
+        if !is_valid_binary_filename(&ident.executable) {
+            return Err(format!("{ctx}: invalid executable {:?}", ident.executable));
+        }
+    }
+    if let Some(icon) = &app.icon_name
+        && !is_valid_icon_stem(icon)
+    {
+        return Err(format!("{ctx}: invalid icon_name {icon:?}"));
+    }
+    if let Some(commit_key) = &app.commit_plist_key
+        && !is_valid_plist_key(commit_key)
+    {
+        return Err(format!("{ctx}: invalid commit_plist_key {commit_key:?}"));
+    }
+    if let Some(team_id) = &app.team_id
+        && !is_valid_apple_team_id(team_id)
+    {
+        return Err(format!(
+            "{ctx}: team_id {team_id:?} must be 10 uppercase ASCII alphanumeric characters"
+        ));
+    }
+    if app.allowed_scopes.is_empty() {
+        return Err(format!("{ctx}: allowed_scopes must be non-empty"));
+    }
+    for la in &app.reload_launch_agents {
+        if !is_valid_bundle_identifier(&la.label) {
+            return Err(format!(
+                "{ctx}: reload_launch_agents label {:?} is invalid",
+                la.label
+            ));
+        }
+    }
+    for layout in &app.helper_layouts {
+        for helper in layout {
+            if !is_valid_relative_path(&helper.relative_path) {
+                return Err(format!(
+                    "{ctx}: helper relative_path {:?} is invalid",
+                    helper.relative_path
+                ));
+            }
+            if !is_valid_bundle_identifier(&helper.identifier) {
+                return Err(format!(
+                    "{ctx}: helper identifier {:?} is invalid",
+                    helper.identifier
+                ));
+            }
+            if let Some(nested) = &helper.nested_bundle_path
+                && !is_valid_relative_path(nested)
+            {
+                return Err(format!(
+                    "{ctx}: helper nested_bundle_path {nested:?} is invalid"
+                ));
+            }
+            if let Some(containing) = &helper.containing_bundle_path
+                && !is_valid_relative_path(containing)
+            {
+                return Err(format!(
+                    "{ctx}: helper containing_bundle_path {containing:?} is invalid"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -689,7 +1851,7 @@ notary_profiles = ["release-notary"]
             .expect("load apple-signing")
             .expect("present");
         assert_eq!(signing.identity.team_id, "TEAMID1234");
-        assert_eq!(signing.primary_notary_profile(), Some("release-notary"));
+        assert_eq!(signing.identity.notary_profiles, ["release-notary"]);
 
         write_policy(
             dir.path(),
@@ -935,5 +2097,435 @@ trusted_team_ids = ["TEAMID1234"]
                 "expected bad udid {bad_udid:?} to fail"
             );
         }
+    }
+
+    #[test]
+    fn apple_signing_parses_full_generic_bundles_and_binaries_and_enforces_invariants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let full_toml = r#"
+schema = 1
+
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+notary_profiles = ["acme-notary"]
+
+[[bundles]]
+id = "acme-app"
+icon_name = "AcmeIcon"
+commit_plist_key = "AcmeSourceCommit"
+extra_allowed_plist_keys = ["AcmeChannel"]
+notarize = true
+allowed_resource_bundles = ["Contents/Resources/AcmeResources.bundle"]
+allowed_safari_js = ["content.js", "background.js"]
+helper_layouts = [
+  ["acme-dylib", "acme-tool", "acme-ext", "acme-helper-app"],
+]
+identical_presign_pairs = []
+
+[[bundles.identities]]
+bundle_names = ["Acme.app", "Acme Legacy.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+display_name = "Acme"
+
+[bundles.entitlements]
+"com.apple.security.app-sandbox" = true
+"com.apple.application-identifier" = "TEAM123456.com.example.acme"
+"com.apple.security.application-groups" = ["TEAM123456.com.example.acme.shared"]
+
+[bundles.provision_profile]
+path = "profiles/acme-app.provisionprofile"
+uuid = "11111111-2222-3333-4444-555555555555"
+
+[[bundles.helpers]]
+id = "acme-dylib"
+kind = "dylib"
+executable_rel_path = "Contents/Frameworks/libacme.dylib"
+identifier = "com.example.acme.libacme"
+
+[[bundles.helpers]]
+id = "acme-tool"
+kind = "macho"
+executable_rel_path = "Contents/MacOS/acme-tool"
+identifier = "com.example.acme.tool"
+
+[[bundles.helpers]]
+id = "acme-ext"
+kind = "appex"
+bundle_path = "Contents/PlugIns/AcmeExtension.appex"
+executable_rel_path = "Contents/PlugIns/AcmeExtension.appex/Contents/MacOS/AcmeExtension"
+identifier = "com.example.acme.extension"
+extension_point = "com.apple.Safari.web-extension"
+allow_relative_resource_symlinks = true
+
+[bundles.helpers.entitlements]
+"com.apple.security.app-sandbox" = true
+
+[[bundles.helpers]]
+id = "acme-helper-app"
+kind = "nested_app"
+bundle_path = "Contents/Helpers/Acme Helper.app"
+executable_rel_path = "Contents/Helpers/Acme Helper.app/Contents/MacOS/acme-helper"
+identifier = "com.example.acme.helper"
+
+[bundles.helpers.launch_agent]
+resource_rel_path = "Contents/Resources/com.example.acme.helper.plist"
+label = "com.example.acme.helper"
+placeholder = "__APP_PATH__"
+suffix = "/Contents/MacOS/acme-helper"
+trailing_args = ["--daemon"]
+
+[[binaries]]
+id = "acme-cli"
+binary_name = "acme-cli"
+identifiers = ["com.example.acme.cli"]
+"#;
+        write_policy(dir.path(), APPLE_SIGNING_POLICY_FILE, full_toml, 0o600);
+        let parsed = load_apple_signing_with_security(dir.path(), false)
+            .expect("full apple-signing.toml parses")
+            .expect("present");
+        assert_eq!(parsed.bundles.len(), 1);
+        assert_eq!(parsed.binaries.len(), 1);
+        let bundle = parsed.bundle("acme-app").expect("acme-app bundle");
+        assert_eq!(bundle.helpers.len(), 4);
+        assert_eq!(
+            bundle.entitlements.get("com.apple.security.app-sandbox"),
+            Some(&EntitlementValue::Bool(true))
+        );
+        assert_eq!(
+            bundle.entitlements.get("com.apple.application-identifier"),
+            Some(&EntitlementValue::String(
+                "TEAM123456.com.example.acme".into()
+            ))
+        );
+        assert_eq!(
+            bundle
+                .entitlements
+                .get("com.apple.security.application-groups"),
+            Some(&EntitlementValue::Array(vec![
+                "TEAM123456.com.example.acme.shared".into()
+            ]))
+        );
+        assert_eq!(
+            bundle
+                .provision_profile
+                .as_ref()
+                .expect("profile")
+                .bundle_rel_dest,
+            "Contents/embedded.provisionprofile"
+        );
+        assert_eq!(
+            parsed.binary("acme-cli").expect("binary").binary_name,
+            "acme-cli"
+        );
+
+        // Reject unknown fields via #[serde(deny_unknown_fields)].
+        let with_unknown = format!("{full_toml}\nextra_top_level = true\n");
+        write_policy(dir.path(), APPLE_SIGNING_POLICY_FILE, &with_unknown, 0o600);
+        assert!(load_apple_signing_with_security(dir.path(), false).is_err());
+
+        // Reject ALL 5 hard-coded forbidden entitlements on both bundle and helper.
+        for forbidden in FORBIDDEN_ENTITLEMENTS {
+            let bad_bundle = format!(
+                r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+[bundles.entitlements]
+"{forbidden}" = true
+"#
+            );
+            write_policy(dir.path(), APPLE_SIGNING_POLICY_FILE, &bad_bundle, 0o600);
+            assert!(
+                load_apple_signing_with_security(dir.path(), false).is_err(),
+                "forbidden bundle entitlement {forbidden} must be rejected"
+            );
+
+            let bad_helper = format!(
+                r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+helper_layouts = [["acme-tool"]]
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+[[bundles.helpers]]
+id = "acme-tool"
+kind = "macho"
+executable_rel_path = "Contents/MacOS/acme-tool"
+identifier = "com.example.acme.tool"
+[bundles.helpers.entitlements]
+"{forbidden}" = true
+"#
+            );
+            write_policy(dir.path(), APPLE_SIGNING_POLICY_FILE, &bad_helper, 0o600);
+            assert!(
+                load_apple_signing_with_security(dir.path(), false).is_err(),
+                "forbidden helper entitlement {forbidden} must be rejected"
+            );
+        }
+
+        // Reject provision profile paths outside `profiles/` or using traversal.
+        for bad_profile_path in [
+            "../etc/passwd",
+            "/tmp/evil.provisionprofile",
+            "profiles/../../escape.provisionprofile",
+            "profiles/sub/../escape.provisionprofile",
+            "profiles/./dot.provisionprofile",
+            "other/acme.provisionprofile",
+            "profiles/",
+        ] {
+            let bad_prof = format!(
+                r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+[bundles.provision_profile]
+path = "{bad_profile_path}"
+uuid = "11111111-2222-3333-4444-555555555555"
+"#
+            );
+            write_policy(dir.path(), APPLE_SIGNING_POLICY_FILE, &bad_prof, 0o600);
+            assert!(
+                load_apple_signing_with_security(dir.path(), false).is_err(),
+                "bad profile path {bad_profile_path:?} must be rejected"
+            );
+        }
+
+        // Reject invalid TargetIds.
+        for bad_id in ["", "UPPER", "../escape", "a..b", "-bad", "has/slash"] {
+            let bad_target = format!(
+                r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "{bad_id}"
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#
+            );
+            write_policy(dir.path(), APPLE_SIGNING_POLICY_FILE, &bad_target, 0o600);
+            assert!(
+                load_apple_signing_with_security(dir.path(), false).is_err(),
+                "invalid TargetId {bad_id:?} must be rejected"
+            );
+        }
+
+        // Reject Appex without extension_point or without bundle_path.
+        let appex_no_ext_point = r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+helper_layouts = [["ext"]]
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+[[bundles.helpers]]
+id = "ext"
+kind = "appex"
+bundle_path = "Contents/PlugIns/Acme.appex"
+executable_rel_path = "Contents/PlugIns/Acme.appex/Contents/MacOS/Acme"
+identifier = "com.example.acme.ext"
+"#;
+        write_policy(
+            dir.path(),
+            APPLE_SIGNING_POLICY_FILE,
+            appex_no_ext_point,
+            0o600,
+        );
+        assert!(load_apple_signing_with_security(dir.path(), false).is_err());
+
+        let appex_no_bundle_path = r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+helper_layouts = [["ext"]]
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+[[bundles.helpers]]
+id = "ext"
+kind = "appex"
+executable_rel_path = "Contents/PlugIns/Acme.appex/Contents/MacOS/Acme"
+identifier = "com.example.acme.ext"
+extension_point = "com.apple.Safari.web-extension"
+"#;
+        write_policy(
+            dir.path(),
+            APPLE_SIGNING_POLICY_FILE,
+            appex_no_bundle_path,
+            0o600,
+        );
+        assert!(load_apple_signing_with_security(dir.path(), false).is_err());
+
+        // Reject notarize = true with empty notary_profiles.
+        let notarize_without_profile = r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+notarize = true
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#;
+        write_policy(
+            dir.path(),
+            APPLE_SIGNING_POLICY_FILE,
+            notarize_without_profile,
+            0o600,
+        );
+        assert!(load_apple_signing_with_security(dir.path(), false).is_err());
+
+        // Reject provision_profile.bundle_rel_dest not ending in .provisionprofile.
+        let bad_prof_dest = r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+[bundles.provision_profile]
+path = "profiles/acme.provisionprofile"
+uuid = "11111111-2222-3333-4444-555555555555"
+bundle_rel_dest = "Contents/Info.plist"
+"#;
+        write_policy(dir.path(), APPLE_SIGNING_POLICY_FILE, bad_prof_dest, 0o600);
+        assert!(load_apple_signing_with_security(dir.path(), false).is_err());
+    }
+
+    #[test]
+    fn app_install_parses_generic_apps_rejects_invalid_and_populates_capabilities() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signing_toml = r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+
+[[binaries]]
+id = "acme-cli"
+binary_name = "acme-cli"
+identifiers = ["com.example.acme.cli"]
+"#;
+        let install_toml = r#"
+schema = 1
+trusted_team_ids = ["TEAM123456"]
+
+[[apps]]
+id = "acme-app"
+icon_name = "AcmeIcon"
+commit_plist_key = "AcmeSourceCommit"
+allowed_scopes = ["applications", "user_applications"]
+allow_restart_if_running = true
+guard_unrelated_destination = true
+requires_cef_runtime = false
+helper_layouts = [[
+  { relative_path = "Contents/Helpers/Acme Helper.app/Contents/MacOS/acme-helper", identifier = "com.example.acme.helper", nested_bundle_path = "Contents/Helpers/Acme Helper.app" },
+]]
+
+[[apps.identities]]
+app_names = ["Acme.app", "Acme Old.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+
+[[apps.reload_launch_agents]]
+label = "com.example.acme.agent"
+required = true
+"#;
+        write_policy(dir.path(), APPLE_SIGNING_POLICY_FILE, signing_toml, 0o600);
+        write_policy(dir.path(), APP_INSTALL_POLICY_FILE, install_toml, 0o600);
+
+        let parsed = load_app_install_with_security(dir.path(), false)
+            .expect("valid app-install.toml")
+            .expect("present");
+        let app = parsed.app("acme-app").expect("acme-app");
+        assert_eq!(app.reload_launch_agents.len(), 1);
+        assert_eq!(app.helper_layouts.len(), 1);
+        assert_eq!(app.helper_layouts[0].len(), 1);
+
+        // Capability discovery advertises deduplicated sorted union of local TOML + legacy targets.
+        let caps = discover_local_capabilities_with_security(dir.path(), false);
+        assert_eq!(caps.apple_signing_team_id.as_deref(), Some("TEAM123456"));
+        assert!(caps.apple_signing_targets.contains(&"acme-app".to_owned()));
+        assert!(caps.apple_signing_targets.contains(&"acme-cli".to_owned()));
+        assert!(caps.apple_signing_targets.contains(&"station".to_owned()));
+        assert!(caps.app_install_targets.contains(&"acme-app".to_owned()));
+        assert!(caps.app_install_targets.contains(&"commander".to_owned()));
+
+        // Reject unknown field in app-install.toml.
+        let bad_unknown = format!("{install_toml}\nunknown_key = 1\n");
+        write_policy(dir.path(), APP_INSTALL_POLICY_FILE, &bad_unknown, 0o600);
+        assert!(load_app_install_with_security(dir.path(), false).is_err());
+
+        // Reject invalid TargetId in app-install.toml.
+        let bad_id = r#"
+schema = 1
+trusted_team_ids = ["TEAM123456"]
+
+[[apps]]
+id = "../escape"
+allowed_scopes = ["applications"]
+[[apps.identities]]
+app_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+"#;
+        write_policy(dir.path(), APP_INSTALL_POLICY_FILE, bad_id, 0o600);
+        assert!(load_app_install_with_security(dir.path(), false).is_err());
     }
 }

@@ -91,6 +91,7 @@
 use crate::backend::{
     ArmedScript, BackendError, BackendEvent, FillReport, FillSpec, PageBackend, PageSpec, Ticket,
 };
+use crate::lifelog::HostLog;
 use crate::panel::PanelRules;
 use conn_web::devtools::{self as web_devtools, BridgeOutcome, DevToolsBridge, Teardown};
 use conn_web::host_page::{
@@ -121,8 +122,9 @@ mod favicon;
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long creating a page waits for a persistent profile to open.
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long [`CefBackend::shutdown`] pumps while views close.
+/// Maximum time [`CefBackend::shutdown`] pumps while views close.
 const CLOSE_GRACE: Duration = Duration::from_millis(1500);
+const CLOSE_PUMP_INTERVAL: Duration = Duration::from_millis(5);
 /// The private CDP domain of the test hooks.
 const HOOK_DOMAIN: &str = "ConnHost.";
 /// How long an Inspect waits for the frontend to become ready.
@@ -543,6 +545,27 @@ fn pump() {
     WebRuntime::global().pump();
 }
 
+// The registry normally removed every page already, but their browsers can still be closing.
+// Only CEF's final close callback ends the wait early.
+fn shutdown_close_wait<T>(
+    pages: impl Iterator<Item = T>,
+    close: impl FnMut(T),
+    live_browsers: impl Fn() -> usize,
+    now: impl Fn() -> Instant,
+    mut pump: impl FnMut(),
+    sleep: impl Fn(Duration),
+) {
+    pages.for_each(close);
+    let deadline = now() + CLOSE_GRACE;
+    while live_browsers() != 0 && now() < deadline {
+        pump();
+        if live_browsers() == 0 {
+            break;
+        }
+        sleep(CLOSE_PUMP_INTERVAL.min(deadline.saturating_duration_since(now())));
+    }
+}
+
 /// The profile `page` runs in: an ephemeral one is the page's own, keyed by its id.
 fn browser_profile(page: PageId, profile: &ProfileSelector) -> BrowserProfile {
     match profile {
@@ -853,20 +876,32 @@ impl CefBackend {
     /// Closes every view, pumps while they go, and shuts Chromium down, which writes every
     /// profile to disk and then releases the browser profile's lock: when this returns another
     /// host may start on the same profile.
-    pub fn shutdown(mut self) {
-        for (_, page) in std::mem::take(&mut self.pages) {
-            host_page::disarm(&page.arm);
-            host_page::clear_inert_csp(&page.arm);
-            page.view.close();
-        }
-        let deadline = Instant::now() + CLOSE_GRACE;
-        while Instant::now() < deadline {
-            pump();
-            std::thread::sleep(Duration::from_millis(5));
-        }
+    pub fn shutdown(self, log: &HostLog) {
         let runtime = WebRuntime::global();
+        log.line(format_args!(
+            "closing_browsers live={}",
+            runtime.live_browser_count()
+        ));
+        shutdown_close_wait(
+            self.pages.into_values(),
+            |page| {
+                host_page::disarm(&page.arm);
+                host_page::clear_inert_csp(&page.arm);
+                page.view.close();
+            },
+            || runtime.live_browser_count(),
+            Instant::now,
+            pump,
+            std::thread::sleep,
+        );
+        log.line(format_args!(
+            "cef_shutdown_begin live={}",
+            runtime.live_browser_count()
+        ));
         runtime.shutdown_pumped();
-        if runtime.holds_profile_lock() {
+        let locked = runtime.holds_profile_lock();
+        log.line(format_args!("cef_shutdown_end profile_locked={locked}"));
+        if locked {
             eprintln!("conn-cef-host: the browser profile is still locked after shutdown");
         }
     }
@@ -2689,6 +2724,81 @@ pub fn copy_frame(src: &[u8], src_w: u32, src_h: u32, dst: &mut [u8], dst_w: u32
 mod tests {
     use super::*;
     use conn_web_proto::{NetworkRule, PanelNetworkPolicy};
+    use std::cell::Cell;
+
+    #[test]
+    fn shutdown_close_wait_skips_pumping_when_already_closed() {
+        let start = Instant::now();
+        shutdown_close_wait(
+            std::iter::empty::<()>(),
+            |_| unreachable!(),
+            || 0,
+            || start,
+            || panic!("no browser needs a pump"),
+            |_| panic!("no browser needs a wait"),
+        );
+    }
+
+    #[test]
+    fn shutdown_close_wait_drains_browsers_after_pages_were_removed() {
+        let live = Cell::new(2);
+        let start = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        shutdown_close_wait(
+            std::iter::empty::<()>(),
+            |_| unreachable!(),
+            || live.get(),
+            || start + elapsed.get(),
+            || live.set(live.get() - 1),
+            |delay| elapsed.set(elapsed.get() + delay),
+        );
+        assert_eq!(live.get(), 0, "wait for both callbacks");
+        assert_eq!(
+            elapsed.get(),
+            CLOSE_PUMP_INTERVAL,
+            "only sleep between pumps"
+        );
+    }
+
+    #[test]
+    fn shutdown_close_wait_bounds_a_missing_close_callback() {
+        let start = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let pumps = Cell::new(0);
+        shutdown_close_wait(
+            std::iter::empty::<()>(),
+            |_| unreachable!(),
+            || 1,
+            || start + elapsed.get(),
+            || {
+                pumps.set(pumps.get() + 1);
+                elapsed.set(elapsed.get() + Duration::from_millis(3));
+            },
+            |delay| elapsed.set(elapsed.get() + delay),
+        );
+        assert!(pumps.get() > 0, "keep pumping until the deadline");
+        assert_eq!(elapsed.get(), CLOSE_GRACE, "cap the final sleep");
+    }
+
+    #[test]
+    fn shutdown_close_wait_closes_open_pages_before_pumping() {
+        let start = Instant::now();
+        let mut closed = Vec::new();
+        let live = Cell::new(2);
+        shutdown_close_wait(
+            [1, 2].into_iter(),
+            |id| {
+                assert_eq!(live.get(), 2, "request both closes before pumping");
+                closed.push(id);
+            },
+            || live.get(),
+            || start,
+            || live.set(0),
+            |_| panic!("both closes completed on the first pump"),
+        );
+        assert_eq!(closed, [1, 2], "close every open page once");
+        assert_eq!(live.get(), 0, "wait until both browsers close");
+    }
 
     #[test]
     fn key_contract_cdp_and_cef_insert_only_char_once() {

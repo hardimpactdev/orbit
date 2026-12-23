@@ -67,7 +67,7 @@ $2
 open(path, 'w').write(json.dumps(doc, indent=2, ensure_ascii=True) + '\n')
 " "$work/$1/openapi.json"
 }
-exporter() { node "$work/$1/export.mjs" --document "$work/$1/openapi.json" --out "$work/$1/gateway-bridge.export.ts" "$@"; }
+exporter() { node "$work/$1/export.mjs" --document "$work/$1/openapi.json" --out "$work/$1/hub-bridge.export.ts" "$@"; }
 
 say "4a. an unrelated edit passes --check; an edit to operation-show fails it"
 # The checked-in export is the baseline: each case edits a fresh copy of the document only.

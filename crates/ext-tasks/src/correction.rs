@@ -745,6 +745,7 @@ mod tests {
             .unwrap();
         store::insert(
             &store::New {
+                objectives: None,
                 project_id: 1,
                 parent: None,
                 title: "t",

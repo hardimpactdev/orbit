@@ -105,6 +105,8 @@ async fn state_with_agent(app: &Application, agent: Arc<Agent>) -> (AppState, Ar
             known_roles: None,
             capabilities: vec![MACOS_APP_SIGN_CAPABILITY.to_owned()],
             apple_signing_team_id: Some(TRUSTED_TEAM_ID.to_owned()),
+            apple_signing_targets: Vec::new(),
+            app_install_targets: Vec::new(),
         },
     );
     (s, agent)
@@ -131,7 +133,7 @@ fn happy_mini_handler(
         );
 
         let receipt = AppSignReceipt {
-            bundle: order.bundle,
+            bundle: order.bundle.clone(),
             bundle_id: order.expected_bundle_id.clone(),
             team_id: TRUSTED_TEAM_ID.into(),
             signed_helpers: order.helpers.clone(),
@@ -1072,7 +1074,7 @@ async fn output_digest_mismatch_and_agent_failure_clean_up_and_repeat_original_e
                     b"PK\x03\x04tampered-signed-bytes".to_vec(),
                 );
                 let receipt = AppSignReceipt {
-                    bundle: order.bundle,
+                    bundle: order.bundle.clone(),
                     bundle_id: order.expected_bundle_id.clone(),
                     team_id: TRUSTED_TEAM_ID.into(),
                     signed_helpers: order.helpers.clone(),
@@ -1088,7 +1090,7 @@ async fn output_digest_mismatch_and_agent_failure_clean_up_and_repeat_original_e
             }
             "missing" => {
                 let receipt = AppSignReceipt {
-                    bundle: order.bundle,
+                    bundle: order.bundle.clone(),
                     bundle_id: order.expected_bundle_id.clone(),
                     team_id: TRUSTED_TEAM_ID.into(),
                     signed_helpers: order.helpers.clone(),
@@ -1616,7 +1618,7 @@ fn happy_unified_mini_handler(
 
                 agent.put_object(&out_bucket, app.output_object.as_str(), signed_zip.to_vec());
                 let receipt = AppSignReceipt {
-                    bundle: app.bundle,
+                    bundle: app.bundle.clone(),
                     bundle_id: app.expected_bundle_id.clone(),
                     team_id: TRUSTED_TEAM_ID.into(),
                     signed_helpers: app.helpers.clone(),
@@ -1643,8 +1645,13 @@ fn happy_unified_mini_handler(
                     signed_tar_gz.to_vec(),
                 );
                 let receipt = BinarySignReceipt {
-                    binary: bin.binary,
-                    binary_name: bin.binary.binary_name().into(),
+                    binary: bin.binary.clone(),
+                    binary_name: bin
+                        .binary
+                        .as_builtin()
+                        .expect("builtin binary")
+                        .binary_name()
+                        .into(),
                     identifier: bin.expected_identifier.clone(),
                     team_id: TRUSTED_TEAM_ID.into(),
                     source_commit: bin.source_commit.clone(),
@@ -2527,7 +2534,7 @@ fn retained_persistence_refuses_overwriting_changed_bytes_and_allows_identical_e
 
     let make_binding = |bytes: &[u8]| {
         let receipt = SignReceipt::Binary(BinarySignReceipt {
-            binary: ApprovedBinary::DarwinTechnician,
+            binary: ApprovedBinary::DarwinTechnician.into(),
             binary_name: "orbit-agent".into(),
             identifier: "dev.hardimpact.orbit-agent".into(),
             team_id: TRUSTED_TEAM_ID.into(),
@@ -2548,7 +2555,7 @@ fn retained_persistence_refuses_overwriting_changed_bytes_and_allows_identical_e
             idempotency_key: "overwrite-test-1".into(),
             fingerprint: "a".repeat(64),
             policy: "darwin-technician".into(),
-            target: RetainedTarget::DarwinTechnician,
+            target: RetainedTarget::darwin_technician(),
             repository: APPROVED_REPOSITORY.into(),
             release_version: None,
             cef_version: None,
@@ -2853,7 +2860,7 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
     .await;
     let forged_tar_gz = b"\x1f\x8b\x08\x00attacker-forged-unsigned-orbit-agent-payload";
     let forged_receipt = SignReceipt::Binary(BinarySignReceipt {
-        binary: ApprovedBinary::DarwinTechnician,
+        binary: ApprovedBinary::DarwinTechnician.into(),
         binary_name: "orbit-agent".into(),
         identifier: "dev.hardimpact.orbit-agent".into(),
         team_id: TRUSTED_TEAM_ID.into(),
@@ -2874,7 +2881,7 @@ async fn crash_recovery_refuses_forged_bindings_restore_missing_tampered_and_amb
         idempotency_key: req.idempotency_key.clone(),
         fingerprint: rec.fingerprint.clone(),
         policy: "darwin-technician".into(),
-        target: RetainedTarget::DarwinTechnician,
+        target: RetainedTarget::darwin_technician(),
         repository: APPROVED_REPOSITORY.into(),
         release_version: None,
         cef_version: None,
@@ -3946,7 +3953,7 @@ async fn commander_and_station_receipt_validation_enforce_exact_signed_cef_prese
             CefReceiptFault::InjectedForStation => Some(sample_signed_cef_binding()),
         };
         let receipt = AppSignReceipt {
-            bundle: app_order.bundle,
+            bundle: app_order.bundle.clone(),
             bundle_id: app_order.expected_bundle_id.clone(),
             team_id: TRUSTED_TEAM_ID.into(),
             signed_helpers: app_order.helpers.clone(),
@@ -4311,8 +4318,13 @@ async fn lookup_retained_darwin_technician_handles_environmental_and_crash_recov
                     SIGNED_TAR_GZ.to_vec(),
                 );
                 Ok(serde_json::to_value(BinarySignReceipt {
-                    binary: bin.binary,
-                    binary_name: bin.binary.binary_name().into(),
+                    binary: bin.binary.clone(),
+                    binary_name: bin
+                        .binary
+                        .as_builtin()
+                        .expect("builtin binary")
+                        .binary_name()
+                        .into(),
                     identifier: bin.expected_identifier.clone(),
                     team_id: TRUSTED_TEAM_ID.into(),
                     source_commit: bin.source_commit.clone(),
@@ -4967,4 +4979,54 @@ async fn verify_retained_station_signing_accepts_legacy_empty_helpers_and_reject
     .await
     .unwrap_err();
     assert_eq!(err.code(), error_code::BAD_RECEIPT);
+}
+
+#[test]
+fn retained_target_round_trips_legacy_and_custom_ids_and_rejects_invalid() {
+    let legacy_cases = [
+        (RetainedTarget::agent_station(), "agent-station"),
+        (RetainedTarget::commander(), "commander"),
+        (RetainedTarget::orbit_app(), "orbit-app"),
+        (RetainedTarget::remote_control(), "remote-control"),
+        (RetainedTarget::darwin_technician(), "darwin-technician"),
+        (RetainedTarget::chromium_cef_arm64(), "chromium-cef-arm64"),
+    ];
+    for (target, expected_wire) in legacy_cases {
+        let encoded = serde_json::to_string(&target).expect("serialize");
+        assert_eq!(encoded, format!("\"{expected_wire}\""));
+        let decoded: RetainedTarget = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, target);
+        assert_eq!(decoded.as_str(), expected_wire);
+    }
+
+    // Arbitrary valid pipeline TargetIds round-trip cleanly.
+    for custom in ["acme-app", "acme.tool_v2", "a0"] {
+        let parsed = RetainedTarget::parse(custom).expect("valid custom target");
+        let encoded = serde_json::to_string(&parsed).expect("serialize");
+        assert_eq!(encoded, format!("\"{custom}\""));
+        let decoded: RetainedTarget = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, parsed);
+    }
+
+    // Malformed TargetIds fail closed on both parse and serde deserialize.
+    let overlong = "a".repeat(65);
+    for bad in [
+        "",
+        "../escape",
+        "UPPER",
+        "a..b",
+        "-bad",
+        "a/b",
+        overlong.as_str(),
+    ] {
+        assert!(
+            RetainedTarget::parse(bad).is_err(),
+            "parse must reject {bad:?}"
+        );
+        let raw_json = serde_json::to_string(bad).expect("json string");
+        assert!(
+            serde_json::from_str::<RetainedTarget>(&raw_json).is_err(),
+            "deserialize must reject {bad:?}"
+        );
+    }
 }

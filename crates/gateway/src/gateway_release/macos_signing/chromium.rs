@@ -1205,7 +1205,7 @@ where
                         let cef_revision = format!("{}/{}", policy.cef_version, policy.platform);
                         crate::gateway_release::release_storage::publish_and_prune_after_signing(
                             &storage_root,
-                            orbit_gateway_core::release_storage::ArtifactKey::MacosChromium,
+                            orbit_gateway_core::release_storage::ArtifactKey::macos_chromium(),
                             &cef_revision,
                             &policy.asset_name,
                             &retained.retained.artifact,
@@ -1492,7 +1492,7 @@ where
                         let cef_revision = format!("{}/{}", policy.cef_version, policy.platform);
                         crate::gateway_release::release_storage::publish_and_prune_after_signing(
                             &storage_root,
-                            orbit_gateway_core::release_storage::ArtifactKey::MacosChromium,
+                            orbit_gateway_core::release_storage::ArtifactKey::macos_chromium(),
                             &cef_revision,
                             &policy.asset_name,
                             &retained.retained.artifact,

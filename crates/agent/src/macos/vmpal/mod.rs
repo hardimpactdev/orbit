@@ -22,7 +22,7 @@ mod check;
 mod cli;
 mod export;
 mod git;
-mod guest;
+pub(super) mod guest;
 mod lifecycle;
 mod link;
 mod names;
@@ -58,6 +58,8 @@ pub(crate) use guest::{HostSource, VmGuest};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use lifecycle::CmdOutput;
 use lifecycle::Services;
+#[cfg(target_os = "macos")]
+pub(super) use lifecycle::template;
 pub(crate) use lifecycle::{Host, ModelFiles, clone_address, clone_instances};
 #[cfg(test)]
 pub(crate) use lifecycle::{create as create_guest, fake};
@@ -101,7 +103,7 @@ pub(crate) fn guest(
 /// One VM operation at a time: the host runs at most 2 VMs.
 static VM_OPERATIONS: Mutex<()> = Mutex::new(());
 
-fn exclusive() -> MutexGuard<'static, ()> {
+pub(super) fn exclusive() -> MutexGuard<'static, ()> {
     VM_OPERATIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -135,6 +137,8 @@ pub(crate) fn create(
 ) -> Result<Value, ActionError> {
     let wait = Instant::now();
     let _exclusive = exclusive();
+    #[cfg(target_os = "macos")]
+    template::allow_task(state_dir)?;
     let lock_wait = wait.elapsed();
     let origin = git::MirrorOrigin::new(state_dir);
     let environment = |port: u16| {
@@ -204,6 +208,11 @@ pub(crate) fn sweep_converge_orphans(
     run_as: Option<u32>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Vec<String>, String> {
+    // A create can hold the lock for minutes. Honour cancellation before
+    // queueing, as well as in SystemHost when each command runs.
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("cancelled".into());
+    }
     let _exclusive = exclusive();
     lifecycle::sweep_converge_orphans(&SystemHost::with_cancel(run_as, Some(cancel)))
 }
@@ -246,6 +255,8 @@ pub(crate) fn wake(
     params: &Value,
 ) -> Result<Value, ActionError> {
     let _exclusive = exclusive();
+    #[cfg(target_os = "macos")]
+    template::allow_task(state_dir)?;
     lifecycle::wake(
         &SystemHost::new(run_as),
         &Ports::new(state_dir),
@@ -1987,9 +1998,19 @@ mod tests {
 
     #[test]
     fn a_cancelled_sweep_runs_nothing_and_returns_at_once() {
-        let started = Instant::now();
-        let error = sweep_converge_orphans(None, Arc::new(AtomicBool::new(true))).unwrap_err();
-        assert_eq!(error, "cancelled");
-        assert!(started.elapsed() < Duration::from_secs(1));
+        // A running VM operation must not delay an already cancelled sweep.
+        let guard = exclusive();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = sweep_converge_orphans(None, Arc::new(AtomicBool::new(true)));
+            send.send(result).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(1));
+        drop(guard);
+        worker.join().unwrap();
+        assert_eq!(
+            result.expect("sweep waited for the VM lock").unwrap_err(),
+            "cancelled"
+        );
     }
 }

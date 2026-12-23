@@ -1,4 +1,4 @@
-export { source, scope } from "../gateway-bridge.export.ts";
+export { source, scope } from "../hub-bridge.export.ts";
 export { BridgeError, call, gatewayUrl, type BridgeConfig, type BridgeErrorCode, type CallOptions } from "./bridge.ts";
 export type {
   Answer,

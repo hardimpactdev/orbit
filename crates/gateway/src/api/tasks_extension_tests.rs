@@ -6273,6 +6273,8 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             seq: 0,
             extra_capabilities: Vec::new(),
             apple_signing_team_id: None,
+            apple_signing_targets: Vec::new(),
+            app_install_targets: Vec::new(),
             node: "dev".into(),
             observed_at: chrono::Utc::now(),
             tool_names: Default::default(),
@@ -7263,4 +7265,158 @@ async fn queued_task_edit_unreviewed_start_and_reserved_refusal(app: Application
     }
     assert_eq!(show(&s, id).await, saved);
     assert_eq!(provisions().await, 1);
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn task_objective_order_promotion_and_atomic_queued_edit(app: Application) {
+    let (s, project) = ready(&app).await;
+    let blocker = backlog_task(&s, project).await;
+    let command = json!({"id":"tests","position":2,"title":"Queries pass","area":"Gateway","verify_command":"cargo test","directory":"."});
+    let note = json!({"id":"empty","position":1,"title":"Empty search","verify_note":"Inspect the empty state"});
+    for objectives in [json!([command]), json!([note]), json!([command, note])] {
+        let (status, created) = create(&s, json!({"project_id":project,"title":"Search","brief":READY,"blocked_by":[blocker],"objectives":objectives})).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task = &created["data"];
+        let id = &task["id"];
+        assert_eq!(task["todo_readiness"]["ready"], true);
+        assert!(task["deliverables"].is_null());
+        assert_eq!(task["subtasks"], json!([]));
+        let mut ordered = objectives.clone();
+        let items = ordered.as_array_mut().unwrap();
+        items.sort_by_key(|item| item["position"].as_u64());
+        for item in items {
+            item["checked"] = json!(false);
+        }
+        assert_eq!(task["objectives"], ordered);
+        let (status, moved) = update(&s, id, json!({"status":"todo"})).await;
+        assert_eq!(status, StatusCode::OK, "{moved}");
+        let before = approve(&s, id).await;
+        assert_eq!(before["objectives"], ordered);
+        assert_eq!(before["start_waiting"]["blocker_ids"], json!([blocker]));
+        let mut revised = objectives;
+        revised[0]["verify_note"] = json!("Check pinned candidate");
+        let (edited, err) = tool(&s, "task-update", json!({"task":id,"objectives":revised})).await;
+        assert!(!err, "{edited}");
+        let saved = show(&s, id).await;
+        for key in [
+            "id",
+            "ready_at",
+            "start_requested_at",
+            "start_waiting",
+            "blocked_by",
+        ] {
+            assert_eq!(saved[key], before[key], "{key}");
+        }
+        assert_eq!(saved["brief_review"]["version"], 2);
+        assert_eq!(saved["brief_review"]["state"], "pending");
+        assert_ne!(saved["objectives"], ordered);
+        let (_, list) = call(&s, Method::GET, T, None).await;
+        let row = list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == *id)
+            .unwrap();
+        assert_eq!(row["objectives"], saved["objectives"]);
+        let (status, invalid) = update(
+            &s,
+            id,
+            json!({"title":"Other","brief":"Incomplete","blocked_by":[],"objectives":[note]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{invalid}");
+        assert_eq!(code(&invalid), "tasks.brief_invalid");
+        assert_eq!(show(&s, id).await, saved);
+        // Repeat the edit in the capacity queue with a real FIFO position.
+        db::sql("UPDATE task_start_queue SET waiting_code='instance.task_capacity_reached', queued_at=start_requested_at WHERE task_id=?1")
+            .unwrap().bind(id.as_i64().unwrap()).statement().await.unwrap();
+        let queued = show(&s, id).await;
+        assert!(queued["start_waiting"]["position"].is_number());
+        let (status, changed) = update(&s, id, json!({"objectives":[note]})).await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        assert_eq!(changed["data"]["start_waiting"], queued["start_waiting"]);
+        db::sql(
+            "INSERT INTO task_instances (task_id,name,waiting_code,waiting_since) VALUES (?1,?2,'tasks.blocked','2026-12-20 10:00:00.000+00:00')",
+        )
+        .unwrap()
+        .bind(id.as_i64().unwrap())
+        .bind(format!("reserved-{id}"))
+        .statement()
+        .await
+        .unwrap();
+        let (status, refused) = update(&s, id, json!({"blocked_by":[],"objectives":[note]})).await;
+        assert_eq!(
+            (status, code(&refused)),
+            (StatusCode::CONFLICT, "tasks.provisioning")
+        );
+        assert_eq!(show(&s, id).await["blocked_by"], before["blocked_by"]);
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn task_objective_rejects_invalid_checklists(app: Application) {
+    let (s, project) = ready(&app).await;
+    let note = json!({"id":"api","position":1,"title":"API","verify_note":"Look"});
+    let mut invalid = vec![
+        json!([]),
+        json!([["api", 1, "API", null, null, null, "Look", false]]),
+        json!([note, note]),
+        json!([{"id":"api","position":1,"title":"API"}]),
+    ];
+    for (field, value) in [
+        ("id", json!("Bad ID")),
+        ("position", json!(0)),
+        ("title", json!(" ")),
+        ("verify_command", json!(" ")),
+        ("verify_note", json!(" ")),
+        ("directory", json!(".")),
+        ("checked", json!(true)),
+        ("paths", json!(["test"])),
+        ("fails_on_base", json!(true)),
+        ("file", json!("x")),
+    ] {
+        let mut item = note.clone();
+        item[field] = value;
+        invalid.push(json!([item]));
+    }
+    for field in ["id", "position"] {
+        let mut other = json!({"id":"other","position":2,"title":"Other","verify_command":"true"});
+        other[field] = note[field].clone();
+        invalid.push(json!([note, other]));
+    }
+    for dir in ["../other", "a/../b", "/tmp", "C:\\work", " "] {
+        invalid.push(json!([{"id":"api","position":1,"title":"API","verify_command":"true","directory":dir}]));
+    }
+    for objectives in invalid {
+        let (status, body) = create(
+            &s,
+            json!({"project_id":project,"title":"Draft","brief":READY,"objectives":objectives}),
+        )
+        .await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+            "{objectives}: {body}"
+        );
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn task_objective_direct_todo_and_existing_deliverables_start(app: Application) {
+    let (s, project) = ready(&app).await;
+    for work in [
+        json!({"objectives":[{"id":"contract","position":1,"title":"Contract","verify_note":"Compare responses"}]}),
+        json!({"deliverables":command()}),
+    ] {
+        let mut body =
+            json!({"project_id":project,"title":"Compare","brief":READY,"status":"todo"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(work.as_object().unwrap().clone());
+        let (status, created) = create(&s, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = &created["data"]["id"];
+        assert_eq!(auto_start(&app).await.input["task_id"], *id);
+        assert!(reserved(id).await.is_some());
+    }
 }

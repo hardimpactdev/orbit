@@ -152,9 +152,22 @@ def validate(receipt):
     if not isinstance(receipt, dict):
         raise Invalid("the receipt must be one JSON object")
     errors = []
+    if "objective_evidence" in receipt:
+        seen = set()
+        for index, item in list_of_objects(errors, receipt, "objective_evidence"):
+            where = "objective_evidence[{}].".format(index)
+            unknown(errors, item, ("id", "evidence"), where)
+            nonblank(errors, item, "evidence", where)
+            key = item.get("id")
+            if not isinstance(key, str) or len(key) > 64 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", key):
+                errors.append(where + "id: expected an objective slug")
+            elif key in seen:
+                errors.append(where + "id: repeated objective")
+            else:
+                seen.add(key)
     if "verdict" not in receipt:
         commit = "candidate_commit"
-        unknown(errors, receipt, ("candidate_commit", "check_results", "verification_summary"))
+        unknown(errors, receipt, ("candidate_commit", "check_results", "verification_summary", "objective_evidence"))
         for index, check in list_of_objects(errors, receipt, "check_results"):
             where = "check_results[{}].".format(index)
             unknown(errors, check, ("command", "status"), where)
@@ -174,6 +187,7 @@ def validate(receipt):
             allowed = ("verdict", "commit", "blocking_findings", "title", "body")
         else:
             allowed = ("verdict", "commit", "blocking_findings")
+        allowed += ("objective_evidence",)
         for field in receipt:
             if field in allowed:
                 continue

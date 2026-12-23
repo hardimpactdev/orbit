@@ -8,7 +8,9 @@
 //! - each [`Operation`] owns its `paths/<path>/<method>`;
 //! - each schema [`components()`] derives owns its `components/schemas/<name>`.
 //! - [`orbit_hub_operations::task::HubTaskState`] owns `components/schemas/Task/properties/hub`
-//!   within the otherwise hand-written task schema, and
+//!   within the otherwise hand-written task schema.
+//!   [`orbit_hub_operations::task::TaskObjective`] owns the items of the optional
+//!   `components/schemas/Task/properties/objectives` list and
 //!   [`orbit_hub_operations::task::TaskDeliveryRevision`] owns the items of
 //!   `components/schemas/Task/properties/delivery_revisions` (optional, never in `required`).
 //!
@@ -206,9 +208,11 @@ pub fn assemble(
         .and_then(|task| task.get_mut("properties"))
         .and_then(Value::as_object_mut)
     {
-        // Both owned slots end the properties in this order, so one restored after a hand removal lands where it was.
+        // The owned slots end the properties in this order, so one restored after a hand removal lands where it was.
+        properties.shift_remove("objectives");
         properties.shift_remove("hub");
         properties.shift_remove("delivery_revisions");
+        properties.insert("objectives".into(), components::objectives());
         properties.insert("hub".into(), components::hub_task_state());
         properties.insert(
             "delivery_revisions".into(),

@@ -538,6 +538,13 @@ jobs:
           cargo fmt --version
           cargo clippy --version
 
+      # The conn-panel-browser Rust tests execute web panel JavaScript via node -e.
+      - name: Set up Node for GPUI web panel tests
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
       - name: Syntax-check early_malloc_zone.c
         run: clang -fsyntax-only -Wall -Wextra -Werror conn/apps/gpui/crates/conn-web/native/early_malloc_zone.c
 
@@ -636,6 +643,13 @@ jobs:
               fi
             fi
           fi
+
+      # The conn-panel-browser Rust tests execute JavaScript with node:assert/strict.
+      - name: Set up Node for GPUI tests
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          package-manager-cache: false
 
       - name: Run GPUI checks
         env:

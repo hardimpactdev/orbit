@@ -46,6 +46,10 @@ pub(crate) enum VmpalCommand {
         vm_link: Option<String>,
         display: Option<DisplayPreset>,
     },
+    /// Maintenance uses NAT without a task forward, display or state link.
+    Isolate { name: String },
+    /// Change the display name of a stopped VM, retaining its UUID.
+    Rename { name: String, to: String },
     /// `set <name> --unshare <folder>`: removes one shared folder, named by its path or its name.
     Unshare { name: String, folder: String },
     /// `start <name> --background --wait`: headless, returning once the guest can run commands.
@@ -95,13 +99,7 @@ impl VmpalCommand {
                 "--name".into(),
                 clone.clone(),
             ],
-            Self::Configure {
-                name,
-                host_port,
-                remote_control,
-                vm_link,
-                display,
-            } => {
+            Self::Configure { name, .. } | Self::Isolate { name } => {
                 let mut args = vec![
                     "set".into(),
                     name.clone(),
@@ -109,20 +107,27 @@ impl VmpalCommand {
                     "on".into(),
                     "--network-mode".into(),
                     "shared".into(),
-                    "--forward".into(),
-                    format!("{host_port}:{GUEST_CONN_PORT}"),
                 ];
-                if let Some(port) = remote_control {
-                    args.extend([
-                        "--forward".to_owned(),
-                        format!("{port}:{}", orbit_proto::remote_control::GUEST_PORT),
-                    ]);
-                }
-                if let Some(socket) = vm_link {
-                    args.extend([
-                        "--vsock-forward".to_owned(),
-                        format!("{}:{socket}:to-mac", orbit_proto::vm_link::VSOCK_PORT),
-                    ]);
+                if let Self::Configure {
+                    host_port,
+                    remote_control,
+                    vm_link,
+                    ..
+                } = self
+                {
+                    args.extend(["--forward".into(), format!("{host_port}:{GUEST_CONN_PORT}")]);
+                    if let Some(port) = remote_control {
+                        args.extend([
+                            "--forward".to_owned(),
+                            format!("{port}:{}", orbit_proto::remote_control::GUEST_PORT),
+                        ]);
+                    }
+                    if let Some(socket) = vm_link {
+                        args.extend([
+                            "--vsock-forward".to_owned(),
+                            format!("{}:{socket}:to-mac", orbit_proto::vm_link::VSOCK_PORT),
+                        ]);
+                    }
                 }
                 args.extend([
                     "--clipboard".into(),
@@ -130,10 +135,17 @@ impl VmpalCommand {
                     "--drag-and-drop".into(),
                     "off".into(),
                 ]);
-                if let Some(display) = display {
+                if let Self::Configure {
+                    display: Some(display),
+                    ..
+                } = self
+                {
                     args.extend(["--display".to_owned(), display.arg().to_owned()]);
                 }
                 args
+            }
+            Self::Rename { name, to } => {
+                vec!["set".into(), name.clone(), "--name".into(), to.clone()]
             }
             Self::Unshare { name, folder } => {
                 vec![

@@ -43,9 +43,9 @@ cases:
       - "POST /api/v1/extensions/{extension}/enable refuses 409 extension.dependency_disabled when a required dependency is off"
       - "Enabling ai-router then tasks enables both; disabling ai-router while tasks is on refuses 409 extension.required"
       - "Disabling tasks then ai-router restores disabled state and re-gates extension routes with 409 extension.disabled"
-    summary: Prove dependency ordering across ai-router -> tasks -> factory and verify disabled route gating.
+    summary: Verify that Tasks depends on AI Router and that disabled extensions refuse requests.
     setup:
-      - api: {method: POST, path: extensions/factory/disable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/factory/disable, expect: {status: [200, 422]}}
       - api: {method: POST, path: extensions/tasks/disable, expect: {status: 200}}
       - api: {method: POST, path: extensions/ai-router/disable, expect: {status: 200}}
     stages:

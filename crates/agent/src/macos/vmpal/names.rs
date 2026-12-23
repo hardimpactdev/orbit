@@ -9,6 +9,10 @@ pub(crate) const CONVERGE_WORK_PREFIX: &str = "orbit-converge-work-";
 /// The prefix of a converge run's verify clone, which boots the sealed result once before it serves tasks.
 pub(crate) const CONVERGE_VERIFY_PREFIX: &str = "orbit-converge-verify-";
 
+/// These VMs have their own durable UUID journal. The startup sweep
+/// must never collect one by prefix, including the rollback template.
+pub(super) const PROVIDER_PREFIX: &str = "orbit-provider-";
+
 /// The longest template or clone name.
 const MAX_NAME_LEN: usize = 64;
 
@@ -68,7 +72,7 @@ pub(crate) fn is_converge_clone(name: &str) -> bool {
 
 /// Whether `name` is one of Orbit's ephemeral clones (a task clone or a converge clone), so never a template.
 pub(crate) fn is_ephemeral_clone(name: &str) -> bool {
-    name.starts_with(CLONE_PREFIX) || is_converge_clone(name)
+    name.starts_with(CLONE_PREFIX) || is_converge_clone(name) || name.starts_with(PROVIDER_PREFIX)
 }
 
 #[cfg(test)]

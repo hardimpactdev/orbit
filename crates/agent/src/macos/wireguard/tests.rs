@@ -70,6 +70,7 @@ fn network(address: &str) -> String {
 #[derive(Clone, Default)]
 pub(super) struct EngineHooks {
     pub(super) set_qos: Option<fn(qos_class_t, i32) -> i32>,
+    pub(super) read_priority: Option<fn() -> io::Result<EnginePriority>>,
     pub(super) dispatch: Option<tracing::Dispatch>,
     pub(super) report_qos: Option<std::sync::mpsc::Sender<qos_class_t>>,
 }
@@ -108,18 +109,126 @@ fn engine_thread_qos_control_thread_is_not_user_interactive() {
     assert!(!matches!(class, QOS_CLASS_USER_INTERACTIVE), "{class:?}");
 }
 
+#[test]
+fn engine_thread_priority_kernel_distinguishes_interactive_and_background() {
+    fn priority(class: qos_class_t) -> EnginePriority {
+        // pthread_join can donate the caller's priority to the background thread.
+        // Under a utility clamp that raises it to the same 20 as the interactive
+        // thread. Collect the kernel reading before joining either thread.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: Each test thread sets its own QoS with a valid class and offset.
+            let error = unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
+            assert_eq!(error, 0, "could not set test thread QoS");
+            tx.send(read_engine_priority()).unwrap();
+        });
+        let reading = rx.recv().expect("test thread sent its priority");
+        thread.join().unwrap();
+        reading.expect("kernel thread priority")
+    }
+
+    let interactive = priority(QOS_CLASS_USER_INTERACTIVE);
+    let background = priority(qos_class_t::QOS_CLASS_BACKGROUND);
+    assert!(
+        interactive.base > background.base,
+        "{interactive:?} vs {background:?}"
+    );
+}
+
+fn uncapped_priority() -> io::Result<EnginePriority> {
+    Ok(EnginePriority {
+        current: 36,
+        base: 37,
+        maximum: 63,
+    })
+}
+
+#[tokio::test]
+async fn engine_thread_priority_capped_warns_once_and_keeps_tunnel_running() {
+    let events = exchange_with_hooks(
+        EngineHooks {
+            read_priority: Some(|| {
+                Ok(EnginePriority {
+                    current: 32,
+                    base: 20,
+                    maximum: 63,
+                })
+            }),
+            ..Default::default()
+        },
+        tracing::Level::INFO,
+    )
+    .await;
+    assert_eq!(events.matches("WARN").count(), 1, "{events}");
+    assert!(
+        events.contains("capped by launchd") && events.contains("ProcessType Interactive"),
+        "{events}"
+    );
+    assert!(events.contains("base=20"), "{events}");
+}
+
+#[tokio::test]
+async fn engine_thread_priority_interactive_logs_priorities_without_warning() {
+    let events = exchange_with_hooks(
+        EngineHooks {
+            read_priority: Some(uncapped_priority),
+            ..Default::default()
+        },
+        tracing::Level::INFO,
+    )
+    .await;
+    assert!(!events.contains("WARN"), "{events}");
+    for field in ["effective priority", "current=36", "base=37", "maximum=63"] {
+        assert!(events.contains(field), "{events}");
+    }
+}
+
+#[tokio::test]
+async fn engine_thread_priority_read_failure_warns_once_and_keeps_tunnel_running() {
+    let events = exchange_with_hooks(
+        EngineHooks {
+            read_priority: Some(|| Err(io::Error::other("thread_info failed"))),
+            ..Default::default()
+        },
+        tracing::Level::WARN,
+    )
+    .await;
+    assert_eq!(events.lines().count(), 1, "{events}");
+    assert!(
+        events.contains("WARN")
+            && events.contains("priority")
+            && events.contains("thread_info failed"),
+        "{events}"
+    );
+}
+
 #[tokio::test]
 async fn engine_thread_qos_refused_request_keeps_tunnel_running() {
+    let events = exchange_with_hooks(
+        EngineHooks {
+            set_qos: Some(|_, _| libc::EPERM),
+            read_priority: Some(uncapped_priority),
+            ..Default::default()
+        },
+        tracing::Level::WARN,
+    )
+    .await;
+    assert_eq!(events.lines().count(), 1);
+    assert!(events.contains("WARN") && events.contains("QoS"));
+}
+
+// Send a real encrypted packet through the engine after its startup diagnostics.
+async fn exchange_with_hooks(hooks: EngineHooks, level: tracing::Level) -> String {
     let dir = tempfile::tempdir().unwrap();
     let (mut wg, ends) = mock_manager(dir.path(), Arc::default());
     let log = dir.path().join("engine.log");
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
+        .with_max_level(level)
         .with_writer(fs::File::create(&log).unwrap())
         .finish();
+    wg.engine_hooks = hooks;
     wg.engine_hooks.dispatch = Some(tracing::Dispatch::new(subscriber));
-    wg.engine_hooks.set_qos = Some(|_, _| libc::EPERM);
 
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let endpoint = udp.local_addr().unwrap();
@@ -144,9 +253,7 @@ async fn engine_thread_qos_refused_request_keeps_tunnel_running() {
     hub.cancel.cancel();
     hub.task.await.unwrap().unwrap();
 
-    let events = fs::read_to_string(log).unwrap();
-    assert_eq!(events.lines().count(), 1);
-    assert!(events.contains("WARN") && events.contains("QoS"));
+    fs::read_to_string(log).unwrap()
 }
 
 #[test]
@@ -1139,13 +1246,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
          [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.6/32\n",
         public_of(KEY_A)
     );
-    let lan_cfg = format!(
-        "[Interface]\nPrivateKey = {KEY_C}\nAddress = 10.44.0.10/32\n\
-         [Peer]\nPublicKey = {}\nAllowedIPs = 10.44.0.6/32\n",
-        public_of(KEY_A)
-    );
     let mut hub = spawn_side(&hub_cfg, None, hub_udp);
-    let lan_peer_side = spawn_side(&lan_cfg, None, lan_udp);
 
     let dir = tempfile::tempdir().unwrap();
     let sys = Arc::new(MockSysNet::default());
@@ -1193,8 +1294,18 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
     };
     let reply = wg.apply_lan_peers_order(&order).unwrap();
     assert_eq!(reply["listen_port"], fixed_port);
-    let lan_pub = public_of(KEY_C);
-    await_promotion(&wg, &lan_pub).await;
+
+    // The order probes before rebinding, then retries from the fixed port. Discard
+    // the obsolete initiation and finish the new handshake before timing promotion.
+    let (initial, old_addr) = engine::tests::receive_from(&lan_udp).await;
+    assert_ne!(old_addr.port(), fixed_port);
+    assert!(matches!(
+        boringtun::noise::Tunn::parse_incoming_packet(&initial),
+        Ok(boringtun::noise::Packet::HandshakeInit(_))
+    ));
+    let rebound = engine::tests::answer_lan_probe(&lan_udp, KEY_C).await;
+    assert_eq!(rebound.port(), fixed_port);
+    await_promotion(&wg, &public_of(KEY_C)).await;
 
     // Now inject a rebind failure and send an empty order (`listen_port: None, lan_peers: []`).
     fail_rebind.store(true, AtomicOrdering::SeqCst);
@@ -1223,9 +1334,7 @@ async fn failed_rebind_on_empty_order_still_clears_dynamic_peers_and_keeps_hub_u
 
     wg.disconnect().unwrap();
     hub.cancel.cancel();
-    lan_peer_side.cancel.cancel();
     hub.task.await.unwrap().unwrap();
-    lan_peer_side.task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

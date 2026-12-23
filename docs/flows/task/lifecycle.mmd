@@ -19,13 +19,14 @@ sequenceDiagram
   participant GH as GitHub<br/>pull request · webhooks
   C->>G: task:create<br/>POST /api/v1/tasks
   %%> Request:
-  %%> - a body with `project_id`, `title`, `brief`, optional `mode` (`automated` default or `interactive`), optional `runner`, and either the task's own `deliverables` or a list of `subtasks` (`automated` only); `status` is `backlog` (the default) or `todo`
+  %%> - a body with `project_id`, `title`, `brief`, optional `mode` (`automated` default or `interactive`), optional `runner`, and ordered `objectives`, the task's own `deliverables` or a list of `subtasks` (`automated` only); `status` is `backlog` (the default) or `todo`
   %%> - a Backlog draft adds an optional caller-scoped `submission_id` (a non-nil UUID) and provenance: `repo`, `base_ref` with its full `base_commit`, `excluded_changes`, and `source_link`, a private opaque reference with no credentials or transcript text
   %%> - Save and start adds `start: true` to a draft with a `submission_id`
   %%> - MCP: `tools/call` `task-create`
   Note over G: Check the task<br/>Project · GitHub App · todo contract
   %%> Checks:
   %%> - the Project exists and reads its repository through the GitHub App (`422 tasks.github_app_required`), since a task publishes its pull request through the App
+  %%> - objectives belong to one task. Reject an empty list, repeated slug IDs or positions, blank titles or checks, missing verification, unsafe directories or directories without a command (422 validation_failed). Save by position with checked false.
   %%> - a task created in `todo` must already meet the todo brief contract (see `task/update`)
   %%> - a draft is saved in `backlog` only (`422 validation_failed` for `todo`), even when its `todo_readiness` is not ready; its own deliverables and subtasks still exclude each other, and nothing starts it
   %%> - a draft's `repo` must be the Project's GitHub repository (`422 tasks.repository_mismatch`), and a draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one
@@ -60,6 +61,7 @@ sequenceDiagram
     %%> What it does:
     %%> - `hub.instance_state` tells `unassigned`, `creating`, `asleep`, `waking`, `awake`, `failed`, `removing`, `missing` and `unknown` apart; `waking` is a task wake only, never another Operation that holds the task instance (see `task/wake`)
     %%> - `hub.instance_id` names the verified task instance that state describes, and is null when none is verified, including for a restricted copy that exists under the task's reserved name before the task records it: that copy reads `creating`, grants nothing and is never wakeable
+    %%> - show and list include objectives in position order. Only accepted delivery reports mark objectives checked.
     %%> - reads, lists and live events never wake the task instance, acquire a Conn session, or start, resume or advance the task
     opt wake a sleeping task instance on request
       C->>G: task:wake<br/>POST /api/v1/tasks/{task}/wake · request_id and the read's hub.instance_id · see task/wake
@@ -93,7 +95,7 @@ sequenceDiagram
     G->>D: Save the change<br/>todo only under the todo brief contract
     %%> What it does:
     %%> - `backlog` is free preparation; `todo` means ready to start. `task:update` moves a task only between these two
-    %%> - Title, brief and deliverables remain editable until the Gateway reserves provisioning.
+    %%> - Title, brief, objectives and deliverables remain editable until the Gateway reserves provisioning.
   end
   C->>G: task:start<br/>tasks.provision · see task/start
   G->>I: Create the task Instance<br/>restricted copy of the default · or macOS VM
@@ -114,7 +116,7 @@ sequenceDiagram
     C->>G: task:finish<br/>tasks.finish · see task/finish
     G->>D: Lock candidate commit and enter checking<br/>once only · refuses busy or unanswered turns
   end
-  loop each subtask in position order, or the task's own deliverables
+  loop each subtask in position order, or the whole task once
     G->>D: Freeze the role prompt<br/>task input · scoped evidence · Project policy v1
     %%> What it does:
     %%> - each new implementer or reviewer prompt gets one block of fixed rules for its role, Project slug and check configuration. The SHA-256 covers only the rule text. Unknown Projects get common rules. If the block exceeds 4 KiB, the complete common rules replace it
@@ -125,6 +127,7 @@ sequenceDiagram
     %%> - For each role, the Gateway checks the task override (`task:model-set`), the Project default (`task_models`), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
     %%> - The Gateway freezes each selection when it builds the turn request. Later changes apply to the next turn.
     I-->>G: Delivery receipt<br/>candidate commit
+    %%> - Send all ordered objectives in one prompt. Display objective commands without running them. Require one evidence entry per saved ID on delivery, including on recovery. Missing, duplicate or unknown IDs make the receipt unusable.
     alt delivery names the recorded starting commit outside a merge or fix-up round
       G->>D: End the turn and flag turn_failed<br/>nothing changed · no handoff or Project check
       %%> The message includes a short, single-line summary from the receipt. This also applies after a review or a nudge. The Instance can park and waits for `task:start` to resend the turn.
@@ -162,6 +165,7 @@ sequenceDiagram
         %%> Each fix-up starts a fresh conversation. Retries keep the round and its evidence. Recovery replaces an unrestricted conversation before sending work and ignores superseded replies.
         %%> The reviewer pages through changed files, patches and committed file contents with `orbit_review_read`. The task base, current round and last rejection define the available comparisons. Only `orbit_review_receipt` can submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. Unsupported review access flags `turn_failed`. A temporary Agent outage keeps the pending dispatch and its automatic retry.
         I-->>G: Review receipt<br/>verdict on the checked commit
+        %%> - Review every criterion independently. Approval requires fresh evidence for every saved objective ID on this commit. A blocked review or request for changes can omit evidence or cover a subset.
         alt changes requested, first or second time on this work
           G->>D: Back to running<br/>findings to the implementer · round count +1 · rejected commit kept
           %%> What it does:

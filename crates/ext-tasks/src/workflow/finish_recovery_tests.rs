@@ -1104,3 +1104,59 @@ async fn a_started_check_clears_a_stale_check_failed_while_it_runs(_app: Applica
     gate.notify_one();
     fake.settle(second).await.unwrap();
 }
+
+#[laravel::test(app = app)]
+async fn task_objective_recovery_requires_and_records_the_exact_delivery(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (mut task, request) = dispatch_failed_task(&fake).await;
+    task.objectives = Some(
+        serde_json::from_value(
+            json!([{"id":"api","position":1,"title":"Query","verify_note":"inspect"}]),
+        )
+        .unwrap(),
+    );
+    tasks_store::save(&task, Utc::now()).await.unwrap();
+    let input = recovery_input(HEAD, request);
+    let mut receipt = json!({"candidate_commit":HEAD,"check_results":[],"verification_summary":"Inspected queries"});
+    for reports in [json!([]), json!([{"id":"other","evidence":"Inspected"}])] {
+        receipt["objective_evidence"] = reports;
+        fake.receipts.lock().unwrap().insert(
+            request.to_string(),
+            ReceiptFile::Present(receipt.to_string()),
+        );
+        assert_eq!(
+            check_interactive_finish(&*host, &task, &input)
+                .await
+                .unwrap_err()
+                .code,
+            "tasks.recovery_conflict"
+        );
+    }
+    assert!(!store::has_handoffs(task.id).await.unwrap());
+    receipt["objective_evidence"] = json!([{"id":"api","evidence":"Inspected query limits"}]);
+    fake.receipts.lock().unwrap().insert(
+        request.to_string(),
+        ReceiptFile::Present(receipt.to_string()),
+    );
+    let gate = Arc::new(Notify::new());
+    fake.check_gates
+        .lock()
+        .unwrap()
+        .extend([None, Some(Arc::clone(&gate))]);
+    let outcome = interactive_finish(&host, task.id, input).await.unwrap();
+    let evidence = crate::evidence::of(task.id, None).await.unwrap();
+    assert_eq!(
+        evidence["deliveries"][0]["objective_evidence"],
+        receipt["objective_evidence"]
+    );
+    assert!(tasks::find(task.id).await.unwrap().objectives.unwrap()[0].checked);
+    gate.notify_one();
+    assert_eq!(
+        fake.settle(outcome.check_operation_id.unwrap())
+            .await
+            .unwrap()
+            .status,
+        OperationStatus::Succeeded
+    );
+}

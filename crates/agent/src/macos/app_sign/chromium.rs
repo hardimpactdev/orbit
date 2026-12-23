@@ -1259,6 +1259,15 @@ fn validate_signed_cef_tree(
                         }
                     }
                 }
+                EntryKind::Symlink { .. } => {
+                    return Err(ActionError::coded(
+                        error_code::VERIFY_FAILED,
+                        format!(
+                            "{}: unexpected symlink inside signed CEF framework",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
             }
         } else if rel.starts_with("notices/") {
             if !expected_notices.contains(rel.as_str()) {
@@ -1686,7 +1695,10 @@ mod tests {
                     certificate_class: "Developer ID Application".to_owned(),
                     notary_profiles: vec!["orbit-notary".to_owned()],
                 },
+                bundles: Vec::new(),
+                binaries: Vec::new(),
             }),
+            state_dir: None,
             simulate_unprivileged_fs: true,
         }
     }

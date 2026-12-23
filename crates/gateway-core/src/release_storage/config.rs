@@ -744,7 +744,7 @@ pub async fn active_linux_station() -> Result<Option<PublicationRecord>, ConfigE
     if !is_configured().await? {
         return Ok(None);
     }
-    let key = super::ArtifactKey::LinuxStation.as_str();
+    let key = super::ArtifactKey::linux_station().as_str();
     let record = latest_active_publication(&key)
         .await
         .map_err(|e| ConfigError::Database(e.to_string()))?;

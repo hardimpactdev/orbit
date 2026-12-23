@@ -10,9 +10,9 @@
 //! ## Scope
 //!
 //! Closed release signing targets include:
-//! - **Remote Control** (`ApprovedBundle::RemoteControl`) signs its helper first and requires
-//!   Apple notarization of the verified ZIP using the configured `notary_profiles` entry in
-//!   `apple-signing.toml`.
+//! - **Remote Control** (`ApprovedBundle::RemoteControl`) signs the nested helper before the
+//!   outer app with Developer ID and hardened runtime. Fleet releases upload the verified ZIP
+//!   without Apple notarization.
 //! - **Conn Server** (`ApprovedBundle::Station`), with or without Factory Portal
 //!   (zero entitlements, library validation intact, no `signed_cef_runtime`).
 //! - **Orbit Agent** (`ApprovedBundle::OrbitAgent`): `Orbit Agent.app` Darwin Technician bundle
@@ -91,6 +91,8 @@ use crate::macos::policy_config;
 
 #[path = "app_sign/chromium.rs"]
 mod chromium;
+#[path = "app_sign/generic.rs"]
+mod generic;
 
 /// Embedded trusted standalone CEF Mini signing script compiled into `orbit-agent`.
 pub(crate) const EMBEDDED_MINI_SIGN_CHROMIUM_PY: &[u8] =
@@ -109,7 +111,7 @@ pub(crate) const TAR_PATH: &str = "/usr/bin/tar";
 pub(crate) const SECURITY_PATH: &str = "/usr/bin/security";
 pub(crate) const CODESIGN_PATH: &str = "/usr/bin/codesign";
 pub(crate) const PLUTIL_PATH: &str = "/usr/bin/plutil";
-const XCRUN_PATH: &str = "/usr/bin/xcrun";
+pub(super) const XCRUN_PATH: &str = "/usr/bin/xcrun";
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// Bounded timeouts for individual fixed system tool invocations.
@@ -177,6 +179,7 @@ pub(crate) struct HostState {
     console_uid: Option<u32>,
     primary_user: Option<SigningUser>,
     signing_policy: Option<policy_config::AppleSigningPolicy>,
+    state_dir: Option<PathBuf>,
     #[cfg(test)]
     simulate_unprivileged_fs: bool,
 }
@@ -204,11 +207,23 @@ impl HostState {
             console_uid,
             primary_user,
             signing_policy,
+            state_dir: Some(state_dir.to_path_buf()),
             #[cfg(test)]
             simulate_unprivileged_fs: false,
         };
         authorize_host(&state)?;
         Ok(state)
+    }
+
+    pub(super) const fn enforce_root_profiles(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.simulate_unprivileged_fs
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 }
 
@@ -1586,9 +1601,142 @@ fn resolve_signing_identity(output: &str, team_id: &str) -> Result<SigningIdenti
     }
 }
 
-struct ZipCaptureTarget<'a> {
-    bundle_rel: &'a str,
-    in_file_name: &'a str,
+pub(super) struct ZipCaptureTarget<'a> {
+    pub(super) bundle_rel: &'a str,
+    pub(super) in_file_name: &'a str,
+}
+
+/// Maximum byte length allowed for a bounded relative resource symlink target inside an opted-in
+/// nested bundle helper (`<nested_bundle>/Contents/MacOS/<name> -> ../Resources/<name>`).
+const MAX_BOUNDED_SYMLINK_TARGET_BYTES: usize = 256;
+
+/// Bounded symlink allowance for policy-driven nested bundles that opt into
+/// `allow_relative_resource_symlinks = true`.
+///
+/// By default (`allowed_bundle_prefixes` empty), symlinks are refused everywhere. When a nested
+/// bundle opts in, ONLY `<nested_bundle>/Contents/MacOS/<name> -> ../Resources/<name>` symlinks
+/// targeting a regular non-Mach-O non-executable file inside the same nested bundle are accepted.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SymlinkPolicy {
+    pub(super) allowed_bundle_prefixes: Vec<String>,
+}
+
+impl SymlinkPolicy {
+    /// Checks whether `rel` sits at `<nested_bundle>/Contents/MacOS/<name>` for an opted-in nested
+    /// bundle and returns `Some((nested_bundle, name))`.
+    fn allowed_link_parts<'a>(&self, rel: &'a str) -> Option<(&'a str, &'a str)> {
+        for bp in &self.allowed_bundle_prefixes {
+            let prefix = format!("{bp}/Contents/MacOS/");
+            if let Some(name) = rel.strip_prefix(&prefix)
+                && !name.is_empty()
+                && !name.contains('/')
+                && !matches!(name, "." | "..")
+                && !name.contains("..")
+            {
+                return Some((&rel[..bp.len()], name));
+            }
+        }
+        None
+    }
+
+    fn validate_link(&self, rel: &str, target: &str) -> Result<(), String> {
+        let Some((_bp, name)) = self.allowed_link_parts(rel) else {
+            return Err(format!("{rel}: symlinks are not permitted at this path"));
+        };
+        if target.len() > MAX_BOUNDED_SYMLINK_TARGET_BYTES {
+            return Err(format!(
+                "{rel}: symlink target exceeds {MAX_BOUNDED_SYMLINK_TARGET_BYTES} bytes"
+            ));
+        }
+        let expected_target = format!("../Resources/{name}");
+        if target != expected_target {
+            return Err(format!(
+                "{rel}: symlink target must be strictly {expected_target:?}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_symlink_targets(
+    inventory: &BTreeMap<String, TreeEntry>,
+    symlinks: &SymlinkPolicy,
+    err_code: &'static str,
+) -> Result<(), ActionError> {
+    for (rel, entry) in inventory {
+        let EntryKind::Symlink { target } = &entry.kind else {
+            continue;
+        };
+        symlinks
+            .validate_link(rel, target)
+            .map_err(|msg| ActionError::coded(err_code, msg))?;
+        let Some((bp, name)) = symlinks.allowed_link_parts(rel) else {
+            return Err(ActionError::coded(
+                err_code,
+                format!("{rel}: symlinks are not permitted at this path"),
+            ));
+        };
+        let resolved = format!("{bp}/Contents/Resources/{name}");
+        match inventory.get(&resolved) {
+            Some(TreeEntry {
+                kind: EntryKind::File {
+                    is_macho: false, ..
+                },
+                mode,
+            }) if (mode & 0o111) == 0 => {}
+            Some(TreeEntry {
+                kind: EntryKind::File { is_macho: true, .. },
+                ..
+            }) => {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{rel}: symlink target {resolved} must not be a Mach-O binary"),
+                ));
+            }
+            Some(TreeEntry {
+                kind: EntryKind::File { .. },
+                ..
+            }) => {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{rel}: symlink target {resolved} must not be executable"),
+                ));
+            }
+            Some(TreeEntry {
+                kind: EntryKind::Symlink { .. },
+                ..
+            }) => {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{rel}: symlink target {resolved} must not be another symlink"),
+                ));
+            }
+            _ => {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{rel}: symlink target {resolved} must exist as a regular file"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inspect_and_baseline_zip(
+    scratch: &SigningScratch,
+    in_zip_name: &str,
+    bundle_name: &str,
+    expect_signed: bool,
+    capture_targets: &[ZipCaptureTarget<'_>],
+) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
+    inspect_and_baseline_zip_with_symlinks(
+        scratch,
+        in_zip_name,
+        bundle_name,
+        expect_signed,
+        capture_targets,
+        &SymlinkPolicy::default(),
+    )
 }
 
 /// Checks an immutable ZIP archive under `in/` for structure, entry bounds, local/central header
@@ -1596,12 +1744,13 @@ struct ZipCaptureTarget<'a> {
 /// authoritative baseline inventory directly from the verified archive (never from a user-writable
 /// directory). Selected entries (`capture_targets`) are streamed into immutable root-owned files
 /// under `in/`.
-fn inspect_and_baseline_zip(
+pub(super) fn inspect_and_baseline_zip_with_symlinks(
     scratch: &SigningScratch,
     in_zip_name: &str,
     bundle_name: &str,
     expect_signed: bool,
     capture_targets: &[ZipCaptureTarget<'_>],
+    symlinks: &SymlinkPolicy,
 ) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
     let err_code = if expect_signed {
         error_code::VERIFY_FAILED
@@ -1662,8 +1811,15 @@ fn inspect_and_baseline_zip(
     let code_sig_prefix = format!("{bundle_name}/Contents/_CodeSignature");
     let code_resources_path = format!("{code_sig_prefix}/CodeResources");
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ZipMemberType {
+        File,
+        Dir,
+        Symlink,
+    }
+
     for index in 0..entry_count {
-        let (name, is_dir, perm, uncompressed_size) = {
+        let (name, member_type, perm, uncompressed_size) = {
             let entry = archive
                 .by_index_raw(index)
                 .map_err(|_| ActionError::coded(err_code, "corrupt zip archive entry"))?;
@@ -1695,29 +1851,30 @@ fn inspect_and_baseline_zip(
             // Read raw external_attributes directly: `ZipFile::unix_mode()` clears 0o7000
             // (setuid/setgid/sticky), which we must reject before extraction.
             let unix_mode = entry.external_attributes() >> 16;
-            if entry.is_symlink() {
-                return Err(ActionError::coded(
-                    err_code,
-                    format!("{safe_name}: symlink zip members are not accepted"),
-                ));
-            }
             let file_type = unix_mode & 0o170_000;
-            let is_dir = match file_type {
-                0o100_000 => false,
-                0o040_000 => true,
-                0o120_000 => {
+            let member_type = if entry.is_symlink() || file_type == 0o120_000 {
+                if symlinks.allowed_bundle_prefixes.is_empty() {
                     return Err(ActionError::coded(
                         err_code,
                         format!("{safe_name}: symlink zip members are not accepted"),
                     ));
                 }
-                _ => {
-                    return Err(ActionError::coded(
-                        err_code,
-                        format!("{safe_name}: unsupported zip member file type 0o{file_type:o}"),
-                    ));
+                ZipMemberType::Symlink
+            } else {
+                match file_type {
+                    0o100_000 => ZipMemberType::File,
+                    0o040_000 => ZipMemberType::Dir,
+                    _ => {
+                        return Err(ActionError::coded(
+                            err_code,
+                            format!(
+                                "{safe_name}: unsupported zip member file type 0o{file_type:o}"
+                            ),
+                        ));
+                    }
                 }
             };
+            let is_dir = member_type == ZipMemberType::Dir;
             let perm = unix_mode & 0o7777;
             if perm & 0o7000 != 0 {
                 return Err(ActionError::coded(
@@ -1725,13 +1882,13 @@ fn inspect_and_baseline_zip(
                     format!("{safe_name}: setuid/setgid/sticky mode 0o{perm:o} is not accepted"),
                 ));
             }
-            if perm & 0o022 != 0 {
+            if member_type != ZipMemberType::Symlink && perm & 0o022 != 0 {
                 return Err(ActionError::coded(
                     err_code,
                     format!("{safe_name}: group/world-writable mode 0o{perm:o} is not accepted"),
                 ));
             }
-            if !is_dir && (perm & 0o444) != 0o444 {
+            if member_type == ZipMemberType::File && (perm & 0o444) != 0o444 {
                 return Err(ActionError::coded(
                     err_code,
                     format!("{safe_name}: file mode 0o{perm:o} is not readable"),
@@ -1742,6 +1899,14 @@ fn inspect_and_baseline_zip(
                 return Err(ActionError::coded(
                     err_code,
                     format!("{safe_name}: directory member carries non-zero data"),
+                ));
+            }
+            if member_type == ZipMemberType::Symlink
+                && (size == 0 || size as usize > MAX_BOUNDED_SYMLINK_TARGET_BYTES)
+            {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{safe_name}: symlink target size out of bounds"),
                 ));
             }
             if !is_dir && raw_name.ends_with('/') {
@@ -1756,9 +1921,10 @@ fn inspect_and_baseline_zip(
                     format!("{safe_name}: unsafe zip member path"),
                 ));
             }
-            (raw_name.into_owned(), is_dir, perm, size)
+            (raw_name.into_owned(), member_type, perm, size)
         };
 
+        let is_dir = member_type == ZipMemberType::Dir;
         let normalized = validate_member_path(&name, bundle_name, is_dir)
             .map_err(|err| err.with_code(err_code))?;
         if !seen_lower.insert(normalized.to_ascii_lowercase()) {
@@ -1772,16 +1938,20 @@ fn inspect_and_baseline_zip(
         }
 
         if !expect_signed
-            && (normalized == code_sig_prefix
-                || normalized.starts_with(&format!("{code_sig_prefix}/"))
-                || normalized.split('/').any(|seg| seg == "_CodeSignature"))
+            && (normalized.eq_ignore_ascii_case(&code_sig_prefix)
+                || normalized
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}/", code_sig_prefix.to_ascii_lowercase()))
+                || normalized
+                    .split('/')
+                    .any(|seg| seg.eq_ignore_ascii_case("_CodeSignature")))
         {
             return Err(ActionError::coded(
                 err_code,
                 "unsigned input must not contain _CodeSignature",
             ));
         }
-        if !is_dir && normalized == code_resources_path {
+        if member_type == ZipMemberType::File && normalized == code_resources_path {
             has_code_resources = true;
         }
 
@@ -1856,94 +2026,153 @@ fn inspect_and_baseline_zip(
             cursor += slash + 1;
         }
 
-        if is_dir {
-            check_unix_mode(rel, perm, true).map_err(|err| err.with_code(err_code))?;
-            match inventory.get_mut(rel) {
-                Some(TreeEntry {
-                    kind: EntryKind::Dir,
-                    mode,
-                }) => *mode = perm,
-                Some(_) => {
+        match member_type {
+            ZipMemberType::Dir => {
+                check_unix_mode(rel, perm, true).map_err(|err| err.with_code(err_code))?;
+                match inventory.get_mut(rel) {
+                    Some(TreeEntry {
+                        kind: EntryKind::Dir,
+                        mode,
+                    }) => *mode = perm,
+                    Some(_) => {
+                        return Err(ActionError::coded(
+                            err_code,
+                            format!(
+                                "{}: zip directory collides with regular file",
+                                bounded_label(rel, 96)
+                            ),
+                        ));
+                    }
+                    None => {
+                        if inventory.len() >= MAX_ARCHIVE_ENTRIES {
+                            return Err(ActionError::coded(
+                                err_code,
+                                format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
+                            ));
+                        }
+                        inventory.insert(
+                            rel.to_owned(),
+                            TreeEntry {
+                                kind: EntryKind::Dir,
+                                mode: perm,
+                            },
+                        );
+                    }
+                }
+            }
+            ZipMemberType::Symlink => {
+                if inventory.contains_key(rel) {
                     return Err(ActionError::coded(
                         err_code,
                         format!(
-                            "{}: zip directory collides with regular file",
+                            "{}: zip symlink collides with existing entry",
                             bounded_label(rel, 96)
                         ),
                     ));
                 }
-                None => {
-                    if inventory.len() >= MAX_ARCHIVE_ENTRIES {
-                        return Err(ActionError::coded(
-                            err_code,
-                            format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
-                        ));
-                    }
-                    inventory.insert(
-                        rel.to_owned(),
-                        TreeEntry {
-                            kind: EntryKind::Dir,
-                            mode: perm,
-                        },
-                    );
+                if inventory.len() >= MAX_ARCHIVE_ENTRIES {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
+                    ));
                 }
-            }
-        } else {
-            check_unix_mode(rel, perm, false).map_err(|err| err.with_code(err_code))?;
-            if inventory.contains_key(rel) {
-                return Err(ActionError::coded(
-                    err_code,
-                    format!(
-                        "{}: zip file collides with existing directory entry",
-                        bounded_label(rel, 96)
-                    ),
-                ));
-            }
-            if inventory.len() >= MAX_ARCHIVE_ENTRIES {
-                return Err(ActionError::coded(
-                    err_code,
-                    format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
-                ));
-            }
-            let mut capture_file = match capture_targets.iter().find(|t| t.bundle_rel == rel) {
-                Some(target) => Some(
-                    scratch
-                        .create_in_file(target.in_file_name)
-                        .map_err(|err| ActionError::coded(err_code, err))?,
-                ),
-                None => None,
-            };
-            let (actual_size, sha256, is_macho, is_arm64_macho) = hash_and_inspect_reader(
-                &mut consistent,
-                &mut total_uncompressed,
-                capture_file.as_mut(),
-                err_code,
-            )?;
-            if actual_size != uncompressed_size {
-                return Err(ActionError::coded(
-                    err_code,
-                    "zip member decompressed size disagrees with header",
-                ));
-            }
-            if let Some(file) = capture_file {
-                scratch
-                    .seal_in_file_fd(&file)
-                    .map_err(|err| ActionError::coded(err_code, err))?;
-            }
-            inventory.insert(
-                rel.to_owned(),
-                TreeEntry {
-                    kind: EntryKind::File {
-                        size: actual_size,
-                        sha256,
-                        is_macho,
-                        is_arm64_macho,
+                let mut raw_target = Vec::new();
+                consistent
+                    .take((MAX_BOUNDED_SYMLINK_TARGET_BYTES + 1) as u64)
+                    .read_to_end(&mut raw_target)
+                    .map_err(|_| {
+                        ActionError::coded(err_code, "failed to read zip symlink target")
+                    })?;
+                if raw_target.len() as u64 != uncompressed_size
+                    || raw_target.len() > MAX_BOUNDED_SYMLINK_TARGET_BYTES
+                {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!("{rel}: symlink target size mismatch"),
+                    ));
+                }
+                total_uncompressed = total_uncompressed
+                    .checked_add(raw_target.len() as u64)
+                    .ok_or_else(|| ActionError::coded(err_code, "extracted size overflow"))?;
+                if total_uncompressed > MAX_EXTRACTED_BYTES {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!("extracted archive exceeds {MAX_EXTRACTED_BYTES} bytes"),
+                    ));
+                }
+                let target = String::from_utf8(raw_target).map_err(|_| {
+                    ActionError::coded(err_code, format!("{rel}: symlink target is not UTF-8"))
+                })?;
+                symlinks
+                    .validate_link(rel, &target)
+                    .map_err(|msg| ActionError::coded(err_code, msg))?;
+                inventory.insert(
+                    rel.to_owned(),
+                    TreeEntry {
+                        kind: EntryKind::Symlink { target },
+                        mode: 0o777,
                     },
-                    mode: perm,
-                },
-            );
+                );
+            }
+            ZipMemberType::File => {
+                check_unix_mode(rel, perm, false).map_err(|err| err.with_code(err_code))?;
+                if inventory.contains_key(rel) {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!(
+                            "{}: zip file collides with existing directory entry",
+                            bounded_label(rel, 96)
+                        ),
+                    ));
+                }
+                if inventory.len() >= MAX_ARCHIVE_ENTRIES {
+                    return Err(ActionError::coded(
+                        err_code,
+                        format!("zip archive exceeds {MAX_ARCHIVE_ENTRIES} entries"),
+                    ));
+                }
+                let mut capture_file = match capture_targets.iter().find(|t| t.bundle_rel == rel) {
+                    Some(target) => Some(
+                        scratch
+                            .create_in_file(target.in_file_name)
+                            .map_err(|err| ActionError::coded(err_code, err))?,
+                    ),
+                    None => None,
+                };
+                let (actual_size, sha256, is_macho, is_arm64_macho) = hash_and_inspect_reader(
+                    &mut consistent,
+                    &mut total_uncompressed,
+                    capture_file.as_mut(),
+                    err_code,
+                )?;
+                if actual_size != uncompressed_size {
+                    return Err(ActionError::coded(
+                        err_code,
+                        "zip member decompressed size disagrees with header",
+                    ));
+                }
+                if let Some(file) = capture_file {
+                    scratch
+                        .seal_in_file_fd(&file)
+                        .map_err(|err| ActionError::coded(err_code, err))?;
+                }
+                inventory.insert(
+                    rel.to_owned(),
+                    TreeEntry {
+                        kind: EntryKind::File {
+                            size: actual_size,
+                            sha256,
+                            is_macho,
+                            is_arm64_macho,
+                        },
+                        mode: perm,
+                    },
+                );
+            }
         }
     }
+
+    validate_symlink_targets(&inventory, symlinks, err_code)?;
 
     if expect_signed && !has_code_resources {
         return Err(ActionError::coded(
@@ -2020,7 +2249,7 @@ fn validate_member_path<'a>(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum EntryKind {
+pub(super) enum EntryKind {
     Dir,
     File {
         size: u64,
@@ -2028,12 +2257,42 @@ enum EntryKind {
         is_macho: bool,
         is_arm64_macho: bool,
     },
+    Symlink {
+        target: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TreeEntry {
-    kind: EntryKind,
-    mode: u32,
+pub(super) struct TreeEntry {
+    pub(super) kind: EntryKind,
+    pub(super) mode: u32,
+}
+
+fn readlink_at_bounded(dir_fd: BorrowedFd<'_>, name: &str) -> io::Result<String> {
+    let c_name = validate_single_component(name)?;
+    let mut buf = [0u8; MAX_BOUNDED_SYMLINK_TARGET_BYTES + 1];
+    // SAFETY: `dir_fd` is a valid open directory fd, `c_name` is NUL-terminated, and `buf` is
+    // writable for `buf.len()` bytes.
+    let n = unsafe {
+        libc::readlinkat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = usize::try_from(n).unwrap_or(usize::MAX);
+    if len == 0 || len > MAX_BOUNDED_SYMLINK_TARGET_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "symlink target exceeds maximum bounded length",
+        ));
+    }
+    String::from_utf8(buf[..len].to_vec())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "symlink target is not UTF-8"))
 }
 
 /// Walks an extracted bundle directory under `scratch.user_fd` using `openat(..., O_NOFOLLOW)`,
@@ -2044,6 +2303,20 @@ fn scan_user_extracted_bundle(
     user_subdir: &str,
     bundle_name: &str,
 ) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
+    scan_user_extracted_bundle_with_symlinks(
+        scratch,
+        user_subdir,
+        bundle_name,
+        &SymlinkPolicy::default(),
+    )
+}
+
+pub(super) fn scan_user_extracted_bundle_with_symlinks(
+    scratch: &SigningScratch,
+    user_subdir: &str,
+    bundle_name: &str,
+    symlinks: &SymlinkPolicy,
+) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
     let expected_uid = scratch.expected_user_uid();
     let subdir_fd = open_child_dir_nofollow(scratch.user_fd.as_fd(), user_subdir, expected_uid)
         .map_err(|_| {
@@ -2052,14 +2325,15 @@ fn scan_user_extracted_bundle(
                 "refused unsafe extracted directory in signing workspace",
             )
         })?;
-    scan_extracted_bundle_fd(subdir_fd.as_fd(), bundle_name, expected_uid)
+    scan_extracted_bundle_fd_with_symlinks(subdir_fd.as_fd(), bundle_name, expected_uid, symlinks)
         .map_err(|err| err.with_code(error_code::VERIFY_FAILED))
 }
 
-fn scan_extracted_bundle_fd(
+fn scan_extracted_bundle_fd_with_symlinks(
     extract_fd: BorrowedFd<'_>,
     bundle_name: &str,
     expected_uid: Option<u32>,
+    symlinks: &SymlinkPolicy,
 ) -> Result<BTreeMap<String, TreeEntry>, ActionError> {
     let top_entries = read_dir_names_fd(extract_fd).map_err(|_| {
         ActionError::coded(
@@ -2098,9 +2372,11 @@ fn scan_extracted_bundle_fd(
         bundle_fd.as_fd(),
         "",
         expected_uid,
+        symlinks,
         &mut inventory,
         &mut total_bytes,
     )?;
+    validate_symlink_targets(&inventory, symlinks, error_code::ARCHIVE_INVALID)?;
     Ok(inventory)
 }
 
@@ -2108,6 +2384,7 @@ fn walk_bundle_dir_fd(
     dir_fd: BorrowedFd<'_>,
     rel_prefix: &str,
     expected_uid: Option<u32>,
+    symlinks: &SymlinkPolicy,
     inventory: &mut BTreeMap<String, TreeEntry>,
     total_bytes: &mut u64,
 ) -> Result<(), ActionError> {
@@ -2144,10 +2421,36 @@ fn walk_bundle_dir_fd(
         })?;
         match st.st_mode & libc::S_IFMT {
             libc::S_IFLNK => {
-                return Err(ActionError::coded(
-                    error_code::ARCHIVE_INVALID,
-                    format!("{rel}: symlinks are not permitted in bundle"),
-                ));
+                if let Some(uid) = expected_uid
+                    && st.st_uid != uid
+                {
+                    return Err(ActionError::coded(
+                        error_code::ARCHIVE_INVALID,
+                        format!("{rel}: symlink owner mismatch"),
+                    ));
+                }
+                if symlinks.allowed_bundle_prefixes.is_empty() {
+                    return Err(ActionError::coded(
+                        error_code::ARCHIVE_INVALID,
+                        format!("{rel}: symlinks are not permitted in bundle"),
+                    ));
+                }
+                let target = readlink_at_bounded(dir_fd, &name).map_err(|_| {
+                    ActionError::coded(
+                        error_code::ARCHIVE_INVALID,
+                        format!("{rel}: failed to read bounded symlink target"),
+                    )
+                })?;
+                symlinks
+                    .validate_link(&rel, &target)
+                    .map_err(|msg| ActionError::coded(error_code::ARCHIVE_INVALID, msg))?;
+                inventory.insert(
+                    rel,
+                    TreeEntry {
+                        kind: EntryKind::Symlink { target },
+                        mode: 0o777,
+                    },
+                );
             }
             libc::S_IFDIR => {
                 let child_fd =
@@ -2169,7 +2472,14 @@ fn walk_bundle_dir_fd(
                         mode,
                     },
                 );
-                walk_bundle_dir_fd(child_fd.as_fd(), &rel, expected_uid, inventory, total_bytes)?;
+                walk_bundle_dir_fd(
+                    child_fd.as_fd(),
+                    &rel,
+                    expected_uid,
+                    symlinks,
+                    inventory,
+                    total_bytes,
+                )?;
             }
             libc::S_IFREG => {
                 let (mut file, file_st) =
@@ -2821,6 +3131,7 @@ struct SigningLayout {
 fn signing_layout(
     scratch: &SigningScratch,
     in_zip_name: &str,
+    builtin_bundle: ApprovedBundle,
     order: &AppSignOrder,
 ) -> Result<SigningLayout, ActionError> {
     let (file, _st) = scratch.open_in_file(in_zip_name).map_err(|_| {
@@ -2839,7 +3150,7 @@ fn signing_layout(
         .map(std::borrow::Cow::into_owned)
         .unwrap_or_default();
     let first_root = first_name.split('/').next().unwrap_or_default();
-    let bundle = order.bundle;
+    let bundle = builtin_bundle;
     let root = bundle
         .identities()
         .iter()
@@ -2869,8 +3180,20 @@ fn signing_layout(
             archive.file_names().flatten().any(|name| name == path)
         })
         .unwrap_or(first);
+    let builtin_helpers: Vec<ApprovedHelper> = order
+        .helpers
+        .iter()
+        .map(|h| {
+            h.as_builtin().ok_or_else(|| {
+                ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "non-builtin helper is not permitted for legacy bundle fallback",
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
     let roles = bundle
-        .helper_layout(&order.helpers)
+        .helper_layout(&builtin_helpers)
         .map_err(|_| incompatible())?;
     let helpers = roles
         .iter()
@@ -2881,12 +3204,13 @@ fn signing_layout(
 
 fn validate_bundle_policy(
     inventory: &BTreeMap<String, TreeEntry>,
+    builtin_bundle: ApprovedBundle,
     order: &AppSignOrder,
     layout: &SigningLayout,
     info_plist_xml: &str,
     allow_code_signature: bool,
 ) -> Result<(), ActionError> {
-    let bundle = order.bundle;
+    let bundle = builtin_bundle;
     let signed_cef_runtime = order.signed_cef_runtime.as_ref();
     let plist = parse_top_level_plist_values(info_plist_xml)?;
     let check_plist = |key: &str, want: &str| -> Result<(), ActionError> {
@@ -3060,6 +3384,15 @@ fn validate_bundle_policy(
         }
 
         match &entry.kind {
+            EntryKind::Symlink { .. } => {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "{}: symlinks are not permitted in bundle",
+                        bounded_label(rel, 96)
+                    ),
+                ));
+            }
             EntryKind::Dir => {
                 if !allowed_nested_bundles.contains(rel.as_str())
                     && is_disallowed_nested_bundle_dir(rel)
@@ -3147,7 +3480,9 @@ fn validate_bundle_policy(
     }
 
     if !allow_code_signature {
-        for (first, second) in bundle.identical_presign_helper_pairs_in(&order.helpers) {
+        let layout_roles: Vec<ApprovedHelper> =
+            layout.helpers.iter().map(|(role, _)| *role).collect();
+        for (first, second) in bundle.identical_presign_helper_pairs_in(&layout_roles) {
             let path = |role| {
                 layout
                     .app
@@ -3717,15 +4052,18 @@ fn verify_signed_executables(
     Ok(())
 }
 
-/// Parsed top-level keys plus `<string>` and `<integer>` values from an XML property list.
+/// Parsed top-level keys plus `<string>` and `<integer>` values (and optional
+/// `NSExtension.NSExtensionPointIdentifier`) from an XML property list.
 pub(crate) struct TopLevelPlistValues {
     pub(crate) all_keys: BTreeSet<String>,
     pub(crate) strings: BTreeMap<String, String>,
     pub(crate) integers: BTreeMap<String, i64>,
+    pub(crate) ns_extension_point: Option<String>,
 }
 
 /// Parses top-level `<key>...</key><string>...</string>` pairs from an XML property list while
-/// safely skipping nested `<dict>`/`<array>` values (such as `CFBundleURLTypes`).
+/// rejecting duplicate `<key>` entries at every `<dict>` depth and extracting nested
+/// `NSExtension.NSExtensionPointIdentifier` when present.
 pub(crate) fn parse_top_level_plist_strings(
     xml: &str,
 ) -> Result<BTreeMap<String, String>, ActionError> {
@@ -3756,11 +4094,21 @@ pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistVal
     };
     s = s[..plist_close].trim();
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Frame {
+        Dict,
+        Array,
+    }
+
     let mut cursor = 0usize;
-    let mut depth = 0usize;
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut dict_key_stacks: Vec<BTreeSet<String>> = Vec::new();
     let mut seen_root_dict = false;
     let mut pending_key: Option<String> = None;
-    let mut seen_keys = BTreeSet::new();
+    let mut in_ns_extension = false;
+    let mut ns_extension_key: Option<String> = None;
+    let mut ns_extension_point: Option<String> = None;
+    let mut seen_top_keys = BTreeSet::new();
     let mut strings = BTreeMap::new();
     let mut integers = BTreeMap::new();
 
@@ -3795,6 +4143,7 @@ pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistVal
         };
         let tag = &s[cursor + 1..cursor + tag_end_rel].trim();
         cursor += tag_end_rel + 1;
+        let depth = frames.len();
 
         match *tag {
             "dict" => {
@@ -3807,18 +4156,28 @@ pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistVal
                     }
                     seen_root_dict = true;
                 } else if depth == 1 {
+                    if pending_key.as_deref() == Some("NSExtension") {
+                        in_ns_extension = true;
+                    }
                     pending_key.take();
+                } else if in_ns_extension && depth == 2 {
+                    ns_extension_key.take();
                 }
-                depth += 1;
+                frames.push(Frame::Dict);
+                dict_key_stacks.push(BTreeSet::new());
             }
             "/dict" => {
-                if depth == 0 {
+                if frames.pop() != Some(Frame::Dict) {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
                         "unbalanced </dict> in Info.plist",
                     ));
                 }
-                depth -= 1;
+                dict_key_stacks.pop();
+                if in_ns_extension && frames.len() == 1 {
+                    in_ns_extension = false;
+                    ns_extension_key = None;
+                }
             }
             "array" => {
                 if depth == 0 {
@@ -3829,17 +4188,18 @@ pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistVal
                 }
                 if depth == 1 {
                     pending_key.take();
+                } else if in_ns_extension && depth == 2 {
+                    ns_extension_key.take();
                 }
-                depth += 1;
+                frames.push(Frame::Array);
             }
             "/array" => {
-                if depth <= 1 {
+                if frames.len() <= 1 || frames.pop() != Some(Frame::Array) {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
                         "unbalanced </array> in Info.plist",
                     ));
                 }
-                depth -= 1;
             }
             "dict/" | "array/" | "true/" | "false/" => {
                 if depth == 0 {
@@ -3850,20 +4210,37 @@ pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistVal
                 }
                 if depth == 1 {
                     pending_key.take();
+                } else if in_ns_extension && depth == 2 {
+                    ns_extension_key.take();
                 }
             }
             "key" => {
+                if frames.last() != Some(&Frame::Dict) {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "unexpected <key> outside <dict> in Info.plist",
+                    ));
+                }
                 let (content, next) = read_xml_text_until(s, cursor, "</key>")?;
                 cursor = next;
+                let key = unescape_xml(content)?;
+                if let Some(current_keys) = dict_key_stacks.last_mut()
+                    && !current_keys.insert(key.clone())
+                {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        if depth == 1 {
+                            "Info.plist lists a duplicate top-level key"
+                        } else {
+                            "Info.plist lists a duplicate nested dict key"
+                        },
+                    ));
+                }
                 if depth == 1 {
-                    let key = unescape_xml(content)?;
-                    if !seen_keys.insert(key.clone()) {
-                        return Err(ActionError::coded(
-                            error_code::POLICY_VIOLATION,
-                            "Info.plist lists a duplicate top-level key",
-                        ));
-                    }
+                    seen_top_keys.insert(key.clone());
                     pending_key = Some(key);
+                } else if in_ns_extension && depth == 2 {
+                    ns_extension_key = Some(key);
                 }
             }
             "string" => {
@@ -3873,6 +4250,11 @@ pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistVal
                     && let Some(key) = pending_key.take()
                 {
                     strings.insert(key, unescape_xml(content)?);
+                } else if in_ns_extension
+                    && depth == 2
+                    && ns_extension_key.take().as_deref() == Some("NSExtensionPointIdentifier")
+                {
+                    ns_extension_point = Some(unescape_xml(content)?);
                 }
             }
             "string/" => {
@@ -3880,6 +4262,11 @@ pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistVal
                     && let Some(key) = pending_key.take()
                 {
                     strings.insert(key, String::new());
+                } else if in_ns_extension
+                    && depth == 2
+                    && ns_extension_key.take().as_deref() == Some("NSExtensionPointIdentifier")
+                {
+                    ns_extension_point = Some(String::new());
                 }
             }
             "integer" => {
@@ -3895,6 +4282,8 @@ pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistVal
                         )
                     })?;
                     integers.insert(key, parsed);
+                } else if in_ns_extension && depth == 2 {
+                    ns_extension_key.take();
                 }
             }
             "real" | "data" | "date" => {
@@ -3903,6 +4292,8 @@ pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistVal
                 cursor = next;
                 if depth == 1 {
                     pending_key.take();
+                } else if in_ns_extension && depth == 2 {
+                    ns_extension_key.take();
                 }
             }
             _ => {
@@ -3914,16 +4305,17 @@ pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistVal
         }
     }
 
-    if !seen_root_dict || depth != 0 {
+    if !seen_root_dict || !frames.is_empty() {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
             "Info.plist has unbalanced structure",
         ));
     }
     Ok(TopLevelPlistValues {
-        all_keys: seen_keys,
+        all_keys: seen_top_keys,
         strings,
         integers,
+        ns_extension_point,
     })
 }
 
@@ -4702,30 +5094,91 @@ fn run_with_controls_inner(
 
     match order {
         SignOrder::App(app_order) => {
-            tracing::info!(
-                bundle = ?app_order.bundle,
-                team_id = %team_id,
-                "resolved Developer ID signing identity"
-            );
-            run_app_sign_body(
-                app_order, objects, &scratch, tools, &identity, policy, controls,
-            )
+            if let Some(bundle_policy) = policy.bundle(app_order.bundle.as_str()) {
+                tracing::info!(
+                    bundle = %app_order.bundle,
+                    team_id = %team_id,
+                    "resolved Developer ID signing identity (policy-driven)"
+                );
+                generic::run_policy_app_sign_body(
+                    app_order,
+                    bundle_policy,
+                    objects,
+                    &scratch,
+                    tools,
+                    &identity,
+                    policy,
+                    host,
+                    controls,
+                )
+            } else if let Some(builtin_bundle) = app_order.bundle.as_builtin() {
+                tracing::info!(
+                    bundle = ?builtin_bundle,
+                    team_id = %team_id,
+                    "resolved Developer ID signing identity (legacy fallback)"
+                );
+                run_app_sign_body(
+                    app_order,
+                    builtin_bundle,
+                    objects,
+                    &scratch,
+                    tools,
+                    &identity,
+                    team_id,
+                    controls,
+                )
+            } else {
+                Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "signing bundle target {:?} is not configured in local apple-signing.toml",
+                        app_order.bundle.as_str()
+                    ),
+                ))
+            }
         }
         SignOrder::Binary(binary_order) => {
-            tracing::info!(
-                binary = ?binary_order.binary,
-                team_id = %team_id,
-                "resolved Developer ID signing identity"
-            );
-            run_binary_sign_body(
-                binary_order,
-                objects,
-                &scratch,
-                tools,
-                &identity,
-                team_id,
-                controls,
-            )
+            if let Some(binary_policy) = policy.binary(binary_order.binary.as_str()) {
+                tracing::info!(
+                    binary = %binary_order.binary,
+                    team_id = %team_id,
+                    "resolved Developer ID signing identity (policy-driven)"
+                );
+                generic::run_policy_binary_sign_body(
+                    binary_order,
+                    binary_policy,
+                    objects,
+                    &scratch,
+                    tools,
+                    &identity,
+                    team_id,
+                    controls,
+                )
+            } else if let Some(builtin_binary) = binary_order.binary.as_builtin() {
+                tracing::info!(
+                    binary = ?builtin_binary,
+                    team_id = %team_id,
+                    "resolved Developer ID signing identity (legacy fallback)"
+                );
+                run_binary_sign_body(
+                    binary_order,
+                    builtin_binary,
+                    objects,
+                    &scratch,
+                    tools,
+                    &identity,
+                    team_id,
+                    controls,
+                )
+            } else {
+                Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    format!(
+                        "signing binary target {:?} is not configured in local apple-signing.toml",
+                        binary_order.binary.as_str()
+                    ),
+                ))
+            }
         }
         SignOrder::Chromium(chromium_order) => {
             tracing::info!(
@@ -4839,19 +5292,20 @@ fn load_and_validate_nested_helper_plists(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_app_sign_body(
     order: AppSignOrder,
+    builtin_bundle: ApprovedBundle,
     objects: &dyn ObjectChannel,
     scratch: &SigningScratch,
     tools: ToolContext<'_>,
     identity: &SigningIdentity,
-    policy: &policy_config::AppleSigningPolicy,
+    team_id: &str,
     controls: &RunControls,
 ) -> Result<Value, ActionError> {
-    let team_id = policy.identity.team_id.as_str();
     // 2b. Commander signing requires real physical Mac checks (not a VM, consistent LocalHostName
     // and hostname -s) before touching object storage or archives.
-    if order.bundle.requires_signed_cef_runtime() {
+    if builtin_bundle.requires_signed_cef_runtime() {
         chromium::verify_physical_signing_host(tools)?;
     }
 
@@ -4880,7 +5334,7 @@ fn run_app_sign_body(
     // 4. Inspect immutable `in/input.zip` and build the authoritative baseline inventory +
     // immutable `baseline-Info.plist` + immutable baseline executables directly from the verified
     // archive (never from a user-writable directory).
-    let layout = signing_layout(scratch, "input.zip", &order)?;
+    let layout = signing_layout(scratch, "input.zip", builtin_bundle, &order)?;
     let bundle_name = layout.root;
     let allowed_executables: Vec<String> = std::iter::once(layout.app.main_executable_path())
         .chain(
@@ -4915,7 +5369,7 @@ fn run_app_sign_body(
     }
     // Capture both installer templates from the sealed input. The signed tree comparison
     // below also requires their bytes to remain unchanged.
-    let agents = if order.bundle == ApprovedBundle::RemoteControl {
+    let agents = if builtin_bundle == ApprovedBundle::RemoteControl {
         Some([
             (
                 RemoteControlLaunchAgent::Service,
@@ -4971,7 +5425,14 @@ fn run_app_sign_body(
         error_code::POLICY_VIOLATION,
         "plutil convert Info.plist",
     )?;
-    validate_bundle_policy(&baseline, &order, &layout, &plist_out.stdout, false)?;
+    validate_bundle_policy(
+        &baseline,
+        builtin_bundle,
+        &order,
+        &layout,
+        &plist_out.stdout,
+        false,
+    )?;
     load_and_validate_nested_helper_plists(
         scratch,
         &tools,
@@ -5073,7 +5534,7 @@ fn run_app_sign_body(
         )?;
     }
 
-    if !order.bundle.allowed_entitlements().is_empty() {
+    if !builtin_bundle.allowed_entitlements().is_empty() {
         return Err(ActionError::coded(
             error_code::POLICY_VIOLATION,
             "outer app bundle must never carry signing entitlements",
@@ -5177,6 +5638,7 @@ fn run_app_sign_body(
     )?;
     validate_bundle_policy(
         &verified_tree,
+        builtin_bundle,
         &order,
         &layout,
         &verify_plist_out.stdout,
@@ -5237,7 +5699,7 @@ fn run_app_sign_body(
         layout.app.bundle_id(),
         team_id,
         &bundle_req,
-        order.bundle.allowed_entitlements(),
+        builtin_bundle.allowed_entitlements(),
         true,
     )?;
 
@@ -5255,46 +5717,6 @@ fn run_app_sign_body(
 
     // 9. Refuse upload if the order was cancelled or expired while signing/verifying.
     check_not_fenced(controls)?;
-
-    if order.bundle == ApprovedBundle::RemoteControl {
-        // Submit only the sealed, signature-verified archive. Authentication stays in the
-        // signing host's login keychain under a profile from root-owned apple-signing.toml.
-        // Neither the order nor CI can select credentials.
-        let notary_profile = policy.primary_notary_profile().ok_or_else(|| {
-            ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "Remote Control notarization requires a notary_profiles entry in apple-signing.toml",
-            )
-        })?;
-        #[derive(serde::Deserialize)]
-        struct Submission {
-            status: String,
-        }
-        let output = tools.run(
-            XCRUN_PATH,
-            &[
-                "notarytool",
-                "submit",
-                sealed_out_zip_str,
-                "--keychain-profile",
-                notary_profile,
-                "--wait",
-                "--output-format",
-                "json",
-            ],
-            Duration::from_secs(480),
-            error_code::VERIFY_FAILED,
-            "notarize Remote Control",
-        )?;
-        if !matches!(serde_json::from_str::<Submission>(&output.stdout), Ok(result) if result.status == "Accepted")
-        {
-            return Err(ActionError::coded(
-                error_code::VERIFY_FAILED,
-                "Apple did not confirm Remote Control notarization",
-            ));
-        }
-        check_not_fenced(controls)?;
-    }
 
     // 10. Upload immutable verified `in/signed.zip` once (create-once) and confirm digest stability.
     let (uploaded_bytes, uploaded_sha) = objects
@@ -5315,10 +5737,14 @@ fn run_app_sign_body(
         ActionError::coded(error_code::OUTPUT_FAILED, "computed invalid SHA-256 digest")
     })?;
     let receipt = AppSignReceipt {
-        bundle: order.bundle,
+        bundle: order.bundle.clone(),
         bundle_id: layout.app.bundle_id().to_owned(),
         team_id: team_id.to_owned(),
-        signed_helpers: layout.helpers.iter().map(|(role, _)| *role).collect(),
+        signed_helpers: layout
+            .helpers
+            .iter()
+            .map(|(role, _)| (*role).into())
+            .collect(),
         signed_cef_runtime: order.signed_cef_runtime.clone(),
         sha256,
         bytes: uploaded_bytes,
@@ -5334,8 +5760,10 @@ fn run_app_sign_body(
         .map_err(|_| ActionError::coded(error_code::OUTPUT_FAILED, "failed to serialize receipt"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_binary_sign_body(
     order: BinarySignOrder,
+    builtin_binary: orbit_proto::macos_signing::ApprovedBinary,
     objects: &dyn ObjectChannel,
     scratch: &SigningScratch,
     tools: ToolContext<'_>,
@@ -5343,7 +5771,7 @@ fn run_binary_sign_body(
     team_id: &str,
     controls: &RunControls,
 ) -> Result<Value, ActionError> {
-    let binary_name = order.binary.binary_name();
+    let binary_name = builtin_binary.binary_name();
     let in_tar = scratch.in_file_path("input.tar.gz");
     let sealed_out_tar = scratch.in_file_path("signed.tar.gz");
     let out_tar = scratch.out_dir.join("signed.tar.gz");
@@ -5562,7 +5990,7 @@ fn run_binary_sign_body(
         order.expected_identifier.as_str(),
         team_id,
         &binary_req,
-        order.binary.allowed_entitlements(),
+        builtin_binary.allowed_entitlements(),
         false,
     )?;
 
@@ -5856,6 +6284,7 @@ mod tests {
         hex_digest(&h.finalize())
     }
 
+    #[derive(Clone, Copy)]
     struct ZipFixtureEntry<'a> {
         path: &'a str,
         unix_mode: u32,
@@ -5916,6 +6345,14 @@ mod tests {
                 fs::write(&target, &data).map_err(|e| e.to_string())?;
                 fs::set_permissions(&target, fs::Permissions::from_mode(perm))
                     .map_err(|e| e.to_string())?;
+            } else if file_type == 0o120_000 {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
+                let link_target = String::from_utf8(data).map_err(|e| e.to_string())?;
+                symlink(&link_target, &target).map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -5949,6 +6386,13 @@ mod tests {
             } else if meta.file_type().is_file() {
                 let data = fs::read(path).map_err(|e| e.to_string())?;
                 out.push((rel.to_owned(), 0o100_000 | mode, data));
+            } else if meta.file_type().is_symlink() {
+                let link_target = fs::read_link(path).map_err(|e| e.to_string())?;
+                out.push((
+                    rel.to_owned(),
+                    0o120_777,
+                    link_target.to_string_lossy().into_owned().into_bytes(),
+                ));
             }
             Ok(())
         }
@@ -6315,8 +6759,10 @@ mod tests {
             identity: policy_config::AppleSigningIdentity {
                 team_id: TEST_TEAM_ID.to_owned(),
                 certificate_class: "Developer ID Application".to_owned(),
-                notary_profiles: vec!["orbit-notary".to_owned()],
+                notary_profiles: Vec::new(),
             },
+            bundles: Vec::new(),
+            binaries: Vec::new(),
         }
     }
 
@@ -6333,6 +6779,7 @@ mod tests {
                 home: PathBuf::from("/Users/signer"),
             }),
             signing_policy: Some(test_signing_policy()),
+            state_dir: None,
             simulate_unprivileged_fs: true,
         }
     }
@@ -6389,7 +6836,6 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct Faults {
-        reject_notarization: bool,
         managername_output: Option<String>,
         security_output: Option<String>,
         hv_vmm_present: Option<String>,
@@ -6470,7 +6916,6 @@ mod tests {
                             | TAR_PATH
                             | PLUTIL_PATH
                             | CODESIGN_PATH
-                            | XCRUN_PATH
                     )
                 })
                 .map(|rel| env_idx + 1 + rel)
@@ -6508,28 +6953,6 @@ mod tests {
             };
             let fail = |msg: String| ToolRunError::Failed(msg);
             match tool {
-                XCRUN_PATH => {
-                    assert_eq!(&args[..2], ["notarytool", "submit"]);
-                    assert!(args[2].ends_with("/in/signed.zip"));
-                    assert_eq!(
-                        &args[3..],
-                        [
-                            "--keychain-profile",
-                            "orbit-notary",
-                            "--wait",
-                            "--output-format",
-                            "json"
-                        ]
-                    );
-                    if self.faults.reject_notarization {
-                        ok(
-                            r#"{"status":"Invalid","message":"synthetic-private-value"}"#.into(),
-                            "synthetic-private-value".into(),
-                        )
-                    } else {
-                        ok(r#"{"status":"Accepted"}"#.into(), String::new())
-                    }
-                }
                 LAUNCHCTL_PATH => {
                     assert_eq!(args, ["managername"]);
                     let stdout = self
@@ -6540,6 +6963,12 @@ mod tests {
                     ok(stdout, String::new())
                 }
                 SECURITY_PATH => {
+                    if args.first().map(String::as_str) == Some("cms") {
+                        let i_pos = args.iter().position(|a| a == "-i").expect("cms -i");
+                        let raw = fs::read_to_string(&args[i_pos + 1])
+                            .map_err(|e| fail(e.to_string()))?;
+                        return ok(raw, String::new());
+                    }
                     let stdout = self.faults.security_output.clone().unwrap_or_else(|| {
                         format!(
                             "  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \"Developer ID Application: Example Signer ({TEST_TEAM_ID})\"\n     1 valid identities found\n"
@@ -6820,6 +7249,13 @@ mod tests {
                                 fs::read_dir(&macos_dir).map_err(|e| fail(e.to_string()))?
                             {
                                 let p = entry.map_err(|e| fail(e.to_string()))?.path();
+                                if fs::symlink_metadata(&p)
+                                    .map_err(|e| fail(e.to_string()))?
+                                    .file_type()
+                                    .is_symlink()
+                                {
+                                    continue;
+                                }
                                 let orig = fs::read(&p).map_err(|e| fail(e.to_string()))?;
                                 let mut resigned = resign_arm64_macho(&orig, &sig_payload);
                                 if self.faults.tamper_executable_code_on_sign {
@@ -6982,8 +7418,8 @@ mod tests {
 
     fn order_json(bundle: ApprovedBundle, helpers: Vec<ApprovedHelper>, zip_bytes: &[u8]) -> Value {
         let order = AppSignOrder {
-            bundle,
-            helpers,
+            bundle: bundle.into(),
+            helpers: helpers.into_iter().map(Into::into).collect(),
             expected_bundle_id: bundle.bundle_id().to_owned(),
             release_version: SAMPLE_VERSION.to_owned(),
             source_commit: SAMPLE_COMMIT.to_owned(),
@@ -7126,11 +7562,12 @@ mod tests {
             let params = order_json(bundle, vec![helper], &zip);
             if valid {
                 let rejected = FakeRunner::with_faults(Faults {
-                    reject_notarization: true,
+                    codesign_sign_failure: Some("synthetic-private-value".into()),
                     ..Faults::default()
                 });
                 let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
                 let err = run(&mini_root_host(), &objects, &rejected, &params).unwrap_err();
+                assert_eq!(err.code(), error_code::SIGN_FAILED);
                 assert!(!err.message().contains("synthetic-private-value"));
                 assert!(objects.out_bucket.borrow().is_empty());
             }
@@ -7141,6 +7578,27 @@ mod tests {
                 let receipt: AppSignReceipt = serde_json::from_value(result.unwrap()).unwrap();
                 assert_eq!(receipt.signed_helpers, [helper]);
                 assert_eq!(receipt.team_id, TEST_TEAM_ID);
+                let calls = runner.calls.borrow();
+                assert!(
+                    !calls
+                        .iter()
+                        .flatten()
+                        .any(|arg| Path::new(arg).ends_with("xcrun")),
+                    "Remote Control fleet signing must not invoke xcrun"
+                );
+                let count_calls = |flags: &[&str]| {
+                    calls
+                        .iter()
+                        .filter(|call| call.windows(flags.len()).any(|args| args == flags))
+                        .count()
+                };
+                assert_eq!(count_calls(&["--options", "runtime", "--timestamp"]), 2);
+                assert_eq!(count_calls(&["--verify", "--strict", "--deep"]), 2);
+                let uploaded = objects.out_bucket.borrow();
+                let signed_zip = uploaded
+                    .get(receipt.output.object.as_str())
+                    .expect("uploaded ZIP");
+                assert_eq!(receipt.sha256.as_str(), sha256_bytes(signed_zip));
                 assert_eq!(
                     *runner.signed_order.borrow(),
                     vec![
@@ -7152,13 +7610,11 @@ mod tests {
                     ]
                 );
             } else {
-                assert!(
-                    !result
-                        .unwrap_err()
-                        .message()
-                        .contains("synthetic-private-value")
-                );
+                let err = result.unwrap_err();
+                assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+                assert!(!err.message().contains("synthetic-private-value"));
                 assert!(runner.signed_order.borrow().is_empty());
+                assert!(objects.out_bucket.borrow().is_empty());
             }
         }
     }
@@ -9934,7 +10390,7 @@ mod tests {
 
     fn binary_order_json(tar_gz_bytes: &[u8]) -> Value {
         let order = BinarySignOrder {
-            binary: ApprovedBinary::DarwinTechnician,
+            binary: ApprovedBinary::DarwinTechnician.into(),
             expected_identifier: ORBIT_AGENT_IDENTIFIER.to_owned(),
             source_commit: SAMPLE_COMMIT.to_owned(),
             input: InputArchive {
@@ -10956,5 +11412,1030 @@ mod tests {
         )
         .expect_err("OrbitAppCommit on Station must still fail policy validation");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+    }
+
+    fn generic_signing_host(
+        policy: policy_config::AppleSigningPolicy,
+        state_dir: Option<PathBuf>,
+    ) -> HostState {
+        HostState {
+            node: "signing-mac".to_owned(),
+            is_macos: true,
+            effective_uid: 0,
+            console_uid: Some(501),
+            primary_user: Some(SigningUser {
+                name: "builder".to_owned(),
+                uid: 501,
+                gid: 20,
+                home: PathBuf::from("/Users/builder"),
+            }),
+            signing_policy: Some(policy),
+            state_dir,
+            simulate_unprivileged_fs: true,
+        }
+    }
+
+    fn parse_signing_policy_fixture(toml_text: &str) -> policy_config::AppleSigningPolicy {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(policy_config::APPLE_SIGNING_POLICY_FILE);
+        fs::write(&path, toml_text).expect("write policy");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        policy_config::load_apple_signing_with_security(dir.path(), false)
+            .expect("load policy")
+            .expect("present")
+    }
+
+    fn sample_provision_profile_xml(uuid: &str, team_id: &str, app_id_pattern: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>UUID</key>
+  <string>{uuid}</string>
+  <key>TeamIdentifier</key>
+  <array>
+    <string>{team_id}</string>
+  </array>
+  <key>Entitlements</key>
+  <dict>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <key>com.apple.application-identifier</key>
+    <string>{app_id_pattern}</string>
+    <key>com.apple.security.application-groups</key>
+    <array>
+      <string>{team_id}.com.example.acme.shared</string>
+    </array>
+  </dict>
+</dict>
+</plist>"#
+        )
+    }
+
+    #[test]
+    fn generic_entitlements_synthesis_xml_escaping_and_exact_map_verification() {
+        let mut expected = BTreeMap::new();
+        expected.insert(
+            "com.apple.security.app-sandbox".to_owned(),
+            policy_config::EntitlementValue::Bool(true),
+        );
+        expected.insert(
+            "com.example.escaped".to_owned(),
+            policy_config::EntitlementValue::String("a&b<c>\"d\"'e'".to_owned()),
+        );
+        expected.insert(
+            "com.apple.security.application-groups".to_owned(),
+            policy_config::EntitlementValue::Array(vec![
+                "TEAM123456.com.example.acme.a".to_owned(),
+                "TEAM123456.com.example.acme.b".to_owned(),
+            ]),
+        );
+
+        let xml_bytes = generic::synthesize_entitlements_plist(&expected)
+            .expect("synthesize")
+            .expect("non-empty xml");
+        let xml = String::from_utf8(xml_bytes).expect("utf8");
+        assert!(xml.contains("a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;"));
+        generic::verify_entitlements_map(&xml, &expected).expect("exact match verifies");
+
+        // Missing key fails closed.
+        let mut missing = expected.clone();
+        missing.remove("com.example.escaped");
+        let missing_xml = String::from_utf8(
+            generic::synthesize_entitlements_plist(&missing)
+                .expect("synth")
+                .expect("xml"),
+        )
+        .expect("utf8");
+        assert!(generic::verify_entitlements_map(&missing_xml, &expected).is_err());
+
+        // Extra key fails closed.
+        let mut extra = expected.clone();
+        extra.insert(
+            "com.example.extra".to_owned(),
+            policy_config::EntitlementValue::Bool(false),
+        );
+        let extra_xml = String::from_utf8(
+            generic::synthesize_entitlements_plist(&extra)
+                .expect("synth")
+                .expect("xml"),
+        )
+        .expect("utf8");
+        assert!(generic::verify_entitlements_map(&extra_xml, &expected).is_err());
+
+        // Duplicate <key> in entitlements plist fails closed.
+        let dup_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.app-sandbox</key><false/>
+</dict></plist>"#;
+        assert!(generic::parse_entitlements_plist(dup_xml).is_err());
+
+        // Forbidden entitlement refused even if constructed directly in memory.
+        for forbidden in policy_config::FORBIDDEN_ENTITLEMENTS {
+            let mut bad = BTreeMap::new();
+            bad.insert(
+                (*forbidden).to_owned(),
+                policy_config::EntitlementValue::Bool(true),
+            );
+            assert!(generic::synthesize_entitlements_plist(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn plist_parser_rejects_duplicate_keys_at_nested_depths_and_extracts_extension_point() {
+        let valid_appex_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme.ext</string>
+  <key>CFBundleExecutable</key><string>AcmeExt</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key>
+    <string>com.apple.Safari.web-extension</string>
+  </dict>
+</dict>
+</plist>"#;
+        let parsed = parse_top_level_plist_values(valid_appex_plist).expect("valid appex plist");
+        assert_eq!(
+            parsed.ns_extension_point.as_deref(),
+            Some("com.apple.Safari.web-extension")
+        );
+
+        // Duplicate key inside nested NSExtension dict fails closed.
+        let dup_nested = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme.ext</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.evil</string>
+  </dict>
+</dict>
+</plist>"#;
+        assert!(parse_top_level_plist_values(dup_nested).is_err());
+
+        // Duplicate key inside provisioning profile CMS plist fails closed.
+        let dup_profile = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>
+  <key>Entitlements</key>
+  <dict>
+    <key>com.apple.security.app-sandbox</key><true/>
+    <key>com.apple.security.app-sandbox</key><false/>
+  </dict>
+</dict></plist>"#;
+        assert!(generic::parse_provision_profile_plist(dup_profile).is_err());
+    }
+
+    #[test]
+    fn provision_profile_file_security_and_cms_verification_fail_closed() {
+        let state = tempfile::tempdir().expect("state dir");
+        let profiles_dir = state.path().join("profiles");
+        fs::create_dir_all(&profiles_dir).expect("mkdir profiles");
+        fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let xml = sample_provision_profile_xml(uuid, "TEAM123456", "TEAM123456.*");
+        let prof_path = profiles_dir.join("acme.provisionprofile");
+        fs::write(&prof_path, xml.as_bytes()).expect("write profile");
+        fs::set_permissions(&prof_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+        let policy_prof = policy_config::ProvisionProfilePolicy {
+            path: "profiles/acme.provisionprofile".to_owned(),
+            uuid: uuid.to_owned(),
+            bundle_rel_dest: "Contents/embedded.provisionprofile".to_owned(),
+        };
+
+        // 1. Valid 0600 single-link file under profiles/ succeeds.
+        let raw = policy_config::read_verified_provision_profile(state.path(), &policy_prof, false)
+            .expect("valid profile file");
+        assert_eq!(raw, xml.as_bytes());
+
+        // 2. Group-readable (0640) fails closed.
+        fs::set_permissions(&prof_path, fs::Permissions::from_mode(0o640)).expect("chmod 0640");
+        assert!(
+            policy_config::read_verified_provision_profile(state.path(), &policy_prof, false)
+                .is_err()
+        );
+        fs::set_permissions(&prof_path, fs::Permissions::from_mode(0o600)).expect("restore 0600");
+
+        // 3. Hardlink (nlink == 2) fails closed.
+        let hardlink = profiles_dir.join("hardlink.provisionprofile");
+        fs::hard_link(&prof_path, &hardlink).expect("hard link");
+        assert!(
+            policy_config::read_verified_provision_profile(state.path(), &policy_prof, false)
+                .is_err()
+        );
+        fs::remove_file(&hardlink).expect("remove hardlink");
+
+        // 4. Symlink fails closed (O_NOFOLLOW).
+        let link_path = profiles_dir.join("link.provisionprofile");
+        symlink(&prof_path, &link_path).expect("symlink");
+        let link_prof = policy_config::ProvisionProfilePolicy {
+            path: "profiles/link.provisionprofile".to_owned(),
+            uuid: uuid.to_owned(),
+            bundle_rel_dest: "Contents/embedded.provisionprofile".to_owned(),
+        };
+        assert!(
+            policy_config::read_verified_provision_profile(state.path(), &link_prof, false)
+                .is_err()
+        );
+
+        // 5. CMS verification checks UUID, TeamIdentifier, and wildcard/exact Entitlements coverage.
+        let mut ents = BTreeMap::new();
+        ents.insert(
+            "com.apple.security.app-sandbox".to_owned(),
+            policy_config::EntitlementValue::Bool(true),
+        );
+        ents.insert(
+            "com.apple.application-identifier".to_owned(),
+            policy_config::EntitlementValue::String("TEAM123456.com.example.acme".to_owned()),
+        );
+        ents.insert(
+            "com.apple.security.application-groups".to_owned(),
+            policy_config::EntitlementValue::Array(vec![
+                "TEAM123456.com.example.acme.shared".to_owned(),
+            ]),
+        );
+        generic::verify_provision_profile_cms(&xml, &policy_prof, "TEAM123456", &ents)
+            .expect("matching CMS profile verifies");
+
+        // Wrong Team ID fails closed.
+        assert!(
+            generic::verify_provision_profile_cms(&xml, &policy_prof, "OTHERTEAM9", &ents).is_err()
+        );
+
+        // Wrong UUID fails closed.
+        let wrong_uuid = policy_config::ProvisionProfilePolicy {
+            uuid: "99999999-2222-3333-4444-555555555555".to_owned(),
+            ..policy_prof.clone()
+        };
+        assert!(
+            generic::verify_provision_profile_cms(&xml, &wrong_uuid, "TEAM123456", &ents).is_err()
+        );
+
+        // Uncovered entitlement key fails closed.
+        let mut extra_ents = ents.clone();
+        extra_ents.insert(
+            "com.apple.security.network.client".to_owned(),
+            policy_config::EntitlementValue::Bool(true),
+        );
+        assert!(
+            generic::verify_provision_profile_cms(&xml, &policy_prof, "TEAM123456", &extra_ents)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn generic_policy_signs_custom_bundle_with_appex_profile_resources_js_symlinks_and_binary() {
+        let state = tempfile::tempdir().expect("state dir");
+        let profiles_dir = state.path().join("profiles");
+        fs::create_dir_all(&profiles_dir).expect("mkdir profiles");
+        fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let prof_xml =
+            sample_provision_profile_xml(uuid, TEST_TEAM_ID, &format!("{TEST_TEAM_ID}.*"));
+        let prof_file = profiles_dir.join("acme.provisionprofile");
+        fs::write(&prof_file, prof_xml.as_bytes()).expect("write profile");
+        fs::set_permissions(&prof_file, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+        let policy_toml = format!(
+            r#"
+schema = 1
+[identity]
+team_id = "{TEST_TEAM_ID}"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+icon_name = "AcmeIcon"
+commit_plist_key = "AcmeSourceCommit"
+allowed_resource_bundles = ["Contents/Resources/AcmeResources.bundle"]
+allowed_safari_js = ["content.js"]
+helper_layouts = [["acme-ext"]]
+
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+
+[bundles.entitlements]
+"com.apple.security.app-sandbox" = true
+"com.apple.application-identifier" = "{TEST_TEAM_ID}.com.example.acme"
+"com.apple.security.application-groups" = ["{TEST_TEAM_ID}.com.example.acme.shared"]
+
+[bundles.provision_profile]
+path = "profiles/acme.provisionprofile"
+uuid = "{uuid}"
+
+[[bundles.helpers]]
+id = "acme-ext"
+kind = "appex"
+bundle_path = "Contents/PlugIns/AcmeExt.appex"
+executable_rel_path = "Contents/PlugIns/AcmeExt.appex/Contents/MacOS/AcmeExt"
+identifier = "com.example.acme.ext"
+extension_point = "com.apple.Safari.web-extension"
+allow_relative_resource_symlinks = true
+
+[bundles.helpers.entitlements]
+"com.apple.security.app-sandbox" = true
+
+[[binaries]]
+id = "acme-cli"
+binary_name = "acme-cli"
+identifiers = ["com.example.acme.cli"]
+"#
+        );
+        let policy = parse_signing_policy_fixture(&policy_toml);
+        let host = generic_signing_host(policy, Some(state.path().to_path_buf()));
+
+        let app_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleExecutable</key><string>acme-app</string>
+  <key>CFBundleIconFile</key><string>AcmeIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>AcmeSourceCommit</key><string>{SAMPLE_COMMIT}</string>
+</dict></plist>"#
+        );
+        let ext_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme.ext</string>
+  <key>CFBundleExecutable</key><string>AcmeExt</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string>
+  </dict>
+</dict></plist>"#
+        );
+        let main_exe = fake_macho(b"acme-main-bin");
+        let ext_exe = fake_macho(b"acme-ext-bin");
+
+        let build_acme_zip = |extra_entries: &[ZipFixtureEntry<'_>]| {
+            let mut entries = vec![
+                ZipFixtureEntry {
+                    path: "Acme.app/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/MacOS/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/Resources/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/Resources/AcmeResources.bundle/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/PlugIns/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/PlugIns/AcmeExt.appex/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/MacOS/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/Resources/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/Info.plist",
+                    unix_mode: 0o100_644,
+                    data: app_plist.as_bytes(),
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/MacOS/acme-app",
+                    unix_mode: 0o100_755,
+                    data: &main_exe,
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/Resources/AcmeIcon.icns",
+                    unix_mode: 0o100_644,
+                    data: b"icns-acme",
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/Resources/AcmeResources.bundle/data.txt",
+                    unix_mode: 0o100_644,
+                    data: b"hello",
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/Info.plist",
+                    unix_mode: 0o100_644,
+                    data: ext_plist.as_bytes(),
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/MacOS/AcmeExt",
+                    unix_mode: 0o100_755,
+                    data: &ext_exe,
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/Resources/content.js",
+                    unix_mode: 0o100_644,
+                    data: b"console.log(1);",
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/Resources/config.txt",
+                    unix_mode: 0o100_644,
+                    data: b"cfg=1",
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/MacOS/config.txt",
+                    unix_mode: 0o120_777,
+                    data: b"../Resources/config.txt",
+                },
+            ];
+            entries.extend_from_slice(extra_entries);
+            build_zip(&entries)
+        };
+
+        let make_acme_order = |target_id: &str, zip_bytes: &[u8]| {
+            serde_json::json!({
+                "bundle": target_id,
+                "helpers": ["acme-ext"],
+                "expected_bundle_id": "com.example.acme",
+                "release_version": SAMPLE_VERSION,
+                "source_commit": SAMPLE_COMMIT,
+                "input": {
+                    "object": "sign-in-00000001",
+                    "sha256": sha256_bytes(zip_bytes),
+                    "bytes": zip_bytes.len(),
+                },
+                "output_object": "sign-out-0000001",
+            })
+        };
+
+        // 1. Valid generic `acme-app` bundle signs inside-out with profile, entitlements, resource bundle, Safari JS, and bounded symlink.
+        let valid_zip = build_acme_zip(&[]);
+        let objects = FakeObjects::with_input("sign-in-00000001", valid_zip.clone());
+        let runner = FakeRunner::new();
+        let res = run(
+            &host,
+            &objects,
+            &runner,
+            &make_acme_order("acme-app", &valid_zip),
+        )
+        .expect("custom acme-app signing succeeds");
+        let receipt: AppSignReceipt = serde_json::from_value(res).expect("valid receipt");
+        assert_eq!(receipt.bundle.as_str(), "acme-app");
+        assert_eq!(receipt.bundle_id, "com.example.acme");
+        assert_eq!(receipt.signed_helpers.len(), 1);
+        assert_eq!(receipt.signed_helpers[0].as_str(), "acme-ext");
+
+        // 2. Unknown bundle target absent from apple-signing.toml and built-ins fails closed.
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", valid_zip.clone()),
+            &FakeRunner::new(),
+            &make_acme_order("unknown-app", &valid_zip),
+        )
+        .expect_err("unknown bundle target must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // 3. Mach-O inside `allowed_resource_bundles` fails closed.
+        let rogue_macho = fake_macho(b"smuggled");
+        let macho_in_res_zip = build_acme_zip(&[ZipFixtureEntry {
+            path: "Acme.app/Contents/Resources/AcmeResources.bundle/evil.bin",
+            unix_mode: 0o100_644,
+            data: &rogue_macho,
+        }]);
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", macho_in_res_zip.clone()),
+            &FakeRunner::new(),
+            &make_acme_order("acme-app", &macho_in_res_zip),
+        )
+        .expect_err("Mach-O inside resource bundle must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // 4. Undeclared Safari .js file fails closed.
+        let rogue_js_zip = build_acme_zip(&[ZipFixtureEntry {
+            path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/Resources/injected.js",
+            unix_mode: 0o100_644,
+            data: b"alert(1);",
+        }]);
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", rogue_js_zip.clone()),
+            &FakeRunner::new(),
+            &make_acme_order("acme-app", &rogue_js_zip),
+        )
+        .expect_err("undeclared Safari .js must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // 5. Escaping symlink inside opted-in appex fails closed.
+        let escape_symlink_zip = build_acme_zip(&[ZipFixtureEntry {
+            path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/MacOS/escape",
+            unix_mode: 0o120_777,
+            data: b"../../../../etc/passwd",
+        }]);
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", escape_symlink_zip.clone()),
+            &FakeRunner::new(),
+            &make_acme_order("acme-app", &escape_symlink_zip),
+        )
+        .expect_err("escaping symlink must fail closed");
+        assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+
+        // 6. Embedded .provisionprofile carried in unsigned input ZIP is refused fail-closed.
+        let smuggled_profile_zip = build_acme_zip(&[ZipFixtureEntry {
+            path: "Acme.app/Contents/embedded.provisionprofile",
+            unix_mode: 0o100_644,
+            data: b"attacker-profile",
+        }]);
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", smuggled_profile_zip.clone()),
+            &FakeRunner::new(),
+            &make_acme_order("acme-app", &smuggled_profile_zip),
+        )
+        .expect_err("unsigned input carrying embedded.provisionprofile must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // 7. Custom standalone binary target `acme-cli` signs cleanly, while unknown binary fails closed.
+        let cli_bin = fake_macho(b"acme-cli-bin");
+        let cli_tar = build_ustar_gz("acme-cli", &cli_bin, 0o755);
+        let cli_order = serde_json::json!({
+            "binary": "acme-cli",
+            "expected_identifier": "com.example.acme.cli",
+            "source_commit": SAMPLE_COMMIT,
+            "input": {
+                "object": "sign-in-00000001",
+                "sha256": sha256_bytes(&cli_tar),
+                "bytes": cli_tar.len(),
+            },
+            "output_object": "sign-out-0000001",
+        });
+        let cli_res = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", cli_tar.clone()),
+            &FakeRunner::new(),
+            &cli_order,
+        )
+        .expect("custom acme-cli binary signing succeeds");
+        let cli_receipt: BinarySignReceipt =
+            serde_json::from_value(cli_res).expect("binary receipt");
+        assert_eq!(cli_receipt.binary.as_str(), "acme-cli");
+        assert_eq!(cli_receipt.binary_name, "acme-cli");
+        assert_eq!(cli_receipt.identifier, "com.example.acme.cli");
+
+        let unknown_bin_order = serde_json::json!({
+            "binary": "unknown-cli",
+            "expected_identifier": "com.example.unknown.cli",
+            "source_commit": SAMPLE_COMMIT,
+            "input": {
+                "object": "sign-in-00000001",
+                "sha256": sha256_bytes(&cli_tar),
+                "bytes": cli_tar.len(),
+            },
+            "output_object": "sign-out-0000001",
+        });
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", cli_tar),
+            &FakeRunner::new(),
+            &unknown_bin_order,
+        )
+        .expect_err("unknown binary target must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+    }
+
+    #[test]
+    fn security_regressions_profile_index_wildcards_apfs_case_modes_and_pre_plutil_plist_checks() {
+        // --- Regression 2a: bare "*" wildcard never matches arbitrary strings / foreign Team IDs ---
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let bare_wildcard_xml = sample_provision_profile_xml(uuid, TEST_TEAM_ID, "*");
+        let prof_policy = policy_config::ProvisionProfilePolicy {
+            path: "profiles/acme.provisionprofile".to_owned(),
+            uuid: uuid.to_owned(),
+            bundle_rel_dest: "Contents/embedded.provisionprofile".to_owned(),
+        };
+        let mut ents = BTreeMap::new();
+        ents.insert(
+            "com.apple.application-identifier".to_owned(),
+            policy_config::EntitlementValue::String(format!("{TEST_TEAM_ID}.com.example.acme")),
+        );
+        assert!(
+            generic::verify_provision_profile_cms(
+                &bare_wildcard_xml,
+                &prof_policy,
+                TEST_TEAM_ID,
+                &ents
+            )
+            .is_err(),
+            "bare '*' wildcard in provisioning profile must never match arbitrary identifiers"
+        );
+
+        // --- Regression 2b: profile file mode must be exact 0400 or 0600 (reject 0500 / 0700) ---
+        let state = tempfile::tempdir().expect("state dir");
+        let profiles_dir = state.path().join("profiles");
+        fs::create_dir_all(&profiles_dir).expect("mkdir profiles");
+        fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+        let ext_uuid = "22222222-3333-4444-5555-666666666666";
+        let ext_prof_xml = sample_provision_profile_xml(
+            ext_uuid,
+            TEST_TEAM_ID,
+            &format!("{TEST_TEAM_ID}.com.example.acme.*"),
+        );
+        let ext_prof_path = profiles_dir.join("acme-ext.provisionprofile");
+        fs::write(&ext_prof_path, ext_prof_xml.as_bytes()).expect("write ext profile");
+        let ext_prof_policy = policy_config::ProvisionProfilePolicy {
+            path: "profiles/acme-ext.provisionprofile".to_owned(),
+            uuid: ext_uuid.to_owned(),
+            bundle_rel_dest: "Contents/PlugIns/AcmeExt.appex/Contents/embedded.provisionprofile"
+                .to_owned(),
+        };
+        for bad_mode in [0o700, 0o500] {
+            fs::set_permissions(&ext_prof_path, fs::Permissions::from_mode(bad_mode))
+                .expect("chmod bad mode");
+            assert!(
+                policy_config::read_verified_provision_profile(
+                    state.path(),
+                    &ext_prof_policy,
+                    false
+                )
+                .is_err(),
+                "executable profile mode {bad_mode:04o} must be rejected"
+            );
+        }
+        for ok_mode in [0o400, 0o600] {
+            fs::set_permissions(&ext_prof_path, fs::Permissions::from_mode(ok_mode))
+                .expect("chmod ok mode");
+            policy_config::read_verified_provision_profile(state.path(), &ext_prof_policy, false)
+                .expect("0400 and 0600 profile modes must be accepted");
+        }
+
+        // --- Regression 3a: <key> inside <array> and non-string/nested <array> in Entitlements ---
+        let key_in_array_info = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>BadArray</key><array><key>smuggled</key><string>v</string></array>
+</dict></plist>"#;
+        assert!(parse_top_level_plist_values(key_in_array_info).is_err());
+
+        let key_in_array_profile = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>
+  <key>TeamIdentifier</key><array><key>smuggled</key><string>TEAMID1234</string></array>
+</dict></plist>"#;
+        assert!(generic::parse_provision_profile_plist(key_in_array_profile).is_err());
+
+        let nested_array_ent_profile = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>
+  <key>Entitlements</key><dict>
+    <key>com.apple.security.application-groups</key><array><array><string>x</string></array></array>
+  </dict>
+</dict></plist>"#;
+        assert!(generic::parse_provision_profile_plist(nested_array_ent_profile).is_err());
+
+        let bool_in_ent_array_profile = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>
+  <key>Entitlements</key><dict>
+    <key>com.apple.security.application-groups</key><array><true/></array>
+  </dict>
+</dict></plist>"#;
+        assert!(generic::parse_provision_profile_plist(bool_in_ent_array_profile).is_err());
+
+        // --- Regression 1 + 2c + 3b: non-profiled Dylib precedes profiled Appex in helper_layouts ---
+        let policy_toml = format!(
+            r#"
+schema = 1
+[identity]
+team_id = "{TEST_TEAM_ID}"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+icon_name = "AcmeIcon"
+commit_plist_key = "AcmeSourceCommit"
+allowed_resource_bundles = ["Contents/Resources/AcmeResources.bundle"]
+helper_layouts = [["acme-dylib", "acme-ext"]]
+
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+
+[[bundles.helpers]]
+id = "acme-dylib"
+kind = "dylib"
+executable_rel_path = "Contents/Frameworks/libacme.dylib"
+identifier = "com.example.acme.libacme"
+
+[[bundles.helpers]]
+id = "acme-ext"
+kind = "appex"
+bundle_path = "Contents/PlugIns/AcmeExt.appex"
+executable_rel_path = "Contents/PlugIns/AcmeExt.appex/Contents/MacOS/AcmeExt"
+identifier = "com.example.acme.ext"
+extension_point = "com.apple.Safari.web-extension"
+
+[bundles.helpers.entitlements]
+"com.apple.security.app-sandbox" = true
+"com.apple.application-identifier" = "{TEST_TEAM_ID}.com.example.acme.ext"
+
+[bundles.helpers.provision_profile]
+path = "profiles/acme-ext.provisionprofile"
+uuid = "{ext_uuid}"
+bundle_rel_dest = "Contents/PlugIns/AcmeExt.appex/Contents/embedded.provisionprofile"
+"#
+        );
+        let policy = parse_signing_policy_fixture(&policy_toml);
+        let host = generic_signing_host(policy, Some(state.path().to_path_buf()));
+
+        let valid_app_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleExecutable</key><string>acme-app</string>
+  <key>CFBundleIconFile</key><string>AcmeIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>AcmeSourceCommit</key><string>{SAMPLE_COMMIT}</string>
+</dict></plist>"#
+        );
+        let valid_ext_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme.ext</string>
+  <key>CFBundleExecutable</key><string>AcmeExt</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string>
+  </dict>
+</dict></plist>"#
+        );
+        let main_exe = fake_macho(b"acme-main-bin");
+        let dylib_bin = fake_macho(b"acme-dylib-bin");
+        let ext_exe = fake_macho(b"acme-ext-bin");
+
+        let build_fixture =
+            |app_plist_xml: &str, ext_plist_xml: &str, extra: &[ZipFixtureEntry<'_>]| {
+                let mut entries = vec![
+                    ZipFixtureEntry {
+                        path: "Acme.app/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/MacOS/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Frameworks/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Resources/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Resources/AcmeResources.bundle/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/AcmeExt.appex/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/MacOS/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Info.plist",
+                        unix_mode: 0o100_644,
+                        data: app_plist_xml.as_bytes(),
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/MacOS/acme-app",
+                        unix_mode: 0o100_755,
+                        data: &main_exe,
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Frameworks/libacme.dylib",
+                        unix_mode: 0o100_644,
+                        data: &dylib_bin,
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Resources/AcmeIcon.icns",
+                        unix_mode: 0o100_644,
+                        data: b"icns-acme",
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Resources/AcmeResources.bundle/info.txt",
+                        unix_mode: 0o100_644,
+                        data: b"ok",
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/Info.plist",
+                        unix_mode: 0o100_644,
+                        data: ext_plist_xml.as_bytes(),
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/MacOS/AcmeExt",
+                        unix_mode: 0o100_755,
+                        data: &ext_exe,
+                    },
+                ];
+                entries.extend_from_slice(extra);
+                build_zip(&entries)
+            };
+
+        let make_order = |zip_bytes: &[u8]| {
+            serde_json::json!({
+                "bundle": "acme-app",
+                "helpers": ["acme-dylib", "acme-ext"],
+                "expected_bundle_id": "com.example.acme",
+                "release_version": SAMPLE_VERSION,
+                "source_commit": SAMPLE_COMMIT,
+                "input": {
+                    "object": "sign-in-00000001",
+                    "sha256": sha256_bytes(zip_bytes),
+                    "bytes": zip_bytes.len(),
+                },
+                "output_object": "sign-out-0000001",
+            })
+        };
+
+        // Regression 1: non-profiled Dylib (idx=0) precedes profiled Appex (idx=1) -> succeeds!
+        let valid_zip = build_fixture(&valid_app_plist, &valid_ext_plist, &[]);
+        let objects = FakeObjects::with_input("sign-in-00000001", valid_zip.clone());
+        let runner = FakeRunner::new();
+        let res = run(&host, &objects, &runner, &make_order(&valid_zip)).expect(
+            "non-profiled helper preceding profiled helper must install exact staged profile",
+        );
+        let receipt: AppSignReceipt = serde_json::from_value(res).expect("valid receipt");
+        assert_eq!(receipt.signed_helpers.len(), 2);
+
+        // Regression 2c: .mobileprovision in unsigned input ZIP is rejected fail-closed.
+        let mobileprov_zip = build_fixture(
+            &valid_app_plist,
+            &valid_ext_plist,
+            &[ZipFixtureEntry {
+                path: "Acme.app/Contents/embedded.mobileprovision",
+                unix_mode: 0o100_644,
+                data: b"smuggled-mobileprovision",
+            }],
+        );
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", mobileprov_zip.clone()),
+            &FakeRunner::new(),
+            &make_order(&mobileprov_zip),
+        )
+        .expect_err(".mobileprovision in unsigned ZIP must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // Regression 2d: lowercase `_codesignature` in unsigned input ZIP is rejected fail-closed.
+        let lower_codesig_zip = build_fixture(
+            &valid_app_plist,
+            &valid_ext_plist,
+            &[
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/_codesignature/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/_codesignature/CodeResources",
+                    unix_mode: 0o100_644,
+                    data: b"fake",
+                },
+            ],
+        );
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", lower_codesig_zip.clone()),
+            &FakeRunner::new(),
+            &make_order(&lower_codesig_zip),
+        )
+        .expect_err("lowercase _codesignature in unsigned ZIP must fail closed");
+        assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+
+        // Regression 2e: mixed-case path under allowed resource bundle carrying Mach-O is rejected.
+        let rogue_macho = fake_macho(b"mixed-case-macho");
+        let mixed_case_rb_zip = build_fixture(
+            &valid_app_plist,
+            &valid_ext_plist,
+            &[ZipFixtureEntry {
+                path: "Acme.app/Contents/Resources/acmeresources.bundle/evil.bin",
+                unix_mode: 0o100_644,
+                data: &rogue_macho,
+            }],
+        );
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", mixed_case_rb_zip.clone()),
+            &FakeRunner::new(),
+            &make_order(&mixed_case_rb_zip),
+        )
+        .expect_err("mixed-case resource bundle Mach-O must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // Regression 3b: duplicate <key> in outer XML Info.plist fails BEFORE `plutil` runs.
+        let dup_outer_plist = valid_app_plist.replace(
+            "<key>CFBundleIdentifier</key><string>com.example.acme</string>",
+            "<key>CFBundleIdentifier</key><string>com.example.evil</string>\n  <key>CFBundleIdentifier</key><string>com.example.acme</string>",
+        );
+        let dup_outer_zip = build_fixture(&dup_outer_plist, &valid_ext_plist, &[]);
+        let dup_outer_runner = FakeRunner::new();
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", dup_outer_zip.clone()),
+            &dup_outer_runner,
+            &make_order(&dup_outer_zip),
+        )
+        .expect_err("duplicate <key> in outer XML Info.plist must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(
+            dup_outer_runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|argv| !argv.iter().any(|a| a == PLUTIL_PATH)),
+            "duplicate <key> outer Info.plist must be rejected BEFORE plutil is invoked"
+        );
+
+        // Regression 3c: duplicate <key> in nested helper XML Info.plist fails BEFORE helper `plutil` runs.
+        let dup_ext_plist = valid_ext_plist.replace(
+            "<key>CFBundleIdentifier</key><string>com.example.acme.ext</string>",
+            "<key>CFBundleIdentifier</key><string>com.example.evil</string>\n  <key>CFBundleIdentifier</key><string>com.example.acme.ext</string>",
+        );
+        let dup_ext_zip = build_fixture(&valid_app_plist, &dup_ext_plist, &[]);
+        let dup_ext_runner = FakeRunner::new();
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", dup_ext_zip.clone()),
+            &dup_ext_runner,
+            &make_order(&dup_ext_zip),
+        )
+        .expect_err("duplicate <key> in nested helper XML Info.plist must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert_eq!(
+            dup_ext_runner
+                .calls
+                .borrow()
+                .iter()
+                .filter(|argv| argv.iter().any(|a| a == PLUTIL_PATH))
+                .count(),
+            1,
+            "only outer valid Info.plist may invoke plutil; duplicate helper Info.plist must fail BEFORE plutil"
+        );
     }
 }

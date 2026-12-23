@@ -152,7 +152,12 @@ async fn hub_deliverables_timeout_and_dirty_tree_are_repairable(_app: Applicatio
 #[laravel::test(app = app)]
 async fn hub_deliverables_incomplete_or_duplicate_results_are_error(_app: Application) {
     let (task, fake) = fixture(Some("project"), commands()).await;
-    for mode in ["missing", "duplicate", "unknown"] {
+    for (index, mode) in ["missing", "duplicate", "unknown"].into_iter().enumerate() {
+        if index > 0 {
+            // A check error schedules a park. Wake the instance before sending the next order.
+            crate::park::settled().await;
+            fake.instance_wake(INSTANCE).await.unwrap();
+        }
         let mut reply = passing();
         match mode {
             "missing" => reply.deliverables.clear(),
@@ -160,6 +165,11 @@ async fn hub_deliverables_incomplete_or_duplicate_results_are_error(_app: Applic
             _ => reply.deliverables[1].record.id = "unknown".into(),
         }
         let op = run(task, &fake, reply).await;
+        assert_eq!(fake.check_calls.lock().unwrap().len(), index + 1, "{mode}");
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("instance.check_reply_invalid")
+        );
         assert!(
             op.error
                 .unwrap()

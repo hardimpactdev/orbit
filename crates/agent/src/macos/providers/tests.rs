@@ -25,7 +25,10 @@ fn native(dir: &Path, version: &str) -> PathBuf {
 int main(int argc, char **argv) {{
     const char *name = strrchr(argv[0], '/');
     name = name ? name+1 : argv[0];
-    if (!strcmp(argv[1],"serve")) {{puts("ready"); fflush(stdout); getchar(); return 0;}}
+    if (!strcmp(argv[1],"serve") || !strcmp(argv[1],"hold")) {{
+        if (!strcmp(argv[1],"hold") && !fopen(argv[2],"r")) return 1;
+        puts("ready"); fflush(stdout); getchar(); return 0;
+    }}
     if (!strcmp(argv[1],"auth")) {{
         if (!strcmp(argv[3],"revoke")) {{fclose(fopen("revoked","w"));return 0;}}
         if (fopen("refuse","r")) {{fputs("synthetic-private",stderr);return 1;}}
@@ -185,10 +188,17 @@ impl Fixture {
 
     fn start(&self) {
         let job = self.descriptors().pop().unwrap().unwrap();
-        let mut proc = Command::new(&job.program[0])
-            .args(&job.program[1..])
-            .env_clear()
-            .envs(job.environment)
+        let proc = Self::start_ready(
+            Command::new(&job.program[0])
+                .args(&job.program[1..])
+                .env_clear()
+                .envs(job.environment),
+        );
+        self.process.replace(Some(proc));
+    }
+
+    fn start_ready(command: &mut Command) -> Child {
+        let mut proc = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -198,7 +208,7 @@ impl Fixture {
             .read_line(&mut ready)
             .unwrap();
         assert_eq!(ready, "ready\n");
-        self.process.replace(Some(proc));
+        proc
     }
     fn stop(&self) {
         if let Some(mut child) = self.process.take() {
@@ -210,6 +220,26 @@ impl Fixture {
         self.account.home.join("runtime")
     }
     fn run(&self, expected: &[&str]) -> Outcome<()> {
+        self.with_station(expected, || {
+            reconcile(
+                self,
+                self,
+                &self.root(),
+                &self.account.home.join("pending"),
+                self.pins,
+                |pin, path| {
+                    fs::copy(pin.artifact.url, path).map_err(|_| INSTALL)?;
+                    Ok(())
+                },
+            )
+        })
+    }
+
+    fn with_station<T: std::fmt::Debug>(
+        &self,
+        expected: &[&str],
+        execute: impl FnOnce() -> Outcome<T>,
+    ) -> Outcome<T> {
         let listener = self.listener.try_clone().unwrap();
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -223,17 +253,7 @@ impl Fixture {
                     respond(stream, steps.next().expect("unexpected request"));
                 }
             });
-            let result = reconcile(
-                self,
-                self,
-                &self.root(),
-                &self.account.home.join("pending"),
-                self.pins,
-                |pin, path| {
-                    fs::copy(pin.artifact.url, path).map_err(|_| INSTALL)?;
-                    Ok(())
-                },
-            );
+            let result = execute();
             done.store(true, std::sync::atomic::Ordering::Release);
             drop(TcpStream::connect(self.listener.local_addr().unwrap()).unwrap());
             assert_eq!(
@@ -365,17 +385,17 @@ fn respond(stream: TcpStream, step: &str) {
                 .unwrap();
             return;
         }
-        "ws" | "stale" => {
+        "ws" | "stale" | "template" | "template-stale" => {
             assert!(request.starts_with("GET /ws?"));
             reader
                 .get_mut()
                 .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
                 .unwrap();
             let mut tags = vec!["server.getConfig", "server.refreshProviders"];
-            if step == "stale" {
+            if step.ends_with("stale") {
                 tags.push("server.refreshProviders");
             }
-            let version = if step == "stale" {
+            let version = if step.ends_with("stale") {
                 "0.0.0"
             } else {
                 orbit_agent::pins::CODEX_VERSION
@@ -390,11 +410,14 @@ fn respond(stream: TcpStream, step: &str) {
                 }
                 let req: Value = serde_json::from_slice(&data).unwrap();
                 assert_eq!(req["tag"], tag);
-                let providers = json!([{
+                let mut providers = json!([{
                     "driver":"codex", "instanceId":"codex", "enabled":true,
                     "installed":true, "version":version
                 },{"driver":"grok","instanceId":"off","enabled":false,"installed":false},
                    {"driver":"claudeAgent","instanceId":"custom","enabled":true,"installed":true,"version":"private"}]);
+                if step.starts_with("template") {
+                    providers.as_array_mut().unwrap().push(json!({"driver":"antigravity","instanceId":"agy","enabled":true,"installed":true,"version":orbit_agent::pins::AGY_VERSION}));
+                }
                 let reply = json!({
                     "_tag":"Exit", "requestId":req["id"],
                     "exit":{"_tag":"Success","value":{"providers":providers,"settings":{"providerInstances":{"custom":{"config":{"binaryPath":"/private/claude"}}}}}}
@@ -592,14 +615,22 @@ fn mac_provider_host_prune_retains_previous_and_in_use_releases() {
         .unwrap();
     }
     let dir = root.join("grok");
-    let open = fs::File::open(dir.join("1.0.0/grok")).unwrap();
+    // Darwin's proc_listpidspath can miss an open file while other tests
+    // churn the same process's descriptors. Give the reader its own process.
+    let mut reader = Fixture::start_ready(
+        Command::new(f.account.home.join("conn-server"))
+            .arg("hold")
+            .arg(dir.join("1.0.0/grok")),
+    );
     assert_eq!(
         fs::read_link(dir.join("previous")).unwrap(),
         Path::new("1.1.0")
     );
     releases::prune(&root, &[pin]);
     assert!(dir.join("1.0.0/grok").is_file());
-    drop(open);
+    assert!(reader.try_wait().unwrap().is_none());
+    // wait closes the child's piped stdin, releasing the file before pruning again.
+    assert!(reader.wait().unwrap().success());
     releases::prune(&root, &[pin]);
     assert!(!dir.join("1.0.0").exists());
     for name in ["previous", "current"] {
@@ -779,4 +810,88 @@ esac
     let service = manager.registration(&job).unwrap().unwrap();
     assert_eq!(service.state.as_deref(), Some("SIGTERMed"));
     assert!(matches!(manager.process(&job), Err(BUSY)));
+}
+
+#[test]
+fn mac_provider_template_native_publication_login_and_clean_boot() {
+    use crate::cli::ProviderPhase::{Install, Verify};
+    let f = Fixture::new(true);
+    let run = |phase, steps: &[&str]| {
+        let job = Job::discover(&f).unwrap().unwrap();
+        f.with_station(steps, || {
+            template::maintain(&job, &f, phase, &f.root(), f.pins, |pin, path| {
+                fs::copy(pin.artifact.url, path).map_err(|_| INSTALL)?;
+                Ok(())
+            })
+        })
+    };
+    assert_eq!(run(Install, &["env"]), Ok(true));
+    assert_eq!(f.restarts.get(), 0);
+    // The disk has changed, but this process still has the old environment.
+    assert_eq!(run(Verify, &["env"]), Err(UNAVAILABLE));
+    f.stop();
+    f.start();
+    for pin in f.pins {
+        fs::remove_file(pin.artifact.url).unwrap();
+    }
+    assert_eq!(run(Verify, &["env", "template", "logout"]), Ok(false));
+    assert_eq!(run(Install, &["env"]), Ok(false));
+    let job = f.descriptors().pop().unwrap().unwrap();
+    let env = job
+        .environment
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(env["ROUTER"], "synthetic-private");
+    let login = Command::new(&env["SHELL"])
+        .args(["-ilc", "command -v codex && codex --version"])
+        .env_clear()
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert!(login.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&login.stdout).trim(),
+        format!(
+            "{}/bin/codex\ncodex-cli {}",
+            f.root().display(),
+            f.pins[1].version
+        )
+    );
+    assert_eq!(
+        run(Verify, &["env", "template-stale", "logout"]),
+        Err(UNAVAILABLE)
+    );
+    assert_eq!(run(Verify, &["env", "ws", "logout"]), Err(UNAVAILABLE));
+    fs::remove_file(f.root().join("codex/current/bin/codex-exec-server")).unwrap();
+    assert_eq!(run(Verify, &["env"]), Err(INSTALL));
+}
+
+#[test]
+fn mac_provider_template_refuses_bad_archive_and_missing_codex_helper() {
+    let f = Fixture::new(true);
+    let job = Job::discover(&f).unwrap().unwrap();
+    let install = |pins| {
+        f.with_station(&["env"], || {
+            template::maintain(
+                &job,
+                &f,
+                crate::cli::ProviderPhase::Install,
+                &f.root(),
+                pins,
+                |pin, path| {
+                    fs::copy(pin.artifact.url, path).map_err(|_| INSTALL)?;
+                    Ok(())
+                },
+            )
+        })
+    };
+    let mut pins = f.pins;
+    pins[0].artifact.sha256 = "synthetic-wrong-digest";
+    assert_eq!(install(pins), Err(INSTALL));
+    assert!(!f.root().join("bin/claude").exists());
+    pins = f.pins;
+    pins[1].artifact = pins[0].artifact;
+    assert_eq!(install(pins), Err(INSTALL));
+    assert!(!f.root().join("bin/codex").exists());
+    assert_eq!(f.restarts.get(), 0);
 }

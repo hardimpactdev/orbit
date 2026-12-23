@@ -3,6 +3,7 @@
 
 mod launchd;
 mod releases;
+pub(super) mod template;
 
 use std::{
     fs,

@@ -106,11 +106,11 @@ const MANAGED_APPS: &[ApprovedMacApp] = &[
 /// Error code settled when an agent returns a malformed or mismatched `AppInstallReceipt`.
 const ERROR_BAD_RECEIPT: &str = "macos_app_install.bad_receipt";
 
-const fn artifact_key_for(app: ApprovedMacApp) -> ArtifactKey {
+fn artifact_key_for(app: ApprovedMacApp) -> ArtifactKey {
     match app {
-        ApprovedMacApp::Commander => ArtifactKey::MacosCommander,
-        ApprovedMacApp::Station => ArtifactKey::MacosStation,
-        ApprovedMacApp::Orbit => ArtifactKey::MacosOrbit,
+        ApprovedMacApp::Commander => ArtifactKey::macos_commander(),
+        ApprovedMacApp::Station => ArtifactKey::macos_station(),
+        ApprovedMacApp::Orbit => ArtifactKey::macos_orbit(),
     }
 }
 
@@ -763,11 +763,12 @@ async fn promoted_station(
             promoted::STATION_NOT_READY
         )
     };
-    let publication = storage_config::find_publication(&ArtifactKey::MacosStation.as_str(), commit)
-        .await
-        .map_err(|err| refused(format!("read its publication: {err}")))?
-        .filter(|publication| publication.pruned_at.is_none())
-        .ok_or_else(|| refused("no Hub-retained signed publication".into()))?;
+    let publication =
+        storage_config::find_publication(&ArtifactKey::macos_station().as_str(), commit)
+            .await
+            .map_err(|err| refused(format!("read its publication: {err}")))?
+            .filter(|publication| publication.pruned_at.is_none())
+            .ok_or_else(|| refused("no Hub-retained signed publication".into()))?;
     let operation_id = publication
         .signing_operation_id
         .as_deref()
@@ -1231,7 +1232,7 @@ async fn reconcile_node(
     };
 
     let order = AppInstallOrder {
-        app,
+        app: app.into(),
         source_commit: commit.to_owned(),
         release_version: meta.release_version.clone(),
         download_url: presigned_url.to_string(),

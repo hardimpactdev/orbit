@@ -33,6 +33,7 @@ from pathlib import Path
 WORKSPACES = (
     "Cargo.toml",
     "contracts/Cargo.toml",
+    "apps/remote-control/Cargo.toml",
     "conn/Cargo.toml",
     "conn/apps/server/Cargo.toml",
     "conn/apps/gpui/Cargo.toml",

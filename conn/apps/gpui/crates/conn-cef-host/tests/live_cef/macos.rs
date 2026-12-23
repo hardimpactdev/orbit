@@ -310,6 +310,17 @@ pub(crate) fn main() {
 // Harness
 // ---------------------------------------------------------------------------------------------
 
+// READY detaches piped stderr. Only the host's sanitized lifecycle log is safe to print
+// here, since Chromium's own output can include page data.
+fn host_log_tail(dir: &Path) -> String {
+    let Ok(log) = std::fs::read_to_string(dir.join("host.log")) else {
+        return "host lifecycle log unavailable".into();
+    };
+    let mut tail: Vec<_> = log.lines().rev().take(12).collect();
+    tail.reverse();
+    format!("host lifecycle log:\n{}", tail.join("\n"))
+}
+
 struct Session {
     daemon: Child,
     dir: PathBuf,
@@ -345,6 +356,8 @@ impl Session {
                 "--socket-dir",
             ])
             .arg(&dir)
+            .arg("--log-file")
+            .arg(dir.join("host.log"))
             .arg("--profile-dir")
             .arg(&profile)
             .stdin(Stdio::null())
@@ -514,6 +527,12 @@ impl Session {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if let Ok(Some(status)) = self.daemon.try_wait() {
+                if !status.success() {
+                    eprintln!(
+                        "live_cef: host exited with {status}\n{}",
+                        host_log_tail(&self.dir)
+                    );
+                }
                 return status.success() && !self.dir.join(conn_web::ipc::SOCKET_FILE).exists();
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -5033,6 +5052,7 @@ fn a_staged_host_spawns_renderers_after_commander_is_deleted(session: &mut Sessi
     let mut options =
         conn_web::host_client::HostOptions::new(root.join("st-ns"), root.join("st-profile"));
     options.stage_dir = Some(stage_dir.clone());
+    let command = command.with_log_file(Some(options.socket_dir.join("host.log")));
     options.extra_args = ["--test-hooks", "--frame-interval-ms", "16"]
         .iter()
         .map(std::ffi::OsString::from)
@@ -5134,7 +5154,8 @@ fn a_staged_host_spawns_renderers_after_commander_is_deleted(session: &mut Sessi
     let status = child.shutdown().expect("exit status");
     assert!(
         status.success(),
-        "the staged host exits on ShutdownHost: {status}"
+        "the staged host exits on ShutdownHost: {status}\n{}",
+        host_log_tail(child.socket_dir())
     );
     assert!(reaped(pid), "and is reaped");
     assert!(
@@ -5594,6 +5615,7 @@ fn a_stale_dev_bundle_is_replaced_by_a_restaged_host(session: &mut Session) {
         .join(conn_web::OFFICIAL_CEF_HOST_APP_NAME);
     let stage_dir = root.join("reboot-cef").join("host-staged-dev");
     let mut options = HostOptions::new(root.join("rb-ns"), root.join("rb-profile"));
+    let command = command.with_log_file(Some(options.socket_dir.join("host.log")));
     options.stage_dir = Some(stage_dir.clone());
     options.extra_args = ["--test-hooks", "--frame-interval-ms", "16"]
         .iter()
@@ -5652,7 +5674,11 @@ fn a_stale_dev_bundle_is_replaced_by_a_restaged_host(session: &mut Session) {
     assert_no_native_windows(&page, "the rebooted host");
     page.close().expect("close");
     let status = session_b.shutdown().expect("our child");
-    assert!(status.success(), "{status}");
+    assert!(
+        status.success(),
+        "{status}\n{}",
+        host_log_tail(session_b.socket_dir())
+    );
 }
 
 /// Waits for the next frame snapshot of `page` that `want` accepts.
@@ -5682,6 +5708,7 @@ fn a_host_session_child_streams_snapshots_and_is_reaped(session: &mut Session) {
     let root = session.root();
     let command = HostCommand::development(PathBuf::from(env!("CARGO_BIN_EXE_conn-cef-host")));
     let mut options = HostOptions::new(root.join("hs-ns"), root.join("hs-profile"));
+    let command = command.with_log_file(Some(options.socket_dir.join("host.log")));
     options.extra_args = ["--test-hooks", "--frame-interval-ms", "16"]
         .iter()
         .map(std::ffi::OsString::from)
@@ -5749,7 +5776,8 @@ fn a_host_session_child_streams_snapshots_and_is_reaped(session: &mut Session) {
     let status = child.shutdown().expect("exit status");
     assert!(
         status.success(),
-        "the child exits on ShutdownHost: {status}"
+        "the child exits on ShutdownHost: {status}\n{}",
+        host_log_tail(child.socket_dir())
     );
     assert!(reaped(pid), "and is reaped");
     assert_eq!(child.shutdown(), Some(status), "idempotent");
@@ -5783,6 +5811,8 @@ impl LiveHost {
                 "--socket-dir",
             ])
             .arg(dir)
+            .arg("--log-file")
+            .arg(dir.join("host.log"))
             .arg("--profile-dir")
             .arg(profile)
             .args(extra)
@@ -5833,7 +5863,11 @@ impl LiveHost {
     /// Asserts the host left as it should: status 0, socket gone, lock free.
     fn assert_clean_exit(&mut self, limit: Duration, why: &str) -> Duration {
         let (status, took) = self.wait_exit(limit);
-        assert!(status.success(), "{why}: a clean exit: {status}");
+        assert!(
+            status.success(),
+            "{why}: a clean exit: {status}\n{}",
+            host_log_tail(&self.dir)
+        );
         assert!(
             !self.dir.join(conn_web::ipc::SOCKET_FILE).exists(),
             "{why}: socket removed"
@@ -5948,7 +5982,11 @@ fn a_shut_down_host_frees_its_profile_before_its_lock_and_keeps_cookies(session:
     let mut second = LiveHost::start(&dir, &profile, &[]);
     // The successor owns the socket and lock now; the first only has to exit cleanly.
     let (status, _) = first.wait_exit(Duration::from_secs(20));
-    assert!(status.success(), "the first host: a clean exit: {status}");
+    assert!(
+        status.success(),
+        "the first host: a clean exit: {status}\n{}",
+        host_log_tail(&first.dir)
+    );
     let proxy = connect(&dir);
     let (page, document) = open_page(&proxy, &format!("{origin}/plain?order-again"));
     let cookies = value(&page, document, &origin, &main_world(), "document.cookie");

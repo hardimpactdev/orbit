@@ -11,6 +11,8 @@ Inspect a single task or subtask, including its current status (`backlog`, `todo
 curl -s "$GATEWAY/api/v1/tasks/1"
 ```
 
+When the task has [objectives](/concepts/tasks#ordered-objectives), compare `objectives` with `evidence.deliveries[].objective_evidence` and `evidence.reviews[].objective_evidence` by ID and receipt commit. A checked objective records implementer progress only.
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).

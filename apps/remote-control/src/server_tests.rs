@@ -1025,3 +1025,325 @@ async fn keyframe_request_spam_is_coalesced_and_cannot_break_the_link() {
     assert!(server.hub().linked(), "the link survives");
     assert!(!server.hub().broken(), "never marked broken");
 }
+
+// ----- The optional UDP carrier, with an authenticated WebSocket -----
+
+use screen_transport::{Barrier, MAX_PACKET, Offer, PAYLOAD, Packet};
+use tokio::{
+    net::UdpSocket,
+    time::{sleep, timeout},
+};
+
+struct UdpViewer {
+    ws: Socket,
+    socket: UdpSocket,
+    offer: Offer,
+}
+
+impl UdpViewer {
+    async fn open(server: &Harness) -> Self {
+        let mut ws = server.viewer().await;
+        let hello = next(&mut ws).await.into_data();
+        let offer = Offer::parse_hello(&hello).expect("extended hello");
+        assert!(granted(&serde_json::from_slice(&hello).unwrap()));
+        assert_eq!(next_json(&mut ws).await, config(1));
+        assert_eq!(next_binary(&mut ws).await, b"\x01avcc-1");
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(server.addr).await.unwrap();
+        Self { ws, socket, offer }
+    }
+
+    async fn bind(&mut self) {
+        self.socket.send(&self.offer.bind()).await.unwrap();
+        assert_eq!(
+            self.barrier().await,
+            Barrier::UdpReady { epoch: 1, first: 1 }
+        );
+    }
+
+    async fn barrier(&mut self) -> Barrier {
+        serde_json::from_slice(&next(&mut self.ws).await.into_data()).unwrap()
+    }
+
+    async fn packet(&self) -> Vec<u8> {
+        let mut data = vec![0; MAX_PACKET + 1];
+        let n = timeout(Duration::from_secs(1), self.socket.recv(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        data.truncate(n);
+        assert_eq!(
+            Packet::parse(&data).unwrap().frame.session,
+            self.offer.session
+        );
+        data
+    }
+
+    async fn feedback(&mut self, message: Feedback) {
+        self.ws
+            .send(tungstenite::Message::text(
+                serde_json::to_string(&message).unwrap(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn nack(&mut self, frame: u64, missing: Option<[u16; 2]>) {
+        self.feedback(Feedback::UdpNack {
+            session: self.offer.session,
+            frame,
+            missing,
+        })
+        .await;
+    }
+
+    async fn report(&mut self, frame: u64) {
+        self.feedback(Feedback::UdpReport {
+            session: self.offer.session,
+            frame,
+        })
+        .await;
+    }
+}
+
+async fn udp_setup() -> (Harness, FakeHelper, UdpViewer) {
+    let server = start(READY).await;
+    let mut helper = FakeHelper::listen(&server.socket_path());
+    let mut viewer = UdpViewer::open(&server).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    assert_eq!(next_binary(&mut viewer.ws).await, b"\x02idr-1");
+    (server, helper, viewer)
+}
+
+async fn expect_no_packets(socket: &UdpSocket) {
+    assert!(
+        timeout(Duration::from_millis(55), socket.recv(&mut [0; MAX_PACKET]))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn udp_nack_one_fragment_and_a_whole_frame_without_requesting_keyframes() {
+    let (_server, mut helper, mut viewer) = udp_setup().await;
+    viewer.bind().await;
+    let mut payload = vec![7; PAYLOAD * 2];
+    payload[PAYLOAD] = 9;
+    helper.send(video_frame(ScreenTag::DeltaFrame, &payload));
+    let mut assembled = Vec::new();
+    for index in 0..3 {
+        let data = viewer.packet().await;
+        let p = Packet::parse(&data).unwrap();
+        assert_eq!(
+            (p.index, p.count, p.frame.id, p.resent),
+            (index, 3, 1, false)
+        );
+        if index != 1 {
+            assembled.extend_from_slice(p.data);
+        }
+    }
+    viewer.nack(1, Some([1, 1])).await;
+    let data = viewer.packet().await;
+    let repair = Packet::parse(&data).unwrap();
+    assert!(repair.resent);
+    assembled.splice(PAYLOAD..PAYLOAD, repair.data.iter().copied());
+    assert_eq!(&assembled[1..], payload);
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"lost"));
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"later"));
+    drop(viewer.packet().await);
+    assert_eq!(Packet::parse(&viewer.packet().await).unwrap().frame.id, 3);
+    viewer.nack(2, None).await;
+    let data = viewer.packet().await;
+    let p = Packet::parse(&data).unwrap();
+    assert!(p.resent);
+    assert_eq!(p.data, b"\x03lost");
+    viewer.report(3).await;
+    viewer.nack(3, None).await;
+    expect_no_packets(&viewer.socket).await;
+    assert!(helper.quiet().await);
+}
+
+#[tokio::test]
+async fn udp_unrecoverable_burst_coalesces_keyframe_and_keeps_decoder_record_on_ws() {
+    let (_server, mut helper, mut viewer) = udp_setup().await;
+    viewer.bind().await;
+    viewer.nack(99, None).await;
+    expect_no_packets(&viewer.socket).await;
+    for _ in 0..3 {
+        send(&mut viewer.ws, &ScreenClientMessage::RequestKeyframe).await;
+    }
+    assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
+    assert!(helper.quiet().await);
+    helper.send(json_frame(&config(2)));
+    helper.send(video_frame(ScreenTag::AvcConfig, b"hvcc"));
+    helper.send(video_frame(ScreenTag::KeyFrame, b"new"));
+    assert_eq!(next_json(&mut viewer.ws).await, config(2));
+    assert_eq!(next_binary(&mut viewer.ws).await, b"\x01hvcc");
+    assert_eq!(
+        viewer.barrier().await,
+        Barrier::UdpReady { epoch: 2, first: 1 }
+    );
+    let data = viewer.packet().await;
+    let p = Packet::parse(&data).unwrap();
+    assert_eq!(p.frame.epoch, 2);
+    assert_eq!(p.data, b"\x02new");
+}
+
+#[tokio::test]
+async fn udp_wrong_token_and_blocked_bind_leave_video_on_ws() {
+    let (_server, helper, mut viewer) = udp_setup().await;
+    let mut wrong = viewer.offer.bind();
+    wrong[27] ^= 1;
+    viewer.socket.send(&wrong).await.unwrap();
+    sleep(Duration::from_millis(350)).await;
+    viewer.socket.send(&viewer.offer.bind()).await.unwrap();
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"on ws"));
+    assert_eq!(next_binary(&mut viewer.ws).await, b"\x03on ws");
+    expect_no_packets(&viewer.socket).await;
+}
+
+#[tokio::test]
+async fn udp_filter_rejects_even_a_valid_bind_from_a_non_gateway() {
+    let endpoint = Endpoint {
+        socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        filter: Arc::new(PeerFilter::Only("192.0.2.1".parse().unwrap())),
+    };
+    let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let offer = Offer::new([173; 24]);
+    other
+        .send_to(&offer.bind(), endpoint.socket.local_addr().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(50), endpoint.bind(&offer))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn udp_idle_then_one_way_blackhole_returns_a_ws_keyframe_in_time() {
+    let (_server, mut helper, mut viewer) = udp_setup().await;
+    viewer.bind().await;
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"last"));
+    let _ = viewer.packet().await;
+    viewer.report(1).await;
+    // Confirm the report passed through the feedback queue before advancing
+    // idle time. The acknowledged frame is no longer available for repair.
+    viewer.nack(1, None).await;
+    expect_no_packets(&viewer.socket).await;
+    tokio::time::pause();
+    sleep(Duration::from_secs(3)).await;
+    tokio::time::resume();
+    let start = tokio::time::Instant::now();
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"blackhole"));
+    let _ = viewer.packet().await;
+    // Neither a duplicate nor a report for an unsent frame buys more time.
+    viewer.report(1).await;
+    viewer.report(3).await;
+    // Simulate the silent interval on the sender's clock. Resume before
+    // expiry so the helper and both WebSocket writes use real loopback time.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(480)).await;
+    tokio::time::resume();
+    assert_eq!(viewer.barrier().await, Barrier::UdpStop);
+    assert!(
+        start.elapsed() >= Duration::from_millis(500),
+        "premature fallback at {:?}",
+        start.elapsed()
+    );
+    assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"dependent"));
+    helper.send(video_frame(ScreenTag::KeyFrame, b"recovered"));
+    assert_eq!(next_binary(&mut viewer.ws).await, b"\x02recovered");
+    assert!(
+        start.elapsed() < Duration::from_millis(700),
+        "keyframe arrived at {:?}",
+        start.elapsed()
+    );
+    viewer.nack(2, None).await;
+    expect_no_packets(&viewer.socket).await;
+}
+
+#[tokio::test]
+async fn udp_replay_repeated_hello_and_replacement_are_session_scoped() {
+    let (server, mut helper, mut old) = udp_setup().await;
+    old.bind().await;
+    let replay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    replay
+        .send_to(&old.offer.bind(), server.addr)
+        .await
+        .unwrap();
+    helper.send(json_frame(&hello()));
+    assert!(granted(&next_json(&mut old.ws).await));
+    helper.send(video_frame(ScreenTag::DeltaFrame, b"old"));
+    let _ = old.packet().await;
+    expect_no_packets(&replay).await;
+    let mut new = UdpViewer::open(&server).await;
+    assert_ne!(old.offer, new.offer);
+    assert_eq!(close_code(&mut old.ws).await, CLOSE_REPLACED);
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
+    old.socket.send(&old.offer.bind()).await.unwrap();
+    new.bind().await;
+    helper.send(video_frame(ScreenTag::KeyFrame, b"new"));
+    let bytes = new.packet().await;
+    assert_eq!(Packet::parse(&bytes).unwrap().data, b"\x02new");
+    new.feedback(Feedback::UdpNack {
+        session: old.offer.session,
+        frame: 1,
+        missing: None,
+    })
+    .await;
+    new.feedback(Feedback::UdpReport {
+        session: old.offer.session,
+        frame: 1,
+    })
+    .await;
+    expect_no_packets(&old.socket).await;
+    expect_no_packets(&new.socket).await;
+    assert_eq!(new.barrier().await, Barrier::UdpStop);
+}
+
+#[tokio::test]
+async fn udp_close_revoke_and_disable_cancel_video_and_resends() {
+    for code in [None, Some(CLOSE_REVOKED), Some(CLOSE_SCREEN_DISABLED)] {
+        let (server, helper, mut viewer) = udp_setup().await;
+        viewer.bind().await;
+        helper.send(video_frame(ScreenTag::DeltaFrame, b"live"));
+        let _ = viewer.packet().await;
+        match code {
+            Some(CLOSE_REVOKED) => {
+                replace_atomically(&server.paths.hub_key, key_text(&key(9)).as_bytes())
+            }
+            Some(_) => replace_atomically(&server.paths.screen, br#"{"enabled":false}"#),
+            None => viewer.ws.close(None).await.unwrap(),
+        }
+        if let Some(code) = code {
+            assert_eq!(close_code(&mut viewer.ws).await, code);
+        }
+        timeout(Duration::from_secs(2), async {
+            while server.hub().linked() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let _ = helper
+            .to_server
+            .send(video_frame(ScreenTag::KeyFrame, b"late"));
+        viewer.socket.send(&viewer.offer.bind()).await.unwrap();
+        let nack = Feedback::UdpNack {
+            session: viewer.offer.session,
+            frame: 1,
+            missing: None,
+        };
+        let _ = viewer
+            .ws
+            .send(tungstenite::Message::text(
+                serde_json::to_string(&nack).unwrap(),
+            ))
+            .await;
+        expect_no_packets(&viewer.socket).await;
+    }
+}

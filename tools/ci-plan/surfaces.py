@@ -304,6 +304,7 @@ REMOTE_CONTROL = "apps/remote-control/"
 SCREEN_HELPER = REMOTE_CONTROL + "macos"
 CONN_SCREEN = "conn/apps/server/macos/ConnScreen"
 REMOTE_CONTROL_INPUTS = (
+    "contracts/screen-transport/",
     "crates/proto/", "crates/core-yaml/", "contracts/gateway-operations/", "contracts/hub-operations/",
 )
 RUST_BUILD_CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}

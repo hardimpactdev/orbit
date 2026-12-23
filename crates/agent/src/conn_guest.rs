@@ -664,6 +664,25 @@ pub fn refresh_providers_if_needed(
     available_drivers: &[&str],
     force: bool,
 ) -> Result<bool, String> {
+    refresh_providers(at, bearer, available_drivers, force, false)
+}
+
+/// A clean template must expose every driver, even those disabled by default.
+pub fn verify_template_providers(
+    at: SocketAddrV4,
+    bearer: &str,
+    drivers: &[&str],
+) -> Result<(), String> {
+    refresh_providers(at, bearer, drivers, true, true).map(|_| ())
+}
+
+fn refresh_providers(
+    at: SocketAddrV4,
+    bearer: &str,
+    available_drivers: &[&str],
+    force: bool,
+    require_all: bool,
+) -> Result<bool, String> {
     let mut ws = WsClient::connect(at, bearer)?;
     let config = ws.rpc("1", "server.getConfig", json!({}))?;
     let providers = config["providers"]
@@ -681,6 +700,16 @@ pub fn refresh_providers_if_needed(
             .as_array()
             .ok_or("conn.provider_refresh_invalid")?;
         if after.is_empty()
+            || (require_all
+                && available_drivers.iter().any(|driver| {
+                    !after.iter().any(|entry| {
+                        entry["driver"]
+                            .as_str()
+                            .or_else(|| entry["instanceId"].as_str())
+                            == Some(*driver)
+                            && entry["enabled"].is_boolean()
+                    })
+                }))
             || providers.iter().any(|old| {
                 old["enabled"] == true
                     && !after.iter().any(|new| {

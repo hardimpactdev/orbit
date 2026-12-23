@@ -164,11 +164,19 @@ pub(crate) fn is_vm_limit_error(stdout: &str, stderr: &str) -> bool {
 
 /// A name is a usable VMPal address only when both the name and VM identity are unique.
 pub(super) fn stopped_identity(listed: &[VmEntry], name: &str) -> Option<uuid::Uuid> {
+    let (vm, id) = unique_identity(listed, name)?;
+    vm.is_stopped().then_some(id)
+}
+
+pub(super) fn unique_identity<'a>(
+    listed: &'a [VmEntry],
+    name: &str,
+) -> Option<(&'a VmEntry, uuid::Uuid)> {
     let mut matching = listed
         .iter()
         .filter(|vm| vm.name.eq_ignore_ascii_case(name));
     let vm = matching.next()?;
-    if vm.name != name || matching.next().is_some() || !vm.is_stopped() {
+    if vm.name != name || matching.next().is_some() {
         return None;
     }
     let identity = |vm: &VmEntry| vm.id.as_deref()?.parse::<uuid::Uuid>().ok();
@@ -180,7 +188,7 @@ pub(super) fn stopped_identity(listed: &[VmEntry], name: &str) -> Option<uuid::U
             .filter(|other| *other == id)
             .count()
             == 1)
-        .then_some(id)
+        .then_some((vm, id))
 }
 
 /// Only canonical, uniquely identified, stopped task clones from the original snapshot.

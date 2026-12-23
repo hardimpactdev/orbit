@@ -1,5 +1,5 @@
 {
-  "name": "@orbit/gateway-bridge-contract",
+  "name": "@orbit/hub-bridge-contract",
   "version": "0.0.0",
   "private": true,
   "type": "module",

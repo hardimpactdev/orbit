@@ -37,22 +37,23 @@ pub(crate) fn product_artifact(
 ) -> Option<(ArtifactKey, String)> {
     match product {
         SigningProduct::Commander => Some((
-            ArtifactKey::MacosCommander,
+            ArtifactKey::macos_commander(),
             "conn-commander-macos-arm64.zip".to_owned(),
         )),
         SigningProduct::AgentStation => Some((
-            ArtifactKey::MacosStation,
+            ArtifactKey::macos_station(),
             "conn-station-macos-arm64.zip".to_owned(),
         )),
         SigningProduct::DarwinTechnician => Some((
-            ArtifactKey::MacosTechnician,
+            ArtifactKey::macos_technician(),
             format!("orbit-agent-{source_commit}-darwin-arm64.zip"),
         )),
-        SigningProduct::OrbitApp => {
-            Some((ArtifactKey::MacosOrbit, "orbit-macos-arm64.zip".to_owned()))
-        }
+        SigningProduct::OrbitApp => Some((
+            ArtifactKey::macos_orbit(),
+            "orbit-macos-arm64.zip".to_owned(),
+        )),
         SigningProduct::RemoteControl => Some((
-            ArtifactKey::MacosRemoteControl,
+            ArtifactKey::macos_remote_control(),
             "orbit-remote-control-macos-arm64.zip".to_owned(),
         )),
         SigningProduct::CommanderIos => None,

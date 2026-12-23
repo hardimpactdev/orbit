@@ -17,6 +17,9 @@ pub(crate) fn catalog() -> Value {
             "handoff_id":text,"commit":text,
             "verdict":{"type":"string","enum":["approved","changes_requested","blocked"],
                 "description":"approved requires title, body and empty blocking_findings. changes_requested requires at least one finding. Only blocked takes capability, reason and required_evidence. Omit title and body unless approved."},
+            "objective_evidence":{"type":"array","description":"For tasks with objectives, independently assess every ID before approval. Negative verdicts may cover a subset.",
+                "items":{"type":"object","additionalProperties":false,"required":["id","evidence"],
+                    "properties":{"id":{"type":"string","maxLength":64,"pattern":"^[a-z0-9]+(-[a-z0-9]+)*$"},"evidence":{"type":"string","pattern":"\\S"}}}},
             "blocking_findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["category","description"],
                 "properties":{"category":{"type":"string","enum":["regression","destructive","failure_state","race","contract","validation","outcome_missing","docs","other"]},"description":text}}},
             "title":text,"body":text,"capability":text,"reason":text,"required_evidence":{"type":"array","minItems":1,"items":text}
@@ -335,7 +338,7 @@ pub(super) async fn call(cx: &Cx<'_>, name: &str, mut args: Args) -> ToolResult 
 mod tests {
     use super::*;
     #[test]
-    fn task_review_boundary_diff_receipt_and_stale_evidence() {
+    fn task_objective_task_review_boundary_diff_receipt_and_stale_evidence() {
         let root = std::env::temp_dir().join(conn_support::uuid_v4());
         std::fs::create_dir(&root).unwrap();
         let run = |args: &[&str]| {
@@ -423,7 +426,21 @@ mod tests {
         let file = root.join(".git/orbit/receipts/round.json");
         assert!(!file.exists());
         send(&args).unwrap();
+        let items = &schema["properties"]["objective_evidence"]["items"];
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(items["additionalProperties"], false);
+        assert_eq!(items["required"], json!(["id", "evidence"]));
+        let mut assessed = args.clone();
+        assessed["objective_evidence"] =
+            json!([{"id":"query","evidence":"Diff covers empty queries."}]);
+        send(&assessed).unwrap();
         let receipt = std::fs::read(&file).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&receipt).unwrap()["objective_evidence"],
+            assessed["objective_evidence"]
+        );
+        assessed["objective_evidence"][0]["command"] = json!("synthetic-secret");
+        assert_eq!(error(&assessed).0, "invalid_receipt");
         assert_eq!(
             serde_json::from_slice::<Value>(&receipt).unwrap()["commit"],
             sha

@@ -5,7 +5,7 @@
 // byte-for-byte as JSON values. TypeScript derives the types from it (src/schema.ts). Nothing pins
 // the whole document: an edit to an operation the slice does not hold leaves the export as it was.
 //
-//   node export.mjs                       # write gateway-bridge.export.ts
+//   node export.mjs                       # write hub-bridge.export.ts
 //   node export.mjs --check               # fail when the file on disk is not the export
 //   node export.mjs --document <path> --out <path>
 //
@@ -35,7 +35,7 @@ const flag = (name) => {
   return at < 0 ? undefined : args[at + 1];
 };
 const documentPath = flag("--document") ?? join(repo, "docs", "openapi.json");
-const outPath = flag("--out") ?? join(here, "gateway-bridge.export.ts");
+const outPath = flag("--out") ?? join(here, "hub-bridge.export.ts");
 const check = args.includes("--check");
 
 /** `path` relative to the repository when inside it, else as given. */

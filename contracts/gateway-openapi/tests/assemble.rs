@@ -835,3 +835,35 @@ fn queued_task_mutations_return_task_or_subtask() {
             .contains("optional brief review")
     );
 }
+
+#[test]
+fn task_objective_inputs_and_derived_read_contract() {
+    let mut doc = document();
+    for (path, method) in [("/api/v1/tasks", "post"), ("/api/v1/tasks/{task}", "patch")] {
+        let input = &doc["paths"][path][method]["requestBody"]["content"]["application/json"]["schema"]
+            ["properties"]["objectives"];
+        assert_eq!(input["minItems"], 1);
+        assert_eq!(
+            input["items"]["$ref"],
+            "#/components/schemas/TaskObjectiveInput"
+        );
+    }
+    let task = &mut doc["components"]["schemas"]["Task"];
+    assert!(
+        !task["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("objectives"))
+    );
+    let items = &task["properties"]["objectives"]["items"];
+    assert_eq!(
+        items["required"],
+        json!(["id", "position", "title", "checked"])
+    );
+    assert_eq!(items["properties"]["checked"]["type"], "boolean");
+    task["properties"]
+        .as_object_mut()
+        .unwrap()
+        .shift_remove("objectives");
+    assert!(assemble_value(&doc).unwrap().to_bytes() == DOCUMENT);
+}
