@@ -680,6 +680,7 @@ gateway_db_ready() { ig "$1" "$INNER_GATEWAY" sh -c "$GATEWAY_DB_SH" | sed "s/^/
 # The container's copies of the fan-out tools it runs itself: the runtime refresh, the fleet tool and the inner setup.
 tooling_push() { # tooling_push <ct>
   run inc file push "$FANOUT_HERE/orbit-runtime-refresh" "$1$RUNTIME_REFRESH" --mode 0755 --uid 0 --gid 0
+  run inc file push "$FANOUT_HERE/agent-retention.py" "$1/usr/local/sbin/agent-retention.py" --mode 0755 --uid 0 --gid 0
   run inc file push "$FANOUT_HERE/fanout-fleet.py" "$1$FLEET_TOOL" --mode 0755 --uid 0 --gid 0
   run inc file push "$FANOUT_HERE/inner-setup.sh" "$1/root/inner-setup.sh" --mode 0755 --uid 0 --gid 0
 }
@@ -914,5 +915,5 @@ push_fence() { # push_fence <ct> <marker-file> <comment> <from>
 }
 
 # The files of the fan-out tooling, for the idle check.
-TOOLING_FILES=(orbit-base.sh orbit-clone.sh fanout-common.sh fanout-state.py fanout-slots.sh fanout-fleet.py orbit-runtime-refresh inner-setup.sh)
+TOOLING_FILES=(orbit-base.sh orbit-clone.sh fanout-common.sh fanout-state.py fanout-slots.sh fanout-fleet.py agent-retention.py orbit-runtime-refresh inner-setup.sh)
 tooling_digest() { (cd "$FANOUT_HERE" && cat "${TOOLING_FILES[@]}" | sha256sum | cut -c1-64); }
