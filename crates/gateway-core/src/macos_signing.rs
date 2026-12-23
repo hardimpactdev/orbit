@@ -74,8 +74,10 @@ use orbit_proto::macos_signing::{
     ChromiumSignOrder, ChromiumSignReceipt, DEVELOPER_ID_APPLICATION_OID, DEVELOPER_ID_CA_OID,
     InputArchive, MACOS_APP_SIGN_CAPABILITY, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES,
     MAX_BINARY_ARCHIVE_BYTES, MAX_BINARY_EXTRACTED_BYTES, MAX_CEF_SIGNED_ZIP_BYTES,
-    MAX_CEF_UPSTREAM_BYTES, ObjectKey, Sha256Hex, SignOrder, SignReceipt, TRANSFER_TIMEOUT,
-    is_valid_apple_team_id, is_valid_release_version, is_valid_source_commit,
+    MAX_CEF_UPSTREAM_BYTES, ObjectKey, Sha256Hex, SignBinaryTarget, SignBundleTarget,
+    SignHelperTarget, SignOrder, SignReceipt, TRANSFER_TIMEOUT, TargetId, is_valid_apple_team_id,
+    is_valid_binary_filename, is_valid_bundle_identifier, is_valid_release_version,
+    is_valid_source_commit,
 };
 use orbit_proto::object;
 use orbit_proto::polar_release::{MACOS_IOS_DELIVERY_CAPABILITY, POLAR_CI_ARTIFACT_CAPABILITY};
@@ -257,6 +259,148 @@ pub async fn resolve_signing_node(state: &AppState) -> Result<ResolvedSigningTar
     let env_team_id = configured_apple_team_id().map_err(SignError::PolicyViolation)?;
     let selected_name = resolve_signing_node_name(state).await?;
 
+    let known = state.node_states.known_roles(&selected_name);
+    let advertised_team = match known.apple_signing_team_id.as_deref() {
+        Some(raw) => {
+            if !is_valid_apple_team_id(raw) {
+                return Err(SignError::PolicyViolation(format!(
+                    "signing node {selected_name} advertised invalid apple_signing_team_id"
+                )));
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
+
+    let team_id = match (advertised_team, env_team_id) {
+        (Some(adv), Some(env_id)) => {
+            if adv != env_id {
+                return Err(SignError::PolicyViolation(format!(
+                    "signing node {selected_name} advertised team_id {adv} which disagrees with {ENV_APPLE_TEAM_ID} ({env_id})"
+                )));
+            }
+            adv
+        }
+        (Some(adv), None) => adv,
+        (None, Some(env_id)) => env_id,
+        (None, None) => {
+            return Err(SignError::PolicyViolation(format!(
+                "signing node {selected_name} has not advertised apple_signing_team_id and {ENV_APPLE_TEAM_ID} is not set"
+            )));
+        }
+    };
+
+    Ok(ResolvedSigningTarget {
+        node: selected_name,
+        team_id,
+    })
+}
+
+fn is_legacy_builtin_signing_target(target_id: &str) -> bool {
+    matches!(
+        target_id,
+        "agent-station"
+            | "station"
+            | "commander"
+            | "conn_gpui"
+            | "orbit-app"
+            | "orbit"
+            | "orbit-agent"
+            | "orbit_agent"
+            | "remote-control"
+            | "remote_control"
+            | "darwin-technician"
+            | "darwin_technician"
+            | "chromium-cef-arm64"
+    )
+}
+
+/// Resolves the unique managed macOS signing node matching `target_id` and `selector`.
+///
+/// Requires `node.platform == "macos"`, `node.agent == true`, `macos.app_sign` capability,
+/// `target_id` advertised in `apple_signing_targets`, and `selector.matches(node, known)`.
+/// Falls back to [`resolve_signing_node_name`] ONLY when `selector.is_empty()` and `target_id` is
+/// a legacy built-in Orbit target during rolling agent upgrades before `apple_signing_targets` is
+/// populated. Fails closed on zero or multiple ambiguous matches.
+pub async fn resolve_signing_node_name_for(
+    state: &AppState,
+    target_id: &str,
+    selector: &crate::release_pipelines::NodeSelector,
+) -> Result<String, SignError> {
+    let nodes = db::list_nodes(None, 1024)
+        .await
+        .map_err(|err| SignError::Internal(err.to_string()))?;
+
+    let mut candidates: Vec<&crate::db::Node> = nodes
+        .iter()
+        .filter(|node| node.platform == "macos" && node.agent)
+        .filter(|node| {
+            let known = state.node_states.known_roles(&node.name);
+            known.supports(MACOS_APP_SIGN_CAPABILITY)
+                && known.apple_signing_targets.iter().any(|t| t == target_id)
+                && selector.matches(node, &known)
+        })
+        .collect();
+
+    if candidates.is_empty() && selector.is_empty() && is_legacy_builtin_signing_target(target_id) {
+        let any_advertises_targets = nodes.iter().any(|node| {
+            !state
+                .node_states
+                .known_roles(&node.name)
+                .apple_signing_targets
+                .is_empty()
+        });
+        if !any_advertises_targets {
+            return resolve_signing_node_name(state).await;
+        }
+    }
+
+    if candidates.len() > 1 {
+        let online: Vec<&crate::db::Node> = candidates
+            .iter()
+            .copied()
+            .filter(|n| state.presence.is_online(&n.name))
+            .collect();
+        if !online.is_empty() {
+            candidates = online;
+        }
+    }
+
+    match candidates.len() {
+        0 => Err(SignError::NodeUnavailable {
+            code: "node.not_found",
+            message: format!(
+                "no registered macOS signing node advertises {MACOS_APP_SIGN_CAPABILITY} with target {target_id:?} matching selector"
+            ),
+        }),
+        1 => Ok(candidates[0].name.clone()),
+        _ => {
+            let mut names: Vec<&str> = candidates.iter().map(|n| n.name.as_str()).collect();
+            names.sort_unstable();
+            Err(SignError::PolicyViolation(format!(
+                "multiple macOS signing nodes advertise target {target_id:?} matching selector ({}); narrow signing.node_selector",
+                names.join(", ")
+            )))
+        }
+    }
+}
+
+/// Resolves the signing node and verified Apple Team ID for `target_id` and `selector`.
+pub async fn resolve_signing_node_for(
+    state: &AppState,
+    target_id: &str,
+    selector: &crate::release_pipelines::NodeSelector,
+) -> Result<ResolvedSigningTarget, SignError> {
+    let env_team_id = configured_apple_team_id().map_err(SignError::PolicyViolation)?;
+    let selected_name = resolve_signing_node_name_for(state, target_id, selector).await?;
+    reconcile_signing_node_team_id(state, selected_name, env_team_id)
+}
+
+fn reconcile_signing_node_team_id(
+    state: &AppState,
+    selected_name: String,
+    env_team_id: Option<String>,
+) -> Result<ResolvedSigningTarget, SignError> {
     let known = state.node_states.known_roles(&selected_name);
     let advertised_team = match known.apple_signing_team_id.as_deref() {
         Some(raw) => {
@@ -1660,15 +1804,205 @@ impl ApprovedChromiumRelease {
     }
 }
 
-/// Closed union of validated macOS release artifacts that Hub orchestration can sign on `mini`.
+/// Validated release binding for a generic config-driven macOS `.app` ZIP pipeline.
+///
+/// Carries orchestration identity ONLY (`target_id`, `repository`, observed `bundle_id`, optional
+/// helper target IDs, `release_version`, `source_commit`, `expected_input_sha256`). Zero
+/// entitlements, Team IDs, provisioning profiles, or local filesystem paths ever appear here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedGenericAppRelease {
+    target_id: TargetId,
+    repository: String,
+    bundle_id: String,
+    helpers: Vec<SignHelperTarget>,
+    release_version: String,
+    source_commit: String,
+    expected_input_sha256: Sha256Hex,
+}
+
+impl ApprovedGenericAppRelease {
+    /// Validates and constructs a generic macOS `.app` release signing binding.
+    pub fn new(
+        target_id: TargetId,
+        repository: impl Into<String>,
+        bundle_id: impl Into<String>,
+        helpers: Vec<SignHelperTarget>,
+        release_version: impl Into<String>,
+        source_commit: impl Into<String>,
+        expected_input_sha256: Sha256Hex,
+    ) -> Result<Self, SignError> {
+        target_id.validate().map_err(SignError::ValidationFailed)?;
+        let repository = repository.into();
+        if !crate::release_pipelines::is_valid_repository_slug(&repository) {
+            return Err(SignError::ValidationFailed(format!(
+                "invalid repository slug {repository:?}"
+            )));
+        }
+        let bundle_id = bundle_id.into();
+        if !is_valid_bundle_identifier(&bundle_id) {
+            return Err(SignError::ValidationFailed(format!(
+                "invalid bundle_id {bundle_id:?}"
+            )));
+        }
+        let release_version = release_version.into();
+        if !is_valid_release_version(&release_version) {
+            return Err(SignError::ValidationFailed(format!(
+                "release_version {release_version:?} must be a valid semantic version"
+            )));
+        }
+        let source_commit = source_commit.into();
+        if !is_valid_source_commit(&source_commit) {
+            return Err(SignError::ValidationFailed(
+                "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+            ));
+        }
+        Ok(Self {
+            target_id,
+            repository,
+            bundle_id,
+            helpers,
+            release_version,
+            source_commit,
+            expected_input_sha256,
+        })
+    }
+
+    #[must_use]
+    pub const fn target_id(&self) -> &TargetId {
+        &self.target_id
+    }
+
+    #[must_use]
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    #[must_use]
+    pub fn bundle_id(&self) -> &str {
+        &self.bundle_id
+    }
+
+    #[must_use]
+    pub fn helpers(&self) -> &[SignHelperTarget] {
+        &self.helpers
+    }
+
+    #[must_use]
+    pub fn release_version(&self) -> &str {
+        &self.release_version
+    }
+
+    #[must_use]
+    pub fn source_commit(&self) -> &str {
+        &self.source_commit
+    }
+
+    #[must_use]
+    pub const fn expected_input_sha256(&self) -> &Sha256Hex {
+        &self.expected_input_sha256
+    }
+}
+
+/// Validated release binding for a generic config-driven standalone macOS arm64 binary `tar.gz`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedGenericBinaryRelease {
+    target_id: TargetId,
+    repository: String,
+    binary_name: String,
+    identifier: String,
+    source_commit: String,
+    expected_input_sha256: Sha256Hex,
+}
+
+impl ApprovedGenericBinaryRelease {
+    /// Validates and constructs a generic standalone macOS binary release signing binding.
+    pub fn new(
+        target_id: TargetId,
+        repository: impl Into<String>,
+        binary_name: impl Into<String>,
+        identifier: impl Into<String>,
+        source_commit: impl Into<String>,
+        expected_input_sha256: Sha256Hex,
+    ) -> Result<Self, SignError> {
+        target_id.validate().map_err(SignError::ValidationFailed)?;
+        let repository = repository.into();
+        if !crate::release_pipelines::is_valid_repository_slug(&repository) {
+            return Err(SignError::ValidationFailed(format!(
+                "invalid repository slug {repository:?}"
+            )));
+        }
+        let binary_name = binary_name.into();
+        if !is_valid_binary_filename(&binary_name) {
+            return Err(SignError::ValidationFailed(format!(
+                "invalid binary_name {binary_name:?}"
+            )));
+        }
+        let identifier = identifier.into();
+        if !is_valid_bundle_identifier(&identifier) {
+            return Err(SignError::ValidationFailed(format!(
+                "invalid binary identifier {identifier:?}"
+            )));
+        }
+        let source_commit = source_commit.into();
+        if !is_valid_source_commit(&source_commit) {
+            return Err(SignError::ValidationFailed(
+                "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+            ));
+        }
+        Ok(Self {
+            target_id,
+            repository,
+            binary_name,
+            identifier,
+            source_commit,
+            expected_input_sha256,
+        })
+    }
+
+    #[must_use]
+    pub const fn target_id(&self) -> &TargetId {
+        &self.target_id
+    }
+
+    #[must_use]
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    #[must_use]
+    pub fn binary_name(&self) -> &str {
+        &self.binary_name
+    }
+
+    #[must_use]
+    pub fn identifier(&self) -> &str {
+        &self.identifier
+    }
+
+    #[must_use]
+    pub fn source_commit(&self) -> &str {
+        &self.source_commit
+    }
+
+    #[must_use]
+    pub const fn expected_input_sha256(&self) -> &Sha256Hex {
+        &self.expected_input_sha256
+    }
+}
+
+/// Union of validated macOS release artifacts that Hub orchestration can sign.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovedArtifact {
-    /// Approved macOS `.app` bundle ZIP (`AgentStation`; `Commander` is refused until CEF proof).
+    /// Approved built-in macOS `.app` bundle ZIP (`AgentStation`, `Commander`, `OrbitApp`, etc.).
     App(ApprovedRelease),
-    /// Approved standalone macOS arm64 executable `tar.gz` (`DarwinTechnician` `orbit-agent`).
+    /// Approved built-in standalone macOS arm64 executable `tar.gz` (`DarwinTechnician`).
     Binary(ApprovedBinaryRelease),
     /// Approved standalone macOS arm64 Chromium (CEF) runtime `.tar.bz2` -> signed `.zip`.
     Chromium(ApprovedChromiumRelease),
+    /// Config-driven generic macOS `.app` bundle ZIP targeting a local `apple-signing.toml` entry.
+    GenericApp(ApprovedGenericAppRelease),
+    /// Config-driven generic standalone macOS arm64 binary `tar.gz` targeting `apple-signing.toml`.
+    GenericBinary(ApprovedGenericBinaryRelease),
 }
 
 impl From<ApprovedRelease> for ApprovedArtifact {
@@ -1689,24 +2023,40 @@ impl From<ApprovedChromiumRelease> for ApprovedArtifact {
     }
 }
 
+impl From<ApprovedGenericAppRelease> for ApprovedArtifact {
+    fn from(release: ApprovedGenericAppRelease) -> Self {
+        Self::GenericApp(release)
+    }
+}
+
+impl From<ApprovedGenericBinaryRelease> for ApprovedArtifact {
+    fn from(release: ApprovedGenericBinaryRelease) -> Self {
+        Self::GenericBinary(release)
+    }
+}
+
 impl ApprovedArtifact {
     /// Stable policy identifier recorded in Operation inputs, fingerprints, and bindings.
     #[must_use]
-    pub const fn policy_id(&self) -> &'static str {
+    pub fn policy_id(&self) -> &str {
         match self {
             Self::App(release) => release.policy().id,
             Self::Binary(release) => release.policy().id,
             Self::Chromium(release) => release.policy().id,
+            Self::GenericApp(release) => release.target_id().as_str(),
+            Self::GenericBinary(release) => release.target_id().as_str(),
         }
     }
 
-    /// Approved source repository (`hardimpactdev/orbit`).
+    /// Source repository slug (`owner/repo`).
     #[must_use]
-    pub const fn repository(&self) -> &'static str {
+    pub fn repository(&self) -> &str {
         match self {
             Self::App(release) => release.repository(),
             Self::Binary(release) => release.repository(),
             Self::Chromium(release) => release.repository(),
+            Self::GenericApp(release) => release.repository(),
+            Self::GenericBinary(release) => release.repository(),
         }
     }
 
@@ -1715,7 +2065,8 @@ impl ApprovedArtifact {
     pub fn release_version(&self) -> Option<&str> {
         match self {
             Self::App(release) => Some(release.release_version()),
-            Self::Binary(_) | Self::Chromium(_) => None,
+            Self::GenericApp(release) => Some(release.release_version()),
+            Self::Binary(_) | Self::Chromium(_) | Self::GenericBinary(_) => None,
         }
     }
 
@@ -1724,7 +2075,7 @@ impl ApprovedArtifact {
     pub const fn cef_version(&self) -> Option<&'static str> {
         match self {
             Self::Chromium(release) => Some(release.cef_version()),
-            Self::App(_) | Self::Binary(_) => None,
+            Self::App(_) | Self::Binary(_) | Self::GenericApp(_) | Self::GenericBinary(_) => None,
         }
     }
 
@@ -1733,17 +2084,18 @@ impl ApprovedArtifact {
     pub const fn platform(&self) -> Option<&'static str> {
         match self {
             Self::Chromium(release) => Some(release.platform()),
-            Self::App(_) | Self::Binary(_) => None,
+            Self::App(_) | Self::Binary(_) | Self::GenericApp(_) | Self::GenericBinary(_) => None,
         }
     }
 
-    /// Hub-verified signed standalone CEF runtime binding (`Some` for Commander `.app` only,
-    /// `None` for Agent Station, Darwin Technician, and standalone Chromium).
+    /// Hub-verified signed standalone CEF runtime binding (`Some` for Commander `.app` only).
     #[must_use]
     pub const fn signed_cef_runtime(&self) -> Option<&SignedCefRuntimeBinding> {
         match self {
             Self::App(release) => release.signed_cef_runtime(),
-            Self::Binary(_) | Self::Chromium(_) => None,
+            Self::Binary(_) | Self::Chromium(_) | Self::GenericApp(_) | Self::GenericBinary(_) => {
+                None
+            }
         }
     }
 
@@ -1754,6 +2106,8 @@ impl ApprovedArtifact {
             Self::App(release) => release.source_commit(),
             Self::Binary(release) => release.source_commit(),
             Self::Chromium(release) => release.source_commit(),
+            Self::GenericApp(release) => release.source_commit(),
+            Self::GenericBinary(release) => release.source_commit(),
         }
     }
 
@@ -1764,6 +2118,8 @@ impl ApprovedArtifact {
             Self::App(release) => release.expected_input_sha256(),
             Self::Binary(release) => release.expected_input_sha256(),
             Self::Chromium(release) => release.expected_input_sha256(),
+            Self::GenericApp(release) => release.expected_input_sha256(),
+            Self::GenericBinary(release) => release.expected_input_sha256(),
         }
     }
 
@@ -1772,14 +2128,14 @@ impl ApprovedArtifact {
     pub const fn expected_input_bytes(&self) -> Option<u64> {
         match self {
             Self::Chromium(release) => Some(release.expected_input_bytes()),
-            Self::App(_) | Self::Binary(_) => None,
+            Self::App(_) | Self::Binary(_) | Self::GenericApp(_) | Self::GenericBinary(_) => None,
         }
     }
 
     const fn archive_format(&self) -> ArchiveFormat {
         match self {
-            Self::App(_) => ArchiveFormat::Zip,
-            Self::Binary(_) => ArchiveFormat::TarGz,
+            Self::App(_) | Self::GenericApp(_) => ArchiveFormat::Zip,
+            Self::Binary(_) | Self::GenericBinary(_) => ArchiveFormat::TarGz,
             Self::Chromium(_) => ArchiveFormat::TarBz2ToZip,
         }
     }
@@ -1799,6 +2155,10 @@ impl ApprovedArtifact {
             Self::Chromium(release) => match release.target() {
                 ChromiumTarget::CefFrameworkArm64 => RetainedTarget::chromium_cef_arm64(),
             },
+            Self::GenericApp(release) => RetainedTarget::parse(release.target_id().as_str())
+                .expect("validated TargetId is always a valid RetainedTarget"),
+            Self::GenericBinary(release) => RetainedTarget::parse(release.target_id().as_str())
+                .expect("validated TargetId is always a valid RetainedTarget"),
         }
     }
 }
@@ -2646,6 +3006,54 @@ pub fn validate_artifact_request(request: &SignArtifactRequest) -> Result<(), Si
         ApprovedArtifact::Chromium(release) => {
             validate_chromium_release(release)?;
         }
+        ApprovedArtifact::GenericApp(release) => {
+            release
+                .target_id()
+                .validate()
+                .map_err(SignError::ValidationFailed)?;
+            if !crate::release_pipelines::is_valid_repository_slug(release.repository()) {
+                return Err(SignError::ValidationFailed(
+                    "invalid repository slug".into(),
+                ));
+            }
+            if !is_valid_bundle_identifier(release.bundle_id()) {
+                return Err(SignError::ValidationFailed("invalid bundle_id".into()));
+            }
+            if !is_valid_release_version(release.release_version()) {
+                return Err(SignError::ValidationFailed(
+                    "release_version must be a valid semantic version".into(),
+                ));
+            }
+            if !is_valid_source_commit(release.source_commit()) {
+                return Err(SignError::ValidationFailed(
+                    "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+                ));
+            }
+        }
+        ApprovedArtifact::GenericBinary(release) => {
+            release
+                .target_id()
+                .validate()
+                .map_err(SignError::ValidationFailed)?;
+            if !crate::release_pipelines::is_valid_repository_slug(release.repository()) {
+                return Err(SignError::ValidationFailed(
+                    "invalid repository slug".into(),
+                ));
+            }
+            if !is_valid_binary_filename(release.binary_name()) {
+                return Err(SignError::ValidationFailed("invalid binary_name".into()));
+            }
+            if !is_valid_bundle_identifier(release.identifier()) {
+                return Err(SignError::ValidationFailed(
+                    "invalid binary identifier".into(),
+                ));
+            }
+            if !is_valid_source_commit(release.source_commit()) {
+                return Err(SignError::ValidationFailed(
+                    "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
+                ));
+            }
+        }
     }
     validate_idempotency_key(&request.idempotency_key)
 }
@@ -2818,7 +3226,7 @@ where
 {
     let policy = request.release.policy();
     let (signed, _) =
-        sign_artifact_inner(state, caller, request.into(), input, None, timeouts).await?;
+        sign_artifact_inner(state, caller, request.into(), input, None, None, timeouts).await?;
     let SignReceipt::App(receipt) = signed.receipt else {
         return Err(SignError::Internal(
             "app release signing unexpectedly returned a non-app receipt".into(),
@@ -2940,7 +3348,8 @@ pub async fn sign_artifact_with_timeouts<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let (signed, _) = sign_artifact_inner(state, caller, request, input, None, timeouts).await?;
+    let (signed, _) =
+        sign_artifact_inner(state, caller, request, input, None, None, timeouts).await?;
     Ok(signed)
 }
 
@@ -3021,8 +3430,57 @@ pub async fn sign_artifact_retained_with_timeouts<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let (signed, retained) =
-        sign_artifact_inner(state, caller, request, input, Some(storage_root), timeouts).await?;
+    let (signed, retained) = sign_artifact_inner(
+        state,
+        caller,
+        request,
+        input,
+        Some(storage_root),
+        None,
+        timeouts,
+    )
+    .await?;
+    let Some((outcome, retained)) = retained else {
+        return Err(SignError::Internal(
+            "retained signing succeeded without retained artifact metadata".into(),
+        ));
+    };
+    Ok(RetainedSignedArtifact {
+        signed,
+        outcome,
+        retained,
+    })
+}
+
+/// [`sign_artifact_retained_with_timeouts`] routing to the signing node selected by
+/// `(target_id, selector)` via [`resolve_signing_node_for`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "retained generic signing takes explicit target_id, selector, input stream, storage root, and timeouts"
+)]
+pub async fn sign_artifact_retained_with_selector<R>(
+    state: &AppState,
+    caller: &Caller,
+    request: SignArtifactRequest,
+    target_id: &str,
+    selector: &crate::release_pipelines::NodeSelector,
+    input: R,
+    storage_root: &Path,
+    timeouts: SigningTimeouts,
+) -> Result<RetainedSignedArtifact, SignError>
+where
+    R: AsyncRead + Unpin,
+{
+    let (signed, retained) = sign_artifact_inner(
+        state,
+        caller,
+        request,
+        input,
+        Some(storage_root),
+        Some((target_id, selector)),
+        timeouts,
+    )
+    .await?;
     let Some((outcome, retained)) = retained else {
         return Err(SignError::Internal(
             "retained signing succeeded without retained artifact metadata".into(),
@@ -3902,6 +4360,7 @@ async fn sign_artifact_inner<R>(
     request: SignArtifactRequest,
     input: R,
     storage_root: Option<&Path>,
+    node_selector: Option<(&str, &crate::release_pipelines::NodeSelector)>,
     timeouts: SigningTimeouts,
 ) -> Result<
     (
@@ -3944,7 +4403,10 @@ where
         .await;
     }
 
-    let target = resolve_signing_node(state).await?;
+    let target = match node_selector {
+        Some((target_id, selector)) => resolve_signing_node_for(state, target_id, selector).await?,
+        None => resolve_signing_node(state).await?,
+    };
     let signing_node = target.node;
     let signing_team_id = target.team_id;
     let format = request.artifact.archive_format();
@@ -4308,6 +4770,23 @@ fn build_sign_order(
                 output_object,
             })
         }
+        ApprovedArtifact::GenericApp(release) => SignOrder::App(AppSignOrder {
+            bundle: SignBundleTarget::from(release.target_id().clone()),
+            helpers: release.helpers().to_vec(),
+            expected_bundle_id: release.bundle_id().to_owned(),
+            release_version: release.release_version().to_owned(),
+            source_commit: release.source_commit().to_owned(),
+            signed_cef_runtime: None,
+            input,
+            output_object,
+        }),
+        ApprovedArtifact::GenericBinary(release) => SignOrder::Binary(BinarySignOrder {
+            binary: SignBinaryTarget::from(release.target_id().clone()),
+            expected_identifier: release.identifier().to_owned(),
+            source_commit: release.source_commit().to_owned(),
+            input,
+            output_object,
+        }),
     }
 }
 
@@ -4339,6 +4818,29 @@ fn validate_sign_order(artifact: &ApprovedArtifact, order: &SignOrder) -> Result
         (ApprovedArtifact::Binary(release), SignOrder::Binary(binary_order)) => {
             if binary_order.expected_identifier != release.identifier {
                 return Err("signing order identifier does not match approved release".into());
+            }
+            order.validate()
+        }
+        (ApprovedArtifact::GenericApp(release), SignOrder::App(app_order)) => {
+            app_order.validate()?;
+            if app_order.bundle.as_str() != release.target_id().as_str()
+                || app_order.expected_bundle_id != release.bundle_id()
+                || app_order.helpers != release.helpers()
+                || app_order.signed_cef_runtime.is_some()
+            {
+                return Err(
+                    "signing order identity or layout does not match generic app release".into(),
+                );
+            }
+            Ok(())
+        }
+        (ApprovedArtifact::GenericBinary(release), SignOrder::Binary(binary_order)) => {
+            if binary_order.binary.as_str() != release.target_id().as_str()
+                || binary_order.expected_identifier != release.identifier()
+            {
+                return Err(
+                    "signing order identifier does not match generic binary release".into(),
+                );
             }
             order.validate()
         }
@@ -4440,6 +4942,41 @@ fn build_operation_input(
                 "output_object": output_object.as_str(),
             })
         }
+        ApprovedArtifact::GenericApp(release) => {
+            json!({
+                "policy": release.target_id().as_str(),
+                "bundle": release.target_id().as_str(),
+                "bundle_id": release.bundle_id(),
+                "team_id": team_id,
+                "helpers": release.helpers(),
+                "repository": release.repository(),
+                "release_version": release.release_version(),
+                "source_commit": release.source_commit(),
+                "input": {
+                    "object": input_object.as_str(),
+                    "sha256": input_sha256.as_str(),
+                    "bytes": input_bytes,
+                },
+                "output_object": output_object.as_str(),
+            })
+        }
+        ApprovedArtifact::GenericBinary(release) => {
+            json!({
+                "policy": release.target_id().as_str(),
+                "binary": release.target_id().as_str(),
+                "binary_name": release.binary_name(),
+                "identifier": release.identifier(),
+                "team_id": team_id,
+                "repository": release.repository(),
+                "source_commit": release.source_commit(),
+                "input": {
+                    "object": input_object.as_str(),
+                    "sha256": input_sha256.as_str(),
+                    "bytes": input_bytes,
+                },
+                "output_object": output_object.as_str(),
+            })
+        }
     };
     if retention_mode == RetentionMode::Retained
         && let Some(map) = input.as_object_mut()
@@ -4500,6 +5037,32 @@ fn build_operation_summary(
                 "package_root_name": policy.package_root_name(),
                 "framework_name": policy.framework_name(),
                 "identifier": policy.identifier(),
+                "repository": release.repository(),
+                "source_commit": source_commit,
+                "input_sha256": input_sha256,
+                "input_bytes": input_bytes,
+                "receipt": receipt,
+            })
+        }
+        ApprovedArtifact::GenericApp(release) => {
+            json!({
+                "policy": release.target_id().as_str(),
+                "bundle": release.target_id().as_str(),
+                "bundle_id": release.bundle_id(),
+                "repository": release.repository(),
+                "release_version": release.release_version(),
+                "source_commit": source_commit,
+                "input_sha256": input_sha256,
+                "input_bytes": input_bytes,
+                "receipt": receipt,
+            })
+        }
+        ApprovedArtifact::GenericBinary(release) => {
+            json!({
+                "policy": release.target_id().as_str(),
+                "binary": release.target_id().as_str(),
+                "binary_name": release.binary_name(),
+                "identifier": release.identifier(),
                 "repository": release.repository(),
                 "source_commit": source_commit,
                 "input_sha256": input_sha256,
@@ -5053,7 +5616,7 @@ async fn record_pending_retention_commitment(
 fn artifact_not_retained_error(artifact: &ApprovedArtifact, operation: Operation) -> SignError {
     let raw_receipt = operation.result.as_ref().and_then(|res| res.get("receipt"));
     match artifact {
-        ApprovedArtifact::App(_) => {
+        ApprovedArtifact::App(_) | ApprovedArtifact::GenericApp(_) => {
             let receipt = raw_receipt
                 .and_then(|val| serde_json::from_value::<AppSignReceipt>(val.clone()).ok())
                 .map(Box::new);
@@ -5062,7 +5625,7 @@ fn artifact_not_retained_error(artifact: &ApprovedArtifact, operation: Operation
                 receipt,
             }
         }
-        ApprovedArtifact::Binary(_) => {
+        ApprovedArtifact::Binary(_) | ApprovedArtifact::GenericBinary(_) => {
             let receipt = raw_receipt
                 .and_then(|val| serde_json::from_value::<BinarySignReceipt>(val.clone()).ok())
                 .map(Box::new);
@@ -5145,7 +5708,10 @@ fn validate_operation_input(
                 ));
             }
         }
-        ApprovedArtifact::App(_) | ApprovedArtifact::Binary(_) => {
+        ApprovedArtifact::App(_)
+        | ApprovedArtifact::Binary(_)
+        | ApprovedArtifact::GenericApp(_)
+        | ApprovedArtifact::GenericBinary(_) => {
             if stored_source_commit != artifact.source_commit() {
                 return Err(bad(
                     "stored Operation input source_commit does not match request".into(),
@@ -5233,6 +5799,34 @@ fn validate_operation_input(
             {
                 return Err(bad(
                     "stored Operation input chromium metadata does not match request".into(),
+                ));
+            }
+        }
+        ApprovedArtifact::GenericApp(release) => {
+            let stored_helpers: Vec<SignHelperTarget> = inp
+                .get("helpers")
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .ok_or_else(|| {
+                    bad("stored Operation input helpers field is missing or invalid".into())
+                })?;
+            if inp.get("bundle").and_then(Value::as_str) != Some(release.target_id().as_str())
+                || inp.get("bundle_id").and_then(Value::as_str) != Some(release.bundle_id())
+                || stored_helpers != release.helpers()
+                || inp.get("release_version").and_then(Value::as_str)
+                    != Some(release.release_version())
+            {
+                return Err(bad(
+                    "stored Operation input generic app metadata does not match request".into(),
+                ));
+            }
+        }
+        ApprovedArtifact::GenericBinary(release) => {
+            if inp.get("binary").and_then(Value::as_str) != Some(release.target_id().as_str())
+                || inp.get("binary_name").and_then(Value::as_str) != Some(release.binary_name())
+                || inp.get("identifier").and_then(Value::as_str) != Some(release.identifier())
+            {
+                return Err(bad(
+                    "stored Operation input generic binary metadata does not match request".into(),
                 ));
             }
         }
@@ -5362,6 +5956,25 @@ fn validate_retained_operation_and_result(
             {
                 return Err(bad(
                     "settled Operation chromium metadata does not match policy".into(),
+                ));
+            }
+        }
+        ApprovedArtifact::GenericApp(release) => {
+            if res.get("release_version").and_then(Value::as_str) != Some(release.release_version())
+            {
+                return Err(bad(
+                    "settled Operation release_version does not match request".into(),
+                ));
+            }
+            validate_signed_cef_json_field(res, None, "settled Operation").map_err(bad)?;
+        }
+        ApprovedArtifact::GenericBinary(release) => {
+            if res.get("binary").and_then(Value::as_str) != Some(release.target_id().as_str())
+                || res.get("binary_name").and_then(Value::as_str) != Some(release.binary_name())
+                || res.get("identifier").and_then(Value::as_str) != Some(release.identifier())
+            {
+                return Err(bad(
+                    "settled Operation generic binary metadata does not match policy".into(),
                 ));
             }
         }
@@ -5689,7 +6302,8 @@ fn validate_receipt_fields(
                 APP_RECEIPT_FIELDS
             }
         }
-        ApprovedArtifact::Binary(_) => BINARY_RECEIPT_FIELDS,
+        ApprovedArtifact::GenericApp(_) => APP_RECEIPT_FIELDS,
+        ApprovedArtifact::Binary(_) | ApprovedArtifact::GenericBinary(_) => BINARY_RECEIPT_FIELDS,
         ApprovedArtifact::Chromium(_) => CHROMIUM_RECEIPT_FIELDS,
     };
     for key in map.keys() {
@@ -5785,6 +6399,50 @@ fn validate_receipt_fields(
                 )
                 .map_err(bad)?;
             Ok(SignReceipt::Chromium(receipt))
+        }
+        ApprovedArtifact::GenericApp(release) => {
+            validate_signed_cef_json_field(map, None, "signing receipt").map_err(bad)?;
+            let receipt: AppSignReceipt = serde_json::from_value(raw.clone())
+                .map_err(|err| bad(format!("invalid signing receipt: {err}")))?;
+
+            let synthetic_order = AppSignOrder {
+                bundle: SignBundleTarget::from(release.target_id().clone()),
+                helpers: release.helpers().to_vec(),
+                expected_bundle_id: release.bundle_id().to_owned(),
+                release_version: release.release_version().to_owned(),
+                source_commit: release.source_commit().to_owned(),
+                signed_cef_runtime: None,
+                input: InputArchive {
+                    object: expected_output_object.clone(),
+                    sha256: release.expected_input_sha256().clone(),
+                    bytes: 1,
+                },
+                output_object: expected_output_object.clone(),
+            };
+            receipt
+                .validate_against(&synthetic_order, expected_out_bucket, expected_team_id)
+                .map_err(bad)?;
+            Ok(SignReceipt::App(receipt))
+        }
+        ApprovedArtifact::GenericBinary(release) => {
+            let receipt: BinarySignReceipt = serde_json::from_value(raw.clone())
+                .map_err(|err| bad(format!("invalid binary signing receipt: {err}")))?;
+
+            let synthetic_order = BinarySignOrder {
+                binary: SignBinaryTarget::from(release.target_id().clone()),
+                expected_identifier: release.identifier().to_owned(),
+                source_commit: release.source_commit().to_owned(),
+                input: InputArchive {
+                    object: expected_output_object.clone(),
+                    sha256: release.expected_input_sha256().clone(),
+                    bytes: 1,
+                },
+                output_object: expected_output_object.clone(),
+            };
+            receipt
+                .validate_against(&synthetic_order, expected_out_bucket, expected_team_id)
+                .map_err(bad)?;
+            Ok(SignReceipt::Binary(receipt))
         }
     }
 }
@@ -5917,6 +6575,58 @@ fn artifact_fingerprint(
                 input_bytes,
             };
             serde_json::to_vec(&payload).expect("chromium signing fingerprint payload serializes")
+        }
+        ApprovedArtifact::GenericApp(release) => {
+            #[derive(Serialize)]
+            struct GenericAppRequestFingerprint<'a> {
+                scope: &'a str,
+                policy: &'a str,
+                bundle: &'a str,
+                bundle_id: &'a str,
+                repository: &'a str,
+                release_version: &'a str,
+                source_commit: &'a str,
+                input_sha256: &'a str,
+                input_bytes: u64,
+            }
+            let payload = GenericAppRequestFingerprint {
+                scope: action::MACOS_APP_SIGN,
+                policy: release.target_id().as_str(),
+                bundle: release.target_id().as_str(),
+                bundle_id: release.bundle_id(),
+                repository: release.repository(),
+                release_version: release.release_version(),
+                source_commit: release.source_commit(),
+                input_sha256,
+                input_bytes,
+            };
+            serde_json::to_vec(&payload)
+                .expect("generic app signing fingerprint payload serializes")
+        }
+        ApprovedArtifact::GenericBinary(release) => {
+            #[derive(Serialize)]
+            struct GenericBinaryRequestFingerprint<'a> {
+                scope: &'a str,
+                policy: &'a str,
+                binary: &'a str,
+                identifier: &'a str,
+                repository: &'a str,
+                source_commit: &'a str,
+                input_sha256: &'a str,
+                input_bytes: u64,
+            }
+            let payload = GenericBinaryRequestFingerprint {
+                scope: action::MACOS_APP_SIGN,
+                policy: release.target_id().as_str(),
+                binary: release.target_id().as_str(),
+                identifier: release.identifier(),
+                repository: release.repository(),
+                source_commit: release.source_commit(),
+                input_sha256,
+                input_bytes,
+            };
+            serde_json::to_vec(&payload)
+                .expect("generic binary signing fingerprint payload serializes")
         }
     };
     HEXLOWER.encode(&Sha256::digest(&encoded))

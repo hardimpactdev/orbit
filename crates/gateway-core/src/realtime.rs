@@ -723,6 +723,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 agent: n.agent != 0,
                 settings: Default::default(),
                 offline_since,
+                tags: Vec::new(),
             };
             let newest = state.node_states.newest(&n.name);
             let items = converge::items(

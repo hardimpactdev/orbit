@@ -4,7 +4,7 @@
 #
 #   Orbit.app/Contents/
 #   ├── Info.plist            dev.hardimpact.orbit, OrbitAppCommit, LSUIElement, LSMultipleInstancesProhibited
-#   ├── MacOS/OrbitApp        thin arm64 Swift release executable
+#   ├── MacOS/Orbit           thin arm64 Swift release executable
 #   └── Resources/Orbit.icns  macOS app icon
 #
 # Usage:
@@ -16,7 +16,7 @@
 #     [--zip <archive.zip>]
 #
 # Never runs `codesign` or `security`, guarantees no `Contents/_CodeSignature`, normalizes Unix
-# permissions (`0755` dirs + `Contents/MacOS/OrbitApp`, `0644` all other files), and packages
+# permissions (`0755` dirs + `Contents/MacOS/Orbit`, `0644` all other files), and packages
 # resource-fork-free ZIPs via `ditto -c -k --keepParent --norsrc --noextattr --noacl`.
 set -euo pipefail
 
@@ -26,7 +26,7 @@ SWIFT_BIN="${ORBIT_SWIFT_BIN:-swift}"
 
 BUNDLE_NAME="Orbit.app"
 BUNDLE_ID="dev.hardimpact.orbit"
-EXECUTABLE_NAME="OrbitApp"
+EXECUTABLE_NAME="Orbit"
 ICON_NAME="Orbit"
 ICON_SOURCE="$APP_DIR/Resources/Orbit.icns"
 
@@ -218,7 +218,7 @@ FORBIDDEN_EXEC_SCRIPT_SUFFIXES = (
 )
 REQUIRED_FILES = (
     "Contents/Info.plist",
-    "Contents/MacOS/OrbitApp",
+    "Contents/MacOS/Orbit",
     "Contents/Resources/Orbit.icns",
 )
 
@@ -291,9 +291,9 @@ def walk(dir_bytes, rel_prefix):
                 macos_children.append(name)
             with open(full_bytes, "rb") as f:
                 hdr = f.read(4096)
-                if rel == "Contents/MacOS/OrbitApp":
+                if rel == "Contents/MacOS/Orbit":
                     if not is_arm64_macho(hdr):
-                        fail("Contents/MacOS/OrbitApp is not a thin arm64 Mach-O binary")
+                        fail("Contents/MacOS/Orbit is not a thin arm64 Mach-O binary")
                 else:
                     if rel.startswith("Contents/MacOS/"):
                         fail(f"unexpected file in Contents/MacOS: {rel}")
@@ -318,7 +318,7 @@ walk(os.fsencode(app_root), "")
 for required in REQUIRED_FILES:
     if required not in files_seen:
         fail(f"required file missing from unsigned bundle: {required}")
-if macos_children != ["OrbitApp"]:
+if macos_children != ["Orbit"]:
     fail(f"unexpected Contents/MacOS entries (0-helper policy): {macos_children}")
 
 plist_path = os.path.join(app_root, "Contents/Info.plist")
@@ -329,7 +329,7 @@ expect = {
     "CFBundleIdentifier": want_bundle_id,
     "CFBundleName": "Orbit",
     "CFBundleDisplayName": "Orbit",
-    "CFBundleExecutable": "OrbitApp",
+    "CFBundleExecutable": "Orbit",
     "CFBundleIconFile": "Orbit",
     "CFBundlePackageType": "APPL",
     "CFBundleShortVersionString": want_version,
@@ -351,7 +351,7 @@ for key in info:
 
 for d in dirs:
     os.chmod(d, 0o755)
-os.chmod(os.path.join(app_root, "Contents/MacOS/OrbitApp"), 0o755)
+os.chmod(os.path.join(app_root, "Contents/MacOS/Orbit"), 0o755)
 for f in non_exec_files:
     os.chmod(f, 0o644)
 PY
@@ -382,7 +382,7 @@ import sys, zipfile
 zip_path = sys.argv[1]
 required = {
     "Orbit.app/Contents/Info.plist",
-    "Orbit.app/Contents/MacOS/OrbitApp",
+    "Orbit.app/Contents/MacOS/Orbit",
     "Orbit.app/Contents/Resources/Orbit.icns",
 }
 with zipfile.ZipFile(zip_path, "r") as zf:

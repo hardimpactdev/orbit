@@ -12,9 +12,11 @@
 //! All failures are logged and audited best-effort; this module NEVER returns an error or pauses
 //! Gateway, Fleet, Signing, or Polar automation.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use chrono::Utc;
+use orbit_gateway_core::release_pipelines::{PipelineStorage, render_archive_filename};
 use orbit_gateway_core::release_storage::{
     ArtifactKey, PruneOptions, PublishOutcome, PublishRequest, config, http_client,
     publish_artifact, run_prune_with_config,
@@ -60,6 +62,17 @@ pub(crate) fn product_artifact(
     }
 }
 
+/// Resolves `(ArtifactKey, archive_filename, max_releases)` from a configured
+/// [`PipelineStorage`] and 40-hex `source_commit`, safely rendering `{commit}`.
+pub(crate) fn pipeline_storage_artifact(
+    storage: &PipelineStorage,
+    source_commit: &str,
+) -> Result<(ArtifactKey, String, Option<usize>), String> {
+    let key = storage.parsed_artifact_key()?;
+    let filename = render_archive_filename(&storage.archive_filename, source_commit)?;
+    Ok((key, filename, storage.max_releases))
+}
+
 /// Error-isolated post-signing hook: publishes the verified retained artifact to UpCloud S3 when
 /// configured, and always enforces max-`N` retention pruning on S3 (when configured) and Hub local
 /// retained signing disk.
@@ -77,6 +90,39 @@ pub(crate) async fn publish_and_prune_after_signing(
     expected_bytes: u64,
     signing_operation_id: Uuid,
     metadata: Value,
+) {
+    publish_and_prune_after_signing_with_retention(
+        storage_root,
+        artifact_key,
+        revision,
+        archive_filename,
+        archive_path,
+        expected_sha256,
+        expected_bytes,
+        signing_operation_id,
+        metadata,
+        None,
+    )
+    .await;
+}
+
+/// Same as [`publish_and_prune_after_signing`] with an optional per-artifact `max_releases`
+/// retention override from a [`PipelineStorage`] config row.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-signing hook takes verified artifact coordinates and optional per-pipeline retention directly from signing outcome"
+)]
+pub(crate) async fn publish_and_prune_after_signing_with_retention(
+    storage_root: &Path,
+    artifact_key: ArtifactKey,
+    revision: &str,
+    archive_filename: &str,
+    archive_path: &Path,
+    expected_sha256: &str,
+    expected_bytes: u64,
+    signing_operation_id: Uuid,
+    metadata: Value,
+    max_releases_override: Option<usize>,
 ) {
     let artifact_key_str = artifact_key.as_str();
     let op_id_str = signing_operation_id.to_string();
@@ -194,6 +240,10 @@ pub(crate) async fn publish_and_prune_after_signing(
     }
 
     // Always run max-N retention prune (S3 when configured + Hub local retained disk always).
+    let mut max_releases_by_artifact = BTreeMap::new();
+    if let Some(limit) = max_releases_override {
+        max_releases_by_artifact.insert(artifact_key_str.clone(), limit.max(1));
+    }
     let report = run_prune_with_config(
         storage_cfg.as_ref(),
         http_opt.as_ref(),
@@ -201,6 +251,7 @@ pub(crate) async fn publish_and_prune_after_signing(
             local_storage_root: Some(storage_root),
             artifact_keys: Some(vec![artifact_key.clone()]),
             newly_published: Some((artifact_key, revision.to_owned())),
+            max_releases_by_artifact,
             ..PruneOptions::default()
         },
     )

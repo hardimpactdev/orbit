@@ -423,6 +423,10 @@ mod tests {
             action::INSTANCE_CHECK,
             Ok(json!({
                 "exit_code": 1, "project_exit_code": 0, "output": "project TOKEN=synthetic",
+                "objective_results": [
+                    {"id": "lint", "status": "passed", "exit_code": 0, "seconds": 0.1,
+                     "output": "lint TOKEN=synthetic"}
+                ],
                 "deliverables": [
                     {"id": "test", "command": commands[0].command, "status": "passed",
                      "exit_code": 0, "seconds": 1.0, "output": "tests TOKEN=synthetic"},
@@ -435,6 +439,7 @@ mod tests {
         let checked: Checked = serde_json::from_value(result.output).unwrap();
         assert!(checked.answers(&commands));
         assert_eq!(checked.output, "project TOKEN=[REDACTED]");
+        assert_eq!(checked.objective_results[0].output, "lint TOKEN=[REDACTED]");
         assert_eq!(checked.deliverables[0].output, "tests TOKEN=[REDACTED]");
         assert_eq!(checked.deliverables[1].output, "format TOKEN=[REDACTED]");
     }

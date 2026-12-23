@@ -37,6 +37,7 @@ use orbit_gateway_core::{
     locks::{Key, ResourceKind},
     macos_signing,
     operations::{self, JobError},
+    release_pipelines::{self, NodeSelector, PipelineKind},
     release_storage::{
         ArtifactKey, DEFAULT_PRESIGN_TTL_SECS, PruneOptions, PublicationRecord, ReleaseManifest,
         ReleaseStorageConfig, config as storage_config, http_client, run_prune_with_config,
@@ -45,10 +46,13 @@ use orbit_gateway_core::{
 use orbit_proto::{
     action,
     macos_app_install::{
-        AppInstallOrder, AppInstallReceipt, ApprovedMacApp, MacAppInstallScope,
+        AppInstallOrder, AppInstallReceipt, AppInstallTarget, ApprovedMacApp, MacAppInstallScope,
         is_valid_public_download_host, is_valid_release_version, redact_download_url,
     },
-    macos_signing::{SignedCefRuntimeBinding, is_valid_source_commit},
+    macos_signing::{
+        MACOS_APP_INSTALL_CAPABILITY, SignedCefRuntimeBinding, is_valid_bundle_identifier,
+        is_valid_source_commit,
+    },
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -209,10 +213,125 @@ impl SingleFlightCoalescer {
 /// Process-wide single-flight coalescing state for [`spawn_reconcile`].
 static RECONCILE_COALESCER: SingleFlightCoalescer = SingleFlightCoalescer::new();
 
+#[derive(Debug, Clone)]
+struct ManagedAppSpec {
+    target_id: String,
+    builtin: Option<ApprovedMacApp>,
+    artifact_key: ArtifactKey,
+    signing_bundle_wire: String,
+    signing_node_selector: NodeSelector,
+    scope: MacAppInstallScope,
+    node_selector: NodeSelector,
+    restart_if_running: bool,
+}
+
+impl ManagedAppSpec {
+    fn from_builtin(app: ApprovedMacApp) -> Self {
+        Self {
+            target_id: app.slug().to_owned(),
+            builtin: Some(app),
+            artifact_key: artifact_key_for(app),
+            signing_bundle_wire: signing_bundle_wire_for(app).to_owned(),
+            signing_node_selector: NodeSelector::default(),
+            scope: MacAppInstallScope::Applications,
+            node_selector: NodeSelector::default(),
+            restart_if_running: app == ApprovedMacApp::Station,
+        }
+    }
+
+    fn is_station(&self) -> bool {
+        self.builtin == Some(ApprovedMacApp::Station)
+    }
+
+    fn allows_cef_runtime(&self) -> bool {
+        self.builtin.is_some_and(ApprovedMacApp::allows_cef_runtime)
+    }
+}
+
+async fn load_managed_apps(errors: &mut Vec<String>) -> Vec<ManagedAppSpec> {
+    let mut specs: Vec<ManagedAppSpec> = MANAGED_APPS
+        .iter()
+        .copied()
+        .map(ManagedAppSpec::from_builtin)
+        .collect();
+
+    let records = match release_pipelines::list_enabled_release_pipelines().await {
+        Ok(records) => records,
+        Err(err) => {
+            errors.push(format!(
+                "load release_pipelines for macOS app auto-delivery: {err}"
+            ));
+            return specs;
+        }
+    };
+
+    for record in records {
+        let pipeline = record.pipeline;
+        if pipeline.kind != PipelineKind::MacosApp {
+            continue;
+        }
+        let Some(delivery) = pipeline.delivery else {
+            continue;
+        };
+        let target_id = delivery.target_id.as_str().to_owned();
+        if !delivery.enabled {
+            // Allow a config row with the same target_id to disable a built-in app's delivery.
+            specs.retain(|spec| spec.target_id != target_id);
+            continue;
+        }
+        let Some(storage) = pipeline.storage else {
+            continue;
+        };
+        let Ok(artifact_key) = storage.parsed_artifact_key() else {
+            continue;
+        };
+        let builtin = ApprovedMacApp::from_slug(&target_id);
+        let signing_node_selector = pipeline
+            .signing
+            .as_ref()
+            .map(|s| s.node_selector.clone())
+            .unwrap_or_default();
+        let signing_bundle_wire = pipeline
+            .signing
+            .as_ref()
+            .map(|s| s.target_id.as_str().to_owned())
+            .or_else(|| builtin.map(|b| signing_bundle_wire_for(b).to_owned()))
+            .unwrap_or_else(|| target_id.clone());
+        let configured = ManagedAppSpec {
+            target_id: target_id.clone(),
+            builtin,
+            artifact_key,
+            signing_bundle_wire,
+            signing_node_selector,
+            scope: delivery.scope,
+            node_selector: delivery.node_selector,
+            restart_if_running: delivery.restart_if_running,
+        };
+        if let Some(existing) = specs.iter_mut().find(|s| s.target_id == target_id) {
+            *existing = configured;
+        } else {
+            specs.push(configured);
+        }
+    }
+
+    specs
+}
+
+fn idempotency_key_for_id(app_id: &str, node_name: &str, commit: &str) -> String {
+    format!("auto:app-install:{app_id}:{node_name}:{commit}")
+}
+
 /// Deterministic Hub idempotency key for one `(app, node, commit)` delivery.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "typed wrapper retained for existing built-in tests"
+    )
+)]
 #[must_use]
 pub(crate) fn idempotency_key(app: ApprovedMacApp, node_name: &str, commit: &str) -> String {
-    format!("auto:app-install:{}:{node_name}:{commit}", app.slug())
+    idempotency_key_for_id(app.slug(), node_name, commit)
 }
 
 /// Exclusive in-process lock key for one `(node, app)` delivery pass.
@@ -266,10 +385,11 @@ pub(crate) struct ReconcileReport {
     pub skipped_paused: Vec<String>,
     pub errors: Vec<String>,
     pub apps: BTreeMap<ApprovedMacApp, AppReconcileReport>,
+    pub pipelines: BTreeMap<String, AppReconcileReport>,
 }
 
 impl ReconcileReport {
-    fn merge_app(&mut self, app: ApprovedMacApp, app_report: AppReconcileReport) {
+    fn merge_spec(&mut self, spec: &ManagedAppSpec, app_report: AppReconcileReport) {
         if self.target_revision.is_none() {
             self.target_revision = app_report.target_revision.clone();
         }
@@ -294,7 +414,10 @@ impl ReconcileReport {
         self.skipped_paused
             .extend(app_report.skipped_paused.iter().cloned());
         self.errors.extend(app_report.errors.iter().cloned());
-        self.apps.insert(app, app_report);
+        if let Some(builtin) = spec.builtin {
+            self.apps.insert(builtin, app_report.clone());
+        }
+        self.pipelines.insert(spec.target_id.clone(), app_report);
     }
 }
 
@@ -442,6 +565,29 @@ pub(crate) fn spawn_reconcile_with_force(
     });
 }
 
+async fn resolve_expected_team_id_for_spec(
+    gateway: &AppState,
+    spec: &ManagedAppSpec,
+) -> Result<String, String> {
+    match macos_signing::resolve_signing_node_for(
+        gateway,
+        &spec.signing_bundle_wire,
+        &spec.signing_node_selector,
+    )
+    .await
+    {
+        Ok(resolved) => Ok(resolved.team_id),
+        Err(err)
+            if spec.builtin.is_some()
+                && spec.signing_node_selector.is_empty()
+                && matches!(err, macos_signing::SignError::NodeUnavailable { .. }) =>
+        {
+            macos_signing::resolve_signing_team_id(gateway).await
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// Runs one complete, strictly error-isolated macOS app auto-delivery reconciliation pass.
 ///
 /// Never returns an error. It pauses automatic rollout (`mac_install_failed`) only after a terminal
@@ -496,23 +642,23 @@ pub(crate) async fn reconcile_with_options(
         return report;
     };
 
-    // 2. Reconcile each approved macOS app (`Commander`, `Station`) independently so a missing
-    //    publication or failure on one app never blocks delivery of the other.
+    // 2. Reconcile built-in Orbit apps + enabled configured `release_pipelines` apps independently
+    //    so a missing publication or failure on one app never blocks delivery of any other.
+    let managed_apps = load_managed_apps(&mut report.errors).await;
     let mut http: Option<reqwest::Client> = None;
-    let mut eligible_nodes: Option<Vec<String>> = None;
-    let mut expected_team_id: Option<String> = None;
+    let mut eligible_nodes: Option<Vec<db::Node>> = None;
     let mut shifted_artifact_keys: Vec<ArtifactKey> = Vec::new();
 
-    for &app in MANAGED_APPS {
-        let artifact_key = artifact_key_for(app);
+    for spec in &managed_apps {
+        let artifact_key = spec.artifact_key.clone();
         let mut app_report = AppReconcileReport::default();
 
-        let target = match target_publication(gateway, app, &artifact_key).await {
+        let target = match target_publication(gateway, spec).await {
             Ok(target) => target,
             Err(msg) => {
-                tracing::warn!(app = app.slug(), error = %msg, "skipping macOS app auto-delivery");
+                tracing::warn!(app = %spec.target_id, error = %msg, "skipping macOS app auto-delivery");
                 app_report.errors.push(msg);
-                report.merge_app(app, app_report);
+                report.merge_spec(spec, app_report);
                 continue;
             }
         };
@@ -521,19 +667,18 @@ pub(crate) async fn reconcile_with_options(
             promoted_meta,
         }) = target
         else {
-            report.merge_app(app, app_report);
+            report.merge_spec(spec, app_report);
             continue;
         };
 
         if !is_valid_source_commit(&latest.revision) {
             let msg = format!(
                 "latest {} publication revision {:?} is not a 40-hex commit SHA",
-                app.slug(),
-                latest.revision
+                spec.target_id, latest.revision
             );
-            tracing::warn!(app = app.slug(), error = %msg, "skipping macOS app auto-delivery");
+            tracing::warn!(app = %spec.target_id, error = %msg, "skipping macOS app auto-delivery");
             app_report.errors.push(msg);
-            report.merge_app(app, app_report);
+            report.merge_spec(spec, app_report);
             continue;
         }
 
@@ -542,19 +687,18 @@ pub(crate) async fn reconcile_with_options(
             Ok(_) => {
                 let msg = format!(
                     "{} publication s3_prefix {:?} disagrees with canonical layout",
-                    app.slug(),
-                    latest.s3_prefix
+                    spec.target_id, latest.s3_prefix
                 );
-                tracing::warn!(app = app.slug(), error = %msg, "skipping macOS app auto-delivery");
+                tracing::warn!(app = %spec.target_id, error = %msg, "skipping macOS app auto-delivery");
                 app_report.errors.push(msg);
-                report.merge_app(app, app_report);
+                report.merge_spec(spec, app_report);
                 continue;
             }
             Err(err) => {
-                let msg = format!("invalid {} publication object paths: {err}", app.slug());
-                tracing::warn!(app = app.slug(), error = %msg, "skipping macOS app auto-delivery");
+                let msg = format!("invalid {} publication object paths: {err}", spec.target_id);
+                tracing::warn!(app = %spec.target_id, error = %msg, "skipping macOS app auto-delivery");
                 app_report.errors.push(msg);
-                report.merge_app(app, app_report);
+                report.merge_spec(spec, app_report);
                 continue;
             }
         };
@@ -569,20 +713,20 @@ pub(crate) async fn reconcile_with_options(
                     let msg = format!("build hardened S3 HTTP client: {err}");
                     tracing::warn!(error = %msg, "skipping macOS app auto-delivery");
                     app_report.errors.push(msg);
-                    report.merge_app(app, app_report);
+                    report.merge_spec(spec, app_report);
                     return report;
                 }
             },
         };
 
         // A promoted Station takes its metadata from the verified signing run; otherwise resolve
-        // the signed bundle release_version (and optional CEF binding for Commander) from the local
-        // signing operation (or S3 manifest.json fallback on a fresh Hub).
+        // the signed bundle bundle_id + release_version (and optional CEF binding for Commander)
+        // from the local signing operation (or S3 manifest.json fallback on a fresh Hub).
         let meta = match promoted_meta {
             Some(meta) => Some(meta),
             None => {
                 resolve_app_metadata(
-                    app,
+                    spec,
                     &storage_cfg,
                     http_ref,
                     &latest,
@@ -595,21 +739,17 @@ pub(crate) async fn reconcile_with_options(
         let Some(meta) = meta else {
             let msg = format!(
                 "could not resolve verified release_version for {} commit {}",
-                app.slug(),
-                latest.revision
+                spec.target_id, latest.revision
             );
-            tracing::warn!(app = app.slug(), error = %msg, "skipping macOS app auto-delivery");
+            tracing::warn!(app = %spec.target_id, error = %msg, "skipping macOS app auto-delivery");
             app_report.errors.push(msg);
-            report.merge_app(app, app_report);
+            report.merge_spec(spec, app_report);
             continue;
         };
 
-        // 3. Discover eligible enrolled macOS nodes once per reconcile pass (online, Darwin/macOS,
-        //    managed post-baseline agent). Older agents that predate `ApprovedMacApp::Station`
-        //    reject `app = "station"` cleanly with `validation.failed`, enter the 3-attempt/15m
-        //    backoff without blocking Commander, and converge automatically once `fleet.rs` rolls
-        //    out the updated Darwin Technician build.
-        let nodes = match eligible_nodes.as_deref() {
+        // 3. Discover eligible enrolled macOS nodes once per reconcile pass, then filter by this
+        //    app's advertised `app_install_targets` and `node_selector.{names, tags}`.
+        let all_nodes = match eligible_nodes.as_deref() {
             Some(nodes) => nodes,
             None => match discover_eligible_macos_nodes(gateway).await {
                 Ok(nodes) => eligible_nodes.insert(nodes).as_slice(),
@@ -617,50 +757,49 @@ pub(crate) async fn reconcile_with_options(
                     let msg = format!("list enrolled nodes for macOS app auto-delivery: {err}");
                     tracing::warn!(error = %msg, "skipping macOS app auto-delivery");
                     app_report.errors.push(msg);
-                    report.merge_app(app, app_report);
+                    report.merge_spec(spec, app_report);
                     return report;
                 }
             },
         };
+        let target_nodes: Vec<&db::Node> = all_nodes
+            .iter()
+            .filter(|node| node_matches_app_spec(gateway, node, spec))
+            .collect();
 
-        if nodes.is_empty() {
-            report.merge_app(app, app_report);
+        if target_nodes.is_empty() {
+            report.merge_spec(spec, app_report);
             continue;
         }
 
-        // Resolve the trusted Apple Team ID BEFORE claiming locks, presigning S3 URLs, or
-        // iterating target nodes so a transient startup/restart race (before the signing Mac
-        // reports NodeState) skips cleanly without mutating delivery rows or tripping backoff.
-        let team_id = match expected_team_id.as_deref() {
-            Some(team_id) => team_id,
-            None => match orbit_gateway_core::macos_signing::resolve_signing_team_id(gateway).await
-            {
-                Ok(team_id) => expected_team_id.insert(team_id).as_str(),
-                Err(err) => {
-                    let msg =
-                        format!("macOS app delivery waiting for Apple Team ID readiness: {err}");
-                    tracing::warn!(
-                        app = app.slug(),
-                        error = %msg,
-                        "skipping macOS app auto-delivery"
-                    );
-                    app_report.errors.push(msg);
-                    report.merge_app(app, app_report);
-                    continue;
-                }
-            },
+        // Resolve the trusted Apple Team ID per pipeline BEFORE claiming locks, presigning S3
+        // URLs, or iterating target nodes so multi-signer fleets with distinct Team IDs route
+        // accurately and transient startup/restart races skip cleanly.
+        let team_id = match resolve_expected_team_id_for_spec(gateway, spec).await {
+            Ok(team_id) => team_id,
+            Err(err) => {
+                let msg = format!("macOS app delivery waiting for Apple Team ID readiness: {err}");
+                tracing::warn!(
+                    app = %spec.target_id,
+                    error = %msg,
+                    "skipping macOS app auto-delivery"
+                );
+                app_report.errors.push(msg);
+                report.merge_spec(spec, app_report);
+                continue;
+            }
         };
 
         let mut pins_shifted = false;
-        for node_name in nodes {
+        for node in target_nodes {
             let shifted = reconcile_node(
                 gateway,
                 &storage_cfg,
                 http_ref,
                 &allowed_host,
-                team_id,
-                app,
-                node_name,
+                &team_id,
+                spec,
+                &node.name,
                 &latest,
                 &paths.archive_key,
                 &meta,
@@ -674,7 +813,7 @@ pub(crate) async fn reconcile_with_options(
         if pins_shifted {
             shifted_artifact_keys.push(artifact_key);
         }
-        report.merge_app(app, app_report);
+        report.merge_spec(spec, app_report);
     }
 
     // 4. Best-effort retention prune if any node's installed/previous pins shifted.
@@ -716,13 +855,12 @@ struct Target {
 /// active publication. Commander and Orbit keep their independent latest-publication delivery.
 async fn target_publication(
     gateway: &AppState,
-    app: ApprovedMacApp,
-    artifact_key: &ArtifactKey,
+    spec: &ManagedAppSpec,
 ) -> Result<Option<Target>, String> {
     // The macOS Station destination is retired separately (7D-10); until then a Hub that has never
     // promoted keeps its latest-publication delivery here, exactly as before. Under a promotion only
     // the promoted entry is delivered, and an unreadable promotion delivers nothing.
-    if app == ApprovedMacApp::Station {
+    if spec.is_station() {
         match promoted::darwin_station().await {
             Ok(Some(entry)) => return promoted_station(gateway, &entry).await.map(Some),
             Ok(None) => {}
@@ -734,9 +872,9 @@ async fn target_publication(
             }
         }
     }
-    let latest = storage_config::list_active_publications(&artifact_key.as_str())
+    let latest = storage_config::list_active_publications(&spec.artifact_key.as_str())
         .await
-        .map_err(|err| format!("list active {} publications: {err}", app.slug()))?
+        .map_err(|err| format!("list active {} publications: {err}", spec.target_id))?
         .into_iter()
         .next();
     Ok(latest.map(|publication| Target {
@@ -799,7 +937,8 @@ async fn promoted_station(
             "the published archive is not the Mini-signed output of its signing Operation".into(),
         ));
     }
-    let meta = extract_meta_from_json(ApprovedMacApp::Station, &operation.input)
+    let station_spec = ManagedAppSpec::from_builtin(ApprovedMacApp::Station);
+    let meta = extract_meta_from_json(&station_spec, &operation.input)
         .ok_or_else(|| refused("the signing Operation has no valid release_version".into()))?;
     Ok(Target {
         publication,
@@ -815,7 +954,7 @@ struct AppReleaseMeta {
 }
 
 async fn resolve_app_metadata(
-    app: ApprovedMacApp,
+    spec: &ManagedAppSpec,
     storage_cfg: &ReleaseStorageConfig,
     http: &reqwest::Client,
     publication: &PublicationRecord,
@@ -826,7 +965,7 @@ async fn resolve_app_metadata(
     if let Some(op_id_str) = publication.signing_operation_id.as_deref()
         && let Ok(op_id) = Uuid::parse_str(op_id_str)
         && let Ok(Some(op)) = db::get_operation(op_id).await
-        && let Some(meta) = extract_meta_from_json(app, &op.input)
+        && let Some(meta) = extract_meta_from_json(spec, &op.input)
     {
         return Some(meta);
     }
@@ -837,19 +976,20 @@ async fn resolve_app_metadata(
          FROM operations
          WHERE kind = ?1
            AND status = 'succeeded'
-           AND json_extract(params, '$.bundle') = ?2
-           AND json_extract(params, '$.source_commit') = ?3
+           AND json_extract(params, '$.bundle') IN (?2, ?3)
+           AND json_extract(params, '$.source_commit') = ?4
          ORDER BY rowid DESC
          LIMIT 1",
     ) && let Ok(Some(row)) = q
         .bind(action::MACOS_APP_SIGN)
-        .bind(signing_bundle_wire_for(app))
+        .bind(&spec.signing_bundle_wire)
+        .bind(&spec.target_id)
         .bind(&publication.revision)
         .select_one()
         .await
         && let Ok(params_raw) = row.try_get::<String>(0)
         && let Ok(params) = serde_json::from_str::<Value>(&params_raw)
-        && let Some(meta) = extract_meta_from_json(app, &params)
+        && let Some(meta) = extract_meta_from_json(spec, &params)
     {
         return Some(meta);
     }
@@ -861,7 +1001,7 @@ async fn resolve_app_metadata(
             && let Ok(manifest) = serde_json::from_slice::<ReleaseManifest>(&raw)
             && manifest.revision == publication.revision
             && manifest.archive_sha256 == publication.archive_sha256
-            && let Some(meta) = extract_meta_from_json(app, &manifest.metadata)
+            && let Some(meta) = extract_meta_from_json(spec, &manifest.metadata)
         {
             return Some(meta);
         }
@@ -870,7 +1010,7 @@ async fn resolve_app_metadata(
     None
 }
 
-fn extract_meta_from_json(app: ApprovedMacApp, value: &Value) -> Option<AppReleaseMeta> {
+fn extract_meta_from_json(spec: &ManagedAppSpec, value: &Value) -> Option<AppReleaseMeta> {
     let release_version = value
         .get("release_version")
         .and_then(Value::as_str)
@@ -878,7 +1018,7 @@ fn extract_meta_from_json(app: ApprovedMacApp, value: &Value) -> Option<AppRelea
         .to_owned();
     let expected_cef_runtime = match value.get("signed_cef_runtime") {
         Some(v) if !v.is_null() => {
-            if !app.allows_cef_runtime() {
+            if !spec.allows_cef_runtime() {
                 return None;
             }
             let parsed: SignedCefRuntimeBinding = serde_json::from_value(v.clone()).ok()?;
@@ -887,35 +1027,66 @@ fn extract_meta_from_json(app: ApprovedMacApp, value: &Value) -> Option<AppRelea
         }
         _ => None,
     };
-    // Older publication manifests omitted the ID and used the primary identity.
-    let bundle_id = match value.get("bundle_id") {
-        None => app.bundle_id(),
-        Some(value) => value
+    let bundle_id = match (spec.builtin, value.get("bundle_id")) {
+        // Older built-in publication manifests omitted the ID and used the primary identity.
+        (Some(app), None) => app.bundle_id().to_owned(),
+        (Some(app), Some(v)) => v
             .as_str()
-            .filter(|id| app.bundle().accepts_bundle_id(id))?,
+            .filter(|id| app.bundle().accepts_bundle_id(id))?
+            .to_owned(),
+        (None, Some(v)) => v
+            .as_str()
+            .filter(|id| is_valid_bundle_identifier(id))?
+            .to_owned(),
+        (None, None) => return None,
     };
     Some(AppReleaseMeta {
-        bundle_id: bundle_id.to_owned(),
+        bundle_id,
         release_version,
         expected_cef_runtime,
     })
 }
 
-async fn discover_eligible_macos_nodes(gateway: &AppState) -> db::Result<Vec<String>> {
+async fn discover_eligible_macos_nodes(gateway: &AppState) -> db::Result<Vec<db::Node>> {
     let nodes = db::list_nodes(None, i64::MAX as usize).await?;
-    let mut eligible: Vec<String> = nodes
+    let mut eligible: Vec<db::Node> = nodes
         .into_iter()
         .filter(|node| is_eligible_macos_node(gateway, node))
-        .map(|node| node.name)
         .collect();
     let signing_node = orbit_gateway_core::macos_signing::signing_node_hint(gateway);
     let canary_nodes = fleet::configured_canary_mac_nodes();
     eligible.sort_by(|a, b| {
-        fleet::macos_node_priority(a, &canary_nodes, signing_node.as_deref()).cmp(
-            &fleet::macos_node_priority(b, &canary_nodes, signing_node.as_deref()),
+        fleet::macos_node_priority(&a.name, &canary_nodes, signing_node.as_deref()).cmp(
+            &fleet::macos_node_priority(&b.name, &canary_nodes, signing_node.as_deref()),
         )
     });
     Ok(eligible)
+}
+
+fn node_matches_app_spec(gateway: &AppState, node: &db::Node, spec: &ManagedAppSpec) -> bool {
+    let known = gateway.node_states.known_roles(&node.name);
+    if !spec.node_selector.matches(node, &known) {
+        return false;
+    }
+    if spec.builtin.is_some() {
+        // For legacy built-in apps, tolerate older agents that have not populated
+        // `app_install_targets` yet during rolling deploy; once populated, require opt-in.
+        if known.app_install_targets.is_empty() {
+            true
+        } else {
+            known.supports(MACOS_APP_INSTALL_CAPABILITY)
+                && known
+                    .app_install_targets
+                    .iter()
+                    .any(|t| t == &spec.target_id)
+        }
+    } else {
+        known.supports(MACOS_APP_INSTALL_CAPABILITY)
+            && known
+                .app_install_targets
+                .iter()
+                .any(|t| t == &spec.target_id)
+    }
 }
 
 fn is_eligible_macos_node(gateway: &AppState, node: &db::Node) -> bool {
@@ -941,7 +1112,7 @@ async fn reconcile_node(
     http: &reqwest::Client,
     allowed_host: &str,
     expected_team_id: &str,
-    app: ApprovedMacApp,
+    spec: &ManagedAppSpec,
     node_name: &str,
     latest: &PublicationRecord,
     archive_key: &str,
@@ -949,9 +1120,9 @@ async fn reconcile_node(
     options: &ReconcileOptions<'_>,
     report: &mut AppReconcileReport,
 ) -> bool {
-    let app_id = app.slug();
+    let app_id = spec.target_id.as_str();
     let commit = latest.revision.as_str();
-    let idemp_key = idempotency_key(app, node_name, commit);
+    let idemp_key = idempotency_key_for_id(app_id, node_name, commit);
     let delivery_lock = delivery_lock_key(node_name, app_id);
 
     // Load existing ledger row.
@@ -1083,7 +1254,7 @@ async fn reconcile_node(
     //     a Station build until an operator resumes, including later nodes of this same pass,
     //     forced passes and retries after the delivery backoff. Settling a finished Operation
     //     above still runs. Commander delivery stays independent of the pause.
-    if app == ApprovedMacApp::Station {
+    if spec.is_station() {
         match automation::mac_install_paused().await {
             Ok(false) => {}
             Ok(true) => {
@@ -1231,8 +1402,24 @@ async fn reconcile_node(
         }
     };
 
+    let Some(app_target) = AppInstallTarget::parse(app_id) else {
+        drop(claim);
+        let redacted =
+            redact_delivery_error(&format!("invalid macOS app install target_id {app_id:?}"));
+        let _ = macos_app_deliveries::mark_failed(
+            node_name,
+            app_id,
+            commit,
+            None,
+            &redacted,
+            options.current_time(),
+        )
+        .await;
+        report.failed.push((node_name.to_owned(), redacted));
+        return false;
+    };
     let order = AppInstallOrder {
-        app: app.into(),
+        app: app_target,
         source_commit: commit.to_owned(),
         release_version: meta.release_version.clone(),
         download_url: presigned_url.to_string(),
@@ -1242,8 +1429,8 @@ async fn reconcile_node(
         expected_bundle_id: meta.bundle_id.clone(),
         expected_team_id: expected_team_id.to_owned(),
         expected_cef_runtime: meta.expected_cef_runtime.clone(),
-        install_scope: MacAppInstallScope::Applications,
-        restart_if_running: app == ApprovedMacApp::Station,
+        install_scope: spec.scope,
+        restart_if_running: spec.restart_if_running,
     };
     if let Err(err) = order.validate() {
         drop(claim);
@@ -1269,14 +1456,14 @@ async fn reconcile_node(
         "release_version": meta.release_version,
         "expected_archive_sha256": latest.archive_sha256,
         "expected_archive_bytes": latest.archive_bytes,
-        "install_scope": MacAppInstallScope::Applications.as_str(),
+        "install_scope": spec.scope.as_str(),
         "idempotency_key": idemp_key,
     });
     let fingerprint = format!("{app_id}:{node_name}:{commit}:{}", latest.archive_sha256);
 
     let admitted = db::transaction(async |_| {
         // Fence a pause written by a concurrent failure since the check above.
-        if app == ApprovedMacApp::Station && automation::mac_install_paused().await? {
+        if spec.is_station() && automation::mac_install_paused().await? {
             return Ok(None);
         }
         if let Some(existing_rec) =
@@ -1518,7 +1705,10 @@ async fn reconcile_node(
                 }),
             )
             .await;
-            if pauses_fleet_rollout(app, error_code) {
+            if spec
+                .builtin
+                .is_some_and(|app| pauses_fleet_rollout(app, error_code))
+            {
                 match db::transaction(async |_| {
                     automation::pause_mac_install(node_name, commit, error_code).await
                 })

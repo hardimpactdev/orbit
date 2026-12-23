@@ -54,7 +54,7 @@ Use `objectives` to keep a checklist in one implementation session and one integ
 | `position` | Unique positive integer. Gaps are allowed. |
 | `title` | Nonblank outcome to assess. |
 | `area` | Optional descriptive label. It has no effect on routing. |
-| `verify_command` | Command to display. Orbit does not execute it. |
+| `verify_command` | Command to run in the task Instance on every [candidate check](/concepts/tasks#ordered-objectives). |
 | `directory` | Optional working directory for a command, relative to the repository. Use `.` for the root. Absolute paths and parent segments are invalid. |
 | `verify_note` | Instructions for the independent reviewer. |
 | `checked` | Starts false. Only an accepted delivery can mark the objective checked. |

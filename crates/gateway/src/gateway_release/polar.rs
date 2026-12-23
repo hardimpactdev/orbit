@@ -306,10 +306,10 @@ impl PolarOperationInput {
         candidate: &VerifiedCiSigningInput,
         target_agent_sha: Option<String>,
     ) -> Result<Self, String> {
-        if candidate.product != SigningProduct::CommanderIos {
+        if candidate.product != Some(SigningProduct::CommanderIos) {
             return Err(format!(
                 "expected SigningProduct::CommanderIos candidate, got {}",
-                candidate.product.id()
+                candidate.pipeline_id
             ));
         }
         let release_id = release_id_for_commit(&candidate.source_commit).ok_or_else(|| {
@@ -622,7 +622,7 @@ where
         state.clear();
     };
 
-    let candidate = match &inspection.commander_ios {
+    let candidate = match inspection.commander_ios() {
         ProductDiscovery::None => {
             clear_debounce();
             return Ok(PolarReconcileOutcome::Idle);

@@ -3,8 +3,8 @@ import Foundation
 import Security
 
 /// Outcome of verifying a bundled `orbit-agent` executable against Orbit's closed
-/// Apple Developer ID Application signing policy (`ApprovedBinary::DarwinTechnician`).
-enum TechnicianSignatureResult: Equatable, Sendable {
+/// Apple Developer ID Application signing policy.
+enum AgentSignatureResult: Equatable, Sendable {
     case valid
     case invalid(String)
 }
@@ -27,7 +27,7 @@ enum CodesignRunError: Error, Equatable, Sendable {
 /// Enforces the exact macOS Developer ID Application code-signature policy from
 /// `crates/agent-tools/src/agent_install/macos_signature.rs` before registering a bundled
 /// `orbit-agent` LaunchDaemon via `SMAppService`.
-enum TechnicianSignatureVerifier {
+enum AgentSignatureVerifier {
     /// Exact macOS `codesign` binary path (never resolved from `PATH`).
     static let codesignPath = "/usr/bin/codesign"
     static let expectedIdentifier = "dev.hardimpact.orbit-agent"
@@ -121,8 +121,8 @@ enum TechnicianSignatureVerifier {
     }
 
     /// Verifies that `binaryPath` is a regular non-symlink file carrying a valid Apple Developer ID
-    /// Application signature matching Orbit's Darwin Technician signing policy.
-    static func verify(binaryPath: String) -> TechnicianSignatureResult {
+    /// Application signature matching the Orbit Agent signing policy.
+    static func verify(binaryPath: String) -> AgentSignatureResult {
         guard isRegularNonSymlinkFile(binaryPath) else {
             return .invalid("The bundled orbit-agent binary is missing or not a regular file.")
         }
@@ -141,7 +141,7 @@ enum TechnicianSignatureVerifier {
         binaryPath: String,
         trustedTeamID: String,
         run: ([String]) -> Result<CodesignOutput, CodesignRunError>
-    ) -> TechnicianSignatureResult {
+    ) -> AgentSignatureResult {
         guard isValidTeamID(trustedTeamID) else {
             return .invalid("Trusted Apple Team ID must be 10 uppercase ASCII alphanumeric characters.")
         }
@@ -221,7 +221,7 @@ enum TechnicianSignatureVerifier {
         _ details: String,
         expectedIdentifier: String = expectedIdentifier,
         trustedTeamID: String
-    ) -> TechnicianSignatureResult {
+    ) -> AgentSignatureResult {
         guard isValidTeamID(trustedTeamID) else {
             return .invalid("Trusted Apple Team ID must be 10 uppercase ASCII alphanumeric characters.")
         }
@@ -384,7 +384,7 @@ enum TechnicianSignatureVerifier {
     static func verifyDesignatedRequirement(
         _ output: String,
         expected: String
-    ) -> TechnicianSignatureResult {
+    ) -> AgentSignatureResult {
         let prefix = "designated => "
         let lines = splitLines(output).compactMap { raw -> String? in
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -404,7 +404,7 @@ enum TechnicianSignatureVerifier {
         return .valid
     }
 
-    static func verifyNoEntitlements(_ stdout: String) -> TechnicianSignatureResult {
+    static func verifyNoEntitlements(_ stdout: String) -> AgentSignatureResult {
         var scalars = stdout.unicodeScalars[...]
         while scalars.first == "\u{FEFF}" {
             scalars.removeFirst()

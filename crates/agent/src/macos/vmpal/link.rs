@@ -26,7 +26,7 @@ use orbit_proto::vm_link::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
@@ -65,6 +65,8 @@ struct State {
     /// The open link that owns each Instance's observation: its generation and what closes it.
     current: HashMap<u64, (u64, CancellationToken)>,
     generation: u64,
+    /// Separate from node-state notifications so a relay never consumes the observer's wakeup.
+    ready: HashMap<u64, watch::Sender<Option<Ipv4Addr>>>,
     listeners: HashMap<u64, AbortHandle>,
 }
 
@@ -113,6 +115,24 @@ impl Links {
     /// What each Instance's link last said, for the node state.
     pub(crate) fn observations(&self) -> BTreeMap<u64, VmObservation> {
         self.shared.lock().observations.clone()
+    }
+
+    /// The current link's ready address. Even a disconnect followed immediately by
+    /// the same address changes the watch version, invalidating the old flows.
+    pub(super) fn ready_address(&self, instance: u64) -> watch::Receiver<Option<Ipv4Addr>> {
+        self.shared
+            .lock()
+            .ready
+            .entry(instance)
+            .or_default()
+            .subscribe()
+    }
+
+    #[cfg(test)]
+    pub(super) fn report(&self, instance: u64, ip: Option<Ipv4Addr>, ready: bool) {
+        let current = self.shared.lock().current.get(&instance).map(|(id, _)| *id);
+        let generation = current.unwrap_or_else(|| self.shared.open(instance).0);
+        self.shared.status(instance, generation, ip, ready);
     }
 
     /// Listens on the socket of Instance `instance`, owned by `owner` (the account VMPal runs as) when there is one,
@@ -169,6 +189,9 @@ impl Links {
             }
             if let Some((_, link)) = state.current.remove(&instance) {
                 link.cancel();
+            }
+            if let Some(ready) = state.ready.remove(&instance) {
+                ready.send_replace(None);
             }
             state.observations.remove(&instance).is_some()
         };
@@ -251,7 +274,17 @@ impl Shared {
 
     /// Sets Instance `instance`'s observation to `observed` and publishes a change.
     fn observe(state: &mut State, instance: u64, observed: VmObservation) -> bool {
-        state.observations.insert(instance, observed.clone()) != Some(observed)
+        if state.observations.get(&instance) == Some(&observed) {
+            return false;
+        }
+        let ready = observed.running && observed.remote_control == RemoteControlStatus::Ready;
+        state
+            .ready
+            .entry(instance)
+            .or_default()
+            .send_replace(observed.ip.filter(|_| ready));
+        state.observations.insert(instance, observed);
+        true
     }
 
     /// A link of `instance` said hello: it becomes the Instance's current link, and the one it replaces closes.
@@ -371,7 +404,15 @@ async fn serve<S: AsyncRead + AsyncWrite>(stream: S, instance: u64, shared: &Sha
             return "no hello".into();
         }
     }
+    // Aborting a listener drops its link futures without letting follow return.
+    struct OpenLink<'a>(&'a Shared, u64, u64);
+    impl Drop for OpenLink<'_> {
+        fn drop(&mut self) {
+            self.0.closed(self.1, self.2);
+        }
+    }
     let (generation, replaced) = shared.open(instance);
+    let _link = OpenLink(shared, instance, generation);
     let reason = follow(
         &mut frames,
         &mut writer,
@@ -381,7 +422,6 @@ async fn serve<S: AsyncRead + AsyncWrite>(stream: S, instance: u64, shared: &Sha
         &replaced,
     )
     .await;
-    shared.closed(instance, generation);
     tracing::debug!(instance, generation, %reason, "the VM link closed");
     reason
 }
@@ -504,6 +544,37 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn udp_relay_only_tracks_the_current_ready_link() {
+        let links = Links::unused();
+        let mut address = links.ready_address(7);
+        let (first, _) = links.shared.open(7);
+        links.shared.status(7, first, Some(GUEST_IP), false);
+        assert_eq!(*address.borrow_and_update(), None);
+        links.shared.status(7, first, Some(GUEST_IP), true);
+        assert_eq!(*address.borrow_and_update(), Some(GUEST_IP));
+        links.shared.status(7, first, Some(GUEST_IP), true);
+        assert!(!address.has_changed().unwrap());
+        links.shared.status(7, first, None, true);
+        assert_eq!(*address.borrow_and_update(), None);
+        links.shared.status(7, first, Some(GUEST_IP), true);
+        address.mark_unchanged();
+        let (second, _) = links.shared.open(7);
+        links.shared.status(7, second, Some(GUEST_IP), true);
+        assert!(
+            address.has_changed().unwrap(),
+            "replacement invalidates the first binding"
+        );
+        assert_eq!(*address.borrow_and_update(), Some(GUEST_IP));
+        links.shared.closed(7, first);
+        assert!(!address.has_changed().unwrap());
+        links.shared.status(7, second, Some(GUEST_IP), false);
+        assert_eq!(*address.borrow_and_update(), None);
+        links.shared.status(7, second, Some(GUEST_IP), true);
+        links.shared.closed(7, second);
+        assert_eq!(*address.borrow_and_update(), None);
     }
 
     #[tokio::test]

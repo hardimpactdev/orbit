@@ -1,4 +1,4 @@
-//! `instance.check`: the Project's `task_check` command, run in the task clone with `vmpal exec --cwd`, as the stages of
+//! `instance.check`: Project and objective commands, run in the task clone with `vmpal exec --cwd`, as the stages of
 //! [`task_check::check`], the same as the Linux executor (`executor/instance/check.rs`).
 //!
 //! Each step is its own `vmpal exec` in the guest account: the folders' physical paths, a hardened Git status of the
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use orbit_agent::task_check::{self, Checkout, Steps};
 use orbit_proto::ActionError;
-use orbit_proto::instance_check::{Check, Commit, MergeRound, TIMEOUT};
+use orbit_proto::instance_check::{Check, Commit, MergeRound};
 use serde_json::{Value, json};
 
 use super::git::parse;
@@ -37,7 +37,7 @@ fi
 exit "$rc"
 "#;
 
-/// `$1` is the application folder and `$2` the Project command. The command's combined output goes to a private file
+/// `$1` is the resolved folder and `$2` the command. The command's combined output goes to a private file
 /// whose last 16 KiB the launcher prints, so a command that closes or floods its output cannot hide the status; the
 /// command's status goes to standard error, and the launcher exits 0. The command's `PATH` adds the guest account's tool
 /// folders and Homebrew's, as the host's user `PATH` does.
@@ -59,7 +59,7 @@ printf '%s\n' "$code" >&2
 fn exec_failed() -> ActionError {
     ActionError::coded(
         "instance.exec_failed",
-        "Could not run the Project check in the Instance.",
+        "Could not run the task check in the Instance.",
     )
 }
 
@@ -78,7 +78,7 @@ fn vmpal_failed(step: &'static str, output: &CmdOutput) -> Option<ActionError> {
     );
     Some(ActionError::coded(
         "instance.exec_failed",
-        "VMPal timed out or could not run the Project check in the Instance.",
+        "VMPal timed out or could not run the task check in the Instance.",
     ))
 }
 
@@ -159,11 +159,12 @@ impl TaskClone<'_> {
         step: &'static str,
         folder: &str,
         command: &str,
+        timeout: Duration,
     ) -> Result<(i64, Vec<u8>), ActionError> {
         let argv = ["/bin/bash", "-ec", RUN_BODY, "orbit-check", folder, command];
         let output = self
             .guest
-            .exec(argv.map(str::to_owned).into(), TIMEOUT)
+            .exec(argv.map(str::to_owned).into(), timeout)
             .map_err(|error| {
                 tracing::warn!(%step, error = %orbit_redact::redact_tail(&error, 3), "vmpal exec did not run");
                 exec_failed()
@@ -228,8 +229,13 @@ impl Steps for TaskClone<'_> {
         Ok(true)
     }
 
-    fn run(&self, folder: &str, command: &str) -> Result<(i64, Vec<u8>), ActionError> {
-        self.command("run", folder, command)
+    fn run(
+        &self,
+        folder: &str,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<(i64, Vec<u8>), ActionError> {
+        self.command("run", folder, command, timeout)
     }
 
     fn run_limited(
@@ -253,7 +259,8 @@ impl Steps for TaskClone<'_> {
     }
 
     fn report_file(&self) -> Result<Option<String>, ActionError> {
-        let (code, raw) = self.command("report_file", "/", task_check::REPORT_FILE)?;
+        let (code, raw) =
+            self.command("report_file", "/", task_check::REPORT_FILE, SCRIPT_TIMEOUT)?;
         Ok(task_check::report_path(code, raw))
     }
 
@@ -275,7 +282,9 @@ impl Steps for TaskClone<'_> {
                 task_check::quoted(path),
                 raw.len()
             );
-            let (code, encoded) = self.command("read_report", "/", &command).ok()?;
+            let (code, encoded) = self
+                .command("read_report", "/", &command, SCRIPT_TIMEOUT)
+                .ok()?;
             if code != 0 {
                 return None;
             }
@@ -295,6 +304,7 @@ impl Steps for TaskClone<'_> {
             "remove_report",
             "/",
             &format!("/bin/rm -rf -- {}", task_check::quoted(path)),
+            SCRIPT_TIMEOUT,
         );
     }
 }
@@ -789,14 +799,15 @@ printf '{"status":"passed","exit_code":0,%20000s"steps":[{"group":"rust","step":
     }
 
     #[test]
-    fn a_125_never_repeats_a_project_command_or_deliverable() {
+    fn a_125_never_repeats_a_project_command_objective_or_deliverable() {
         let guest = LocalGuest::new();
         let head = guest.repository();
         let mut value = order(&head, Some("cat version"));
+        value["objectives"] = json!([{"id": "verify", "command": "echo objective"}]);
         value["deliverables"] = json!([{
             "id": "test", "directory": "app", "command": "echo delivered", "covered": false
         }]);
-        for command in ["cat version", "echo delivered"] {
+        for command in ["cat version", "echo objective", "echo delivered"] {
             let host = Stopped::new(&guest, command, &[Some(125)], "");
             assert_eq!(
                 host.check(&value).unwrap_err().code(),

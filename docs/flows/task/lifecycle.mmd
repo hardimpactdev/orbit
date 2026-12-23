@@ -127,7 +127,7 @@ sequenceDiagram
     %%> - For each role, the Gateway checks the task override (`task:model-set`), the Project default (`task_models`), the Hub default (`task-models:update`), then the built-in default. The built-in default uses `claudeAgent` with `claude-opus-5-5` at `medium` effort for the implementer and `high` for the reviewer.
     %%> - The Gateway freezes each selection when it builds the turn request. Later changes apply to the next turn.
     I-->>G: Delivery receipt<br/>candidate commit
-    %%> - Send all ordered objectives in one prompt. Display objective commands without running them. Require one evidence entry per saved ID on delivery, including on recovery. Missing, duplicate or unknown IDs make the receipt unusable.
+    %%> - Send all ordered objectives in one prompt. Require one evidence entry per saved ID on delivery, including on recovery. Missing, duplicate or unknown IDs make the receipt unusable.
     alt delivery names the recorded starting commit outside a merge or fix-up round
       G->>D: End the turn and flag turn_failed<br/>nothing changed · no handoff or Project check
       %%> The message includes a short, single-line summary from the receipt. This also applies after a review or a nudge. The Instance can park and waits for `task:start` to resend the turn.
@@ -140,7 +140,12 @@ sequenceDiagram
       G->>I: Back to the implementer<br/>reason · last findings · failed check counted
     else a new commit or no recorded starting commit
       G->>I: Check the delivered commit<br/>tasks.check · one instance.check order
-      %%> - Verify the clean checkout, branch and commit. Run the Project check if configured. Keep its own exit code and report.
+      %%> - Recovery preflight only verifies the checkout. Verify the clean checkout, branch, commit and any merge ancestry. Run the Project check if configured. Keep its own exit code and report.
+      loop Saved objective commands in position order, including checked items
+        I->>I: Resolve the directory inside the workspace and run once
+        %%> - Skip notes. Reject symlink escapes. Check for checkout drift after each command. Continue after ordinary nonzero exits, including a failed Project check.
+        %%> - Any failure fails the check. A timeout, launch error or missing, mismatched or inconsistent result cannot pass.
+      end
       opt Project check passed or absent
         loop Current work's command deliverables in declared order until a failure
           I->>I: Run in the declared directory and verify the checkout again
@@ -149,19 +154,20 @@ sequenceDiagram
         end
       end
       I-->>G: Project result and one result per requested command ID
-      G->>D: Save check metadata without output
+      G->>D: Save check metadata and objective results once<br/>ID · status · exit code · bounded redacted output · seconds
+      %%> - Reuse the same order on interrupted delivery. Keep raw logs out of the report.
       alt Missing, duplicate or unknown result
         G->>D: Record a check error and flag check_failed
       else Project report declares a setup failure
         G->>D: Keep the check for setup recovery<br/>no repair turn
       else Second consecutive failure on the same commit or three failed repairs
         G->>D: Flag check_failed and stop
-      else Project check or command deliverable failed
+      else Project check, objective or command deliverable failed
         G->>I: Repair turn with failing command ID when applicable and redacted output tail
-        %%> - Keep the commit, exit code and named Project steps when available. Start no review.
+        %%> - Include the objective results, commit, exit code and named Project steps when available. Start no review.
       else Check passed
         G->>I: Read-only reviewer turn<br/>checked diff and verified observations
-        %%> - Include the Project result, named steps when available and each command's ID, command, status, exit code and duration. Each redacted deliverable tail has at most 40 lines of 160 characters. A resend keeps the saved prompt. A review rebuilt from the stored check has no output tails.
+        %%> - Include the Project result, named steps when available and each command's ID, command, status, exit code and duration. Each redacted deliverable tail has at most 40 lines of 160 characters. A resend keeps the saved prompt. A review rebuilt from the stored check keeps the objective results and omits the Project and deliverable output tails.
         %%> Each fix-up starts a fresh conversation. Retries keep the round and its evidence. Recovery replaces an unrestricted conversation before sending work and ignores superseded replies.
         %%> The reviewer pages through changed files, patches and committed file contents with `orbit_review_read`. The task base, current round and last rejection define the available comparisons. Only `orbit_review_receipt` can submit a structured verdict for the handoff and exact HEAD. Shell commands, file changes and delegation are denied. Unsupported review access flags `turn_failed`. A temporary Agent outage keeps the pending dispatch and its automatic retry.
         I-->>G: Review receipt<br/>verdict on the checked commit

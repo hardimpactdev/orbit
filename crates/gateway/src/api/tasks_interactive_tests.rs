@@ -3125,6 +3125,7 @@ impl orbit_agent::task_check::Steps for LocalGitSteps {
         &self,
         _folder: &str,
         _command: &str,
+        _timeout: std::time::Duration,
     ) -> Result<(i64, Vec<u8>), orbit_proto::ActionError> {
         self.commands_run.fetch_add(1, Ordering::SeqCst);
         Ok((0, b"ok\n".to_vec()))
@@ -3134,9 +3135,9 @@ impl orbit_agent::task_check::Steps for LocalGitSteps {
         &self,
         folder: &str,
         command: &str,
-        _: std::time::Duration,
+        limit: std::time::Duration,
     ) -> Result<orbit_agent::task_check::TimedRun, orbit_proto::ActionError> {
-        let (code, output) = self.run(folder, command)?;
+        let (code, output) = self.run(folder, command, limit)?;
         Ok(orbit_agent::task_check::TimedRun::Exited(code, output))
     }
 }

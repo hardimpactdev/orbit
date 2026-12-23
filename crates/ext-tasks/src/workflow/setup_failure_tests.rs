@@ -25,6 +25,7 @@ fn setup_report() -> CheckReport {
 
 fn setup_failure() -> Checked {
     Checked {
+        objective_results: vec![],
         project_exit_code: None,
         deliverables: Vec::new(),
         exit_code: 2,
@@ -35,6 +36,7 @@ fn setup_failure() -> Checked {
 
 fn failure(exit_code: i64, output: &str) -> Checked {
     Checked {
+        objective_results: vec![],
         project_exit_code: None,
         deliverables: Vec::new(),
         exit_code,
@@ -60,6 +62,7 @@ pub(super) async fn settle(task: i64, checked: Checked) -> Option<Refusal> {
     ))))
     .await
     .unwrap()
+    .0
 }
 
 async fn saved(task: i64) -> Workflow {
@@ -225,6 +228,7 @@ async fn setup_failure_raw_exit_2_without_report_stays_check_failure(_app: Appli
     let mut lying = setup_report();
     lying.exit_code = 1;
     let result = Checked {
+        objective_results: vec![],
         project_exit_code: None,
         deliverables: Vec::new(),
         exit_code: 2,

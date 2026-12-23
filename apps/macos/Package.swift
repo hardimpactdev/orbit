@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS("27.0")],
     products: [
         .library(name: "OrbitCore", targets: ["OrbitCore"]),
-        .executable(name: "OrbitApp", targets: ["OrbitApp"]),
+        .executable(name: "Orbit", targets: ["Orbit"]),
     ],
     targets: [
         .target(
@@ -14,11 +14,11 @@ let package = Package(
             path: "Sources/OrbitCore"
         ),
         .executableTarget(
-            name: "OrbitApp",
+            name: "Orbit",
             dependencies: [
                 "OrbitCore",
             ],
-            path: "Sources/OrbitApp"
+            path: "Sources/Orbit"
         ),
         .testTarget(
             name: "OrbitCoreTests",
@@ -26,9 +26,9 @@ let package = Package(
             path: "Tests/OrbitCoreTests"
         ),
         .testTarget(
-            name: "OrbitAppTests",
-            dependencies: ["OrbitApp"],
-            path: "Tests/OrbitAppTests"
+            name: "OrbitTests",
+            dependencies: ["Orbit"],
+            path: "Tests/OrbitTests"
         ),
     ]
 )

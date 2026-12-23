@@ -103,6 +103,20 @@ pub async fn set_settings(node: &str, settings: &orbit_proto::RoleSettings) -> R
     Ok(())
 }
 
+/// Updates a node's validated lowercase tags JSON array and publishes a realtime update.
+pub async fn set_tags(node: &str, tags: &[String]) -> Result<()> {
+    let normalized = crate::release_pipelines::validate_node_tags(tags)
+        .map_err(|err| laravel::Error::msg(err.to_string()))?;
+    let raw = serde_json::to_string(&normalized)
+        .map_err(|e| laravel::Error::msg(format!("serialize node tags: {e}")))?;
+    sql("UPDATE nodes SET tags = ?2 WHERE name = ?1")?
+        .bind(node)
+        .bind(&raw)
+        .statement()
+        .await?;
+    realtime::updated(Record::Node(node)).await
+}
+
 /// Whether any Operation on the node is still running.
 pub async fn has_running_operation(node: &str) -> Result<bool> {
     Ok(

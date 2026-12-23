@@ -2561,14 +2561,14 @@ jobs:
                   for name in names
                   if name.startswith(macos_prefix) and not name.endswith("/")
               }
-              if macos_entries != {"OrbitApp"}:
+              if macos_entries != {"Orbit"}:
                   raise SystemExit(
-                      f"{zip_name}: expected exact Contents/MacOS entries ['OrbitApp'], got {sorted(macos_entries)}"
+                      f"{zip_name}: expected exact Contents/MacOS entries ['Orbit'], got {sorted(macos_entries)}"
                   )
               info = plistlib.loads(zf.read("Orbit.app/Contents/Info.plist"))
               if (
                   info.get("CFBundleIdentifier") != "dev.hardimpact.orbit"
-                  or info.get("CFBundleExecutable") != "OrbitApp"
+                  or info.get("CFBundleExecutable") != "Orbit"
                   or info.get("CFBundlePackageType") != "APPL"
                   or info.get("CFBundleShortVersionString") != version
                   or info.get("OrbitAppCommit") != sha

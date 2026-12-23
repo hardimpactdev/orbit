@@ -3,7 +3,7 @@ sequenceDiagram
   participant M as macOS guest
   participant R as Remote Control
   participant T as Host Technician
-  Note over R: Serve viewers on TCP 3780 independently of the state link
+  Note over R: Serve viewers on TCP and UDP 3780 independently of the state link
   M-->>R: Read instance.json and watch for changes
   opt Missing or invalid Instance ID
     Note over R: Wait for a valid file without opening a link
@@ -15,7 +15,19 @@ sequenceDiagram
       R->>T: hello with Instance ID and version 1
       Note over T: Accept the matching Instance and mark it running
       R->>T: status with IPv4 address or null and helper readiness
+      Note over T: End UDP flows on link replacement or a change in address or readiness
       loop While connected
+        opt Active private route and ready guest with a shared-network address
+          T->>T: Check the running clone address with VMPal and renew the check while ready
+          alt Current match and host bridge available
+            Note over T: Bound the number and idle time of flows and apply TCP peer admission
+            T->>R: Relay each viewer’s datagrams from its own bridge socket to UDP 3780
+            R-->>T: Verify the bind in the guest and return video to the same viewer
+            Note over T: A peer drop ends both carriers and refuses the peer for 70 seconds
+          else Missing, stale or mismatched evidence
+            Note over T: Close UDP flows and keep TCP available
+          end
+        end
         opt Address appears, changes or disappears, or helper readiness changes
           M-->>R: Network or helper event
           R->>T: status with the current address and readiness
@@ -28,7 +40,7 @@ sequenceDiagram
         end
       end
       R--xT: Close on failure, invalid frame, 15 seconds without pong, stop or Instance change
-      Note over T: Mark the VM stopped when its current link closes
+      Note over T: End UDP flows and mark the VM stopped when its current link closes
     else Connection failed
       Note over R: Keep serving viewers
     end

@@ -17,7 +17,7 @@
 //!   with non-expired status, immutable `sha256:` digest, exact `workflow_run` binding, and
 //!   timestamps bounded within `verify_job.started_at..=verify_job.completed_at`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -27,6 +27,7 @@ use data_encoding::HEXLOWER;
 use laravel::http::client::reqwest::Method;
 use orbit_gateway_core::api::constant_time_eq;
 use orbit_gateway_core::macos_signing::APPROVED_REPOSITORY;
+use orbit_gateway_core::release_pipelines::ReleasePipeline;
 use orbit_proto::macos_signing::{MAX_ARCHIVE_BYTES, Sha256Hex};
 use reqwest::{Client, Response, StatusCode, Url, header};
 use serde::Deserialize;
@@ -43,6 +44,7 @@ use super::{BRANCH, Settings, token};
 pub const SIGNING_WORKFLOW_PATH: &str = ".github/workflows/ci.yml";
 
 /// Workflow filename segment used for GitHub's `/actions/workflows/{id}/runs` API.
+#[cfg(test)]
 const SIGNING_WORKFLOW_FILE: &str = "ci.yml";
 
 /// Job name for the complete check verdict gate in `.github/workflows/ci.yml`.
@@ -111,12 +113,13 @@ pub fn configured_self_hosted_macos_build_labels() -> Vec<String> {
 const HOSTED_LINUX_LABELS: &[&str] = &["ubuntu-24.04"];
 
 #[derive(Clone, Copy)]
-enum RunnerPolicy {
+enum RunnerPolicy<'a> {
     /// Strictly GitHub-hosted runner in the `GitHub Actions` runner group.
     Hosted(&'static [&'static str]),
-    /// Either GitHub-hosted `xcode-27` (`GitHub Actions` group) or an operator-configured
-    /// repo-level self-hosted Mac runner label in the `Default` runner group.
-    MacOsBuild,
+    /// Either GitHub-hosted `xcode-27` (`GitHub Actions` group), an operator-configured
+    /// repo-level self-hosted Mac runner label in the `Default` runner group, or an explicit
+    /// pipeline-configured label in `allowed_build_runner_labels`.
+    MacOsBuild(&'a [String]),
 }
 
 /// Closed set of Orbit products enabled for production automatic Hub signing / Polar delivery.
@@ -387,21 +390,172 @@ impl SigningProduct {
         }
     }
 
-    fn contracts(self) -> impl Iterator<Item = &'static ProductContract> {
-        std::iter::once(self.contract()).chain(self.harmonized_contract())
-    }
-
     /// Stable machine-readable product identifier.
     #[must_use]
     pub const fn id(self) -> &'static str {
         self.contract().id
+    }
+
+    /// Parses a built-in product from its stable identifier.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
+    }
+}
+
+/// Owned CI workflow correlation contract for one release pipeline (either a built-in Orbit
+/// [`SigningProduct`] or a configured [`ReleasePipeline`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiPipelineContract {
+    pub id: String,
+    pub repository: String,
+    pub branch: String,
+    pub workflow_path: String,
+    pub gate_jobs: Vec<String>,
+    pub build_job: String,
+    pub attest_job: String,
+    pub verify_job: String,
+    pub verify_steps: Vec<String>,
+    pub verified_artifact_prefix: String,
+    pub stage_artifact_prefix: Option<String>,
+    pub unpinned_bootstrap_step: Option<String>,
+    pub build_job_implies_signing_intent: bool,
+    pub build_after_checks_verdict: bool,
+    pub allowed_build_runner_labels: Vec<String>,
+    pub max_outer_zip_bytes: u64,
+    pub max_inner_payload_bytes: u64,
+    pub harmonized: Option<Box<CiPipelineContract>>,
+    pub builtin_product: Option<SigningProduct>,
+}
+
+impl CiPipelineContract {
+    fn from_static_contract(
+        product: SigningProduct,
+        contract: &ProductContract,
+        harmonized: Option<Box<Self>>,
+    ) -> Self {
+        Self {
+            id: contract.id.to_owned(),
+            repository: APPROVED_REPOSITORY.to_owned(),
+            branch: BRANCH.to_owned(),
+            workflow_path: SIGNING_WORKFLOW_PATH.to_owned(),
+            gate_jobs: vec![
+                CHECKS_VERDICT_JOB_NAME.to_owned(),
+                REQUIRED_CHECKS_JOB_NAME.to_owned(),
+            ],
+            build_job: contract.build_job.to_owned(),
+            attest_job: contract.attest_job.to_owned(),
+            verify_job: contract.verify_job.to_owned(),
+            verify_steps: contract
+                .verify_steps
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            verified_artifact_prefix: contract.verified_artifact_prefix.to_owned(),
+            stage_artifact_prefix: contract.stage_artifact_prefix.map(str::to_owned),
+            unpinned_bootstrap_step: contract.unpinned_bootstrap_step.map(str::to_owned),
+            build_job_implies_signing_intent: contract.build_job_implies_signing_intent,
+            build_after_checks_verdict: contract.build_after_checks_verdict,
+            allowed_build_runner_labels: Vec::new(),
+            max_outer_zip_bytes: contract.max_outer_zip_bytes,
+            max_inner_payload_bytes: contract.max_inner_payload_bytes,
+            harmonized,
+            builtin_product: Some(product),
+        }
+    }
+
+    /// Builds an owned [`CiPipelineContract`] from a built-in Orbit [`SigningProduct`].
+    #[must_use]
+    pub fn from_product(product: SigningProduct) -> Self {
+        let harmonized = product
+            .harmonized_contract()
+            .map(|h| Box::new(Self::from_static_contract(product, h, None)));
+        Self::from_static_contract(product, product.contract(), harmonized)
+    }
+
+    /// Builds an owned [`CiPipelineContract`] from a validated Hub [`ReleasePipeline`].
+    #[must_use]
+    pub fn from_release_pipeline(pipeline: &ReleasePipeline) -> Self {
+        let max_inner = pipeline
+            .source
+            .max_inner_payload_bytes
+            .unwrap_or(MAX_ARCHIVE_BYTES)
+            .min(MAX_ARCHIVE_BYTES);
+        Self {
+            id: pipeline.id.as_str().to_owned(),
+            repository: pipeline.source.repository.clone(),
+            branch: pipeline.source.branch.clone(),
+            workflow_path: pipeline.source.workflow_path.clone(),
+            gate_jobs: pipeline.source.gate_jobs.clone(),
+            build_job: pipeline.source.build_job.clone(),
+            attest_job: pipeline.source.attest_job.clone(),
+            verify_job: pipeline.source.verify_job.clone(),
+            verify_steps: pipeline.source.verify_steps.clone(),
+            verified_artifact_prefix: pipeline.source.verified_artifact_prefix.clone(),
+            stage_artifact_prefix: pipeline.source.stage_artifact_prefix.clone(),
+            unpinned_bootstrap_step: pipeline.source.unpinned_bootstrap_step.clone(),
+            build_job_implies_signing_intent: pipeline.source.build_job_implies_signing_intent,
+            build_after_checks_verdict: pipeline.source.build_after_checks_verdict,
+            allowed_build_runner_labels: pipeline.source.allowed_build_runner_labels.clone(),
+            max_outer_zip_bytes: max_inner.saturating_add(OUTER_ZIP_OVERHEAD_BYTES),
+            max_inner_payload_bytes: max_inner,
+            harmonized: None,
+            builtin_product: None,
+        }
+    }
+
+    /// Exact GitHub Actions verified artifact name bound to `(run_id, run_attempt)`.
+    #[must_use]
+    pub fn verified_artifact_name(&self, run_id: i64, run_attempt: u32) -> String {
+        format!("{}-{run_id}-{run_attempt}", self.verified_artifact_prefix)
+    }
+
+    fn contracts(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.harmonized.as_deref())
+    }
+
+    fn owns_artifact(&self, name: &str) -> bool {
+        matches_prefix(name, &self.verified_artifact_prefix)
+            || self
+                .stage_artifact_prefix
+                .as_deref()
+                .is_some_and(|prefix| matches_prefix(name, prefix))
+    }
+
+    fn has_distinct_evidence(
+        &self,
+        other: &Self,
+        jobs: &[WorkflowJob],
+        artifacts: &[WorkflowArtifact],
+    ) -> bool {
+        if artifacts.iter().any(|a| self.owns_artifact(&a.name)) {
+            return true;
+        }
+        jobs.iter().any(|job| {
+            if job.name == self.build_job {
+                return self.build_job != other.build_job;
+            }
+            if job.name == self.attest_job {
+                return self.attest_job != other.attest_job;
+            }
+            if self.verify_job == other.verify_job {
+                return false;
+            }
+            job.name == self.verify_job
+                || (job.name == other.verify_job
+                    && job.steps.iter().any(|step| {
+                        self.verify_steps.iter().any(|s| s == &step.name)
+                            || self.unpinned_bootstrap_step.as_deref() == Some(step.name.as_str())
+                    }))
+        })
     }
 }
 
 /// Verified immutable GitHub Actions signing-input candidate with full CI provenance evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCiSigningInput {
-    pub product: SigningProduct,
+    pub pipeline_id: String,
+    pub product: Option<SigningProduct>,
     pub repository: String,
     pub repository_id: i64,
     pub source_commit: String,
@@ -426,15 +580,32 @@ pub struct VerifiedCiSigningInput {
 }
 
 impl VerifiedCiSigningInput {
-    fn matches_signing_contract(&self) -> bool {
-        self.workflow_path == SIGNING_WORKFLOW_PATH
-            && self.product.contracts().any(|contract| {
-                self.producer_job_name == contract.build_job
-                    && self.attest_job_name == contract.attest_job
-                    && self.verify_job_name == contract.verify_job
-                    && self.artifact_name
-                        == contract.verified_artifact_name(self.run_id, self.run_attempt)
+    /// Returns the built-in Orbit [`SigningProduct`] when this candidate came from a built-in
+    /// contract.
+    #[must_use]
+    pub const fn builtin_product(&self) -> Option<SigningProduct> {
+        self.product
+    }
+
+    /// Returns whether this candidate matches `contract` (or its harmonized transition generation).
+    #[must_use]
+    pub fn matches_contract(&self, contract: &CiPipelineContract) -> bool {
+        self.pipeline_id == contract.id
+            && self.repository.eq_ignore_ascii_case(&contract.repository)
+            && self.workflow_path == contract.workflow_path
+            && contract.contracts().any(|c| {
+                self.producer_job_name == c.build_job
+                    && self.attest_job_name == c.attest_job
+                    && self.verify_job_name == c.verify_job
+                    && self.artifact_name == c.verified_artifact_name(self.run_id, self.run_attempt)
             })
+    }
+
+    #[cfg(test)]
+    fn matches_signing_contract(&self) -> bool {
+        self.product.is_some_and(|product| {
+            self.matches_contract(&CiPipelineContract::from_product(product))
+        })
     }
 }
 
@@ -458,6 +629,10 @@ impl std::fmt::Display for SigningVerificationError {
 impl std::error::Error for SigningVerificationError {}
 
 /// Outcome of inspecting current `refs/heads/main` history for one [`SigningProduct`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "ProductDiscovery lives inside SigningInspection's heap-allocated BTreeMap; keeping Candidate unboxed preserves direct pattern matching across callers"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProductDiscovery {
     /// No commit in the bounded `main` history window produced signing inputs for this product.
@@ -468,37 +643,60 @@ pub enum ProductDiscovery {
     Rejected(SigningVerificationError),
 }
 
-/// Combined per-product signing discovery snapshot from one `refs/heads/main` inspection pass.
+static NONE_DISCOVERY: ProductDiscovery = ProductDiscovery::None;
+
+/// Combined per-pipeline signing discovery snapshot from one branch inspection pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SigningInspection {
     pub branch_head: String,
-    /// Ordered first-parent commits on `refs/heads/main`, newest first (`[0] == branch_head`).
+    /// Ordered first-parent commits on the inspected branch, newest first (`[0] == branch_head`).
     /// Used to prove whether the signing node's running Technician revision equals or descends
     /// from a verified commit on protected `main`.
     pub main_commits: Vec<String>,
-    pub agent_station: ProductDiscovery,
-    pub darwin_technician: ProductDiscovery,
-    pub commander: ProductDiscovery,
-    pub orbit_app: ProductDiscovery,
-    pub remote_control: ProductDiscovery,
-    pub commander_ios: ProductDiscovery,
+    pub discoveries: BTreeMap<String, ProductDiscovery>,
 }
 
 impl SigningInspection {
-    /// Returns the discovery result for `product`.
+    /// Creates an empty inspection for `(branch_head, main_commits)`.
     #[must_use]
-    pub const fn get(&self, product: SigningProduct) -> &ProductDiscovery {
-        match product {
-            SigningProduct::AgentStation => &self.agent_station,
-            SigningProduct::DarwinTechnician => &self.darwin_technician,
-            SigningProduct::Commander => &self.commander,
-            SigningProduct::OrbitApp => &self.orbit_app,
-            SigningProduct::RemoteControl => &self.remote_control,
-            SigningProduct::CommanderIos => &self.commander_ios,
+    pub fn new(branch_head: String, main_commits: Vec<String>) -> Self {
+        Self {
+            branch_head,
+            main_commits,
+            discoveries: BTreeMap::new(),
         }
     }
 
-    /// Returns `true` when `commit` appears on the inspected first-parent `refs/heads/main`.
+    /// Builder helper to insert one pipeline discovery.
+    #[must_use]
+    pub fn with_discovery(
+        mut self,
+        pipeline_id: impl Into<String>,
+        discovery: ProductDiscovery,
+    ) -> Self {
+        self.discoveries.insert(pipeline_id.into(), discovery);
+        self
+    }
+
+    /// Returns the discovery result for `pipeline_id` (or [`ProductDiscovery::None`] if absent).
+    #[must_use]
+    pub fn get(&self, pipeline_id: &str) -> &ProductDiscovery {
+        self.discoveries.get(pipeline_id).unwrap_or(&NONE_DISCOVERY)
+    }
+
+    /// Returns the discovery result for built-in Orbit `product`.
+    #[must_use]
+    pub fn get_product(&self, product: SigningProduct) -> &ProductDiscovery {
+        self.get(product.id())
+    }
+
+    /// Thin adapter returning the `commander-ios-arm64` discovery for `polar.rs` until Phase 3.
+    #[must_use]
+    pub fn commander_ios(&self) -> &ProductDiscovery {
+        self.get_product(SigningProduct::CommanderIos)
+    }
+
+    /// Returns `true` when `commit` appears on the inspected first-parent branch history.
     #[must_use]
     pub fn contains_on_main(&self, commit: &str) -> bool {
         self.main_commits.iter().any(|sha| sha == commit)
@@ -559,7 +757,7 @@ pub fn evaluate_commander_ios_revalidation(
         };
     }
 
-    match inspection.commander_ios.clone() {
+    match inspection.commander_ios().clone() {
         ProductDiscovery::Candidate(latest) => {
             if latest.source_commit == source_commit {
                 let latest_run_id = u64::try_from(latest.run_id).unwrap_or(0);
@@ -741,19 +939,16 @@ const MAX_RUN_INTENT_CACHE_ENTRIES: usize = 64;
 struct RunIntentAttemptKey {
     api: String,
     repository: String,
+    workflow_path: String,
     head_sha: String,
     run_id: i64,
     run_attempt: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RunIntentFlags {
-    station: bool,
-    technician: bool,
-    commander: bool,
-    orbit_app: bool,
-    remote_control: bool,
-    commander_ios: bool,
+    checked_pipelines: BTreeSet<String>,
+    active_pipelines: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -764,12 +959,13 @@ struct RunIntentAttemptCache {
 
 impl RunIntentAttemptCache {
     fn get(&self, key: &RunIntentAttemptKey) -> Option<RunIntentFlags> {
-        self.entries.get(key).copied()
+        self.entries.get(key).cloned()
     }
 
     fn insert(&mut self, key: RunIntentAttemptKey, flags: RunIntentFlags) {
         if let Some(existing) = self.entries.get_mut(&key) {
-            *existing = flags;
+            existing.checked_pipelines.extend(flags.checked_pipelines);
+            existing.active_pipelines.extend(flags.active_pipelines);
             return;
         }
         if self.entries.len() >= MAX_RUN_INTENT_CACHE_ENTRIES
@@ -804,34 +1000,47 @@ pub struct SigningWatermark {
     pub run_attempt: u32,
 }
 
-/// Optional per-product settled watermarks supplied from Hub SQLite state so wakes do not re-scan
+/// Optional per-pipeline settled watermarks supplied from Hub SQLite state so wakes do not re-scan
 /// 20 commits x 5 GitHub calls on every tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SigningSettledWatermarks {
-    pub agent_station: Option<SigningWatermark>,
-    pub darwin_technician: Option<SigningWatermark>,
-    pub commander: Option<SigningWatermark>,
-    pub orbit_app: Option<SigningWatermark>,
-    pub remote_control: Option<SigningWatermark>,
-    pub commander_ios: Option<SigningWatermark>,
+    pub watermarks: BTreeMap<String, SigningWatermark>,
 }
 
 impl SigningSettledWatermarks {
-    fn for_product(&self, product: SigningProduct) -> Option<&SigningWatermark> {
-        match product {
-            SigningProduct::AgentStation => self.agent_station.as_ref(),
-            SigningProduct::DarwinTechnician => self.darwin_technician.as_ref(),
-            SigningProduct::Commander => self.commander.as_ref(),
-            SigningProduct::OrbitApp => self.orbit_app.as_ref(),
-            SigningProduct::RemoteControl => self.remote_control.as_ref(),
-            SigningProduct::CommanderIos => self.commander_ios.as_ref(),
-        }
+    /// Creates an empty watermark map.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts or replaces a settled watermark for `pipeline_id`.
+    pub fn insert(&mut self, pipeline_id: impl Into<String>, watermark: SigningWatermark) {
+        self.watermarks.insert(pipeline_id.into(), watermark);
+    }
+
+    /// Returns the settled watermark for `pipeline_id`, if present.
+    #[must_use]
+    pub fn get(&self, pipeline_id: &str) -> Option<&SigningWatermark> {
+        self.watermarks.get(pipeline_id)
+    }
+
+    /// Returns the settled watermark for built-in Orbit `product`, if present.
+    #[must_use]
+    pub fn for_product(&self, product: SigningProduct) -> Option<&SigningWatermark> {
+        self.get(product.id())
+    }
+}
+
+impl From<BTreeMap<String, SigningWatermark>> for SigningSettledWatermarks {
+    fn from(watermarks: BTreeMap<String, SigningWatermark>) -> Self {
+        Self { watermarks }
     }
 }
 
 impl Settings {
     /// Inspects current protected `refs/heads/main` first-parent history on `hardimpactdev/orbit`
-    /// for the latest verified immutable CI signing inputs for Agent Station and Darwin Technician.
+    /// for the latest verified immutable CI signing inputs for Orbit's built-in products.
     ///
     /// Uses two narrowly scoped repository read tokens:
     /// - `contents: read` + `checks: read` for `refs/heads/main` first-parent history and check runs
@@ -854,16 +1063,57 @@ impl Settings {
         if !self.matches_repository(APPROVED_REPOSITORY) {
             return Err(GitHubError::Invalid("signing repository"));
         }
+        let contracts: Vec<CiPipelineContract> = SigningProduct::ALL
+            .into_iter()
+            .map(CiPipelineContract::from_product)
+            .collect();
+        self.inspect_pipelines_since(api, BRANCH, SIGNING_WORKFLOW_PATH, &contracts, watermarks)
+            .await
+    }
+
+    /// Inspects first-parent history on `refs/heads/{branch}` of `self`'s repository for the
+    /// latest verified immutable CI signing inputs matching `contracts` produced by
+    /// `workflow_path`.
+    pub async fn inspect_pipelines_since(
+        &self,
+        api: &str,
+        branch: &str,
+        workflow_path: &str,
+        contracts: &[CiPipelineContract],
+        watermarks: &SigningSettledWatermarks,
+    ) -> Result<SigningInspection> {
+        if contracts.is_empty() {
+            return Err(GitHubError::Invalid("signing pipeline contracts"));
+        }
+        let Some(workflow_file) = workflow_path
+            .strip_prefix(".github/workflows/")
+            .filter(|f| !f.is_empty() && !f.contains('/'))
+        else {
+            return Err(GitHubError::Invalid("signing workflow path"));
+        };
+        let mut seen_ids = HashSet::with_capacity(contracts.len());
+        for contract in contracts {
+            if !self.matches_repository(&contract.repository)
+                || contract.branch != branch
+                || contract.workflow_path != workflow_path
+                || !seen_ids.insert(contract.id.as_str())
+            {
+                return Err(GitHubError::Invalid("signing pipeline contract"));
+            }
+        }
         let contents_checks_token =
             Zeroizing::new(token(self, api, &["contents", "checks"]).await?);
         let actions_token = Zeroizing::new(token(self, api, &["actions"]).await?);
         let source = SigningSource {
             settings: self,
             api,
+            branch,
+            workflow_path,
+            workflow_file,
             contents_checks_token: &contents_checks_token,
             actions_token: &actions_token,
         };
-        source.inspect(watermarks, Utc::now()).await
+        source.inspect(contracts, watermarks, Utc::now()).await
     }
 
     /// Revalidates that `(source_commit, ci_run_id, ci_run_attempt, ci_artifact_id)` is still the
@@ -887,16 +1137,20 @@ impl Settings {
         ))
     }
 
-    /// Downloads one verified GitHub Actions artifact ZIP into a private temporary file in
-    /// `directory` using a narrowly scoped `actions: read` token, safe HTTPS-only unauthenticated
-    /// redirect handling, strict byte-size caps, and constant-time SHA-256 verification against
-    /// GitHub's immutable artifact digest.
+    /// Downloads one verified GitHub Actions artifact ZIP for a built-in Orbit product into a
+    /// private temporary file in `directory`.
     pub async fn download_signing_artifact_zip(
         &self,
         api: &str,
         candidate: &VerifiedCiSigningInput,
         directory: &Path,
     ) -> std::result::Result<DownloadedArtifactZip, ArtifactDownloadError> {
+        let Some(product) = candidate.product else {
+            return Err(ArtifactDownloadError::Integrity {
+                code: "macos_signing.policy_violation",
+                message: "candidate requires an explicit CiPipelineContract for download".into(),
+            });
+        };
         if !self.matches_repository(APPROVED_REPOSITORY)
             || !candidate
                 .repository
@@ -907,7 +1161,33 @@ impl Settings {
                 message: "refusing signing artifact download for unapproved repository".into(),
             });
         }
-        if !candidate.matches_signing_contract() {
+        let contract = CiPipelineContract::from_product(product);
+        self.download_signing_artifact_zip_for_contract(api, &contract, candidate, directory)
+            .await
+    }
+
+    /// Downloads one verified GitHub Actions artifact ZIP validated strictly against `contract`
+    /// into a private temporary file in `directory` using a narrowly scoped `actions: read` token,
+    /// safe HTTPS-only unauthenticated redirect handling, strict byte-size caps, and constant-time
+    /// SHA-256 verification against GitHub's immutable artifact digest.
+    pub async fn download_signing_artifact_zip_for_contract(
+        &self,
+        api: &str,
+        contract: &CiPipelineContract,
+        candidate: &VerifiedCiSigningInput,
+        directory: &Path,
+    ) -> std::result::Result<DownloadedArtifactZip, ArtifactDownloadError> {
+        if !self.matches_repository(&contract.repository)
+            || !candidate
+                .repository
+                .eq_ignore_ascii_case(&contract.repository)
+        {
+            return Err(ArtifactDownloadError::Integrity {
+                code: "macos_signing.policy_violation",
+                message: "refusing signing artifact download for mismatched repository".into(),
+            });
+        }
+        if !candidate.matches_contract(contract) {
             return Err(ArtifactDownloadError::Integrity {
                 code: "macos_signing.ci_artifact_provenance_mismatch",
                 message: "signing artifact and producer jobs do not match one approved CI contract"
@@ -916,7 +1196,7 @@ impl Settings {
         }
         if candidate.artifact_id <= 0
             || candidate.artifact_size_bytes == 0
-            || candidate.artifact_size_bytes > candidate.product.contract().max_outer_zip_bytes
+            || candidate.artifact_size_bytes > contract.max_outer_zip_bytes
         {
             return Err(ArtifactDownloadError::Integrity {
                 code: "macos_signing.archive_invalid",
@@ -935,6 +1215,7 @@ impl Settings {
             &self.repository.path(),
             actions_token.as_str(),
             candidate,
+            contract.max_outer_zip_bytes,
             directory,
         )
         .await
@@ -944,26 +1225,46 @@ impl Settings {
 struct SigningSource<'a> {
     settings: &'a Settings,
     api: &'a str,
+    branch: &'a str,
+    workflow_path: &'a str,
+    workflow_file: &'a str,
     contents_checks_token: &'a str,
     actions_token: &'a str,
 }
 
 impl SigningSource<'_> {
+    fn repository_full_name(&self) -> String {
+        format!(
+            "{}/{}",
+            self.settings.repository.owner, self.settings.repository.name
+        )
+    }
+
     async fn inspect(
         &self,
+        contracts: &[CiPipelineContract],
         watermarks: &SigningSettledWatermarks,
         now: DateTime<Utc>,
     ) -> Result<SigningInspection> {
-        let commits = self.first_parent_main_commits().await?;
+        let commits = self.first_parent_branch_commits().await?;
         let branch_head = commits.first().ok_or(GitHubError::Unavailable)?.clone();
+        let expected_repo = self.repository_full_name();
 
-        // Single bulk read of recent `ci.yml` main pushes so unbuilt commits and already-settled
+        // Single bulk read of recent workflow pushes so unbuilt commits and already-settled
         // watermarks cost zero per-commit API calls.
-        let recent_runs = self.list_main_push_runs().await?;
+        let recent_runs = self.list_branch_push_runs().await?;
         let mut latest_listed_by_commit: HashMap<String, ListedRunSummary> = HashMap::new();
         for run in &recent_runs {
             let sha = run.head_sha.to_ascii_lowercase();
-            if !valid_sha(&sha) || !is_canonical_ci_main_push(run, &sha) {
+            if !valid_sha(&sha)
+                || !is_canonical_workflow_push(
+                    run,
+                    &expected_repo,
+                    self.branch,
+                    self.workflow_path,
+                    &sha,
+                )
+            {
                 continue;
             }
             let completed = run.status == "completed";
@@ -989,84 +1290,52 @@ impl SigningSource<'_> {
                 });
         }
 
-        let mut station: Option<ProductDiscovery> = None;
-        let mut technician: Option<ProductDiscovery> = None;
-        let mut commander: Option<ProductDiscovery> = None;
-        let mut orbit_app: Option<ProductDiscovery> = None;
-        let mut remote_control: Option<ProductDiscovery> = None;
-        let mut commander_ios: Option<ProductDiscovery> = None;
-        let mut station_done = false;
-        let mut technician_done = false;
-        let mut commander_done = false;
-        let mut orbit_app_done = false;
-        let mut remote_control_done = false;
-        let mut commander_ios_done = false;
+        let mut discoveries: BTreeMap<String, ProductDiscovery> = BTreeMap::new();
+        let mut done: BTreeSet<String> = BTreeSet::new();
         let repo_path = self.settings.repository.path();
 
         for sha in &commits {
-            if (station.is_some() || station_done)
-                && (technician.is_some() || technician_done)
-                && (commander.is_some() || commander_done)
-                && (orbit_app.is_some() || orbit_app_done)
-                && (remote_control.is_some() || remote_control_done)
-                && (commander_ios.is_some() || commander_ios_done)
+            if contracts
+                .iter()
+                .all(|c| discoveries.contains_key(&c.id) || done.contains(&c.id))
             {
                 break;
             }
 
             let listed_summary = latest_listed_by_commit.get(sha).copied();
-            let check_watermark = |product: SigningProduct, done: &mut bool| -> bool {
-                if *done {
-                    return false;
+            let mut needed_contracts: Vec<&CiPipelineContract> = Vec::new();
+            for contract in contracts {
+                if discoveries.contains_key(&contract.id) || done.contains(&contract.id) {
+                    continue;
                 }
-                if let Some(wm) = watermarks.for_product(product)
+                if let Some(wm) = watermarks.get(&contract.id)
                     && wm.source_commit == *sha
                 {
                     // Stop walking older commits past this settled watermark in all cases.
-                    *done = true;
+                    done.insert(contract.id.clone());
                     // Only inspect this settled commit itself if bulk `recent_runs` reveals a
                     // strictly newer run or attempt (e.g. rerun / conflict check).
-                    return listed_summary.is_some_and(|listed| {
+                    let has_newer = listed_summary.is_some_and(|listed| {
                         (listed.run_id, listed.run_attempt) > (wm.run_id, wm.run_attempt)
                     });
+                    if !has_newer {
+                        continue;
+                    }
                 }
-                true
-            };
+                needed_contracts.push(contract);
+            }
 
-            let need_station = station.is_none()
-                && check_watermark(SigningProduct::AgentStation, &mut station_done);
-            let need_technician = technician.is_none()
-                && check_watermark(SigningProduct::DarwinTechnician, &mut technician_done);
-            let need_commander = commander.is_none()
-                && check_watermark(SigningProduct::Commander, &mut commander_done);
-            let need_orbit_app = orbit_app.is_none()
-                && check_watermark(SigningProduct::OrbitApp, &mut orbit_app_done);
-            let need_remote_control = remote_control.is_none()
-                && check_watermark(SigningProduct::RemoteControl, &mut remote_control_done);
-            let need_commander_ios = commander_ios.is_none()
-                && check_watermark(SigningProduct::CommanderIos, &mut commander_ios_done);
-
-            if !need_station
-                && !need_technician
-                && !need_commander
-                && !need_orbit_app
-                && !need_remote_control
-                && !need_commander_ios
-            {
+            if needed_contracts.is_empty() {
                 continue;
             }
             let Some(listed) = listed_summary else {
                 continue;
             };
 
-            // Bounded memoization strictly for unambiguous completed `(run_id, run_attempt)` runs
-            // already proven to have no active signing intent for any product we still need.
-            // Any new run or attempt misses the cache automatically, and any commit with active
-            // signing intent for a needed product ALWAYS undergoes a fresh authoritative re-read
-            // below before returning a candidate for dispatch.
             let cache_key = RunIntentAttemptKey {
                 api: self.api.to_owned(),
                 repository: repo_path.clone(),
+                workflow_path: self.workflow_path.to_owned(),
                 head_sha: sha.clone(),
                 run_id: listed.run_id,
                 run_attempt: listed.run_attempt,
@@ -1077,20 +1346,28 @@ impl SigningSource<'_> {
                     .lock()
                     .ok()
                     .and_then(|cache| cache.get(&cache_key))
-                && !((need_station && cached.station)
-                    || (need_technician && cached.technician)
-                    || (need_commander && cached.commander)
-                    || (need_orbit_app && cached.orbit_app)
-                    || (need_remote_control && cached.remote_control)
-                    || (need_commander_ios && cached.commander_ios))
+                && needed_contracts
+                    .iter()
+                    .all(|c| cached.checked_pipelines.contains(&c.id))
+                && !needed_contracts
+                    .iter()
+                    .any(|c| cached.active_pipelines.contains(&c.id))
             {
                 continue;
             }
 
-            let runs_for_commit = self.list_commit_main_push_runs(sha).await?;
+            let runs_for_commit = self.list_commit_branch_push_runs(sha).await?;
             let valid_runs: Vec<WorkflowRun> = runs_for_commit
                 .into_iter()
-                .filter(|run| is_canonical_ci_main_push(run, sha))
+                .filter(|run| {
+                    is_canonical_workflow_push(
+                        run,
+                        &expected_repo,
+                        self.branch,
+                        self.workflow_path,
+                        sha,
+                    )
+                })
                 .collect();
             if valid_runs.is_empty() {
                 continue;
@@ -1099,59 +1376,36 @@ impl SigningSource<'_> {
             let latest_run = match select_latest_run(&valid_runs, sha) {
                 Ok(run) => run,
                 Err(err) => {
-                    // Fail closed per product if any run for this commit showed signing activity.
-                    let active = self.runs_signing_activity(&valid_runs).await?;
-                    if active.contains(&SigningProduct::AgentStation) && need_station {
-                        station = Some(ProductDiscovery::Rejected(err.clone()));
-                    }
-                    if active.contains(&SigningProduct::DarwinTechnician) && need_technician {
-                        technician = Some(ProductDiscovery::Rejected(err.clone()));
-                    }
-                    if active.contains(&SigningProduct::Commander) && need_commander {
-                        commander = Some(ProductDiscovery::Rejected(err.clone()));
-                    }
-                    if active.contains(&SigningProduct::OrbitApp) && need_orbit_app {
-                        orbit_app = Some(ProductDiscovery::Rejected(err.clone()));
-                    }
-                    if active.contains(&SigningProduct::RemoteControl) && need_remote_control {
-                        remote_control = Some(ProductDiscovery::Rejected(err.clone()));
-                    }
-                    if active.contains(&SigningProduct::CommanderIos) && need_commander_ios {
-                        commander_ios = Some(ProductDiscovery::Rejected(err));
+                    let active = self.runs_signing_activity(&valid_runs, contracts).await?;
+                    for contract in &needed_contracts {
+                        if active.contains(&contract.id) {
+                            discoveries.insert(
+                                contract.id.clone(),
+                                ProductDiscovery::Rejected(err.clone()),
+                            );
+                        }
                     }
                     continue;
                 }
             };
 
-            // Fetch authoritative run summary and latest attempt directly so a newer attempt can
-            // never be missed or bypassed by a stale list snapshot.
             let latest_attempt = match self
-                .fetch_authoritative_latest_attempt(latest_run, sha)
+                .fetch_authoritative_latest_attempt(latest_run, &expected_repo, sha)
                 .await
             {
                 Ok(run) => run,
                 Err(AuthoritativeAttemptError::Transport(err)) => return Err(err),
                 Err(AuthoritativeAttemptError::Rejected(err)) => {
                     let active = self
-                        .run_signing_activity(latest_run.id, latest_run.run_attempt)
+                        .run_signing_activity(latest_run.id, latest_run.run_attempt, contracts)
                         .await?;
-                    if active.contains(&SigningProduct::AgentStation) && need_station {
-                        station = Some(ProductDiscovery::Rejected(err.clone()));
-                    }
-                    if active.contains(&SigningProduct::DarwinTechnician) && need_technician {
-                        technician = Some(ProductDiscovery::Rejected(err.clone()));
-                    }
-                    if active.contains(&SigningProduct::Commander) && need_commander {
-                        commander = Some(ProductDiscovery::Rejected(err.clone()));
-                    }
-                    if active.contains(&SigningProduct::OrbitApp) && need_orbit_app {
-                        orbit_app = Some(ProductDiscovery::Rejected(err.clone()));
-                    }
-                    if active.contains(&SigningProduct::RemoteControl) && need_remote_control {
-                        remote_control = Some(ProductDiscovery::Rejected(err.clone()));
-                    }
-                    if active.contains(&SigningProduct::CommanderIos) && need_commander_ios {
-                        commander_ios = Some(ProductDiscovery::Rejected(err));
+                    for contract in &needed_contracts {
+                        if active.contains(&contract.id) {
+                            discoveries.insert(
+                                contract.id.clone(),
+                                ProductDiscovery::Rejected(err.clone()),
+                            );
+                        }
                     }
                     continue;
                 }
@@ -1162,18 +1416,14 @@ impl SigningSource<'_> {
                 .await?;
             let artifacts = self.list_run_artifacts(latest_attempt.id).await?;
 
-            let any_station_intent =
-                has_product_signing_intent(SigningProduct::AgentStation, &jobs, &artifacts);
-            let any_technician_intent =
-                has_product_signing_intent(SigningProduct::DarwinTechnician, &jobs, &artifacts);
-            let any_commander_intent =
-                has_product_signing_intent(SigningProduct::Commander, &jobs, &artifacts);
-            let any_orbit_app_intent =
-                has_product_signing_intent(SigningProduct::OrbitApp, &jobs, &artifacts);
-            let any_remote_control_intent =
-                has_product_signing_intent(SigningProduct::RemoteControl, &jobs, &artifacts);
-            let any_commander_ios_intent =
-                has_product_signing_intent(SigningProduct::CommanderIos, &jobs, &artifacts);
+            let mut active_ids = BTreeSet::new();
+            let mut checked_ids = BTreeSet::new();
+            for contract in contracts {
+                checked_ids.insert(contract.id.clone());
+                if has_contract_signing_intent(contract, &jobs, &artifacts) {
+                    active_ids.insert(contract.id.clone());
+                }
+            }
 
             if valid_runs.len() == 1
                 && latest_attempt.status == "completed"
@@ -1183,133 +1433,78 @@ impl SigningSource<'_> {
                     RunIntentAttemptKey {
                         api: self.api.to_owned(),
                         repository: repo_path.clone(),
+                        workflow_path: self.workflow_path.to_owned(),
                         head_sha: sha.clone(),
                         run_id: latest_attempt.id,
                         run_attempt: latest_attempt.run_attempt,
                     },
                     RunIntentFlags {
-                        station: any_station_intent,
-                        technician: any_technician_intent,
-                        commander: any_commander_intent,
-                        orbit_app: any_orbit_app_intent,
-                        remote_control: any_remote_control_intent,
-                        commander_ios: any_commander_ios_intent,
+                        checked_pipelines: checked_ids,
+                        active_pipelines: active_ids.clone(),
                     },
                 );
             }
 
-            let station_intent = need_station && any_station_intent;
-            let technician_intent = need_technician && any_technician_intent;
-            let commander_intent = need_commander && any_commander_intent;
-            let orbit_app_intent = need_orbit_app && any_orbit_app_intent;
-            let remote_control_intent = need_remote_control && any_remote_control_intent;
-            let commander_ios_intent = need_commander_ios && any_commander_ios_intent;
-            if !station_intent
-                && !technician_intent
-                && !commander_intent
-                && !orbit_app_intent
-                && !remote_control_intent
-                && !commander_ios_intent
-            {
+            let active_needed: Vec<&CiPipelineContract> = needed_contracts
+                .into_iter()
+                .filter(|c| active_ids.contains(&c.id))
+                .collect();
+            if active_needed.is_empty() {
                 continue;
             }
 
-            // Verify Required checks check-run on this exact commit (never sufficient alone;
-            // exact jobs inside the same run/attempt are verified independently below).
-            let check_runs_list = check_runs(
-                self.api,
-                self.contents_checks_token,
-                &self.settings.repository,
-                sha,
-                &self.settings.check,
-            )
-            .await?;
-            let required_check_passed =
+            // Query GitHub Check Runs only when at least one active contract gates on
+            // `self.settings.check` (e.g. `Required checks`).
+            let needs_required_check_run = active_needed
+                .iter()
+                .any(|c| c.gate_jobs.iter().any(|g| g == &self.settings.check));
+            let required_check_passed = if needs_required_check_run {
+                let check_runs_list = check_runs(
+                    self.api,
+                    self.contents_checks_token,
+                    &self.settings.repository,
+                    sha,
+                    &self.settings.check,
+                )
+                .await?;
                 RequiredCheckState::of(&check_runs_list, sha, &self.settings.check)
-                    == RequiredCheckState::Passed;
+                    == RequiredCheckState::Passed
+            } else {
+                true
+            };
 
-            if station_intent {
-                station = Some(verify_product_in_run(
-                    SigningProduct::AgentStation,
+            for contract in active_needed {
+                let discovery = verify_contract_in_run(
+                    contract,
                     &latest_attempt,
                     sha,
+                    &self.settings.check,
                     required_check_passed,
                     &jobs,
                     &artifacts,
                     now,
-                ));
+                );
+                discoveries.insert(contract.id.clone(), discovery);
             }
-            if technician_intent {
-                technician = Some(verify_product_in_run(
-                    SigningProduct::DarwinTechnician,
-                    &latest_attempt,
-                    sha,
-                    required_check_passed,
-                    &jobs,
-                    &artifacts,
-                    now,
-                ));
-            }
-            if commander_intent {
-                commander = Some(verify_product_in_run(
-                    SigningProduct::Commander,
-                    &latest_attempt,
-                    sha,
-                    required_check_passed,
-                    &jobs,
-                    &artifacts,
-                    now,
-                ));
-            }
-            if orbit_app_intent {
-                orbit_app = Some(verify_product_in_run(
-                    SigningProduct::OrbitApp,
-                    &latest_attempt,
-                    sha,
-                    required_check_passed,
-                    &jobs,
-                    &artifacts,
-                    now,
-                ));
-            }
-            if remote_control_intent {
-                remote_control = Some(verify_product_in_run(
-                    SigningProduct::RemoteControl,
-                    &latest_attempt,
-                    sha,
-                    required_check_passed,
-                    &jobs,
-                    &artifacts,
-                    now,
-                ));
-            }
-            if commander_ios_intent {
-                commander_ios = Some(verify_product_in_run(
-                    SigningProduct::CommanderIos,
-                    &latest_attempt,
-                    sha,
-                    required_check_passed,
-                    &jobs,
-                    &artifacts,
-                    now,
-                ));
-            }
+        }
+
+        for contract in contracts {
+            discoveries
+                .entry(contract.id.clone())
+                .or_insert(ProductDiscovery::None);
         }
 
         Ok(SigningInspection {
             branch_head,
             main_commits: commits,
-            agent_station: station.unwrap_or(ProductDiscovery::None),
-            darwin_technician: technician.unwrap_or(ProductDiscovery::None),
-            commander: commander.unwrap_or(ProductDiscovery::None),
-            orbit_app: orbit_app.unwrap_or(ProductDiscovery::None),
-            remote_control: remote_control.unwrap_or(ProductDiscovery::None),
-            commander_ios: commander_ios.unwrap_or(ProductDiscovery::None),
+            discoveries,
         })
     }
 
-    async fn first_parent_main_commits(&self) -> Result<Vec<String>> {
-        let mut rows = self.commits_page(&format!("refs/heads/{BRANCH}")).await?;
+    async fn first_parent_branch_commits(&self) -> Result<Vec<String>> {
+        let mut rows = self
+            .commits_page(&format!("refs/heads/{}", self.branch))
+            .await?;
         let head = rows.first().ok_or(GitHubError::Unavailable)?.sha.clone();
         if !valid_sha(&head) {
             return Err(GitHubError::Unavailable);
@@ -1366,15 +1561,16 @@ impl SigningSource<'_> {
         serde_json::from_value(ok_json(&reply)?).map_err(|_| GitHubError::Unavailable)
     }
 
-    async fn list_main_push_runs(&self) -> Result<Vec<WorkflowRun>> {
+    async fn list_branch_push_runs(&self) -> Result<Vec<WorkflowRun>> {
         let path = format!(
-            "{}/actions/workflows/{SIGNING_WORKFLOW_FILE}/runs",
-            self.settings.repository.path()
+            "{}/actions/workflows/{}/runs",
+            self.settings.repository.path(),
+            self.workflow_file
         );
         let reply = send(
             request(Method::GET, self.api, &path)
                 .token(self.actions_token)
-                .query([("event", "push"), ("branch", BRANCH)])
+                .query([("event", "push"), ("branch", self.branch)])
                 .query([("per_page", PAGE_SIZE)]),
         )
         .await?;
@@ -1386,15 +1582,20 @@ impl SigningSource<'_> {
         Ok(page.workflow_runs)
     }
 
-    async fn list_commit_main_push_runs(&self, sha: &str) -> Result<Vec<WorkflowRun>> {
+    async fn list_commit_branch_push_runs(&self, sha: &str) -> Result<Vec<WorkflowRun>> {
         let path = format!(
-            "{}/actions/workflows/{SIGNING_WORKFLOW_FILE}/runs",
-            self.settings.repository.path()
+            "{}/actions/workflows/{}/runs",
+            self.settings.repository.path(),
+            self.workflow_file
         );
         let reply = send(
             request(Method::GET, self.api, &path)
                 .token(self.actions_token)
-                .query([("head_sha", sha), ("event", "push"), ("branch", BRANCH)])
+                .query([
+                    ("head_sha", sha),
+                    ("event", "push"),
+                    ("branch", self.branch),
+                ])
                 .query([("per_page", PAGE_SIZE)]),
         )
         .await?;
@@ -1409,6 +1610,7 @@ impl SigningSource<'_> {
     async fn fetch_authoritative_latest_attempt(
         &self,
         listed: &WorkflowRun,
+        expected_repo: &str,
         sha: &str,
     ) -> std::result::Result<WorkflowRun, AuthoritativeAttemptError> {
         let run_path = format!(
@@ -1426,7 +1628,13 @@ impl SigningSource<'_> {
 
         if current.id != listed.id
             || current.run_number != listed.run_number
-            || !is_canonical_ci_main_push(&current, sha)
+            || !is_canonical_workflow_push(
+                &current,
+                expected_repo,
+                self.branch,
+                self.workflow_path,
+                sha,
+            )
         {
             return Err(AuthoritativeAttemptError::Rejected(
                 SigningVerificationError {
@@ -1436,7 +1644,7 @@ impl SigningSource<'_> {
                     run_attempt: Some(listed.run_attempt),
                     artifact_id: None,
                     message:
-                        "authoritative workflow run metadata disagreed with listed ci.yml main push"
+                        "authoritative workflow run metadata disagreed with listed workflow push"
                             .into(),
                 },
             ));
@@ -1472,7 +1680,13 @@ impl SigningSource<'_> {
         if attempt.id != current.id
             || attempt.run_number != current.run_number
             || attempt.run_attempt != current.run_attempt
-            || !is_canonical_ci_main_push(&attempt, sha)
+            || !is_canonical_workflow_push(
+                &attempt,
+                expected_repo,
+                self.branch,
+                self.workflow_path,
+                sha,
+            )
         {
             return Err(AuthoritativeAttemptError::Rejected(
                 SigningVerificationError {
@@ -1482,7 +1696,7 @@ impl SigningSource<'_> {
                     run_attempt: Some(current.run_attempt),
                     artifact_id: None,
                     message:
-                        "workflow run attempt metadata disagreed with authoritative ci.yml main push"
+                        "workflow run attempt metadata disagreed with authoritative workflow push"
                             .into(),
                 },
             ));
@@ -1496,7 +1710,7 @@ impl SigningSource<'_> {
                     run_attempt: Some(attempt.run_attempt),
                     artifact_id: None,
                     message: format!(
-                        "latest ci.yml run {} attempt {} is not completed/success (status={:?}, conclusion={:?})",
+                        "latest workflow run {} attempt {} is not completed/success (status={:?}, conclusion={:?})",
                         attempt.id, attempt.run_attempt, attempt.status, attempt.conclusion
                     ),
                 },
@@ -1581,11 +1795,18 @@ impl SigningSource<'_> {
         Err(GitHubError::Unavailable)
     }
 
-    async fn runs_signing_activity(&self, runs: &[WorkflowRun]) -> Result<HashSet<SigningProduct>> {
+    async fn runs_signing_activity(
+        &self,
+        runs: &[WorkflowRun],
+        contracts: &[CiPipelineContract],
+    ) -> Result<HashSet<String>> {
         let mut active = HashSet::new();
         for run in runs {
-            active.extend(self.run_signing_activity(run.id, run.run_attempt).await?);
-            if active.len() == SigningProduct::ALL.len() {
+            active.extend(
+                self.run_signing_activity(run.id, run.run_attempt, contracts)
+                    .await?,
+            );
+            if active.len() == contracts.len() {
                 break;
             }
         }
@@ -1596,16 +1817,18 @@ impl SigningSource<'_> {
         &self,
         run_id: i64,
         run_attempt: u32,
-    ) -> Result<HashSet<SigningProduct>> {
+        contracts: &[CiPipelineContract],
+    ) -> Result<HashSet<String>> {
         let artifacts = self.list_run_artifacts(run_id).await?;
         let jobs = if run_attempt > 0 {
             self.list_attempt_jobs(run_id, run_attempt).await?
         } else {
             Vec::new()
         };
-        Ok(SigningProduct::ALL
-            .into_iter()
-            .filter(|&product| has_product_signing_intent(product, &jobs, &artifacts))
+        Ok(contracts
+            .iter()
+            .filter(|contract| has_contract_signing_intent(contract, &jobs, &artifacts))
+            .map(|contract| contract.id.clone())
             .collect())
     }
 }
@@ -1615,32 +1838,30 @@ enum AuthoritativeAttemptError {
     Rejected(SigningVerificationError),
 }
 
-fn is_canonical_ci_main_push(run: &WorkflowRun, expected_sha: &str) -> bool {
+fn is_canonical_workflow_push(
+    run: &WorkflowRun,
+    expected_repo: &str,
+    expected_branch: &str,
+    expected_workflow_path: &str,
+    expected_sha: &str,
+) -> bool {
     if run.id <= 0 || run.run_number <= 0 || run.run_attempt == 0 {
         return false;
     }
-    if run.path != SIGNING_WORKFLOW_PATH
+    if run.path != expected_workflow_path
         || run.event != "push"
-        || run.head_branch.as_deref() != Some(BRANCH)
+        || run.head_branch.as_deref() != Some(expected_branch)
         || !run.head_sha.eq_ignore_ascii_case(expected_sha)
     {
         return false;
     }
-    if run.repository.id <= 0
-        || !run
-            .repository
-            .full_name
-            .eq_ignore_ascii_case(APPROVED_REPOSITORY)
-    {
+    if run.repository.id <= 0 || !run.repository.full_name.eq_ignore_ascii_case(expected_repo) {
         return false;
     }
     let Some(head_repo) = &run.head_repository else {
         return false;
     };
-    head_repo.id == run.repository.id
-        && head_repo
-            .full_name
-            .eq_ignore_ascii_case(APPROVED_REPOSITORY)
+    head_repo.id == run.repository.id && head_repo.full_name.eq_ignore_ascii_case(expected_repo)
 }
 
 fn select_latest_run<'a>(
@@ -1709,52 +1930,12 @@ fn matches_prefix(name: &str, prefix: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('-'))
 }
 
-impl ProductContract {
-    fn owns_artifact(&self, name: &str) -> bool {
-        matches_prefix(name, self.verified_artifact_prefix)
-            || self
-                .stage_artifact_prefix
-                .is_some_and(|prefix| matches_prefix(name, prefix))
-    }
-
-    // Only names unique to this generation distinguish it. In particular, the
-    // agent build and all iOS jobs are shared. Staging artifacts are evidence
-    // of intent, never a substitute for the exact verified artifact.
-    fn has_distinct_evidence(
-        &self,
-        other: &Self,
-        jobs: &[WorkflowJob],
-        artifacts: &[WorkflowArtifact],
-    ) -> bool {
-        if artifacts.iter().any(|a| self.owns_artifact(&a.name)) {
-            return true;
-        }
-        jobs.iter().any(|job| {
-            if job.name == self.build_job {
-                return self.build_job != other.build_job;
-            }
-            if job.name == self.attest_job {
-                return self.attest_job != other.attest_job;
-            }
-            if self.verify_job == other.verify_job {
-                return false;
-            }
-            job.name == self.verify_job
-                || (job.name == other.verify_job
-                    && job.steps.iter().any(|step| {
-                        self.verify_steps.contains(&step.name.as_str())
-                            || self.unpinned_bootstrap_step == Some(step.name.as_str())
-                    }))
-        })
-    }
-}
-
-fn has_product_signing_intent(
-    product: SigningProduct,
+fn has_contract_signing_intent(
+    root: &CiPipelineContract,
     jobs: &[WorkflowJob],
     artifacts: &[WorkflowArtifact],
 ) -> bool {
-    product.contracts().any(|contract| {
+    root.contracts().any(|contract| {
         artifacts
             .iter()
             .any(|artifact| contract.owns_artifact(&artifact.name))
@@ -1768,10 +1949,38 @@ fn has_product_signing_intent(
     })
 }
 
+#[cfg(test)]
 fn verify_product_in_run(
     product: SigningProduct,
     run: &WorkflowRun,
     sha: &str,
+    required_check_passed: bool,
+    jobs: &[WorkflowJob],
+    artifacts: &[WorkflowArtifact],
+    now: DateTime<Utc>,
+) -> ProductDiscovery {
+    let contract = CiPipelineContract::from_product(product);
+    verify_contract_in_run(
+        &contract,
+        run,
+        sha,
+        REQUIRED_CHECKS_JOB_NAME,
+        required_check_passed,
+        jobs,
+        artifacts,
+        now,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal CI contract verification helper"
+)]
+fn verify_contract_in_run(
+    root_contract: &CiPipelineContract,
+    run: &WorkflowRun,
+    sha: &str,
+    check_run_name: &str,
     required_check_passed: bool,
     jobs: &[WorkflowJob],
     artifacts: &[WorkflowArtifact],
@@ -1788,71 +1997,77 @@ fn verify_product_in_run(
         })
     };
 
-    if !is_canonical_ci_main_push(run, sha) {
+    if !is_canonical_workflow_push(
+        run,
+        &root_contract.repository,
+        &root_contract.branch,
+        &root_contract.workflow_path,
+        sha,
+    ) {
         return reject(
             "macos_signing.ci_provenance_mismatch",
             None,
             format!(
-                "workflow run does not match the approved main push for {}",
-                product.id()
+                "workflow run does not match the approved branch push for {}",
+                root_contract.id
             ),
         );
     }
 
-    let legacy = product.contract();
-    let contract = match product.harmonized_contract() {
-        Some(new) if new.has_distinct_evidence(legacy, jobs, artifacts) => {
-            if legacy.has_distinct_evidence(new, jobs, artifacts) {
+    let contract = match root_contract.harmonized.as_deref() {
+        Some(new) if new.has_distinct_evidence(root_contract, jobs, artifacts) => {
+            if root_contract.has_distinct_evidence(new, jobs, artifacts) {
                 return reject(
                     "macos_signing.ci_provenance_mismatch",
                     None,
-                    format!("mixed CI naming generations for {}", product.id()),
+                    format!("mixed CI naming generations for {}", root_contract.id),
                 );
             }
             new
         }
-        _ => legacy,
+        _ => root_contract,
     };
 
-    if !required_check_passed {
+    if contract.gate_jobs.iter().any(|g| g == check_run_name) && !required_check_passed {
         return reject(
             "macos_signing.ci_checks_unverified",
             None,
             format!(
-                "GitHub Actions check run {:?} did not pass cleanly on commit {sha}",
-                REQUIRED_CHECKS_JOB_NAME
+                "GitHub Actions check run {check_run_name:?} did not pass cleanly on commit {sha}"
             ),
         );
     }
 
-    let checks_verdict = match verify_unique_job(
-        jobs,
-        run,
-        sha,
-        CHECKS_VERDICT_JOB_NAME,
-        RunnerPolicy::Hosted(HOSTED_LINUX_LABELS),
-        &[],
-    ) {
-        Ok(job) => job,
-        Err(err) => return ProductDiscovery::Rejected(err),
-    };
-    let required_checks = match verify_unique_job(
-        jobs,
-        run,
-        sha,
-        REQUIRED_CHECKS_JOB_NAME,
-        RunnerPolicy::Hosted(HOSTED_LINUX_LABELS),
-        &[],
-    ) {
-        Ok(job) => job,
-        Err(err) => return ProductDiscovery::Rejected(err),
-    };
+    let mut checks_verdict: Option<VerifiedJobTiming> = None;
+    let mut required_checks: Option<VerifiedJobTiming> = None;
+    let mut fallback_gate_id: Option<i64> = None;
+    for gate_name in &contract.gate_jobs {
+        let timing = match verify_unique_job(
+            jobs,
+            run,
+            sha,
+            gate_name,
+            RunnerPolicy::Hosted(HOSTED_LINUX_LABELS),
+            &[],
+        ) {
+            Ok(job) => job,
+            Err(err) => return ProductDiscovery::Rejected(err),
+        };
+        if gate_name == CHECKS_VERDICT_JOB_NAME {
+            checks_verdict = Some(timing);
+        } else if gate_name == REQUIRED_CHECKS_JOB_NAME {
+            required_checks = Some(timing);
+        } else if fallback_gate_id.is_none() {
+            fallback_gate_id = Some(timing.id);
+        }
+    }
+
     let build_job = match verify_unique_job(
         jobs,
         run,
         sha,
-        contract.build_job,
-        RunnerPolicy::MacOsBuild,
+        &contract.build_job,
+        RunnerPolicy::MacOsBuild(&contract.allowed_build_runner_labels),
         &[],
     ) {
         Ok(job) => job,
@@ -1862,7 +2077,7 @@ fn verify_product_in_run(
         jobs,
         run,
         sha,
-        contract.attest_job,
+        &contract.attest_job,
         RunnerPolicy::Hosted(HOSTED_LINUX_LABELS),
         &[],
     ) {
@@ -1871,17 +2086,19 @@ fn verify_product_in_run(
     };
     let bootstrap = contract
         .unpinned_bootstrap_step
-        .is_some_and(|step| is_clean_unpinned_commander_bootstrap(contract, step, jobs, artifacts));
+        .as_deref()
+        .is_some_and(|step| is_clean_unpinned_bootstrap(contract, step, jobs, artifacts));
+    let verify_step_refs: Vec<&str> = contract.verify_steps.iter().map(String::as_str).collect();
     let verify_job = match verify_unique_job(
         jobs,
         run,
         sha,
-        contract.verify_job,
+        &contract.verify_job,
         RunnerPolicy::Hosted(HOSTED_LINUX_LABELS),
         if bootstrap {
             &[]
         } else {
-            contract.verify_steps
+            verify_step_refs.as_slice()
         },
     ) {
         Ok(job) => job,
@@ -1891,7 +2108,7 @@ fn verify_product_in_run(
     // For pinned Commander builds, refuse if the mutually exclusive unpinned-bootstrap step also
     // ran/succeeded in the same verify job.
     if !bootstrap
-        && let Some(bootstrap_step) = contract.unpinned_bootstrap_step
+        && let Some(bootstrap_step) = contract.unpinned_bootstrap_step.as_deref()
         && jobs.iter().any(|job| {
             job.name == contract.verify_job
                 && job.steps.iter().any(|step| {
@@ -1905,40 +2122,34 @@ fn verify_product_in_run(
             "macos_signing.ci_verify_step_ambiguous",
             None,
             format!(
-                "mutually exclusive step {:?} was not skipped on authorized Commander run {} attempt {}",
+                "mutually exclusive step {:?} was not skipped on authorized run {} attempt {}",
                 bootstrap_step, run.id, run.run_attempt
             ),
         );
     }
 
-    // Enforce exact causal DAG ordering within the same run/attempt matching
-    // `.github/workflows/ci.yml`:
-    // - AgentStation & Commander (built inside `apple-signing-inputs.yml` after `verdict`):
-    //   Checks verdict -> build_job -> attest_job -> verify_job -> Required checks.
-    // - DarwinTechnician (`Build orbit-agent for macOS` runs in parallel with `Checks verdict`
-    //   via `needs: [plan]`, and `apple-signing-inputs` runs `attest_job` only after BOTH
-    //   `Checks verdict` and `build_job` succeed):
-    //   {Checks verdict, build_job} -> attest_job -> verify_job -> Required checks.
-    if contract.build_after_checks_verdict {
-        if build_job.started_at < checks_verdict.completed_at {
+    if let Some(ref checks_verdict) = checks_verdict {
+        if contract.build_after_checks_verdict {
+            if build_job.started_at < checks_verdict.completed_at {
+                return reject(
+                    "macos_signing.ci_job_order_invalid",
+                    None,
+                    format!(
+                        "producer job {:?} started before {:?} completed",
+                        contract.build_job, CHECKS_VERDICT_JOB_NAME
+                    ),
+                );
+            }
+        } else if attest_job.started_at < checks_verdict.completed_at {
             return reject(
                 "macos_signing.ci_job_order_invalid",
                 None,
                 format!(
-                    "producer job {:?} started before {:?} completed",
-                    contract.build_job, CHECKS_VERDICT_JOB_NAME
+                    "attestation job {:?} started before {:?} completed",
+                    contract.attest_job, CHECKS_VERDICT_JOB_NAME
                 ),
             );
         }
-    } else if attest_job.started_at < checks_verdict.completed_at {
-        return reject(
-            "macos_signing.ci_job_order_invalid",
-            None,
-            format!(
-                "attestation job {:?} started before {:?} completed",
-                contract.attest_job, CHECKS_VERDICT_JOB_NAME
-            ),
-        );
     }
     if attest_job.started_at < build_job.completed_at {
         return reject(
@@ -1960,7 +2171,9 @@ fn verify_product_in_run(
             ),
         );
     }
-    if required_checks.completed_at < verify_job.completed_at {
+    if let Some(ref required_checks) = required_checks
+        && required_checks.completed_at < verify_job.completed_at
+    {
         return reject(
             "macos_signing.ci_job_order_invalid",
             None,
@@ -1976,8 +2189,7 @@ fn verify_product_in_run(
         return ProductDiscovery::None;
     }
 
-    // Consume ONLY the final verified artifact `apple-signing-verified-<target>-<run_id>-<run_attempt>`.
-    // Never fall back to staging artifacts or artifacts from another run/attempt.
+    // Consume ONLY the final verified artifact `<prefix>-<run_id>-<run_attempt>`.
     let expected_artifact_name = contract.verified_artifact_name(run.id, run.run_attempt);
     let matching_artifacts: Vec<&WorkflowArtifact> = artifacts
         .iter()
@@ -1989,7 +2201,7 @@ fn verify_product_in_run(
                 "macos_signing.ci_artifact_missing",
                 None,
                 format!(
-                    "expected verified signing artifact {expected_artifact_name:?} missing from ci.yml run {} attempt {}",
+                    "expected verified signing artifact {expected_artifact_name:?} missing from run {} attempt {}",
                     run.id, run.run_attempt
                 ),
             );
@@ -2000,7 +2212,7 @@ fn verify_product_in_run(
                 "macos_signing.ci_artifact_ambiguous",
                 None,
                 format!(
-                    "{} artifacts named {expected_artifact_name:?} exist in ci.yml run {}; refusing ambiguity",
+                    "{} artifacts named {expected_artifact_name:?} exist in run {}; refusing ambiguity",
                     matching_artifacts.len(),
                     run.id
                 ),
@@ -2062,20 +2274,16 @@ fn verify_product_in_run(
     if wr.id != run.id
         || wr.repository_id != run.repository.id
         || wr.head_repository_id != run.repository.id
-        || wr.head_branch.as_deref() != Some(BRANCH)
+        || wr.head_branch.as_deref() != Some(contract.branch.as_str())
         || !wr.head_sha.eq_ignore_ascii_case(sha)
     {
         return reject(
             "macos_signing.ci_artifact_provenance_mismatch",
             Some(artifact.id),
-            "signing artifact workflow_run binding does not match verified ci.yml main push".into(),
+            "signing artifact workflow_run binding does not match verified branch push".into(),
         );
     }
 
-    // Final verified artifacts are uploaded ONLY by the isolated `verify_job` AFTER
-    // `gh attestation verify` succeeds, so timestamps must lie strictly within
-    // `[verify_job.started_at, verify_job.completed_at]` (blocks pre-verify spoof & post-verify
-    // substitution).
     if artifact.created_at < verify_job.started_at
         || artifact.updated_at < artifact.created_at
         || artifact.created_at > verify_job.completed_at
@@ -2096,22 +2304,29 @@ fn verify_product_in_run(
     }
 
     ProductDiscovery::Candidate(VerifiedCiSigningInput {
-        product,
-        repository: APPROVED_REPOSITORY.to_owned(),
+        pipeline_id: root_contract.id.clone(),
+        product: root_contract.builtin_product,
+        repository: root_contract.repository.clone(),
         repository_id: run.repository.id,
         source_commit: sha.to_owned(),
-        workflow_path: SIGNING_WORKFLOW_PATH.to_owned(),
+        workflow_path: root_contract.workflow_path.clone(),
         run_id: run.id,
         run_number: run.run_number,
         run_attempt: run.run_attempt,
         producer_job_id: build_job.id,
-        producer_job_name: contract.build_job.to_owned(),
+        producer_job_name: contract.build_job.clone(),
         attest_job_id: attest_job.id,
-        attest_job_name: contract.attest_job.to_owned(),
+        attest_job_name: contract.attest_job.clone(),
         verify_job_id: verify_job.id,
-        verify_job_name: contract.verify_job.to_owned(),
-        checks_verdict_job_id: checks_verdict.id,
-        required_checks_job_id: required_checks.id,
+        verify_job_name: contract.verify_job.clone(),
+        checks_verdict_job_id: checks_verdict
+            .map(|j| j.id)
+            .or(fallback_gate_id)
+            .unwrap_or(0),
+        required_checks_job_id: required_checks
+            .map(|j| j.id)
+            .or(fallback_gate_id)
+            .unwrap_or(0),
         artifact_id: artifact.id,
         artifact_name: artifact.name.clone(),
         artifact_size_bytes: artifact.size_in_bytes,
@@ -2132,7 +2347,7 @@ fn verify_unique_job(
     run: &WorkflowRun,
     sha: &str,
     expected_name: &str,
-    runner_policy: RunnerPolicy,
+    runner_policy: RunnerPolicy<'_>,
     required_steps: &[&str],
 ) -> std::result::Result<VerifiedJobTiming, SigningVerificationError> {
     let err = |code: &'static str, message: String| SigningVerificationError {
@@ -2272,15 +2487,15 @@ fn verify_unique_job(
 
 /// A bootstrap must verify the bundle, skip every signing step, and record readiness.
 /// The caller checks the job identity, runner and causal order for both outcomes.
-fn is_clean_unpinned_commander_bootstrap(
-    contract: &ProductContract,
+fn is_clean_unpinned_bootstrap(
+    contract: &CiPipelineContract,
     bootstrap_step: &str,
     jobs: &[WorkflowJob],
     artifacts: &[WorkflowArtifact],
 ) -> bool {
     if artifacts
         .iter()
-        .any(|artifact| matches_prefix(&artifact.name, contract.verified_artifact_prefix))
+        .any(|artifact| matches_prefix(&artifact.name, &contract.verified_artifact_prefix))
     {
         return false;
     }
@@ -2288,13 +2503,13 @@ fn is_clean_unpinned_commander_bootstrap(
         return false;
     };
     let mut relevant = job.steps.iter().filter(|step| {
-        contract.verify_steps.contains(&step.name.as_str()) || step.name == bootstrap_step
+        contract.verify_steps.iter().any(|s| s == &step.name) || step.name == bootstrap_step
     });
     let expected = contract
         .verify_steps
         .iter()
         .enumerate()
-        .map(|(i, &name)| (name, if i == 0 { "success" } else { "skipped" }))
+        .map(|(i, name)| (name.as_str(), if i == 0 { "success" } else { "skipped" }))
         .chain([(bootstrap_step, "success")]);
     for (name, conclusion) in expected {
         if !relevant.next().is_some_and(|step| {
@@ -2308,23 +2523,44 @@ fn is_clean_unpinned_commander_bootstrap(
     relevant.next().is_none()
 }
 
-fn is_trusted_runner(job: &WorkflowJob, policy: RunnerPolicy) -> bool {
+fn is_trusted_runner(job: &WorkflowJob, policy: RunnerPolicy<'_>) -> bool {
     match policy {
         RunnerPolicy::Hosted(allowed_labels) => is_trusted_hosted_runner(job, allowed_labels),
-        RunnerPolicy::MacOsBuild => {
+        RunnerPolicy::MacOsBuild(extra_labels) => {
             is_trusted_hosted_runner(job, HOSTED_MACOS_LABELS)
-                || is_trusted_self_hosted_macos_build_runner(job)
+                || is_trusted_self_hosted_macos_build_runner(job, extra_labels)
+                || (!extra_labels.is_empty() && is_trusted_hosted_runner_owned(job, extra_labels))
         }
     }
 }
 
-fn is_trusted_self_hosted_macos_build_runner(job: &WorkflowJob) -> bool {
+fn is_trusted_self_hosted_macos_build_runner(job: &WorkflowJob, extra_labels: &[String]) -> bool {
     let [label] = job.labels.as_slice() else {
         return false;
     };
     let allowed = configured_self_hosted_macos_build_labels();
-    allowed.iter().any(|candidate| candidate == label)
+    (allowed.iter().any(|candidate| candidate == label)
+        || extra_labels.iter().any(|candidate| candidate == label))
         && job.runner_group_name.as_deref() == Some("Default")
+}
+
+fn is_trusted_hosted_runner_owned(job: &WorkflowJob, allowed_labels: &[String]) -> bool {
+    if job.labels.is_empty() {
+        return false;
+    }
+    if job
+        .labels
+        .iter()
+        .any(|label| !allowed_labels.iter().any(|allowed| allowed == label))
+    {
+        return false;
+    }
+    if let Some(group) = job.runner_group_name.as_deref()
+        && !group.eq_ignore_ascii_case("GitHub Actions")
+    {
+        return false;
+    }
+    true
 }
 
 fn is_trusted_hosted_runner(job: &WorkflowJob, allowed_labels: &[&str]) -> bool {
@@ -2351,6 +2587,7 @@ async fn download_artifact_zip_with_token(
     repo_path: &str,
     actions_token: &str,
     candidate: &VerifiedCiSigningInput,
+    max_outer_zip_bytes: u64,
     directory: &Path,
 ) -> std::result::Result<DownloadedArtifactZip, ArtifactDownloadError> {
     // Hardened client refuses automatic redirects so the `actions: read` bearer token never leaves
@@ -2379,9 +2616,7 @@ async fn download_artifact_zip_with_token(
         })?;
 
     let mut response = follow_artifact_redirect(&client, initial).await?;
-    let max_bytes = candidate
-        .artifact_size_bytes
-        .min(candidate.product.contract().max_outer_zip_bytes);
+    let max_bytes = candidate.artifact_size_bytes.min(max_outer_zip_bytes);
 
     if let Some(declared_len) = response.content_length()
         && (declared_len == 0 || declared_len != candidate.artifact_size_bytes)
@@ -2534,6 +2769,26 @@ mod tests {
     const COMMIT_B: &str = "2222222222222222222222222222222222222222";
     const SIDE_COMMIT: &str = "3333333333333333333333333333333333333333";
     const REPO_ID: i64 = 1_486_801_149;
+
+    fn builtin_contracts() -> Vec<CiPipelineContract> {
+        SigningProduct::ALL
+            .iter()
+            .copied()
+            .map(CiPipelineContract::from_product)
+            .collect()
+    }
+
+    fn builtin_test_source<'a>(settings: &'a Settings, api: &'a str) -> SigningSource<'a> {
+        SigningSource {
+            settings,
+            api,
+            branch: BRANCH,
+            workflow_path: SIGNING_WORKFLOW_PATH,
+            workflow_file: SIGNING_WORKFLOW_FILE,
+            contents_checks_token: "cc-token",
+            actions_token: "actions-token",
+        }
+    }
 
     fn sample_digest(byte: u8) -> String {
         format!("sha256:{}", format!("{byte:02x}").repeat(32))
@@ -2712,7 +2967,11 @@ mod tests {
             if legacy.stage_artifact_prefix.is_some() {
                 artifacts.push(artifact(&format!("apple-signing-stage-{target}-42-2")));
             }
-            assert!(has_product_signing_intent(product, &[], &artifacts));
+            assert!(has_contract_signing_intent(
+                &CiPipelineContract::from_product(product),
+                &[],
+                &artifacts
+            ));
             let ProductDiscovery::Candidate(mut input) = verify(&renamed, &artifacts) else {
                 panic!("rejected harmonized {product:?}");
             };
@@ -3034,29 +3293,36 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
 
         let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
-        let source = SigningSource {
-            settings: &settings,
-            api: &api,
-            contents_checks_token: "cc-token",
-            actions_token: "actions-token",
-        };
+        let source = builtin_test_source(&settings, &api);
         let inspection = source
-            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .inspect(
+                &builtin_contracts(),
+                &SigningSettledWatermarks::default(),
+                Utc::now(),
+            )
             .await
             .unwrap();
         assert_eq!(inspection.branch_head, COMMIT_A);
-        let ProductDiscovery::Candidate(station) = inspection.agent_station else {
-            panic!("expected station candidate: {:?}", inspection.agent_station);
+        let ProductDiscovery::Candidate(station) =
+            inspection.get_product(SigningProduct::AgentStation).clone()
+        else {
+            panic!(
+                "expected station candidate: {:?}",
+                inspection.get_product(SigningProduct::AgentStation)
+            );
         };
         assert_eq!(station.artifact_id, 901);
         assert_eq!(
             station.artifact_name,
             "apple-signing-verified-station-darwin-arm64-5001-1"
         );
-        let ProductDiscovery::Candidate(tech) = inspection.darwin_technician else {
+        let ProductDiscovery::Candidate(tech) = inspection
+            .get_product(SigningProduct::DarwinTechnician)
+            .clone()
+        else {
             panic!(
                 "expected technician candidate: {:?}",
-                inspection.darwin_technician
+                inspection.get_product(SigningProduct::DarwinTechnician)
             );
         };
         assert_eq!(tech.artifact_id, 902);
@@ -3171,7 +3437,13 @@ mod tests {
         ] {
             let mut bad_run = parsed_run.clone();
             mutate(&mut bad_run);
-            assert!(!is_canonical_ci_main_push(&bad_run, COMMIT_A));
+            assert!(!is_canonical_workflow_push(
+                &bad_run,
+                APPROVED_REPOSITORY,
+                BRANCH,
+                SIGNING_WORKFLOW_PATH,
+                COMMIT_A
+            ));
         }
 
         // Negative: only latest run is allowed (failed newer run rejects older green run).
@@ -3376,10 +3648,15 @@ mod tests {
         assert!(inspection.is_same_or_descendant_on_main(COMMIT_A, COMMIT_B));
         assert!(inspection.is_same_or_descendant_on_main(COMMIT_A, COMMIT_A));
         assert!(!inspection.is_same_or_descendant_on_main(COMMIT_B, COMMIT_A));
-        let ProductDiscovery::Candidate(cand) = inspection.agent_station else {
+        let ProductDiscovery::Candidate(cand) =
+            inspection.get_product(SigningProduct::AgentStation).clone()
+        else {
             panic!("expected verified station candidate");
         };
-        assert_eq!(inspection.darwin_technician, ProductDiscovery::None);
+        assert_eq!(
+            inspection.get_product(SigningProduct::DarwinTechnician),
+            &ProductDiscovery::None
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let dl = settings
@@ -3592,24 +3869,26 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
 
         let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
-        let source = SigningSource {
-            settings: &settings,
-            api: &api,
-            contents_checks_token: "cc-token",
-            actions_token: "actions-token",
-        };
+        let source = builtin_test_source(&settings, &api);
         let inspection = source
-            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .inspect(
+                &builtin_contracts(),
+                &SigningSettledWatermarks::default(),
+                Utc::now(),
+            )
             .await
             .unwrap();
         // Attempt 1 succeeded in the list, but authoritative attempt 2 failed -> Station rejected!
         assert!(matches!(
-            inspection.agent_station,
+            inspection.get_product(SigningProduct::AgentStation),
             ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_run_unsuccessful"
         ));
         // Historical COMMIT_B only had `Build orbit-agent for macOS` + `release-orbit-agent-darwin-arm64`
         // without any signing jobs/verified artifacts -> ignored cleanly as None!
-        assert_eq!(inspection.darwin_technician, ProductDiscovery::None);
+        assert_eq!(
+            inspection.get_product(SigningProduct::DarwinTechnician),
+            &ProductDiscovery::None
+        );
     }
 
     #[laravel::test(app = crate::app::testing)]
@@ -3938,19 +4217,18 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
 
         let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
-        let source = SigningSource {
-            settings: &settings,
-            api: &api,
-            contents_checks_token: "cc-token",
-            actions_token: "actions-token",
-        };
+        let source = builtin_test_source(&settings, &api);
         let inspection = source
-            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .inspect(
+                &builtin_contracts(),
+                &SigningSettledWatermarks::default(),
+                Utc::now(),
+            )
             .await
             .unwrap();
 
         // Skipped Station jobs on newer COMMIT_A MUST NOT hide active Station on older COMMIT_B!
-        match inspection.darwin_technician {
+        match inspection.get_product(SigningProduct::DarwinTechnician) {
             ProductDiscovery::Candidate(tech) => {
                 assert_eq!(tech.source_commit, COMMIT_A);
                 assert_eq!(tech.run_id, 8001);
@@ -3958,7 +4236,7 @@ mod tests {
             }
             other => panic!("expected Technician candidate from COMMIT_A, got {other:?}"),
         }
-        match inspection.agent_station {
+        match inspection.get_product(SigningProduct::AgentStation) {
             ProductDiscovery::Candidate(station) => {
                 assert_eq!(station.source_commit, COMMIT_B);
                 assert_eq!(station.run_id, 8000);
@@ -4318,51 +4596,66 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
 
         let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
-        let source = SigningSource {
-            settings: &settings,
-            api: &api,
-            contents_checks_token: "cc-token",
-            actions_token: "actions-token",
-        };
+        let source = builtin_test_source(&settings, &api);
+        let contracts = builtin_contracts();
 
         // 1. Initial scan with no watermarks inspects C, A, B and discovers both candidates.
         let first = source
-            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .inspect(&contracts, &SigningSettledWatermarks::default(), Utc::now())
             .await
             .unwrap();
         assert!(
-            matches!(first.darwin_technician, ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_A)
+            matches!(first.get_product(SigningProduct::DarwinTechnician), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_A)
         );
         assert!(
-            matches!(first.agent_station, ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
+            matches!(first.get_product(SigningProduct::AgentStation), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
         );
         assert!(per_commit_calls.load(Ordering::SeqCst) >= 6);
 
         // 2. Steady-state wake with settled watermarks on A (Technician) and B (Station):
         //    C is memoized as no-intent, A & B stop at settled watermarks -> ZERO per-commit calls!
         per_commit_calls.store(0, Ordering::SeqCst);
-        let watermarks = SigningSettledWatermarks {
-            agent_station: Some(SigningWatermark {
+        let mut watermarks = SigningSettledWatermarks::default();
+        watermarks.insert(
+            SigningProduct::AgentStation.id(),
+            SigningWatermark {
                 source_commit: COMMIT_B.into(),
                 run_id: 9001,
                 run_attempt: 1,
-            }),
-            darwin_technician: Some(SigningWatermark {
+            },
+        );
+        watermarks.insert(
+            SigningProduct::DarwinTechnician.id(),
+            SigningWatermark {
                 source_commit: COMMIT_A.into(),
                 run_id: 9002,
                 run_attempt: 1,
-            }),
-            commander: None,
-            orbit_app: None,
-            remote_control: None,
-            commander_ios: None,
-        };
-        let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
-        assert_eq!(steady.agent_station, ProductDiscovery::None);
-        assert_eq!(steady.darwin_technician, ProductDiscovery::None);
-        assert_eq!(steady.commander, ProductDiscovery::None);
-        assert_eq!(steady.orbit_app, ProductDiscovery::None);
-        assert_eq!(steady.remote_control, ProductDiscovery::None);
+            },
+        );
+        let steady = source
+            .inspect(&contracts, &watermarks, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            steady.get_product(SigningProduct::AgentStation),
+            &ProductDiscovery::None
+        );
+        assert_eq!(
+            steady.get_product(SigningProduct::DarwinTechnician),
+            &ProductDiscovery::None
+        );
+        assert_eq!(
+            steady.get_product(SigningProduct::Commander),
+            &ProductDiscovery::None
+        );
+        assert_eq!(
+            steady.get_product(SigningProduct::OrbitApp),
+            &ProductDiscovery::None
+        );
+        assert_eq!(
+            steady.get_product(SigningProduct::RemoteControl),
+            &ProductDiscovery::None
+        );
         assert_eq!(
             per_commit_calls.load(Ordering::SeqCst),
             0,
@@ -4373,18 +4666,20 @@ mod tests {
         //    C (no intent) and A (Technician-only, Station=false) are both skipped from cache,
         //    while Station candidate on B is STILL freshly re-read from GitHub before dispatch!
         per_commit_calls.store(0, Ordering::SeqCst);
-        let partial_wm = SigningSettledWatermarks {
-            agent_station: None,
-            darwin_technician: watermarks.darwin_technician.clone(),
-            commander: None,
-            orbit_app: None,
-            remote_control: None,
-            commander_ios: None,
-        };
-        let partial = source.inspect(&partial_wm, Utc::now()).await.unwrap();
-        assert_eq!(partial.darwin_technician, ProductDiscovery::None);
+        let mut partial_wm = SigningSettledWatermarks::default();
+        if let Some(wm) = watermarks.get(SigningProduct::DarwinTechnician.id()) {
+            partial_wm.insert(SigningProduct::DarwinTechnician.id(), wm.clone());
+        }
+        let partial = source
+            .inspect(&contracts, &partial_wm, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            partial.get_product(SigningProduct::DarwinTechnician),
+            &ProductDiscovery::None
+        );
         assert!(
-            matches!(partial.agent_station, ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
+            matches!(partial.get_product(SigningProduct::AgentStation), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_B)
         );
         assert_eq!(
             per_commit_calls.load(Ordering::SeqCst),
@@ -4395,9 +4690,15 @@ mod tests {
         // 4. Strictly newer run_attempt=2 on settled watermark commit A STILL triggers fresh read!
         per_commit_calls.store(0, Ordering::SeqCst);
         tech_attempt.store(2, Ordering::SeqCst);
-        let rerun = source.inspect(&watermarks, Utc::now()).await.unwrap();
-        assert_eq!(rerun.agent_station, ProductDiscovery::None);
-        match rerun.darwin_technician {
+        let rerun = source
+            .inspect(&contracts, &watermarks, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            rerun.get_product(SigningProduct::AgentStation),
+            &ProductDiscovery::None
+        );
+        match rerun.get_product(SigningProduct::DarwinTechnician) {
             ProductDiscovery::Candidate(cand) => {
                 assert_eq!(cand.source_commit, COMMIT_A);
                 assert_eq!(cand.run_id, 9002);
@@ -4724,25 +5025,24 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
 
         let settings = Settings::new(APPROVED_REPOSITORY, REQUIRED_CHECKS_JOB_NAME.into()).unwrap();
-        let source = SigningSource {
-            settings: &settings,
-            api: &api,
-            contents_checks_token: "cc-token",
-            actions_token: "actions-token",
-        };
+        let source = builtin_test_source(&settings, &api);
+        let contracts = builtin_contracts();
 
         // 1. Skipped Commander jobs on COMMIT_A MUST NOT hide active Commander on COMMIT_B.
         let inspection = source
-            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .inspect(&contracts, &SigningSettledWatermarks::default(), Utc::now())
             .await
             .unwrap();
         assert!(
-            matches!(inspection.agent_station, ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_A && c.artifact_id == 9951)
+            matches!(inspection.get_product(SigningProduct::AgentStation), ProductDiscovery::Candidate(c) if c.source_commit == COMMIT_A && c.artifact_id == 9951)
         );
-        assert_eq!(inspection.darwin_technician, ProductDiscovery::None);
-        match inspection.commander {
+        assert_eq!(
+            inspection.get_product(SigningProduct::DarwinTechnician),
+            &ProductDiscovery::None
+        );
+        match inspection.get_product(SigningProduct::Commander) {
             ProductDiscovery::Candidate(cmd) => {
-                assert_eq!(cmd.product, SigningProduct::Commander);
+                assert_eq!(cmd.product, Some(SigningProduct::Commander));
                 assert_eq!(cmd.source_commit, COMMIT_B);
                 assert_eq!(cmd.run_id, 9500);
                 assert_eq!(cmd.run_attempt, 1);
@@ -4758,28 +5058,47 @@ mod tests {
         // 2. Separate Commander watermark stops Commander scanning while Station watermark stops
         //    Station scanning -> ZERO per-commit calls on steady state!
         per_commit_calls.store(0, Ordering::SeqCst);
-        let watermarks = SigningSettledWatermarks {
-            agent_station: Some(SigningWatermark {
+        let mut watermarks = SigningSettledWatermarks::default();
+        watermarks.insert(
+            SigningProduct::AgentStation.id(),
+            SigningWatermark {
                 source_commit: COMMIT_A.into(),
                 run_id: 9501,
                 run_attempt: 1,
-            }),
-            darwin_technician: None,
-            commander: Some(SigningWatermark {
+            },
+        );
+        watermarks.insert(
+            SigningProduct::Commander.id(),
+            SigningWatermark {
                 source_commit: COMMIT_B.into(),
                 run_id: 9500,
                 run_attempt: 1,
-            }),
-            orbit_app: None,
-            remote_control: None,
-            commander_ios: None,
-        };
-        let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
-        assert_eq!(steady.agent_station, ProductDiscovery::None);
-        assert_eq!(steady.darwin_technician, ProductDiscovery::None);
-        assert_eq!(steady.commander, ProductDiscovery::None);
-        assert_eq!(steady.orbit_app, ProductDiscovery::None);
-        assert_eq!(steady.remote_control, ProductDiscovery::None);
+            },
+        );
+        let steady = source
+            .inspect(&contracts, &watermarks, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            steady.get_product(SigningProduct::AgentStation),
+            &ProductDiscovery::None
+        );
+        assert_eq!(
+            steady.get_product(SigningProduct::DarwinTechnician),
+            &ProductDiscovery::None
+        );
+        assert_eq!(
+            steady.get_product(SigningProduct::Commander),
+            &ProductDiscovery::None
+        );
+        assert_eq!(
+            steady.get_product(SigningProduct::OrbitApp),
+            &ProductDiscovery::None
+        );
+        assert_eq!(
+            steady.get_product(SigningProduct::RemoteControl),
+            &ProductDiscovery::None
+        );
         assert_eq!(per_commit_calls.load(Ordering::SeqCst), 0);
 
         // 3. Direct negative verification checks on Commander: missing verify step, untrusted
@@ -5112,19 +5431,18 @@ mod tests {
         let api2 = format!("http://{}", listener2.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener2, unpinned_routes).await.unwrap() });
 
-        let source2 = SigningSource {
-            settings: &settings,
-            api: &api2,
-            contents_checks_token: "cc-token",
-            actions_token: "actions-token",
-        };
+        let source2 = builtin_test_source(&settings, &api2);
         let unpinned_inspection = source2
-            .inspect(&SigningSettledWatermarks::default(), Utc::now())
+            .inspect(
+                &builtin_contracts(),
+                &SigningSettledWatermarks::default(),
+                Utc::now(),
+            )
             .await
             .unwrap();
         assert_eq!(
-            unpinned_inspection.commander,
-            ProductDiscovery::None,
+            unpinned_inspection.get_product(SigningProduct::Commander),
+            &ProductDiscovery::None,
             "clean unpinned-bootstrap Commander build on COMMIT_A must return None without falling back to older COMMIT_B"
         );
     }
@@ -5151,11 +5469,11 @@ mod tests {
         with_test_self_hosted_macos_build_labels(&[], || {
             assert!(is_trusted_runner(
                 &make_job(&["xcode-27"], Some("GitHub Actions")),
-                RunnerPolicy::MacOsBuild
+                RunnerPolicy::MacOsBuild(&[])
             ));
             assert!(!is_trusted_runner(
                 &make_job(&["macos-runner-a"], Some("Default")),
-                RunnerPolicy::MacOsBuild
+                RunnerPolicy::MacOsBuild(&[])
             ));
         });
 
@@ -5164,15 +5482,15 @@ mod tests {
         with_test_self_hosted_macos_build_labels(&["macos-runner-a", "macos-runner-b"], || {
             assert!(is_trusted_runner(
                 &make_job(&["xcode-27"], Some("GitHub Actions")),
-                RunnerPolicy::MacOsBuild
+                RunnerPolicy::MacOsBuild(&[])
             ));
             assert!(is_trusted_runner(
                 &make_job(&["macos-runner-a"], Some("Default")),
-                RunnerPolicy::MacOsBuild
+                RunnerPolicy::MacOsBuild(&[])
             ));
             assert!(is_trusted_runner(
                 &make_job(&["macos-runner-b"], Some("Default")),
-                RunnerPolicy::MacOsBuild
+                RunnerPolicy::MacOsBuild(&[])
             ));
 
             // Rejects missing/wrong runner group, extra labels, unconfigured labels, or self-hosted tags.
@@ -5195,7 +5513,7 @@ mod tests {
                 (&[][..], Some("Default")),
             ] {
                 assert!(
-                    !is_trusted_runner(&make_job(labels, group), RunnerPolicy::MacOsBuild),
+                    !is_trusted_runner(&make_job(labels, group), RunnerPolicy::MacOsBuild(&[])),
                     "expected rejection for labels={labels:?}, group={group:?}"
                 );
             }
@@ -5359,7 +5677,7 @@ mod tests {
                 now,
             ),
             ProductDiscovery::Candidate(cand)
-                if cand.product == SigningProduct::Commander
+                if cand.product == Some(SigningProduct::Commander)
                     && cand.producer_job_id == 21
                     && cand.artifact_id == 98002
         ));
@@ -5572,7 +5890,7 @@ mod tests {
                 &artifacts,
                 now,
             ),
-            ProductDiscovery::Candidate(cand) if cand.product == SigningProduct::DarwinTechnician
+            ProductDiscovery::Candidate(cand) if cand.product == Some(SigningProduct::DarwinTechnician)
         ));
 
         // 1b. DarwinTechnician PASSES when `Build orbit-agent for macOS` starts before
@@ -5596,7 +5914,7 @@ mod tests {
                 &artifacts,
                 now,
             ),
-            ProductDiscovery::Candidate(cand) if cand.product == SigningProduct::DarwinTechnician
+            ProductDiscovery::Candidate(cand) if cand.product == Some(SigningProduct::DarwinTechnician)
         ));
 
         // 2. DarwinTechnician REJECTS when `Attest Darwin Technician provenance` starts before
@@ -5679,7 +5997,7 @@ mod tests {
                 build_fixture(product, (0, 10), (10, 25), (25, 35), (35, 45), (45, 55));
             assert!(matches!(
                 verify_product_in_run(product, &run, COMMIT_A, true, &jobs, &artifacts, now),
-                ProductDiscovery::Candidate(cand) if cand.product == product
+                ProductDiscovery::Candidate(cand) if cand.product == Some(product)
             ));
         }
 
@@ -5717,7 +6035,7 @@ mod tests {
                     "expected CommanderIos candidate on {labels:?}/{runner_group}, got {verified:?}"
                 );
             };
-            assert_eq!(cand.product, SigningProduct::CommanderIos);
+            assert_eq!(cand.product, Some(SigningProduct::CommanderIos));
             assert_eq!(
                 cand.artifact_name,
                 format!(
@@ -5725,16 +6043,12 @@ mod tests {
                     run.id, run.run_attempt
                 )
             );
-            let insp = SigningInspection {
-                branch_head: COMMIT_A.into(),
-                main_commits: vec![COMMIT_A.into(), COMMIT_B.into()],
-                agent_station: ProductDiscovery::None,
-                darwin_technician: ProductDiscovery::None,
-                commander: ProductDiscovery::None,
-                orbit_app: ProductDiscovery::None,
-                remote_control: ProductDiscovery::None,
-                commander_ios: ProductDiscovery::Candidate(cand.clone()),
-            };
+            let insp =
+                SigningInspection::new(COMMIT_A.into(), vec![COMMIT_A.into(), COMMIT_B.into()])
+                    .with_discovery(
+                        SigningProduct::CommanderIos.id(),
+                        ProductDiscovery::Candidate(cand.clone()),
+                    );
             assert!(matches!(
                 evaluate_commander_ios_revalidation(
                     insp.clone(),
@@ -5769,5 +6083,311 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn inspect_pipelines_since_discovers_external_repo_and_downloads_for_contract(
+        _app: laravel::Application,
+    ) {
+        use axum::routing::post;
+        use orbit_gateway_core::release_pipelines::{
+            NodeSelector, PipelineKind, PipelineSigning, PipelineSource, PipelineStorage,
+            ReleasePipeline,
+        };
+        use orbit_proto::macos_signing::TargetId;
+
+        const ACME_REPO: &str = "acme/desktop-app";
+        const ACME_REPO_ID: i64 = 77_001;
+        const ACME_WORKFLOW_PATH: &str = ".github/workflows/desktop.yml";
+        const ACME_BRANCH: &str = "release";
+
+        let pipeline = ReleasePipeline {
+            id: TargetId::parse("acme-app").expect("id"),
+            kind: PipelineKind::MacosApp,
+            enabled: true,
+            source: PipelineSource {
+                repository: ACME_REPO.into(),
+                branch: ACME_BRANCH.into(),
+                workflow_path: ACME_WORKFLOW_PATH.into(),
+                gate_jobs: vec!["Checks verdict".into(), "Required checks".into()],
+                build_job: "Build Acme unsigned app".into(),
+                attest_job: "Attest Acme provenance".into(),
+                verify_job: "Verify Acme provenance".into(),
+                verify_steps: vec!["Verify build provenance attestation".into()],
+                verified_artifact_prefix: "acme-verified-app-arm64".into(),
+                stage_artifact_prefix: None,
+                unpinned_bootstrap_step: None,
+                build_job_implies_signing_intent: true,
+                build_after_checks_verdict: true,
+                allowed_build_runner_labels: vec!["acme-mac-builder".into()],
+                max_inner_payload_bytes: Some(50 * 1024 * 1024),
+            },
+            signing: Some(PipelineSigning {
+                target_id: TargetId::parse("acme-app").expect("target"),
+                node_selector: NodeSelector::default(),
+                commit_plist_key: Some("AcmeSourceCommit".into()),
+                helpers: vec![],
+                identifier: None,
+            }),
+            storage: Some(PipelineStorage {
+                artifact_key: "macos/acme-app".into(),
+                archive_filename: "acme-app-{commit}-macos-arm64.zip".into(),
+                max_releases: Some(3),
+            }),
+            delivery: None,
+            ios_delivery: None,
+        };
+        let contract = CiPipelineContract::from_release_pipeline(&pipeline);
+
+        let zip_payload = b"PK\x03\x04acme-outer-zip-bytes".to_vec();
+        let zip_sha = HEXLOWER.encode(&Sha256::digest(&zip_payload));
+        let zip_digest = format!("sha256:{zip_sha}");
+        let zip_for_dl = zip_payload.clone();
+
+        let t0 = base_time();
+        let run = json!({
+            "id": 61001,
+            "run_number": 12,
+            "run_attempt": 1,
+            "path": ACME_WORKFLOW_PATH,
+            "event": "push",
+            "head_branch": ACME_BRANCH,
+            "head_sha": COMMIT_A,
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": t0.to_rfc3339(),
+            "repository": {"id": ACME_REPO_ID, "full_name": ACME_REPO},
+            "head_repository": {"id": ACME_REPO_ID, "full_name": ACME_REPO}
+        });
+        let mut build_job = make_job(
+            2002,
+            61001,
+            1,
+            COMMIT_A,
+            "Build Acme unsigned app",
+            "acme-mac-builder",
+            15,
+            30,
+            &[],
+        );
+        build_job["runner_group_name"] = json!("Default");
+        let jobs = vec![
+            make_job(
+                2001,
+                61001,
+                1,
+                COMMIT_A,
+                "Checks verdict",
+                "ubuntu-24.04",
+                0,
+                10,
+                &[],
+            ),
+            build_job,
+            make_job(
+                2003,
+                61001,
+                1,
+                COMMIT_A,
+                "Attest Acme provenance",
+                "ubuntu-24.04",
+                31,
+                40,
+                &[],
+            ),
+            make_job(
+                2004,
+                61001,
+                1,
+                COMMIT_A,
+                "Verify Acme provenance",
+                "ubuntu-24.04",
+                41,
+                50,
+                &["Verify build provenance attestation"],
+            ),
+            make_job(
+                2005,
+                61001,
+                1,
+                COMMIT_A,
+                "Required checks",
+                "ubuntu-24.04",
+                51,
+                60,
+                &[],
+            ),
+        ];
+        let mut acme_artifact = make_artifact(
+            8801,
+            61001,
+            COMMIT_A,
+            "acme-verified-app-arm64-61001-1",
+            zip_payload.len() as u64,
+            &zip_digest,
+            45,
+            46,
+        );
+        acme_artifact["workflow_run"]["repository_id"] = json!(ACME_REPO_ID);
+        acme_artifact["workflow_run"]["head_repository_id"] = json!(ACME_REPO_ID);
+        acme_artifact["workflow_run"]["head_branch"] = json!(ACME_BRANCH);
+        let artifacts = vec![acme_artifact];
+
+        // Seed GitHub App credentials for the test API.
+        orbit_gateway_test_support::github::store_app(orbit_gateway_test_support::github::TEST_KEY)
+            .await;
+
+        let run_for_list = run.clone();
+        let run_for_get = run.clone();
+        let run_for_attempt = run.clone();
+        let jobs_for_get = jobs.clone();
+        let artifacts_for_get = artifacts.clone();
+        let routes = Router::new()
+            .route(
+                "/repos/acme/desktop-app/installation",
+                get(|| async { Json(json!({ "id": 500 })) }),
+            )
+            .route(
+                "/app/installations/500/access_tokens",
+                post(|Json(body): Json<Value>| async move {
+                    Json(json!({
+                        "token": "acme-token",
+                        "permissions": body["permissions"],
+                        "expires_at": (Utc::now() + TimeDelta::minutes(55)).to_rfc3339()
+                    }))
+                }),
+            )
+            .route(
+                "/repos/acme/desktop-app/commits",
+                get(|| async {
+                    Json(json!([
+                        { "sha": COMMIT_A, "parents": [{ "sha": COMMIT_B }] },
+                        { "sha": COMMIT_B, "parents": [] }
+                    ]))
+                }),
+            )
+            .route(
+                "/repos/acme/desktop-app/actions/workflows/desktop.yml/runs",
+                get(move || {
+                    let r = run_for_list.clone();
+                    async move { Json(json!({ "total_count": 1, "workflow_runs": [r] })) }
+                }),
+            )
+            .route(
+                "/repos/acme/desktop-app/actions/runs/61001",
+                get(move || {
+                    let r = run_for_get.clone();
+                    async move { Json(r) }
+                }),
+            )
+            .route(
+                "/repos/acme/desktop-app/actions/runs/61001/attempts/1",
+                get(move || {
+                    let r = run_for_attempt.clone();
+                    async move { Json(r) }
+                }),
+            )
+            .route(
+                "/repos/acme/desktop-app/actions/runs/61001/attempts/1/jobs",
+                get(move || {
+                    let j = jobs_for_get.clone();
+                    async move { Json(json!({ "total_count": j.len(), "jobs": j })) }
+                }),
+            )
+            .route(
+                "/repos/acme/desktop-app/actions/runs/61001/artifacts",
+                get(move || {
+                    let a = artifacts_for_get.clone();
+                    async move { Json(json!({ "total_count": a.len(), "artifacts": a })) }
+                }),
+            )
+            .route(
+                "/repos/acme/desktop-app/commits/{sha}/check-runs",
+                get(|| async {
+                    Json(json!({
+                        "total_count": 1,
+                        "check_runs": [{
+                            "name": "Required checks",
+                            "app": { "slug": "github-actions" },
+                            "head_sha": COMMIT_A,
+                            "status": "completed",
+                            "conclusion": "success"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/repos/acme/desktop-app/actions/artifacts/8801/zip",
+                get(move || {
+                    let bytes = zip_for_dl.clone();
+                    async move { bytes }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let settings = Settings::new(ACME_REPO, "Required checks".into()).expect("settings");
+        let inspection = settings
+            .inspect_pipelines_since(
+                &api,
+                ACME_BRANCH,
+                ACME_WORKFLOW_PATH,
+                std::slice::from_ref(&contract),
+                &SigningSettledWatermarks::default(),
+            )
+            .await
+            .expect("inspect external pipeline");
+        assert_eq!(inspection.branch_head, COMMIT_A);
+        let ProductDiscovery::Candidate(cand) = inspection.get("acme-app").clone() else {
+            panic!(
+                "expected verified acme-app candidate, got {:?}",
+                inspection.get("acme-app")
+            );
+        };
+        assert_eq!(cand.pipeline_id, "acme-app");
+        assert_eq!(cand.product, None);
+        assert_eq!(cand.repository, ACME_REPO);
+        assert_eq!(cand.artifact_id, 8801);
+        assert!(cand.matches_contract(&contract));
+
+        // Download verified artifact for the contract.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dl = settings
+            .download_signing_artifact_zip_for_contract(&api, &contract, &cand, dir.path())
+            .await
+            .expect("download external artifact");
+        assert_eq!(dl.bytes, zip_payload.len() as u64);
+        assert_eq!(dl.sha256.as_str(), zip_sha);
+
+        // Downloading with a mismatched repository setting fails closed.
+        let wrong_settings = Settings::new("acme/other-repo", "Required checks".into()).unwrap();
+        let err = wrong_settings
+            .download_signing_artifact_zip_for_contract(&api, &contract, &cand, dir.path())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ArtifactDownloadError::Integrity { .. }));
+
+        // Untrusted self-hosted runner not listed in `allowed_build_runner_labels` fails closed.
+        let run_parsed: WorkflowRun = serde_json::from_value(run).unwrap();
+        let mut bad_jobs: Vec<WorkflowJob> = serde_json::from_value(json!(jobs)).unwrap();
+        let parsed_artifacts: Vec<WorkflowArtifact> =
+            serde_json::from_value(json!(artifacts)).unwrap();
+        bad_jobs[1].labels = vec!["untrusted-mac-runner".into()];
+        let rejected = verify_contract_in_run(
+            &contract,
+            &run_parsed,
+            COMMIT_A,
+            "Required checks",
+            true,
+            &bad_jobs,
+            &parsed_artifacts,
+            Utc::now(),
+        );
+        assert!(matches!(
+            rejected,
+            ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_runner_untrusted"
+        ));
     }
 }

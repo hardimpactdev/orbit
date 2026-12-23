@@ -1008,7 +1008,10 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_statio
         writer.finish().unwrap().into_inner()
     };
     let station_cand = crate::github::release::VerifiedCiSigningInput {
-        product: crate::github::release::SigningProduct::AgentStation,
+        pipeline_id: crate::github::release::SigningProduct::AgentStation
+            .id()
+            .into(),
+        product: Some(crate::github::release::SigningProduct::AgentStation),
         repository: APPROVED_REPOSITORY.into(),
         repository_id: 42,
         source_commit: NEWER_COMMIT.into(),
@@ -1031,16 +1034,14 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_statio
         artifact_created_at: Utc::now() - TimeDelta::seconds(30),
         artifact_updated_at: Utc::now() - TimeDelta::seconds(29),
     };
-    let station_inspection = crate::github::release::SigningInspection {
-        branch_head: NEWER_COMMIT.into(),
-        main_commits: vec![NEWER_COMMIT.into(), PIN_COMMIT.into()],
-        agent_station: crate::github::release::ProductDiscovery::Candidate(station_cand),
-        darwin_technician: crate::github::release::ProductDiscovery::None,
-        commander: crate::github::release::ProductDiscovery::None,
-        orbit_app: crate::github::release::ProductDiscovery::None,
-        remote_control: crate::github::release::ProductDiscovery::None,
-        commander_ios: crate::github::release::ProductDiscovery::None,
-    };
+    let station_inspection = crate::github::release::SigningInspection::new(
+        NEWER_COMMIT.into(),
+        vec![NEWER_COMMIT.into(), PIN_COMMIT.into()],
+    )
+    .with_discovery(
+        crate::github::release::SigningProduct::AgentStation.id(),
+        crate::github::release::ProductDiscovery::Candidate(station_cand),
+    );
     let station_outcome = super::super::auto::reconcile(
         &gateway,
         &db_path,
