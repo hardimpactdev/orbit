@@ -1938,9 +1938,13 @@ pub(super) fn inspect_and_baseline_zip_with_symlinks(
         }
 
         if !expect_signed
-            && (normalized == code_sig_prefix
-                || normalized.starts_with(&format!("{code_sig_prefix}/"))
-                || normalized.split('/').any(|seg| seg == "_CodeSignature"))
+            && (normalized.eq_ignore_ascii_case(&code_sig_prefix)
+                || normalized
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}/", code_sig_prefix.to_ascii_lowercase()))
+                || normalized
+                    .split('/')
+                    .any(|seg| seg.eq_ignore_ascii_case("_CodeSignature")))
         {
             return Err(ActionError::coded(
                 err_code,
@@ -4186,11 +4190,16 @@ pub(crate) fn parse_top_level_plist_values(xml: &str) -> Result<TopLevelPlistVal
                 }
             }
             "key" => {
+                if frames.last() != Some(&Frame::Dict) {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "unexpected <key> outside <dict> in Info.plist",
+                    ));
+                }
                 let (content, next) = read_xml_text_until(s, cursor, "</key>")?;
                 cursor = next;
                 let key = unescape_xml(content)?;
-                if frames.last() == Some(&Frame::Dict)
-                    && let Some(current_keys) = dict_key_stacks.last_mut()
+                if let Some(current_keys) = dict_key_stacks.last_mut()
                     && !current_keys.insert(key.clone())
                 {
                     return Err(ActionError::coded(
@@ -11938,5 +11947,412 @@ identifiers = ["com.example.acme.cli"]
         )
         .expect_err("unknown binary target must fail closed");
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+    }
+
+    #[test]
+    fn security_regressions_profile_index_wildcards_apfs_case_modes_and_pre_plutil_plist_checks() {
+        // --- Regression 2a: bare "*" wildcard never matches arbitrary strings / foreign Team IDs ---
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let bare_wildcard_xml = sample_provision_profile_xml(uuid, TEST_TEAM_ID, "*");
+        let prof_policy = policy_config::ProvisionProfilePolicy {
+            path: "profiles/acme.provisionprofile".to_owned(),
+            uuid: uuid.to_owned(),
+            bundle_rel_dest: "Contents/embedded.provisionprofile".to_owned(),
+        };
+        let mut ents = BTreeMap::new();
+        ents.insert(
+            "com.apple.application-identifier".to_owned(),
+            policy_config::EntitlementValue::String(format!("{TEST_TEAM_ID}.com.example.acme")),
+        );
+        assert!(
+            generic::verify_provision_profile_cms(
+                &bare_wildcard_xml,
+                &prof_policy,
+                TEST_TEAM_ID,
+                &ents
+            )
+            .is_err(),
+            "bare '*' wildcard in provisioning profile must never match arbitrary identifiers"
+        );
+
+        // --- Regression 2b: profile file mode must be exact 0400 or 0600 (reject 0500 / 0700) ---
+        let state = tempfile::tempdir().expect("state dir");
+        let profiles_dir = state.path().join("profiles");
+        fs::create_dir_all(&profiles_dir).expect("mkdir profiles");
+        fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+        let ext_uuid = "22222222-3333-4444-5555-666666666666";
+        let ext_prof_xml = sample_provision_profile_xml(
+            ext_uuid,
+            TEST_TEAM_ID,
+            &format!("{TEST_TEAM_ID}.com.example.acme.*"),
+        );
+        let ext_prof_path = profiles_dir.join("acme-ext.provisionprofile");
+        fs::write(&ext_prof_path, ext_prof_xml.as_bytes()).expect("write ext profile");
+        let ext_prof_policy = policy_config::ProvisionProfilePolicy {
+            path: "profiles/acme-ext.provisionprofile".to_owned(),
+            uuid: ext_uuid.to_owned(),
+            bundle_rel_dest: "Contents/PlugIns/AcmeExt.appex/Contents/embedded.provisionprofile"
+                .to_owned(),
+        };
+        for bad_mode in [0o700, 0o500] {
+            fs::set_permissions(&ext_prof_path, fs::Permissions::from_mode(bad_mode))
+                .expect("chmod bad mode");
+            assert!(
+                policy_config::read_verified_provision_profile(
+                    state.path(),
+                    &ext_prof_policy,
+                    false
+                )
+                .is_err(),
+                "executable profile mode {bad_mode:04o} must be rejected"
+            );
+        }
+        for ok_mode in [0o400, 0o600] {
+            fs::set_permissions(&ext_prof_path, fs::Permissions::from_mode(ok_mode))
+                .expect("chmod ok mode");
+            policy_config::read_verified_provision_profile(state.path(), &ext_prof_policy, false)
+                .expect("0400 and 0600 profile modes must be accepted");
+        }
+
+        // --- Regression 3a: <key> inside <array> and non-string/nested <array> in Entitlements ---
+        let key_in_array_info = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>BadArray</key><array><key>smuggled</key><string>v</string></array>
+</dict></plist>"#;
+        assert!(parse_top_level_plist_values(key_in_array_info).is_err());
+
+        let key_in_array_profile = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>
+  <key>TeamIdentifier</key><array><key>smuggled</key><string>TEAMID1234</string></array>
+</dict></plist>"#;
+        assert!(generic::parse_provision_profile_plist(key_in_array_profile).is_err());
+
+        let nested_array_ent_profile = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>
+  <key>Entitlements</key><dict>
+    <key>com.apple.security.application-groups</key><array><array><string>x</string></array></array>
+  </dict>
+</dict></plist>"#;
+        assert!(generic::parse_provision_profile_plist(nested_array_ent_profile).is_err());
+
+        let bool_in_ent_array_profile = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>
+  <key>Entitlements</key><dict>
+    <key>com.apple.security.application-groups</key><array><true/></array>
+  </dict>
+</dict></plist>"#;
+        assert!(generic::parse_provision_profile_plist(bool_in_ent_array_profile).is_err());
+
+        // --- Regression 1 + 2c + 3b: non-profiled Dylib precedes profiled Appex in helper_layouts ---
+        let policy_toml = format!(
+            r#"
+schema = 1
+[identity]
+team_id = "{TEST_TEAM_ID}"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+icon_name = "AcmeIcon"
+commit_plist_key = "AcmeSourceCommit"
+allowed_resource_bundles = ["Contents/Resources/AcmeResources.bundle"]
+helper_layouts = [["acme-dylib", "acme-ext"]]
+
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+
+[[bundles.helpers]]
+id = "acme-dylib"
+kind = "dylib"
+executable_rel_path = "Contents/Frameworks/libacme.dylib"
+identifier = "com.example.acme.libacme"
+
+[[bundles.helpers]]
+id = "acme-ext"
+kind = "appex"
+bundle_path = "Contents/PlugIns/AcmeExt.appex"
+executable_rel_path = "Contents/PlugIns/AcmeExt.appex/Contents/MacOS/AcmeExt"
+identifier = "com.example.acme.ext"
+extension_point = "com.apple.Safari.web-extension"
+
+[bundles.helpers.entitlements]
+"com.apple.security.app-sandbox" = true
+"com.apple.application-identifier" = "{TEST_TEAM_ID}.com.example.acme.ext"
+
+[bundles.helpers.provision_profile]
+path = "profiles/acme-ext.provisionprofile"
+uuid = "{ext_uuid}"
+bundle_rel_dest = "Contents/PlugIns/AcmeExt.appex/Contents/embedded.provisionprofile"
+"#
+        );
+        let policy = parse_signing_policy_fixture(&policy_toml);
+        let host = generic_signing_host(policy, Some(state.path().to_path_buf()));
+
+        let valid_app_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme</string>
+  <key>CFBundleExecutable</key><string>acme-app</string>
+  <key>CFBundleIconFile</key><string>AcmeIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>AcmeSourceCommit</key><string>{SAMPLE_COMMIT}</string>
+</dict></plist>"#
+        );
+        let valid_ext_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme.ext</string>
+  <key>CFBundleExecutable</key><string>AcmeExt</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleShortVersionString</key><string>{SAMPLE_VERSION}</string>
+  <key>NSExtension</key><dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.Safari.web-extension</string>
+  </dict>
+</dict></plist>"#
+        );
+        let main_exe = fake_macho(b"acme-main-bin");
+        let dylib_bin = fake_macho(b"acme-dylib-bin");
+        let ext_exe = fake_macho(b"acme-ext-bin");
+
+        let build_fixture =
+            |app_plist_xml: &str, ext_plist_xml: &str, extra: &[ZipFixtureEntry<'_>]| {
+                let mut entries = vec![
+                    ZipFixtureEntry {
+                        path: "Acme.app/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/MacOS/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Frameworks/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Resources/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Resources/AcmeResources.bundle/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/AcmeExt.appex/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/MacOS/",
+                        unix_mode: 0o040_755,
+                        data: &[],
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Info.plist",
+                        unix_mode: 0o100_644,
+                        data: app_plist_xml.as_bytes(),
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/MacOS/acme-app",
+                        unix_mode: 0o100_755,
+                        data: &main_exe,
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Frameworks/libacme.dylib",
+                        unix_mode: 0o100_644,
+                        data: &dylib_bin,
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Resources/AcmeIcon.icns",
+                        unix_mode: 0o100_644,
+                        data: b"icns-acme",
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/Resources/AcmeResources.bundle/info.txt",
+                        unix_mode: 0o100_644,
+                        data: b"ok",
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/Info.plist",
+                        unix_mode: 0o100_644,
+                        data: ext_plist_xml.as_bytes(),
+                    },
+                    ZipFixtureEntry {
+                        path: "Acme.app/Contents/PlugIns/AcmeExt.appex/Contents/MacOS/AcmeExt",
+                        unix_mode: 0o100_755,
+                        data: &ext_exe,
+                    },
+                ];
+                entries.extend_from_slice(extra);
+                build_zip(&entries)
+            };
+
+        let make_order = |zip_bytes: &[u8]| {
+            serde_json::json!({
+                "bundle": "acme-app",
+                "helpers": ["acme-dylib", "acme-ext"],
+                "expected_bundle_id": "com.example.acme",
+                "release_version": SAMPLE_VERSION,
+                "source_commit": SAMPLE_COMMIT,
+                "input": {
+                    "object": "sign-in-00000001",
+                    "sha256": sha256_bytes(zip_bytes),
+                    "bytes": zip_bytes.len(),
+                },
+                "output_object": "sign-out-0000001",
+            })
+        };
+
+        // Regression 1: non-profiled Dylib (idx=0) precedes profiled Appex (idx=1) -> succeeds!
+        let valid_zip = build_fixture(&valid_app_plist, &valid_ext_plist, &[]);
+        let objects = FakeObjects::with_input("sign-in-00000001", valid_zip.clone());
+        let runner = FakeRunner::new();
+        let res = run(&host, &objects, &runner, &make_order(&valid_zip)).expect(
+            "non-profiled helper preceding profiled helper must install exact staged profile",
+        );
+        let receipt: AppSignReceipt = serde_json::from_value(res).expect("valid receipt");
+        assert_eq!(receipt.signed_helpers.len(), 2);
+
+        // Regression 2c: .mobileprovision in unsigned input ZIP is rejected fail-closed.
+        let mobileprov_zip = build_fixture(
+            &valid_app_plist,
+            &valid_ext_plist,
+            &[ZipFixtureEntry {
+                path: "Acme.app/Contents/embedded.mobileprovision",
+                unix_mode: 0o100_644,
+                data: b"smuggled-mobileprovision",
+            }],
+        );
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", mobileprov_zip.clone()),
+            &FakeRunner::new(),
+            &make_order(&mobileprov_zip),
+        )
+        .expect_err(".mobileprovision in unsigned ZIP must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // Regression 2d: lowercase `_codesignature` in unsigned input ZIP is rejected fail-closed.
+        let lower_codesig_zip = build_fixture(
+            &valid_app_plist,
+            &valid_ext_plist,
+            &[
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/_codesignature/",
+                    unix_mode: 0o040_755,
+                    data: &[],
+                },
+                ZipFixtureEntry {
+                    path: "Acme.app/Contents/_codesignature/CodeResources",
+                    unix_mode: 0o100_644,
+                    data: b"fake",
+                },
+            ],
+        );
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", lower_codesig_zip.clone()),
+            &FakeRunner::new(),
+            &make_order(&lower_codesig_zip),
+        )
+        .expect_err("lowercase _codesignature in unsigned ZIP must fail closed");
+        assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+
+        // Regression 2e: mixed-case path under allowed resource bundle carrying Mach-O is rejected.
+        let rogue_macho = fake_macho(b"mixed-case-macho");
+        let mixed_case_rb_zip = build_fixture(
+            &valid_app_plist,
+            &valid_ext_plist,
+            &[ZipFixtureEntry {
+                path: "Acme.app/Contents/Resources/acmeresources.bundle/evil.bin",
+                unix_mode: 0o100_644,
+                data: &rogue_macho,
+            }],
+        );
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", mixed_case_rb_zip.clone()),
+            &FakeRunner::new(),
+            &make_order(&mixed_case_rb_zip),
+        )
+        .expect_err("mixed-case resource bundle Mach-O must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+
+        // Regression 3b: duplicate <key> in outer XML Info.plist fails BEFORE `plutil` runs.
+        let dup_outer_plist = valid_app_plist.replace(
+            "<key>CFBundleIdentifier</key><string>com.example.acme</string>",
+            "<key>CFBundleIdentifier</key><string>com.example.evil</string>\n  <key>CFBundleIdentifier</key><string>com.example.acme</string>",
+        );
+        let dup_outer_zip = build_fixture(&dup_outer_plist, &valid_ext_plist, &[]);
+        let dup_outer_runner = FakeRunner::new();
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", dup_outer_zip.clone()),
+            &dup_outer_runner,
+            &make_order(&dup_outer_zip),
+        )
+        .expect_err("duplicate <key> in outer XML Info.plist must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert!(
+            dup_outer_runner
+                .calls
+                .borrow()
+                .iter()
+                .all(|argv| !argv.iter().any(|a| a == PLUTIL_PATH)),
+            "duplicate <key> outer Info.plist must be rejected BEFORE plutil is invoked"
+        );
+
+        // Regression 3c: duplicate <key> in nested helper XML Info.plist fails BEFORE helper `plutil` runs.
+        let dup_ext_plist = valid_ext_plist.replace(
+            "<key>CFBundleIdentifier</key><string>com.example.acme.ext</string>",
+            "<key>CFBundleIdentifier</key><string>com.example.evil</string>\n  <key>CFBundleIdentifier</key><string>com.example.acme.ext</string>",
+        );
+        let dup_ext_zip = build_fixture(&valid_app_plist, &dup_ext_plist, &[]);
+        let dup_ext_runner = FakeRunner::new();
+        let err = run(
+            &host,
+            &FakeObjects::with_input("sign-in-00000001", dup_ext_zip.clone()),
+            &dup_ext_runner,
+            &make_order(&dup_ext_zip),
+        )
+        .expect_err("duplicate <key> in nested helper XML Info.plist must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert_eq!(
+            dup_ext_runner
+                .calls
+                .borrow()
+                .iter()
+                .filter(|argv| argv.iter().any(|a| a == PLUTIL_PATH))
+                .count(),
+            1,
+            "only outer valid Info.plist may invoke plutil; duplicate helper Info.plist must fail BEFORE plutil"
+        );
     }
 }

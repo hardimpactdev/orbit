@@ -50,6 +50,9 @@ use super::{
 /// Maximum LaunchAgent template plist size in bytes.
 const MAX_LAUNCH_AGENT_PLIST_BYTES: u64 = 4096;
 
+/// Maximum `Info.plist` size read from sealed staging before XML duplicate-key validation.
+const MAX_INFO_PLIST_BYTES: u64 = 1024 * 1024;
+
 /// Escapes special XML characters for safe plist serialization.
 pub(super) fn escape_xml(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -470,6 +473,12 @@ pub(super) fn parse_provision_profile_plist(
 
         match tag {
             "dict" => {
+                if in_ent_array {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "non-string <dict> inside provision profile entitlement array",
+                    ));
+                }
                 if stack.is_empty() {
                     if seen_root_dict {
                         return Err(ActionError::coded(
@@ -503,6 +512,12 @@ pub(super) fn parse_provision_profile_plist(
                 }
             }
             "dict/" => {
+                if in_ent_array {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "non-string <dict/> inside provision profile entitlement array",
+                    ));
+                }
                 if stack.is_empty() {
                     seen_root_dict = true;
                 } else if stack.len() == 1 {
@@ -516,6 +531,12 @@ pub(super) fn parse_provision_profile_plist(
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
                         "provision profile root must be <dict>",
+                    ));
+                }
+                if in_ent_array {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "nested <array> inside provision profile entitlement array",
                     ));
                 }
                 if stack.len() == 1 {
@@ -548,6 +569,12 @@ pub(super) fn parse_provision_profile_plist(
                 }
             }
             "array/" => {
+                if in_ent_array {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "nested <array/> inside provision profile entitlement array",
+                    ));
+                }
                 if stack.len() == 1 {
                     top_key.take();
                 } else if in_entitlements_dict
@@ -558,6 +585,12 @@ pub(super) fn parse_provision_profile_plist(
                 }
             }
             "key" => {
+                if stack.last() != Some(&Container::Dict) {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "unexpected <key> outside <dict> in provision profile",
+                    ));
+                }
                 let (content, next) = read_xml_text_until(s, cursor, "</key>")?;
                 cursor = next;
                 let key = unescape_xml(content)?;
@@ -611,6 +644,12 @@ pub(super) fn parse_provision_profile_plist(
                 }
             }
             "true/" => {
+                if in_ent_array {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "non-string <true/> inside provision profile entitlement array",
+                    ));
+                }
                 if stack.len() == 1 {
                     top_key.take();
                 } else if in_entitlements_dict
@@ -621,6 +660,12 @@ pub(super) fn parse_provision_profile_plist(
                 }
             }
             "false/" => {
+                if in_ent_array {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "non-string <false/> inside provision profile entitlement array",
+                    ));
+                }
                 if stack.len() == 1 {
                     top_key.take();
                 } else if in_entitlements_dict
@@ -631,6 +676,12 @@ pub(super) fn parse_provision_profile_plist(
                 }
             }
             "integer" | "real" | "data" | "date" => {
+                if in_ent_array {
+                    return Err(ActionError::coded(
+                        error_code::POLICY_VIOLATION,
+                        "non-string element inside provision profile entitlement array",
+                    ));
+                }
                 let closing = format!("</{tag}>");
                 let (_, next) = read_xml_text_until(s, cursor, &closing)?;
                 cursor = next;
@@ -668,15 +719,18 @@ pub(super) fn parse_provision_profile_plist(
     })
 }
 
-/// Checks whether `pattern` (supporting a trailing `*` wildcard as in Apple provisioning profile
-/// `application-identifier` / `keychain-access-groups`) covers `value`.
+/// Checks whether `pattern` (supporting a non-empty prefix with trailing `*` wildcard as in Apple
+/// provisioning profile `application-identifier` / `keychain-access-groups`) covers `value`.
+///
+/// Bare `"*"` is explicitly refused so wildcard-only patterns can never match arbitrary strings or
+/// foreign Team IDs.
 fn profile_string_covers(pattern: &str, value: &str) -> bool {
     if pattern == value {
         return true;
     }
     pattern
         .strip_suffix('*')
-        .is_some_and(|prefix| value.starts_with(prefix))
+        .is_some_and(|prefix| !prefix.is_empty() && value.starts_with(prefix))
 }
 
 /// Verifies a CMS-decoded provisioning profile matches the pinned UUID, Team ID, and covers
@@ -995,7 +1049,7 @@ pub(super) fn validate_policy_bundle(
             }
         }
         for dest in forbidden_profile_dests {
-            if inventory.contains_key(dest) {
+            if inventory.keys().any(|rel| rel.eq_ignore_ascii_case(dest)) {
                 return Err(ActionError::coded(
                     error_code::POLICY_VIOLATION,
                     format!(
@@ -1005,7 +1059,8 @@ pub(super) fn validate_policy_bundle(
             }
         }
         for rel in inventory.keys() {
-            if rel.to_ascii_lowercase().ends_with(".provisionprofile") {
+            let lower = rel.to_ascii_lowercase();
+            if lower.ends_with(".provisionprofile") || lower.ends_with(".mobileprovision") {
                 return Err(ActionError::coded(
                     error_code::POLICY_VIOLATION,
                     format!(
@@ -1036,6 +1091,11 @@ pub(super) fn validate_policy_bundle(
         .iter()
         .map(String::as_str)
         .collect();
+    let allowed_resource_bundles_lower: Vec<String> = bundle_policy
+        .allowed_resource_bundles
+        .iter()
+        .map(|rb| rb.to_ascii_lowercase())
+        .collect();
     let allowed_safari_js: BTreeSet<&str> = bundle_policy
         .allowed_safari_js
         .iter()
@@ -1043,17 +1103,22 @@ pub(super) fn validate_policy_bundle(
         .collect();
 
     for (rel, entry) in inventory {
-        if !allow_code_signature && rel.split('/').any(|seg| seg == "_CodeSignature") {
+        if !allow_code_signature
+            && rel
+                .split('/')
+                .any(|seg| seg.eq_ignore_ascii_case("_CodeSignature"))
+        {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
                 "pre-existing signature metadata is not allowed in unsigned input",
             ));
         }
 
-        let inside_resource_bundle = allowed_resource_bundles.iter().any(|rb| {
-            rel.as_str() == *rb
-                || rel
-                    .strip_prefix(rb)
+        let rel_lower = rel.to_ascii_lowercase();
+        let inside_resource_bundle = allowed_resource_bundles_lower.iter().any(|rb_lower| {
+            rel_lower == *rb_lower
+                || rel_lower
+                    .strip_prefix(rb_lower.as_str())
                     .is_some_and(|rest| rest.starts_with('/'))
         });
 
@@ -1414,6 +1479,36 @@ fn verify_policy_signed_target(
     Ok(())
 }
 
+/// Reads a sealed `Info.plist` from `in/` and converts it to canonical XML via `plutil -convert
+/// xml1`, rejecting duplicate `<key>` entries in raw non-binary (`!bplist00`) XML *before*
+/// `plutil` runs (because `plutil` parses via `CFDictionary` and silently deduplicates keys).
+fn read_and_convert_info_plist(
+    scratch: &SigningScratch,
+    tools: &ToolContext<'_>,
+    in_name: &str,
+    err_code: &'static str,
+    step: &'static str,
+) -> Result<String, ActionError> {
+    let raw = scratch
+        .read_in_file(in_name, MAX_INFO_PLIST_BYTES)
+        .map_err(|_| ActionError::coded(err_code, "failed to read staged Info.plist"))?;
+    if !raw.starts_with(b"bplist00") {
+        let raw_xml = std::str::from_utf8(&raw)
+            .map_err(|_| ActionError::coded(err_code, "Info.plist is not valid UTF-8 XML"))?;
+        parse_top_level_plist_values(raw_xml).map_err(|err| err.with_code(err_code))?;
+    }
+    let path = scratch.in_file_path(in_name);
+    let path_s = path_str(&path, err_code)?;
+    let out = tools.run(
+        PLUTIL_PATH,
+        &["-convert", "xml1", "-o", "-", path_s],
+        QUICK_TOOL_TIMEOUT,
+        err_code,
+        step,
+    )?;
+    Ok(out.stdout)
+}
+
 fn load_and_validate_policy_helper_plists(
     scratch: &SigningScratch,
     tools: &ToolContext<'_>,
@@ -1436,17 +1531,14 @@ fn load_and_validate_policy_helper_plists(
                 format!("{plist_rel}: required nested helper Info.plist is missing"),
             ));
         }
-        let path = scratch.in_file_path(in_name);
-        let path_s = path_str(&path, err_code)?;
-        let out = tools.run(
-            PLUTIL_PATH,
-            &["-convert", "xml1", "-o", "-", path_s],
-            QUICK_TOOL_TIMEOUT,
+        let xml = read_and_convert_info_plist(
+            scratch,
+            tools,
+            in_name,
             err_code,
             "plutil convert helper Info.plist",
         )?;
-        let parsed =
-            parse_top_level_plist_values(&out.stdout).map_err(|err| err.with_code(err_code))?;
+        let parsed = parse_top_level_plist_values(&xml).map_err(|err| err.with_code(err_code))?;
         let exec_name = helper
             .executable_rel_path
             .rsplit('/')
@@ -1525,7 +1617,9 @@ pub(super) fn run_policy_app_sign_body(
     }
 
     // Load & verify all pinned local provisioning profiles before touching the archive.
-    let mut verified_profiles: Vec<(&ProvisionProfilePolicy, Vec<u8>, String)> = Vec::new();
+    // Each entry stores `(policy, staged_in_name, sha256_digest)` so installation always copies
+    // the exact sealed `in/profile-*` file staged here.
+    let mut verified_profiles: Vec<(&ProvisionProfilePolicy, String, String)> = Vec::new();
     let profile_specs: Vec<(
         &ProvisionProfilePolicy,
         &BTreeMap<String, EntitlementValue>,
@@ -1576,7 +1670,7 @@ pub(super) fn run_policy_app_sign_body(
             )?;
             verify_provision_profile_cms(&cms_out.stdout, prof, team_id, declared_ents)?;
             let digest = hex_digest(&Sha256::digest(&bytes));
-            verified_profiles.push((prof, bytes, digest));
+            verified_profiles.push((prof, in_name, digest));
         }
     }
 
@@ -1713,12 +1807,10 @@ pub(super) fn run_policy_app_sign_body(
         ));
     }
 
-    let baseline_plist_path = scratch.in_file_path("baseline-Info.plist");
-    let baseline_plist_str = path_str(&baseline_plist_path, error_code::POLICY_VIOLATION)?;
-    let plist_out = tools.run(
-        PLUTIL_PATH,
-        &["-convert", "xml1", "-o", "-", baseline_plist_str],
-        QUICK_TOOL_TIMEOUT,
+    let baseline_plist_xml = read_and_convert_info_plist(
+        scratch,
+        &tools,
+        "baseline-Info.plist",
         error_code::POLICY_VIOLATION,
         "plutil convert Info.plist",
     )?;
@@ -1730,7 +1822,7 @@ pub(super) fn run_policy_app_sign_body(
         &order.release_version,
         &order.source_commit,
         order.signed_cef_runtime.as_ref(),
-        &plist_out.stdout,
+        &baseline_plist_xml,
         bundle_name,
         false,
     )?;
@@ -1786,18 +1878,8 @@ pub(super) fn run_policy_app_sign_body(
     // Install verified local provisioning profiles into the extracted bundle strictly as
     // primary_user using `cp` from our sealed root-owned `in/profile-*` files.
     let mut installed_profiles: BTreeMap<String, String> = BTreeMap::new();
-    for (idx, (prof, _bytes, digest)) in verified_profiles.iter().enumerate() {
-        let in_name = if idx == 0 && bundle_policy.provision_profile.is_some() {
-            "profile-outer".to_owned()
-        } else {
-            let helper_idx = if bundle_policy.provision_profile.is_some() {
-                idx - 1
-            } else {
-                idx
-            };
-            format!("profile-helper-{helper_idx}")
-        };
-        let src_path = scratch.in_file_path(&in_name);
+    for (prof, in_name, digest) in &verified_profiles {
+        let src_path = scratch.in_file_path(in_name);
         let dst_path = app_dir.join(&prof.bundle_rel_dest);
         let src_str = path_str(&src_path, error_code::SIGN_FAILED)?;
         let dst_str = path_str(&dst_path, error_code::SIGN_FAILED)?;
@@ -1969,12 +2051,10 @@ pub(super) fn run_policy_app_sign_body(
         &signed_captures,
         &symlinks,
     )?;
-    let signed_plist_path = scratch.in_file_path("signed-Info.plist");
-    let signed_plist_str = path_str(&signed_plist_path, error_code::VERIFY_FAILED)?;
-    let verify_plist_out = tools.run(
-        PLUTIL_PATH,
-        &["-convert", "xml1", "-o", "-", signed_plist_str],
-        QUICK_TOOL_TIMEOUT,
+    let verify_plist_xml = read_and_convert_info_plist(
+        scratch,
+        &tools,
+        "signed-Info.plist",
         error_code::VERIFY_FAILED,
         "plutil convert signed Info.plist",
     )?;
@@ -1986,7 +2066,7 @@ pub(super) fn run_policy_app_sign_body(
         &order.release_version,
         &order.source_commit,
         order.signed_cef_runtime.as_ref(),
-        &verify_plist_out.stdout,
+        &verify_plist_xml,
         bundle_name,
         true,
     )

@@ -402,13 +402,20 @@ fn resolve_install_spec(
                 ),
             ));
         }
-        if order.expected_cef_runtime.is_some() && !app_policy.requires_cef_runtime {
+        if order.expected_cef_runtime.is_some() != app_policy.requires_cef_runtime {
             return Err(ActionError::coded(
                 error_code::POLICY_VIOLATION,
-                format!(
-                    "expected_cef_runtime is not permitted for app {:?} in local app-install.toml",
-                    app_policy.id
-                ),
+                if app_policy.requires_cef_runtime {
+                    format!(
+                        "expected_cef_runtime is required for app {:?} in local app-install.toml",
+                        app_policy.id
+                    )
+                } else {
+                    format!(
+                        "expected_cef_runtime is not permitted for app {:?} in local app-install.toml",
+                        app_policy.id
+                    )
+                },
             ));
         }
         let trusted_teams: Vec<&str> = match &app_policy.team_id {
@@ -1542,7 +1549,15 @@ fn verify_bundle_against_order(
             }
         }
         let helper_exec = app_path.join(&helper.relative_path);
-        verify_regular_executable(&helper_exec, &helper.relative_path)?;
+        if helper
+            .relative_path
+            .to_ascii_lowercase()
+            .ends_with(".dylib")
+        {
+            verify_regular_nonempty_file(&helper_exec, &helper.relative_path)?;
+        } else {
+            verify_regular_executable(&helper_exec, &helper.relative_path)?;
+        }
         let sign_target = app_path.join(
             helper
                 .nested_bundle_path
@@ -1572,17 +1587,29 @@ fn verify_macos_dir_entries(
         if helper.nested_bundle_path.is_some() || helper.containing_bundle_path.is_some() {
             continue;
         }
+        if let Some(name) = helper.relative_path.strip_prefix("Contents/MacOS/") {
+            if name.contains('/') {
+                return Err(ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "approved helper path is nested inside Contents/MacOS",
+                ));
+            }
+            expected.insert(name);
+            continue;
+        }
         if helper
             .relative_path
-            .strip_prefix("Contents/MacOS/")
-            .is_none()
+            .to_ascii_lowercase()
+            .ends_with(".dylib")
         {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "approved helper path is outside Contents/MacOS",
-            ));
+            // Standalone `.dylib` helpers live outside `Contents/MacOS/` (e.g. `Contents/Frameworks/`)
+            // and are verified individually by path and `codesign`.
+            continue;
         }
-        expected.insert(exec_name(helper));
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            "approved helper path is outside Contents/MacOS",
+        ));
     }
     verify_exact_dir_entries(
         &app_path.join("Contents").join("MacOS"),
@@ -6948,6 +6975,201 @@ required = false
                 .unwrap()
                 .contains(&launchd_target),
             "configured reload_launch_agents job must be kickstarted"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn policy_driven_app_install_enforces_required_cef_runtime_and_allows_0644_dylib_helpers()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = test_env(&tmp);
+        env.trusted_team_ids_override = None;
+
+        let policy_toml = format!(
+            r#"
+schema = 1
+trusted_team_ids = ["{TRUSTED_TEAM_ID}"]
+
+[[apps]]
+id = "acme-cef"
+icon_name = "AcmeIcon"
+commit_plist_key = "AcmeSourceCommit"
+allowed_scopes = ["applications"]
+requires_cef_runtime = true
+
+[[apps.identities]]
+app_names = ["AcmeCef.app"]
+bundle_id = "com.example.acme.cef"
+executable = "acme-cef"
+
+[[apps]]
+id = "acme-dylib-app"
+icon_name = "AcmeIcon"
+commit_plist_key = "AcmeSourceCommit"
+allowed_scopes = ["applications"]
+requires_cef_runtime = false
+helper_layouts = [[
+  {{ relative_path = "Contents/Frameworks/libacme.dylib", identifier = "com.example.acme.libacme" }},
+]]
+
+[[apps.identities]]
+app_names = ["AcmeDylib.app"]
+bundle_id = "com.example.acme.dylib-app"
+executable = "acme-dylib-app"
+"#
+        );
+        write_app_install_policy_fixture(&env.state_dir, &policy_toml);
+
+        // Build archive for `acme-dylib-app` containing a non-executable `0o644` `.dylib` helper.
+        let dylib_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.acme.dylib-app</string>
+  <key>CFBundleExecutable</key><string>acme-dylib-app</string>
+  <key>CFBundleIconFile</key><string>AcmeIcon</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>AcmeSourceCommit</key><string>{COMMIT_V1}</string>
+</dict></plist>"#
+        );
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let dir_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o755);
+            let file_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o644);
+            let exec_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o755);
+            zip.add_directory("AcmeDylib.app/", dir_opts).unwrap();
+            zip.add_directory("AcmeDylib.app/Contents/", dir_opts)
+                .unwrap();
+            zip.add_directory("AcmeDylib.app/Contents/MacOS/", dir_opts)
+                .unwrap();
+            zip.add_directory("AcmeDylib.app/Contents/Frameworks/", dir_opts)
+                .unwrap();
+            zip.add_directory("AcmeDylib.app/Contents/Resources/", dir_opts)
+                .unwrap();
+            zip.start_file("AcmeDylib.app/Contents/Info.plist", file_opts)
+                .unwrap();
+            zip.write_all(dylib_plist.as_bytes()).unwrap();
+            zip.start_file("AcmeDylib.app/Contents/MacOS/acme-dylib-app", exec_opts)
+                .unwrap();
+            zip.write_all(b"acme-dylib-main-bin").unwrap();
+            zip.start_file("AcmeDylib.app/Contents/Frameworks/libacme.dylib", file_opts)
+                .unwrap();
+            zip.write_all(b"acme-0644-dylib-bytes").unwrap();
+            zip.start_file("AcmeDylib.app/Contents/Resources/AcmeIcon.icns", file_opts)
+                .unwrap();
+            zip.write_all(b"icns-acme").unwrap();
+            zip.finish().unwrap();
+        }
+        let dylib_zip = cursor.into_inner();
+        let dylib_sha = hex_digest(&Sha256::digest(&dylib_zip));
+        let dylib_len = dylib_zip.len() as u64;
+        let payload = Arc::new(dylib_zip);
+
+        let router = Router::new().route(
+            "/acme-dylib.zip",
+            get({
+                let p = Arc::clone(&payload);
+                move || {
+                    let p = Arc::clone(&p);
+                    async move { p.as_ref().clone() }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fetcher = LocalHttpTestFetcher {
+            base_url: format!("http://{addr}"),
+            requests: Arc::clone(&requests),
+        };
+
+        // 1. `requires_cef_runtime = true` with missing `expected_cef_runtime` fails closed before download.
+        let missing_cef_order = AppInstallOrder {
+            app: orbit_proto::macos_app_install::AppInstallTarget::parse("acme-cef")
+                .expect("target"),
+            source_commit: COMMIT_V1.into(),
+            release_version: "1.0.0".into(),
+            download_url: "https://releases.example.test/acme-dylib.zip".into(),
+            allowed_download_hosts: vec!["releases.example.test".into()],
+            expected_archive_sha256: dylib_sha.clone(),
+            expected_archive_bytes: dylib_len,
+            expected_bundle_id: "com.example.acme.cef".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: MacAppInstallScope::Applications,
+            restart_if_running: false,
+        };
+        let live_dylib = env.system_applications_dir.join("AcmeDylib.app");
+        let verifier = Arc::new(FakeVerifier::new(live_dylib.clone()));
+        let err = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&missing_cef_order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect_err("requires_cef_runtime=true without expected_cef_runtime must fail closed");
+        assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        // 2. Non-executable `0o644` `.dylib` helper passes verification and installs cleanly.
+        {
+            let mut ids = verifier.custom_identifiers.lock().unwrap();
+            ids.insert(
+                "AcmeDylib.app".to_owned(),
+                "com.example.acme.dylib-app".to_owned(),
+            );
+            ids.insert(
+                "libacme.dylib".to_owned(),
+                "com.example.acme.libacme".to_owned(),
+            );
+        }
+        let dylib_order = AppInstallOrder {
+            app: orbit_proto::macos_app_install::AppInstallTarget::parse("acme-dylib-app")
+                .expect("target"),
+            source_commit: COMMIT_V1.into(),
+            release_version: "1.0.0".into(),
+            download_url: "https://releases.example.test/acme-dylib.zip".into(),
+            allowed_download_hosts: vec!["releases.example.test".into()],
+            expected_archive_sha256: dylib_sha,
+            expected_archive_bytes: dylib_len,
+            expected_bundle_id: "com.example.acme.dylib-app".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: MacAppInstallScope::Applications,
+            restart_if_running: false,
+        };
+        let out = run_with_deps(
+            &env,
+            &fetcher,
+            verifier,
+            &serde_json::to_value(&dylib_order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("0o644 .dylib helper must pass app_install verification");
+        let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
+        assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
+        assert_eq!(
+            fs::metadata(live_dylib.join("Contents/Frameworks/libacme.dylib"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
         );
 
         server.abort();

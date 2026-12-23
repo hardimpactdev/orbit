@@ -1276,6 +1276,16 @@ fn validate_provision_profile_policy(
             profile.bundle_rel_dest
         ));
     }
+    if !profile
+        .bundle_rel_dest
+        .to_ascii_lowercase()
+        .ends_with(".provisionprofile")
+    {
+        return Err(format!(
+            "{context}: provision_profile.bundle_rel_dest {:?} must end with .provisionprofile",
+            profile.bundle_rel_dest
+        ));
+    }
     if let Some(prefix) = required_dest_prefix
         && !profile.bundle_rel_dest.starts_with(prefix)
     {
@@ -1348,9 +1358,9 @@ pub(crate) fn read_verified_provision_profile(
         ));
     }
     let perm_mode = meta.permissions().mode() & 0o7777;
-    if (perm_mode & 0o7077) != 0 || (perm_mode & 0o400) == 0 {
+    if !matches!(perm_mode, 0o400 | 0o600) {
         return Err(format!(
-            "refusing provision profile {} with mode {:04o} (must be 0600 or 0400 with mode & 0o077 == 0)",
+            "refusing provision profile {} with mode {:04o} (must be exact 0600 or 0400)",
             path.display(),
             perm_mode
         ));
@@ -2408,6 +2418,27 @@ executable = "acme-app"
             notarize_without_profile,
             0o600,
         );
+        assert!(load_apple_signing_with_security(dir.path(), false).is_err());
+
+        // Reject provision_profile.bundle_rel_dest not ending in .provisionprofile.
+        let bad_prof_dest = r#"
+schema = 1
+[identity]
+team_id = "TEAM123456"
+certificate_class = "Developer ID Application"
+
+[[bundles]]
+id = "acme-app"
+[[bundles.identities]]
+bundle_names = ["Acme.app"]
+bundle_id = "com.example.acme"
+executable = "acme-app"
+[bundles.provision_profile]
+path = "profiles/acme.provisionprofile"
+uuid = "11111111-2222-3333-4444-555555555555"
+bundle_rel_dest = "Contents/Info.plist"
+"#;
+        write_policy(dir.path(), APPLE_SIGNING_POLICY_FILE, bad_prof_dest, 0o600);
         assert!(load_apple_signing_with_security(dir.path(), false).is_err());
     }
 
